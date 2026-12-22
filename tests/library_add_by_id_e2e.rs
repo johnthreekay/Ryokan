@@ -748,6 +748,169 @@ async fn an_add_cut_short_by_a_stop_is_finished_at_the_next_start() {
     assert!(library_add::resume_hydration(&state).await.is_empty());
 }
 
+const SOON: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// A TV series of 12 episodes, `id` on AniList, added with every episode
+/// monitored as a guess.
+async fn just_added(fx: &Fixture, id: i64, mal: Option<i64>, title: &str) -> series::Series {
+    let row_id = seed_series(&fx.db, id, title).await;
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 12, mal_id = ? WHERE id = ?")
+        .bind(mal)
+        .bind(row_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    ryokan::services::monitoring::set_mode(
+        &fx.db,
+        row_id,
+        ryokan::models::monitoring::MonitorMode::Missing,
+        Some(true),
+    )
+    .await
+    .unwrap();
+    series::get_by_id(&fx.db, row_id).await.unwrap().unwrap()
+}
+
+/// AniList has `id` as a series that has aired four of 12 episodes.
+async fn anilist_has_running(mock: &MockServer, id: i64, title: &str) {
+    let mut node = media(id, None, title);
+    node["format"] = json!("TV");
+    node["status"] = json!("RELEASING");
+    node["episodes"] = json!(12);
+    node["endDate"] = json!({ "year": null });
+    node["nextAiringEpisode"] = json!({
+        "episode": 5,
+        "airingAt": ryokan::services::datetime::now_unix() + 3600,
+    });
+    anilist_has(mock, id, node).await;
+}
+
+/// How often AniList was asked for the entry `id`.
+async fn asked_for(mock: &MockServer, id: i64) -> usize {
+    let requests = mock.received_requests().await.unwrap();
+    let selector = format!("\"id\":{id}");
+    requests
+        .iter()
+        .map(|request| String::from_utf8_lossy(&request.body))
+        .filter(|body| body.contains("Media(id") && body.contains(&selector))
+        .count()
+}
+
+async fn is_pending(db: &SqlitePool) -> bool {
+    !series::with_hydration_pending(db).await.unwrap().is_empty()
+}
+
+async fn start_is_known(db: &SqlitePool, id: i64) -> bool {
+    series::absolute_offset_if_known(db, id)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// AniList throttles the first fetch of a new series. It is made again when
+/// the cooldown is over, not before, and what follows an add waits for it.
+#[tokio::test]
+async fn a_throttled_first_fetch_is_made_again_after_the_cooldown() {
+    let fx = fixture().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Media(id"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .mount(&fx.mock)
+        .await;
+    anilist_has_running(&fx.mock, 41040, "Throttled Add").await;
+    let row = just_added(&fx, 41040, None, "Throttled Add").await;
+
+    let started = std::time::Instant::now();
+    library_add::start_hydration_with_waits_for_tests(&fx.state, &row, &[SOON, SOON])
+        .await
+        .expect("the metadata task");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(3),
+        "asked again {:?} after a 429 that said to wait",
+        started.elapsed()
+    );
+    assert_eq!(asked_for(&fx.mock, 41040).await, 2);
+    assert!(start_is_known(&fx.db, row.id).await);
+    assert!(!is_pending(&fx.db).await);
+    assert_eq!(
+        ryokan::models::monitoring::get_monitored_episode_numbers(&fx.db, row.id)
+            .await
+            .unwrap(),
+        [1, 2, 3, 4],
+        "what has aired"
+    );
+}
+
+/// No provider ever answers: a few more tries, then none. The next start
+/// begins again.
+#[tokio::test]
+async fn a_fetch_no_provider_answers_is_given_up() {
+    let fx = fixture().await;
+    let row = just_added(&fx, 41041, None, "Nobody Answers").await;
+    library_add::start_hydration_with_waits_for_tests(&fx.state, &row, &[SOON, SOON])
+        .await
+        .expect("the metadata task");
+    assert_eq!(asked_for(&fx.mock, 41041).await, 3);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(asked_for(&fx.mock, 41041).await, 3);
+    assert!(is_pending(&fx.db).await);
+    assert!(!start_is_known(&fx.db, row.id).await);
+}
+
+/// AniList is down and MAL stands in. What follows the add goes by MAL's
+/// data at once, and AniList is asked again for what MAL cannot say.
+#[tokio::test]
+async fn anilist_is_asked_again_after_mal_stood_in_for_it() {
+    let fx = fixture().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("Media(id"))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .mount(&fx.mock)
+        .await;
+    anilist_has_running(&fx.mock, 41042, "Stand In").await;
+    mal_has(&fx.mock, 51042, "Stand In", None).await;
+    let row = just_added(&fx, 41042, Some(51042), "Stand In").await;
+
+    library_add::start_hydration_with_waits_for_tests(&fx.state, &row, &[SOON])
+        .await
+        .expect("the metadata task");
+    let cached = async || {
+        ryokan::models::metadata_cache::get_by_series_id(&fx.db, row.id)
+            .await
+            .unwrap()
+            .expect("a cached detail")
+            .detail
+            .id
+    };
+    assert_eq!(cached().await, -51042, "MAL's");
+    assert!(!start_is_known(&fx.db, row.id).await);
+    for _ in 0..100 {
+        if start_is_known(&fx.db, row.id).await {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(start_is_known(&fx.db, row.id).await);
+    assert_eq!(cached().await, 41042, "AniList's");
+}
+
+/// The series is removed before the next try: nothing is fetched for it.
+#[tokio::test]
+async fn a_removed_series_is_not_fetched_again() {
+    const WAITS: &[std::time::Duration] = &[std::time::Duration::from_secs(1), SOON];
+    let fx = fixture().await;
+    let row = just_added(&fx, 41043, None, "Removed Again").await;
+    let task = library_add::start_hydration_with_waits_for_tests(&fx.state, &row, WAITS);
+    while asked_for(&fx.mock, 41043).await == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    series::remove(&fx.db, row.id).await.unwrap();
+    task.await.expect("the metadata task");
+    assert_eq!(asked_for(&fx.mock, 41043).await, 1);
+}
+
 #[tokio::test]
 async fn adding_by_anilist_id_writes_the_series_from_anilists_data() {
     let fx = fixture().await;

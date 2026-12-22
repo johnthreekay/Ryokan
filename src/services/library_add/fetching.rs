@@ -12,6 +12,11 @@
 //! ([`HeldGrab`]). They are read when the fetch ends and before the series is
 //! let go, so the import and the search that follows an add find the grab as
 //! one made later would stand.
+//!
+//! A fetch that failed ends the wait for a person's pick and for the import.
+//! Automatic grabs stay off the series until a later try
+//! ([`super::RETRY_WAITS`]) or half an hour has passed
+//! ([`takes_no_release_yet`]).
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -69,7 +74,7 @@ static FETCHES: LazyLock<Mutex<HashMap<(usize, i64), Fetch>>> = LazyLock::new(De
 /// How long a series is held back for its fetch. One that takes longer is
 /// taken for a fetch that never ends, or nothing would be grabbed or
 /// imported for the series again.
-const FETCH_LIMIT: Duration = Duration::from_secs(30 * 60);
+pub(super) const FETCH_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// How long a person's pick waits for the metadata. A long franchise takes
 /// about half a minute.
@@ -159,6 +164,17 @@ pub(crate) fn awaiting_metadata(db: &SqlitePool) -> Vec<i64> {
         .collect()
 }
 
+/// Every series no automatic grab is made for yet: the ones
+/// [`awaits_metadata`] is true of, and the ones added less than
+/// [`FETCH_LIMIT`] ago whose fetch has failed so far. Not longer, or an
+/// outage of the providers would cost a series its weekly episode.
+pub(crate) async fn takes_no_release_yet(db: &SqlitePool) -> Vec<i64> {
+    let mut series = awaiting_metadata(db);
+    let failed = series::added_without_metadata(db, FETCH_LIMIT.as_secs()).await;
+    series.extend(failed.unwrap_or_default());
+    series
+}
+
 /// Wait until the metadata of `series` is in, for [`PICK_WAIT`] at most.
 /// [`awaits_metadata`] says afterwards whether it is.
 pub(crate) async fn wait_for_metadata(db: &SqlitePool, series: &[i64]) {
@@ -183,14 +199,27 @@ pub(crate) async fn wait_for_metadata(db: &SqlitePool, series: &[i64]) {
     let _ = tokio::time::timeout(patience, all).await;
 }
 
-/// Whether a fetch before this one got to its end: the series' relations and
-/// what came before it are stored, and there is nothing to wait for.
-pub(super) async fn has_its_metadata(db: &SqlitePool, series_id: i64) -> bool {
-    let numbered = series::absolute_offset_if_known(db, series_id).await;
-    numbered.is_ok_and(|offset| offset.is_some())
-        && metadata_cache::get_by_series_id(db, series_id)
-            .await
-            .is_ok_and(|cached| cached.is_some())
+/// How much of a series' metadata is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Known {
+    /// None of it: no provider has answered for the series yet.
+    Nothing,
+    /// Not what came before it. MAL stood in for AniList, or another season
+    /// could not be read.
+    Part,
+    /// Its relations and where its numbering starts.
+    All,
+}
+
+pub(super) async fn what_is_known(db: &SqlitePool, series_id: i64) -> Known {
+    let cached = metadata_cache::get_by_series_id(db, series_id).await;
+    if !cached.is_ok_and(|cached| cached.is_some()) {
+        return Known::Nothing;
+    }
+    match series::absolute_offset_if_known(db, series_id).await {
+        Ok(Some(_)) => Known::All,
+        _ => Known::Part,
+    }
 }
 
 /// Give the grab its episodes once the series' metadata is in: when the fetch
@@ -310,6 +339,39 @@ mod tests {
 
         drop(begin_fetch(&db, 4));
         assert!(!awaits_metadata(&db, 4), "a fetch that broke off");
+    }
+
+    /// After a failed fetch only automatic grabs stay off the series, until
+    /// something is known of it or half an hour has passed.
+    #[tokio::test]
+    async fn a_failed_fetch_keeps_automatic_grabs_off_for_a_while() {
+        let db = in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        assert!(takes_no_release_yet(&db).await.is_empty(), "never fetched");
+
+        series::set_hydration_pending(&db, id, true).await.unwrap();
+        drop(begin_fetch(&db, id));
+        assert_eq!(takes_no_release_yet(&db).await, [id]);
+        assert!(!awaits_metadata(&db, id));
+
+        let added = async |ago: &str| {
+            sqlx::query("UPDATE series SET added_at = datetime('now', ?)")
+                .bind(ago)
+                .execute(&db)
+                .await
+                .unwrap();
+        };
+        added("-29 minutes").await;
+        assert_eq!(takes_no_release_yet(&db).await, [id]);
+        added("-31 minutes").await;
+        assert!(takes_no_release_yet(&db).await.is_empty());
+
+        added("-1 minutes").await;
+        let detail = crate::test_support::finished_detail(305, "Pack Series", "", 12);
+        metadata_cache::upsert(&db, id, 305, None, &detail)
+            .await
+            .unwrap();
+        assert!(takes_no_release_yet(&db).await.is_empty());
     }
 
     const PACK: &str = "[Group] Pack Series 01-12 [1080p]";

@@ -2057,7 +2057,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         });
     }
 
-    let being_added = library_add::awaiting_metadata(&state.db);
+    let being_added = library_add::takes_no_release_yet(&state.db).await;
     let tracked = series::get_all(&state.db)
         .await
         .map_err(|e| e.to_string())?;
@@ -3095,7 +3095,7 @@ struct Accepted {
 }
 
 impl<'a> Gates<'a> {
-    /// `being_added` is what [`library_add::awaiting_metadata`] said before
+    /// `being_added` is what [`library_add::takes_no_release_yet`] said before
     /// `tracked` was read: a fetch can end in between.
     async fn load(
         state: &'a AppState,
@@ -3105,7 +3105,7 @@ impl<'a> Gates<'a> {
     ) -> Gates<'a> {
         let being_added = being_added
             .into_iter()
-            .chain(library_add::awaiting_metadata(&state.db))
+            .chain(library_add::takes_no_release_yet(&state.db).await)
             .collect();
         // The client the queue is read from: the built-in Nyaa's (the
         // torrent default unless the Nyaa card names another). Every
@@ -3592,7 +3592,7 @@ pub async fn judge_push(
     if auto_search::names_a_non_video_file(title) {
         return Err(NOT_A_VIDEO.to_string());
     }
-    let being_added = library_add::awaiting_metadata(&state.db);
+    let being_added = library_add::takes_no_release_yet(&state.db).await;
     let tracked = series::get_all(&state.db)
         .await
         .map_err(|e| e.to_string())?;

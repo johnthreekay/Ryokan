@@ -257,12 +257,14 @@ pub(super) fn cooldown_from_headers(
 }
 
 pub fn anilist_cooldown_active() -> bool {
-    if let Ok(guard) = ANILIST_COOLDOWN_UNTIL.lock()
-        && let Some(until) = *guard
-    {
-        return Instant::now() < until;
-    }
-    false
+    anilist_cooldown_left().is_some()
+}
+
+/// How long the cooldown still lasts. `None` when there is none.
+pub fn anilist_cooldown_left() -> Option<Duration> {
+    let until = (*ANILIST_COOLDOWN_UNTIL.lock().ok()?)?;
+    let left = until.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then_some(left)
 }
 
 /// Whether an AniList error means throttled: the caller defers and retries

@@ -3549,6 +3549,127 @@ async fn a_series_just_added_takes_nothing_until_its_metadata_is_in() {
     );
 }
 
+/// AniList's `Media` node of `entry`, related to `other`.
+fn anilist_node(entry: &Entry, other: &Entry, kind: &str) -> serde_json::Value {
+    let titles = |entry: &Entry| serde_json::json!({ "romaji": entry.romaji, "english": entry.english, "native": null });
+    serde_json::json!({
+        "id": entry.id,
+        "idMal": null,
+        "title": titles(entry),
+        "synonyms": [],
+        "coverImage": { "large": null, "extraLarge": null },
+        "bannerImage": null,
+        "format": "TV",
+        "status": "FINISHED",
+        "episodes": entry.episodes,
+        "duration": 24,
+        "season": null,
+        "seasonYear": entry.year,
+        "endDate": { "year": entry.year },
+        "description": "",
+        "genres": [],
+        "averageScore": 80,
+        "nextAiringEpisode": null,
+        "relations": { "edges": [{
+            "relationType": kind,
+            "node": {
+                "id": other.id,
+                "idMal": null,
+                "title": titles(other),
+                "format": "TV",
+                "status": "FINISHED",
+                "episodes": other.episodes,
+                "coverImage": { "large": null },
+                "type": "ANIME",
+                "seasonYear": other.year
+            }
+        }] }
+    })
+}
+
+/// Part 2 is added while no provider answers. A sync before the next try
+/// takes neither batch. The next try brings its relations, with no refresh
+/// of the library, and the sync after it takes Part 2's.
+#[tokio::test]
+async fn a_failed_first_fetch_is_made_again_before_a_release_is_taken() {
+    use wiremock::matchers::body_string_contains;
+    const WAITS: &[std::time::Duration] = &[std::time::Duration::from_secs(8)];
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    no_live_providers();
+    let rig = Rig::new().await;
+    ryokan::services::anilist::reset_state_for_tests();
+    // SAFETY: test-only. It ends at a dead address, as it began.
+    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", rig.mock.uri()) };
+    let id = just_added(&rig, &SLIME_2_PART_2).await;
+    rig.serve(&[
+        item(SLIME_2_BATCH, &hash(0xe8)),
+        item(SLIME_2_PART_2_BATCH, &hash(0xe9)),
+    ])
+    .await;
+    let row = ryokan::models::series::get_by_id(&rig.db, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let hydrated = ryokan::services::library_add::start_hydration_with_waits_for_tests(
+        &rig.state, &row, WAITS,
+    );
+    let failed = async || {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM logs WHERE message LIKE 'Failed to hydrate local metadata%'",
+        )
+        .fetch_one(&rig.db)
+        .await
+        .unwrap()
+            > 0
+    };
+    while !failed().await {
+        assert!(!hydrated.is_finished());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert!(!hydrated.is_finished(), "the sync outlasted the wait");
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+
+    for (entry, node) in [
+        (&SLIME_2, anilist_node(&SLIME_2, &SLIME_2_PART_2, "SEQUEL")),
+        (
+            &SLIME_2_PART_2,
+            anilist_node(&SLIME_2_PART_2, &SLIME_2, "PREQUEL"),
+        ),
+    ] {
+        for (selector, data) in [
+            (
+                format!("\"id\":{}", entry.id),
+                serde_json::json!({ "Media": node }),
+            ),
+            (
+                format!("\"ids\":[{}", entry.id),
+                serde_json::json!({ "Page": { "media": [node] } }),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(body_string_contains(selector))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": data })),
+                )
+                .mount(&rig.mock)
+                .await;
+        }
+    }
+    hydrated.await.expect("the metadata task");
+    // SAFETY: as above.
+    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xe9)],
+        "{:#?}",
+        rig.decisions().await
+    );
+}
+
 /// A fetch that failed ends the wait, or nothing would be grabbed for the
 /// series before the next metadata refresh.
 #[tokio::test]

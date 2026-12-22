@@ -18,8 +18,8 @@ use rate_limit::{
     set_cooldown_until_now_plus, throttle_before_anilist_request,
 };
 pub use rate_limit::{
-    anilist_cooldown_active, is_rate_limit_error, note_external_anilist_response,
-    recent_al_request_count_60s,
+    anilist_cooldown_active, anilist_cooldown_left, is_rate_limit_error,
+    note_external_anilist_response, recent_al_request_count_60s,
 };
 
 const ANILIST_API_DEFAULT: &str = "https://graphql.anilist.co";

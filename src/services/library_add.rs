@@ -11,13 +11,16 @@
 //! episodes' monitor rows, settles the guessed ones, and for Future
 //! Seasons runs the sequel check on the relations it cached. Until it is
 //! done the row says so (`series.hydration_pending`), and the next start
-//! picks up what a stop cut short ([`resume_hydration`]).
+//! picks up what a stop cut short ([`resume_hydration`]). A fetch no
+//! provider answered is made again after a while ([`RETRY_WAITS`]).
 //!
 //! Until the metadata is in, the series takes no release ([`fetching`]).
 
 mod fetching;
 
-use tokio::sync::watch;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Mutex, watch};
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -31,10 +34,28 @@ use crate::services::{
 pub use fetching::Fetching;
 #[cfg(feature = "test-support")]
 pub use fetching::begin_fetch_for_tests;
+use fetching::{FETCH_LIMIT, Known, what_is_known};
 pub(crate) use fetching::{
     HeldGrab, awaiting_metadata, awaits_metadata, begin_fetch, read_episodes_when_known,
-    wait_for_metadata,
+    takes_no_release_yet, wait_for_metadata,
 };
+
+/// How long after a failed metadata fetch of an add the next one is made. An
+/// AniList throttle is over by the first, and the last ones are for an
+/// outage. After them comes the 12-hour refresh.
+const RETRY_WAITS: [Duration; 7] = [
+    minutes(2),
+    minutes(5),
+    minutes(10),
+    minutes(10),
+    minutes(30),
+    minutes(60),
+    minutes(120),
+];
+
+const fn minutes(n: u64) -> Duration {
+    Duration::from_secs(n * 60)
+}
 
 /// The row [`upsert_row`] wrote.
 pub struct Added {
@@ -447,12 +468,25 @@ pub fn start_hydration(state: &AppState, tracked: &series::Series) {
 /// The same, handing back the metadata task: it ends once the series'
 /// metadata is cached and its monitor rows written from it, which is
 /// what a caller that wants to search the monitored episodes has to
-/// wait for (the Add New handler).
+/// wait for (the Add New handler). With no provider answering, it ends
+/// after about [`FETCH_LIMIT`].
 pub fn start_hydration_tracked(
     state: &AppState,
     tracked: &series::Series,
 ) -> tokio::task::JoinHandle<()> {
     Hydration::start(state, std::slice::from_ref(tracked)).of(state, tracked)
+}
+
+/// Test-only: [`start_hydration_tracked`] with `waits` for [`RETRY_WAITS`].
+#[cfg(feature = "test-support")]
+pub fn start_hydration_with_waits_for_tests(
+    state: &AppState,
+    tracked: &series::Series,
+    waits: &'static [Duration],
+) -> tokio::task::JoinHandle<()> {
+    let mut hydration = Hydration::start(state, std::slice::from_ref(tracked));
+    hydration.waits = waits;
+    hydration.of(state, tracked)
 }
 
 /// [`start_hydration_tracked`] for every series one request added (a
@@ -509,7 +543,8 @@ struct Hydration {
     /// True once their air dates are stamped, or could not be.
     airings: watch::Receiver<bool>,
     /// Held by the series whose metadata is being fetched.
-    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+    turn: std::sync::Arc<Mutex<()>>,
+    waits: &'static [Duration],
 }
 
 impl Hydration {
@@ -538,7 +573,8 @@ impl Hydration {
         });
         Self {
             airings,
-            turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            turn: std::sync::Arc::new(Mutex::new(())),
+            waits: &RETRY_WAITS,
         }
     }
 
@@ -546,35 +582,87 @@ impl Hydration {
     fn of(&self, state: &AppState, tracked: &series::Series) -> tokio::task::JoinHandle<()> {
         let (hydrated, metadata_in) = tokio::sync::oneshot::channel();
         start_classify_scan(state, tracked, metadata_in);
-        let hydration = hydrate_metadata(
-            state.clone(),
-            tracked.clone(),
-            self.airings.clone(),
-            self.turn.clone(),
-            // Now, not in the task: the add's answer is a grab's cue.
-            begin_fetch(&state.db, tracked.id),
-        );
+        let state = state.clone();
+        let tracked = tracked.clone();
+        let airings = self.airings.clone();
+        let turn = self.turn.clone();
+        let mut waits = self.waits;
+        // Now, not in the task: the add's answer is a grab's cue.
+        let fetching = begin_fetch(&state.db, tracked.id);
+        let held_until = Instant::now() + FETCH_LIMIT;
         tokio::spawn(async move {
-            hydration.await;
+            let id = tracked.id;
+            let mut known =
+                hydrate_metadata(&state, &tracked, airings.clone(), &turn, fetching).await;
+            // What follows an add (its search) waits for as long as the
+            // series is held back.
+            while known == Known::Nothing
+                && let [wait, later @ ..] = waits
+                && Instant::now() + *wait < held_until
+            {
+                waits = later;
+                known = try_again(&state, id, *wait, airings.clone()).await;
+            }
             let _ = hydrated.send(());
+            if known != Known::All {
+                tokio::spawn(async move {
+                    for wait in waits {
+                        if try_again(&state, id, *wait, airings.clone()).await == Known::All {
+                            break;
+                        }
+                    }
+                });
+            }
         })
     }
 }
 
-/// One series' metadata fetch and what follows it. `turn` is held for
-/// the fetch, so the series of one request go one at a time, and `fetching`
-/// until what the fetch says is stored. A series that was here before, with
-/// its metadata, is let go at once.
+/// Fetch the metadata of an added series again, `wait` from now and not
+/// before AniList's cooldown is over. Answers what is known after it. A
+/// series that was removed meanwhile has nothing left to fetch.
+async fn try_again(
+    state: &AppState,
+    id: i64,
+    wait: Duration,
+    airings: watch::Receiver<bool>,
+) -> Known {
+    /// One at a time over all adds: when AniList still throttles, the first
+    /// finds out and the others make no request.
+    static TURN: Mutex<()> = Mutex::const_new(());
+
+    tokio::time::sleep(wait).await;
+    while let Some(left) = anilist::anilist_cooldown_left() {
+        tokio::time::sleep(left).await;
+    }
+    // Before `begin_fetch`: a series in line is not held back for it.
+    let _turn = TURN.lock().await;
+    let Ok(Some(row)) = series::get_by_id(&state.db, id).await else {
+        return Known::All;
+    };
+    // A refresh got it meanwhile, from the series page or the sweep.
+    if what_is_known(&state.db, id).await == Known::All {
+        settle_from_metadata(state, id, airings).await;
+        return Known::All;
+    }
+    let fetching = begin_fetch(&state.db, id);
+    hydrate_metadata(state, &row, airings, &Mutex::new(()), fetching).await
+}
+
+/// One series' metadata fetch and what follows it. Answers what is known of
+/// the series then. `turn` is held for the fetch, so the series of one
+/// request go one at a time, and `fetching` until what the fetch says is
+/// stored. A series that was here before, with its metadata, is let go at
+/// once.
 async fn hydrate_metadata(
-    state: AppState,
-    tracked: series::Series,
-    mut airings: watch::Receiver<bool>,
-    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+    state: &AppState,
+    tracked: &series::Series,
+    airings: watch::Receiver<bool>,
+    turn: &Mutex<()>,
     fetching: Fetching,
-) {
+) -> Known {
     let db = &state.db;
     let id = tracked.id;
-    let fetching = if fetching::has_its_metadata(db, id).await {
+    let fetching = if what_is_known(db, id).await == Known::All {
         fetching.done().await;
         None
     } else {
@@ -590,16 +678,21 @@ async fn hydrate_metadata(
         .unwrap_or(false);
     let fetched = {
         let _turn = turn.lock().await;
-        metadata_sync::refresh_series_metadata(db, &tracked, force_fallback).await
+        metadata_sync::refresh_series_metadata(db, tracked, force_fallback).await
     };
-    if fetched.is_err() {
+    let known = match what_is_known(db, id).await {
+        // The setting asks for MAL's data, so there is no more to come.
+        Known::Part if force_fallback => Known::All,
+        known => known,
+    };
+    if known == Known::Nothing {
         store_known_start(db, tracked.anilist_id, tracked.mal_id, id).await;
     }
     if let Some(fetching) = fetching {
         fetching.done().await;
     }
-    match fetched {
-        Ok(detail) => {
+    let failure = match fetched {
+        Ok(detail) if known != Known::Nothing => {
             logger::info(
                 db,
                 LogCategory::AniList,
@@ -610,43 +703,47 @@ async fn hydrate_metadata(
                 ),
             )
             .await;
-            // After the air dates, which say how far it has aired. Not
-            // waited for long: throttled, that can take minutes, and the
-            // cached detail's next episode is a bound of its own.
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                airings.wait_for(|done| *done),
-            )
-            .await;
-            // The request's rows were guessed from a search card with
-            // no count or air dates. Settle them now (`monitoring::settle`),
-            // not rebuild: a rebuild would undo an episode set by hand
-            // meanwhile. After a failed fetch, the next pass that finds
-            // the metadata cached does it.
-            if let Ok(Some(row)) = series::get_by_id(db, id).await {
-                let _ = monitoring::ensure_series_monitoring_rows(db, &row).await;
-            }
-            // The sequel check reads the relations just cached.
-            let mode = series::get_by_id(db, id)
-                .await
-                .ok()
-                .flatten()
-                .map(|row| row.monitor_mode_enum());
-            if mode == Some(MonitorMode::FutureSeasons) {
-                future_seasons::check_series(&state, id).await;
-            }
-            let _ = series::set_hydration_pending(db, id, false).await;
+            settle_from_metadata(state, id, airings).await;
+            return known;
         }
-        Err(err) => {
-            logger::warn(
-                db,
-                LogCategory::AniList,
-                &format!("Failed to hydrate local metadata for {}", tracked.title),
-                &err,
-            )
-            .await;
-        }
+        Ok(_) => "No provider answered with the series' own entry".to_string(),
+        Err(err) => err,
+    };
+    logger::warn(
+        db,
+        LogCategory::AniList,
+        &format!("Failed to hydrate local metadata for {}", tracked.title),
+        &failure,
+    )
+    .await;
+    known
+}
+
+/// What waited for the series' metadata, now that it is cached.
+async fn settle_from_metadata(state: &AppState, id: i64, mut airings: watch::Receiver<bool>) {
+    let db = &state.db;
+    // After the air dates, which say how far it has aired. Not
+    // waited for long: throttled, that can take minutes, and the
+    // cached detail's next episode is a bound of its own.
+    let _ = tokio::time::timeout(Duration::from_secs(30), airings.wait_for(|done| *done)).await;
+    // The request's rows were guessed from a search card with
+    // no count or air dates. Settle them now (`monitoring::settle`),
+    // not rebuild: a rebuild would undo an episode set by hand
+    // meanwhile. After a failed fetch, the next pass that finds
+    // the metadata cached does it.
+    if let Ok(Some(row)) = series::get_by_id(db, id).await {
+        let _ = monitoring::ensure_series_monitoring_rows(db, &row).await;
     }
+    // The sequel check reads the relations just cached.
+    let mode = series::get_by_id(db, id)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.monitor_mode_enum());
+    if mode == Some(MonitorMode::FutureSeasons) {
+        future_seasons::check_series(state, id).await;
+    }
+    let _ = series::set_hydration_pending(db, id, false).await;
 }
 
 /// Store what the rules and the TVDB mappings alone say of where a row just

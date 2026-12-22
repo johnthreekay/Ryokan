@@ -225,6 +225,18 @@ pub async fn with_hydration_pending(db: &SqlitePool) -> Result<Vec<Series>, sqlx
     Ok(rows)
 }
 
+/// The series added in the last `secs` seconds whose metadata has been asked
+/// for ([`set_hydration_pending`]) and is not cached.
+pub async fn added_without_metadata(db: &SqlitePool, secs: u64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM series WHERE hydration_pending != 0 AND added_at > datetime('now', ?) \
+         AND id NOT IN (SELECT series_id FROM series_metadata_cache)",
+    )
+    .bind(format!("-{secs} seconds"))
+    .fetch_all(db)
+    .await
+}
+
 /// Every series id in the order the upgrade search walks them, with
 /// its `upgrade_checked_at`: never checked first, then the one checked
 /// longest ago. A pass the time limit cuts short is followed by one
