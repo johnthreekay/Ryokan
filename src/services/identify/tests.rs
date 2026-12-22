@@ -562,6 +562,178 @@ fn a_specials_title_is_told_by_a_word_written_apart() {
     assert_eq!(of(3), Some(SpecialOf::Another));
 }
 
+/// How often a name has a word, and the film's number, tell two films apart
+/// whose words are the same. AniList's entries.
+#[test]
+fn a_file_is_not_the_films_that_only_a_count_tells_from_its_own() {
+    let mut bocchi = graph(
+        &[
+            tv(1, "Bocchi the Rock!", "BOCCHI THE ROCK!", 12, 2022),
+            movie(2, "Bocchi the Rock! Re:", 2024),
+            movie(3, "Bocchi the Rock! Re:Re:", 2024),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    bocchi.nodes[1].title_native = "ぼっち・ざ・ろっく！Re:".to_string();
+    bocchi.nodes[2].title_native = "ぼっち・ざ・ろっく！ Re:Re:".to_string();
+    let gundam = graph(
+        &[
+            tv(1, "Kidou Senshi Gundam", "Mobile Suit Gundam", 43, 1979),
+            Node {
+                english: "Mobile Suit Gundam I",
+                ..movie(2, "Kidou Senshi Gundam I", 1981)
+            },
+            Node {
+                english: "Mobile Suit Gundam II: Soldiers of Sorrow",
+                ..movie(3, "Kidou Senshi Gundam II: Ai Senshi-hen", 1981)
+            },
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    let mut castle = graph(
+        &[
+            movie(
+                2,
+                "Kimetsu no Yaiba: Mugenjou-hen Movie 1 - Akaza Sairai",
+                2025,
+            ),
+            movie(3, "Kimetsu no Yaiba: Mugenjou-hen Part 2", 2027),
+        ],
+        &[(3, 2)],
+    );
+    castle.nodes[0].title_english = "Demon Slayer: Kimetsu no Yaiba Infinity Castle".to_string();
+    castle.nodes[1].title_english =
+        "Demon Slayer: Kimetsu no Yaiba Infinity Castle Part 2".to_string();
+    // `sakura` once more than the show has it, and `card` in one word.
+    let sakura = graph(
+        &[
+            tv(1, "Cardcaptor Sakura", "Card Captor Sakura", 70, 1998),
+            movie(
+                2,
+                "Cardcaptor Sakura: Clear Card-hen - Prologue Sakura to Futatsu no Kuma",
+                2017,
+            ),
+        ],
+        &[(2, 1)],
+    );
+    let patema = graph(
+        &[Node {
+            english: "Patema Inverted",
+            ..movie(2, "Sakasama no Patema", 2013)
+        }],
+        &[],
+    );
+    let films_named = |graph: &FranchiseGraph, name: &str| -> Vec<i64> {
+        let parsed = crate::services::release_title::parse(name);
+        let is_named = |id: &i64| names_only_the_target(&graph.build(*id, &[]).unwrap(), &parsed);
+        [2, 3]
+            .into_iter()
+            .filter(|id| graph.nodes.iter().any(|n| n.id == *id))
+            .filter(is_named)
+            .collect()
+    };
+    for (graph, name, films) in [
+        (&bocchi, "Bocchi the Rock! Re (2024).mkv", &[2][..]),
+        (&bocchi, "Bocchi the Rock! Re Re (2024).mkv", &[3]),
+        (&bocchi, "ぼっち・ざ・ろっく！Re: [1080p].mkv", &[2]),
+        (&bocchi, "ぼっち・ざ・ろっく！ Re:Re: [1080p].mkv", &[3]),
+        (&gundam, "Mobile Suit Gundam Movie II.mkv", &[]),
+        (&gundam, "Mobile Suit Gundam III.mkv", &[]),
+        (
+            &gundam,
+            "[DBD-Raws][Mobile Suit Gundam The Movie I][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            &[2],
+        ),
+        (
+            &gundam,
+            "[DBD-Raws][Mobile Suit Gundam The Movie II Soldiers of Sorrow][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            &[3],
+        ),
+        (
+            &castle,
+            "Demon Slayer Kimetsu no Yaiba Infinity Castle.mkv",
+            &[2],
+        ),
+        (
+            &castle,
+            "Demon Slayer Kimetsu no Yaiba Infinity Castle Part 2.mkv",
+            &[3],
+        ),
+        (
+            &sakura,
+            "Cardcaptor Sakura Clear Card-hen - Prologue Sakura to Futatsu no Kuma.mkv",
+            &[2],
+        ),
+        (
+            &patema,
+            "[Underwater] Patema Inverted - Sakasama no Patema (BD 720p) [6CB69C7A].mkv",
+            &[2],
+        ),
+        (&patema, "Patema Inverted Patema.mkv", &[]),
+    ] {
+        assert_eq!(films_named(graph, name), films, "{name}");
+    }
+}
+
+/// A second film that its titles count in a word is the one releases number
+/// 2, and 1 is the first film's. AniList's entries, but for the last two.
+#[test]
+fn a_film_called_the_second_half_is_the_one_numbered_two() {
+    let pair = |first: &'static str, second: &'static str, native: &str| {
+        let mut pair = graph(&[movie(2, first, 2021), movie(3, second, 2022)], &[(3, 2)]);
+        pair.nodes[1].title_native = native.to_string();
+        pair
+    };
+    let free = pair(
+        "Free!: the Final Stroke - Zenpen",
+        "Free!: the Final Stroke - Kouhen",
+        "劇場版 Free!–the Final Stroke– 後編",
+    );
+    let dededede = pair(
+        "Dead Dead Demon's Dededededestruction Zenshou",
+        "Dead Dead Demon's Dededededestruction Koushou",
+        "デッドデッドデーモンズデデデデデストラクション　後章",
+    );
+    // Only the native title says it.
+    let camelot = pair(
+        "Fate/Grand Order: Shinsei Entaku Ryouiki Camelot - Wandering; Agateram",
+        "Fate/Grand Order: Shinsei Entaku Ryouiki Camelot - Paladin; Agateram",
+        "劇場版Fate/Grand Order -神聖円卓領域キャメロット- 後編Paladin; Agateram",
+    );
+    // Three parts, and a middle part that is another film's.
+    let mut three = pair("Tin Lantern: Zenpen", "Tin Lantern: Kouhen", "");
+    let mut other = pair("Glass Orchard: Zenpen", "Glass Orchard: Kouhen", "");
+    let middle = movie(4, "Tin Lantern: Chuuhen", 2022);
+    for graph_ in [&mut three, &mut other] {
+        let with_middle = graph(&[movie(4, middle.romaji, middle.year)], &[(4, 2)]);
+        graph_.nodes.extend(with_middle.nodes);
+        graph_.edges.extend(with_middle.edges);
+    }
+    let taken = |graph: &FranchiseGraph, target: i64, name: &str| -> Vec<i32> {
+        let franchise = graph.build(target, &[]).unwrap();
+        (1..=3)
+            .filter(|number| {
+                let file = format!("{name} Part {number} (2022).mkv");
+                let parsed = crate::services::release_title::parse(&file);
+                !has_another_films_number(&franchise, &parsed)
+            })
+            .collect()
+    };
+    for (graph, name, target, own) in [
+        (&free, "Free! The Final Stroke", 2, 1),
+        (&free, "Free! The Final Stroke", 3, 2),
+        (&dededede, "Dead Dead Demon's Dededede Destruction", 2, 1),
+        (&dededede, "Dead Dead Demon's Dededede Destruction", 3, 2),
+        (&camelot, "Fate Grand Order Camelot", 3, 2),
+        (&three, "Tin Lantern", 2, 1),
+        (&three, "Tin Lantern", 4, 2),
+        (&three, "Tin Lantern", 3, 3),
+        (&other, "Glass Orchard", 3, 2),
+    ] {
+        assert_eq!(taken(graph, target, name), [own], "{name}: {target}");
+    }
+}
+
 #[test]
 fn a_pack_across_seasons_spans() {
     let mut aot = graph(

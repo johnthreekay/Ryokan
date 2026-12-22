@@ -544,13 +544,7 @@ impl FranchiseGraph {
         let apart = reading::written_apart(&entries);
         if !apart.is_empty() {
             for form in entries.iter_mut().flat_map(|e| e.names.all_mut()) {
-                let words: Vec<String> = reading::split(&apart, &form.latin);
-                form.latin.clear();
-                for word in words {
-                    if !form.latin.contains(&word) {
-                        form.latin.push(word);
-                    }
-                }
+                form.respell(|said| reading::split(&apart, said));
             }
         }
         Some(Franchise {

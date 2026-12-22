@@ -147,7 +147,7 @@ pub(super) fn fractions(name: &str) -> impl Iterator<Item = &str> {
 
 /// Whether the name has the number as a word (`Digimon Adventure 02`), not
 /// as a season marker.
-fn holds(form: &NameForm, number: i32) -> bool {
+pub(super) fn holds(form: &NameForm, number: i32) -> bool {
     form.latin.iter().any(|word| word.parse() == Ok(number))
 }
 

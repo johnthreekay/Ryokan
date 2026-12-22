@@ -528,7 +528,17 @@ async fn outgrows(
     let own_film_ticked = own_films.iter().any(|index| is_ticked(*index));
     let own_film_left_out = !own_films.is_empty() && !own_film_ticked;
     let by_number = own_film_left_out || videos.iter().any(|(_, span)| goes_past(span, None));
-    if !by_number && videos.iter().all(|(index, _)| is_ticked(*index)) {
+    // `Part 1` too: the second film's titles may count it in a word
+    // (`Kouhen`), which only `identify` reads.
+    let may_be_another_film = |index: usize| {
+        identify::film_number(&release_title::parse(&files[index]))
+            .is_some_and(|number| !own_numbers.contains(&number))
+    };
+    if !by_number
+        && videos
+            .iter()
+            .all(|(index, _)| is_ticked(*index) && !may_be_another_film(*index))
+    {
         return false;
     }
 
@@ -559,6 +569,11 @@ async fn outgrows(
     else {
         return true;
     };
+    // `Movie II` has no number the readers of episodes see.
+    let is_another_film = |(index, span): &(usize, Option<media::EpisodeSpan>)| {
+        span.is_none() && read.others.contains(index)
+    };
+    let by_number = by_number || videos.iter().any(is_another_film);
     if read.entry.is_some() || !by_number && !read.left_out {
         return false;
     }
@@ -589,10 +604,11 @@ async fn outgrows(
             .into_iter()
             .flat_map(|sibling| sibling.file_indices)
             .collect();
-        let is_anothers = |(index, span): &(usize, Option<media::EpisodeSpan>)| {
+        let is_anothers = |video: &(usize, Option<media::EpisodeSpan>)| {
+            let (index, span) = video;
             !names[*index].is_empty()
                 && !routed.contains(index)
-                && (film_left_out || goes_past(span, pinned_offset))
+                && (film_left_out || goes_past(span, pinned_offset) || is_another_film(video))
         };
         if videos.iter().any(is_anothers) {
             return true;

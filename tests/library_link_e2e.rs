@@ -2546,7 +2546,7 @@ impl Library {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     walk(&path, found);
-                } else if path.extension().is_some_and(|e| e == "mkv") {
+                } else if path.extension().is_some_and(|e| e == "mkv" || e == "mp4") {
                     found.push(path);
                 }
             }
@@ -2999,6 +2999,141 @@ async fn a_films_place_beside_a_number_of_the_shows_name_is_read() {
 #[tokio::test]
 async fn a_film_named_with_its_title_goes_to_its_own_entry() {
     pick_persona_films(1, true, true, &[(&[1], &[(1, 1)]), (&[3], &[(3, 3)])]).await;
+}
+
+/// Two films whose names differ by how often they have a word.
+const BOCCHI_RE: [(i64, &str, &str); 2] = [
+    (
+        165253,
+        "Bocchi the Rock! Re:",
+        "BOCCHI THE ROCK! Recap Part 1",
+    ),
+    (
+        171099,
+        "Bocchi the Rock! Re:Re:",
+        "BOCCHI THE ROCK! Recap Part 2",
+    ),
+];
+
+/// The files are a real pack's (the AnimeTosho corpus, 562978).
+async fn pick_bocchi_films(hit: usize, in_library: bool, picks: &[Pick<'_>]) {
+    let entries = BOCCHI_RE.map(|(_, _, english)| english.to_string());
+    let files = [
+        "Bocchi the Rock! Re (2024).mkv",
+        "Bocchi the Rock! Re Re (2024).mkv",
+    ]
+    .map(|name| (name.to_string(), 1_000));
+    let title = match hit {
+        1 => "[Group] Bocchi the Rock! Re [Movie 1-2] [BD 1080p]",
+        _ => "[Group] Bocchi the Rock! Re Re [Movie 1-2] [BD 1080p]",
+    };
+    let hit = film_of(&BOCCHI_RE, hit);
+    pick_films(hit, title, &entries, &files, in_library, picks).await;
+}
+
+#[tokio::test]
+async fn a_film_that_says_a_word_twice_does_not_replace_the_one_that_says_it_once() {
+    let picks: [Pick; 3] = [(&[1], &[(1, 1)]), (&[2], &[]), (&[1, 2], &[(1, 1)])];
+    pick_bocchi_films(1, true, &picks).await;
+}
+
+#[tokio::test]
+async fn a_film_that_says_a_word_once_is_not_added_as_the_one_that_says_it_twice() {
+    pick_bocchi_films(2, false, &[(&[2], &[(2, 2)]), (&[1], &[])]).await;
+}
+
+const GUNDAM: [(i64, &str, &str); 3] = [
+    (1090, "Kidou Senshi Gundam I", "Mobile Suit Gundam I"),
+    (
+        1091,
+        "Kidou Senshi Gundam II: Ai Senshi-hen",
+        "Mobile Suit Gundam II: Soldiers of Sorrow",
+    ),
+    (
+        1092,
+        "Kidou Senshi Gundam III: Meguriai Sora-hen",
+        "Mobile Suit Gundam III: Encounters in Space",
+    ),
+];
+
+/// Picks films for the first of the run, whose titles have Roman numerals.
+async fn pick_gundam_films(title: &str, files: &[&str], in_library: bool, picks: &[Pick<'_>]) {
+    let entries = GUNDAM.map(|(_, _, english)| english.to_string());
+    let files: Vec<_> = files.iter().map(|name| (name.to_string(), 1_000)).collect();
+    let hit = film_of(&GUNDAM, 1);
+    pick_films(hit, title, &entries, &files, in_library, picks).await;
+}
+
+/// The files of a real pack (the AnimeTosho corpus, 582991). No title of the
+/// films has the year, so none of them is known by its name.
+#[tokio::test]
+async fn a_film_with_a_roman_numeral_does_not_replace_the_first() {
+    let files = [
+        "Mobile Suit Gundam 0079 Movie Ⅰ(720x480 H264 AAC).mp4",
+        "Mobile Suit Gundam 0079 Movie  II (720x480 H264 AAC).mp4",
+        "Mobile Suit Gundam 0079 Movie  III (720x480 H264 AAC).mp4",
+        "Mobile Suit Gundam_ Char's Counterattack.mkv",
+        "Trailer.mkv",
+    ];
+    let title = "Mobile Suit Gundam Film I-III dvdrip (jap audio eng sub)";
+    let picks: [Pick; 4] = [
+        (&[1], &[(1, 1)]),
+        (&[2], &[]),
+        (&[3], &[]),
+        (&[1, 2, 3, 4, 5], &[]),
+    ];
+    pick_gundam_films(title, &files, true, &picks).await;
+}
+
+#[tokio::test]
+async fn a_film_with_a_roman_numeral_is_not_added_as_the_first() {
+    let films = [
+        "[Group] Mobile Suit Gundam Movie I [BD 1080p].mkv",
+        "[Group] Mobile Suit Gundam Movie II [BD 1080p].mkv",
+    ];
+    let title = "[Group] Mobile Suit Gundam (Movie Pack) [BD 1080p]";
+    let picks: [Pick; 2] = [(&[1], &[(1, 1)]), (&[2], &[])];
+    pick_gundam_films(title, &films, false, &picks).await;
+}
+
+/// Two halves of a film, which AniList's titles count only in words.
+const FREE_FINAL_STROKE: [(i64, &str, &str); 2] = [
+    (
+        107203,
+        "Free!: the Final Stroke - Zenpen",
+        "Free! the Final Stroke: The First Volume",
+    ),
+    (
+        133124,
+        "Free!: the Final Stroke - Kouhen",
+        "Free! the Final Stroke: The Second Volume",
+    ),
+];
+
+/// Grabs the half that a release numbers `part`, matched to `hit`.
+async fn grab_free_film(hit: usize, part: usize, in_library: bool, lands: bool) {
+    let entries = FREE_FINAL_STROKE.map(|(_, _, english)| english.to_string());
+    let name = format!("[Group] Free! The Final Stroke - Part {part} [BD 1080p]");
+    let files = [(format!("{name}.mkv"), 1_000)];
+    let own: [(usize, usize); 1] = [(hit, 1)];
+    let lands: &[(usize, usize)] = if lands { &own } else { &[] };
+    let hit = film_of(&FREE_FINAL_STROKE, hit);
+    pick_films(hit, &name, &entries, &files, in_library, &[(&[1], lands)]).await;
+}
+
+#[tokio::test]
+async fn a_second_half_is_the_film_its_release_numbers_two() {
+    grab_free_film(2, 2, false, true).await;
+    grab_free_film(2, 2, true, true).await;
+    grab_free_film(1, 1, true, true).await;
+}
+
+#[tokio::test]
+async fn a_half_is_not_the_film_its_release_numbers_otherwise() {
+    for in_library in [false, true] {
+        grab_free_film(1, 2, in_library, false).await;
+        grab_free_film(2, 1, in_library, false).await;
+    }
 }
 
 /// With nothing known of the film but its name, an unticked file is no

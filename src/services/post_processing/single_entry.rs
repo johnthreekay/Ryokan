@@ -97,8 +97,9 @@ pub(crate) struct SingleEntryFiles {
     /// A file is named as the entry and none such is wanted: its own file is
     /// in the download, unticked.
     pub(crate) left_out: bool,
-    /// Numbered files that are not the entry's. The import adds the
-    /// unnumbered ones beside it (`film::complete`).
+    /// Numbered files that are not the entry's, and wanted ones that have
+    /// another film's number (`Movie II`). The import adds the unnumbered
+    /// ones beside it (`film::complete`).
     pub(crate) others: HashSet<usize>,
 }
 
@@ -318,6 +319,14 @@ pub(crate) fn read(
                 identify::ends_a_name_of_the_target(f, &title)
             })
     };
+    // No reader of episode numbers sees these, so alone they would pass for
+    // the film. Only what is wanted: the film's own file can be known by
+    // nothing but being the one ticked.
+    let other_films = videos.iter().filter(|v| {
+        v.wanted
+            && v.span.is_none()
+            && franchise.is_some_and(|f| identify::has_another_films_number(f, &v.parsed))
+    });
     let runs_of_a_series: HashSet<&(String, bool)> = videos
         .iter()
         .filter(|v| in_a_run(v) && is_a_series(v))
@@ -326,7 +335,11 @@ pub(crate) fn read(
     if runs_of_a_series.is_empty() {
         let a_season = ticked_alone.filter(|v| of_a_nameless_season(v));
         return SingleEntryFiles {
-            others: a_season.map(|v| v.idx).into_iter().collect(),
+            others: a_season
+                .into_iter()
+                .chain(other_films)
+                .map(|v| v.idx)
+                .collect(),
             ..Default::default()
         };
     }
@@ -353,6 +366,7 @@ pub(crate) fn read(
         .filter(|v| v.span.is_some())
         .map(|v| v.idx)
         .filter(|idx| Some(*idx) != the_only_one_left && Some(*idx) != the_only_one_ticked)
+        .chain(other_films.map(|v| v.idx))
         .collect();
     SingleEntryFiles {
         others,
@@ -697,6 +711,71 @@ mod tests {
         let names = with(season_one(), &[film_file, "Jujutsu Kaisen 0 [720p].mkv"]);
         let read = one_ticked(&names, 25, "Jujutsu Kaisen 0", &show);
         assert_eq!((read.entry, read.left_out), (Some(25), false));
+    }
+
+    /// The files of two real packs (the AnimeTosho corpus, 562978 and
+    /// 582991). Each film is read for with one file ticked.
+    #[test]
+    fn a_film_of_the_same_words_ticked_alone_is_not_the_film() {
+        let (re, re_re) = (165253, 171099);
+        let bocchi = [
+            (130003, "Bocchi the Rock!", "TV", 12),
+            (re, "Bocchi the Rock! Re:", "MOVIE", 1),
+            (re_re, "Bocchi the Rock! Re:Re:", "MOVIE", 1),
+        ];
+        let files = [
+            "Bocchi the Rock! Re (2024).mkv",
+            "Bocchi the Rock! Re Re (2024).mkv",
+        ]
+        .map(str::to_string);
+        for (film, title, own) in [
+            (re, "Bocchi the Rock! Re:", 0),
+            (re_re, "Bocchi the Rock! Re:Re:", 1),
+        ] {
+            let show = franchise(film, &bocchi);
+            let read = one_ticked(&files, own, title, &show);
+            assert_eq!((read.entry, read.left_out), (Some(own), false), "{title}");
+            let read = one_ticked(&files, 1 - own, title, &show);
+            assert_eq!((read.entry, read.left_out), (None, true), "{title}");
+        }
+
+        // No title of the films has the year, so their own numerals are all
+        // there is to go by.
+        let gundam = [
+            (80, "Mobile Suit Gundam", "TV", 43),
+            (1090, "Mobile Suit Gundam I", "MOVIE", 1),
+            (
+                1091,
+                "Mobile Suit Gundam II: Soldiers of Sorrow",
+                "MOVIE",
+                1,
+            ),
+            (
+                1092,
+                "Mobile Suit Gundam III: Encounters in Space",
+                "MOVIE",
+                1,
+            ),
+        ];
+        let files = [
+            "Mobile Suit Gundam 0079 Movie Ⅰ(720x480 H264 AAC).mp4",
+            "Mobile Suit Gundam 0079 Movie  II (720x480 H264 AAC).mp4",
+            "Mobile Suit Gundam 0079 Movie  III (720x480 H264 AAC).mp4",
+        ]
+        .map(str::to_string);
+        for (own, (film, title, ..)) in gundam[1..].iter().enumerate() {
+            let show = franchise(*film, &gundam);
+            for ticked in 1..files.len() {
+                let read = one_ticked(&files, ticked, title, &show);
+                let refused = if ticked == own { None } else { Some(ticked) };
+                assert_eq!(read.entry, None, "{title}: {ticked}");
+                assert_eq!(read.others, refused.into_iter().collect(), "{title}");
+            }
+        }
+        // What is left out is no reason to refuse the one ticked.
+        let show = franchise(1090, &gundam);
+        let read = one_ticked(&files, 0, "Mobile Suit Gundam I", &show);
+        assert_eq!(read, SingleEntryFiles::default());
     }
 
     /// Beside a series, one file that names neither can be the entry, as

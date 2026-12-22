@@ -584,3 +584,42 @@ async fn a_video_beside_the_one_numbered_episode_is_kept_unless_it_is_another_jo
         assert_eq!(!client.deleted().is_empty(), removed, "{protocol}");
     }
 }
+
+/// AniList counts the halves of a film in words, a release by number. The
+/// second film's own file lands, and neither lands as the other.
+#[tokio::test]
+async fn a_half_of_a_film_beside_its_extras_is_told_by_its_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let first = [
+        "Free!: the Final Stroke - Zenpen",
+        "Free! the Final Stroke: The First Volume",
+        "劇場版 Free!–the Final Stroke– 前編",
+    ];
+    let second = [
+        "Free!: the Final Stroke - Kouhen",
+        "Free! the Final Stroke: The Second Volume",
+        "劇場版 Free!–the Final Stroke– 後編",
+    ];
+    for (hash, names, part, lands) in [
+        ("halffirst1", first, 1, true),
+        ("halffirst2", first, 2, false),
+        ("halfsecond1", second, 1, false),
+        ("halfsecond2", second, 2, true),
+    ] {
+        let title = format!("Free! The Final Stroke Part {part} [BD 1080p]");
+        let film = format!("{title}.mkv");
+        let files = [film.as_str(), "Extras/Menu.mkv"];
+        let fx = film_grab(hash, &title, names, false, &files, &film).await;
+
+        post_processing::run_once(&fx.state).await;
+
+        let landed: &[&str] = if lands { &[FILM] } else { &[] };
+        assert_eq!(library_bodies(&fx), landed, "{hash}");
+        let state = if lands { "imported" } else { "pending" };
+        assert_eq!(
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            state,
+            "{hash}"
+        );
+    }
+}

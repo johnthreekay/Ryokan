@@ -40,10 +40,27 @@ const ORDINAL_WORDS: &[&str] = &[
     "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "final",
 ];
 
+/// A title's word for the second half of a film in two parts, or for the
+/// last part of three. Behind a kanji it is another word (`放課後編`, after
+/// school).
+static SECOND_HALF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:kouhen|koushou|second volume)\b|(?:^|[^\x{4E00}-\x{9FFF}])後[編篇章]")
+        .expect("SECOND_HALF compiles")
+});
+
+/// The same for the second part of three (not `空中編`, in the air).
+static MIDDLE_PART: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:chuuhen|chuushou)\b|(?:^|[^\x{4E00}-\x{9FFF}])中[編篇章]")
+        .expect("MIDDLE_PART compiles")
+});
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct NameForm {
     /// Distinctive Latin tokens (words and numbers), in order.
     pub latin: Vec<String>,
+    /// The ones of `latin` the name says again, once for each time: `re`
+    /// for `Re:Re:`.
+    pub repeated: Vec<String>,
     /// CJK runs, matched by containment.
     pub cjk: Vec<String>,
     /// A four-digit year the name carries (`Fruits Basket (2019)`).
@@ -116,11 +133,54 @@ impl NameForm {
             if lone_letter || is_generic_title_token(&t) || IDENTIFY_GENERIC.contains(&t.as_str()) {
                 continue;
             }
-            if !form.latin.contains(&t) {
-                form.latin.push(t);
-            }
+            form.say(t);
         }
         form
+    }
+
+    fn say(&mut self, token: String) {
+        if self.latin.contains(&token) {
+            self.repeated.push(token);
+        } else {
+            self.latin.push(token);
+        }
+    }
+
+    /// Every token as `split` writes it.
+    pub fn respell(&mut self, split: impl FnOnce(&[String]) -> Vec<String>) {
+        let mut said = std::mem::take(&mut self.latin);
+        said.append(&mut self.repeated);
+        for token in split(&said) {
+            self.say(token);
+        }
+    }
+
+    /// How often the name says a token of `latin`.
+    pub fn times(&self, token: &str) -> usize {
+        let is_it = |t: &&String| *t == token;
+        self.latin
+            .iter()
+            .chain(&self.repeated)
+            .filter(is_it)
+            .count()
+    }
+
+    /// What the name says before its word for a second half (`Kouhen`).
+    /// `part` does not have that word: most entries titled so are no film,
+    /// and their releases count otherwise.
+    pub fn before_second_half(&self) -> Option<String> {
+        self.before(&SECOND_HALF)
+    }
+
+    /// The same for the middle part of three (`Chuuhen`).
+    pub fn before_middle_part(&self) -> Option<String> {
+        self.before(&MIDDLE_PART)
+    }
+
+    fn before(&self, word: &Regex) -> Option<String> {
+        let name = self.words.join(" ");
+        let found = word.find(&name)?;
+        Some(name[..found.start()].trim_end().to_string())
     }
 
     /// No distinctive token at all (`The Movie`, an empty field).
@@ -659,6 +719,47 @@ mod tests {
         // A first word is never a sequence number, nor is `X`.
         assert_eq!(NameForm::of("I Want to Eat Your Pancreas").sequence, None);
         assert_eq!(NameForm::of("Hunter X Hunter").sequence, None);
+    }
+
+    #[test]
+    fn the_word_for_a_half_is_found_in_a_title() {
+        let before = |name| NameForm::of(name).before_second_half();
+        for (name, show) in [
+            ("Free!: the Final Stroke - Kouhen", "free final stroke"),
+            (
+                "Free! the Final Stroke: The Second Volume",
+                "free final stroke",
+            ),
+            (
+                "Koutetsujou no Kabaneri Soushuuhen Kouhen: Moeru Inochi",
+                "koutetsujou no kabaneri soushuuhen",
+            ),
+            (
+                "デッドデッドデーモンズデデデデデストラクション　後章",
+                "デッドデッドデーモンズデデデデデストラクション",
+            ),
+        ] {
+            assert_eq!(before(name).as_deref(), Some(show), "{name}");
+        }
+        for name in [
+            "劇場版Fate/Grand Order -神聖円卓領域キャメロット- 後編Paladin; Agateram",
+            "最終楽章 響け！ユーフォニアム後編",
+            "RE:cycle of the PENGUINDRUM ［後編］ 僕は君を愛してる",
+        ] {
+            assert!(before(name).is_some(), "{name}");
+        }
+        for name in [
+            "Free!: the Final Stroke - Zenpen",
+            "Yuugo: Koushoujin",
+            "Show Title 放課後編",
+            "Show Title Volume 2",
+        ] {
+            assert_eq!(before(name), None, "{name}");
+        }
+        let middle = |name| NameForm::of(name).before_middle_part();
+        assert_eq!(middle("Show Title: Chuuhen").as_deref(), Some("show title"));
+        assert_eq!(middle("Show Title 中編").as_deref(), Some("show title"));
+        assert_eq!(middle("Show Title 空中編"), None);
     }
 
     #[test]

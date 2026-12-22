@@ -1266,10 +1266,105 @@ pub fn may_count_its_parts(
         })
 }
 
+/// The target's place among the parts of a film where its titles say it in
+/// a word: `Free!: the Final Stroke - Kouhen` is the second, or the third of
+/// a film that has a middle part (`Chuuhen`) too. Releases write the number
+/// (`The Final Stroke Part 2`).
+fn part_in_a_word(franchise: &Franchise) -> Option<i32> {
+    let names = || franchise.target().names.all();
+    if names().any(|name| name.before_middle_part().is_some()) {
+        return Some(2);
+    }
+    let halves: Vec<String> = names().filter_map(NameForm::before_second_half).collect();
+    let has_a_middle = || {
+        franchise
+            .entries()
+            .iter()
+            .flat_map(|entry| entry.names.all())
+            .filter_map(NameForm::before_middle_part)
+            .any(|film| halves.contains(&film))
+    };
+    (!halves.is_empty()).then(|| if has_a_middle() { 3 } else { 2 })
+}
+
+/// Whether `number`, as a name counts a film, is another film's than the
+/// target's. A first film is seldom called that.
+fn is_another_films(franchise: &Franchise, number: i32) -> bool {
+    let target = franchise.target();
+    let own = target.names.all().any(|form| {
+        [form.season, form.part, form.sequence].contains(&Some(number))
+            || reading::holds(form, number)
+    });
+    if own {
+        return false;
+    }
+    match part_in_a_word(franchise) {
+        Some(part) => number != part,
+        None => number != 1 || film_part(target).is_some(),
+    }
+}
+
+/// The number a name counts a film by, as a Roman numeral it ends in
+/// (`Mobile Suit Gundam Movie II`) or a part anywhere in it (`Kabaneri of
+/// the Iron Fortress Part 2 Life That Burns`): the readers of episode
+/// numbers see none there. Not the numeral of a show's own name (`Lupin
+/// III`).
+pub fn film_number(parsed: &ParsedTitle) -> Option<i32> {
+    parsed.name_zones().names.iter().find_map(|name| {
+        let form = NameForm::of(name);
+        let numeral = form.sequence.filter(|n| form.season == Some(*n));
+        form.part.or(numeral)
+    })
+}
+
+/// Whether a file's name has the number of another film than the target
+/// ([`film_number`]).
+pub fn has_another_films_number(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    film_number(parsed).is_some_and(|number| is_another_films(franchise, number))
+}
+
+/// Whether what the words of a name leave out says it is not the target's:
+/// how often it has one (`Bocchi the Rock! Re` and `Re Re` are two films), or
+/// the number of another film.
+fn is_told_apart_by_count(franchise: &Franchise, view: &TitleView, parsed: &ParsedTitle) -> bool {
+    let target = franchise.target();
+    parsed.name_zones().names.iter().any(|name| {
+        let mut form = NameForm::of(name);
+        form.respell(|said| reading::split(&franchise.apart, said));
+        let said_otherwise = form.latin.iter().any(|word| {
+            let own: Vec<usize> = target.names.all().map(|own| own.times(word)).collect();
+            own.iter().any(|n| *n > 0) && !own.contains(&form.times(word))
+        });
+        (said_otherwise && !is_two_names(target, view, &form))
+            || [form.part, form.sequence, view.lone_number]
+                .into_iter()
+                .flatten()
+                .any(|number| is_another_films(franchise, number))
+    })
+}
+
+/// Whether `form` is two names of the target one after the other (`Patema
+/// Inverted - Sakasama no Patema`): it says twice what both have.
+fn is_two_names(target: &EntryCard, view: &TitleView, form: &NameForm) -> bool {
+    let is_said = |name: &&NameForm| {
+        name.latin.iter().all(|word| form.latin.contains(word))
+            && name.cjk.iter().all(|run| view.cjk_text.contains(run))
+    };
+    let own: Vec<&NameForm> = target.names.all().filter(is_said).collect();
+    let is_both = |a: &NameForm, b: &NameForm| {
+        a.latin != b.latin
+            && form
+                .latin
+                .iter()
+                .all(|word| form.times(word) == a.times(word) + b.times(word))
+    };
+    own.iter().any(|a| own.iter().any(|b| is_both(a, b)))
+}
+
 /// Whether a file's name is the target's, said in full with nothing
 /// beside it, and no entry with several episodes can claim it as well.
 /// `Jujutsu Kaisen 0` and `Jujutsu Kaisen 0 The Movie` for the film, not
-/// `Jujutsu Kaisen` or `Jujutsu Kaisen 0 Interview`.
+/// `Jujutsu Kaisen`, `Jujutsu Kaisen 0 Interview` or `Jujutsu Kaisen 0 II`.
 pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
     let view = TitleView::of_in(parsed, franchise);
     let franchise = named_for(franchise, &view);
@@ -1290,6 +1385,7 @@ pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> boo
         && !t.fits.incompatible()
         // A film's `Special` is not the film.
         && t.fits.format != Some(structure::Fit::Unknown)
+        && !is_told_apart_by_count(franchise, &view, parsed)
         && !ties(franchise, &view, &t).any(|r| !r.entry.is_single_entry())
 }
 
