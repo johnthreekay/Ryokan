@@ -291,7 +291,7 @@ async fn resolve_series_row(
         &entry.title_romaji,
         &entry.title_native,
     );
-    let (id, created) = series::upsert(
+    let (id, created) = crate::services::library_add::upsert_series(
         db,
         series::SeriesCore {
             anilist_id: entry.id,

@@ -349,8 +349,10 @@ pub async fn other_anilist_entry_on_mal_id(
 /// The library row an entry `(anilist_id, mal_id)` names through its MAL
 /// id. For a real AniList id only a MAL-fallback row (negative sentinel)
 /// counts: another positive AniList id under the same MAL id is a
-/// different series. A MAL-fallback entry (`anilist_id <= 0`) matches any
-/// row of its MAL entry.
+/// different series. Nor does the fallback row of an entry AniList is known
+/// to split (`mal_entry_titles::is_split`): it holds every part, so it is
+/// none of them. A MAL-fallback entry (`anilist_id <= 0`) matches any row of
+/// its MAL entry.
 pub async fn get_by_mal_id_for_entry(
     db: &SqlitePool,
     anilist_id: i64,
@@ -366,6 +368,9 @@ pub async fn get_by_mal_id_for_entry(
     .bind(anilist_id)
     .fetch_optional(db)
     .await?;
+    if anilist_id > 0 && row.is_some() && super::mal_entry_titles::is_split(db, mal_id).await {
+        return Ok(None);
+    }
 
     Ok(row.map(map_series_row))
 }
@@ -477,6 +482,10 @@ static UPSERT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// for a series already tracked under its AniList id returns that row
 /// untouched, since MAL metadata would overwrite AniList's. Two AniList
 /// entries that share a MAL id stay two series.
+///
+/// Asks no provider. A caller adding an AniList entry goes through
+/// `library_add::upsert_series`, which first finds out whether AniList split
+/// the MAL entry of a row this would promote.
 ///
 /// Holds [`UPSERT_LOCK`] throughout. Interleaved, two adds of one AniList
 /// id fail the second insert on `UNIQUE(anilist_id)`, and same-titled

@@ -1477,6 +1477,49 @@ mod handler_endpoints {
         );
     }
 
+    /// A MAL-only series of an entry AniList splits is neither part, so
+    /// each part can be added.
+    #[tokio::test]
+    async fn a_part_of_a_split_mal_entry_can_be_added_beside_the_mal_series() {
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, -61469, "Steel Ball Run").await;
+        sqlx::query("UPDATE series SET mal_id = 61469 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let part = |anilist_id: i64| crate::services::anilist::AnimeEntry {
+            id: anilist_id,
+            id_mal: Some(61469),
+            title_romaji: "STEEL BALL RUN 1st STAGE".into(),
+            title_english: String::new(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "ONA".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(1),
+            season_year: None,
+            source: "al".into(),
+            average_score: None,
+        };
+        let found = |library: super::super::LibraryIds, anilist_id| library.find(&part(anilist_id));
+
+        let before = super::super::LibraryIds::load(&db).await;
+        assert_eq!(found(before, 190327), Some(id), "no split known yet");
+        let row = crate::models::series::get_by_id(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::models::mal_entry_titles::mark_split(&db, &row)
+            .await
+            .unwrap();
+        let after = super::super::LibraryIds::load(&db).await;
+        assert_eq!(found(after, 190327), None);
+        let after = super::super::LibraryIds::load(&db).await;
+        assert_eq!(found(after, -61469), Some(id), "the MAL result is this row");
+    }
+
     /// AniList splits some MAL entries in two: one part in the library
     /// must not mark the other "In library". A MAL-sourced result, with
     /// only its MAL id, still finds the row that holds it.

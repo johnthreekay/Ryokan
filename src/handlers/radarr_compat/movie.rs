@@ -207,7 +207,7 @@ pub async fn add_movie(
         &detail.title_romaji
     };
 
-    let (id, created) = series::upsert(
+    let (id, created) = crate::services::library_add::upsert_series(
         &state.db,
         series::SeriesCore {
             anilist_id: detail.id,

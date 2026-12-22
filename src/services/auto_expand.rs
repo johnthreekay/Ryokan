@@ -542,7 +542,7 @@ async fn expand(
         // Found by AniList id (or its MAL-fallback row promoted), so a
         // sibling already in the library updates in place. A sibling sharing
         // the parent's MAL id stays its own series.
-        let upsert_result = series::upsert(
+        let upsert_result = crate::services::library_add::upsert_series(
             db,
             series::SeriesCore {
                 anilist_id: sibling.anilist_id,

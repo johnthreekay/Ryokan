@@ -222,8 +222,9 @@ struct SearchResultRow {
 /// A MAL id is not a series identity: AniList splits some MAL entries in
 /// two, so two rows can share one. As in `series::get_by_mal_id_for_entry`,
 /// an AniList result matches its AniList id, and its MAL id only in a row
-/// added through the MAL fallback (`by_mal_fallback`). A MAL result matches
-/// any row holding its MAL id (`by_mal`).
+/// added through the MAL fallback (`by_mal_fallback`), unless AniList is
+/// known to split that MAL entry. A MAL result matches any row holding its
+/// MAL id (`by_mal`).
 #[derive(Default)]
 pub(crate) struct LibraryIds {
     by_anilist: std::collections::HashMap<i64, i64>,
@@ -234,13 +235,14 @@ pub(crate) struct LibraryIds {
 impl LibraryIds {
     pub(crate) async fn load(db: &sqlx::SqlitePool) -> Self {
         let mut ids = Self::default();
+        let split = crate::models::mal_entry_titles::all(db).await;
         for s in crate::models::series::get_all(db).await.unwrap_or_default() {
             if s.anilist_id > 0 {
                 ids.by_anilist.insert(s.anilist_id, s.id);
             }
             if let Some(mal) = s.mal_id {
                 ids.by_mal.insert(mal, s.id);
-                if s.anilist_id <= 0 {
+                if s.anilist_id <= 0 && !split.contains_key(&mal) {
                     ids.by_mal_fallback.insert(mal, s.id);
                 }
             }

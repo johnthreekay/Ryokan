@@ -336,7 +336,7 @@ async fn merge_one_anilist_entry(
     } else {
         &detail.title_romaji
     };
-    let (series_id, _created) = series::upsert(
+    let (series_id, _created) = crate::services::library_add::upsert_series(
         db,
         series::SeriesCore {
             anilist_id: entry.anilist_id,

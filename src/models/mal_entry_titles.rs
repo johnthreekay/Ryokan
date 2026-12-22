@@ -3,7 +3,9 @@
 //! carries (Steel Ball Run's two AniList stages are both MAL 61469).
 //!
 //! One row per MAL id, shared by every part of the split. Written by the
-//! metadata refresh for a series [`is_split_member`] accepts.
+//! metadata refresh for a series [`is_split_member`] accepts, and by
+//! [`mark_split`] for a MAL-only row. No other entry gets a row, so having
+//! one is what says AniList split the entry ([`is_split`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -32,6 +34,30 @@ pub async fn set(db: &SqlitePool, mal_id: i64, titles: &[String]) -> Result<(), 
     .bind(json)
     .execute(db)
     .await?;
+    Ok(())
+}
+
+/// Record that AniList split the MAL entry `row` is held under. A MAL-only
+/// row carries the entry's own titles.
+pub async fn mark_split(db: &SqlitePool, row: &super::series::Series) -> Result<(), sqlx::Error> {
+    let mut titles = vec![row.title_romaji.clone(), row.title_english.clone()];
+    if titles.iter().all(|t| t.trim().is_empty()) {
+        titles.push(row.title.clone());
+    }
+    set(db, row.mal_id.unwrap_or(0), &titles).await
+}
+
+/// `true` when AniList is known to split the MAL entry `mal_id`.
+pub async fn is_split(db: &SqlitePool, mal_id: i64) -> bool {
+    age_secs(db, mal_id).await.is_some()
+}
+
+/// Drop the row for `mal_id`: AniList has the entry as one again.
+pub async fn forget(db: &SqlitePool, mal_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM mal_entry_titles WHERE mal_id = ?")
+        .bind(mal_id)
+        .execute(db)
+        .await?;
     Ok(())
 }
 

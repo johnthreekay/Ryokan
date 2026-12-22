@@ -1498,9 +1498,11 @@ pub(crate) async fn search_series(
             .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         match (by_anilist, detail.id_mal) {
             (Some(row), _) => Some(row),
-            (None, Some(mid)) => series::get_by_mal_id_for_entry(&state.db, provider_id, mid)
-                .await
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+            (None, Some(mid)) => {
+                crate::services::library_add::mal_row_for_entry(&state.db, provider_id, mid)
+                    .await
+                    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            }
             (None, None) => None,
         }
     };

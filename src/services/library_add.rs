@@ -16,7 +16,7 @@
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::monitoring::MonitorMode;
-use crate::models::series;
+use crate::models::{mal_entry_titles, series};
 use crate::services::{
     airing_refresh, anilist, future_seasons, library_link, logger, metadata_sync, monitoring,
     post_processing,
@@ -30,6 +30,92 @@ pub struct Added {
     pub created: bool,
 }
 
+/// [`series::upsert`] for an entry a provider named: every add goes through
+/// here. A row held under MAL alone is promoted only when the AniList entry
+/// is all of its MAL entry ([`mal_row_for_entry`]). Otherwise the entry gets
+/// a row of its own, and the MAL series keeps its folder and files.
+pub async fn upsert_series(
+    db: &sqlx::SqlitePool,
+    core: series::SeriesCore<'_>,
+) -> Result<(i64, bool), sqlx::Error> {
+    if core.anilist_id > 0
+        && let Some(mal) = core.mal_id
+        && series::get_by_anilist_id(db, core.anilist_id)
+            .await?
+            .is_none()
+    {
+        mal_row_for_entry(db, core.anilist_id, mal).await?;
+    }
+    series::upsert(db, core).await
+}
+
+/// [`series::get_by_mal_id_for_entry`] for a caller about to write to the
+/// row or its folder. When only a MAL-only row matches an AniList entry,
+/// AniList is asked whether it split that MAL entry (Steel Ball Run's two
+/// stages are both MAL 61469). The files of such a row are numbered through
+/// every part, so it is not the entry, and `None` is the answer.
+///
+/// The split is remembered (`mal_entry_titles::mark_split`), so AniList is
+/// asked once. When AniList gives no answer and nothing cached shows a
+/// split, the row counts as the entry: few MAL entries are split, and a
+/// second row beside the first would be the wrong answer for all others.
+pub async fn mal_row_for_entry(
+    db: &sqlx::SqlitePool,
+    anilist_id: i64,
+    mal_id: i64,
+) -> Result<Option<series::Series>, sqlx::Error> {
+    let Some(row) = series::get_by_mal_id_for_entry(db, anilist_id, mal_id).await? else {
+        return Ok(None);
+    };
+    if anilist_id <= 0 || !anilist_splits(db, anilist_id, mal_id).await {
+        return Ok(Some(row));
+    }
+    mal_entry_titles::mark_split(db, &row).await?;
+    logger::warn(
+        db,
+        LogCategory::Library,
+        &format!(
+            "{} stays a MyAnimeList series. AniList splits it into several entries.",
+            row.title
+        ),
+        &format!(
+            "series_id={}, mal_id={mal_id}, anilist_id={anilist_id}. The AniList entry is a series of its own. Remove the one you do not want.",
+            row.id
+        ),
+    )
+    .await;
+    Ok(None)
+}
+
+/// Whether AniList has another entry than `anilist_id` on MAL id `mal_id`.
+async fn anilist_splits(db: &sqlx::SqlitePool, anilist_id: i64, mal_id: i64) -> bool {
+    let named_beside = anilist::cached_anime_detail(anilist_id)
+        .await
+        .is_some_and(|detail| {
+            detail.relations.iter().any(|r| {
+                r.id > 0
+                    && r.id != anilist_id
+                    && r.id_mal == Some(mal_id)
+                    && r.media_type != "MANGA"
+            })
+        });
+    if named_beside || mal_entry_titles::is_split_member(db, anilist_id, Some(mal_id)).await {
+        return true;
+    }
+    match anilist::find_anime_details_by_mal_id(mal_id).await {
+        Ok(found) => found.iter().any(|d| d.id > 0 && d.id != anilist_id),
+        Err(e) => {
+            tracing::warn!(
+                anilist_id,
+                mal_id,
+                error = %e,
+                "AniList did not say whether it splits the MAL entry"
+            );
+            false
+        }
+    }
+}
+
 /// Write the series row. A new row gets `series::default_monitor_mode`
 /// until the caller says otherwise.
 pub async fn upsert_row(state: &AppState, core: series::SeriesCore<'_>) -> Result<Added, String> {
@@ -38,7 +124,7 @@ pub async fn upsert_row(state: &AppState, core: series::SeriesCore<'_>) -> Resul
         "anilist_id={}, mal_id={:?}, format={}, episodes={:?}",
         core.anilist_id, core.mal_id, core.format, core.episodes
     );
-    let (id, created) = series::upsert(&state.db, core)
+    let (id, created) = upsert_series(&state.db, core)
         .await
         .map_err(|e| e.to_string())?;
     logger::info(

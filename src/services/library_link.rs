@@ -413,7 +413,7 @@ pub async fn resolve_or_add_series_for_grab(
         season_year: detail.season_year,
         end_year: detail.end_year,
     };
-    let id = match series::upsert(&state.db, core).await {
+    let id = match crate::services::library_add::upsert_series(&state.db, core).await {
         Ok((id, _created)) => id,
         Err(e) => {
             logger::warn(

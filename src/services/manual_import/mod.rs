@@ -895,7 +895,7 @@ pub async fn resolve_existing(db: &SqlitePool, group: &mut SeriesGroup) {
     };
     let row = match (row, entry.id_mal) {
         (Some(r), _) => Some(r),
-        (None, Some(mal)) => series::get_by_mal_id_for_entry(db, entry.id, mal)
+        (None, Some(mal)) => crate::services::library_add::mal_row_for_entry(db, entry.id, mal)
             .await
             .ok()
             .flatten(),
@@ -927,7 +927,7 @@ pub async fn resolve_existing_all(db: &SqlitePool, groups: &mut [SeriesGroup]) {
         let row = match by_al.get(&entry.id).cloned() {
             Some(r) => Some(r),
             None => match entry.id_mal {
-                Some(mal) => series::get_by_mal_id_for_entry(db, entry.id, mal)
+                Some(mal) => crate::services::library_add::mal_row_for_entry(db, entry.id, mal)
                     .await
                     .ok()
                     .flatten(),

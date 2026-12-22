@@ -1694,6 +1694,11 @@ async fn reconcile_leaves_a_split_mal_entry_as_a_mal_series() {
     .await
     .unwrap();
     assert_eq!(warned, 1);
+    // What was learned here holds for an add of one of the entries too.
+    let part = series::get_by_mal_id_for_entry(&db, 210482, 61469)
+        .await
+        .unwrap();
+    assert!(part.is_none(), "the MAL series is neither part");
 }
 
 /// A `Media` node for the relation-tree fixture: a one-episode movie

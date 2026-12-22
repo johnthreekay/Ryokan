@@ -814,6 +814,105 @@ async fn adding_by_mal_id_writes_the_anilist_entry_and_a_second_add_finds_it() {
     assert_eq!(count_series(&fx.db).await, 1);
 }
 
+/// Steel Ball Run as it is added while AniList is down: one MAL-only
+/// series for the whole MAL entry, with a folder of its own.
+async fn seed_mal_only_steel_ball_run(db: &SqlitePool) -> i64 {
+    let id = seed_series(db, -61469, "Steel Ball Run: JoJo no Kimyou na Bouken").await;
+    sqlx::query("UPDATE series SET mal_id = 61469 WHERE id = ?")
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    id
+}
+
+/// AniList splits MAL 61469 in two. Adding one of the parts makes a series
+/// of its own; the MAL-only series keeps its id, name, folder and files,
+/// which are numbered through both parts.
+#[tokio::test]
+async fn adding_one_part_of_a_split_mal_entry_leaves_the_mal_series_alone() {
+    let fx = fixture().await;
+    let first = "STEEL BALL RUN: JoJo no Kimyou na Bouken - 1st STAGE";
+    let second = "STEEL BALL RUN: JoJo no Kimyou na Bouken - 2nd & 3rd STAGE";
+    let parts = || {
+        vec![
+            media(190327, Some(61469), first),
+            media(210482, Some(61469), second),
+        ]
+    };
+    anilist_has(&fx.mock, 190327, parts().remove(0)).await;
+    anilist_has(&fx.mock, 210482, parts().remove(1)).await;
+    anilist_lists_for_mal(&fx.mock, 61469, parts()).await;
+    let mal_only = seed_mal_only_steel_ball_run(&fx.db).await;
+
+    let mut added = Vec::new();
+    for anilist_id in [210482, 190327] {
+        let Json(answer) = add_series(
+            State(fx.state.clone()),
+            form(json!({ "anilist_id": anilist_id })),
+        )
+        .await
+        .expect("an add of one part");
+        assert_eq!(answer["created"], true, "{answer}");
+        assert_eq!(answer["anilist_id"], anilist_id, "{answer}");
+        let id = answer["id"].as_i64().unwrap();
+        assert_ne!(id, mal_only);
+        added.push(series::get_by_id(&fx.db, id).await.unwrap().unwrap());
+    }
+    assert_eq!(count_series(&fx.db).await, 3);
+
+    let kept = series::get_by_id(&fx.db, mal_only).await.unwrap().unwrap();
+    assert_eq!(kept.anilist_id, -61469);
+    assert_eq!(kept.title, "Steel Ball Run: JoJo no Kimyou na Bouken");
+    assert_eq!(kept.folder_name, "Steel Ball Run: JoJo no Kimyou na Bouken");
+    assert!(added.iter().all(|row| row.folder_name != kept.folder_name));
+
+    // Told once, not once for each part.
+    let told: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE level = 'warn' \
+         AND message LIKE 'Steel Ball Run: JoJo no Kimyou na Bouken stays a MyAnimeList series%'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(told, 1);
+}
+
+/// What the split check must not change: a MAL-only series that is one
+/// AniList entry becomes that entry, folder and all. So does one AniList
+/// gives no answer about.
+#[tokio::test]
+async fn adding_the_anilist_entry_of_a_mal_series_still_promotes_it() {
+    let fx = fixture().await;
+    let node = media(41041, Some(51041), "One Entry");
+    anilist_has(&fx.mock, 41041, node.clone()).await;
+    anilist_lists_for_mal(&fx.mock, 51041, vec![node]).await;
+    anilist_has(&fx.mock, 41042, media(41042, Some(51042), "No Answer")).await;
+
+    for (anilist_id, mal_id, folder) in [(41041, 51041, "One Folder"), (41042, 51042, "No Folder")]
+    {
+        let mal_only = seed_series(&fx.db, -mal_id, folder).await;
+        sqlx::query("UPDATE series SET mal_id = ? WHERE id = ?")
+            .bind(mal_id)
+            .bind(mal_only)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let Json(answer) = add_series(
+            State(fx.state.clone()),
+            form(json!({ "anilist_id": anilist_id })),
+        )
+        .await
+        .expect("an add");
+        assert_eq!(answer["created"], false, "{answer}");
+        assert_eq!(answer["id"], mal_only, "{answer}");
+        let row = series::get_by_id(&fx.db, mal_only).await.unwrap().unwrap();
+        assert_eq!(row.anilist_id, anilist_id);
+        assert_eq!(row.folder_name, folder);
+    }
+    assert_eq!(count_series(&fx.db).await, 2);
+}
+
 #[tokio::test]
 async fn what_cannot_be_looked_up_is_refused_with_its_own_status_and_adds_nothing() {
     let fx = fixture().await;
