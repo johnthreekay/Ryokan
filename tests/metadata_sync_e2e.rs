@@ -3281,3 +3281,348 @@ async fn an_episode_zero_anilist_counts_leaves_no_last_episode_to_fill() {
     anibridge::clear_cache_for_tests().await;
     anilist::reset_state_for_tests();
 }
+
+// ── MAL or Kitsu can't be asked while AniList answers ──
+
+/// `(title, air date)` of one episode of Yoru no Kurage wa Oyogenai, by
+/// the week it aired. Two titles are MAL's, the others stand for theirs.
+fn kurage_episode(n: i32) -> (String, String) {
+    let title = match n {
+        4 => "Double A-Side".to_string(),
+        5 => "Viewer Comments".to_string(),
+        n => format!("Listed {n}"),
+    };
+    const AIRED: [&str; 12] = [
+        "2024-04-07",
+        "2024-04-14",
+        "2024-04-21",
+        "2024-04-28",
+        "2024-05-05",
+        "2024-05-12",
+        "2024-05-19",
+        "2024-05-26",
+        "2024-06-02",
+        "2024-06-09",
+        "2024-06-16",
+        "2024-06-23",
+    ];
+    (title, AIRED[n as usize - 1].to_string())
+}
+
+/// The twelve episodes as an earlier refresh stored them from `source`.
+fn kurage_list(source: &str) -> Vec<local_metadata::CachedEpisodeMetadata> {
+    (1..=12)
+        .map(|n| {
+            let (title, aired) = kurage_episode(n);
+            local_metadata::CachedEpisodeMetadata {
+                episode_number: n,
+                title: title.clone(),
+                title_romaji: title.clone(),
+                title_english: title.clone(),
+                title_native: title,
+                aired,
+                source: source.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// MAL's list for `mal_id` in Ryokan's cache since `age`, all twelve
+/// episodes of it.
+async fn seed_kurage_mal_cache(db: &SqlitePool, mal_id: i64, age: &str) {
+    for n in 1..=12 {
+        let (title, aired) = kurage_episode(n);
+        sqlx::query(
+            "INSERT INTO episode_cache (mal_id, episode_number, title, aired, cached_at) \
+             VALUES (?, ?, ?, ?, datetime('now', ?))",
+        )
+        .bind(mal_id)
+        .bind(n)
+        .bind(title)
+        .bind(aired)
+        .bind(age)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+}
+
+/// A finished twelve-episode show on AniList.
+fn kurage_node(id: i64, mal_id: i64, related: &[i64]) -> serde_json::Value {
+    let mut node = tree_node(id, related);
+    node["idMal"] = json!(mal_id);
+    node["title"]["romaji"] = json!("Yoru no Kurage wa Oyogenai");
+    node["format"] = json!("TV");
+    node["episodes"] = json!(12);
+    for edge in node["relations"]["edges"].as_array_mut().unwrap() {
+        edge["node"]["format"] = json!("TV");
+        edge["node"]["episodes"] = json!(12);
+    }
+    node
+}
+
+/// AniList answering for `nodes`, with every provider pointed at the
+/// mock. The variables stay set afterwards: a late task then finds a
+/// closed port, not a live provider.
+async fn anilist_answers(nodes: Vec<serde_json::Value>) -> MockServer {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(AskedResponder {
+            nodes: nodes
+                .into_iter()
+                .map(|node| (node["id"].as_i64().unwrap(), node))
+                .collect(),
+            asked: Default::default(),
+        })
+        .mount(&mock)
+        .await;
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+    }
+    mock
+}
+
+/// Kitsu's mapping of `mal_id` to its entry `kitsu_id`.
+async fn mount_kitsu_mapping(mock: &MockServer, mal_id: i64, kitsu_id: i64) {
+    Mock::given(method("GET"))
+        .and(path("/mappings"))
+        .and(wiremock::matchers::query_param(
+            "filter[externalId]",
+            mal_id.to_string(),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{ "id": "1", "type": "mappings" }],
+            "included": [{
+                "id": kitsu_id.to_string(),
+                "type": "anime",
+                "attributes": {
+                    "canonicalTitle": "Yoru no Kurage wa Oyogenai",
+                    "titles": { "en_jp": "Yoru no Kurage wa Oyogenai" },
+                    "subtype": "TV",
+                    "status": "finished",
+                    "episodeCount": 12,
+                    "startDate": "2024-04-07"
+                }
+            }]
+        })))
+        .mount(mock)
+        .await;
+}
+
+type Listed = std::collections::BTreeMap<i32, (String, String, String)>;
+
+/// `(title, aired, source)` by episode.
+fn listed(rows: impl IntoIterator<Item = local_metadata::CachedEpisodeMetadata>) -> Listed {
+    rows.into_iter()
+        .map(|ep| (ep.episode_number, (ep.title, ep.aired, ep.source)))
+        .collect()
+}
+
+async fn series_list(db: &SqlitePool, series_id: i64) -> Listed {
+    let map = local_metadata::get_episode_map_for_series(db, series_id)
+        .await
+        .unwrap();
+    listed(map.into_values())
+}
+
+async fn entry_list(db: &SqlitePool, anilist_id: i64) -> Listed {
+    let map = local_metadata::get_episode_map_for_provider(db, anilist_id)
+        .await
+        .unwrap();
+    listed(map.into_values())
+}
+
+async fn refresh_once(db: &SqlitePool, series_id: i64) {
+    let tracked = series::get_by_id(db, series_id).await.unwrap().unwrap();
+    metadata_sync::refresh_series_metadata(db, &tracked, false)
+        .await
+        .expect("AniList answers");
+}
+
+/// A series and a relative of it, both titled, when MAL and Kitsu answer
+/// 503. An episode imported now is named from this list, for good.
+#[tokio::test]
+async fn a_refresh_while_mal_and_kitsu_are_down_keeps_every_title_and_air_date() {
+    let _gate = ENV_LOCK.lock().await;
+    const RELATIVE: i64 = 7_930_900;
+
+    // Where the stored titles came from, how old MAL's cached list is (none
+    // for a show MAL lists no episodes of), and the button pressed.
+    let cases = [
+        (
+            "a scheduled refresh past the TTL",
+            "jikan",
+            Some("-8 days"),
+            false,
+        ),
+        ("a rebuild within the TTL", "jikan", Some("-1 day"), true),
+        ("titles that only Kitsu had", "kitsu", None, false),
+        ("a rebuild of those", "kitsu", None, true),
+    ];
+    for (n, (case, source, cache_age, rebuild)) in cases.into_iter().enumerate() {
+        anilist::reset_state_for_tests();
+        ryokan::services::jikan::reset_state_for_tests().await;
+        let own = 7_930_000 + n as i64;
+        let (mal, relative_mal) = (7_931_000 + n as i64, 7_932_000 + n as i64);
+        let relative = RELATIVE + n as i64;
+        let mock = anilist_answers(vec![
+            kurage_node(own, mal, &[relative]),
+            kurage_node(relative, relative_mal, &[own]),
+        ])
+        .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&mock)
+            .await;
+
+        let db = in_memory_pool().await;
+        let series_id = seed_minimal_series_tv(&db, own).await;
+        let stored = kurage_list(source);
+        local_metadata::replace_episode_metadata(&db, series_id, &stored)
+            .await
+            .unwrap();
+        for id in [own, relative] {
+            local_metadata::replace_episode_metadata_for_provider(&db, id, &stored)
+                .await
+                .unwrap();
+        }
+        if let Some(age) = cache_age {
+            seed_kurage_mal_cache(&db, mal, age).await;
+            seed_kurage_mal_cache(&db, relative_mal, age).await;
+        }
+
+        if rebuild {
+            let counts = metadata_sync::rebuild_cached_metadata_for_all(&db)
+                .await
+                .expect("no other sweep holds the lock");
+            assert_eq!(counts, (1, 0, 0), "{case}");
+        } else {
+            refresh_once(&db, series_id).await;
+        }
+
+        let before = listed(stored);
+        assert_eq!(series_list(&db, series_id).await, before, "{case}");
+        assert_eq!(entry_list(&db, own).await, before, "{case}");
+        assert_eq!(entry_list(&db, relative).await, before, "{case}: relative");
+        // Twice: what the first refresh kept, the second one finds.
+        refresh_once(&db, series_id).await;
+        assert_eq!(series_list(&db, series_id).await, before, "{case}: again");
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+/// MAL is down and Kitsu is up. Kitsu names an untitled episode
+/// `Episode 5`, so its list doesn't replace the titles MAL gave. It fills
+/// the episode MAL had no title for yet.
+#[tokio::test]
+async fn kitsu_fills_only_what_mal_never_titled_while_mal_is_down() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+    const OWN: i64 = 7_933_000;
+    const MAL: i64 = 7_933_001;
+    const KITSU: i64 = 7_933_002;
+
+    let mock = anilist_answers(vec![kurage_node(OWN, MAL, &[])]).await;
+    mount_kitsu_mapping(&mock, MAL, KITSU).await;
+    let episodes: Vec<serde_json::Value> = (1..=12)
+        .map(|n| {
+            json!({ "id": n.to_string(), "type": "episodes", "attributes": {
+                "canonicalTitle": if n == 12 { Some("Kitsu Twelve") } else { None },
+                "number": n, "relativeNumber": n, "airDate": null } })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path(format!("/anime/{KITSU}/episodes")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "data": episodes, "links": {} })),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock)
+        .await;
+
+    let db = in_memory_pool().await;
+    let series_id = seed_minimal_series_tv(&db, OWN).await;
+    seed_kurage_mal_cache(&db, MAL, "-8 days").await;
+    sqlx::query("UPDATE episode_cache SET title = '' WHERE episode_number = 12")
+        .execute(&db)
+        .await
+        .unwrap();
+    refresh_once(&db, series_id).await;
+
+    let mut wanted = listed(kurage_list("jikan"));
+    wanted.insert(12, ("Kitsu Twelve".into(), "-".into(), "kitsu".into()));
+    assert_eq!(series_list(&db, series_id).await, wanted);
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+/// MAL lists no episodes of a show, so its titles are Kitsu's. They stay
+/// while Kitsu fails. When both say they have none, the titles go: they
+/// were another entry's (a MAL id AniList has corrected).
+#[tokio::test]
+async fn titles_go_only_when_both_providers_have_answered() {
+    let _gate = ENV_LOCK.lock().await;
+    const KITSU: i64 = 7_934_100;
+
+    for (n, kitsu_answers) in [false, true].into_iter().enumerate() {
+        anilist::reset_state_for_tests();
+        ryokan::services::jikan::reset_state_for_tests().await;
+        let (own, mal) = (7_934_000 + n as i64, 7_934_010 + n as i64);
+        let mock = anilist_answers(vec![kurage_node(own, mal, &[])]).await;
+        if kitsu_answers {
+            Mock::given(method("GET"))
+                .and(path("/mappings"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "data": [], "included": [] })),
+                )
+                .mount(&mock)
+                .await;
+        } else {
+            mount_kitsu_mapping(&mock, mal, KITSU).await;
+            for route in [format!("/anime/{KITSU}/episodes"), "/episodes".to_string()] {
+                Mock::given(method("GET"))
+                    .and(path(route))
+                    .respond_with(ResponseTemplate::new(503))
+                    .mount(&mock)
+                    .await;
+            }
+        }
+        // MAL: no episodes, no sequels.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [] })))
+            .mount(&mock)
+            .await;
+
+        let db = in_memory_pool().await;
+        let series_id = seed_minimal_series_tv(&db, own).await;
+        let stored = kurage_list("kitsu");
+        local_metadata::replace_episode_metadata(&db, series_id, &stored)
+            .await
+            .unwrap();
+        refresh_once(&db, series_id).await;
+
+        let after = series_list(&db, series_id).await;
+        if kitsu_answers {
+            assert_eq!(after.len(), 12);
+            assert!(
+                after
+                    .values()
+                    .all(|(title, aired, _)| title.is_empty() && aired.is_empty()),
+                "{after:?}"
+            );
+        } else {
+            assert_eq!(after, listed(stored));
+        }
+    }
+    anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
