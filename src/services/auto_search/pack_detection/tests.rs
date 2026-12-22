@@ -1297,6 +1297,118 @@ fn a_season_beside_its_film_is_not_numbered_on_from_the_film() {
     }
 }
 
+/// A disc pack's 13th file after a 12-episode show is the show's own (a
+/// split episode, an unaired one), not the promotional video AniList lists
+/// beside it. Real show, relation and file names (AniList 179207).
+#[test]
+fn a_bonus_episode_is_not_a_promotional_videos() {
+    let mut parent = detail_with_titles(
+        "Even the Student Council Has Its Holes!",
+        "Seitokai ni mo Ana wa Aru!",
+    );
+    parent.format = "TV".to_string();
+    parent.episodes = Some(12);
+    let named = "Seitokai ni mo Ana wa Aru! PV";
+    parent.relations = vec![RelatedEntry {
+        format: "ONA".to_string(),
+        ..related(179207, "", named, "ALTERNATIVE", Some(1))
+    }];
+    let mut files: Vec<String> = (1..=13)
+        .map(|n| format!("Seitokai ni mo Ana wa Aru! - {n:02}.mkv"))
+        .collect();
+    assert!(detect_sibling_entries_in_pack(&files, &parent).is_empty());
+
+    // Nor is it a film's or special's, whatever the relation.
+    for relation in ["SEQUEL", "SIDE_STORY", "SUMMARY"] {
+        parent.relations[0].relation_type = relation.to_string();
+        assert!(
+            detect_sibling_entries_in_pack(&files, &parent).is_empty(),
+            "{relation}"
+        );
+    }
+
+    // A file named as the relation is its file.
+    parent.relations[0].title_romaji = "Seitokai ni mo Ana wa Aru! Reunion".to_string();
+    files[12] = "Seitokai ni mo Ana wa Aru! Reunion - 13.mkv".to_string();
+    let siblings = detect_sibling_entries_in_pack(&files, &parent);
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].file_indices, vec![12]);
+}
+
+/// A few files past the last episode are the show's own extra episodes to
+/// the import, even where a short relation has as many.
+#[test]
+fn a_few_numbers_past_the_end_are_not_a_short_relations() {
+    let mut parent = detail_with_titles("Parent Show", "");
+    parent.episodes = Some(12);
+    parent.relations = vec![related(2, "Parent Show OVA", "", "SIDE_STORY", Some(2))];
+    let files: Vec<String> = (1..=14)
+        .map(|n| format!("[Group] Parent Show - {n:02}.mkv"))
+        .collect();
+    assert!(detect_sibling_entries_in_pack(&files, &parent).is_empty());
+}
+
+/// The next season still takes its run, and what is left after it is not
+/// given to a one-episode relation either.
+#[test]
+fn a_one_episode_relation_takes_no_file_of_a_longer_run() {
+    let mut parent = detail_with_titles("Parent Show", "");
+    parent.episodes = Some(12);
+    let special = related(2, "Parent Show Special", "", "SIDE_STORY", Some(1));
+    let files: Vec<String> = (1..=25)
+        .map(|n| format!("[Group] Parent Show - {n:02}.mkv"))
+        .collect();
+    parent.relations = vec![
+        special.clone(),
+        related(3, "Parent Show Season 2", "", "SEQUEL", Some(12)),
+    ];
+    let siblings = detect_sibling_entries_in_pack(&files, &parent);
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].anilist_id, 3);
+    assert_eq!(siblings[0].file_indices, (12..24).collect::<Vec<_>>());
+
+    // A run too short for the next season is nobody's: its first file is
+    // not the special.
+    parent.relations = vec![
+        special,
+        related(3, "Parent Show Season 2", "", "SEQUEL", Some(24)),
+    ];
+    assert!(detect_sibling_entries_in_pack(&files, &parent).is_empty());
+}
+
+/// The few files left after the next season took its run are numbered on
+/// from that season, not from the grabbed one: they are the OVA's, and not
+/// episodes 25 to 27 of the first season.
+#[test]
+fn a_few_files_after_the_next_season_are_the_short_relations() {
+    let mut parent = detail_with_titles("Parent Show", "");
+    parent.episodes = Some(12);
+    for ova_episodes in [2, 3] {
+        let ova = related(2, "Parent Show OVA", "", "SIDE_STORY", Some(ova_episodes));
+        parent.relations = vec![
+            ova,
+            related(3, "Parent Show Season 2", "", "SEQUEL", Some(12)),
+        ];
+        let last = 24 + ova_episodes;
+        let files: Vec<String> = (1..=last)
+            .map(|n| format!("[Group] Parent Show - {n:02}.mkv"))
+            .collect();
+        let mut siblings = detect_sibling_entries_in_pack(&files, &parent);
+        siblings.sort_by_key(|s| s.anilist_id);
+        let taken: Vec<(i64, Vec<usize>)> = siblings
+            .into_iter()
+            .map(|s| (s.anilist_id, s.file_indices))
+            .collect();
+        assert_eq!(
+            taken,
+            [
+                (2, (24..last as usize).collect()),
+                (3, (12..24).collect::<Vec<_>>())
+            ]
+        );
+    }
+}
+
 /// Films numbered through a pack are told apart, each an entry of one
 /// episode. The series among their relations takes none of them.
 #[test]

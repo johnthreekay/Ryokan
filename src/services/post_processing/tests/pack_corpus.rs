@@ -365,6 +365,8 @@ async fn a_season_goes_to_the_shows_own_and_not_to_an_ova_of_that_number() {
 
 /// The first season has ten episodes and its OVA is tagged `S01E11`: not the
 /// spin-off's eleventh, and not a second file for the second season's OVA.
+/// The second season's `S02E11` stays with it: a number alone does not say
+/// which one-episode entry a file is.
 #[tokio::test]
 async fn an_ova_numbered_past_its_season_stays_in_the_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -378,9 +380,9 @@ async fn an_ova_numbered_past_its_season_stays_in_the_download() {
     .await;
 
     assert_eq!(state, "imported");
-    assert_eq!(tags(&landed, second), run(2, 1..=10));
+    assert_eq!(tags(&landed, second), run(2, 1..=11));
     assert_eq!(tags(&landed, first), run(1, 1..=10));
-    assert_eq!(tags(&landed, ova), ["S02E11"]);
+    assert_eq!(tags(&landed, ova), Vec::<String>::new());
     assert_eq!(tags(&landed, spin_off), Vec::<String>::new());
 }
 

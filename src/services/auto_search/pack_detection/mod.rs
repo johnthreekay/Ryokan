@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use crate::models::local_metadata::same_relation_entry;
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
 use crate::services::identify::{self, Franchise};
+use crate::services::post_processing::OVERFLOW_ALLOWANCE;
 use crate::services::release_title::{ParsedTitle, SeriesAnchors};
 use crate::services::{media, release_title};
 
@@ -790,6 +791,11 @@ fn compute_sibling_episode_offset(
 ///    bundle tail siblings (a one-episode sequel film) missing from the
 ///    relation pool.
 ///
+/// The packing leaves two things to a series of several episodes, unless a
+/// file name says otherwise: at most [`OVERFLOW_ALLOWANCE`] files right past
+/// its own end, which the import files as its extra episodes, and any relation
+/// of one episode, which a single stray number would fill.
+///
 /// The winner has the most files in range, then a title-prefix match,
 /// then the smaller `sib_cap`. A full tie between the top two stops the
 /// loop: partial results over a guess.
@@ -1163,6 +1169,18 @@ fn detect_sibling_via_episode_range(
         if remaining_files.is_empty() {
             break;
         }
+        // The import files a few episodes numbered on from the last one with
+        // the series they are numbered on from: a split episode, an OVA.
+        // Once another season took its run, what is left is not the
+        // grabbed series' to keep.
+        if !parent_is_single && base == parent_cap && remaining_files.len() <= OVERFLOW_ALLOWANCE {
+            tracing::debug!(
+                "auto-expand: fallback packing stop reason=numbered-on-extras base={} files={}",
+                base,
+                remaining_files.len()
+            );
+            break;
+        }
 
         // Score every unclaimed candidate for this round.
         struct Scored {
@@ -1176,6 +1194,12 @@ fn detect_sibling_via_episode_range(
             if claimed_rel_idxs.contains(&cand.rel_idx) {
                 continue;
             }
+            // One file past a series' end is as likely its own extra episode
+            // as this film, special or promotional video. Only a name says
+            // it is one of those.
+            if !parent_is_single && cand.sib_cap == 1 {
+                continue;
+            }
             let expected_min = base + 1;
             let expected_max = base + cand.sib_cap;
             let in_range: Vec<usize> = remaining_files
@@ -1183,8 +1207,8 @@ fn detect_sibling_via_episode_range(
                 .filter(|(_, ep)| *ep >= expected_min && *ep <= expected_max)
                 .map(|(idx, _)| *idx)
                 .collect();
-            // A one-episode film still fits; a 12-episode sibling can't
-            // win on one file.
+            // A one-episode film fits in a run of films; a 12-episode
+            // sibling can't win on one file.
             let threshold = ((cand.sib_cap as f32) * 0.75).ceil() as i32;
             let threshold = threshold.max(1) as usize;
             if in_range.len() < threshold {
