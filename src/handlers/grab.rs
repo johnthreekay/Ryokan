@@ -677,7 +677,7 @@ async fn add_for_preview(
         {
             Ok(v) => v,
             Err(e) => {
-                let msg = format!("metadata fetch failed: {}", e);
+                let msg = no_file_list(client.as_ref(), &hash, &e).await;
                 tracing::warn!(
                     target: "ryokan::handlers::grab",
                     preview_id = %preview_id_for_task,
@@ -770,6 +770,33 @@ async fn stop_until_confirmed(
             error = %e,
             "could not stop a preview's torrent; it may download before Confirm"
         );
+    }
+}
+
+/// What the picker says when a release's file list did not come. One that
+/// waits in the client's download queue is not started, so neither its
+/// tracker nor its seeders are why.
+async fn no_file_list(
+    client: &dyn download_client::DownloadClient,
+    info_hash: &str,
+    error: &str,
+) -> String {
+    let queued = client.list_scoped().await.is_ok_and(|items| {
+        items.iter().any(|item| {
+            item.hash.eq_ignore_ascii_case(info_hash)
+                && item.state_kind == download_client::DownloadItemState::DownloadingQueued
+        })
+    });
+    if queued {
+        "The download client's queue is full, so this release has not started and its file list \
+         has not arrived. Stalled downloads can fill the queue too. Pause or remove one there, or \
+         raise its limit of active downloads, then try again."
+            .to_string()
+    } else {
+        format!(
+            "metadata fetch failed: {error}. The tracker may be slow or the release may have no \
+             seeders yet."
+        )
     }
 }
 
@@ -1457,7 +1484,7 @@ pub async fn grab_cancel(
 mod tests {
     use super::*;
     use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
+        AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
     };
     use crate::test_support::{
         NARUTO_SHIPPUDEN, build_test_app_state, in_memory_pool, seed_sequel, seed_series,
@@ -2331,6 +2358,8 @@ mod tests {
         calls: std::sync::Mutex<Vec<String>>,
         /// What `get_files` answers.
         files: std::sync::Mutex<Vec<DownloadFile>>,
+        /// What `list_scoped` answers.
+        listed: std::sync::Mutex<Vec<DownloadItem>>,
     }
 
     #[async_trait]
@@ -2350,7 +2379,7 @@ mod tests {
             Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
+            Ok(self.listed.lock().unwrap().clone())
         }
         async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
             Ok(self.files.lock().unwrap().clone())
@@ -2477,6 +2506,36 @@ mod tests {
                 expected,
                 "wanted={wanted:?} held={held_by_a_grab}"
             );
+        }
+    }
+
+    /// The message names the queue only for a release that waits in it.
+    #[tokio::test]
+    async fn a_queued_release_is_not_blamed_on_its_tracker() {
+        for (state_kind, hash, queued) in [
+            (DownloadItemState::DownloadingQueued, VALID_HASH, true),
+            (DownloadItemState::Downloading, VALID_HASH, false),
+            (DownloadItemState::DownloadingQueued, "another", false),
+        ] {
+            let client = FlakyClient::default();
+            client.listed.lock().unwrap().push(DownloadItem {
+                hash: hash.to_ascii_uppercase(),
+                name: PACK_TITLE.into(),
+                size: 0,
+                progress: 0.0,
+                dlspeed: 0,
+                state: String::new(),
+                category: String::new(),
+                eta: 0,
+                save_path: String::new(),
+                content_path: String::new(),
+                state_kind,
+                seeding_done: false,
+            });
+            let said =
+                no_file_list(&client, VALID_HASH, "metadata fetch timed out after 20s").await;
+            assert_eq!(said.contains("queue is full"), queued, "{said}");
+            assert_eq!(said.contains("tracker may be slow"), !queued, "{said}");
         }
     }
 

@@ -9,4 +9,5 @@ mod fixture;
 mod links;
 mod list;
 mod narrowing;
+mod queue;
 mod seed_rules;

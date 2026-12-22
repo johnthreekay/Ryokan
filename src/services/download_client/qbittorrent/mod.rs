@@ -91,6 +91,11 @@ const METADATA_WAIT: Duration = Duration::from_secs(10);
 /// A `torrents/add` parameter.
 type AddOption = (&'static str, &'static str);
 
+/// How long a fresh add of the picker's gets to leave qBittorrent's
+/// download queue by itself: every torrent starts out queued, and one
+/// with a free slot is started within a second.
+const QUEUE_CHECK: Duration = Duration::from_millis(1500);
+
 /// `torrents/add` parameters that stop the torrent once its file list is
 /// in, whether from a `.torrent` link or from peers, before any of its
 /// files download. An older qBittorrent ignores it (4.5 stops a magnet
@@ -447,6 +452,63 @@ impl QbitClient {
         }
     }
 
+    /// The picker's wait for a fresh add's file list, at most `wait`, and
+    /// then every file to priority 0. With no list by then the torrent is
+    /// left running with every file wanted; the picker sees no files and
+    /// shows its timeout dialog.
+    ///
+    /// A magnet behind a full download queue (three downloads by default,
+    /// stalled ones included) is not started and never fetches its list,
+    /// so it is forced past the queue for the wait. Then it goes back
+    /// under it, list or no list: what is downloaded is the user's choice
+    /// and waits its turn, and a preview nobody comes back to leaves its
+    /// torrent in the client.
+    async fn skip_files_once_listed(&self, hash: &str, wait: Duration) -> Result<(), String> {
+        let mut listed = self.wait_for_metadata(hash, QUEUE_CHECK.min(wait)).await;
+        let forced = listed.is_err()
+            && self.is_queued(hash).await
+            && self.set_force_start(hash, true).await.is_ok();
+        if listed.is_err() {
+            listed = self.wait_for_metadata(hash, wait).await;
+        }
+        let skipped = match listed {
+            Ok(files) => {
+                let all_ids: Vec<usize> = (0..files.len()).collect();
+                self.set_file_priority(hash, &all_ids, 0).await
+            }
+            Err(_) => Ok(()),
+        };
+        if forced {
+            // A failure here ends at the picker's Confirm: `start` puts a
+            // torrent back under the queue as well.
+            let _ = self.set_force_start(hash, false).await;
+        }
+        skipped
+    }
+
+    /// Whether the torrent waits in qBittorrent's download queue. A
+    /// lookup that fails reads as "no".
+    async fn is_queued(&self, hash: &str) -> bool {
+        self.lookup(hash)
+            .await
+            .is_some_and(|t| map_qbit_state(&t.state) == DownloadItemState::DownloadingQueued)
+    }
+
+    /// Start a torrent whatever the queue holds, or put it back under it.
+    async fn set_force_start(&self, hash: &str, forced: bool) -> Result<(), String> {
+        super::check_info_hash(hash)?;
+        let value = if forced { "true" } else { "false" };
+        let form = [("hashes", hash), ("value", value)];
+        let resp = self
+            .do_post_form("/api/v2/torrents/setForceStart", &form)
+            .await?;
+        if !resp.status().is_success() {
+            return Err(format!("qbit setForceStart failed: {}", resp.status()));
+        }
+        self.invalidate_torrents_cache().await;
+        Ok(())
+    }
+
     /// Whether qBittorrent holds `info_hash` (any category). A lookup
     /// that fails reads as "no", leaving the add to answer for itself.
     async fn has_torrent(&self, info_hash: &str) -> bool {
@@ -456,6 +518,12 @@ impl QbitClient {
     /// The category qBittorrent holds `info_hash` under (empty for
     /// none), or `None` when it does not hold it or the lookup failed.
     async fn held_category(&self, info_hash: &str) -> Option<String> {
+        self.lookup(info_hash).await.map(|t| t.category)
+    }
+
+    /// The torrent as qBittorrent lists it, in any category, or `None`
+    /// when it does not hold it or the lookup failed.
+    async fn lookup(&self, info_hash: &str) -> Option<QbitRawTorrent> {
         let hash_lc = info_hash.to_ascii_lowercase();
         let lookup = format!("/api/v2/torrents/info?hashes={hash_lc}");
         let resp = self.do_get(&lookup).await.ok()?;
@@ -467,7 +535,6 @@ impl QbitClient {
             .ok()?
             .into_iter()
             .find(|t| t.hash.eq_ignore_ascii_case(&hash_lc))
-            .map(|t| t.category)
     }
 
     /// Whether an add of `info_hash` would find it already there:
@@ -867,17 +934,7 @@ impl DownloadClient for QbitClient {
         // A fresh add can land stopped, which fetches no metadata.
         let _ = self.resume(&hash_lc).await;
 
-        match self.wait_for_metadata(&hash_lc, METADATA_WAIT).await {
-            Ok(files) => {
-                let all_ids: Vec<usize> = (0..files.len()).collect();
-                if !all_ids.is_empty() {
-                    self.set_file_priority(&hash_lc, &all_ids, 0).await?;
-                }
-            }
-            Err(_) => {
-                // Left running with every file wanted; see above.
-            }
-        }
+        self.skip_files_once_listed(&hash_lc, METADATA_WAIT).await?;
 
         Ok(outcome)
     }
