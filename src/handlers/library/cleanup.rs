@@ -252,16 +252,16 @@ pub async fn remove_series_row(
                 .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
                 .await
             else {
+                tracing::warn!(
+                    grab_id = grab.id,
+                    hash = %grab.hash,
+                    "series delete: a download grabbed during the removal was left where it is: {}",
+                    state.why_no_grab_client(grab.download_client_id).await
+                );
                 continue;
             };
             if let Err(err) = deleter
-                .delete(
-                    &state.db,
-                    grab.id,
-                    grab.download_client_id,
-                    &grab.hash,
-                    (client_id, &client),
-                )
+                .delete(&state.db, grab.id, &grab.hash, (client_id, &client))
                 .await
             {
                 tracing::warn!(
@@ -389,13 +389,14 @@ async fn cleanup_files(
             continue;
         }
         let Some((client_id, client)) = state.resolve_grab_client_with_id(dc_id, hash).await else {
-            report
-                .torrent_failures
-                .push("Download client not configured".to_string());
+            report.torrent_failures.push(format!(
+                "{hash} was left where it is: {}",
+                state.why_no_grab_client(dc_id).await
+            ));
             continue;
         };
         match deleter
-            .delete(&state.db, grab_id, dc_id, hash, (client_id, &client))
+            .delete(&state.db, grab_id, hash, (client_id, &client))
             .await
         {
             Ok(true) => report.torrents_removed += 1,
@@ -846,6 +847,41 @@ mod tests {
                 "the removed series' own grab stays behind"
             );
         }
+    }
+
+    /// The download is in a client that is turned off. The default is not
+    /// asked to delete it in its place, and the answer says where it stays.
+    #[tokio::test]
+    async fn a_download_in_a_turned_off_client_is_reported_and_not_deleted_elsewhere() {
+        let db = in_memory_pool().await;
+        let series = seed_series(&db, 2110, "Seedbox Show").await;
+        sqlx::query(
+            "INSERT INTO download_clients (id, name, kind, url, enabled) \
+             VALUES (2, 'Seedbox', 'qbittorrent', 'http://seedbox', 0)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let grab =
+            seed_grabbed_torrent(&db, series, "hash-seedbox", "[G] Seedbox Show - 01", &[1]).await;
+        grabbed_torrents::set_download_client(&db, grab, Some(2))
+            .await
+            .unwrap();
+        let (state, default) = state_with(&db);
+        // The same release in the default too: added there by hand.
+        default.hold("hash-seedbox");
+
+        let AxumJson(answer) = remove_series(State(state), AxumJson(form(series, true)))
+            .await
+            .expect("handler ok");
+        let answer = serde_json::to_value(&answer).unwrap();
+
+        assert!(default.deletes().is_empty(), "{:?}", default.deletes());
+        let errors = answer["torrent_errors"].to_string();
+        assert!(
+            errors.contains("its download client (Seedbox) is turned off"),
+            "{answer}"
+        );
     }
 
     /// A grab marked failed without blocklisting is `removed` with its

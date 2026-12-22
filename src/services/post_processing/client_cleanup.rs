@@ -175,7 +175,10 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     let mut gone: Vec<i64> = Vec::new();
     let mut switches: HashMap<i64, bool> = HashMap::new();
     for grab in &rows {
-        let Some((client_id, client)) = client_holding(state, grab).await else {
+        let Some((client_id, client)) = state
+            .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
+            .await
+        else {
             report.unresolved += 1;
             continue;
         };
@@ -262,37 +265,6 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     Ok(report)
 }
 
-/// The client a grab's download is in, or `None` when that can't be told
-/// now: its own client is switched off ([`only_stands_in`]), or none is
-/// configured.
-pub(super) async fn client_holding(
-    state: &AppState,
-    grab: &grabbed_torrents::GrabbedTorrent,
-) -> Option<(i64, Arc<dyn DownloadClient>)> {
-    let (client_id, client) = state
-        .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
-        .await?;
-    if only_stands_in(&state.db, grab.download_client_id, client_id).await {
-        return None;
-    }
-    Some((client_id, client))
-}
-
-/// Whether the pool's default (`client_id`) only stands in for the grab's
-/// own client, which is switched off. That client still holds the item, so
-/// the default's "not here" says nothing about it. A deleted client's
-/// grabs are the default's; a client row that can't be read counts as
-/// switched off.
-async fn only_stands_in(db: &sqlx::SqlitePool, stamped: Option<i64>, client_id: i64) -> bool {
-    match stamped {
-        Some(stamped) if stamped != client_id => !matches!(
-            crate::models::download_clients::get_by_id(db, stamped).await,
-            Ok(None)
-        ),
-        _ => false,
-    }
-}
-
 /// Deletes the download of a grab that is replaced or deleted, files
 /// included, unless it is no longer Ryokan's: a delete by hash takes a
 /// torrent whatever category or label it has by now, and one the user
@@ -311,7 +283,8 @@ impl DownloadDeleter {
     /// that can't be listed is an `Err` and deletes nothing.
     ///
     /// `client` is the grab's as `AppState::resolve_grab_client_with_id`
-    /// gives it, `stamped` the grab's own `download_client_id`.
+    /// gives it: never one standing in for a client that is turned off,
+    /// whose "not here" would say nothing about the download.
     ///
     /// A usenet job is deleted without looking: its id is the client's own
     /// and never another app's, and SABnzbd's history forgets jobs whose
@@ -320,7 +293,6 @@ impl DownloadDeleter {
         &mut self,
         db: &sqlx::SqlitePool,
         grab_id: i64,
-        stamped: Option<i64>,
         hash: &str,
         (client_id, client): (i64, &Arc<dyn DownloadClient>),
     ) -> Result<bool, String> {
@@ -337,9 +309,7 @@ impl DownloadDeleter {
                 .as_ref()
                 .map_err(|e| format!("could not list the client's downloads: {e}"))?;
             if !ours.contains(&hash.to_lowercase()) {
-                if !only_stands_in(db, stamped, client_id).await
-                    && let Err(e) = grabbed_torrents::stamp_client_removed(db, grab_id).await
-                {
+                if let Err(e) = grabbed_torrents::stamp_client_removed(db, grab_id).await {
                     tracing::debug!(grab_id, error = %e, "could not stamp client_removed_at");
                 }
                 return Ok(false);

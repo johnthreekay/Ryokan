@@ -59,6 +59,24 @@ impl DownloadClientPool {
             _ => None,
         }
     }
+
+    /// The clients a download known only by its id can be in, the defaults
+    /// first: those of the id's protocol, or with no id, or one that tells
+    /// nothing, all of them.
+    pub fn could_hold(&self, id: &str) -> Vec<i64> {
+        let protocol = services::download_client::protocol_of_id(id);
+        let mut ids: Vec<i64> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| protocol.is_none_or(|p| client.protocol() == p))
+            .map(|(id, _)| *id)
+            .collect();
+        ids.sort_unstable_by_key(|id| {
+            let is_default = [self.default_torrent_id, self.default_usenet_id].contains(&Some(*id));
+            (!is_default, *id)
+        });
+        ids
+    }
 }
 
 /// Same swap-on-write shape as [`IndexerCache`]: the read lock is released
@@ -250,18 +268,35 @@ impl AppState {
     }
 
     /// The live client with this `download_clients.id`, or None when it
-    /// was deleted.
+    /// was deleted or is turned off.
     pub async fn client_by_id(&self, id: i64) -> Option<Arc<dyn DownloadClient>> {
         let pool = self.download_clients.read().await.clone();
         pool.clients.get(&id).cloned()
     }
 
+    /// The name a client has in Settings, or `None` once it was deleted. For
+    /// one that is not in the pool, a name means it is only turned off. A
+    /// row that can't be read keeps a name, since no other client may be
+    /// asked in its place on a guess.
+    pub async fn client_name(&self, id: i64) -> Option<String> {
+        match models::download_clients::get_by_id(&self.db, id).await {
+            Ok(row) => row.map(|row| row.name),
+            Err(_) => Some(format!("client #{id}")),
+        }
+    }
+
     /// The client that handles a grab:
     ///
-    /// 1. The stamped `download_client_id`, if it still exists.
-    /// 2. Any usenet client, for a SAB-shaped hash (`SABnzbd_nzo_…`). Old
-    ///    rows have no stamp, and sending an nzo_id to qBit's `delete`
-    ///    returns 200 and leaves the SAB job alive.
+    /// 1. The stamped `download_client_id`, if it is in the pool. One that
+    ///    is only turned off still holds the download, so the answer is
+    ///    then `None` ([`Self::why_no_grab_client`]) and never another
+    ///    client: that one would be asked to delete a hash it never had,
+    ///    and says it did.
+    /// 2. With no stamp, or one whose client was deleted: a usenet client
+    ///    for a usenet job's id
+    ///    ([`services::download_client::protocol_of_id`]). A torrent client
+    ///    answers a delete of an unknown id with success and the job
+    ///    stays.
     /// 3. The torrent default.
     pub async fn resolve_grab_client(
         &self,
@@ -281,21 +316,32 @@ impl AppState {
         hash: &str,
     ) -> Option<(i64, Arc<dyn DownloadClient>)> {
         let pool = self.download_clients.read().await.clone();
-        if let Some(id) = download_client_id
-            && let Some(client) = pool.clients.get(&id)
-        {
-            return Some((id, client.clone()));
-        }
-        if hash.starts_with("SABnzbd_nzo_") {
-            for (id, c) in &pool.clients {
-                if c.protocol() == "usenet" {
-                    return Some((*id, c.clone()));
-                }
+        if let Some(id) = download_client_id {
+            if let Some(client) = pool.clients.get(&id) {
+                return Some((id, client.clone()));
+            }
+            if self.client_name(id).await.is_some() {
+                return None;
             }
         }
-        let id = pool.default_torrent_id?;
+        let id = match services::download_client::protocol_of_id(hash) {
+            Some("usenet") => pool.could_hold(hash).first().copied(),
+            _ => None,
+        }
+        .or(pool.default_torrent_id)?;
         let client = pool.clients.get(&id)?.clone();
         Some((id, client))
+    }
+
+    /// Why [`Self::resolve_grab_client`] found no client for a grab, to
+    /// follow the download's name.
+    pub async fn why_no_grab_client(&self, download_client_id: Option<i64>) -> String {
+        if let Some(id) = download_client_id
+            && let Some(name) = self.client_name(id).await
+        {
+            return format!("its download client ({name}) is turned off");
+        }
+        "no download client is set up".to_string()
     }
 }
 
@@ -426,10 +472,92 @@ mod resolve_grab_client_tests {
         assert_eq!(client.protocol(), "torrent");
     }
 
+    /// [`build_state`] over a real database, with client 3 (a torrent
+    /// client) and client 4 (SABnzbd) turned off: rows, but not in the pool.
+    async fn state_with_clients_turned_off() -> AppState {
+        let mut state = build_state(Some(1));
+        state.db = test_support::in_memory_pool().await;
+        for (id, name, kind, enabled) in [
+            (1, "Main", "qbittorrent", 1),
+            (2, "SABnzbd", "sabnzbd", 1),
+            (3, "Seedbox", "qbittorrent", 0),
+            (4, "Old SABnzbd", "sabnzbd", 0),
+        ] {
+            sqlx::query(
+                "INSERT INTO download_clients (id, name, kind, url, enabled) \
+                 VALUES (?, ?, ?, 'http://client', ?)",
+            )
+            .bind(id)
+            .bind(name)
+            .bind(kind)
+            .bind(enabled)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+        state
+    }
+
+    const HASH: &str = "abc123def456abc123def456abc123def4567890";
+
+    /// A grab whose client is only turned off is nobody else's: the default
+    /// would be asked to delete a download it never had, and say it did.
+    #[tokio::test]
+    async fn a_grab_of_a_turned_off_client_resolves_to_no_other() {
+        let state = state_with_clients_turned_off().await;
+        for (stamp, hash) in [(3, HASH), (4, "SABnzbd_nzo_abcdef12")] {
+            assert!(
+                state
+                    .resolve_grab_client_with_id(Some(stamp), hash)
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            state.why_no_grab_client(Some(3)).await,
+            "its download client (Seedbox) is turned off"
+        );
+    }
+
+    /// SABnzbd 5 names its jobs by UUID, not `SABnzbd_nzo_`.
+    #[tokio::test]
+    async fn an_unstamped_uuid_job_routes_to_the_usenet_client() {
+        let state = build_state(Some(1));
+        let (id, _) = state
+            .resolve_grab_client_with_id(None, "5f0c1f0e-0d5a-4c1e-9a53-0f6c4e2b7a11")
+            .await
+            .expect("resolved");
+        assert_eq!(id, 2);
+    }
+
+    #[tokio::test]
+    async fn a_download_can_only_be_in_a_client_of_its_kind() {
+        let state = build_state(Some(1));
+        let pool = state.download_clients.read().await.clone();
+        assert_eq!(pool.could_hold(HASH), [1]);
+        assert_eq!(pool.could_hold("SABnzbd_nzo_abcdef12"), [2]);
+        assert_eq!(pool.could_hold(""), [1, 2]);
+
+        let torrent = |id: i64| {
+            (
+                id,
+                Arc::new(ProtoClient("torrent")) as Arc<dyn DownloadClient>,
+            )
+        };
+        let several = DownloadClientPool {
+            clients: [torrent(1), torrent(6), torrent(9)].into(),
+            default_torrent_id: Some(6),
+            default_usenet_id: None,
+        };
+        assert_eq!(several.could_hold(HASH), [6, 1, 9], "the default first");
+        assert!(several.could_hold("SABnzbd_nzo_abcdef12").is_empty());
+        assert_eq!(pool.could_hold("some other id"), [1, 2]);
+    }
+
     /// A stamp naming a deleted client falls back to the hash heuristic.
     #[tokio::test]
     async fn stamped_id_missing_from_pool_still_routes_via_heuristic() {
-        let state = build_state(Some(1));
+        let state = state_with_clients_turned_off().await;
         let client = state
             .resolve_grab_client(Some(999), "SABnzbd_nzo_abcdef12")
             .await

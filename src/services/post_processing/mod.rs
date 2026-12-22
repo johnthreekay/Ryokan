@@ -4129,13 +4129,7 @@ async fn import_torrent(
                     .await;
                 if let Some((client_id, client)) = target {
                     let deleted = deleter
-                        .delete(
-                            &state.db,
-                            old_grab.id,
-                            old_grab.download_client_id,
-                            &old_grab.hash,
-                            (client_id, &client),
-                        )
+                        .delete(&state.db, old_grab.id, &old_grab.hash, (client_id, &client))
                         .await;
                     match deleted {
                         Ok(true) => {}
@@ -4164,6 +4158,18 @@ async fn import_torrent(
                             .await;
                         }
                     }
+                } else {
+                    logger::warn(
+                        &state.db,
+                        LogCategory::DownloadClient,
+                        &format!(
+                            "Leaving upgraded torrent {} where it is: {}",
+                            old_grab.torrent_name,
+                            state.why_no_grab_client(old_grab.download_client_id).await
+                        ),
+                        &old_grab.hash,
+                    )
+                    .await;
                 }
             }
         }

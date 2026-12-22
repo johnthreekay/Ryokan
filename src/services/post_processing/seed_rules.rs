@@ -45,7 +45,9 @@ pub(super) async fn deliver_owed(state: &AppState) {
             }
             Err(_) => continue,
         };
-        let Some((client_id, client)) = super::client_cleanup::client_holding(state, grab).await
+        let Some((client_id, client)) = state
+            .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
+            .await
         else {
             continue;
         };

@@ -121,6 +121,17 @@ pub async fn remove_failed_from_client(state: &AppState, grab: &GrabbedTorrent) 
         .resolve_grab_client(grab.download_client_id, &grab.hash)
         .await
     else {
+        logger::warn(
+            &state.db,
+            LogCategory::DownloadClient,
+            &format!(
+                "Leaving failed download '{}' where it is: {}",
+                grab.torrent_name,
+                state.why_no_grab_client(grab.download_client_id).await
+            ),
+            &grab.hash,
+        )
+        .await;
         return;
     };
     if client.protocol() != "usenet"

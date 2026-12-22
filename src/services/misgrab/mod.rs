@@ -434,8 +434,9 @@ pub async fn remove_and_blocklist(
                 &state.db,
                 LogCategory::DownloadClient,
                 &format!(
-                    "No download client to remove misgrab '{}' from",
-                    grab.torrent_name
+                    "Leaving misgrab '{}' where it is: {}",
+                    grab.torrent_name,
+                    state.why_no_grab_client(grab.download_client_id).await
                 ),
                 &grab.hash,
             )

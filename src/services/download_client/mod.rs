@@ -36,6 +36,18 @@ pub(crate) fn normalize_info_hash(raw: &str) -> Option<String> {
         .then(|| hash.to_ascii_lowercase())
 }
 
+/// The protocol of the client a grab's id came from: an info-hash is a
+/// torrent's, `SABnzbd_nzo_...` or a UUID (SABnzbd 5) a usenet job's.
+/// `None` for an id that is neither.
+pub(crate) fn protocol_of_id(id: &str) -> Option<&'static str> {
+    if normalize_info_hash(id).is_some() {
+        return Some("torrent");
+    }
+    let is_uuid = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
+    (is_uuid || id.starts_with("SABnzbd_nzo_")).then_some("usenet")
+}
+
 /// Refuse a hash [`normalize_info_hash`] wouldn't accept, before it is
 /// sent to a client.
 pub(crate) fn check_info_hash(hash: &str) -> Result<(), String> {

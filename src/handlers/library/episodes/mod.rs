@@ -201,7 +201,7 @@ pub(super) async fn sources_to_unlink(
         .await
     {
         Some(client) => client.protocol() == "usenet",
-        None => grab.hash.starts_with("SABnzbd_nzo_"),
+        None => crate::services::download_client::protocol_of_id(&grab.hash) == Some("usenet"),
     };
     if !usenet {
         return Vec::new();
@@ -505,10 +505,6 @@ pub async fn delete_episode_file(
             if !imported_grabs.is_empty() {
                 let mut deleter =
                     crate::services::post_processing::client_cleanup::DownloadDeleter::default();
-                // `resolve_grab_client` routes by the stamped client, then
-                // the SAB nzo_id shape, then the torrent default. Without
-                // the shape check an unstamped SAB grab went to qBit, which
-                // answers 200 for an unknown hash, and the SAB job stayed.
                 for grab in &imported_grabs {
                     if grab.is_batch {
                         continue;
@@ -553,6 +549,20 @@ pub async fn delete_episode_file(
                         .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
                         .await
                     else {
+                        // Marked removed all the same, as after a client's
+                        // error below.
+                        logger::warn(
+                            &state.db,
+                            LogCategory::DownloadClient,
+                            &format!(
+                                "Leaving '{}' where it is: {}",
+                                grab.torrent_name,
+                                state.why_no_grab_client(grab.download_client_id).await
+                            ),
+                            &grab.hash,
+                        )
+                        .await;
+                        let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
                         continue;
                     };
                     // A download seen leaving its client is not asked for
@@ -565,13 +575,7 @@ pub async fn delete_episode_file(
                         Ok(false)
                     } else {
                         deleter
-                            .delete(
-                                &state.db,
-                                grab.id,
-                                grab.download_client_id,
-                                &grab.hash,
-                                (client_id, &client),
-                            )
+                            .delete(&state.db, grab.id, &grab.hash, (client_id, &client))
                             .await
                     };
 

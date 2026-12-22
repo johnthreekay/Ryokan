@@ -784,10 +784,10 @@ async fn a_download_is_deleted_only_while_its_client_lists_it() {
     let db = in_memory_pool().await;
     seed_config(&db, Path::new("/tmp/x"), "hardlink", true).await;
     let id = seed_imported(&db, "somehash").await;
-    let delete = async |client: Arc<CleanupClient>, stamped: i64| {
+    let delete = async |client: Arc<CleanupClient>| {
         let as_dyn: Arc<dyn DownloadClient> = client.clone();
         DownloadDeleter::default()
-            .delete(&db, id, Some(stamped), "somehash", (1, &as_dyn))
+            .delete(&db, id, "somehash", (1, &as_dyn))
             .await
     };
     let listing = || {
@@ -797,43 +797,22 @@ async fn a_download_is_deleted_only_while_its_client_lists_it() {
 
     // A client that can't be listed says nothing either way.
     let down = Arc::new(CleanupClient::failing_list());
-    assert!(delete(down.clone(), 1).await.is_err());
+    assert!(delete(down.clone()).await.is_err());
     assert!(down.deletes().is_empty());
     assert!(client_removed_at(&db, id).await.is_none());
 
     let ours = Arc::new(CleanupClient::torrent(listing(), vec![]));
-    assert_eq!(delete(ours.clone(), 1).await, Ok(true));
+    assert_eq!(delete(ours.clone()).await, Ok(true));
     assert_eq!(ours.deletes(), vec![("somehash".to_string(), true)]);
 
-    // The default stands in for the grab's own client, which is only
-    // switched off: not deleted, and not written off as gone.
-    let disabled = insert_dc(
-        &db,
-        DownloadClientForm {
-            name: "second",
-            kind: "qbittorrent",
-            url: "http://q2",
-            username: "",
-            password: "",
-            label: "",
-            download_path: "",
-            enabled: false,
-            is_default: false,
-        },
-    )
-    .await
-    .unwrap();
     let moved = Arc::new(CleanupClient::torrent(vec![], vec![]));
-    assert_eq!(delete(moved.clone(), disabled).await, Ok(false));
-    assert!(client_removed_at(&db, id).await.is_none());
-
-    assert_eq!(delete(moved.clone(), 1).await, Ok(false));
+    assert_eq!(delete(moved.clone()).await, Ok(false));
     assert!(moved.deletes().is_empty());
     assert!(client_removed_at(&db, id).await.is_some());
 
     // A usenet job's id is only ever Ryokan's own.
     let usenet = Arc::new(CleanupClient::usenet(vec![], vec![]));
-    assert_eq!(delete(usenet.clone(), 1).await, Ok(true));
+    assert_eq!(delete(usenet.clone()).await, Ok(true));
     assert_eq!(usenet.deletes().len(), 1);
 }
 
