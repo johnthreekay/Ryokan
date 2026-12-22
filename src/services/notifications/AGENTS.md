@@ -4,6 +4,14 @@ Outbound notifications: the webhook and Discord senders, and what a custom scrip
 
 Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code session with a 200K context window is given only its start. `tests/agents_md_audit.rs` enforces it.
 
+## How events are sent
+
+- **The events for one address are sent one at a time, in order, and a 429 is waited out** (`lane.rs`; the dispatcher's `fan_out_one`). An import pass raises an event per file some 80 ms apart. Sent all at once, a season pack ran into Discord's limit (5 requests in 2 seconds per webhook) and the channel showed the first five imports. A 429 keeps its turn, waits what `Retry-After` asks (at most 5 minutes; without one 1, 2, 4 and 8 seconds) and goes out again, five times at most.
+- **Only a 429 is sent again** (`SendError::RateLimited`): it says the receiver took nothing. After a timeout or a 500 the event may have arrived, and a second copy is worse than none.
+- **A lane is per address, not per provider** (`NotificationProvider::receiver`): two providers with one Discord webhook share its limit. It holds 1,024 events; past that they are dropped with a "send failed". Scripts have no lane, only their own queue.
+- **An event that waited asks again whether it is still wanted** (`wanted_by`): deleting or disabling the provider, changing its address, or unticking the event reaches what is still waiting. Waiting events are in memory, and a stop drops them.
+- **`dispatch_holding` waits for the scripts alone**: its claim on the imported file (below) holds up the episode's next import, and must not last as long as a receiver's rate limit.
+
 ## What leaves with a request
 
 - **A webhook's address and headers go to the receiver they were given for and nowhere else** (`webhook::WEBHOOK_HTTP_CLIENT`, which Discord's sender shares). The address is a secret as much as a header is: ntfy, Gotify and Home Assistant carry their token in it and Discord in its path, and `handlers::secret_field` keeps both write-only on the page. The client follows no redirect and sends no `Referer`. With reqwest's defaults it followed ten redirects to any host, dropped only `Authorization` and cookies on the way, so a custom `X-Api-Key` went along, and named the first address in `Referer`.

@@ -7,4 +7,5 @@ mod headers;
 mod hmac;
 mod outcomes;
 mod payload;
+mod rate_limit;
 mod redirects;

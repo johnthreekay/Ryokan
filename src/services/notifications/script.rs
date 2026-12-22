@@ -50,7 +50,7 @@ use sqlx::SqlitePool;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 
-use super::{NotificationEvent, NotificationProvider};
+use super::{NotificationEvent, NotificationProvider, SendError};
 use crate::models::log::LogCategory;
 use crate::services::logger;
 use crate::services::shutdown::{self, Shutdown};
@@ -996,7 +996,7 @@ impl NotificationProvider for ScriptProvider {
     }
 
     /// Queues the run and returns; the worker logs how it ended.
-    async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
+    async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
         self.runner.submit(Job {
             db: self.db.clone(),
             provider_id: self.id,
@@ -1004,7 +1004,8 @@ impl NotificationProvider for ScriptProvider {
             event_kind: event.kind(),
             env: event_env(event),
             claim: claim(event),
-        })
+        })?;
+        Ok(())
     }
 }
 

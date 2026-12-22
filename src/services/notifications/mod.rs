@@ -3,8 +3,9 @@
 //!
 //! `dispatch` is fire-and-forget: it spawns a task so a hung receiver
 //! can't block the operation that raised the event, and each provider's
-//! `send` runs under a 5 s timeout. Failed sends are logged under
-//! `LogCategory::Notifications` and dropped. There is no retry queue.
+//! `send` runs under a 5 s timeout. The sends to one address take turns
+//! and wait out its rate limit (`lane`). Any other failed send is logged
+//! under `LogCategory::Notifications` and dropped.
 
 use async_trait::async_trait;
 use sqlx::SqlitePool;
@@ -15,6 +16,7 @@ use tokio::sync::RwLock;
 
 pub mod discord;
 pub mod event;
+mod lane;
 pub mod script;
 pub mod store;
 pub mod webhook;
@@ -44,9 +46,52 @@ pub trait NotificationProvider: Send + Sync {
     /// Must match the row's `kind` column.
     fn kind(&self) -> &'static str;
 
+    /// The address its sends go to, for the providers whose receiver can
+    /// limit how fast it takes them. Events for one address are sent one
+    /// at a time. `None`: a send waits for no other.
+    fn receiver(&self) -> Option<&str> {
+        None
+    }
+
     /// `Err` on a transport failure or a non-2xx answer. The dispatcher
     /// does the logging.
-    async fn send(&self, event: &NotificationEvent) -> Result<(), String>;
+    async fn send(&self, event: &NotificationEvent) -> Result<(), SendError>;
+}
+
+/// Why a send failed. Displays as the reason alone.
+#[derive(Debug, Clone)]
+pub enum SendError {
+    /// The receiver took nothing because events come too fast (429).
+    /// `retry_after` is how long it asked to be left alone, if it said.
+    RateLimited {
+        retry_after: Option<Duration>,
+        reason: String,
+    },
+    Failed(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::RateLimited { reason, .. } | SendError::Failed(reason) => {
+                f.write_str(reason)
+            }
+        }
+    }
+}
+
+impl From<String> for SendError {
+    fn from(reason: String) -> Self {
+        SendError::Failed(reason)
+    }
+}
+
+/// An answer's `Retry-After` in seconds, which may be fractional. A date,
+/// or a number no wait can have (infinity, NaN), is `None`.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get(reqwest::header::RETRY_AFTER)?;
+    let secs: f64 = value.to_str().ok()?.trim().parse().ok()?;
+    Duration::try_from_secs_f64(secs).ok()
 }
 
 /// The receiver's HTTP status and a truncated body, shown inline by the
@@ -73,8 +118,9 @@ pub fn dispatch(cache: &NotificationProviders, db: SqlitePool, event: Notificati
     dispatch_holding(cache, db, event, None);
 }
 
-/// [`dispatch`], keeping `claim` until every provider has been sent the
-/// event. A script's run is queued by then, with a claim of its own.
+/// [`dispatch`], keeping `claim` until every script's run is queued, with
+/// a claim of its own. Not until the other providers are done: a receiver
+/// with a rate limit can take minutes, and the claim holds up imports.
 fn dispatch_holding(
     cache: &NotificationProviders,
     db: SqlitePool,
@@ -85,21 +131,22 @@ fn dispatch_holding(
     tokio::spawn(async move {
         let _claim = claim;
         let providers = cache.read().await.clone();
-        if providers.is_empty() {
-            return;
+        // One task per provider so a slow or panicking provider can't hold
+        // up or abort its peers' sends.
+        let mut scripts = Vec::new();
+        for provider in providers.iter() {
+            let sent = tokio::spawn(fan_out_one(
+                cache.clone(),
+                provider.id(),
+                db.clone(),
+                event.clone(),
+            ));
+            if provider.kind() == "script" {
+                scripts.push(sent);
+            }
         }
-        // One task per provider so a panicking provider can't abort its
-        // peers' sends (`join_all` would propagate the panic).
-        let mut handles = Vec::with_capacity(providers.len());
-        for provider in providers.iter().cloned() {
-            let db = db.clone();
-            let event = event.clone();
-            handles.push(tokio::spawn(async move {
-                fan_out_one(provider, db, event).await;
-            }));
-        }
-        for h in handles {
-            let _ = h.await;
+        for queued in scripts {
+            let _ = queued.await;
         }
     });
 }
@@ -118,7 +165,7 @@ pub async fn send_to(
         .cloned()
         .ok_or_else(|| format!("notification provider #{provider_id} not in cache"))?;
     match tokio::time::timeout(PROVIDER_SEND_TIMEOUT, provider.send(&event)).await {
-        Ok(r) => r,
+        Ok(r) => r.map_err(|e| e.to_string()),
         Err(_) => Err(format!(
             "notification provider {} ({}) timed out after {}s",
             provider.name(),
@@ -128,18 +175,25 @@ pub async fn send_to(
     }
 }
 
-async fn fan_out_one(
-    provider: Arc<dyn NotificationProvider>,
-    db: SqlitePool,
-    event: NotificationEvent,
-) {
-    // A missing row means off. Provider creation seeds
-    // `DEFAULT_ON_EVENT_KINDS`.
-    let matrix = match store::matrix_for_provider(&db, provider.id()).await {
-        Ok(m) => m,
+/// The provider as it is now, if it wants events of `kind`. A missing
+/// matrix row means off; provider creation seeds `DEFAULT_ON_EVENT_KINDS`.
+async fn wanted_by(
+    cache: &NotificationProviders,
+    db: &SqlitePool,
+    provider_id: i64,
+    kind: &str,
+) -> Option<Arc<dyn NotificationProvider>> {
+    let providers = cache.read().await.clone();
+    let provider = providers.iter().find(|p| p.id() == provider_id)?;
+    match store::matrix_for_provider(db, provider_id).await {
+        Ok(matrix) => matrix
+            .get(kind)
+            .copied()
+            .unwrap_or(false)
+            .then(|| provider.clone()),
         Err(e) => {
             crate::services::logger::warn(
-                &db,
+                db,
                 LogCategory::Notifications,
                 "matrix lookup failed",
                 &format!(
@@ -150,66 +204,99 @@ async fn fan_out_one(
                 ),
             )
             .await;
-            return;
+            None
         }
-    };
-    let event_kind = event.kind();
-    if !matrix.get(event_kind).copied().unwrap_or(false) {
-        return;
     }
+}
 
-    let send_fut = provider.send(&event);
-    match tokio::time::timeout(PROVIDER_SEND_TIMEOUT, send_fut).await {
-        Ok(Ok(())) => {
-            // A script's `send` only queues the run; its own worker
-            // logs how the run ended.
-            let message = if provider.kind() == "script" {
-                "queued"
-            } else {
-                "sent"
-            };
-            crate::services::logger::info(
-                &db,
-                LogCategory::Notifications,
-                message,
-                &format!(
-                    "provider={} kind={} event={}",
-                    provider.name(),
-                    provider.kind(),
-                    event_kind,
-                ),
-            )
-            .await;
-        }
-        Ok(Err(e)) => {
-            crate::services::logger::warn(
-                &db,
-                LogCategory::Notifications,
-                "send failed",
-                &format!(
-                    "provider={} kind={} event={} err={}",
-                    provider.name(),
-                    provider.kind(),
-                    event_kind,
-                    truncate(&e, 500),
-                ),
-            )
-            .await;
-        }
-        Err(_) => {
-            crate::services::logger::warn(
-                &db,
-                LogCategory::Notifications,
-                "send timed out",
-                &format!(
-                    "provider={} kind={} event={} after={}s",
-                    provider.name(),
-                    provider.kind(),
-                    event_kind,
-                    PROVIDER_SEND_TIMEOUT.as_secs(),
-                ),
-            )
-            .await;
+async fn fan_out_one(
+    cache: NotificationProviders,
+    provider_id: i64,
+    db: SqlitePool,
+    event: NotificationEvent,
+) {
+    let event_kind = event.kind();
+    let Some(provider) = wanted_by(&cache, &db, provider_id, event_kind).await else {
+        return;
+    };
+    let lane = match provider.receiver() {
+        Some(receiver) => match lane::join(receiver) {
+            Some(lane) => Some(lane),
+            None => {
+                crate::services::logger::warn(
+                    &db,
+                    LogCategory::Notifications,
+                    "send failed",
+                    &format!(
+                        "provider={} kind={} event={} err={} events are already waiting to be sent there",
+                        provider.name(),
+                        provider.kind(),
+                        event_kind,
+                        lane::LANE_CAPACITY,
+                    ),
+                )
+                .await;
+                return;
+            }
+        },
+        None => None,
+    };
+    let _turn = match &lane {
+        Some(lane) => Some(lane.lock().await),
+        None => None,
+    };
+
+    let mut tries = 0;
+    loop {
+        // Asked again after every wait, so deleting, disabling or changing
+        // the provider, or unticking the event, reaches what still waits.
+        let Some(provider) = wanted_by(&cache, &db, provider_id, event_kind).await else {
+            return;
+        };
+        let who = format!(
+            "provider={} kind={} event={}",
+            provider.name(),
+            provider.kind(),
+            event_kind
+        );
+        tries += 1;
+        match tokio::time::timeout(PROVIDER_SEND_TIMEOUT, provider.send(&event)).await {
+            Ok(Ok(())) => {
+                // A script's `send` only queues the run; its own worker
+                // logs how the run ended.
+                let message = if provider.kind() == "script" {
+                    "queued"
+                } else {
+                    "sent"
+                };
+                crate::services::logger::info(&db, LogCategory::Notifications, message, &who).await;
+                return;
+            }
+            Ok(Err(e)) => {
+                if let Some(wait) = lane::retry_in(&e, tries) {
+                    tracing::debug!("notifications: {who} is rate-limited, waiting {wait:?}: {e}");
+                    tokio::time::sleep(wait).await;
+                    continue;
+                }
+                crate::services::logger::warn(
+                    &db,
+                    LogCategory::Notifications,
+                    "send failed",
+                    &format!("{who} err={}", truncate(&e.to_string(), 500)),
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                crate::services::logger::warn(
+                    &db,
+                    LogCategory::Notifications,
+                    "send timed out",
+                    &format!("{who} after={}s", PROVIDER_SEND_TIMEOUT.as_secs()),
+                )
+                .await;
+                return;
+            }
         }
     }
 }
@@ -691,11 +778,11 @@ mod tests {
         fn kind(&self) -> &'static str {
             "test"
         }
-        async fn send(&self, _event: &NotificationEvent) -> Result<(), String> {
+        async fn send(&self, _event: &NotificationEvent) -> Result<(), SendError> {
             self.sent.fetch_add(1, Ordering::SeqCst);
             match &self.behavior {
                 Behavior::Ok => Ok(()),
-                Behavior::Err(e) => Err(e.clone()),
+                Behavior::Err(e) => Err(e.clone().into()),
                 Behavior::Hang => {
                     // Hang past the dispatcher's per-provider timeout.
                     tokio::time::sleep(PROVIDER_SEND_TIMEOUT * 3).await;
@@ -767,18 +854,27 @@ mod tests {
         let script =
             script::ScriptProvider::from_row(2, "post".into(), r#"{"path": "/x/post.sh"}"#, db)
                 .unwrap();
-        *state.notification_providers.write().await = Arc::new(vec![Arc::new(script)]);
+        // A receiver that takes its time is no reason to hold the file.
+        let slow = RecordingProvider {
+            id,
+            name: "slow".into(),
+            sent: sent.clone(),
+            behavior: Behavior::Hang,
+        };
+        *state.notification_providers.write().await =
+            Arc::new(vec![Arc::new(slow), Arc::new(script)]);
         import().await;
         assert!(script::at_work_on(&folder, 5..=5).is_some());
         // The event is off for this script: nothing is queued, and the
-        // claim goes with the dispatch.
-        for _ in 0..500 {
-            if script::at_work_on(&folder, 5..=5).is_none() {
-                return;
-            }
+        // claim ends once that is known.
+        let raised = Instant::now();
+        while script::at_work_on(&folder, 5..=5).is_some() {
+            assert!(
+                raised.elapsed() < PROVIDER_SEND_TIMEOUT / 2,
+                "the claim waits for the slow receiver"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("the claim outlived the dispatch");
     }
 
     #[tokio::test]

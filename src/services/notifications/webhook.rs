@@ -20,7 +20,9 @@ use sha2::Sha256;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{NotificationEvent, NotificationProvider, TestSendResult, truncate};
+use super::{
+    NotificationEvent, NotificationProvider, SendError, TestSendResult, retry_after, truncate,
+};
 
 /// Notifications are small POSTs, usually to a local receiver.
 const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -222,24 +224,36 @@ impl NotificationProvider for WebhookProvider {
         "webhook"
     }
 
-    async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
+    fn receiver(&self) -> Option<&str> {
+        Some(&self.config.url)
+    }
+
+    async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
         let answer = post_event(&self.config, event).await?;
         if answer.status.is_success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "receiver returned {} ({}): {}",
-                answer.status.as_u16(),
-                answer.status.canonical_reason().unwrap_or(""),
-                answer.body
-            ))
+            return Ok(());
         }
+        let reason = format!(
+            "receiver returned {} ({}): {}",
+            answer.status.as_u16(),
+            answer.status.canonical_reason().unwrap_or(""),
+            answer.body
+        );
+        Err(if answer.status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            SendError::RateLimited {
+                retry_after: answer.retry_after,
+                reason,
+            }
+        } else {
+            SendError::Failed(reason)
+        })
     }
 }
 
 /// What the receiver answered.
 struct Answer {
     status: reqwest::StatusCode,
+    retry_after: Option<Duration>,
     /// Its body, cut for the log, or for a redirect that was not followed
     /// a sentence saying so.
     body: String,
@@ -269,10 +283,12 @@ async fn post_event(config: &WebhookConfig, event: &NotificationEvent) -> Result
             Err(e) => return Err(format!("transport error: {}", e.without_url())),
         };
         let status = response.status();
+        let retry_after = retry_after(&response);
         let Some(next) = redirect_target(&response) else {
             let body = response.text().await.unwrap_or_default();
             return Ok(Answer {
                 status,
+                retry_after,
                 body: truncate(&body, RESPONSE_BODY_LOG_CAP),
             });
         };
@@ -284,6 +300,7 @@ async fn post_event(config: &WebhookConfig, event: &NotificationEvent) -> Result
         // Only the host: the rest of the address can hold a token.
         return Ok(Answer {
             status,
+            retry_after,
             body: format!(
                 "it redirects to another address on {}, so the event was not delivered. Enter the address that accepts it",
                 next.origin().ascii_serialization()

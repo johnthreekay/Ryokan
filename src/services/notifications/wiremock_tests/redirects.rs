@@ -39,7 +39,8 @@ async fn a_redirect_to_another_host_is_not_followed() {
         let err = provider
             .send(&sample_event())
             .await
-            .expect_err("the redirect is the receiver's answer");
+            .expect_err("the redirect is the receiver's answer")
+            .to_string();
         assert!(err.contains("307"), "{err}");
     }
 }
@@ -164,7 +165,8 @@ async fn a_redirect_to_a_sign_in_page_is_reported_and_not_followed() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("nothing was delivered");
+        .expect_err("nothing was delivered")
+        .to_string();
     let tested = send_test(&provider, &sample_event()).await.unwrap();
     assert_eq!(tested.status, 302);
     for said in [err, tested.body] {

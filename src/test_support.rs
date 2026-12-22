@@ -16,7 +16,7 @@ use crate::AppState;
 use crate::handlers;
 use crate::services::custom_formats::CompiledCfCache;
 use crate::services::download_client::DownloadClient;
-use crate::services::notifications::{NotificationEvent, NotificationProvider};
+use crate::services::notifications::{NotificationEvent, NotificationProvider, SendError};
 use crate::services::progress::ProgressRegistry;
 
 /// Folders nothing can be removed from, as a media server that runs as
@@ -141,7 +141,7 @@ pub async fn record_notifications(state: &AppState) -> RecordedEvents {
         fn kind(&self) -> &'static str {
             "test"
         }
-        async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
+        async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
             self.seen.lock().unwrap().push(event.clone());
             Ok(())
         }

@@ -26,9 +26,10 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use std::time::Duration;
 
-use super::{NotificationEvent, NotificationProvider, TestSendResult, truncate};
+use super::{
+    NotificationEvent, NotificationProvider, SendError, TestSendResult, retry_after, truncate,
+};
 use crate::services::notifications::webhook::WEBHOOK_HTTP_CLIENT;
 
 /// Discord's embed limits
@@ -126,7 +127,11 @@ impl NotificationProvider for DiscordProvider {
         "discord"
     }
 
-    async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
+    fn receiver(&self) -> Option<&str> {
+        Some(&self.webhook_url)
+    }
+
+    async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
         let cover_url = resolve_cover_url(event, &self.db).await;
         let payload = build_payload(event, cover_url.as_deref());
         post_payload(&self.webhook_url, &payload).await.map(|_| ())
@@ -141,7 +146,9 @@ pub async fn send_test(
 ) -> Result<TestSendResult, String> {
     let cover_url = resolve_cover_url(event, &provider.db).await;
     let payload = build_payload(event, cover_url.as_deref());
-    post_payload(&provider.webhook_url, &payload).await
+    post_payload(&provider.webhook_url, &payload)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// `series.cover_url` for events that carry a `series_id`. `None` on any
@@ -165,7 +172,7 @@ async fn resolve_cover_url(event: &NotificationEvent, db: &SqlitePool) -> Option
         .filter(|s| !s.is_empty())
 }
 
-async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResult, String> {
+async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResult, SendError> {
     let response = match WEBHOOK_HTTP_CLIENT
         .post(webhook_url)
         .json(payload)
@@ -174,21 +181,26 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
     {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
-            return Err("Discord POST timed out".into());
+            return Err("Discord POST timed out".to_string().into());
         }
-        Err(e) => return Err(format!("Discord POST failed: {}", e.without_url())),
+        Err(e) => return Err(format!("Discord POST failed: {}", e.without_url()).into()),
     };
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         // Discord allows 5 requests per 2 s per webhook, plus a global
-        // limit. No retry: the event is logged and dropped.
-        let retry_after = parse_retry_after(&response);
+        // limit.
+        let retry_after = retry_after(&response);
+        let asked = retry_after.map_or("not given".to_string(), |wait| {
+            format!("{}s", wait.as_secs_f64())
+        });
         let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Discord 429 (retry-after={}s): {}",
-            retry_after.as_secs(),
-            truncate(&body, RESPONSE_BODY_LOG_CAP)
-        ));
+        return Err(SendError::RateLimited {
+            retry_after,
+            reason: format!(
+                "Discord 429 (retry-after={asked}): {}",
+                truncate(&body, RESPONSE_BODY_LOG_CAP)
+            ),
+        });
     }
     let status_u16 = status.as_u16();
     let body = response.text().await.unwrap_or_default();
@@ -202,22 +214,9 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
             "Discord {}: {}",
             status_u16,
             truncate(&body, RESPONSE_BODY_LOG_CAP)
-        ))
+        )
+        .into())
     }
-}
-
-/// The `Retry-After` header in seconds (may be fractional), else 1 s.
-///
-/// The `is_finite` filter matters: `Duration::from_secs_f64` panics on
-/// infinity and NaN, which a receiver can send.
-fn parse_retry_after(resp: &reqwest::Response) -> Duration {
-    resp.headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|secs| secs.is_finite())
-        .map(|secs| Duration::from_secs_f64(secs.max(0.0)))
-        .unwrap_or(Duration::from_secs(1))
 }
 
 /// Build the Discord webhook JSON envelope for a `NotificationEvent`.

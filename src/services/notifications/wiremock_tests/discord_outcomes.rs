@@ -57,7 +57,8 @@ async fn discord_429_includes_retry_after_in_error_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("429 must surface as Err");
+        .expect_err("429 must surface as Err")
+        .to_string();
     assert!(err.contains("429"), "got: {err}");
     assert!(
         err.contains("retry-after=2"),
@@ -79,14 +80,15 @@ async fn discord_429_without_retry_after_still_returns_err() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("429 must surface as Err");
+        .expect_err("429 must surface as Err")
+        .to_string();
     assert!(err.contains("429"), "got: {err}");
 }
 
 #[tokio::test]
 async fn discord_429_with_infinity_retry_after_does_not_panic() {
-    // `Duration::from_secs_f64(INFINITY)` panics; the value must be
-    // filtered out.
+    // `Duration::from_secs_f64(INFINITY)` panics; the value reads as none
+    // given.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/webhooks/123/abc"))
@@ -101,10 +103,10 @@ async fn discord_429_with_infinity_retry_after_does_not_panic() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("429 still surfaces as Err on Infinity retry-after");
+        .expect_err("429 still surfaces as Err on Infinity retry-after")
+        .to_string();
     assert!(err.contains("429"), "got: {err}");
-    // Falls back to the 1-second default per `parse_retry_after`.
-    assert!(err.contains("retry-after=1s"), "got: {err}");
+    assert!(err.contains("retry-after=not given"), "got: {err}");
 }
 
 #[tokio::test]
@@ -119,7 +121,8 @@ async fn discord_5xx_returns_err_with_status_in_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("5xx must surface as Err");
+        .expect_err("5xx must surface as Err")
+        .to_string();
     assert!(err.contains("503"), "got: {err}");
     assert!(err.contains("upstream down"), "got: {err}");
 }
@@ -138,7 +141,8 @@ async fn discord_4xx_with_huge_body_truncates_in_error_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("4xx must surface as Err");
+        .expect_err("4xx must surface as Err")
+        .to_string();
     assert!(
         err.len() < 1_000,
         "error must be truncated; got {} chars",

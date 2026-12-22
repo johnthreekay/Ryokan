@@ -18,7 +18,8 @@ async fn http_4xx_returns_err_with_status_in_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("4xx must surface as Err");
+        .expect_err("4xx must surface as Err")
+        .to_string();
     assert!(
         err.contains("401"),
         "error message must include the status code, got: {err}"
@@ -41,7 +42,8 @@ async fn http_5xx_returns_err_with_status_in_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("5xx must surface as Err");
+        .expect_err("5xx must surface as Err")
+        .to_string();
     assert!(err.contains("503"), "got: {err}");
 }
 
@@ -59,7 +61,8 @@ async fn receiver_body_is_truncated_to_response_log_cap() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("5xx must surface as Err");
+        .expect_err("5xx must surface as Err")
+        .to_string();
     // Margin for the message's prefix.
     assert!(
         err.len() < 1_000,

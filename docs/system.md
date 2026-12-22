@@ -90,6 +90,8 @@ This section sets where Ryokan sends notifications.
 
 For each one, choose which events it gets: Grabbed, Imported, Import failed, Misgrab detected, Needs review, Indexer down, Download client unreachable, Account re-link required, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.
 
+If Discord or a webhook limits how fast it takes messages, Ryokan waits as long as it asks and then sends the rest, so the messages for a season pack can take a moment to arrive.
+
 Download client unreachable is not sent in the first minute and a half after Ryokan starts. A client that starts together with Ryokan needs a moment before it answers. One that is still down after that is reported.
 
 ??? note "Verifying webhook signatures"

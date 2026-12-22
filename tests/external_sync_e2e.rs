@@ -305,7 +305,7 @@ async fn watch_list_sync_flips_auth_failed_on_400_invalid_token_response() {
 async fn watch_list_sync_emits_relink_notification_only_on_false_to_true_transition() {
     let _gate = ENV_LOCK.lock().await;
     use async_trait::async_trait;
-    use ryokan::services::notifications::{NotificationEvent, NotificationProvider};
+    use ryokan::services::notifications::{NotificationEvent, NotificationProvider, SendError};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -325,7 +325,7 @@ async fn watch_list_sync_emits_relink_notification_only_on_false_to_true_transit
         fn kind(&self) -> &'static str {
             "test"
         }
-        async fn send(&self, _event: &NotificationEvent) -> Result<(), String> {
+        async fn send(&self, _event: &NotificationEvent) -> Result<(), SendError> {
             self.sent.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
