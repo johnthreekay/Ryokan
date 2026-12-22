@@ -85,7 +85,7 @@ An indexer can have a **Seed ratio** and a **Seed time** (minutes). Ryokan passe
 | Client | Seed ratio | Seed time |
 |---|---|---|
 | qBittorrent | Per-torrent ratio limit | Per-torrent seeding time limit |
-| Transmission | Per-torrent ratio limit | Idle limit: the torrent stops after that many minutes without uploading |
+| Transmission | Per-torrent ratio limit | Idle limit: the torrent stops after that many minutes without uploading. Transmission can't hold more than 65,535 minutes (45 days), so a longer time sets no idle limit |
 | Deluge | Per-torrent stop ratio | Ignored |
 | rTorrent | Ignored | Ignored |
 | SABnzbd | Not applicable | Not applicable |

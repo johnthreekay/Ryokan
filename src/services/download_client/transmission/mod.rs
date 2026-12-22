@@ -587,7 +587,9 @@ impl DownloadClient for TransmissionClient {
     ///
     /// Transmission has no total seed time, so `time_minutes` becomes the
     /// idle limit (minutes of inactivity): never a stop before N minutes,
-    /// possibly well after while peers keep pulling.
+    /// possibly well after while peers keep pulling. It keeps the limit in
+    /// 16 bits and drops the rest without an error (a year comes out as 22
+    /// hours), so a longer one is sent as no idle limit.
     ///
     /// A `None` is left out, not sent as mode 0, so an existing
     /// per-torrent rule stays.
@@ -606,8 +608,21 @@ impl DownloadClient for TransmissionClient {
             args.insert("seedRatioMode".to_string(), json!(1));
         }
         if let Some(minutes) = rules.time_minutes {
-            args.insert("seedIdleLimit".to_string(), json!(minutes));
-            args.insert("seedIdleMode".to_string(), json!(1));
+            match u16::try_from(minutes) {
+                Ok(minutes) => {
+                    args.insert("seedIdleLimit".to_string(), json!(minutes));
+                    args.insert("seedIdleMode".to_string(), json!(1));
+                }
+                Err(_) => {
+                    tracing::info!(
+                        target: "ryokan::download_client::transmission",
+                        hash = %info_hash,
+                        "a seed time of {minutes} minutes is past Transmission's longest idle limit ({}): the torrent gets none",
+                        u16::MAX
+                    );
+                    args.insert("seedIdleMode".to_string(), json!(2));
+                }
+            }
         }
         if args.len() == 1 {
             return Ok(());

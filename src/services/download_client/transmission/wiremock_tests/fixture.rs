@@ -79,3 +79,18 @@ pub(super) async fn new_fixture() -> (MockServer, TransmissionClient) {
     let client = TransmissionClient::new(&server.uri(), "", "", "ryokan-test");
     (server, client)
 }
+
+/// The arguments of every `method_name` call `server` answered or was
+/// left with, in order. The handshake's 409 is not one.
+pub(super) async fn calls_to(server: &MockServer, method_name: &str) -> Vec<Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|req| req.headers.contains_key("x-transmission-session-id"))
+        .filter_map(|req| req.body_json::<Value>().ok())
+        .filter(|body| body["method"] == method_name)
+        .map(|body| body["arguments"].clone())
+        .collect()
+}
