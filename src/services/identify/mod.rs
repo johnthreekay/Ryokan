@@ -520,6 +520,10 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     // numbers fit no frame the franchise knows (`BLEACH Thousand-Year
     // Blood War S01E43`: Disney+ numbers the four cours as one season).
     // A year or format it fails still rules it out (`Ranma 1/2 (2024)`).
+    // So does a later season's tag that is the target's, when the target's
+    // names say as much of the title as one of the rival's: the first
+    // season only has a synonym the second lacks (`侦探已经死了。 第二季 /
+    // The Detective Is Already Dead Season 2 - 02`).
     if let Some(r) = unfit
         .iter()
         .filter(|r| {
@@ -527,6 +531,10 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
                 && r.unsaid_marked == Some(0)
                 && r.said.len() > t.said.len()
                 && r.said.is_superset(&t.said)
+                && !(later_season
+                    && r.fits.season == Some(Fit::No)
+                    && t.fits.season == Some(Fit::Yes)
+                    && r.said_in_the_words_of(&t, target, view))
         })
         .min_by_key(|r| closeness(r))
     {
@@ -2019,6 +2027,23 @@ impl<'a> Evidence<'a> {
             marked,
             names_stated_marker,
         }
+    }
+
+    /// Whether the title says one of this rival's canonical names in full
+    /// with no word but those the target's names say too.
+    fn said_in_the_words_of(&self, t: &Evidence, target: &EntryCard, view: &TitleView) -> bool {
+        NameFields::CANONICAL
+            .into_iter()
+            .filter(|f| target.names.has(*f))
+            .flat_map(|f| self.entry.names.get(f))
+            .any(|form| {
+                unsaid_in(form, view) == Some(0)
+                    && form
+                        .latin
+                        .iter()
+                        .chain(&form.cjk)
+                        .all(|w| t.said.contains(w))
+            })
     }
 }
 

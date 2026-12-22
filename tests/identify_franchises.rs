@@ -971,6 +971,14 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[Erai-raws] Hataraku Maou-sama!! - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][RUS]",
         Ambiguous(15809),
     ),
+    // Only the first season has the Chinese name, and the title says
+    // which season it is. (Nyaa.)
+    (
+        "tantei-wa-mou",
+        152677,
+        "[LoliHouse] 侦探已经，死了。 第二季 / Tantei wa Mou, Shindeiru. S2 - 02 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
+        Target,
+    ),
     // Counted from 1, the episode 0 makes 13 the first cour's last.
     (
         "tales-of-zestiria",
@@ -1289,6 +1297,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("kusuriya-no-hitorigoto", &[161645]),
     ("chitose", &[180082]),
     ("zettai-karen-children", &[4038]),
+    ("tantei-wa-mou", &[128712]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request

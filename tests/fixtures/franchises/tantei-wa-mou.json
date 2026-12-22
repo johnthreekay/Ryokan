@@ -1,0 +1,73 @@
+{
+  "name": "tantei-wa-mou",
+  "roots": [
+    128712
+  ],
+  "nodes": [
+    {
+      "id": 128712,
+      "mal_id": 46471,
+      "title_romaji": "Tantei wa mou, Shindeiru.",
+      "title_english": "The Detective Is Already Dead",
+      "title_native": "探偵はもう、死んでいる。",
+      "synonyms": [
+        "La detective esta muerta.",
+        "Tanmoshi",
+        "侦探已经，死了",
+        "侦探已死",
+        "นักสืบตายแล้ว",
+        "Детектив уже мёртв",
+        "Si Detektif Sudah Mati"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2021,
+      "end_year": 2021
+    },
+    {
+      "id": 152677,
+      "mal_id": 52480,
+      "title_romaji": "Tantei wa mou, Shindeiru. Season 2",
+      "title_english": "The Detective Is Already Dead Season 2",
+      "title_native": "探偵はもう、死んでいる。Season2",
+      "synonyms": [
+        "The Detective Is Already Dead Season 2",
+        "La detective esta muerta. 2",
+        "Tanmoshi 2",
+        "นักสืบตายเเล้ว ภาค 2",
+        "たんもし 2"
+      ],
+      "format": "TV",
+      "episodes": 13,
+      "season_year": 2026,
+      "end_year": null
+    }
+  ],
+  "edges": [
+    {
+      "from": 128712,
+      "to": 152677,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 152677,
+      "to": 128712,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 128712,
+      "tvdb_id": 397197,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 152677,
+      "tvdb_id": 397197,
+      "season": 2,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": []
+}
