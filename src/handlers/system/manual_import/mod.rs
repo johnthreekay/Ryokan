@@ -34,7 +34,7 @@ use crate::services::manual_import::{
     import::{import_progress_id, start_import},
     preview::{self, FileView, GroupCounts, GroupView, ProjectionContext, SessionSummary},
     session,
-    walk::WalkStats,
+    walk::{self, WalkStats},
 };
 use crate::services::media;
 use crate::services::recycle::human_bytes;
@@ -919,10 +919,7 @@ fn validate_start(form: &StartForm, media_root: &str) -> Result<ImportSession, S
             root.display()
         ));
     }
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let canonical_media =
-        std::fs::canonicalize(media_root).unwrap_or_else(|_| PathBuf::from(media_root));
-    if canonical_root.starts_with(&canonical_media) {
+    if walk::is_inside(&root, std::path::Path::new(media_root)) {
         return Err(format!(
             "{} is inside your Ryokan media root ({}). Ryokan already tracks files there; point the wizard at a folder outside it.",
             root.display(),
