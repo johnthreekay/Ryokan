@@ -235,12 +235,28 @@ pub fn judge_release_for_episode(
     source::judge_upgrade(policy, &existing_file, &candidate, false)
 }
 
-/// An on-disk episode a release covers and may not replace, with the
-/// reason.
+/// An episode a release covers and may not replace, or may not download
+/// a second time, with the reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoverageRefusal {
     pub episode: i32,
     pub rejection: source::UpgradeRejection,
+}
+
+/// Goes on from "a release that".
+impl std::fmt::Display for CoverageRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { episode, rejection } = self;
+        match rejection {
+            source::UpgradeRejection::Downloading => {
+                write!(
+                    f,
+                    "also holds episode {episode}, which is already downloading"
+                )
+            }
+            _ => write!(f, "would also replace episode {episode} ({rejection})"),
+        }
+    }
 }
 
 /// What an automatic grab needs to know about the files it would
@@ -255,6 +271,9 @@ pub struct CoverageContext<'a> {
     /// The episodes only a file of an unclear season holds
     /// (`own_season::SeriesFiles::unclear_episodes`).
     pub unclear: &'a HashSet<i32>,
+    /// The episodes on their way (`episode_tags::downloading_episodes`),
+    /// what this search has sent included. Only an upgrade asks.
+    pub downloading: &'a HashSet<i32>,
     /// The series' Upgrades switch.
     pub series_allows_upgrades: bool,
     /// The release is from a private tracker and the series takes no
@@ -268,6 +287,11 @@ pub struct CoverageContext<'a> {
 /// alone would ask: the Upgrades switch, the private-tracker rule, the pin,
 /// the same-episodes rule, and `judge_release_for_episode`. Judging a pack
 /// only against the searched episode let it replace a pinned file beside.
+///
+/// An upgrade takes no release holding an episode that is downloading
+/// either: for one file, a pack would bring every single just sent again.
+/// It can wait. A missing episode cannot, when its only release is a file
+/// that holds its neighbor too.
 ///
 /// `judged` is the episode the caller judges itself (its upgrade
 /// target), left out here. `Err` names the lowest episode refused.
@@ -285,10 +309,13 @@ pub fn judge_release_coverage(
         if judged == Some(episode) {
             continue;
         }
+        let refuse = |rejection| Err(CoverageRefusal { episode, rejection });
+        if judged.is_some() && ctx.downloading.contains(&episode) {
+            return refuse(source::UpgradeRejection::Downloading);
+        }
         let Some(file) = ctx.disk_files.iter().find(|f| f.holds(episode)) else {
             continue;
         };
-        let refuse = |rejection| Err(CoverageRefusal { episode, rejection });
         if ctx.unclear.contains(&episode) {
             return refuse(crate::services::own_season::SeriesFiles::refusal(file));
         }
@@ -814,6 +841,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 auto_search::SearchTarget::Episode(n) => GrabFor::Episode(*n),
                 auto_search::SearchTarget::Single => GrabFor::Single,
             };
+            // Read for each target: the last one's grab is in it.
+            let downloading = episode_tags::downloading_episodes(&state.db, row.id).await;
             let coverage = CoverageContext {
                 policy: &policy,
                 cfs: &cfs,
@@ -821,6 +850,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 disk_files: &disk_files,
                 releases: &releases,
                 unclear: &unclear,
+                downloading: &downloading,
                 // A series with upgrades off is skipped above, and a
                 // private tracker's release below.
                 series_allows_upgrades: true,
@@ -828,8 +858,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             };
             // The best release that may be grabbed. A release above the
             // resolutions the settings name, one refused over a file above
-            // them, one that covers an episode it may not replace, or one
-            // that is no upgrade for a reason of its own
+            // them, one that covers an episode it may not replace or that is
+            // downloading, or one that is no upgrade for a reason of its own
             // (`UpgradeRejection::tries_the_next`) gives way to the next, so
             // it does not hide the release ranked behind it.
             // The other checks end the target.
@@ -1003,10 +1033,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     logger::debug(
                         &state.db,
                         LogCategory::AutoSearch,
-                        &format!(
-                            "Upgrade: {} {} passed over a release that would replace episode {} — {}",
-                            title, label, refusal.episode, refusal.rejection
-                        ),
+                        &format!("Upgrade: {title} {label} passed over a release that {refusal}"),
                         &result.title,
                     )
                     .await;

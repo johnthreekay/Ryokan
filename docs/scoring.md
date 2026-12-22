@@ -83,6 +83,8 @@ Many BluRay files don't say what they are in their names. When Ryokan can't tell
 
 The new release has to be certain too. When the title of an older show's batch doesn't name a source, Ryokan guesses that it's a BluRay, but a guess doesn't replace a WEB or BluRay file of the same resolution. Ryokan reads the batch's Nyaa page first. A line like "Source: BDMV" there makes it a BluRay. A passing mention doesn't, because groups also advertise their BluRay releases on the pages of their WEB ones. The release your file came from is never downloaded again as an upgrade.
 
+A pack isn't grabbed as an upgrade while one of its episodes is downloading from another release.
+
 The daily upgrade search only looks at files below the quality cutoff. Revision and score upgrades for files that already meet it come through RSS.
 
 **Propers and repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.

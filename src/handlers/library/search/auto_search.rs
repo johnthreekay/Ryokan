@@ -708,6 +708,11 @@ async fn run_auto_search_targets_with_upgrades(
             auto_search::SearchTarget::Episode(n) if is_upgrade => Some(*n),
             _ => None,
         };
+        // Read for each target: what this search has sent is in it.
+        let downloading = match (judged, series_id) {
+            (Some(_), Some(sid)) => episode_tags::downloading_episodes(&state.db, sid).await,
+            _ => std::collections::HashSet::new(),
+        };
         let mut best_pick = None;
         let mut ranked = ranked.into_iter();
         for result in ranked.by_ref() {
@@ -838,6 +843,7 @@ async fn run_auto_search_targets_with_upgrades(
                 disk_files: &upgrades.disk_files,
                 releases: &releases,
                 unclear: &upgrades.unclear,
+                downloading: &downloading,
                 series_allows_upgrades: upgrades.allow_upgrades,
                 private_tracker_blocked: result
                     .indexer_id
@@ -865,20 +871,14 @@ async fn run_auto_search_targets_with_upgrades(
                     logger::debug(
                         &state.db,
                         LogCategory::AutoSearch,
-                        &format!(
-                            "{}: passed over a release that would replace episode {}: {}",
-                            label, refusal.episode, refusal.rejection
-                        ),
+                        &format!("{label}: passed over a release that {refusal}"),
                         &result.title,
                     )
                     .await;
                     passed_over.get_or_insert(if refusal.episode == own_episode(&search_target) {
                         refusal.rejection.to_string()
                     } else {
-                        format!(
-                            "skipped a release that would also replace episode {} ({})",
-                            refusal.episode, refusal.rejection
-                        )
+                        format!("skipped a release that {refusal}")
                     });
                 }
             }

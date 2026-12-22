@@ -6894,6 +6894,269 @@ async fn a_refused_pack_gives_way_to_the_release_ranked_behind_it() {
     unset_nyaa_base();
 }
 
+// ─── A pack beside what is already downloading ─────────────────────
+
+const ERAI_PACK: (&str, u64) = (
+    "[Erai-raws] 86 Eighty-Six Part 2 - 01 ~ 12 [1080p][Multiple Subtitle]",
+    0x9501,
+);
+/// Part 2's episodes 1, 2 and 11, as the season counts them.
+const SUBSPLEASE_12: (&str, u64) = (
+    "[SubsPlease] 86 - Eighty Six - 12 (1080p) [5D1A3C41].mkv",
+    0x9502,
+);
+const SUBSPLEASE_13: (&str, u64) = (
+    "[SubsPlease] 86 - Eighty Six - 13 (1080p) [87C492A3].mkv",
+    0x9503,
+);
+const SUBSPLEASE_22: (&str, u64) = (
+    "[SubsPlease] 86 - Eighty Six - 22 (1080p) [7AD00548].mkv",
+    0x9504,
+);
+
+/// 86 EIGHTY-SIX Part 2 with `files` on disk, the first its episode 1, and
+/// episodes 1, 2 and 11 monitored. The pack's group outranks the others.
+async fn eighty_six_part_2(
+    files: &[&str],
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let titles = |id: i64, romaji: &str, english: &str, episodes: i32| AnimeDetail {
+        title_romaji: romaji.into(),
+        title_english: english.into(),
+        title_native: String::new(),
+        episodes: Some(episodes),
+        season_year: Some(2021),
+        end_year: Some(2021 + i32::from(episodes == 12)),
+        ..detail_for(id, "")
+    };
+    let first = titles(116589, "86: Eighty Six", "86 EIGHTY-SIX", 11);
+    let mut part_2 = titles(131586, "86: Eighty Six Part 2", "86 EIGHTY-SIX Part 2", 12);
+    part_2.relations = vec![ryokan::services::anilist::RelatedEntry {
+        id: first.id,
+        id_mal: None,
+        title_romaji: first.title_romaji.clone(),
+        title_english: first.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".into(),
+        status: "FINISHED".into(),
+        status_display: String::new(),
+        episodes: first.episodes,
+        relation_type: "PREQUEL".into(),
+        season_year: first.season_year,
+        media_type: "ANIME".into(),
+    }];
+    ryokan::services::anibridge::seed_tvdb_ranges_for_tests(&[
+        (first.id, 378609, 1, 1, 11),
+        (part_2.id, 378609, 1, 12, 23),
+    ])
+    .await;
+    let (state, series_id, client, root) = series_on_disk(
+        part_2.id,
+        &part_2.title_english,
+        &[],
+        Config {
+            preferred_groups: "Erai-raws".into(),
+            ..default_config()
+        },
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET episodes = 12, season_year = 2021, end_year = 2022, \
+         cumulative_prior_episodes = 11, cumulative_offset_source = 'rule', \
+         cumulative_offset_season = 1, cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, part_2.id, None, &part_2)
+        .await
+        .unwrap();
+    seed_sequel_in_caches(&state.db, &first, &part_2).await;
+    for file in files {
+        std::fs::write(root.path().join(&part_2.title_english).join(file), b"x").unwrap();
+    }
+    for episode in [1, 2, 11] {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    (state, series_id, client, root)
+}
+
+#[tokio::test]
+async fn a_held_file_of_unknown_source_brings_no_pack_after_the_singles() {
+    // Trix numbers the season through (episodes 1 and 4 here) and its files
+    // name no source, so the held one may be as good as the pack.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let (state, series_id, _client, _root) = eighty_six_part_2(&[
+        "[Trix] 86 (Eighty-Six) S01E12 (AV1 1080p Opus).mkv",
+        "[Trix] 86 (Eighty-Six) S01E15 (AV1 1080p Opus).mkv",
+    ])
+    .await;
+    let kept = "Episode 1: Existing file's source is not known, so it may already be a BluRay";
+
+    // The pack alone, with nothing downloading: the file decides.
+    let nyaa = nyaa_listing_with_blank_pages(&state.db, &[ERAI_PACK]).await;
+    let report = search_series(&state, series_id).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert!(report.skipped.contains(&kept.to_string()), "{report:?}");
+    drop(nyaa);
+
+    let _nyaa =
+        nyaa_listing_with_blank_pages(&state.db, &[ERAI_PACK, SUBSPLEASE_13, SUBSPLEASE_22]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [SUBSPLEASE_13.0, SUBSPLEASE_22.0],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(report.skipped, [kept]);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_search_takes_no_pack_over_the_singles_it_sent() {
+    // Episode 1 is in 720p, so the pack is a better release of it. It also
+    // holds the two missing episodes, which the search has sent by then.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let (state, series_id, _client, _root) =
+        eighty_six_part_2(&["86 EIGHTY-SIX Part 2 - S01E01 (720p) [WEB].mkv"]).await;
+    let without_a_single = [ERAI_PACK, SUBSPLEASE_13, SUBSPLEASE_22];
+    let nyaa = nyaa_listing_with_blank_pages(&state.db, &without_a_single).await;
+    let refused = "Episode 1: skipped a release that also holds episode 2, \
+                   which is already downloading";
+
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [SUBSPLEASE_13.0, SUBSPLEASE_22.0],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert_eq!(report.skipped, [refused]);
+
+    // The same while they download.
+    let report = search_series(&state, series_id).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert_eq!(report.skipped, [refused]);
+    drop(nyaa);
+
+    // Episode 1's own release, ranked behind the pack, is taken.
+    let _nyaa = nyaa_listing_with_blank_pages(
+        &state.db,
+        &[ERAI_PACK, SUBSPLEASE_12, SUBSPLEASE_13, SUBSPLEASE_22],
+    )
+    .await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [SUBSPLEASE_12.0],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_pack_is_taken_when_nothing_it_holds_is_downloading() {
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let (state, series_id, _client, _root) =
+        eighty_six_part_2(&["86 EIGHTY-SIX Part 2 - S01E01 (720p) [WEB].mkv"]).await;
+    let _nyaa = nyaa_listing_with_blank_pages(&state.db, &[ERAI_PACK, SUBSPLEASE_12]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [ERAI_PACK.0],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn the_sweep_takes_no_pack_over_a_single_it_sent() {
+    // Episode 1's own release outranks the pack, which is all there is for
+    // episode 2.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Packers] Cover Show - 01-03 [BD 1080p]", 0x8021),
+        ("[Other] Cover Show - 01 [BD 1080p].mkv", 0x8022),
+    ])
+    .await;
+    let (state, _series_id, client, _root) = series_on_disk(
+        9803,
+        "Cover Show",
+        &[(1, "(720p) [WEB]"), (2, "(720p) [WEB]")],
+        Config {
+            preferred_groups: "Other".into(),
+            ..default_config()
+        },
+    )
+    .await;
+    // The second pass finds episode 1 still downloading.
+    for _ in 0..2 {
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+        assert_eq!(
+            added,
+            [format!("{:040x}", 0x8022)],
+            "{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_missing_episode_takes_a_file_that_also_holds_a_sent_one() {
+    // Nothing else has episode 2. An upgrade can wait, a missing episode is
+    // worth downloading its neighbor twice.
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Other] Span Show - 01 [BD 1080p].mkv", 0x8031),
+        ("[Pairs] Span Show - 01-02 [BD 1080p].mkv", 0x8032),
+    ])
+    .await;
+    let (state, series_id, _client, _root) = series_on_disk(
+        9804,
+        "Span Show",
+        &[(3, "(1080p) [BD Remux]")],
+        Config {
+            preferred_groups: "Other".into(),
+            ..default_config()
+        },
+    )
+    .await;
+    for episode in [1, 2] {
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [
+            "[Other] Span Show - 01 [BD 1080p].mkv",
+            "[Pairs] Span Show - 01-02 [BD 1080p].mkv",
+        ],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
 // ─── What a series search looks for ────────────────────────────────
 
 /// Turn a seeded series into a one-episode film, in its row and its

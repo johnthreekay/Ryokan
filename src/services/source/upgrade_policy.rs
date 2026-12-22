@@ -342,6 +342,8 @@ pub enum UpgradeRejection {
     /// The release comes from an indexer marked as a private tracker
     /// and the series does not allow upgrades from those.
     PrivateTracker,
+    /// Another release holding the episode is downloading.
+    Downloading,
 }
 
 impl UpgradeRejection {
@@ -354,6 +356,7 @@ impl UpgradeRejection {
                 "The release is from a private tracker, which this series does not take upgrades from"
                     .to_string()
             }
+            Self::Downloading => "Another release of the episode is downloading".to_string(),
             Self::ExistingUnclassified => "Existing file quality is unknown".to_string(),
             Self::ExistingSourceUnsure => {
                 "Existing file's source is not known, so it may already be a BluRay".to_string()
@@ -410,6 +413,7 @@ impl UpgradeRejection {
             | Self::FileNotSeen
             | Self::BdmvCrossing
             | Self::LowerQuality
+            | Self::Downloading
             | Self::FormatScoreUnknown => false,
             // The two guesses are not asked about a revision, which the
             // Propers setting makes of the same pair.
