@@ -18,16 +18,21 @@
 //! [`apply_absolute_numbering`] handles a folder with no season and
 //! absolute numbers (`Jujutsu Kaisen - 55.mkv`): when the numbers run past
 //! the matched entry's count, it follows the TV `SEQUEL` chain and routes
-//! each file to the entry whose cumulative range holds it, renumbered.
+//! each file to the entry whose cumulative range holds it, renumbered. A
+//! number or two past a season's end is no such run: disc releases number
+//! their extra episode on (`Durarara!! - 25` after 24), and that is not
+//! the sequel's episode 1.
 //!
 //! Both run on the automatic pass only. A candidate the user picked, or a
 //! title they typed, is taken as given.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::{CandidateFile, SeriesGroup, matching};
 use crate::services::anibridge;
 use crate::services::anilist::{self, AnimeDetail, AnimeEntry};
+use crate::services::post_processing::OVERFLOW_ALLOWANCE;
+use crate::services::source::{self, Source};
 
 /// A search-style entry from a by-id detail fetch, for a mapped
 /// AniList id the title search didn't return.
@@ -479,12 +484,86 @@ async fn sequel_chain(start_id: i64) -> Vec<AnimeEntry> {
     chain
 }
 
+/// How far past an entry's last episode a number still reads as the
+/// entry's own extra. A post-processing pack has the same allowance; an
+/// entry of a few episodes (a one-episode "1st STAGE") has less.
+fn extras_allowed(count: i32) -> i32 {
+    (OVERFLOW_ALLOWANCE as i32).min(count / 4)
+}
+
+/// How many entries of `chain` a folder numbered up to `last` reaches: all
+/// up to the one that holds `last`, as an episode or as an extra.
+fn entries_reached(last: i32, chain: &[AnimeEntry]) -> usize {
+    let mut end = 0;
+    for (idx, e) in chain.iter().enumerate() {
+        let Some(count) = e.episodes.filter(|n| *n > 0) else {
+            return idx + 1;
+        };
+        end += count;
+        if last <= end + extras_allowed(count) {
+            return idx + 1;
+        }
+    }
+    chain.len()
+}
+
+/// Untick the files numbered past the last episode of `group`'s entry when
+/// a later entry could hold them too: one release's extra is another's
+/// first episode of the next season. A disc release beside the season's own
+/// episodes is an extra. A film's number is its place among the films.
+fn untick_unplaced(group: &mut SeriesGroup) {
+    let Some(entry) = group.picked().cloned() else {
+        return;
+    };
+    let count = entry.episodes.unwrap_or(i32::MAX);
+    let numbers = |f: &CandidateFile| f.episode.filter(|_| !f.is_special_of(&entry));
+    let with_its_season = entry.format != "MOVIE"
+        && group
+            .files
+            .iter()
+            .filter_map(numbers)
+            .any(|e| (1..=count).contains(&e));
+    for f in &mut group.files {
+        let past = numbers(f).is_some_and(|e| e > count);
+        if past && !(with_its_season && is_from_a_disc(&f.file_name)) {
+            f.untick_for(&entry);
+        }
+    }
+}
+
+fn is_from_a_disc(file_name: &str) -> bool {
+    matches!(
+        source::classify_release_sync(file_name, None).source,
+        Source::BluRay | Source::Dvd
+    )
+}
+
+/// Whether [`apply_absolute_numbering`] renumbered the group into an entry
+/// and only part of that entry is here. A whole season counted on can be
+/// nothing else; a part may still be a long run of the last season's
+/// extras.
+pub(super) fn is_part_of_a_run(group: &SeriesGroup) -> bool {
+    // A group the TMDB mapping renumbered carries its season.
+    let counted_on =
+        group.tmdb_season.is_none() && group.files.iter().any(|f| f.source_episode.is_some());
+    let whole = || {
+        let count = group.picked().and_then(|e| e.episodes).filter(|n| *n > 0);
+        let held: HashSet<i32> = group
+            .files
+            .iter()
+            .flat_map(CandidateFile::episodes)
+            .collect();
+        count.is_some_and(|n| (1..=n).all(|ep| held.contains(&ep)))
+    };
+    counted_on && !whole()
+}
+
 /// Route absolute-numbered files along `chain`. Returns `(chain index,
 /// files)` buckets in chain order, each file renumbered relative to its
 /// entry (`source_episode` keeps the absolute number when it changed),
 /// plus the files no entry holds (unnumbered, or past the chain's end).
 /// An entry with no known count is open-ended and takes every remaining
-/// number.
+/// number. The last entry also takes its extras, numbered past its count.
 pub fn route_absolute(
     files: &[CandidateFile],
     chain: &[AnimeEntry],
@@ -503,6 +582,9 @@ pub fn route_absolute(
                 break;
             }
         }
+    }
+    if let Some((prior, Some(end))) = ranges.last_mut() {
+        *end += extras_allowed(*end - *prior);
     }
     let mut buckets: BTreeMap<usize, Vec<CandidateFile>> = BTreeMap::new();
     let mut leftovers: Vec<CandidateFile> = Vec::new();
@@ -530,7 +612,9 @@ pub fn route_absolute(
 
 /// Resolve absolute numbering for a seasonless group whose numbers run
 /// past the matched entry's count. Groups the TMDB mapping shaped, groups
-/// with a season, and groups that fit come back unchanged.
+/// with a season, and groups that fit come back unchanged. The chain is
+/// followed only as far as the highest number reaches past an entry's
+/// extras; the last entry reached keeps its own.
 pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
     if group.tmdb_season.is_some() || group.resolved_by_id {
         return vec![group];
@@ -541,20 +625,29 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
     let Some(count) = pick.episodes.filter(|n| *n > 0) else {
         return vec![group];
     };
-    if pick.id <= 0
-        || !group
-            .files
-            .iter()
-            .any(|f| f.episode.is_some_and(|e| e > count))
-    {
+    let last = group
+        .files
+        .iter()
+        .filter(|f| !f.is_special_of(&pick))
+        .filter_map(|f| f.episode)
+        .max()
+        .unwrap_or(0);
+    if pick.id <= 0 || last <= count {
         return vec![group];
     }
     let chain = sequel_chain(pick.id).await;
     if chain.len() < 2 {
         return vec![group];
     }
-    let (buckets, leftovers) = route_absolute(&group.files, &chain);
+    let reached = if pick.format == "MOVIE" {
+        1
+    } else {
+        entries_reached(last, &chain)
+    };
+    let (buckets, leftovers) = route_absolute(&group.files, &chain[..reached]);
     if !buckets.iter().any(|(idx, _)| *idx > 0) {
+        let mut group = group;
+        untick_unplaced(&mut group);
         return vec![group];
     }
 
@@ -583,6 +676,9 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
         } else {
             format!("Absolute numbering; episodes {lo} to {hi} through the sequel chain")
         });
+        if idx + 1 < chain.len() {
+            untick_unplaced(&mut g);
+        }
         out.push(g);
     }
     if !leftovers.is_empty() {
@@ -674,6 +770,104 @@ mod absolute_tests {
             2,
             "200 is past the chain; None has no number"
         );
+    }
+
+    #[test]
+    fn the_chain_is_followed_past_an_entrys_extras_only() {
+        let jjk = [entry(1, Some(24)), entry(2, Some(23)), entry(3, Some(24))];
+        let reached = |last| entries_reached(last, &jjk);
+        assert_eq!([24, 25, 27, 28].map(reached), [1, 1, 1, 2]);
+        // Nor past the second season's, a hop on.
+        assert_eq!([47, 48, 50, 51].map(reached), [2, 2, 2, 3]);
+        assert_eq!(reached(200), 3);
+        // A one-episode entry has no extras, and an airing one no end.
+        let short = [entry(1, Some(1)), entry(2, None), entry(3, Some(12))];
+        assert_eq!([1, 2, 99].map(|n| entries_reached(n, &short)), [1, 2, 2]);
+    }
+
+    #[test]
+    fn the_last_entry_reached_keeps_its_extra() {
+        let chain = [entry(1, Some(24)), entry(2, Some(23))];
+        let files: Vec<_> = [24, 25, 47, 48].map(|n| file(Some(n))).into();
+        let (buckets, leftovers) = route_absolute(&files, &chain);
+        assert!(leftovers.is_empty());
+        let numbers = |b: usize| -> Vec<_> { buckets[b].1.iter().map(|f| f.episode).collect() };
+        assert_eq!(numbers(0), [Some(24)]);
+        assert_eq!(numbers(1), [Some(1), Some(23), Some(24)]);
+    }
+
+    fn picked(files: Vec<CandidateFile>, entry: AnimeEntry) -> SeriesGroup {
+        SeriesGroup {
+            key: "show".into(),
+            parsed_title: "Show".into(),
+            season: None,
+            tmdb_season: None,
+            year: None,
+            query: "Show".into(),
+            files,
+            candidates: vec![entry],
+            pick: Some(0),
+            low_confidence: false,
+            search_error: None,
+            skipped: false,
+            existing: None,
+            resolved_by_id: false,
+            mapping_note: None,
+            search_results: Vec::new(),
+            monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_number_past_the_end_is_ticked_only_for_a_seasons_disc_release() {
+        let ticks = |names: &[(&str, i32)], format: &str| -> Vec<bool> {
+            let files = names
+                .iter()
+                .map(|(name, ep)| CandidateFile {
+                    file_name: name.to_string(),
+                    ..file(Some(*ep))
+                })
+                .collect();
+            let mut show = entry(1, Some(24));
+            show.format = format.into();
+            let mut g = picked(files, show);
+            untick_unplaced(&mut g);
+            // Another pick ticks it again.
+            for f in &g.files {
+                assert_eq!(f.unticked_for, (!f.selected).then_some(1));
+            }
+            g.files.iter().map(|f| f.selected).collect()
+        };
+        let disc = [("Show - 24 [BD].mkv", 24), ("Show - 25 [BD].mkv", 25)];
+        assert_eq!(ticks(&disc, "TV"), [true, true]);
+        assert_eq!(ticks(&disc[1..], "TV"), [false], "the season is not here");
+        assert_eq!(ticks(&disc, "MOVIE"), [true, false]);
+        let plain = [("Show - 24.mkv", 24), ("Show - 25.mkv", 25)];
+        assert_eq!(ticks(&plain, "TV"), [true, false]);
+    }
+
+    #[test]
+    fn a_season_counted_on_is_sure_only_when_all_of_it_is_here() {
+        let run = |episodes: std::ops::RangeInclusive<i32>, count| {
+            let files = episodes
+                .map(|n| CandidateFile {
+                    source_episode: Some(n + 24),
+                    ..file(Some(n))
+                })
+                .collect();
+            picked(files, entry(2, count))
+        };
+        assert!(!is_part_of_a_run(&run(1..=12, Some(12))));
+        assert!(is_part_of_a_run(&run(1..=6, Some(12))));
+        assert!(is_part_of_a_run(&run(1..=12, None)), "still airing");
+        // The TMDB mapping's renumbering is no guess.
+        let mut mapped = run(1..=6, Some(12));
+        mapped.tmdb_season = Some(2);
+        assert!(!is_part_of_a_run(&mapped));
+        assert!(!is_part_of_a_run(&picked(
+            vec![file(Some(3))],
+            entry(1, Some(12))
+        )));
     }
 
     #[test]

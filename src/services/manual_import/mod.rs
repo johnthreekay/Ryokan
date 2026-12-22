@@ -130,8 +130,9 @@ pub struct CandidateFile {
     pub quality_label: String,
     /// Unticked in the preview means "leave this file alone".
     pub selected: bool,
-    /// The entry id of the unsure match [`untick_unsure`] unticked the
-    /// file for, dropped once the user ticks or unticks it by hand.
+    /// The entry id of the match the scan unticked the file for
+    /// ([`untick_unsure`], `mapping::untick_unplaced`), dropped once the
+    /// user ticks or unticks it by hand.
     pub unticked_for: Option<i64>,
     /// The episode number as parsed, when `episode` was renumbered.
     pub source_episode: Option<i32>,
@@ -142,6 +143,13 @@ impl CandidateFile {
     pub fn set_selected(&mut self, selected: bool) {
         self.selected = selected;
         self.unticked_for = None;
+    }
+
+    /// Untick the file because of its match with `entry`. Another pick
+    /// ticks it again (`store_group`).
+    fn untick_for(&mut self, entry: &AnimeEntry) {
+        self.selected = false;
+        self.unticked_for = Some(entry.id);
     }
 
     /// Every episode number the file holds.
@@ -733,11 +741,18 @@ fn entry_anchors(entry: &AnimeEntry) -> SeriesAnchors {
     .with_specials_as_episodes(!media::is_tv_format(&entry.format))
 }
 
+/// Whether a group may be wrong about whose episodes its files are: its
+/// match is one to check, or it is part of a season reached through the
+/// sequel chain ([`mapping::is_part_of_a_run`]).
+fn is_unsure(g: &SeriesGroup) -> bool {
+    g.low_confidence || mapping::is_part_of_a_run(g)
+}
+
 /// Every episode, by entry id, that a group whose match is sure holds.
 fn sure_episodes(groups: &[SeriesGroup]) -> HashSet<(i64, i32)> {
     groups
         .iter()
-        .filter(|g| !g.low_confidence)
+        .filter(|g| !is_unsure(g))
         .filter_map(|g| g.picked().map(|e| (g, e)))
         .flat_map(|(g, e)| {
             g.files
@@ -750,26 +765,25 @@ fn sure_episodes(groups: &[SeriesGroup]) -> HashSet<(i64, i32)> {
 }
 
 /// Untick the files of an unsure match that would take an episode from a
-/// file the library holds or from one in a group whose match is sure. A
-/// wrong match may add a stray file, but it never removes a real one
-/// unless the user ticks it.
+/// file the library holds or from one in a group whose match is sure, and
+/// flag the card. A wrong match may add a stray file, but it never removes
+/// a real one unless the user ticks it.
 fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
-    if !g.low_confidence {
+    if !is_unsure(g) {
         return;
     }
     let Some(entry) = g.picked().cloned() else {
         return;
     };
-    for f in g
-        .files
-        .iter_mut()
-        .filter(|f| f.selected && !f.is_special_of(&entry))
-    {
+    for f in g.files.iter_mut().filter(|f| !f.is_special_of(&entry)) {
         if f.episodes().any(|n| sure.contains(&(entry.id, n)))
             || preview::would_replace(f, g.existing.as_ref())
         {
-            f.selected = false;
-            f.unticked_for = Some(entry.id);
+            g.low_confidence = true;
+            // One the user unticked stays theirs.
+            if f.selected {
+                f.untick_for(&entry);
+            }
         }
     }
 }
@@ -930,7 +944,7 @@ fn revert_renumbering(group: &mut SeriesGroup) {
 /// provider must survive. Only the ticks carry over; copying the files
 /// whole would undo a renumbering revert.
 ///
-/// The ticks [`untick_unsure`] took are off only while its match is the
+/// The ticks the scan took for a match are off only while its match is the
 /// pick: another one brings them back, less those it is unsure of itself.
 fn store_group(
     state: &AppState,
@@ -1345,6 +1359,96 @@ mod tests {
         store_group(&state, &sid, 2, found).unwrap();
         pick_by_id(&state, &sid, 2, 2).await.unwrap();
         assert_eq!(ticks(), [false, true, false]);
+    }
+
+    #[test]
+    fn part_of_a_season_counted_on_takes_no_episode_that_is_held() {
+        let held = |quality: &str| ExistingTag {
+            quality_label: quality.into(),
+            release_title: format!("Show 2 - 01 [{quality}].mkv"),
+            state: "completed".into(),
+            manual_override: false,
+            classification: source::classify_release_sync(
+                &format!("Show 2 - 01 [{quality}].mkv"),
+                None,
+            ),
+        };
+        let library = ExistingSeries {
+            id: 1,
+            anilist_id: 2,
+            title: "Show 2".into(),
+            title_romaji: "Show 2".into(),
+            title_english: "Show 2".into(),
+            title_native: String::new(),
+            season_year: None,
+            folder_name: "Show 2".into(),
+            tags: [(1, held("WEB 720p"))].into(),
+        };
+        let mut sequel = tv(2, "Show 2");
+        sequel.episodes = Some(3);
+        let run = |last: i32| {
+            let files = (1..=last)
+                .map(|n| {
+                    let name = format!("Show/Show - {:02} [BD 1080p].mkv", n + 12);
+                    let mut f = cf(&name, Some("Show"), None, Some(n), None);
+                    f.source_episode = Some(n + 12);
+                    f
+                })
+                .collect();
+            let mut g = group_files(files).0.remove(0);
+            g.candidates = vec![sequel.clone()];
+            g.pick = Some(0);
+            g
+        };
+        let ticks = |groups: &[SeriesGroup]| -> Vec<(Vec<bool>, bool)> {
+            groups
+                .iter()
+                .map(|g| {
+                    let ticked = g.files.iter().map(|f| f.selected).collect();
+                    (ticked, g.low_confidence)
+                })
+                .collect()
+        };
+
+        // From the library.
+        let mut part = run(2);
+        part.existing = Some(library.clone());
+        let mut whole = run(3);
+        whole.existing = Some(library);
+        let mut groups = vec![part, whole];
+        groups[1].candidates[0].id = 3;
+        let sure = sure_episodes(&groups);
+        groups.iter_mut().for_each(|g| untick_unsure(g, &sure));
+        assert_eq!(
+            ticks(&groups),
+            [(vec![false, true], true), (vec![true; 3], false)]
+        );
+
+        // From a card whose files are numbered as the entry is.
+        let mut own = group_files(vec![cf(
+            "Show 2/Show 2 - 02.mkv",
+            Some("Show 2"),
+            None,
+            Some(2),
+            None,
+        )])
+        .0
+        .remove(0);
+        own.candidates = vec![sequel.clone()];
+        own.pick = Some(0);
+        let mut groups = vec![run(2), own];
+        let sure = sure_episodes(&groups);
+        groups.iter_mut().for_each(|g| untick_unsure(g, &sure));
+        assert_eq!(
+            ticks(&groups),
+            [(vec![true, false], true), (vec![true], false)]
+        );
+
+        // Nothing held: nothing to ask.
+        let mut groups = vec![run(2)];
+        let sure = sure_episodes(&groups);
+        groups.iter_mut().for_each(|g| untick_unsure(g, &sure));
+        assert_eq!(ticks(&groups), [(vec![true, true], false)]);
     }
 
     #[test]

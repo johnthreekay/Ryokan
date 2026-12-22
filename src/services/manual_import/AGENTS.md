@@ -27,6 +27,12 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 - **One episode, one file, across the groups of a series too** (`preview::episode_losers`, over the whole session): a show under its English and its Japanese name is two groups of one series (`series_of`). On a tie the file whose own name gives the number beats a renumbered one. A change to one card therefore redraws the others of its series out of band (`group_action`).
 - **An import does no Replace the review did not show.** Each group is projected again on the library as it is, where a file another group placed a moment ago is tagged Unknown (`remember_own_name`) and every named quality beats that. Such a file is left alone, as is one a download brought in after the review.
 
+## Numbers past a season's end
+
+- **A disc release numbers its extra episode on from the last one** (`Durarara!! - 25` after 24, with the sequel's own episode 1 in the library). `apply_absolute_numbering` follows the chain only to the entry that holds the highest number, as an episode or within `extras_allowed` past its end (post-processing's `OVERFLOW_ALLOWANCE`, less for a short entry, none for a one-episode one), at every hop.
+- **Such a file stays with its season, unticked** (`untick_unplaced`) when a later entry follows, since `- 25` alone is also how a weekly release names the next season's first episode. A name that says BD or DVD beside the season's own episodes settles it; without those it does not (Kaizoku's Jujutsu Kaisen season 2 is `- 25 (BD 1080p)`). A film's number is its place among the films and is never followed.
+- **Part of a season reached through the chain takes nothing that is held** (`untick_unsure`, `mapping::is_part_of_a_run`): a file that would replace the library's, or that another card holds under the entry's own number, starts unticked and the card is flagged. A whole season counted on is sure.
+
 ## `S01` that is not TMDB's
 
 A library with one series per AniList entry writes `S01` for every one of them (`Show Season 4 - S01E05`), Ryokan's own naming included, so an import has to read Ryokan's output back.

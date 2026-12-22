@@ -512,6 +512,42 @@ const MEDIA: &[Media] = &[
         2026,
         None,
     ),
+    (
+        6746,
+        "Durarara!!",
+        "Durarara!!",
+        "TV",
+        24,
+        2010,
+        Some(20652),
+    ),
+    (
+        20652,
+        "Durarara!!×2 Shou",
+        "Durarara!! X2",
+        "TV",
+        12,
+        2015,
+        None,
+    ),
+    (
+        100643,
+        "Made in Abyss: Fukaki Tamashii no Reimei",
+        "Made in Abyss: Dawn of the Deep Soul",
+        "MOVIE",
+        1,
+        2020,
+        Some(114745),
+    ),
+    (
+        114745,
+        "Made in Abyss: Retsujitsu no Ougonkyou",
+        "Made in Abyss: The Golden City of the Scorching Sun",
+        "TV",
+        12,
+        2022,
+        None,
+    ),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -548,6 +584,9 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("kaguya-sama love is war season 2", &[112641]),
     ("Reincarnated as a Sword season 2", &[159042]),
     ("Tensei Shitara Ken Deshita season 2", &[159042]),
+    ("Durarara!!", &[6746, 20652]),
+    ("SPY x FAMILY", &[140960, 142838]),
+    ("Made in Abyss Movie 3 - Dawn of the Deep Soul", &[100643]),
 ];
 
 fn media_json(m: &Media) -> serde_json::Value {
@@ -821,6 +860,73 @@ async fn a_tmdb_season_one_is_still_mapped_by_its_numbers() {
     stop_franchises().await;
 }
 
+/// Each path's proposed entry, episode and tick.
+async fn ticked(paths: &[&str]) -> Vec<(i64, Option<i32>, bool)> {
+    let (mut groups, _) = manual_import::group_files(paths.iter().map(|p| scanned(p)).collect());
+    manual_import::match_groups(&mut groups, &|| false).await;
+    paths
+        .iter()
+        .map(|p| {
+            groups
+                .iter()
+                .find_map(|g| {
+                    let f = g.files.iter().find(|f| f.rel_path == *p)?;
+                    Some((g.picked()?.id, f.episode, f.selected))
+                })
+                .unwrap_or_else(|| panic!("{p} has no match"))
+        })
+        .collect()
+}
+
+/// A disc release numbers a season's extra episode on from its last, which
+/// is no absolute number.
+#[tokio::test]
+async fn a_number_just_past_the_season_is_not_the_sequels() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let got = ticked(&[
+        "[Drag] Durarara!! - 24 (BD 1080p x264 10-bit FLAC) [9D3A0B11].mkv",
+        "[Drag] Durarara!! - 25 (BD 1080p x264 10-bit FLAC) [B1E6C410].mkv",
+        // Nothing in the name says disc: left to the user.
+        "[Anime Time] Durarara!! - 25.mkv",
+        // A film's number is its place among the films.
+        "Made in Abyss Movie 3 - Dawn of the Deep Soul (2020) [Bluray-1080p].mkv",
+    ])
+    .await;
+    assert_eq!(
+        got,
+        [
+            (6746, Some(24), true),
+            (6746, Some(25), true),
+            (6746, Some(25), false),
+            (100643, Some(3), false),
+        ]
+    );
+    stop_franchises().await;
+}
+
+/// A folder numbered straight through is still split, up to the last
+/// episode of each entry.
+#[tokio::test]
+async fn a_folder_numbered_through_two_cours_is_still_split() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let names: Vec<String> = (1..=25)
+        .map(|n| format!("SPY x FAMILY - {n:02} [1080p].mkv"))
+        .collect();
+    let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+    let expected: Vec<(i64, Option<i32>, bool)> = (1..=25)
+        .map(|n| match n {
+            1..=12 => (140960, Some(n), true),
+            _ => (142838, Some(n - 12), true),
+        })
+        .collect();
+    assert_eq!(ticked(&paths).await, expected);
+    stop_franchises().await;
+}
+
 mod imports {
     use super::*;
     use ryokan::AppState;
@@ -829,7 +935,8 @@ mod imports {
     use ryokan::services::manual_import::{
         ImportMode, ImportOptions, ImportReport, ImportSession, SessionStatus, import, session,
     };
-    use ryokan::test_support::{build_test_app_state, in_memory_pool};
+    use ryokan::services::source::classify_release_sync;
+    use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
     use std::path::Path;
     use std::time::Duration;
 
@@ -959,6 +1066,42 @@ mod imports {
             .await
             .unwrap();
         assert_eq!(tags[&12].quality_tag, "WEB-1080p");
+        stop_franchises().await;
+    }
+
+    /// The first season's disc pack, with the sequel in the library at a
+    /// lower quality: the pack's `- 25` stays with its season and the
+    /// sequel keeps its episode 1.
+    #[tokio::test]
+    async fn a_first_seasons_extra_leaves_the_sequel_alone() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let kept = "[3asq Upload Team] Durarara!!x2 Shou - 01 [BD 720p 10bit x265].mkv";
+        put(&l.media.join("Durarara!! X2/Season 01").join(kept));
+        let sequel = seed_series(&l.state.db, 20652, "Durarara!! X2").await;
+        let class = classify_release_sync(kept, None);
+        episode_tags::record_grab(&l.state.db, sequel, 1, &class, kept, "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&l.state.db, sequel, &[1])
+            .await
+            .unwrap();
+        let pack = [
+            "[Drag] Durarara!! - 24 (BD 1080p x264 10-bit FLAC) [9D3A0B11].mkv",
+            "[Drag] Durarara!! - 25 (BD 1080p x264 10-bit FLAC) [B1E6C410].mkv",
+        ];
+        for name in pack {
+            put(&l.src.join(name));
+        }
+
+        let id = scan(&l, ImportMode::Hardlink).await;
+        let report = confirm(&l, id).await;
+
+        assert_eq!(report.files_replaced, 0, "{report:?}");
+        assert_eq!(videos(&l.media.join("Durarara!! X2")), [kept]);
+        assert_eq!(videos(&l.media.join("Durarara!!")), pack);
         stop_franchises().await;
     }
 }

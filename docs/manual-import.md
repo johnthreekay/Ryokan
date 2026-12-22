@@ -39,7 +39,7 @@ Under the title, **From "..."** is the name Ryokan read from your files.
 
 Two badges are worth checking:
 
-- **Check this match**: the AniList title looks different from the name Ryokan read, or that name has a part none of the show's titles have. Files that would take the place of an episode you already have start unticked here. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
+- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, or Ryokan isn't sure which season the files belong to. Files that would take the place of an episode you already have start unticked here. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
 - **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
 ### The file table
@@ -54,7 +54,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |
 | No episode number | Ryokan couldn't read an episode number, so the file isn't imported. Disc extras like `Interview 04` or `Picture Drama 01` end up here too, because their number isn't an episode's. |
-| Excluded | You unticked it, or it started unticked because the match needs a check. |
+| Excluded | You unticked it, or it started unticked because the match needs a check or Ryokan isn't sure which season the file belongs to. |
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
 | Duplicate episode | Another file in this import is the same episode, maybe under the show's other name. The better copy is imported, or the larger one if they are the same quality. Untick that one to import this one instead. |
 | Duplicate name | Another file in this import has the same destination name. Only the first is written. |
@@ -78,6 +78,7 @@ Each AniList season is its own series in Ryokan, with episodes numbered from 1. 
 - Episode numbers can change. If one AniList entry covers what your library calls seasons 1 and 2, `S02E05` becomes **E17** of that entry, with a **was E05** note.
 - One season folder can split into two rows, where AniList lists the two halves of a season separately.
 - A folder numbered straight through, like `Jujutsu Kaisen - 55.mkv`, is split across the seasons. That file becomes *JUJUTSU KAISEN Season 3* **E08**, with a **was E55** note.
+- A number just past the last episode stays with its season. Blu-ray releases often number a bonus episode that way, like `Durarara!! - 25` after 24 episodes. If the name doesn't say Blu-ray or DVD, the file could also be the next season's first episode, so it starts unticked.
 
 Ryokan only does this renumbering for matches it made itself. If you pick a match by hand, the files keep the numbers in their names.
 

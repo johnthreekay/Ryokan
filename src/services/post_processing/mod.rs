@@ -284,7 +284,7 @@ pub(crate) struct PackSeries {
 /// they read as another entry's run. A disc release splits an episode
 /// in two, or numbers a bundled OVA on (`13` after twelve); a
 /// following season is a dozen.
-const OVERFLOW_ALLOWANCE: usize = 3;
+pub(crate) const OVERFLOW_ALLOWANCE: usize = 3;
 
 const SKIP_OTHER_SEASON: &str = "its name gives a later season, and this series is a first season";
 const SKIP_PAST_THE_END: &str =
