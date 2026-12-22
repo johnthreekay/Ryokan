@@ -302,6 +302,12 @@ impl Franchise {
         &self.entries
     }
 
+    /// How many of its entries are one release each: films, one-episode
+    /// OVAs and specials.
+    pub fn single_entries(&self) -> usize {
+        self.entries.iter().filter(|e| e.is_single_entry()).count()
+    }
+
     pub fn entry(&self, id: i64) -> Option<&EntryCard> {
         self.entries.iter().find(|e| e.id == id)
     }

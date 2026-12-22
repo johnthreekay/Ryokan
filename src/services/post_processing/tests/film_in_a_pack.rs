@@ -1063,3 +1063,78 @@ async fn a_pack_of_the_series_alone_is_no_import_of_the_special() {
 
     assert_ne!(grab_state(&fx, fx.grab_id).await, "imported");
 }
+
+/// EMBER's pack (nyaa 1445583), whose file names leave the show out. The
+/// season's first episode ticked alone for the film (AniList 109190) is
+/// not the film, and what is on disk stays.
+#[tokio::test]
+async fn a_nameless_episode_ticked_for_a_film_replaces_nothing() {
+    use super::import_guards::{ScriptedClient, seeding};
+    use super::run_once::install_pool;
+    use crate::services::download_client::DownloadClient;
+
+    const PACK: &str = "[EMBER] Violet Evergarden (2018-2020) (Season 1 + OVA + Movies)";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let mut files = vec!["S01E01-'I Love You' and Auto Memory Dolls.mkv".to_string()];
+    files.extend((2..=13).map(|n| format!("S01E{n:02}.mkv")));
+    files.push("S01E14 [OVA].mkv".to_string());
+    let files = names(&files);
+    for (hash, is_batch) in [("namelessbatch", true), ("namelesssingle", false)] {
+        let fx = seed_import_fixture(hash, PACK, &[1], is_batch, &files).await;
+        let relations = vec![
+            relation(
+                21827,
+                "Violet Evergarden",
+                "Violet Evergarden",
+                "TV",
+                "PREQUEL",
+            ),
+            relation(
+                103047,
+                "Violet Evergarden Movie",
+                "Violet Evergarden: the Movie",
+                "MOVIE",
+                "SEQUEL",
+            ),
+        ];
+        become_entry(
+            &fx,
+            fx.series_id,
+            109190,
+            VIOLET_FILM,
+            "MOVIE",
+            1,
+            2019,
+            relations,
+        )
+        .await;
+        write_sources(&fx, &files);
+        let old = film_of_its_own(&fx, fx.series_id, FILM_RELEASE).await;
+        let client = std::sync::Arc::new(
+            ScriptedClient::new(vec![
+                seeding(hash, &fx.source_dir),
+                seeding("oldfilm", &fx.source_dir),
+            ])
+            .with_files(hash, &files)
+            .with_only_wanted(hash, &[0]),
+        );
+        install_pool(
+            &fx.state,
+            vec![(
+                1,
+                client.clone() as std::sync::Arc<dyn DownloadClient>,
+                true,
+            )],
+        )
+        .await;
+
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        crate::services::post_processing::run_once(&fx.state).await;
+        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
+
+        assert_eq!(videos_in(&fx, VIOLET_FILM_DIR), [OLD_BODY], "{hash}");
+        assert_eq!(client.deleted(), Vec::<String>::new(), "{hash}");
+        assert_eq!(grab_state(&fx, old).await, "imported", "{hash}");
+        assert_ne!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+    }
+}

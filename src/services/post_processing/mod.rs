@@ -238,10 +238,15 @@ fn film_number_explained(series: &series::Series, file_name: &str, number: i32) 
     ];
     match crate::services::auto_search::part_number_of_titles(&titles) {
         Some(part) => number == part,
-        None => FILM_NUMBER
-            .captures_iter(file_name)
-            .any(|caps| caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) == Some(number)),
+        None => counted_as_a_film(file_name, number),
     }
+}
+
+/// Whether `number` follows a film or part word in `file_name`.
+fn counted_as_a_film(file_name: &str, number: i32) -> bool {
+    FILM_NUMBER
+        .captures_iter(file_name)
+        .any(|caps| caps[1].parse() == Ok(number))
 }
 
 /// Resolved batch plan from [`validate_batch_episode_map`].

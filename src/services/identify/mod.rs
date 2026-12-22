@@ -1047,6 +1047,25 @@ pub fn names_the_target_all_the_same(
         && Evidence::with_fields(target, &view, |f| f != Field::Alternates).unsaid_marked == Some(0)
 }
 
+/// Whether a file's title is how one of the target's names ends, and no
+/// entry with several episodes has a name that ends so: `Ephemeral Bond`,
+/// from a file that leaves the show out.
+pub fn ends_a_name_of_the_target(franchise: &Franchise, title: &str) -> bool {
+    let words = NameForm::of(title).latin;
+    let has_one = |entry: &EntryCard| {
+        NameFields::ALL
+            .iter()
+            .flat_map(|field| entry.names.get(*field))
+            .any(|form| form.latin.ends_with(&words))
+    };
+    !words.is_empty()
+        && has_one(franchise.target())
+        && !franchise
+            .entries
+            .iter()
+            .any(|entry| !entry.is_single_entry() && has_one(entry))
+}
+
 /// A later show of the target's name that a release posted in the year
 /// `posted` may be instead: a series off the main chain (a remake) that
 /// began after the target ended and by that year, that the title names at
