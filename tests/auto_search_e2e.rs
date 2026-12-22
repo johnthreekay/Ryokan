@@ -2429,6 +2429,19 @@ async fn a_failed_upgrade_is_replaced_by_an_upgrade_only() {
             taken,
             "{grabs:?}"
         );
+        // Its row has the settings it was chosen under, still the same.
+        let stamps: Vec<(i64, bool)> = sqlx::query_as(
+            "SELECT id, upgrade_settings IS NOT NULL FROM grabbed_torrents WHERE state = 'pending'",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        for (id, stamped) in stamps {
+            assert!(stamped);
+            assert!(
+                !ryokan::models::grabbed_torrents::upgrade_settings_changed(&state.db, id).await
+            );
+        }
     }
     unset_nyaa_base();
 }

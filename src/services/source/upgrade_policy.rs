@@ -19,6 +19,7 @@ use sqlx::SqlitePool;
 
 use super::{ClassificationResult, Origin, Resolution, Source, SourceEvidence};
 use crate::models::config::{self, Config};
+use crate::models::episode_tags::EpisodeQualityTag;
 use crate::services::media::ReleaseRevision;
 use crate::services::release_title::VIDEO_EXTENSIONS;
 
@@ -165,23 +166,85 @@ fn source_rank(quality: &ClassificationResult) -> (u8, u8) {
     (quality.source.rank(), quality.bluray_tier())
 }
 
-/// A fingerprint of everything the user sets that decides whether a
-/// release may replace a file of the series: the upgrade settings, the
-/// Custom Formats with their scores, the series' Upgrades switch and its
-/// pinned episodes. An automatic grab's row keeps the one it was chosen
-/// under (`grabbed_torrents::upgrade_settings_changed`). `None` when a
-/// read fails.
-pub async fn upgrade_settings_fingerprint(db: &SqlitePool, series_id: i64) -> Option<String> {
-    use sha2::{Digest, Sha256};
+/// The settings every series shares that decide whether a release may
+/// replace a file (the upgrade settings, and the Custom Formats with their
+/// scores), as they were when a search read them. A search judges all it
+/// finds by what it read at its start and can grab half an hour later, so
+/// it takes this along for the fingerprint of its grabs.
+#[derive(Clone)]
+pub struct UpgradeSettings(Option<sha2::Sha256>);
 
-    // Taken apart by name, so a new setting can't be left out.
-    let UpgradePolicy {
-        cutoff,
-        resolution_ceiling,
-        propers,
-        format_cutoff_score,
-        format_increment,
-    } = UpgradePolicy::from_config(&config::get_config(db).await.ok()??);
+impl UpgradeSettings {
+    /// Read together with the `policy` and the Custom Formats the search
+    /// judges by.
+    pub async fn read(db: &SqlitePool, policy: &UpgradePolicy) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let Ok(mut formats) = crate::models::custom_formats::list_with_scores(db).await else {
+            return Self(None);
+        };
+        formats.sort_by_key(|format| format.id);
+        // Taken apart by name, so a new setting can't be left out.
+        let UpgradePolicy {
+            cutoff,
+            resolution_ceiling,
+            propers,
+            format_cutoff_score,
+            format_increment,
+        } = policy;
+        let mut hasher = Sha256::new();
+        hasher.update(format!(
+            "{:?} {} {} {format_cutoff_score} {format_increment}\n",
+            cutoff.rank(),
+            resolution_ceiling.rank(),
+            propers.as_str(),
+        ));
+        for format in &formats {
+            hasher.update(format!(
+                "{} {}\n{}\n",
+                format.score,
+                format.json.len(),
+                format.json
+            ));
+        }
+        Self(Some(hasher))
+    }
+
+    /// The fingerprint for one series, from its Upgrades switch and its
+    /// episodes' tag rows as the search read them. `None` when the
+    /// settings could not be read.
+    pub fn for_series<'a>(
+        &self,
+        allow_upgrades: bool,
+        tags: impl IntoIterator<Item = &'a EpisodeQualityTag>,
+    ) -> Option<String> {
+        self.fingerprint(
+            allow_upgrades,
+            tags.into_iter()
+                .filter(|tag| tag.manual_override)
+                .map(|tag| i64::from(tag.episode_number))
+                .collect(),
+        )
+    }
+
+    fn fingerprint(&self, allow_upgrades: bool, mut pinned: Vec<i64>) -> Option<String> {
+        use sha2::Digest;
+
+        pinned.sort_unstable();
+        let mut hasher = self.0.clone()?;
+        hasher.update(format!("{allow_upgrades} {pinned:?}\n"));
+        Some(hex::encode(hasher.finalize()))
+    }
+}
+
+/// A fingerprint of everything the user sets that decides whether a
+/// release may replace a file of the series, as it is now: the
+/// [`UpgradeSettings`], the series' Upgrades switch and its pinned
+/// episodes. An automatic grab's row keeps the one it was chosen under
+/// (`grabbed_torrents::upgrade_settings_changed`). `None` when a read
+/// fails.
+pub async fn upgrade_settings_fingerprint(db: &SqlitePool, series_id: i64) -> Option<String> {
+    let policy = UpgradePolicy::from_config(&config::get_config(db).await.ok()??);
     let allow_upgrades: i64 = sqlx::query_scalar("SELECT allow_upgrades FROM series WHERE id = ?")
         .bind(series_id)
         .fetch_optional(db)
@@ -189,33 +252,15 @@ pub async fn upgrade_settings_fingerprint(db: &SqlitePool, series_id: i64) -> Op
         .ok()??;
     let pinned: Vec<i64> = sqlx::query_scalar(
         "SELECT episode_number FROM episode_quality_tags \
-         WHERE series_id = ? AND manual_override = 1 ORDER BY episode_number",
+         WHERE series_id = ? AND manual_override = 1",
     )
     .bind(series_id)
     .fetch_all(db)
     .await
     .ok()?;
-    let mut formats = crate::models::custom_formats::list_with_scores(db)
+    UpgradeSettings::read(db, &policy)
         .await
-        .ok()?;
-    formats.sort_by_key(|format| format.id);
-
-    let mut hasher = Sha256::new();
-    hasher.update(format!(
-        "{:?} {} {} {format_cutoff_score} {format_increment} {allow_upgrades} {pinned:?}\n",
-        cutoff.rank(),
-        resolution_ceiling.rank(),
-        propers.as_str(),
-    ));
-    for format in &formats {
-        hasher.update(format!(
-            "{} {}\n{}\n",
-            format.score,
-            format.json.len(),
-            format.json
-        ));
-    }
-    Some(hex::encode(hasher.finalize()))
+        .fingerprint(allow_upgrades != 0, pinned)
 }
 
 /// What is on disk for the episode, as far as the tag row and the

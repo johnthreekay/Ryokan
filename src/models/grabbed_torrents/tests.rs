@@ -1521,6 +1521,74 @@ async fn an_automatic_grab_remembers_the_upgrade_settings_it_was_chosen_under() 
     assert!(upgrade_settings_changed(&db, id).await, "its new score");
 }
 
+/// A search that read the settings before the user changed them says so,
+/// for a row written ahead and for one recorded after the client answered.
+#[tokio::test]
+async fn a_grab_chosen_under_earlier_settings_reads_as_changed() {
+    use crate::services::source::{UpgradePolicy, UpgradeSettings};
+
+    let (db, series_id) = ahead_fixture().await;
+    sqlx::query("INSERT OR IGNORE INTO config (id) VALUES (1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    // One pinned episode and one that is not.
+    for (episode, pinned) in [(1, false), (2, true)] {
+        sqlx::query(
+            "INSERT INTO episode_quality_tags (series_id, episode_number, manual_override) \
+             VALUES (?, ?, ?)",
+        )
+        .bind(series_id)
+        .bind(episode)
+        .bind(pinned)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let chosen_under = async || {
+        let config = crate::models::config::get_config(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let tags = crate::models::episode_tags::get_for_series(&db, series_id)
+            .await
+            .unwrap();
+        UpgradeSettings::read(&db, &UpgradePolicy::from_config(&config))
+            .await
+            .for_series(true, tags.values())
+    };
+    let grab = async |hash: &'static str, sent_as: &str, settings: Option<String>| {
+        let spec = GrabAhead {
+            automatic: true,
+            ..ahead_spec(hash, series_id)
+        };
+        AheadGrab::write_chosen_under(&db, spec, settings)
+            .await
+            .sent(sent_as, "[G] Show - 03", series_id, &[3], false)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let settings = chosen_under().await;
+    assert!(settings.is_some());
+    let torrent = grab("abc", "abc", settings.clone()).await;
+    let usenet = grab("", "SABnzbd_nzo_1", settings.clone()).await;
+    assert!(!upgrade_settings_changed(&db, torrent).await);
+    assert!(!upgrade_settings_changed(&db, usenet).await);
+
+    sqlx::query("UPDATE config SET custom_format_upgrade_increment = 50")
+        .execute(&db)
+        .await
+        .unwrap();
+    let torrent = grab("def", "def", settings.clone()).await;
+    let usenet = grab("", "SABnzbd_nzo_2", settings).await;
+    let since = grab("123", "123", chosen_under().await).await;
+    assert!(upgrade_settings_changed(&db, torrent).await);
+    assert!(upgrade_settings_changed(&db, usenet).await);
+    assert!(!upgrade_settings_changed(&db, since).await);
+}
+
 // ── State writes made from an old read ────────────────────────────────
 
 async fn state_of(db: &SqlitePool, id: i64) -> (String, String) {

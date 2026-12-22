@@ -373,6 +373,9 @@ pub struct AheadGrab {
     /// [`GrabAhead::automatic`], for a grab `sent` records without a
     /// row written ahead.
     automatic: bool,
+    /// The upgrade settings it was chosen under, for the same grab.
+    /// `None` is those in force.
+    chosen_under: Option<String>,
     /// [`GrabAhead::usenet_post`], for `sent` to write.
     usenet_post: Option<UsenetPost>,
     /// Held until the grab has its outcome, or is dropped.
@@ -409,6 +412,18 @@ pub(crate) fn forget_series_gate(series_id: i64) {
 
 impl AheadGrab {
     pub async fn write(db: &SqlitePool, grab: GrabAhead<'_>) -> Self {
+        Self::write_chosen_under(db, grab, None).await
+    }
+
+    /// [`AheadGrab::write`] for an automatic grab whose search read the
+    /// upgrade settings a while ago: `chosen_under` is their fingerprint
+    /// from then (`source::UpgradeSettings::for_series`). `None` takes the
+    /// settings in force.
+    pub async fn write_chosen_under(
+        db: &SqlitePool,
+        grab: GrabAhead<'_>,
+        chosen_under: Option<String>,
+    ) -> Self {
         let open = series_gate(grab.series_id).read_owned().await;
         // Asked outright, not read off the insert's error: OR IGNORE
         // drops a hash live for another series before the FK is checked,
@@ -426,6 +441,7 @@ impl AheadGrab {
                 id: None,
                 series_gone: true,
                 automatic: grab.automatic,
+                chosen_under,
                 usenet_post: None,
                 _open: None,
             };
@@ -437,10 +453,12 @@ impl AheadGrab {
                 crate::services::download_client::indexer_seed_rules(db, grab.indexer_id)
                     .await
                     .is_ok_and(|rules| rules.is_some());
-            let upgrade_settings = if grab.automatic {
-                crate::services::source::upgrade_settings_fingerprint(db, grab.series_id).await
-            } else {
+            let upgrade_settings = if !grab.automatic {
                 None
+            } else if chosen_under.is_some() {
+                chosen_under.clone()
+            } else {
+                crate::services::source::upgrade_settings_fingerprint(db, grab.series_id).await
             };
             sqlx::query_scalar(
                 "INSERT OR IGNORE INTO grabbed_torrents
@@ -471,6 +489,7 @@ impl AheadGrab {
             id,
             series_gone: false,
             automatic: grab.automatic,
+            chosen_under,
             usenet_post: grab.usenet_post.cloned(),
             _open: Some(open),
         }
@@ -484,6 +503,7 @@ impl AheadGrab {
             id: None,
             series_gone: false,
             automatic: false,
+            chosen_under: None,
             usenet_post: None,
             _open: None,
         }
@@ -583,7 +603,10 @@ impl AheadGrab {
             && self.automatic
         {
             // A failed stamp must not read as a failed grab.
-            let _ = mark_automatic(&self.db, id).await;
+            let _ = match &self.chosen_under {
+                Some(settings) => stamp_automatic(&self.db, id, Some(settings)).await,
+                None => mark_automatic(&self.db, id).await,
+            };
         }
         Ok(recorded)
     }
@@ -1235,6 +1258,14 @@ pub async fn mark_automatic(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::E
         Some(id) => crate::services::source::upgrade_settings_fingerprint(db, id).await,
         None => None,
     };
+    stamp_automatic(db, grab_id, upgrade_settings.as_deref()).await
+}
+
+async fn stamp_automatic(
+    db: &SqlitePool,
+    grab_id: i64,
+    upgrade_settings: Option<&str>,
+) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE grabbed_torrents SET automatic = 1, upgrade_settings = ? WHERE id = ?")
         .bind(upgrade_settings)
         .bind(grab_id)

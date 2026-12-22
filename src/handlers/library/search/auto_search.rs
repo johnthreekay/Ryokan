@@ -464,6 +464,15 @@ async fn run_auto_search_targets_with_upgrades(
         (nyaa::Asked::Automatically, None) => Some(GrabsSeen::read(&state.db, series_id).await),
     };
     let upgrade_policy = crate::services::source::UpgradePolicy::from_config(&cfg);
+    // What an automatic grab is chosen under, for its row
+    // (`AheadGrab::write_chosen_under`).
+    let chosen_under = if automatic && series_id.is_some() {
+        crate::services::source::UpgradeSettings::read(&state.db, &upgrade_policy)
+            .await
+            .for_series(upgrades.allow_upgrades, upgrades.quality_tags.values())
+    } else {
+        None
+    };
     // Private trackers' ids, for a series that takes no upgrades from
     // them. A missing episode's first grab is not an upgrade and is not
     // asked about, unless the release also covers an episode on disk.
@@ -1016,7 +1025,7 @@ async fn run_auto_search_targets_with_upgrades(
                 // is found again, not a download nobody knows about.
                 let ahead = match series_id {
                     Some(sid) => {
-                        crate::models::grabbed_torrents::AheadGrab::write(
+                        crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
                             &state.db,
                             crate::models::grabbed_torrents::GrabAhead {
                                 hash: &result.info_hash,
@@ -1031,6 +1040,7 @@ async fn run_auto_search_targets_with_upgrades(
                                 indexer_id: result.indexer_id,
                                 usenet_post: result.usenet.as_ref(),
                             },
+                            chosen_under.clone(),
                         )
                         .await
                     }

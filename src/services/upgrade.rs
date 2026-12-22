@@ -594,6 +594,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     // One Custom Format snapshot for the whole pass; an edit mid-sweep
     // applies from the next one.
     let cfs = state.custom_formats.read().await.clone();
+    // The settings each grab was chosen under are these, not those in
+    // force once it is made.
+    let settings = source::UpgradeSettings::read(&state.db, &policy).await;
     // The upgrade gate scores both sides without SeaDex: the file on disk
     // has no hash to look up, and giving the candidate the SeaDex Custom
     // Format alone would let a curated pick replace an identical file for
@@ -1113,7 +1116,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             }
 
             // The row first, then the client (`AheadGrab`).
-            let ahead = crate::models::grabbed_torrents::AheadGrab::write(
+            let ahead = crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
                 &state.db,
                 crate::models::grabbed_torrents::GrabAhead {
                     hash: &result.info_hash,
@@ -1128,6 +1131,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     indexer_id: result.indexer_id,
                     usenet_post: result.usenet.as_ref(),
                 },
+                settings.for_series(row.allow_upgrades, quality_tags.values()),
             )
             .await;
             // Removed while the sweep ran: nothing could record the grab.
@@ -1746,6 +1750,9 @@ mod tests {
         }
         async fn add_torrent(&self, _u: &str, _h: &str) -> Result<AddOutcome, String> {
             self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.error.is_empty() {
+                return Ok(AddOutcome::AlreadyPresent);
+            }
             Err(self.error.into())
         }
         async fn add_torrent_with_file_filter(
@@ -1971,6 +1978,69 @@ mod tests {
         let fixture = failing_client_fixture(titles, error, answers_test).await;
         let (summary, queries) = fixture.run().await;
         (summary, fixture.client, queries, fixture.db)
+    }
+
+    /// A pass can search for half an hour. Its grabs were chosen by the
+    /// settings it read at its start, whatever they are by then.
+    #[tokio::test]
+    async fn a_grab_remembers_the_settings_from_before_a_change_made_during_the_pass() {
+        use wiremock::matchers::{method, query_param};
+
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        unsafe {
+            for base in [
+                "RYOKAN_ANILIST_API_BASE",
+                "JIKAN_API_BASE",
+                "RYOKAN_KITSU_API_BASE",
+            ] {
+                std::env::set_var(base, "http://127.0.0.1:9");
+            }
+        }
+        let fixture = failing_client_fixture(&["Probe Show"], "", true).await;
+        let listing = format!(
+            r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel><title>Nyaa</title>{}</channel></rss>"#,
+            pack_row("Probe Show", 7100)
+        );
+        wiremock::Mock::given(method("GET"))
+            .and(query_param("page", "rss"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string(listing)
+                    .set_delay(std::time::Duration::from_millis(500)),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&fixture.server)
+            .await;
+        let change = async {
+            while fixture
+                .server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            sqlx::query("UPDATE config SET cutoff_source = 'web', cutoff_resolution = '720'")
+                .execute(&fixture.db)
+                .await
+                .unwrap();
+        };
+        let (_, (summary, _)) = tokio::join!(change, fixture.run());
+        let adds = fixture
+            .client
+            .adds
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(adds, 1, "{}", summary.detail);
+        let (id, stamped): (i64, bool) = sqlx::query_as(
+            "SELECT id, upgrade_settings IS NOT NULL FROM grabbed_torrents WHERE automatic = 1",
+        )
+        .fetch_one(&fixture.db)
+        .await
+        .unwrap();
+        assert!(stamped);
+        assert!(crate::models::grabbed_torrents::upgrade_settings_changed(&fixture.db, id).await);
     }
 
     /// Whether a Nyaa query asks for episode 2 or 3 by number.

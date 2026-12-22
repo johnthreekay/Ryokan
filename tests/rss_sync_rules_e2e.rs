@@ -676,6 +676,14 @@ async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
         seeding_done: false,
     });
 
+    // Another episode's file is pinned.
+    sqlx::query(
+        "INSERT INTO episode_quality_tags (series_id, episode_number, state, manual_override) \
+         SELECT id, 12, 'completed', 1 FROM series",
+    )
+    .execute(&rig.db)
+    .await
+    .unwrap();
     rig.serve(&[item("[GroupB] DEATH NOTE - 11 (BD 1080p).mkv", &hash(0x12))])
         .await;
     let summary = rig.sync().await;
@@ -685,6 +693,17 @@ async fn an_earlier_grab_does_not_block_an_upgrade_of_its_file() {
         "{summary:?}\n{:#?}",
         rig.decisions().await
     );
+    // Its row has the settings it was chosen under, and they are still the
+    // same.
+    let (id, stamped): (i64, bool) = sqlx::query_as(
+        "SELECT id, upgrade_settings IS NOT NULL FROM grabbed_torrents WHERE hash = ?",
+    )
+    .bind(hash(0x12))
+    .fetch_one(&rig.db)
+    .await
+    .unwrap();
+    assert!(stamped);
+    assert!(!ryokan::models::grabbed_torrents::upgrade_settings_changed(&rig.db, id).await);
     // And a release that is no upgrade is still refused, by the file.
     rig.serve(&[item(
         "[Other] DEATH NOTE - 11 (WEB-DL 720p).mkv",

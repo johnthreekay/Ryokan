@@ -74,6 +74,14 @@ fn production_sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// How many grabs `text` writes a row for before it sends them.
+fn rows_written_ahead(text: &str) -> usize {
+    ["AheadGrab::write(", "AheadGrab::write_chosen_under("]
+        .iter()
+        .map(|call| text.matches(call).count())
+        .sum()
+}
+
 #[test]
 fn every_grab_path_stamps_seed_rules() {
     let sources = production_sources();
@@ -82,7 +90,7 @@ fn every_grab_path_stamps_seed_rules() {
     let writers: Vec<&str> = sources
         .iter()
         .filter(|(_, text)| {
-            text.contains("AheadGrab::write(") || text.contains("grabbed_torrents::record_grab(")
+            rows_written_ahead(text) > 0 || text.contains("grabbed_torrents::record_grab(")
         })
         .map(|(rel, _)| rel.as_str())
         .collect();
@@ -140,7 +148,7 @@ fn every_grab_written_ahead_asks_whether_its_series_is_gone() {
         if rel == "src/models/grabbed_torrents/mod.rs" {
             continue;
         }
-        let writes = text.matches("AheadGrab::write(").count();
+        let writes = rows_written_ahead(&text);
         sites += writes;
         if text.matches(".series_gone()").count() < writes {
             missing.push(rel);

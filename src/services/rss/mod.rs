@@ -2437,7 +2437,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         // The row first, then the client (`AheadGrab`): a process that
         // dies between the two leaves a grab that is found again, not a
         // download nobody knows about.
-        let ahead = crate::models::grabbed_torrents::AheadGrab::write(
+        let ahead = crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
             &state.db,
             crate::models::grabbed_torrents::GrabAhead {
                 hash: &info_hash,
@@ -2452,6 +2452,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 indexer_id: source_indexer,
                 usenet_post: usenet_post.as_ref(),
             },
+            gates.chosen_under(&cand.found.series),
         )
         .await;
         // Removed while the sync ran: nothing could record the grab.
@@ -2712,6 +2713,8 @@ struct Gates<'a> {
     /// Upgrade policy for the on-disk gate: quality cutoff, proper
     /// policy, and the Custom Format cutoff / increment.
     policy: source::UpgradePolicy,
+    /// The settings those two are from, for the grabs' rows.
+    settings: source::UpgradeSettings,
     /// The private trackers' ids, for the upgrade gate's
     /// `allow_pt_upgrades` check.
     private_trackers: HashSet<i64>,
@@ -2759,11 +2762,13 @@ impl<'a> Gates<'a> {
         let grabs_seen = GrabsSeen::read(&state.db, None).await;
         let all_meta = series_metas(&state.db, tracked).await;
         let history = load_canonical_history(&state.db, queue_client.as_deref(), &all_meta).await;
+        let policy = source::UpgradePolicy::from_config(cfg);
         Gates {
             state,
             cfg,
             cfs: state.custom_formats.read().await.clone(),
-            policy: source::UpgradePolicy::from_config(cfg),
+            settings: source::UpgradeSettings::read(&state.db, &policy).await,
+            policy,
             private_trackers: crate::services::indexers::private_tracker_ids(&state.indexers).await,
             now_secs: crate::services::datetime::now_unix(),
             grabs_seen,
@@ -2775,6 +2780,14 @@ impl<'a> Gates<'a> {
             monitored_cache: HashMap::new(),
             quality_tags_cache: HashMap::new(),
         }
+    }
+
+    /// The fingerprint of the upgrade settings a release of the series was
+    /// judged by. `None` for one [`Self::judge`] has not looked at.
+    fn chosen_under(&self, series: &series::Series) -> Option<String> {
+        let tags = self.quality_tags_cache.get(&series.id)?;
+        self.settings
+            .for_series(series.allow_upgrades, tags.values())
     }
 
     /// Whether the release is a special for the series it matched, whose
