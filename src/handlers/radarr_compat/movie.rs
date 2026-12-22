@@ -8,7 +8,7 @@ use axum::{
 
 use crate::AppState;
 use crate::handlers::arr_shared::LookupQuery;
-use crate::handlers::arr_title_match::{self, Wanted};
+use crate::handlers::arr_title_match::{self, Found, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
 use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
@@ -167,14 +167,16 @@ pub async fn add_movie(
         let found = arr_title_match::find(search_title, Wanted::Film { year: body.year })
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
-        let Some(best) = found else {
-            let year = body.year.unwrap_or(0);
-            let id = format!("tmdb_id={tmdb_id}, year={year}");
-            let why = "no AniList film has exactly its title and year";
-            return Err(arr_title_match::refuse(&state.db, search_title, &id, why).await);
+        let best = match found {
+            Found::Entry(id) => id,
+            Found::Nothing(why) => {
+                let year = body.year.unwrap_or(0);
+                let id = format!("tmdb_id={tmdb_id}, year={year}");
+                return Err(arr_title_match::refuse(&state.db, search_title, &id, &why).await);
+            }
         };
 
-        anilist::get_anime_detail(best.id)
+        anilist::get_anime_detail(best)
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?
     };

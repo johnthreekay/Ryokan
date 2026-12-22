@@ -2129,6 +2129,16 @@ async fn refusals_logged(db: &SqlitePool, title: &str) -> i64 {
         .unwrap()
 }
 
+/// Why the last request was refused, from the log.
+async fn last_refusal(db: &SqlitePool) -> String {
+    sqlx::query_scalar(
+        "SELECT detail FROM logs WHERE message LIKE '%nothing added for%' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn a_request_for_something_that_is_no_anime_adds_nothing() {
     // Seerr sends its one Sonarr and its one Radarr every request. The
@@ -2232,6 +2242,8 @@ async fn a_live_action_remake_is_not_the_anime() {
         let status = request_show(&db, 392276, "ONE PIECE", kind).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{kind}");
     }
+    let why = last_refusal(&db).await;
+    assert!(why.contains("(21) under TVDB 81797."), "{why}");
     let row = series::get_by_id(&db, id).await.unwrap().unwrap();
     assert_eq!(row.monitor_mode, "none");
     assert!(monitored_episodes(&db, 21).await.is_empty());
@@ -2254,7 +2266,95 @@ async fn a_live_action_remake_is_not_the_anime() {
         let status = request_film(&db, 315837, "Ghost in the Shell", year).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{year}");
     }
+    let why = last_refusal(&db).await;
+    assert!(why.contains("(43) under TMDB 9323."), "{why}");
     assert_eq!(tracked_anilist_ids(&db).await, [21]);
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_new_anime_seerr_knows_by_another_tvdb_record_is_added() {
+    // TheTVDB had two records of each of these (December 2026), and TMDB,
+    // where Seerr takes the id from, names the one the mappings lack.
+    let _gate = ENV_LOCK.lock().await;
+    anibridge::seed_mappings_for_tests(
+        r#"{
+            "anilist:196187": {"mal:62076": {"1-12": "1-12"}, "tmdb_show:296286:s1": {"1-12": "1-12"}, "tvdb_show:465973:s1": {"1-12": "1-12"}},
+            "anilist:196223": {"mal:62079": {"1-3": "1-3"}, "tvdb_show:473269:s1": {"1-3": "1-3"}}
+        }"#,
+    )
+    .await;
+    let this_year = ryokan::services::datetime::today().year();
+    for (tvdb_id, title, romaji, english, format, episodes, id) in [
+        (
+            483430,
+            "Smoking Behind the Supermarket with You",
+            "Super no Ura de Yani Suu Futari",
+            "Smoking Behind the Supermarket with You",
+            "TV",
+            12,
+            196187,
+        ),
+        (
+            475815,
+            "Cyborg 009 Nemesis",
+            "Cyborg 009: Nemesis",
+            "",
+            "ONA",
+            3,
+            196223,
+        ),
+    ] {
+        anilist::reset_state_for_tests();
+        let hit = |id, year| (id, romaji, english, format, Some(episodes), Some(year));
+        let hits: &'static [Hit] = Vec::leak(vec![hit(id, this_year)]);
+        point_providers_at(&mock_title_search(hits).await);
+        let db = in_memory_pool().await;
+        seed_sonarr_state(&db).await;
+        // Such as a live-action one of the same name.
+        assert_eq!(
+            request_show(&db, tvdb_id, title, "standard").await,
+            StatusCode::NOT_FOUND,
+            "{title}"
+        );
+        assert_eq!(
+            request_show(&db, tvdb_id, title, "anime").await,
+            StatusCode::OK,
+            "{title}"
+        );
+        assert_eq!(tracked_anilist_ids(&db).await, [id]);
+        assert_eq!(
+            monitored_episodes(&db, id).await.len(),
+            episodes as usize,
+            "{title}"
+        );
+        let row = series::get_by_anilist_id(&db, id).await.unwrap().unwrap();
+        assert_eq!(
+            series::tvdb_ids(&db, row.id).await.unwrap(),
+            Some((tvdb_id, 1)),
+            "{title}"
+        );
+    }
+
+    // An older anime of the name: the record may be either one's.
+    anilist::reset_state_for_tests();
+    anibridge::seed_external_mappings_for_tests(
+        &[(4500, 1, Some(64101), None), (4600, 1, Some(64102), None)],
+        &[],
+    )
+    .await;
+    let show = |id, year| (id, "Fan Show", "", "TV", Some(12), Some(year));
+    let hits: &'static [Hit] = Vec::leak(vec![show(64101, 1996), show(64102, this_year)]);
+    point_providers_at(&mock_title_search(hits).await);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    assert_eq!(
+        request_show(&db, 4700, "Fan Show", "anime").await,
+        StatusCode::NOT_FOUND
+    );
+    let why = last_refusal(&db).await;
+    assert!(why.contains("more than one AniList series"), "{why}");
+    assert!(tracked_anilist_ids(&db).await.is_empty());
     anibridge::clear_cache_for_tests().await;
 }
 
