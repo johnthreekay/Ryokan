@@ -16,6 +16,7 @@ use crate::AppState;
 use crate::handlers;
 use crate::services::custom_formats::CompiledCfCache;
 use crate::services::download_client::DownloadClient;
+use crate::services::notifications::{NotificationEvent, NotificationProvider};
 use crate::services::progress::ProgressRegistry;
 
 /// Folders nothing can be removed from, as a media server that runs as
@@ -100,6 +101,76 @@ pub fn build_test_app_state(
         notification_providers: crate::services::notifications::empty_cache(),
         import_sessions: crate::services::manual_import::session::new_store(),
     }
+}
+
+/// The events [`record_notifications`]' provider was sent.
+pub struct RecordedEvents(Arc<std::sync::Mutex<Vec<NotificationEvent>>>);
+
+impl RecordedEvents {
+    /// Every event so far, once there are at least `count` and time for
+    /// one too many has passed. After ten seconds, whatever there is, so
+    /// the caller's assertion names what came. A dispatch is a spawned
+    /// task, so an event arrives after the call that raised it.
+    pub async fn wait_for(&self, count: usize) -> Vec<NotificationEvent> {
+        for _ in 0..500 {
+            if self.0.lock().unwrap().len() >= count {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Gives `state` one notification provider with every event ticked, and
+/// returns what it is sent.
+pub async fn record_notifications(state: &AppState) -> RecordedEvents {
+    struct Recorder {
+        id: i64,
+        seen: Arc<std::sync::Mutex<Vec<NotificationEvent>>>,
+    }
+    #[async_trait::async_trait]
+    impl NotificationProvider for Recorder {
+        fn id(&self) -> i64 {
+            self.id
+        }
+        fn name(&self) -> &str {
+            "recorder"
+        }
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
+            self.seen.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO notification_providers (name, kind, enabled, config_json)
+         VALUES ('recorder', 'test', 1, '{}') RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .expect("seed notification provider");
+    for kind in crate::services::notifications::ALL_EVENT_KINDS {
+        sqlx::query(
+            "INSERT INTO notification_settings (provider_id, event_kind, enabled)
+             VALUES (?, ?, 1)",
+        )
+        .bind(id)
+        .bind(*kind)
+        .execute(&state.db)
+        .await
+        .expect("tick notification event");
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    *state.notification_providers.write().await = Arc::new(vec![Arc::new(Recorder {
+        id,
+        seen: seen.clone(),
+    })]);
+    RecordedEvents(seen)
 }
 
 /// Seed one `series` row with the minimum columns and return its id.

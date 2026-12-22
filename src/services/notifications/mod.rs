@@ -421,11 +421,13 @@ pub async fn emit_import_failed(
 
 /// Dispatches a `ClassifierNeedsReview` event. Off by default in the
 /// matrix because a reclassify sweep can raise hundreds at once.
+/// `confidence` is the classifier's, 0.0 to 1.0; the event carries it as
+/// a percent.
 pub async fn emit_classifier_needs_review(
     state: &crate::AppState,
     series_id: i64,
     episode_number: i32,
-    confidence: i32,
+    confidence: f32,
     verdict_summary: &str,
 ) {
     let providers = state.notification_providers.read().await.clone();
@@ -445,7 +447,7 @@ pub async fn emit_classifier_needs_review(
             series_id,
             series_title,
             episode_number,
-            confidence,
+            confidence: (confidence * 100.0).round() as i32,
             verdict_summary: verdict_summary.to_string(),
         },
     );

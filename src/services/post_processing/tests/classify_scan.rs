@@ -3,9 +3,12 @@
 //! was replaced or is gone. Real temp folders, no download client.
 
 use crate::models::{episode_tags, grabbed_torrents};
+use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
 use crate::services::source;
-use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+use crate::test_support::{
+    build_test_app_state, in_memory_pool, record_notifications, seed_series,
+};
 
 use super::POST_PROC_TEST_SERIALIZER;
 
@@ -561,4 +564,47 @@ async fn a_grabbed_row_is_left_alone_while_anything_may_stand_behind_it() {
         .unwrap();
     lib.scan().await;
     assert_eq!(states(&lib).await, ["failed", "failed"]);
+}
+
+/// The classifier is unsure about a file named with two source tags. Its
+/// confidence is a fraction and the event's a percent, from the scan and
+/// from Reclassify alike.
+#[tokio::test]
+async fn a_needs_review_event_carries_the_confidence_as_a_percent() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let events = record_notifications(&lib.state).await;
+    lib.put("Season 01/[Group] Show Title - 07 [BDRip][HDTV].mkv", 10);
+
+    lib.scan().await;
+    crate::handlers::library::crud::reclassify_on_disk_episode(&lib.state, lib.series_id, 7)
+        .await
+        .unwrap();
+
+    let (stored, needs_review): (f64, bool) = sqlx::query_as(
+        "SELECT classification_confidence, needs_review FROM episode_quality_tags \
+         WHERE series_id = ? AND episode_number = 7",
+    )
+    .bind(lib.series_id)
+    .fetch_one(&lib.db)
+    .await
+    .unwrap();
+    assert!(needs_review, "the file is one to review");
+    let percent = (stored * 100.0).round() as i32;
+    assert!((1..=100).contains(&percent), "stored {stored}");
+
+    let sent: Vec<i32> = events
+        .wait_for(2)
+        .await
+        .into_iter()
+        .map(|event| match event {
+            NotificationEvent::ClassifierNeedsReview { confidence, .. } => confidence,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![percent, percent],
+        "one each, scan and Reclassify"
+    );
 }

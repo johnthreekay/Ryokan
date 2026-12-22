@@ -56,6 +56,7 @@ pub enum NotificationEvent {
         action: String,
     },
     /// A classification was written with `needs_review = true`.
+    /// `confidence` is a percent.
     ClassifierNeedsReview {
         series_id: i64,
         series_title: String,

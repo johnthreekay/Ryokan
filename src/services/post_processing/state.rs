@@ -573,7 +573,7 @@ async fn scan_for_unclassified(
                     state,
                     item.series_id,
                     ep,
-                    result.confidence as i32,
+                    result.confidence,
                     &verdict,
                 )
                 .await;

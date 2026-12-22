@@ -3872,14 +3872,11 @@ async fn import_torrent(
                         .unwrap_or_default();
                     if post.needs_review {
                         let verdict = post.label();
-                        // The event takes a percent; `confidence` is 0.0
-                        // to 1.0.
-                        let confidence_pct = (post.confidence * 100.0).round() as i32;
                         crate::services::notifications::emit_classifier_needs_review(
                             state,
                             target_series_id,
                             ep,
-                            confidence_pct,
+                            post.confidence,
                             &verdict,
                         )
                         .await;

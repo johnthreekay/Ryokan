@@ -1849,7 +1849,7 @@ pub(crate) async fn reclassify_on_disk_episode(
                     state,
                     series_id,
                     ep,
-                    result.confidence as i32,
+                    result.confidence,
                     &verdict,
                 )
                 .await;
