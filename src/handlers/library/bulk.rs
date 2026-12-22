@@ -1070,8 +1070,8 @@ mod tests {
             folder: "Steel Ball Run 2nd - 3rd STAGE",
             series: "episodes = 12, cumulative_prior_episodes = 1, \
                      cumulative_offset_source = 'split', cumulative_offset_season = 6",
-            went: "Show - S06E08.mkv",
-            stuck: "Season 06/Show - S06E07.mkv",
+            went: "Steel Ball Run - S06E08.mkv",
+            stuck: "Season 06/Steel Ball Run - S06E07.mkv",
             tagged: &[6, 7],
         })
         .run()

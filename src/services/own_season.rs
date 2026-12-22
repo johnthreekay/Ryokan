@@ -30,7 +30,10 @@
 //!
 //! Before all that, a file with no tag is read by its own name ([`names`]): in
 //! a flat folder `Special 01`, `Picture Drama 01` and another series' `- 01`
-//! carry episode 1's number too ([`SeriesFiles::named_otherwise`]).
+//! carry episode 1's number too ([`SeriesFiles::named_otherwise`]). A file
+//! that shares no word with the series is shown and left alone
+//! ([`SeriesFiles::is_unplaced`]), and one in a folder named for another
+//! library series is that series'.
 //!
 //! The pages show the own files ([`SeriesFiles::shown_episodes`]). What
 //! Ryokan does by itself counts an unclear file, one in another entry's
@@ -893,10 +896,18 @@ pub struct SeriesFiles {
     pub another_entrys: Vec<EpisodeFile>,
     /// Files whose own name says they are something else: a special or an
     /// extra numbered beside the episodes, another series' of the
-    /// franchise. Never shown as the episode, deleted for it or replaced.
+    /// franchise or of the library (or, where it names no show, its folder's
+    /// name). Never shown as the episode, deleted for it or replaced.
     /// They count as on disk: a name read wrongly must not download the
     /// episode again.
     pub named_otherwise: Vec<EpisodeFile>,
+    /// The unclear files whose name says nothing the series goes by: a
+    /// short form or another language's title of it, or another show. No
+    /// delete takes one, whatever its season.
+    unplaced: Vec<EpisodeFile>,
+    /// Those of them the pages show, since only a person can tell: like any
+    /// other file, one of an unclear season is not.
+    unplaced_shown: Vec<EpisodeFile>,
     /// The unclear files that are the series' own by its names or stored
     /// ids, read while the mappings were not loaded: shown as before.
     unconfirmed: Vec<EpisodeFile>,
@@ -922,7 +933,12 @@ impl SeriesFiles {
                     .chain(&self.another_entrys)
                     .filter(|_| self.shows_all),
             )
-            .chain(self.unconfirmed.iter().filter(|_| !self.shows_all))
+            .chain(
+                self.unconfirmed
+                    .iter()
+                    .chain(&self.unplaced_shown)
+                    .filter(|_| !self.shows_all),
+            )
     }
 
     /// The episodes the pages call on disk: the series page, the library
@@ -931,11 +947,28 @@ impl SeriesFiles {
         episodes(self.shown())
     }
 
-    /// The files that are the series' own or may be, the own ones first:
-    /// what a person's delete, the tags and the bookkeeping of an import go
-    /// by.
+    /// The files that are the series' own or may be, the own ones first and
+    /// the [`Self::is_unplaced`] ones last: what a person's delete, the tags
+    /// and the bookkeeping of an import go by.
     pub fn held(&self) -> impl Iterator<Item = &EpisodeFile> {
         self.own.iter().chain(&self.unclear)
+    }
+
+    /// Whether the file's name says nothing the series goes by, so that
+    /// nothing may delete or replace it as the series' episode.
+    pub fn is_unplaced(&self, file: &EpisodeFile) -> bool {
+        self.unplaced.iter().any(|f| f.filename == file.filename)
+    }
+
+    /// Adds the files whose name says nothing the series goes by, as `read`
+    /// by its season. Another season's are left out, as ever.
+    fn add_unplaced(&mut self, read: SeriesFiles) {
+        self.unplaced_shown = read.shown().cloned().collect();
+        self.unplaced = read.held().cloned().collect();
+        self.unclear.extend(read.own);
+        self.unclear.extend(read.unclear);
+        self.maybe.extend(read.maybe);
+        self.undecided.extend(read.undecided);
     }
 
     /// The same with the episodes they may hold instead: what the record of
@@ -1047,11 +1080,6 @@ fn episodes<'a>(files: impl Iterator<Item = &'a EpisodeFile>) -> HashSet<i32> {
         .collect()
 }
 
-/// Whether the series' own row is needed to read the file's name.
-fn asks_the_row(file: &EpisodeFile) -> bool {
-    names::asks(file) || media::names_settle(file)
-}
-
 /// The files whose episode the series' names settle, read again with them.
 fn read_by_names(row: &series::Series, files: &mut [EpisodeFile]) {
     if files.iter().any(media::names_settle) {
@@ -1103,22 +1131,21 @@ async fn split_by_folder_name(
 }
 
 /// A series' folder scan, read by its files' names, their folders' and its
-/// season. The series' row is only looked up for a file with no tag or one
-/// whose episode its names settle (`media::read_by_names`), and what its
-/// season is for a file tagged with a later one or numbered past the
-/// series' last episode.
+/// season. What its season is, is only looked up for a file tagged with a
+/// later one or numbered past the series' last episode.
 pub async fn read_files(
     db: &SqlitePool,
     series_id: i64,
     known_total: i64,
     files: Vec<EpisodeFile>,
 ) -> SeriesFiles {
-    let row = if files.iter().any(asks_the_row) {
-        series::get_by_id(db, series_id).await.ok().flatten()
-    } else {
+    let row = if files.is_empty() {
         None
+    } else {
+        series::get_by_id(db, series_id).await.ok().flatten()
     };
-    read_for(db, series_id, row.as_ref(), known_total, files).await
+    let library = names::Library::default();
+    read_for(db, series_id, row.as_ref(), known_total, files, &library).await
 }
 
 async fn read_for(
@@ -1127,28 +1154,36 @@ async fn read_for(
     row: Option<&series::Series>,
     known_total: i64,
     mut files: Vec<EpisodeFile>,
+    library: &names::Library,
 ) -> SeriesFiles {
     let (mut named_otherwise, mut another_entrys) = (Vec::new(), Vec::new());
+    let mut unplaced = Vec::new();
     if let Some(row) = row {
         read_by_names(row, &mut files);
-        let by_name = names::split(db, row, files).await;
+        let by_name = names::split(db, row, files, library).await;
         named_otherwise = [by_name.extras, by_name.others].concat();
+        unplaced = by_name.unplaced;
         files = by_name.episodes;
         (files, another_entrys) = split_by_folder_name(db, row, files).await;
     }
     let needs_season = files
         .iter()
+        .chain(&unplaced)
         .any(|f| f.season_number.is_some_and(|s| s > 1) || i64::from(f.episode_last) > known_total);
     let season = if needs_season {
         OwnSeason::load(db, series_id).await
     } else {
         OwnSeason::default()
     };
-    SeriesFiles {
+    let mut read = SeriesFiles {
         another_entrys,
         named_otherwise,
         ..season.read(files, known_total)
+    };
+    if !unplaced.is_empty() {
+        read.add_unplaced(season.read(unplaced, known_total));
     }
+    read
 }
 
 /// Which files of a series leave open what episode they are, for a delete
@@ -1456,18 +1491,20 @@ pub struct ToDelete {
     pub foreign_others: bool,
 }
 
-/// Reads a series folder's episode files and `others`, the videos in it no
-/// page lists (`media::FolderScan::others`).
+/// Reads a series folder's episode files, its `specials` and `others`, the
+/// videos in it no page lists (`media::FolderScan`).
 ///
 /// Ryokan numbers every import from 1 in the series' own numbering, so a
 /// folder is the series' alone unless something in it is numbered by the
 /// show: a later season's tag, or for an entry in season 1 a number past
 /// its own last episode. A file under another series' name stays whatever
-/// its number, and a special goes only with everything else.
+/// its number, and so does one whose name says nothing the series goes by.
+/// A special goes only with everything else.
 pub async fn files_to_delete(
     db: &SqlitePool,
     series_id: i64,
     mut files: Vec<EpisodeFile>,
+    specials: &[EpisodeFile],
     others: &[EpisodeFile],
 ) -> ToDelete {
     let row = series::get_by_id(db, series_id).await.ok().flatten();
@@ -1477,14 +1514,17 @@ pub async fn files_to_delete(
     let mut foreign_others = false;
     if let Some(row) = &row {
         read_by_names(row, &mut files);
-        let by_name = names::split(db, row, files).await;
+        let library = names::Library::default();
+        let by_name = names::split(db, row, files, &library).await;
         extras = by_name.extras;
         let (kept, in_their_folder) = split_by_folder_name(db, row, by_name.episodes).await;
         files = kept;
-        another_entrys = by_name.others.len() + in_their_folder.len();
+        another_entrys = by_name.others.len() + by_name.unplaced.len() + in_their_folder.len();
         let (kept, in_their_folder) = split_by_folder_name(db, row, others).await;
         others = kept;
-        foreign_others = !in_their_folder.is_empty();
+        let unlisted = others.iter().chain(specials).cloned().collect();
+        foreign_others = !in_their_folder.is_empty()
+            || names::any_of_another_show(db, row, unlisted, &library).await;
     }
     let mut left = episodes_to_delete(db, series_id, row.as_ref(), files, &others).await;
     left.stay += another_entrys;
@@ -1664,15 +1704,16 @@ pub async fn read_batch(
     scans: HashMap<i64, Vec<EpisodeFile>>,
     known_total: impl Fn(i64) -> i64,
 ) -> HashMap<i64, SeriesFiles> {
-    let rows: HashMap<i64, series::Series> = if scans.values().flatten().any(asks_the_row) {
+    let rows: HashMap<i64, series::Series> = if scans.values().all(Vec::is_empty) {
+        HashMap::new()
+    } else {
         let rows = series::get_all(db).await.unwrap_or_default();
         rows.into_iter().map(|row| (row.id, row)).collect()
-    } else {
-        HashMap::new()
     };
+    let library = names::Library::default();
     let mut read = HashMap::with_capacity(scans.len());
     for (id, files) in scans {
-        let files = read_for(db, id, rows.get(&id), known_total(id), files).await;
+        let files = read_for(db, id, rows.get(&id), known_total(id), files, &library).await;
         read.insert(id, files);
     }
     read
@@ -1684,8 +1725,10 @@ mod tests {
     use crate::test_support::{in_memory_pool, seed_series};
 
     fn file(season: Option<i32>, first: i32, last: i32) -> EpisodeFile {
+        // No show is named, so the file is the one of any row.
+        let tag = season.map(|s| format!("{s}x")).unwrap_or_default();
         EpisodeFile {
-            filename: format!("Show - {season:?} {first}-{last}.mkv"),
+            filename: format!("{tag}{first}-{last}.mkv"),
             episode_number: first,
             episode_last: last,
             season_number: season,
@@ -2020,7 +2063,7 @@ mod tests {
 
     async fn deleted(db: &SqlitePool, id: i64, files: &[(Option<i32>, i32)]) -> Vec<String> {
         let files = files.iter().map(|(s, e)| file(*s, *e, *e)).collect();
-        let go = files_to_delete(db, id, files, &[]).await.files;
+        let go = files_to_delete(db, id, files, &[], &[]).await.files;
         go.into_iter()
             .map(|f| format!("{}x{}", f.season_number.unwrap_or(0), f.episode_number))
             .collect()
@@ -2038,7 +2081,7 @@ mod tests {
         };
         let files = files.iter().filter_map(|path| EpisodeFile::at(path));
         let others: Vec<_> = others.iter().map(at).collect();
-        let delete = files_to_delete(db, id, files.collect(), &others).await;
+        let delete = files_to_delete(db, id, files.collect(), &[], &others).await;
         delete.stay == 0 && !delete.foreign_others
     }
 
@@ -2245,7 +2288,7 @@ mod tests {
             for (id, takes) in [first, second, part].into_iter().zip(takes_it) {
                 let mut file = file(None, 5, 5);
                 file.filename = name.to_string();
-                let go = files_to_delete(&db, id, vec![file], &[]).await.files;
+                let go = files_to_delete(&db, id, vec![file], &[], &[]).await.files;
                 assert_eq!(go.len() == 1, takes, "{name}");
             }
         }
@@ -2316,7 +2359,7 @@ mod tests {
         let untagged: Vec<_> = (1..=25).map(|episode| (None, episode)).collect();
         assert_eq!(deleted(&db, spy, &untagged).await, tags_for(0, 1..=12));
         // A file with an episode of each stays.
-        let left = files_to_delete(&db, spy, vec![file(Some(1), 12, 13)], &[]).await;
+        let left = files_to_delete(&db, spy, vec![file(Some(1), 12, 13)], &[], &[]).await;
         assert_eq!((left.files.len(), left.stay), (0, 1));
 
         // The second cour in a folder of its own, as Ryokan numbers it.
@@ -2442,7 +2485,7 @@ mod tests {
         let delete = |names: Vec<&str>| {
             let (db, files) = (db.clone(), named(&names));
             async move {
-                let left = files_to_delete(&db, id, files, &[]).await;
+                let left = files_to_delete(&db, id, files, &[], &[]).await;
                 let go: Vec<String> = left.files.into_iter().map(|file| file.filename).collect();
                 (go, left.stay)
             }
@@ -2639,14 +2682,14 @@ mod tests {
         };
         let ToDelete {
             files: go, stay, ..
-        } = files_to_delete(&db, id, folder(ASW[0]), &[]).await;
+        } = files_to_delete(&db, id, folder(ASW[0]), &[], &[]).await;
         assert_eq!(go.len(), 1);
         assert_eq!(go[0].filename, ASW[0]);
         assert_eq!(stay, 2);
         // The one number after the last episode may be an OVA's.
         let ova = "[Disc] Kusuriya no Hitorigoto - 13.mkv";
         assert!(
-            files_to_delete(&db, id, folder(ova), &[])
+            files_to_delete(&db, id, folder(ova), &[], &[])
                 .await
                 .files
                 .is_empty()
@@ -3110,7 +3153,7 @@ mod tests {
         let both = vec![at("K-On!/Ep 05.mkv"), at("K-On!!/Ep 05.mkv")];
         let ToDelete {
             files: go, stay, ..
-        } = files_to_delete(&db, id, both, &[]).await;
+        } = files_to_delete(&db, id, both, &[], &[]).await;
         assert_eq!((go.len(), stay), (1, 1));
         assert_eq!(go[0].filename, "K-On!/Ep 05.mkv");
 
@@ -3120,7 +3163,7 @@ mod tests {
                 filename: other.to_string(),
                 ..file(None, 0, 0)
             };
-            let read = files_to_delete(&db, id, vec![at("K-On!/Ep 05.mkv")], &[other]).await;
+            let read = files_to_delete(&db, id, vec![at("K-On!/Ep 05.mkv")], &[], &[other]).await;
             assert_eq!((read.files.len(), read.stay), (1, 0));
             assert_eq!(read.foreign_others, foreign);
         }
@@ -3138,7 +3181,7 @@ mod tests {
         ];
         let ToDelete {
             files: go, stay, ..
-        } = files_to_delete(&db, id, both, &[]).await;
+        } = files_to_delete(&db, id, both, &[], &[]).await;
         assert_eq!((go.len(), stay), (1, 1), "{go:?}");
         assert_eq!(go[0].filename, "K-ON! Season 2 (2010)/Ep 05.mkv");
     }
@@ -3321,7 +3364,11 @@ mod tests {
         };
         assert_eq!(of(&read.own), [ours]);
         assert_eq!(of(&read.named_otherwise), [theirs]);
-        let left = files_to_delete(&db, row, named(&[ours, theirs]), &[]).await;
+        let left = files_to_delete(&db, row, named(&[ours, theirs]), &[], &[]).await;
+        assert_eq!(of(&left.files), [ours]);
+
+        seed_series(&db, recut.0, recut.1).await;
+        let left = files_to_delete(&db, row, named(&[ours, theirs]), &[], &[]).await;
         assert_eq!(of(&left.files), [ours]);
     }
 
@@ -3394,6 +3441,279 @@ mod tests {
             assert!(own.is_empty() && unclear.is_empty(), "{own:?}");
             assert_eq!(otherwise, theirs);
             assert_eq!(split(&db, row, &ours).await[0], ours);
+        }
+    }
+
+    /// Amagi Brilliant Park's row, with files of shows it has nothing to do
+    /// with to put beside its own.
+    async fn amagi(db: &SqlitePool, id: i64) -> i64 {
+        let row = seed_counted(db, id, "Amagi Brilliant Park", 13).await;
+        set(db, row, "format = 'TV'").await;
+        row
+    }
+
+    const AMAGI_5: &str =
+        "[BlurayDesuYo] Amagi Brilliant Park - 05 (BD 1920x1080 10bit FLAC) [9A75D129].mkv";
+    const DIAMOND_5: &str =
+        "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 05 [720p].mkv";
+
+    /// The files a removal takes and how many it leaves.
+    async fn removal(db: &SqlitePool, id: i64, names: &[&str]) -> (Vec<String>, usize) {
+        let delete = files_to_delete(db, id, named(names), &[], &[]).await;
+        let go = delete.files.into_iter().map(|f| f.filename).collect();
+        (go, delete.stay)
+    }
+
+    /// The name may be one nobody told Ryokan, so the page still shows the
+    /// file. It is nobody's to delete or replace.
+    #[tokio::test]
+    async fn a_file_with_no_word_of_the_series_is_shown_and_left_alone() {
+        let db = in_memory_pool().await;
+        let id = amagi(&db, 7_100_376).await;
+        let strangers = [
+            DIAMOND_5,
+            "JoJo's Bizarre Adventure - S01E05 [1080p].mkv",
+            "Season 1/JoJo's Bizarre Adventure - S01E05 [1080p].mkv",
+            "Bleach - 05.mkv",
+            "進撃の巨人 - 05.mkv",
+            // The series under a name AniList doesn't have.
+            "[Group] Fairground Tales - 05 [1080p].mkv",
+        ];
+        for cached in [false, true] {
+            if cached {
+                let next = (7_100_377, "Show Entire", "Show Entire", 12);
+                crate::test_support::cache_sequel(&db, id, next).await;
+            }
+            for stranger in strangers {
+                let read = read_files(&db, id, 13, named(&[stranger])).await;
+                assert!(read.own.is_empty(), "{stranger}");
+                assert_eq!(read.shown_episodes(), HashSet::from([5]), "{stranger}");
+                assert_eq!(read.present_episodes(), HashSet::from([5]), "{stranger}");
+                assert!(read.held().all(|f| read.is_unplaced(f)), "{stranger}");
+                assert_eq!(
+                    removal(&db, id, &[stranger, AMAGI_5]).await,
+                    (vec![AMAGI_5.to_string()], 1),
+                    "{stranger}"
+                );
+                // The series' own file is the one held first.
+                let read = read_files(&db, id, 13, named(&[stranger, AMAGI_5])).await;
+                let first = read.held().next().unwrap();
+                assert_eq!(first.filename, AMAGI_5);
+                assert!(!read.is_unplaced(first));
+            }
+            // A later season's marker says no more whose it is.
+            let marked = "[ASW] Yuru Camp S3 - 05 [1080p HEVC x265 10Bit][AAC].mkv";
+            let read = read_files(&db, id, 13, named(&[marked])).await;
+            assert!(read.own.is_empty());
+            assert_eq!(removal(&db, id, &[marked]).await, (vec![], 1));
+        }
+
+        // Once the series has the name, the file is its own.
+        set(&db, id, "alternate_titles = 'Fairground Tales'").await;
+        let told = strangers[strangers.len() - 1];
+        assert_eq!(removal(&db, id, &[told]).await, (vec![told.into()], 0));
+    }
+
+    /// A sequel whose names give no season: every later season's tag is
+    /// unclear in its folder, and stays so. The page leaves such a file out,
+    /// and it is no more the series' to delete.
+    #[tokio::test]
+    async fn a_stranger_under_an_unclear_season_is_left_alone() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (142_329, 348_545, 3, 1, 11),
+            (101_922, 348_545, 1, 1, 26),
+            (104_578, 267_440, 3, 13, 22),
+            (99_147, 267_440, 3, 1, 12),
+        ])
+        .await;
+        let db = in_memory_pool().await;
+        for (id, title, count) in [
+            (142_329, "Kimetsu no Yaiba: Yuukaku-hen", 11),
+            (104_578, "Shingeki no Kyojin Season 3 Part 2", 10),
+        ] {
+            let id = seed_counted(&db, id, title, count).await;
+            set(&db, id, "format = 'TV', cumulative_offset_known = 1").await;
+            let own = format!("{title} - S03E02.mkv");
+            for (stranger, shown) in [
+                ("Laid-Back Camp - S03E02.mkv", false),
+                ("Laid-Back Camp - S01E02.mkv", true),
+                (
+                    "[ASW] Yuru Camp S3 - 02 [1080p HEVC x265 10Bit][AAC].mkv",
+                    true,
+                ),
+            ] {
+                let read = read_files(&db, id, i64::from(count), named(&[stranger, &own])).await;
+                let held: Vec<_> = read.held().map(|f| read.is_unplaced(f)).collect();
+                assert_eq!(held, [false, true], "{title}: {stranger}");
+                let on_page = read.shown().any(|f| f.filename == stranger);
+                assert_eq!(on_page, shown, "{title}: {stranger}");
+                assert_eq!(read.present_episodes(), HashSet::from([2]));
+                // Nothing says how many episodes there are: all is shown.
+                let read = read_files(&db, id, 0, named(&[stranger])).await;
+                assert_eq!(read.shown().count(), 1);
+                assert!(read.held().all(|f| read.is_unplaced(f)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_names_no_show_or_that_ryokan_imported_is_the_series_own() {
+        let db = in_memory_pool().await;
+        let id = amagi(&db, 7_100_378).await;
+        for own in [
+            "05.mkv",
+            "05 - The Day a Demon Awakens.mkv",
+            "05v2.mkv",
+            "05v2 - The Long Road.mkv",
+            "05-06 - The Long Road.mkv",
+            "05. 5 Days Left.mkv",
+            "05,5 - Great Orcus Labyrinth.mkv",
+            "Folge 05.mkv",
+            "Capítulo 05.mkv",
+            "Odcinek 05.mkv",
+            "Серия 05.mkv",
+            "Specials and more/05.mkv",
+            "Ep-05 Secret Society of the Magic-Sealed City.mkv",
+            "S01E05 - The Long Road.mkv",
+            "Season 1/Episode 05 - The Long Road.mkv",
+            "Disc 1 - 05.mkv",
+            "Amagi - 05.mkv",
+            "ABP - 05.mkv",
+            "AmagiBrilliantPark - 05.mkv",
+        ] {
+            assert_eq!(
+                removal(&db, id, &[own]).await,
+                (vec![own.into()], 0),
+                "{own}"
+            );
+        }
+        // The number that opens these is the show's.
+        for stranger in [
+            "[Group] 5-toubun no Hanayome - 05 [1080p].mkv",
+            "5-toubun no Hanayome - 05v2.mkv",
+            "5-toubun no Hanayome - S01E05.mkv",
+            "5-toubun no Hanayome Ep05.mkv",
+        ] {
+            assert_eq!(
+                removal(&db, id, &[stranger]).await,
+                (vec![], 1),
+                "{stranger}"
+            );
+        }
+
+        // Under a title the series no longer has, by Library Import's row,
+        // which keeps the name the file came with, and by a grab's.
+        let unknown = crate::services::source::ClassificationResult::unknown();
+        for (episode, release, group) in [
+            (5, "[Group] Fairground Tales - 05 [1080p].mkv", ""),
+            (6, "[Group] Fairground Tales - 06 [1080p]", "Group"),
+        ] {
+            let imported = format!("Season 01/Fairground Tales - S01E{episode:02}.mkv");
+            assert_eq!(removal(&db, id, &[&imported]).await, (vec![], 1));
+            if !group.is_empty() {
+                let eps = [episode];
+                let grab =
+                    crate::test_support::seed_grabbed_torrent(&db, id, "376", release, &eps).await;
+                crate::models::grabbed_torrents::mark_imported(&db, grab)
+                    .await
+                    .unwrap();
+            }
+            crate::models::episode_tags::record_grab(
+                &db, id, episode, &unknown, release, group, 1, false,
+            )
+            .await
+            .unwrap();
+            crate::models::episode_tags::mark_grab_history_completed(
+                &db, id, episode, &imported, 1,
+            )
+            .await
+            .unwrap();
+            assert_eq!(removal(&db, id, &[&imported]).await, (vec![imported], 0));
+        }
+    }
+
+    /// Tokyo Ghoul's name has a word of Tokyo Revengers', so only the
+    /// library says whose it is.
+    #[tokio::test]
+    async fn a_file_with_another_library_series_name_is_that_series() {
+        let db = in_memory_pool().await;
+        let id = seed_counted(&db, 7_100_379, "Tokyo Revengers", 24).await;
+        set(&db, id, "format = 'TV'").await;
+        let own = "Tokyo Revengers - 05.mkv";
+        let ghoul = "[BlurayDesuYo] Tokyo Ghoul - 05 (BD 1920x1080 10bit FLAC).mkv";
+        let film = [EpisodeFile {
+            filename: "Tokyo Ghoul.mkv".to_string(),
+            ..file(None, 0, 0)
+        }];
+        let whole = |others: Vec<EpisodeFile>| {
+            let db = db.clone();
+            async move {
+                let delete = files_to_delete(&db, id, named(&[own]), &[], &others).await;
+                (delete.stay, delete.foreign_others)
+            }
+        };
+        assert_eq!(removal(&db, id, &[own, ghoul]).await.0.len(), 2);
+        assert_eq!(whole(film.to_vec()).await, (0, false));
+
+        // It may be a relative as long as nothing says which those are.
+        seed_series(&db, 7_100_380, "Tokyo Ghoul").await;
+        let taken = (vec![own.to_string()], 1);
+        assert_eq!(removal(&db, id, &[own, ghoul]).await, taken);
+        let read = read_files(&db, id, 24, named(&[ghoul])).await;
+        assert_eq!(read.shown_episodes(), HashSet::from([5]));
+
+        let next = (
+            7_100_381,
+            "Tokyo Revengers: Seiya Kessen-hen",
+            "Tokyo Revengers: Christmas Showdown",
+            13,
+        );
+        crate::test_support::cache_sequel(&db, id, next).await;
+        let read = read_files(&db, id, 24, named(&[ghoul])).await;
+        assert!(read.shown_episodes().is_empty());
+        assert!(read.held().next().is_none());
+        assert_eq!(read.present_episodes(), HashSet::from([5]));
+        assert_eq!(removal(&db, id, &[own, ghoul]).await, taken);
+        assert_eq!(whole(film.to_vec()).await, (0, true));
+
+        // By its folder's name, where its own says no show.
+        let in_its_folder = [
+            "Tokyo Ghoul/05.mkv",
+            "[Group] Tokyo Ghoul (BD 1080p)/05 - The Long Road.mkv",
+            "Tokyo Ghoul/Season 1/S01E05.mkv",
+        ];
+        for ghoul in in_its_folder {
+            assert_eq!(removal(&db, id, &[own, ghoul]).await, taken, "{ghoul}");
+            let read = read_files(&db, id, 24, named(&[ghoul])).await;
+            assert!(read.held().next().is_none(), "{ghoul}");
+            assert_eq!(read.present_episodes(), HashSet::from([5]), "{ghoul}");
+        }
+        let inside = "Tokyo Ghoul/Tokyo Revengers - 06.mkv";
+        assert_eq!(removal(&db, id, &[own, inside]).await.1, 0);
+
+        // Its specials keep the folder, and the series' own do not.
+        for (special, stays) in [
+            ("Tokyo Ghoul - S00E07.mkv", true),
+            ("Specials/Tokyo Ghoul - S00E07.mkv", true),
+            ("Tokyo Ghoul/Specials/07.mkv", true),
+            ("Specials/Tokyo Revengers - S00E07.mkv", false),
+            ("Specials/07.mkv", false),
+            ("Specials/Chibi Theater 07.mkv", false),
+        ] {
+            let special = EpisodeFile {
+                is_special: true,
+                ..EpisodeFile::at(special).unwrap()
+            };
+            let delete = files_to_delete(&db, id, named(&[own]), &[special.clone()], &[]).await;
+            assert_eq!(delete.foreign_others, stays, "{}", special.filename);
+        }
+
+        // Its own names and its relatives' are no other show's, in the
+        // library or not.
+        seed_series(&db, next.0, next.1).await;
+        for own in [own, "Tokyo Revengers - S01E05.mkv", "TR - 05.mkv"] {
+            assert_eq!(removal(&db, id, &[own]).await, (vec![own.into()], 0));
         }
     }
 }

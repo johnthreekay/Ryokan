@@ -244,7 +244,7 @@ pub struct ParsedTitle {
 /// Where a title names its show, for readers that compare names: the
 /// main name's alternates and the notes beside them. The episode's own
 /// title is in neither.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct NameZones {
     /// `series_title` split at its ` / ` alternates (a ` | ` reads as one
     /// too): `86 Part 2 | 86 Eighty-Six Part 2` is two names.

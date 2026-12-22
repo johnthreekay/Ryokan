@@ -46,7 +46,9 @@ impl FolderPlan {
 
     pub(super) async fn read(db: &SqlitePool, series_id: i64, scan: FolderScan) -> Self {
         let size = |files: &[EpisodeFile]| files.iter().map(|f| f.size_bytes).sum::<u64>();
-        let go = own_season::files_to_delete(db, series_id, scan.episodes, &scan.others).await;
+        let go =
+            own_season::files_to_delete(db, series_id, scan.episodes, &scan.specials, &scan.others)
+                .await;
         let whole = go.stay == 0 && !go.foreign_others && scan.read_whole;
         let mut bytes = size(&go.files);
         if whole {
@@ -1447,6 +1449,40 @@ mod shared_folder_tests {
         assert!(!library.show().exists());
     }
 
+    /// An unrelated show's episodes in the folder, one of them numbered
+    /// like the series' own and one that is its only copy of the number.
+    #[tokio::test]
+    async fn another_show_s_files_stay_when_the_series_is_removed() {
+        let strangers = [
+            "Season 1/JoJo's Bizarre Adventure - S01E07.mkv",
+            "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 05 [720p].mkv",
+        ];
+        for bin in [false, true] {
+            for bulk in [false, true] {
+                let files: Vec<&str> = OWN.iter().chain(&strangers).copied().collect();
+                let library = Library::with(&files, bin).await;
+                let how = if bin {
+                    "will move to the recycle bin"
+                } else {
+                    "will be deleted from disk"
+                };
+                assert_eq!(
+                    library.dialog().await,
+                    format!(
+                        "Its 2 episode files (2 KiB) {how}. The series folder stays: \
+                         2 other videos in it may belong to another season."
+                    )
+                );
+                if bulk {
+                    library.bulk_delete(true).await;
+                } else {
+                    library.remove().await;
+                }
+                assert_eq!(library.left(), ["Season 1", strangers[0], strangers[1]]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_dialog_for_an_empty_or_missing_folder() {
         let library = Library::with(&[], false).await;
@@ -1502,7 +1538,7 @@ mod shared_folder_tests {
         ])
         .await;
         let season: Vec<String> = (1..=25)
-            .map(|e| format!("Season 1/SPY x FAMILY - S01E{e:02}.mkv"))
+            .map(|e| format!("Season 1/Mob Psycho 100 - S01E{e:02}.mkv"))
             .collect();
         let files: Vec<&str> = season.iter().map(String::as_str).collect();
         let library = Library::with(&files, false).await;
@@ -1820,8 +1856,8 @@ mod shared_folder_tests {
         anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 1, Some(0))]).await;
         let library = Library::with(
             &[
-                "Season 06/Steel Ball Run - S06E08.mkv",
-                "Season 06/Steel Ball Run - NCOP.mkv",
+                "Season 06/Mob Psycho 100 - S06E08.mkv",
+                "Season 06/Mob Psycho 100 - NCOP.mkv",
             ],
             false,
         )
@@ -2147,7 +2183,7 @@ mod shared_folder_tests {
         let library = Library::with(&SECOND_SEASON, false).await;
         let elsewhere = library.media().join("Elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
-        let linked = elsewhere.join("Show - S01E01.mkv");
+        let linked = elsewhere.join("Mob Psycho 100 - S01E01.mkv");
         std::fs::write(&linked, b"video").unwrap();
         std::os::unix::fs::symlink(&elsewhere, library.show().join("Season 1")).unwrap();
 

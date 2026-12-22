@@ -279,7 +279,7 @@ pub(super) use crate::services::post_processing::remove_stamped_source_paths;
     responses(
         (status = 200, description = "File deleted", body = serde_json::Value),
         (status = 400, description = "Series not in library or no file found"),
-        (status = 409, description = "The file's name leaves open which episode it is"),
+        (status = 409, description = "The file's name leaves open which episode it is, or says nothing of the series"),
         (status = 502, description = "Metadata fetch failed"),
     ),
 )]
@@ -338,7 +338,8 @@ async fn delete_file_of(
     // span. The series' own file first, as the page shows it, then one
     // whose season is unclear, never another season's (`S02E05` in a merged
     // folder is not episode 5, nor is `K-On!!/05`) nor one its name calls
-    // something else (`Special 01`).
+    // something else (`Special 01`). One that says nothing of the series is
+    // shown, and refused: it may be another show's.
     let files = crate::services::own_season::read_files(
         &state.db,
         tracked.id,
@@ -380,6 +381,14 @@ async fn delete_file_of(
         None => json_err(
             axum::http::StatusCode::NOT_FOUND,
             "Episode file not found on disk",
+        ),
+        Some(file) if files.is_unplaced(file) => json_err(
+            axum::http::StatusCode::CONFLICT,
+            &format!(
+                "Not deleted: \"{}\" goes by another name than this series. If it is this \
+                 series' own, add that name to its alternate titles first.",
+                file.filename
+            ),
         ),
         Some(file) => {
             let series_dir = std::path::Path::new(&cfg.media_root).join(&tracked.folder_name);

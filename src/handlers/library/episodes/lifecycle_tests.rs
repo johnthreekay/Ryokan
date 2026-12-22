@@ -1765,6 +1765,254 @@ async fn a_delete_never_takes_a_special_numbered_like_the_episode() {
     assert_eq!(left, others);
 }
 
+/// A show with nothing to do with the series, whose file the page lists
+/// because its name may be one nobody told Ryokan.
+#[tokio::test]
+async fn a_delete_refuses_a_file_that_says_nothing_of_the_series() {
+    let lib = library(9051).await;
+    let own = "[BlurayDesuYo] Amagi Brilliant Park - 05 (BD 1920x1080 10bit FLAC).mkv";
+    let theirs = [
+        "JoJo's Bizarre Adventure - S01E06.mkv",
+        "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 05 [720p].mkv",
+    ];
+    lib.becomes("Amagi Brilliant Park", 13, &[own, theirs[0], theirs[1]])
+        .await;
+    for (episode, answer) in [
+        (6, StatusCode::CONFLICT),
+        (5, StatusCode::OK),
+        (5, StatusCode::CONFLICT),
+    ] {
+        let (status, left) = lib.delete(episode).await;
+        assert_eq!(status, answer, "episode {episode}");
+        assert!(theirs.iter().all(|name| left.contains(&name.to_string())));
+    }
+}
+
+/// The same in the folder of a sequel whose names give no season, where the
+/// page leaves out a file with a later season's tag. The classify scan still
+/// writes the episode a row from it, and the row has the button. Where the
+/// page names the stranger, Delete is about that file, and never takes the
+/// series' own in its place.
+#[tokio::test]
+async fn a_delete_refuses_a_stranger_whose_season_is_unclear() {
+    use crate::services::anibridge;
+    let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (142_329, 348_545, 3, 1, 11),
+        (101_922, 348_545, 1, 1, 26),
+    ])
+    .await;
+    for (theirs, on_page) in [
+        ("Laid-Back Camp - S01E02.mkv", true),
+        ("Laid-Back Camp - S02E02.mkv", false),
+        ("Laid-Back Camp - S03E02.mkv", false),
+        ("Laid-Back Camp - S04E02.mkv", false),
+        (
+            "[ASW] Yuru Camp S3 - 02 [1080p HEVC x265 10Bit][AAC].mkv",
+            true,
+        ),
+    ] {
+        let lib = library(142_329).await;
+        let own = "Kimetsu no Yaiba - Yuukaku-hen - S03E02.mkv";
+        lib.becomes("Kimetsu no Yaiba: Yuukaku-hen", 11, &[theirs, own])
+            .await;
+        let state = build_test_app_state(lib.db.clone(), None);
+        let Ok(Json(rows)) = series_episodes_json(State(state), Path(lib.anilist_id)).await else {
+            panic!("the page's episodes could not be read");
+        };
+        let named = &rows.iter().find(|row| row.number == 2).unwrap().filename;
+        assert_eq!(named == theirs, on_page, "{theirs}: {named}");
+        if on_page {
+            let both = vec![own.to_string(), theirs.to_string()];
+            assert_eq!(lib.delete(2).await, (StatusCode::CONFLICT, both));
+            std::fs::remove_file(lib.file.with_file_name(theirs)).unwrap();
+            assert_eq!(lib.delete(2).await, (StatusCode::OK, vec![]));
+        } else {
+            let left = vec![theirs.to_string()];
+            assert_eq!(lib.delete(2).await, (StatusCode::OK, left.clone()));
+            assert_eq!(lib.delete(2).await, (StatusCode::CONFLICT, left));
+        }
+    }
+}
+
+/// Reclassify, a restore from the bin (which runs it) and the library scan
+/// write a history row for the file they find. That is no import, and does
+/// not make a stranger the series' own.
+#[tokio::test]
+async fn a_row_reclassify_or_the_scan_wrote_leaves_a_stranger_alone() {
+    use crate::services::recycle::{RecycleKind, RecycleOutcome, recycle};
+    const FLAT: &str = "JoJo's Bizarre Adventure - S01E05.mkv";
+    const BELOW: &str = "Season 1/JoJo's Bizarre Adventure - S01E05.mkv";
+    for (how, theirs) in [
+        ("reclassify", BELOW),
+        ("restore", BELOW),
+        ("scan, an old grab", FLAT),
+        ("scan, two imports", FLAT),
+    ] {
+        let lib = library(9053).await;
+        let folder = lib.file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(folder.join("Season 1")).unwrap();
+        let own = "Season 1/Amagi Brilliant Park - S01E05.mkv";
+        lib.becomes("Amagi Brilliant Park", 13, &[own, theirs])
+            .await;
+        let state = build_test_app_state(lib.db.clone(), None);
+        let pack = "[BlurayDesuYo] Amagi Brilliant Park (01-13) (BD 1080p)";
+        if how == "scan, two imports" {
+            // The first file went missing outside Ryokan, and the episode
+            // was grabbed again: both rows are still `completed`.
+            for (release, at) in [(pack, "2026-01-01"), ("[G] Amagi - 05", "2026-05-01")] {
+                sqlx::query(
+                    "INSERT INTO episode_grab_history (series_id, episode_number, quality_tag, \
+                     release_title, release_group, file_name, size_bytes, is_batch, state, \
+                     grabbed_at) VALUES (?, 5, 'BD-1080p', ?, 'G', \
+                     'Amagi Brilliant Park - S01E05.mkv', 1, ?, 'completed', ?)",
+                )
+                .bind(lib.series_id)
+                .bind(release)
+                .bind(release == pack)
+                .bind(at)
+                .execute(&lib.db)
+                .await
+                .unwrap();
+            }
+        }
+        assert_eq!(lib.delete(5).await.0, StatusCode::OK, "{how}: its own file");
+        assert_eq!(lib.delete(5).await.0, StatusCode::CONFLICT, "{how}");
+        match how {
+            "reclassify" => {
+                crate::handlers::library::crud::reclassify_on_disk_episode(
+                    &state,
+                    lib.series_id,
+                    5,
+                )
+                .await
+                .unwrap();
+            }
+            "restore" => {
+                // Where an older version's Delete put it.
+                let mut cfg = config::get_config(&lib.db).await.unwrap().unwrap();
+                cfg.recycle_bin_path = lib._tmp.path().join("bin").to_string_lossy().into_owned();
+                config::save_config(&lib.db, &cfg).await.unwrap();
+                let gone = recycle(
+                    &lib.db,
+                    &cfg.recycle_bin_path,
+                    RecycleKind::Episode,
+                    Some(lib.series_id),
+                    "Amagi Brilliant Park",
+                    &folder.join(theirs),
+                )
+                .await;
+                let Ok(RecycleOutcome::Recycled { entry_id }) = gone else {
+                    panic!("not recycled");
+                };
+                let back =
+                    crate::handlers::library::recycle::restore(State(state), Path(entry_id)).await;
+                assert_eq!(back.status(), StatusCode::OK);
+            }
+            _ => {
+                if how == "scan, an old grab" {
+                    // An older version's, which left no history.
+                    seed_grabbed_torrent(&lib.db, lib.series_id, HASH_A, pack, &[4, 5]).await;
+                    sqlx::query("UPDATE grabbed_torrents SET state = 'imported'")
+                        .execute(&lib.db)
+                        .await
+                        .unwrap();
+                    sqlx::query("DELETE FROM episode_grab_history")
+                        .execute(&lib.db)
+                        .await
+                        .unwrap();
+                }
+                crate::services::post_processing::scan_library_for_unclassified(&state).await;
+            }
+        }
+        assert_eq!(lib.delete(5).await.0, StatusCode::CONFLICT, "{how}");
+        assert!(folder.join(theirs).exists(), "{how}: deleted {theirs}");
+        // And removing the series with its files.
+        let media_root = folder.parent().unwrap().to_str().unwrap();
+        let scan = media::scan_series_folder(media_root, "Lifecycle Show").await;
+        assert_eq!(scan.len(), 1, "{how}");
+        let removal =
+            crate::services::own_season::files_to_delete(&lib.db, lib.series_id, scan, &[], &[])
+                .await;
+        assert_eq!((removal.files.len(), removal.stay), (0, 1), "{how}");
+    }
+}
+
+/// Delete refuses the stranger, so the toast's Undo must not ask for it to
+/// go first, nor the stranger's own restore for the series' file. The two are
+/// asked about together where both have a season the series may not be.
+#[tokio::test]
+async fn an_undo_is_not_refused_for_a_stranger_s_file() {
+    use crate::services::anibridge;
+    use crate::services::recycle::{RecycleKind, RecycleOutcome, recycle};
+    let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (142_329, 348_545, 3, 1, 11),
+        (101_922, 348_545, 1, 1, 26),
+        (104_578, 267_440, 3, 13, 22),
+        (99_147, 267_440, 3, 1, 12),
+    ])
+    .await;
+    for (id, title, count, own) in [
+        (
+            142_329,
+            "Kimetsu no Yaiba: Yuukaku-hen",
+            11,
+            "Kimetsu no Yaiba - Yuukaku-hen - S03E02.mkv",
+        ),
+        (
+            104_578,
+            "Shingeki no Kyojin Season 3 Part 2",
+            10,
+            "Shingeki no Kyojin Season 3 Part 2 - S03E02.mkv",
+        ),
+    ] {
+        let lib = library(id).await;
+        let theirs = "Laid-Back Camp - S03E02.mkv";
+        lib.becomes(title, count, &[own, theirs]).await;
+        let mut cfg = config::get_config(&lib.db).await.unwrap().unwrap();
+        cfg.recycle_bin_path = lib._tmp.path().join("bin").to_string_lossy().into_owned();
+        config::save_config(&lib.db, &cfg).await.unwrap();
+        let state = build_test_app_state(lib.db.clone(), None);
+
+        let resp = delete_episode_file(
+            State(state.clone()),
+            HxRequest(false),
+            Path((lib.anilist_id, 2)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{title}");
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["deleted"], own);
+        let entry = body["recycle_entry_id"].as_str().unwrap().to_string();
+        let undone =
+            crate::handlers::library::recycle::restore(State(state.clone()), Path(entry)).await;
+        assert_eq!(undone.status(), StatusCode::OK, "{title}");
+
+        // Where an older version's Delete put it.
+        let gone = recycle(
+            &lib.db,
+            &cfg.recycle_bin_path,
+            RecycleKind::Episode,
+            Some(lib.series_id),
+            title,
+            &lib.file.with_file_name(theirs),
+        )
+        .await;
+        let Ok(RecycleOutcome::Recycled { entry_id }) = gone else {
+            panic!("not recycled");
+        };
+        let back = crate::handlers::library::recycle::restore(State(state), Path(entry_id)).await;
+        assert_eq!(back.status(), StatusCode::OK, "{title}");
+        for name in [own, theirs] {
+            assert!(lib.file.with_file_name(name).exists(), "{title}: {name}");
+        }
+    }
+}
+
 /// The next show of the franchise kept in the folder. Delete takes the
 /// series' own file or none.
 #[tokio::test]
@@ -1922,14 +2170,14 @@ async fn a_name_with_one_number_is_deleted_as_before() {
     let [best, number, short, open] = [
         "Lifecycle Show - 05 - 100 Years Later.mkv",
         "05.mkv",
-        "SL - 05.mkv",
+        "LS - 05.mkv",
         "Lifecycle Show - 800 Million - 05.mkv",
     ];
     lib.becomes("Lifecycle Show", 12, &[best, number, short, open])
         .await;
     let (status, left) = lib.delete(5).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(left, [number, open, short]);
+    assert_eq!(left, [number, short, open]);
     assert_eq!(lib.delete(5).await.0, StatusCode::OK);
     assert_eq!(lib.delete(5).await, (StatusCode::OK, vec![open.into()]));
     assert_eq!(

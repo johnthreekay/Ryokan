@@ -363,12 +363,18 @@ async fn file_holding_its_episode(
     // so another season's files are in the answer too. And as one folder:
     // which episode a `- 55` is depends on the files named like it.
     let read = crate::services::own_season::read_files(&state.db, row.id, 0, files).await;
+    // Another show's file is no second copy, whichever of the two is
+    // restored, and Delete refuses it.
+    if read.is_unplaced(&restored) {
+        return None;
+    }
     let beside = |files: &[media::EpisodeFile], by_season: bool| {
         let restored = files.iter().find(|f| f.filename == restored.filename)?;
         files
             .iter()
             .find(|f| {
                 f.filename != restored.filename
+                    && !read.is_unplaced(f)
                     && (!by_season || f.season_number == restored.season_number)
                     && f.episodes().any(|episode| restored.holds(episode))
                     && !doubts.about(f)

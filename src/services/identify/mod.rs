@@ -74,6 +74,7 @@ mod reading;
 mod shared;
 mod specials;
 mod structure;
+mod unrelated;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -91,6 +92,7 @@ pub use reading::respelled;
 pub use names::SeasonName;
 pub use pack::{FileOwner, OwnerEntry, files_of_other_entries};
 pub use specials::{SpecialOf, Specials, special_of, whose_specials};
+pub use unrelated::{LibraryShows, SeriesWords, is_titled_by_its_episode, say_a_show};
 
 use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};

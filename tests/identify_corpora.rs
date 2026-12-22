@@ -27,6 +27,7 @@ use std::io::{BufRead, Read};
 use std::path::PathBuf;
 
 use ryokan::services::identify::{self, Franchise, FranchiseGraph, GraphIndex, Verdict};
+use ryokan::services::media::EpisodeFile;
 use ryokan::services::{auto_search, release_title};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -680,6 +681,86 @@ fn a_number_only_the_series_reaches_is_no_retelling_s() {
             .unwrap_or_else(|| panic!("{name} says no other series"));
         assert_eq!(other.has(number), theirs, "{name} - {number}: {other:?}");
     }
+}
+
+/// The corpus' own episode files asked about in the folder of each entry
+/// they are labeled with, and in another show's (`identify::SeriesWords`,
+/// behind `own_season`). An own file it finds no word of stays when the
+/// series is removed, and another show's that shares a word can go with it.
+#[test]
+fn a_file_s_name_has_a_word_of_its_own_series_and_none_of_another() {
+    let vendored = vendored();
+    let mut by_aid: BTreeMap<i64, BTreeMap<String, String>> = BTreeMap::new();
+    let packs = std::fs::File::open(corpus_dir().join("file-lists.jsonl.gz")).expect("file lists");
+    for line in std::io::BufReader::new(flate2::read::GzDecoder::new(packs)).lines() {
+        let row: Value = serde_json::from_str(&line.expect("read line")).expect("JSON line");
+        let Some(aid) = row["anidb_aid"].as_i64() else {
+            continue;
+        };
+        if !vendored.labels.contains_key(&aid) {
+            continue;
+        }
+        for file in row["files"].as_array().into_iter().flatten() {
+            let path = file[0].as_str().unwrap_or_default();
+            let name = path.rsplit('/').next().unwrap_or(path);
+            if name.ends_with(".mkv")
+                && let Some(show) = release_title::parse(name).name_zones().names.first()
+                && let Some(file) = EpisodeFile::at(name)
+                && !identify::is_titled_by_its_episode(show, name, file.episode_number)
+            {
+                // One file for each name of the show.
+                let names = by_aid.entry(aid).or_default();
+                names
+                    .entry(show.clone())
+                    .or_insert_with(|| name.to_string());
+            }
+        }
+    }
+    let shows: Vec<(i64, Vec<String>)> = by_aid
+        .into_iter()
+        .map(|(aid, names)| (aid, names.into_values().collect()))
+        .collect();
+    let asked = in_parallel(
+        &vendored.graph,
+        (0..shows.len()).collect(),
+        |index, _: &mut (), at: usize| {
+            let (aid, own) = &shows[at];
+            let entry = vendored.labels[aid]
+                .iter()
+                .find_map(|id| index.franchise(*id));
+            let franchise = entry?;
+            let words = identify::SeriesWords::of(Some(&franchise), &[]);
+            let says_nothing =
+                |file: &String| words.say_nothing_of(&release_title::parse(file).name_zones());
+            let unknown: Vec<String> = own.iter().filter(|f| says_nothing(f)).cloned().collect();
+            // Shows spread over the corpus, relatives aside.
+            let others: Vec<&String> = (1..=5)
+                .map(|step| &shows[(at + step * 97) % shows.len()])
+                .filter(|(aid, _)| {
+                    let labels = &vendored.labels[aid];
+                    !labels.iter().any(|id| franchise.entry(*id).is_some())
+                })
+                .filter_map(|(_, files)| files.first())
+                .collect();
+            let shared = others.iter().filter(|f| !says_nothing(f)).count();
+            Some((own.len(), unknown, others.len(), shared))
+        },
+    );
+    let (mut own, mut unknown, mut others, mut shared) = (0, Vec::new(), 0, 0);
+    for (names, missed, strangers, taken) in asked.into_iter().flatten() {
+        own += names;
+        unknown.extend(missed);
+        others += strangers;
+        shared += taken;
+    }
+    let numbers = format!(
+        "own {own}, unknown {}, others {others}, shared {shared}\n{}",
+        unknown.len(),
+        unknown.join("\n")
+    );
+    assert!(own >= 1_600 && others >= 5_000, "{numbers}");
+    assert!(unknown.len() <= 14, "{numbers}");
+    assert!(shared * 100 <= others * 3, "{numbers}");
 }
 
 /// The 1997 Pocket Monsters series as AniList has it: the 2023 one is in

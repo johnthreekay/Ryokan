@@ -11,8 +11,9 @@ Which franchise entry a release belongs to, decided by comparison. The alias gat
 - `shared.rs`: the numberings several entries count through (`Span`), and whose episode a number is there (`holders`).
 - `pack_title.rs`: which entries an episode range no single one holds runs through (`Spans`, or a veto).
 - `graph.rs`: `FranchiseGraph` (plain serde data: nodes, edges, TVDB rows, curated offsets) and its `build(target, alternates)` into a `Franchise` of `EntryCard`s with numbering frames worked out.
-- `load.rs`: the franchise out of the metadata caches (`load_franchise`, `load_franchises_for_series` for a whole library in one query, `cached_series_details` plus `load_franchises_for_details` for the RSS sweep, which reads the cached details once for its entry names too, `load_graph`), `Franchise::from_detail` for callers with no database, and the same walk over a graph in memory (`FranchiseGraph::around`, `GraphIndex`).
-- `pack.rs`: `files_of_other_entries`, which files of one download belong to another entry (its module docs).
+- `load.rs`: the franchise out of the metadata caches (`load_franchise`, `load_franchises_for_series` for a whole library in one query, `cached_series_details` plus `load_franchises_for_details` for the RSS sweep, `load_graph`), `Franchise::from_detail` for callers with no database, and the same walk in memory (`FranchiseGraph::around`, `GraphIndex`).
+- `pack.rs`: `files_of_other_entries`, which files of one download are another entry's.
+- `unrelated.rs`: whether a kept file is of a show outside the franchise.
 - `tests.rs`: each tier on hand-built franchises shaped after real ones.
 
 ## Loading
@@ -21,7 +22,7 @@ Which franchise entry a release belongs to, decided by comparison. The alias gat
 
 `load_franchise` caches built franchises in `load::CACHE` (at most 512, cleared when full), keyed by root, offset, alternate titles and the caller's detail, and invalidated by a fingerprint of both cache tables (row counts plus newest `cached_at`), the `series` table (count, newest id) and whether the TVDB mappings are loaded: any sweep write or library change rebuilds, and so does the mappings' arrival after a start. The fingerprint runs on every load, so it and the walk's incoming-edge lookup must stay on the `cached_at` and `related_provider_id` indexes (pinned by `identify_franchise_queries_do_not_scan_provider_caches`). With nothing cached past the target (before a series' first sweep), it falls back to `Franchise::from_detail`, the detail's own one-hop relations. No network, ever: an entry not cached is not in the franchise, which can only cost a veto.
 
-`FranchiseGraph::around(root)` runs `Walk` over an in-memory graph, so the corpus tests cut each entry's franchise out of one vendored graph the way production reads it out of the caches. Keep the two on the one `Walk`.
+`FranchiseGraph::around(root)` runs `Walk` over an in-memory graph, for the corpus tests. Keep the two on the one `Walk`.
 
 ## Call sites and what each does with a verdict
 

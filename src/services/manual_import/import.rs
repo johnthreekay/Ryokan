@@ -169,7 +169,8 @@ pub async fn start_import(
 /// Drama 07`: a Replace retires only what `post_processing::files_to_retire`
 /// keeps of these. Another season's file numbered the same is not the
 /// episode's (`services::own_season`); one whose season is unclear counts
-/// only when the series has no file of its own for it.
+/// only when the series has no file of its own for it, and one whose name
+/// says nothing of the series never does.
 async fn existing_files_for_episode(
     db: &sqlx::SqlitePool,
     media_root: &str,
@@ -179,13 +180,17 @@ async fn existing_files_for_episode(
 ) -> Vec<media::EpisodeFile> {
     let folder = row.folder_name.as_str();
     let last = episode + count.max(1) - 1;
-    let files = crate::services::own_season::read_files(
+    let mut files = crate::services::own_season::read_files(
         db,
         row.id,
         i64::from(row.episodes.unwrap_or(0)),
         media::scan_series_folder(media_root, folder).await,
     )
     .await;
+    let unclear: Vec<_> = std::mem::take(&mut files.unclear)
+        .into_iter()
+        .filter(|f| !files.is_unplaced(f))
+        .collect();
     let holding = |files: Vec<media::EpisodeFile>| -> Vec<media::EpisodeFile> {
         files
             .into_iter()
@@ -194,7 +199,7 @@ async fn existing_files_for_episode(
     };
     let mut matching = holding(files.own);
     if matching.is_empty() {
-        matching = holding(files.unclear);
+        matching = holding(unclear);
     }
     matching
 }
@@ -1225,6 +1230,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn replace_leaves_a_file_that_says_nothing_of_the_series() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Show");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "JoJo's Bizarre Adventure - S01E05.mkv",
+            "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 05 [720p].mkv",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_200_003, "Show").await;
+        sqlx::query("UPDATE series SET folder_name = 'Show', episodes = 12 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let root = tmp.path().to_str().unwrap();
+        let found = existing_files_for_episode(&db, root, &row, 5, 1).await;
+        assert!(found.is_empty(), "{found:?}");
+    }
+
     fn entry(id: i64, english: &str) -> AnimeEntry {
         AnimeEntry {
             id,
@@ -2186,6 +2215,41 @@ mod tests {
         );
         assert!(!folder.join(OLD).exists());
         assert!(folder.join(OTHER).exists(), "episode 23 was deleted");
+    }
+
+    /// Every later season's tag is unclear in the folder of a sequel whose
+    /// names give no season. Another show's file that has one is not
+    /// the episode's old file.
+    #[tokio::test]
+    async fn a_replace_leaves_a_stranger_whose_season_is_unclear() {
+        use crate::services::anibridge;
+        const SHOW: (i64, &str) = (142_329, "Kimetsu no Yaiba: Yuukaku-hen");
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (SHOW.0, 348_545, 3, 1, 11),
+            (101_922, 348_545, 1, 1, 26),
+        ])
+        .await;
+        for stranger in ["Laid-Back Camp - S02E02.mkv", "Laid-Back Camp - S03E02.mkv"] {
+            let f = fixture("hardlink", false).await;
+            let (_, folder) = library_from_before(&f, SHOW, 2, &[stranger]).await;
+
+            let new = "Demon Slayer - Kimetsu no Yaiba (2019) - S03E02 - Infiltrating the Entertainment District [Bluray-1080p][Opus 2.0][AV1]-BlackRabbit.mkv";
+            let report = import_one(&f, SHOW, 2, new).await;
+
+            assert_eq!(
+                (report.files_written, report.files_replaced),
+                (1, 0),
+                "{report:?}"
+            );
+            let placed: Vec<_> = fs::read_dir(folder.join("Season 01"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".mkv"))
+                .collect();
+            assert_eq!(placed.len(), 1, "{placed:?}");
+            assert!(folder.join(stranger).exists(), "{stranger} was deleted");
+        }
     }
 
     /// A franchise in one folder, as its pack ships: the Picture Dramas

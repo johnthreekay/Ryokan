@@ -125,6 +125,74 @@ async fn an_automatic_upgrade_retires_only_the_episode_s_own_file() {
     );
 }
 
+/// An unrelated show's episode 1 in the folder, tagged or not, is no old
+/// file of the series' episode 1, for a person's pick or an automatic one.
+#[tokio::test]
+async fn an_upgrade_leaves_another_show_s_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let theirs = [
+        "JoJo's Bizarre Adventure - S01E01 [480p].mkv",
+        "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 01 [480p].mkv",
+    ];
+    for (hash, automatic) in [("libnames376a", false), ("libnames376b", true)] {
+        let fx = episode_1_grab(hash).await;
+        if automatic {
+            sqlx::query(
+                "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' \
+                 WHERE id = 1",
+            )
+            .execute(&fx.db)
+            .await
+            .unwrap();
+            crate::models::grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+                .await
+                .unwrap();
+        }
+        let dir = flat_library(&fx, &theirs);
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert!(!dir.join("[Old] Show Title - 01 [DVD 480p].mkv").exists());
+        let gone = left_behind(&dir, &theirs);
+        assert!(gone.is_empty(), "deleted: {gone:?}");
+    }
+}
+
+/// The same after a Re-classify of the episode, which puts the file on
+/// record under its path in the series folder.
+#[tokio::test]
+async fn an_upgrade_leaves_another_show_s_file_that_was_reclassified() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, automatic) in [("libnames376c", false), ("libnames376d", true)] {
+        let fx = episode_1_grab(hash).await;
+        if automatic {
+            sqlx::query(
+                "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' \
+                 WHERE id = 1",
+            )
+            .execute(&fx.db)
+            .await
+            .unwrap();
+            crate::models::grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+                .await
+                .unwrap();
+        }
+        let season = fx.media_root.path().join("Show Title/Season 1");
+        std::fs::create_dir_all(&season).unwrap();
+        let theirs = season.join("JoJo's Bizarre Adventure - S01E01 [DVD 480p].mkv");
+        std::fs::write(&theirs, OLD_BODY).unwrap();
+        sqlx::query("DELETE FROM episode_quality_tags")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        crate::handlers::library::crud::reclassify_on_disk_episode(&fx.state, fx.series_id, 1)
+            .await
+            .unwrap();
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert!(theirs.exists(), "automatic={automatic}: deleted");
+    }
+}
+
 /// JUJUTSU KAISEN 23 is titled "The Origin of Blind Obedience: 2". Kept by
 /// hand under a name that puts the episode first, its file read as episode
 /// 2, and importing episode 2 deleted it.

@@ -270,6 +270,23 @@ pub(super) fn undated_title(text: &str) -> String {
     words.concat()
 }
 
+/// A name without its season or part marker and its year, as one word: the
+/// show, whichever of its seasons is meant (`Yuru Camp△ SEASON3` and `Yuru
+/// Camp S3`).
+pub(super) fn show_name(text: &str) -> String {
+    let (text, _) = strip_roman_sequence(text);
+    let words = tokens(&strip_cjk_markers(&fold(&text)))
+        .into_iter()
+        .map(|token| match token {
+            Token::Latin(word) | Token::Cjk(word) => word,
+        })
+        .collect();
+    strip_markers(words)
+        .into_iter()
+        .filter(|word| as_year(word).is_none())
+        .collect()
+}
+
 /// [`clean_title`] with the name's `!`, `?` and apostrophes after it, in
 /// order: `K-On!` and `K-On!!` clean to one name and are two seasons, as
 /// are `WORKING!!`, `WORKING'!!` and `WORKING!!!`.
@@ -510,6 +527,11 @@ fn is_glued_marker(t: &str) -> bool {
         t.strip_prefix(prefix)
             .is_some_and(|rest| is_number(rest) && rest.len() <= 2)
     })
+}
+
+/// A volume, its number joined to it or not (`vol2`).
+pub(super) fn is_volume(word: &str) -> bool {
+    is_volume_word(word.trim_end_matches(|c: char| c.is_ascii_digit()))
 }
 
 fn is_volume_word(t: &str) -> bool {
