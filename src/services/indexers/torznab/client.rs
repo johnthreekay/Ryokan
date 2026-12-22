@@ -2,7 +2,7 @@
 //! own `reqwest::Client`, so the row's timeout applies, and shares no
 //! state with the others.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::Client;
@@ -30,8 +30,9 @@ pub struct TorznabIndexer {
     min_seeders: i32,
     /// The `download_clients` pin; `None` uses the default.
     download_client_id: Option<i64>,
-    /// Category ids from the cached caps probe, empty until probed.
-    known_categories: Vec<i32>,
+    /// Category ids from the stored caps, else from this client's own
+    /// [`caps`](Indexer::caps) answer. Empty until either.
+    known_categories: RwLock<Vec<i32>>,
     /// The user's per-indexer override; sent as written when set.
     configured_categories: Vec<i32>,
     http: Client,
@@ -63,7 +64,7 @@ impl TorznabIndexer {
             is_private_tracker: row.is_private_tracker,
             min_seeders: row.min_seeders,
             download_client_id: row.download_client_id,
-            known_categories: super::super::known_category_ids(&row.caps_json),
+            known_categories: RwLock::new(super::super::known_category_ids(&row.caps_json)),
             configured_categories: row.category_list(),
             http,
         })
@@ -180,7 +181,7 @@ impl Indexer for TorznabIndexer {
         !self.configured_categories.is_empty()
             || !super::super::resolve_request_categories(
                 &[TORZNAB_CAT_ANIME],
-                &self.known_categories,
+                &self.known_categories.read().unwrap(),
             )
             .is_empty()
     }
@@ -188,9 +189,11 @@ impl Indexer for TorznabIndexer {
     async fn caps(&self) -> Result<IndexerCaps, String> {
         let url = self.build_url("caps", &[]);
         let body = self.fetch(&url, CAPS_BODY_CAP).await?;
-        tokio::task::spawn_blocking(move || parse_caps_response(&body))
+        let caps = tokio::task::spawn_blocking(move || parse_caps_response(&body))
             .await
-            .map_err(|e| format!("indexer caps parse failed: {e}"))?
+            .map_err(|e| format!("indexer caps parse failed: {e}"))??;
+        *self.known_categories.write().unwrap() = super::super::caps_category_ids(&caps);
+        Ok(caps)
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String> {
@@ -204,7 +207,10 @@ impl Indexer for TorznabIndexer {
             query.categories.clone()
         };
         let cats = if self.configured_categories.is_empty() {
-            super::super::resolve_request_categories(&requested, &self.known_categories)
+            super::super::resolve_request_categories(
+                &requested,
+                &self.known_categories.read().unwrap(),
+            )
         } else {
             self.configured_categories.clone()
         };

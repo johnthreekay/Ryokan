@@ -41,18 +41,22 @@ pub const TORZNAB_CAT_MOVIES: i32 = 2000;
 /// here, so an adult title asking only for TV/Anime finds nothing.
 pub const TORZNAB_CAT_XXX: i32 = 6000;
 
-/// Every category id an indexer reports in its caps, parents and
+/// Every category id an indexer reports in its stored caps, parents and
 /// children flattened. Empty when the caps have not been probed yet.
 pub fn known_category_ids(caps_json: &str) -> Vec<i32> {
+    serde_json::from_str::<IndexerCaps>(caps_json)
+        .map(|caps| caps_category_ids(&caps))
+        .unwrap_or_default()
+}
+
+/// [`known_category_ids`] of a caps answer.
+pub fn caps_category_ids(caps: &IndexerCaps) -> Vec<i32> {
     fn walk(cats: &[CategoryCap], out: &mut Vec<i32>) {
         for c in cats {
             out.push(c.id);
             walk(&c.subcategories, out);
         }
     }
-    let Ok(caps) = serde_json::from_str::<IndexerCaps>(caps_json) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
     walk(&caps.categories, &mut out);
     out.sort_unstable();
@@ -449,8 +453,9 @@ pub async fn rebuild_cache(db: &sqlx::SqlitePool) -> crate::IndexerCache {
         .collect();
 
     // Probe caps for rows with none, detached so a slow indexer can't
-    // block startup or a settings save. A failure waits for the next
-    // rebuild.
+    // block startup or a settings save. The probing client is the one in
+    // the list, so it asks for the categories it learns from its next
+    // search on. A failure waits for the next rebuild.
     for (row, client) in &pairs {
         if !row.caps_json.is_empty() {
             continue;
@@ -1014,6 +1019,98 @@ mod tests {
             !snapshot.iter().any(|c| c.id() == _b_id),
             "B's id must not survive — its client was never instantiated"
         );
+    }
+}
+
+#[cfg(test)]
+mod caps_probe_tests {
+    use super::*;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const NO_RELEASES: &str = r#"<rss version="2.0"><channel/></rss>"#;
+
+    /// An indexer saved with no caps is asked for what its caps say from
+    /// the moment they are read, with no restart and no second save:
+    /// sukebei behind Prowlarr answers `cat=5070` with nothing.
+    #[tokio::test]
+    async fn a_new_indexers_categories_are_used_once_its_caps_are_read() {
+        use crate::models::indexers as model;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<caps><categories><category id="6000" name="XXX"/><category id="125996" name="Adult Anime"/></categories></caps>"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "tvsearch"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(NO_RELEASES))
+            .mount(&server)
+            .await;
+        let db = crate::test_support::in_memory_pool().await;
+        let cache: crate::IndexerCache = Default::default();
+        let id = model::insert(
+            &db,
+            model::IndexerForm {
+                name: "Sukebei",
+                kind: model::KIND_TORZNAB,
+                url: &format!("{}/api", server.uri()),
+                api_key: "k",
+                priority: 25,
+                enabled: true,
+                is_private_tracker: false,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                min_seeders: 1,
+                request_timeout_secs: None,
+                download_client_id: None,
+                rss_enabled: false,
+                categories: "",
+            },
+        )
+        .await
+        .unwrap();
+        refresh_cache_in_place(&cache, &db).await;
+
+        let stored = async {
+            loop {
+                let row = model::get_by_id(&db, id).await.unwrap().unwrap();
+                if !row.caps_json.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), stored)
+            .await
+            .expect("the probe stores the caps");
+
+        let indexers = cache.read().await.clone();
+        fan_out_search(
+            &indexers,
+            &SearchQuery {
+                q: "Show".to_string(),
+                categories: vec![TORZNAB_CAT_ANIME],
+                ..Default::default()
+            },
+        )
+        .await;
+        let asked: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| {
+                let mut pairs = r.url.query_pairs();
+                pairs
+                    .find(|(name, _)| name == "cat")
+                    .map(|(_, cats)| cats.into_owned())
+            })
+            .collect();
+        assert_eq!(asked, ["6000"]);
     }
 }
 
