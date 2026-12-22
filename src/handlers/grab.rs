@@ -448,9 +448,22 @@ async fn require_download_client(
 }
 
 /// The response for a preview already in flight for this hash: its
-/// session, so a second tab or click joins it.
-fn in_flight_preview(existing: pending_grabs::PendingGrab) -> GrabPreviewCreated {
-    GrabPreviewCreated {
+/// session, so a second tab or click joins it. Only for the series it was
+/// opened for (or for none, both times): Confirm records the download for
+/// the session's own series, whichever page it is clicked on.
+fn join_open_preview(
+    existing: pending_grabs::PendingGrab,
+    series_id: Option<i64>,
+) -> Result<Json<GrabPreviewCreated>, (StatusCode, String)> {
+    if existing.series_id != series_id {
+        return Err((
+            StatusCode::CONFLICT,
+            "This release is open in another file picker. Confirm or close that one first. \
+             If you see none, try again in a few minutes."
+                .to_string(),
+        ));
+    }
+    Ok(Json(GrabPreviewCreated {
         preview_id: existing.preview_id,
         status: if !existing.error_message.is_empty() {
             "error".to_string()
@@ -459,7 +472,7 @@ fn in_flight_preview(existing: pending_grabs::PendingGrab) -> GrabPreviewCreated
         } else {
             "ready".to_string()
         },
-    }
+    }))
 }
 
 #[utoipa::path(
@@ -555,7 +568,7 @@ async fn add_for_preview(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
     {
-        return Ok(Json(in_flight_preview(existing)));
+        return join_open_preview(existing, form.series_id);
     }
 
     // The client is fixed here and stamped on the row: confirm and
@@ -590,7 +603,7 @@ async fn add_for_preview(
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
         {
-            Some(existing) => Ok(Json(in_flight_preview(existing))),
+            Some(existing) => join_open_preview(existing, form.series_id),
             None => Err((
                 StatusCode::CONFLICT,
                 "Another preview of this release just finished; try again.".to_string(),
@@ -1869,6 +1882,59 @@ mod tests {
         .unwrap();
         assert_eq!(res.preview_id, "pid-existing");
         assert_eq!(res.status, "fetching_metadata");
+    }
+
+    /// The picker open for one series is not handed to another series' page,
+    /// nor to the Search page: its Confirm would record the download for the
+    /// series it was opened for.
+    #[tokio::test]
+    async fn an_open_preview_is_joined_only_for_its_own_series() {
+        let db = in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 309, "First").await;
+        let second = crate::test_support::seed_series(&db, 310, "Second").await;
+        pending_grabs::create(
+            &db,
+            "pid-first",
+            VALID_HASH,
+            "qbittorrent",
+            None,
+            Some(first),
+            "{}",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let preview = |series_id: Option<i64>| {
+            grab_preview(
+                State(state.clone()),
+                Json(GrabPreviewForm {
+                    url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
+                    info_hash: VALID_HASH.into(),
+                    series_id,
+                    release_metadata: serde_json::json!({"title": PACK_TITLE}),
+                    indexer_id: None,
+                }),
+            )
+        };
+
+        for series_id in [Some(second), None] {
+            let (status, text) = preview(series_id).await.expect_err("not joined");
+            assert_eq!(status, StatusCode::CONFLICT, "{series_id:?}");
+            assert!(text.contains("open in another file picker"), "{text}");
+        }
+        let open = pending_grabs::get_by_hash(&db, VALID_HASH)
+            .await
+            .unwrap()
+            .expect("the first picker's session is still there");
+        assert_eq!(
+            (open.preview_id.as_str(), open.series_id),
+            ("pid-first", Some(first))
+        );
+
+        let joined = preview(Some(first)).await.expect("a second tab of its own");
+        assert_eq!(joined.preview_id, "pid-first");
     }
 
     #[tokio::test]
