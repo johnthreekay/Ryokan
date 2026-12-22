@@ -244,7 +244,7 @@ impl DelugeClient {
             .map_err(|e| format!("Deluge response parse failed: {e}"))?;
 
         if let Some(err) = parsed.error {
-            return Err(err.message);
+            return Err(error_text(&err.message));
         }
         Ok(parsed.result.unwrap_or(Value::Null))
     }
@@ -585,11 +585,8 @@ impl DelugeClient {
         }
         let body = match torrent_file::follow_link(url, self.link_timeout).await {
             Ok(LinkTarget::Body(body)) => body,
-            Ok(LinkTarget::Magnet(_)) => {
-                return Ok(AddSource::Link {
-                    why: "it leads to a magnet".to_string(),
-                });
-            }
+            // Deluge can't follow a redirect to a magnet.
+            Ok(LinkTarget::Magnet(uri)) => return Ok(AddSource::Magnet(uri)),
             // Nothing sent: Deluge would wait on the same link, and add
             // the torrent whenever it comes.
             Err(LinkError::TooSlow) => {
@@ -643,7 +640,7 @@ impl DelugeClient {
             AddSource::Magnet(uri) => (
                 self.connected_rpc("core.add_torrent_magnet", json!([uri, options]))
                     .await,
-                caller_hash,
+                torrent_file::magnet_info_hash(&uri).or(caller_hash),
             ),
             // With no file name, a copy Deluge is set to keep is named
             // after the torrent.
@@ -710,6 +707,20 @@ impl DelugeClient {
 
         Ok(outcome)
     }
+}
+
+/// What an RPC error says. Deluge sends a daemon's exception as a Python
+/// traceback, `... <class 'deluge.error.X'>: the message` on its first
+/// line.
+fn error_text(message: &str) -> String {
+    let text = message
+        .split_once("'>: ")
+        .map_or(message, |(_, text)| text)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if text.is_empty() { message } else { text }.to_string()
 }
 
 /// A release as Deluge is handed it.
@@ -1250,6 +1261,31 @@ mod tests {
         assert!(label_error("My Anime").is_some());
         assert!(label_error("anime/tv").is_some());
         assert!(label_error("アニメ").is_some());
+    }
+
+    #[test]
+    fn an_error_is_its_message_without_the_traceback() {
+        // As a real 2.2.0 sends them.
+        assert_eq!(
+            error_text(
+                "Failure: [Failure instance: Traceback (failure with no frames): <class \
+                 'deluge.error.WrappedException'>: Unknown Label\nTraceback (most recent call \
+                 last):\n  File \"/usr/lib/python3/dist-packages/deluge/core/rpcserver.py\", line \
+                 342, in dispatch\n]"
+            ),
+            "Unknown Label"
+        );
+        let duplicate = error_text(
+            "Failure: [Failure instance: Traceback (failure with no frames): <class \
+             'deluge.error.AddTorrentError'>: Torrent already in session \
+             (c12fe1c06bba254a9dc9f519b335aa7c1367a88a).\n]",
+        );
+        assert!(is_duplicate_add_error(&duplicate), "{duplicate}");
+        assert_eq!(error_text("Unknown method"), "Unknown method");
+        let no_daemon = "AttributeError: 'NoneType' object has no attribute 'send_request'";
+        assert_eq!(error_text(no_daemon), no_daemon);
+        assert!(is_disconnect_error(no_daemon));
+        assert_eq!(error_text("\n"), "\n");
     }
 
     #[test]

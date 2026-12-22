@@ -97,6 +97,40 @@ async fn a_slow_link_is_read_here_and_sent_as_a_file() {
     assert_eq!(outcome, AddOutcome::Added);
 }
 
+/// Prowlarr answers its link for a magnet-only release with a redirect to
+/// the magnet, which Deluge can't follow. Ryokan sends the magnet.
+#[tokio::test]
+async fn a_link_that_redirects_to_a_magnet_is_sent_as_the_magnet() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/1/download"))
+        .respond_with(ResponseTemplate::new(301).insert_header("Location", MAGNET))
+        .mount(&server)
+        .await;
+    install_rpc_error(
+        &server,
+        "core.add_torrent_url",
+        "Failure: [Failure instance: Traceback (failure with no frames): <class \
+         'deluge.error.WrappedException'>: Invalid URI b''\nTraceback (most recent call last):\n]",
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({
+            "method": "core.add_torrent_magnet",
+            "params": [MAGNET, {"add_paused": false}],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": HASH, "error": null, "id": 1,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let link = format!("{}/1/download", server.uri());
+    let outcome = client.add_torrent(&link, HASH).await.expect("add");
+    assert_eq!(outcome, AddOutcome::Added);
+}
+
 /// A link that never comes: Deluge is sent nothing, or it would add the
 /// torrent whenever the link did answer. The link is what is slow, so a
 /// search goes on to its next release.
