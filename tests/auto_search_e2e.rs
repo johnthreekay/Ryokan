@@ -11747,3 +11747,34 @@ async fn an_older_series_does_not_take_its_remakes_first_season() {
     unset_nyaa_base();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The pack of the two Stardust Crusaders cours as Prowlarr's Nyaa indexer
+/// lists it with Sonarr compatibility on, which writes an `S01` into it. The
+/// 2012 series and the 1993 OVA have no episode in it.
+#[tokio::test]
+async fn a_batch_search_takes_no_pack_of_others_with_prowlarrs_first_season_tag() {
+    let _gate = ENV_LOCK.lock().await;
+    let graph = franchise_graph("jojo");
+    let details = franchise_details(&graph);
+    let placements: Vec<(i64, i64, i32, Option<i32>)> = graph
+        .tvdb
+        .iter()
+        .map(|r| (r.id, r.tvdb_id, r.season, r.episode_offset))
+        .collect();
+    let pack = "[HorribleSubs] JoJo's Bizarre Adventure S01  - Stardust Crusaders (1-48) [720p] (Unofficial Batch)";
+    for id in [14719, 666] {
+        let state = build_state().await;
+        ryokan::services::anibridge::seed_tvdb_placements_for_tests(&placements).await;
+        let own = details.iter().find(|d| d.id == id).unwrap().clone();
+        let others = details.iter().filter(|d| d.id != id).cloned();
+        let entries = std::iter::once(own).chain(others).collect();
+        seed_franchise(&state, entries, &[]).await;
+        let client = install_recording_default_torrent_client(&state).await;
+        let server = nyaa_with(&[(pack, "20 Jun 2015")]).await;
+        set_nyaa_base(&server.uri());
+        let grabbed = batch_grabs(&state, id).await;
+        assert!(grabbed.is_empty(), "{id}: {grabbed:?}");
+        assert!(client.add_calls().is_empty(), "{id}");
+    }
+    unset_nyaa_base();
+}

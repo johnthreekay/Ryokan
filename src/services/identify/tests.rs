@@ -3790,3 +3790,32 @@ fn an_added_first_season_tag_does_not_hide_the_final_season() {
         assert_eq!(verdict(&show, 3, title), Verdict::Target, "{title}");
     }
 }
+
+#[test]
+fn a_running_series_titled_with_its_year_keeps_a_later_years_releases() {
+    // A real pack of 2026 (nyaa 2118493), and the series is still airing.
+    let mut g = graph(&[tv(8687, "Doraemon (2005)", "Doraemon", 0, 2005)], &[]);
+    g.nodes[0].episodes = None;
+    let pack = "[Ommex] Doraemon Winter 2026 (Episode 897-908) English Subbed Batch";
+    assert_eq!(verdict(&g, 8687, pack), Verdict::Target);
+    let episode = "[Group] Pocket Monsters (2025) - 120 (1080p)";
+    assert_eq!(verdict(&horizons(), 158871, episode), Verdict::Target);
+    // An earlier year is still another show's.
+    let earlier = "[Pokefans] Pocket Monsters (2019) 01-40";
+    assert_other_show(
+        verdict(&horizons(), 158871, earlier),
+        "Pocket Monsters (2019)",
+    );
+}
+
+#[test]
+fn a_first_season_tag_on_a_pack_does_not_hide_whose_it_is() {
+    let g = four_seasons();
+    let arc = "[Group] Example Show S01 - Long Road (01-24) [1080p]";
+    for target in [1, 2, 5, 6] {
+        assert_rival(verdict(&g, target, arc), 3, Tier::Structure);
+    }
+    for target in [3, 4] {
+        assert!(!verdict(&g, target, arc).is_veto(), "{target}");
+    }
+}

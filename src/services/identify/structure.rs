@@ -328,11 +328,11 @@ pub(super) struct OtherYear {
 /// `Pocket Monsters (2023)`). A year off counts as the same: a premiere in
 /// December. So does a span that holds it (`(1998-2013)`).
 ///
-/// `None` for a target with no end year and none in its title (an airing
-/// show's releases carry later years) and for a year one of the user's
-/// alternate titles has. An earlier year says nothing of a target titled
-/// without one, nor does an earlier season's of any: groups write the first
-/// season's on a later one (`Show S02 (2013)`).
+/// `None` for a later year than the target's own while it has no end year
+/// (an airing show's releases carry the year of the episode) and for a year
+/// one of the user's alternate titles has. An earlier year says nothing of a
+/// target titled without one, nor does an earlier season's of any: groups
+/// write the first season's on a later one (`Show S02 (2013)`).
 pub(super) fn another_shows_year(franchise: &Franchise, claims: &Claims) -> Option<OtherYear> {
     let year = claims.name_year?;
     let entry = franchise.target();
@@ -347,11 +347,13 @@ pub(super) fn another_shows_year(franchise: &Franchise, claims: &Claims) -> Opti
         e.on_chain && e.season_year == Some(year) && entry.season_year.is_some_and(|own| year < own)
     });
     let last = claims.name_year_end.unwrap_or(year);
+    let on_air = entry.end_year.is_none();
     let titled = [Field::Romaji, Field::English]
         .iter()
         .flat_map(|f| entry.names.get(*f))
         .find_map(|form| form.year)
-        .filter(|own| !(year - 1..=last + 1).contains(own) && !earlier_season)?;
+        .filter(|own| !(year - 1..=last + 1).contains(own) && !earlier_season)
+        .filter(|&own| !(on_air && year > own))?;
     Some(OtherYear {
         year,
         titled: Some(titled),

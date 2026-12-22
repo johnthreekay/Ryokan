@@ -68,7 +68,11 @@ pub(super) fn of<'a>(
     }
 
     let runs = runs(franchise, view, all, (first, last));
-    let ruled_out = |e: &Evidence| [e.fits.season, e.fits.format].contains(&Some(Fit::No));
+    // `S01` is also what a group writes on every entry (`judge`).
+    let later_season = view.claims.season.is_some_and(|s| s > 1);
+    let ruled_out = |e: &Evidence| {
+        later_season && e.fits.season == Some(Fit::No) || e.fits.format == Some(Fit::No)
+    };
     // A run of other entries, each named by the title as well as the
     // target is. One with no episode count yet holds any range, so it has
     // to be said in full. A year is one entry's of the run.
@@ -169,8 +173,8 @@ fn runs(
         // `Show 01-24` is no third season's two cours.
         let said = match numbering {
             Shared::Season { season, .. } => match view.claims.season {
-                Some(claimed) => claimed == season,
-                None => season == 1 || run.iter().any(|&j| all[j].unsaid_marked == Some(0)),
+                Some(claimed) if claimed > 1 => claimed == season,
+                _ => season == 1 || run.iter().any(|&j| all[j].unsaid_marked == Some(0)),
             },
             Shared::From(_) => true,
         };

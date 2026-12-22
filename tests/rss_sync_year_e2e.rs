@@ -1042,3 +1042,13 @@ async fn a_first_seasons_disc_of_the_next_year_is_not_grabbed_for_the_second() {
     let reason = "Fits Tokyo Ghoul √A as well, also in the library";
     assert!(decisions[0].reason.starts_with(reason), "{decisions:#?}");
 }
+
+#[tokio::test]
+async fn a_running_series_titled_with_its_year_takes_a_later_years_episode() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    seed_2023(&db).await;
+    let title = "[Group] Pocket Monsters (2025) - 120 (1080p)";
+    let (summary, hashes, decisions) = sync(&db, &[title]).await;
+    assert_eq!(hashes, [hash(1)], "{summary:?}\n{decisions:#?}");
+}
