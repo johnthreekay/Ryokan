@@ -126,8 +126,8 @@ async fn an_ordinary_download_leaves_the_client_with_its_files() {
     }
 }
 
-/// The replaced download's folder is the series folder. rTorrent removes a
-/// download's folder whole, the new episode in it included.
+/// The replaced download's folder is the series folder, and a client that
+/// removes a download's folder whole would take the new episode in it.
 #[tokio::test]
 async fn an_upgrade_does_not_have_the_series_folder_deleted_with_the_old_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

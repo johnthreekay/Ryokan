@@ -11,7 +11,9 @@
 //!   add and a duplicate alike, so the add pre-checks the hash list.
 //! - File priority is 0/1, and nothing takes effect until
 //!   `d.update_priorities(<hash>)` runs.
-//! - `d.erase` leaves the data on disk; the delete removes it itself.
+//! - `d.erase` leaves the data on disk; the delete removes the item's own
+//!   files itself. Another torrent can save into the same folder, so a
+//!   folder goes only when it is left empty.
 //! - `d.base_path` is empty on closed or stopped torrents and after a
 //!   restart: fall back to `d.directory + "/" + d.name`.
 //! - A pack's `d.directory` is its own folder, and `f.path` starts below
@@ -23,6 +25,8 @@
 
 use async_trait::async_trait;
 use reqwest::Client;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -178,6 +182,67 @@ impl RtorrentClient {
         Ok(out)
     }
 
+    /// What a delete with files may remove for this item: its own files,
+    /// by its file list, less any that another item in the client holds.
+    /// `None` when the item is not listed or `safe_delete_target` refuses.
+    async fn data_to_delete(&self, info_hash: &str) -> Result<Option<ItemData>, String> {
+        // `d.is_multi_file=` tells a pack's own folder from a save root.
+        // If the call faults, retry without it: every item then reads as
+        // single-file, which only ever removes less.
+        let rows = match self
+            .main_view(&[
+                "d.hash=",
+                "d.base_path=",
+                "d.directory=",
+                "d.name=",
+                "d.is_multi_file=",
+            ])
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.main_view(&["d.hash=", "d.base_path=", "d.directory=", "d.name="])
+                    .await?
+            }
+        };
+        let (own, others): (Vec<ItemPaths>, Vec<ItemPaths>) = rows
+            .iter()
+            .filter_map(|cols| ItemPaths::from_row(cols))
+            .partition(|item| item.hash.eq_ignore_ascii_case(info_hash));
+        let Some(item) = own.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(target) = safe_delete_target(
+            &item.base_path,
+            &item.directory,
+            &item.name,
+            item.multi_file == Some(true),
+        ) else {
+            return Ok(None);
+        };
+        let target = clean_path(&target);
+        let files = if item.multi_file == Some(false) {
+            vec![target.clone()]
+        } else {
+            let listed = self.file_list(info_hash).await?;
+            item.files_under(&target, &listed)
+        };
+
+        // A folder is named after the torrent, not its hash, so another
+        // torrent can live in it and even hold the same files. Only one
+        // whose own folder is above one of these files can.
+        let mut theirs: HashSet<PathBuf> = HashSet::new();
+        for other in &others {
+            let folder = clean_path(&other.directory);
+            theirs.extend(other.whole_paths());
+            if other.multi_file != Some(false) && files.iter().any(|f| f.starts_with(&folder)) {
+                let listed = self.file_list(&other.hash).await?;
+                theirs.extend(listed.iter().filter_map(|f| file_under(&folder, &f.path)));
+            }
+        }
+        Ok(Some(ItemData::new(target, files, &theirs)))
+    }
+
     /// Whether the client holds this hash (duplicate adds are silent).
     async fn hash_exists(&self, info_hash: &str) -> Result<bool, String> {
         let rows = self.main_view(&["d.hash="]).await?;
@@ -218,6 +283,121 @@ struct FileRow {
     priority: i32,
     completed_chunks: i64,
     size_chunks: i64,
+}
+
+/// Where one item's data is, as `d.multicall2` reports it.
+struct ItemPaths {
+    hash: String,
+    base_path: String,
+    directory: String,
+    name: String,
+    /// `None` when rTorrent did not say.
+    multi_file: Option<bool>,
+}
+
+impl ItemPaths {
+    fn from_row(cols: &[XmlValue]) -> Option<Self> {
+        if cols.len() < 4 {
+            return None;
+        }
+        let text = |i: usize| cols[i].as_string().unwrap_or_default().to_string();
+        Some(Self {
+            hash: text(0),
+            base_path: text(1),
+            directory: text(2),
+            name: text(3),
+            multi_file: cols.get(4).and_then(|v| v.as_int()).map(|v| v != 0),
+        })
+    }
+
+    /// The item's files on disk, by its file list. One file named like
+    /// `target` is `target` itself unless the item is a pack.
+    fn files_under(&self, target: &Path, listed: &[FileRow]) -> Vec<PathBuf> {
+        if self.multi_file != Some(true)
+            && matches!(listed, [one] if target.file_name().is_some_and(|n| n == one.path.as_str()))
+        {
+            return vec![target.to_path_buf()];
+        }
+        listed
+            .iter()
+            .filter_map(|f| file_under(target, &f.path))
+            .collect()
+    }
+
+    /// The item's own path, whichever way rTorrent gives it: the file of
+    /// a single-file item, the folder of a pack.
+    fn whole_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if !self.base_path.is_empty() && !self.base_path.ends_with(".meta") {
+            paths.push(clean_path(&self.base_path));
+        }
+        if self.multi_file == Some(true) {
+            paths.push(clean_path(&self.directory));
+        } else if !self.directory.is_empty() && !self.name.is_empty() {
+            paths.push(clean_path(&self.directory).join(&self.name));
+        }
+        paths
+    }
+}
+
+/// A path without trailing or doubled slashes.
+fn clean_path(path: &str) -> PathBuf {
+    Path::new(path).components().collect()
+}
+
+/// `name` below `folder`, or `None` when it would not be: an absolute
+/// name or one with `..` in it.
+fn file_under(folder: &Path, name: &str) -> Option<PathBuf> {
+    let name = Path::new(name);
+    let stays = name
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    (stays && name.components().next().is_some()).then(|| folder.join(name).components().collect())
+}
+
+/// The files a delete removes and the folders it may leave empty.
+#[derive(Debug, PartialEq, Eq)]
+struct ItemData {
+    files: Vec<PathBuf>,
+    /// The folders those files are in, up to the item's own, deepest
+    /// first. Each goes only when it is empty.
+    folders: Vec<PathBuf>,
+    /// How many of the item's files another item holds too.
+    shared: usize,
+}
+
+impl ItemData {
+    /// `theirs` are the paths of the client's other items.
+    fn new(target: PathBuf, files: Vec<PathBuf>, theirs: &HashSet<PathBuf>) -> Self {
+        let (shared, own): (Vec<PathBuf>, Vec<PathBuf>) =
+            files.into_iter().partition(|f| theirs.contains(f));
+        // A path sorts after every folder above it, so reversed order is
+        // deepest first.
+        let folders: BTreeSet<PathBuf> = own
+            .iter()
+            .flat_map(|f| f.ancestors().skip(1))
+            .filter(|dir| dir.starts_with(&target))
+            // Empty or not, a folder another item saves into is not left over.
+            .filter(|dir| !theirs.iter().any(|t| t.starts_with(dir)))
+            .map(Path::to_path_buf)
+            .collect();
+        Self {
+            files: own,
+            folders: folders.into_iter().rev().collect(),
+            shared: shared.len(),
+        }
+    }
+
+    /// Blocking. A file that is gone already (a move-mode import took it)
+    /// is no error, and a folder holding anything else stays.
+    fn remove(self) {
+        for file in &self.files {
+            let _ = std::fs::remove_file(file);
+        }
+        for folder in &self.folders {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
 }
 
 #[async_trait]
@@ -626,62 +806,29 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String> {
-        // d.erase leaves the data on disk: read the paths first, erase,
-        // then remove what `safe_delete_target` allows.
-        let paths = if delete_files {
-            // `d.is_multi_file=` tells a pack's own folder from a save root.
-            // If the call faults, retry without it: every item then reads
-            // as single-file, which only ever removes less.
-            let rows = match self
-                .main_view(&[
-                    "d.hash=",
-                    "d.base_path=",
-                    "d.directory=",
-                    "d.name=",
-                    "d.is_multi_file=",
-                ])
-                .await
-            {
-                Ok(rows) => rows,
-                Err(_) => {
-                    self.main_view(&["d.hash=", "d.base_path=", "d.directory=", "d.name="])
-                        .await?
-                }
-            };
-            let hash_uc = info_hash.to_ascii_uppercase();
-            rows.into_iter().find_map(|cols| {
-                if cols.len() < 4 {
-                    return None;
-                }
-                let h = cols[0].as_string().unwrap_or_default();
-                if !h.eq_ignore_ascii_case(&hash_uc) {
-                    return None;
-                }
-                let base = cols[1].as_string().unwrap_or_default().to_string();
-                let dir = cols[2].as_string().unwrap_or_default().to_string();
-                let name = cols[3].as_string().unwrap_or_default().to_string();
-                let multi_file = cols.get(4).and_then(|v| v.as_int()).unwrap_or(0) != 0;
-                Some((base, dir, name, multi_file))
-            })
+        // d.erase leaves the data on disk: read what the item holds first,
+        // erase, then remove that. A failed read is an error before the
+        // erase, so nothing has changed and the delete can be tried again.
+        let data = if delete_files {
+            self.data_to_delete(info_hash).await?
         } else {
             None
         };
 
         self.call_on_torrent("d.erase", info_hash, &[]).await?;
 
-        if let Some((base_path, directory, name, multi_file)) = paths
-            && let Some(effective) = safe_delete_target(&base_path, &directory, &name, multi_file)
-        {
-            tokio::task::spawn_blocking(move || {
-                let p = std::path::Path::new(&effective);
-                if p.is_dir() {
-                    let _ = std::fs::remove_dir_all(p);
-                } else if p.exists() {
-                    let _ = std::fs::remove_file(p);
-                }
-            })
-            .await
-            .map_err(|e| format!("rtorrent delete: spawn_blocking failed: {e}"))?;
+        if let Some(data) = data {
+            if data.shared > 0 {
+                tracing::info!(
+                    target: "ryokan::download_client::rtorrent",
+                    hash = info_hash,
+                    kept = data.shared,
+                    "another torrent in rTorrent holds some of the same files; they stay on disk"
+                );
+            }
+            tokio::task::spawn_blocking(move || data.remove())
+                .await
+                .map_err(|e| format!("rtorrent delete: spawn_blocking failed: {e}"))?;
         }
         Ok(())
     }

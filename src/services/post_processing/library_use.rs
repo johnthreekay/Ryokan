@@ -3,8 +3,8 @@
 //! A client can save into the series folder, and an episode in the library
 //! can be a link into the download folder (or its season folder can). There
 //! is one file then, and a client told to delete the download with its
-//! files deletes the library's. rTorrent also removes whatever else is in
-//! the download's folder, which can be the series folder.
+//! files deletes the library's. For rTorrent that is Ryokan's own doing: it
+//! removes the files on the download's list, wherever they are.
 //!
 //! [`delete_download`] is the one way post-processing asks a client to
 //! delete an imported download: with its files, or without them while the
