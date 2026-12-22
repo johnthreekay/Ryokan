@@ -5513,6 +5513,10 @@ async fn import_pending(
             .await;
             break;
         };
+        // Asked before the row is read, which has its episodes once this is
+        // over.
+        let awaits_metadata =
+            crate::services::library_add::awaits_metadata(&state.db, grab.series_id);
         // Read the row again: since the pass began it may have been
         // cancelled, judged a misgrab, or had its episode list written
         // (`AheadGrab::sent`). Only a still-pending non-misgrab goes on.
@@ -5657,7 +5661,12 @@ async fn import_pending(
         // is on the row, so a cancel cannot fall between
         // (`grabbed_torrents::begin_filing`).
         let mut filing = None;
-        let outcome = if grabbed_torrents::is_narrowing_owed(&state.db, grab.id).await {
+        let outcome = if awaits_metadata {
+            // Which episodes the files are is not known yet. That is no fault
+            // of the release, so no stall.
+            let _ = grabbed_torrents::restart_stall_clock(&state.db, grab.id).await;
+            Ok(ImportOutcome::NotReady)
+        } else if grabbed_torrents::is_narrowing_owed(&state.db, grab.id).await {
             // Which of the pack's files are the series' is not settled.
             Ok(ImportOutcome::NotReady)
         } else if let Some(refusal) = library_refuses::still_refuses(&state.db, &cfg, grab.id).await

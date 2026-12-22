@@ -12,14 +12,28 @@
 //! Seasons runs the sequel check on the relations it cached. Until it is
 //! done the row says so (`series.hydration_pending`), and the next start
 //! picks up what a stop cut short ([`resume_hydration`]).
+//!
+//! Until the metadata is in, the series takes no release ([`fetching`]).
+
+mod fetching;
+
+use tokio::sync::watch;
 
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::monitoring::MonitorMode;
 use crate::models::{mal_entry_titles, series};
 use crate::services::{
-    airing_refresh, anilist, future_seasons, library_link, logger, metadata_sync, monitoring,
-    post_processing,
+    airing_refresh, anilist, anime_relations, future_seasons, library_link, logger, metadata_sync,
+    monitoring, post_processing,
+};
+
+pub use fetching::Fetching;
+#[cfg(feature = "test-support")]
+pub use fetching::begin_fetch_for_tests;
+pub(crate) use fetching::{
+    HeldGrab, awaiting_metadata, awaits_metadata, begin_fetch, read_episodes_when_known,
+    wait_for_metadata,
 };
 
 /// The row [`upsert_row`] wrote.
@@ -493,7 +507,7 @@ pub async fn resume_hydration(state: &AppState) -> Vec<(i64, tokio::task::JoinHa
 /// What the series of one add share.
 struct Hydration {
     /// True once their air dates are stamped, or could not be.
-    airings: tokio::sync::watch::Receiver<bool>,
+    airings: watch::Receiver<bool>,
     /// Held by the series whose metadata is being fetched.
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
@@ -509,7 +523,7 @@ impl Hydration {
             .map(|s| s.title.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        let (done, airings) = tokio::sync::watch::channel(false);
+        let (done, airings) = watch::channel(false);
         tokio::spawn(async move {
             if let Err(err) = airing_refresh::refresh_for_added(&db, &ids).await {
                 logger::warn(
@@ -537,6 +551,8 @@ impl Hydration {
             tracked.clone(),
             self.airings.clone(),
             self.turn.clone(),
+            // Now, not in the task: the add's answer is a grab's cue.
+            begin_fetch(&state.db, tracked.id),
         );
         tokio::spawn(async move {
             hydration.await;
@@ -546,15 +562,24 @@ impl Hydration {
 }
 
 /// One series' metadata fetch and what follows it. `turn` is held for
-/// the fetch, so the series of one request go one at a time.
+/// the fetch, so the series of one request go one at a time, and `fetching`
+/// until what the fetch says is stored. A series that was here before, with
+/// its metadata, is let go at once.
 async fn hydrate_metadata(
     state: AppState,
     tracked: series::Series,
-    mut airings: tokio::sync::watch::Receiver<bool>,
+    mut airings: watch::Receiver<bool>,
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+    fetching: Fetching,
 ) {
     let db = &state.db;
     let id = tracked.id;
+    let fetching = if fetching::has_its_metadata(db, id).await {
+        fetching.done().await;
+        None
+    } else {
+        Some(fetching)
+    };
     // Until all of this is done, a stop must not lose it.
     let _ = series::set_hydration_pending(db, id, true).await;
     let force_fallback = crate::models::config::get_config(db)
@@ -567,6 +592,12 @@ async fn hydrate_metadata(
         let _turn = turn.lock().await;
         metadata_sync::refresh_series_metadata(db, &tracked, force_fallback).await
     };
+    if fetched.is_err() {
+        store_known_start(db, tracked.anilist_id, tracked.mal_id, id).await;
+    }
+    if let Some(fetching) = fetching {
+        fetching.done().await;
+    }
     match fetched {
         Ok(detail) => {
             logger::info(
@@ -615,6 +646,51 @@ async fn hydrate_metadata(
             )
             .await;
         }
+    }
+}
+
+/// Store what the rules and the TVDB mappings alone say of where a row just
+/// added starts, for one whose metadata is not in: a grab's episode list is
+/// written before that, and a download can be done first. `S04E37` is the
+/// third part's episode 13, and no episode of it before this. The metadata
+/// refresh stores the whole of it.
+pub(crate) async fn store_known_start(
+    db: &sqlx::SqlitePool,
+    anilist_id: i64,
+    mal_id: Option<i64>,
+    series_id: i64,
+) {
+    let Ok(Some(row)) = series::get_by_id(db, series_id).await else {
+        return;
+    };
+    // A row that was here before the add knows more.
+    if row.cumulative_prior_episodes != 0 {
+        return;
+    }
+    let Some((offset, source)) =
+        anime_relations::cumulative_prior_episodes(db, anilist_id, mal_id).await
+    else {
+        return;
+    };
+    let tag_season = source.tag_season_to_store(&row, anilist_id, offset).await;
+    if offset == 0 && tag_season.is_none() {
+        return;
+    }
+    let decided = matches!(source, anime_relations::OffsetSource::Rule(_));
+    if let Err(e) = series::update_cumulative_prior_episodes(
+        db,
+        series_id,
+        offset,
+        source.stored(),
+        tag_season,
+        decided,
+    )
+    .await
+    {
+        tracing::warn!(
+            series_id,
+            "failed to store where an added series starts: {e}"
+        );
     }
 }
 

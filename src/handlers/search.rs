@@ -955,6 +955,8 @@ async fn send_release(
     let hash = canonical_id.clone();
     let mut link_outcome: Option<crate::services::library_link::LibraryLinkOutcome> = None;
     if !title.is_empty() && !hash.is_empty() {
+        let being_added =
+            crate::services::library_link::wait_for_named_adds(&state.db, &title).await;
         let outcome = crate::services::library_link::resolve_or_add_series_for_grab(
             &state,
             &title,
@@ -985,6 +987,10 @@ async fn send_release(
                     &outcome,
                     crate::services::library_link::LibraryLinkOutcome::AutoAdded { .. }
                 );
+                let being_added = being_added.contains(&series.id);
+                let read_later = being_added
+                    && !crate::services::grab_commit::is_its_one_episode(series, episode_numbers);
+                let episode_numbers = if read_later { &[][..] } else { episode_numbers };
                 let grab_id = crate::models::grabbed_torrents::record_grab(
                     &state.db,
                     &hash,
@@ -1053,6 +1059,22 @@ async fn send_release(
                     )
                     .await;
                 }
+                if read_later && let Some(grab_id) = grab_id {
+                    let grab = crate::services::library_add::HeldGrab {
+                        grab_id,
+                        picked: None,
+                        joined: false,
+                        tags: crate::services::auto_expand::AutoExpandGrabContext {
+                            classification: classification.clone(),
+                            release_group: String::new(),
+                            size_bytes: 0,
+                        },
+                    };
+                    crate::services::library_add::read_episodes_when_known(
+                        &state.db, series.id, grab,
+                    )
+                    .await;
+                }
 
                 let action = if was_added {
                     "auto-added series and linked"
@@ -1077,10 +1099,12 @@ async fn send_release(
                 // (up to 180 s, hence the spawn). Not for a MAL-only series
                 // (negative id): there is no AniList graph to walk. A usenet
                 // job is routed at import only
-                // (`auto_expand_library_from_pack`).
+                // (`auto_expand_library_from_pack`), and so is a pack of a
+                // series whose place in its franchise is not known yet.
                 if is_batch
                     && client.protocol() != "usenet"
                     && series.anilist_id > 0
+                    && !being_added
                     && let Some(grab_id) = grab_id
                 {
                     let db_expand = state.db.clone();
@@ -1089,7 +1113,7 @@ async fn send_release(
                     let title_expand = title.clone();
                     let series_id_expand = series.id;
                     let provider_id_expand = series.anilist_id;
-                    let ep_list_expand = episode_numbers.clone();
+                    let ep_list_expand = episode_numbers.to_vec();
                     let classification_expand = classification.clone();
                     tokio::spawn(async move {
                         let detail = match crate::models::metadata_cache::get_by_provider_id(

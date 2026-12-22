@@ -21,6 +21,7 @@ use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::auto_search;
 use crate::services::cour_tags;
 use crate::services::identify::Franchise;
+use crate::services::library_add::{self, HeldGrab};
 use crate::services::logger;
 use crate::services::notifications;
 use crate::services::numbering::{self, Numbering, Reading};
@@ -95,57 +96,30 @@ pub async fn commit_grab_and_expand(
         return None;
     }
 
-    // Carries the absolute-numbering offset, so a second season's pack
-    // numbered `25..48` records episodes 1..24, as the Wanted page and the
-    // import number them.
-    //
-    // Season tags first (`cour_tags`), the bare numbers after, by the whole
-    // pack and not the ticked files alone: the pending row keeps the
-    // client's list.
-    let row_series = crate::models::series::get_by_id(&state.db, series_id)
+    let being_added = library_add::awaits_metadata(&state.db, series_id);
+    let picked = PickedFiles {
+        whole_list: serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(
+            &row.file_list_json,
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.name)
+        .collect(),
+        kept: filenames,
+    };
+    let series = crate::models::series::get_by_id(&state.db, series_id)
         .await
         .ok()
         .flatten();
-    let mut whole_list: Vec<String> =
-        serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(&row.file_list_json)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| f.name)
-            .collect();
-    let (mut series, tags_are_read) = match &row_series {
-        Some(row) => {
-            let release = cour_tags::Release {
-                title: release_title,
-                files: &filenames,
-                whole_list: &whole_list,
-                claimed: &[],
-                is_batch,
-                left_over: false,
-            };
-            let numbering = cour_tags::numbering_for(&state.db, row, None, &release).await;
-            let series = GrabSeries::of(&state.db, row).await;
-            match numbering {
-                Some(numbering) => (series.with_numbering(numbering), true),
-                None => (series, false),
-            }
-        }
-        None => (GrabSeries::default(), true),
-    };
-    series.numbering = series.numbering_of(
-        release_title,
-        whole_list.iter().chain(&filenames).map(String::as_str),
-    );
-    // Read beside the ticked files by position.
-    if whole_list.len() != filenames.len() {
-        whole_list = filenames.clone();
+    let (mut ep_nums, numbering) =
+        read_pick(&state.db, series.as_ref(), release_title, &picked, is_batch).await;
+    let read_later = being_added
+        && !series
+            .as_ref()
+            .is_some_and(|series| is_its_one_episode(series, &ep_nums));
+    if read_later {
+        ep_nums.clear();
     }
-    let numbering = series.numbering;
-    let ep_nums = if tags_are_read {
-        committed_episodes(&state.db, series_id, release_title, &filenames, &series).await
-    } else {
-        // The import leaves these files, so nothing is on its way.
-        Vec::new()
-    };
 
     // Set when the pick joined this series' existing grab of the release.
     let mut joined = false;
@@ -229,54 +203,37 @@ pub async fn commit_grab_and_expand(
     };
 
     // A joined pick skips nothing, but adds to what a narrowed grab keeps.
-    if joined || filenames.iter().any(|name| name.is_empty()) {
+    if joined || picked.kept.iter().any(|name| name.is_empty()) {
         let _ = grabbed_torrents::mark_files_picked(&state.db, grab_id, joined).await;
     }
 
     // The grab's own episodes read as downloading from here on, so the Wanted
     // page stops listing them. Auto-expand only fills what the grab didn't
     // claim, so nothing is written twice.
-    let classification = crate::services::source::classify_release_sync(release_title, None);
-    let release_group = release_group_from_metadata(&row.release_metadata_json);
-    let tags = crate::models::episode_tags::get_for_series(&state.db, series_id)
-        .await
-        .unwrap_or_default();
-    for ep in &ep_nums {
-        // An episode with a file keeps its `completed` row: the upsert would take
-        // the pack's classification, and a cancelled download would then delete the
-        // row (`clear_tags_for_removal`) with the file still there. A hand-picked
-        // upgrade reads as downloading only once the import replaces the file.
-        if tags.get(ep).is_some_and(|t| t.state == "completed") {
-            continue;
-        }
-        // Joined: the grab's own rows are there already.
-        if joined
-            && tags
-                .get(ep)
-                .is_some_and(|t| t.state == "grabbed" && t.release_title == release_title)
-        {
-            continue;
-        }
-        if let Err(e) = crate::models::episode_tags::record_grab(
+    let tags = AutoExpandGrabContext {
+        classification: crate::services::source::classify_release_sync(release_title, None),
+        release_group: release_group_from_metadata(&row.release_metadata_json),
+        size_bytes: 0,
+    };
+    if read_later {
+        let grab = HeldGrab {
+            grab_id,
+            picked: Some(picked.clone()),
+            joined,
+            tags,
+        };
+        library_add::read_episodes_when_known(&state.db, series_id, grab).await;
+    } else {
+        tag_as_downloading(
             &state.db,
             series_id,
-            *ep,
-            &classification,
             release_title,
-            &release_group,
-            0,
             is_batch,
+            &ep_nums,
+            &tags,
+            joined,
         )
-        .await
-        {
-            logger::warn(
-                &state.db,
-                LogCategory::Grab,
-                &format!("failed to record grabbed tag for episode {ep}"),
-                &format!("{} ({})", e, row.info_hash),
-            )
-            .await;
-        }
+        .await;
     }
 
     // The picker path has no indexer name or score. The episode is the lowest
@@ -297,8 +254,17 @@ pub async fn commit_grab_and_expand(
     .await;
 
     // Not awaited: the relation walk can take seconds on a cold cache. The
-    // import-time auto-expand catches whatever this misses.
-    if filenames.iter().any(|name| !name.is_empty()) {
+    // import-time auto-expand catches whatever this misses, a series whose
+    // place in its franchise is not known yet included.
+    let PickedFiles {
+        kept: filenames,
+        mut whole_list,
+    } = picked;
+    if !being_added && filenames.iter().any(|name| !name.is_empty()) {
+        // Read beside the ticked files by position.
+        if whole_list.len() != filenames.len() {
+            whole_list = filenames.clone();
+        }
         let db_task = state.db.clone();
         let title_task = release_title.to_string();
         let ep_nums_task = ep_nums.clone();
@@ -320,6 +286,119 @@ pub async fn commit_grab_and_expand(
     }
 
     Some(grab_id)
+}
+
+/// What a person chose in the picker.
+#[derive(Debug, Clone)]
+pub(crate) struct PickedFiles {
+    /// [`selected_file_names`].
+    pub(crate) kept: Vec<String>,
+    /// Every file the client lists, the ones left out too.
+    pub(crate) whole_list: Vec<String>,
+}
+
+/// The episodes of `series` a pick is for, and how its release numbers them.
+///
+/// Carries the absolute-numbering offset, so a second season's pack numbered
+/// `25..48` records episodes 1..24, as the Wanted page and the import number
+/// them. Season tags first (`cour_tags`), the bare numbers after, by the
+/// whole pack and not the ticked files alone.
+pub(crate) async fn read_pick(
+    db: &SqlitePool,
+    series: Option<&Series>,
+    release_title: &str,
+    picked: &PickedFiles,
+    is_batch: bool,
+) -> (Vec<i32>, Numbering) {
+    let PickedFiles { kept, whole_list } = picked;
+    let every_name = whole_list.iter().chain(kept).map(String::as_str);
+    let Some(row) = series else {
+        let mut series = GrabSeries::default();
+        series.numbering = series.numbering_of(release_title, every_name);
+        let episodes = episode_numbers_for_commit(release_title, kept, &series);
+        return (episodes, series.numbering);
+    };
+    let release = cour_tags::Release {
+        title: release_title,
+        files: kept,
+        whole_list,
+        claimed: &[],
+        is_batch,
+        left_over: false,
+    };
+    let numbering = cour_tags::numbering_for(db, row, None, &release).await;
+    let mut series = GrabSeries::of(db, row).await;
+    let tags_are_read = numbering.is_some();
+    if let Some(numbering) = numbering {
+        series = series.with_numbering(numbering);
+    }
+    series.numbering = series.numbering_of(release_title, every_name);
+    let episodes = if tags_are_read {
+        committed_episodes(db, row.id, release_title, kept, &series).await
+    } else {
+        // The import leaves these files, so nothing is on its way.
+        Vec::new()
+    };
+    (episodes, series.numbering)
+}
+
+/// Whether `episodes` is the one a film or a one-episode entry has. That
+/// number is known before the series' metadata is.
+pub(crate) fn is_its_one_episode(series: &Series, episodes: &[i32]) -> bool {
+    episodes == [1] && single_entry::has_one_slot(series)
+}
+
+/// Write the tag rows of a grab's `episodes`. `joined`: they were added to a
+/// grab that was there already.
+pub(crate) async fn tag_as_downloading(
+    db: &SqlitePool,
+    series_id: i64,
+    release_title: &str,
+    is_batch: bool,
+    episodes: &[i32],
+    with: &AutoExpandGrabContext,
+    joined: bool,
+) {
+    let tags = crate::models::episode_tags::get_for_series(db, series_id)
+        .await
+        .unwrap_or_default();
+    for ep in episodes {
+        // An episode with a file keeps its `completed` row: the upsert would take
+        // the pack's classification, and a cancelled download would then delete the
+        // row (`clear_tags_for_removal`) with the file still there. A hand-picked
+        // upgrade reads as downloading only once the import replaces the file.
+        if tags.get(ep).is_some_and(|t| t.state == "completed") {
+            continue;
+        }
+        // Joined: the grab's own rows are there already.
+        if joined
+            && tags
+                .get(ep)
+                .is_some_and(|t| t.state == "grabbed" && t.release_title == release_title)
+        {
+            continue;
+        }
+        if let Err(e) = crate::models::episode_tags::record_grab(
+            db,
+            series_id,
+            *ep,
+            &with.classification,
+            release_title,
+            &with.release_group,
+            with.size_bytes,
+            is_batch,
+        )
+        .await
+        {
+            logger::warn(
+                db,
+                LogCategory::Grab,
+                &format!("failed to record grabbed tag for episode {ep}"),
+                &format!("{e} ({release_title})"),
+            )
+            .await;
+        }
+    }
 }
 
 /// The picker's selection as the file list [`commit_grab_and_expand`] takes:
@@ -369,6 +448,7 @@ pub async fn link_series(
     if release_title.trim().is_empty() {
         return (None, None);
     }
+    crate::services::library_link::wait_for_named_adds(&state.db, release_title).await;
     let files =
         serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(&row.file_list_json)
             .unwrap_or_default();

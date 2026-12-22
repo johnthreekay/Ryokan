@@ -16,9 +16,9 @@ use crate::{
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
-        anilist::AnimeDetail, auto_search, grab_narrowing, identify, indexers, library_root,
-        logger, media, monitoring as monitoring_service, numbering, own_season, quality,
-        release_title,
+        anilist::AnimeDetail, auto_search, grab_narrowing, identify, indexers, library_add,
+        library_root, logger, media, monitoring as monitoring_service, numbering, own_season,
+        quality, release_title,
     },
 };
 
@@ -1996,6 +1996,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         });
     }
 
+    let being_added = library_add::awaiting_metadata(&state.db);
     let tracked = series::get_all(&state.db)
         .await
         .map_err(|e| e.to_string())?;
@@ -2010,7 +2011,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
     // Everything an item is judged against, loaded once for the sweep
     // (`Gates`): the settings, the library as the matcher reads it, and
     // what is already downloading.
-    let mut gates = Gates::load(state, &cfg, &tracked).await;
+    let mut gates = Gates::load(state, &cfg, &tracked, being_added).await;
     // SeaDex, gated as the searches gate it: looked up only when the
     // `seadex_enabled` switch or a SeaDex Custom Format asks for it,
     // and the built-in bonus only when no such CF owns that number.
@@ -3013,6 +3014,9 @@ struct Gates<'a> {
     grabs_seen: GrabsSeen,
     bd_only: bool,
     all_meta: Vec<SeriesMeta>,
+    /// The series just added whose rows were read before their metadata was
+    /// in.
+    being_added: HashSet<i64>,
     history: CanonicalHistory,
     /// Each series' files with the episodes only a file of an unclear
     /// season holds, its tag rows and monitored episodes: read once each.
@@ -3030,11 +3034,18 @@ struct Accepted {
 }
 
 impl<'a> Gates<'a> {
+    /// `being_added` is what [`library_add::awaiting_metadata`] said before
+    /// `tracked` was read: a fetch can end in between.
     async fn load(
         state: &'a AppState,
         cfg: &'a config::Config,
         tracked: &[series::Series],
+        being_added: Vec<i64>,
     ) -> Gates<'a> {
+        let being_added = being_added
+            .into_iter()
+            .chain(library_add::awaiting_metadata(&state.db))
+            .collect();
         // The client the queue is read from: the built-in Nyaa's (the
         // torrent default unless the Nyaa card names another). Every
         // grab still pending is read from the database, whichever
@@ -3063,6 +3074,7 @@ impl<'a> Gates<'a> {
             bd_only: quality::FinishedSeriesMode::from_str(&cfg.finished_series_quality)
                 == quality::FinishedSeriesMode::BdOnly,
             all_meta,
+            being_added,
             history,
             disk_cache: HashMap::new(),
             monitored_cache: HashMap::new(),
@@ -3138,6 +3150,12 @@ impl<'a> Gates<'a> {
     /// decision log words it.
     async fn judge(&mut self, item: &RssItem, found: &MatchResult) -> Result<Accepted, String> {
         let db = &self.state.db;
+        // Neither its relations nor the episodes before it are known, so
+        // another season's release passes for its own. A feed item is judged
+        // again at the next sync.
+        if self.being_added.contains(&found.series.id) {
+            return Err("Just added, and its metadata is not in yet".to_string());
+        }
         // A film or one-episode entry, and a season, a run of episodes, or
         // a title that names no episode and that a series of the same name
         // can claim as well. Refused here, before the finished-entry pack
@@ -3461,13 +3479,14 @@ pub async fn judge_push(
     if auto_search::names_a_non_video_file(title) {
         return Err(NOT_A_VIDEO.to_string());
     }
+    let being_added = library_add::awaiting_metadata(&state.db);
     let tracked = series::get_all(&state.db)
         .await
         .map_err(|e| e.to_string())?;
     if tracked.is_empty() {
         return Err(NO_SERIES.to_string());
     }
-    let mut gates = Gates::load(state, cfg, &tracked).await;
+    let mut gates = Gates::load(state, cfg, &tracked, being_added).await;
     let mut item = title_item(title);
     item.info_hash = info_hash.to_string();
     item.torrent = url.to_string();

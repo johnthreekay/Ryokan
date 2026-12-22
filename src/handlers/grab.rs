@@ -28,7 +28,7 @@ use crate::models::log::LogCategory;
 use crate::models::{episode_tags, pending_grabs};
 use crate::services::download_client::{self, AddOutcome};
 use crate::services::post_processing::single_entry::{self, PackFile};
-use crate::services::{grab_commit, logger};
+use crate::services::{grab_commit, library_add, logger};
 
 /// POST body for `/api/grab/preview`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -673,6 +673,7 @@ async fn add_for_preview(
     let db = state.db.clone();
     let hash = info_hash.clone();
     let preview_id_for_task = preview_id.clone();
+    let series_id = form.series_id;
     tokio::spawn(async move {
         let files = match download_client::wait_for_files(
             client.as_ref(),
@@ -704,6 +705,10 @@ async fn add_for_preview(
         };
         if we_added {
             stop_until_confirmed(&db, client.as_ref(), &preview_id_for_task, &hash, &files).await;
+        }
+        // The files are shown with the episodes they are of.
+        if let Some(series_id) = series_id {
+            library_add::wait_for_metadata(&db, &[series_id]).await;
         }
         let preview_files: Vec<PreviewFile> = files
             .into_iter()
@@ -879,6 +884,9 @@ pub async fn grab_preview_status(
 
     let mut file_list: Vec<PreviewFile> =
         serde_json::from_str(&row.file_list_json).unwrap_or_default();
+    let awaits_metadata = row
+        .series_id
+        .is_some_and(|id| library_add::awaits_metadata(&state.db, id));
     let series_row = match row.series_id {
         Some(id) => crate::models::series::get_by_id(&state.db, id)
             .await
@@ -901,9 +909,12 @@ pub async fn grab_preview_status(
                     .unwrap_or(names.len() > 1),
                 left_over: false,
             };
-            let numbering =
+            let numbering = if awaits_metadata {
+                None
+            } else {
                 crate::services::cour_tags::numbering_for(&state.db, series_row, None, &release)
-                    .await;
+                    .await
+            };
             let series = crate::services::grab_commit::GrabSeries::of(&state.db, series_row).await;
             match numbering {
                 Some(numbering) => (series.with_numbering(numbering), true),
@@ -931,7 +942,8 @@ pub async fn grab_preview_status(
             f.episodes = match &single {
                 Some(single) if single.entry == Some(idx) => vec![1],
                 Some(single) if single.others.contains(&idx) => Vec::new(),
-                // The import leaves the pack's files.
+                // The import leaves the pack's files, or reads them once
+                // the series' metadata is in.
                 _ if !tags_are_read => Vec::new(),
                 _ => file_episodes_for(&f.name, numbering, anchors),
             };
@@ -3450,6 +3462,8 @@ mod tests {
         /// How long the paused add waits for the file list before it
         /// answers, with the torrent in the client all the while.
         add_takes: std::time::Duration,
+        /// How many episodes come before the number of the first file.
+        numbers_after: usize,
     }
 
     impl HoldingClient {
@@ -3519,7 +3533,10 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, wanted)| DownloadFile {
-                    name: format!("[Group] Pack Series - {:02} [1080p].mkv", i + 1),
+                    name: format!(
+                        "[Group] Pack Series - {:02} [1080p].mkv",
+                        self.numbers_after + i + 1
+                    ),
                     size: 1,
                     progress: 0.0,
                     wanted,
@@ -3684,6 +3701,77 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(client.held(), runs_whole);
+    }
+
+    /// The pack's series was added a moment ago, and nothing says yet that
+    /// 35 episodes come before it. The picker opens once that is known, with
+    /// the files under the series' own numbers.
+    #[tokio::test]
+    async fn the_picker_waits_for_the_metadata_of_a_series_just_added() {
+        let client = std::sync::Arc::new(HoldingClient {
+            numbers_after: 35,
+            ..Default::default()
+        });
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        let fetching = library_add::begin_fetch(&db, series_id);
+        let state = build_test_app_state(db.clone(), Some(client));
+        let metadata = tokio::spawn({
+            let db = db.clone();
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                sqlx::query(
+                    "UPDATE series SET format = 'TV', episodes = 11, \
+                     cumulative_prior_episodes = 35 WHERE id = ?",
+                )
+                .bind(series_id)
+                .execute(&db)
+                .await
+                .unwrap();
+                fetching.done().await;
+            }
+        });
+
+        let preview_id = open_pack(&state, series_id).await;
+        assert!(metadata.is_finished(), "the picker did not wait");
+        let status = grab_preview_status(State(state.clone()), Path(preview_id.clone()))
+            .await
+            .unwrap();
+        let labels: Vec<_> = status
+            .file_list
+            .iter()
+            .map(|f| f.episodes.clone())
+            .collect();
+        assert_eq!(labels, [[1], [2], [3]]);
+
+        confirm_files(&state, preview_id, &[0, 1]).await;
+        assert_eq!(grabs(&db).await, [("pending".into(), "[1,2]".into())]);
+    }
+
+    /// The metadata took longer than the picker waits: the files are shown
+    /// with no episodes, and the grab claims none until it is in. Then it is
+    /// for the ticked files, not for all its title names.
+    #[tokio::test]
+    async fn a_pick_before_the_metadata_is_in_gets_its_episodes_with_it() {
+        let db = in_memory_pool().await;
+        let series_id = seed_pack_preview(&db, "pid-early").await;
+        let fetching = library_add::begin_fetch(&db, series_id);
+        let client = std::sync::Arc::new(FlakyClient::default());
+        let state = build_test_app_state(db.clone(), Some(client));
+
+        let status = grab_preview_status(State(state.clone()), Path("pid-early".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(status.status, "ready");
+        assert!(status.file_list.iter().all(|f| f.episodes.is_empty()));
+
+        confirm_files(&state, "pid-early".to_string(), &[1, 2]).await;
+        assert_eq!(grabs(&db).await, [("pending".into(), "[]".into())]);
+        assert!(grabbed_tags(&db).await.is_empty());
+
+        fetching.done().await;
+        assert_eq!(grabs(&db).await, [("pending".into(), "[2,3]".into())]);
+        assert_eq!(grabbed_tags(&db).await, [2, 3]);
     }
 
     async fn cancel_preview(state: &AppState, preview_id: String) {

@@ -30,7 +30,8 @@
 //!
 //! Every linked outcome carries the grab's episode list from
 //! [`grab_episode_list`], so callers can write the grabbed tags before
-//! post-processing runs.
+//! post-processing runs. For a series whose add is still fetching its
+//! metadata the list says nothing yet ([`wait_for_named_adds`]).
 
 mod cour;
 mod season;
@@ -54,7 +55,8 @@ use crate::services::numbering::{Numbering, NumberingSetting};
 use crate::services::post_processing::{self, single_entry};
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
 use crate::services::{
-    anilist, anime_relations, auto_expand, auto_search, logger, media, metadata_sync, rss,
+    anilist, anime_relations, auto_expand, auto_search, library_add, logger, media, metadata_sync,
+    rss,
 };
 use cour::{Holder, Named, PastTheEnd};
 
@@ -304,46 +306,6 @@ async fn is_another_entrys_than_row(
         row.numbering(),
         franchise.as_deref(),
     )
-}
-
-/// Store what the rules and the TVDB mappings alone say of where a row just
-/// added starts. The metadata refresh stores the whole of it, but the grab's
-/// episode list is written now, and a download can be done first: `S04E37`
-/// is the third part's episode 13, and no episode of it before this.
-async fn store_known_start(
-    db: &sqlx::SqlitePool,
-    anilist_id: i64,
-    mal_id: Option<i64>,
-    series_id: i64,
-) {
-    let Ok(Some(row)) = series::get_by_id(db, series_id).await else {
-        return;
-    };
-    let Some((offset, source)) =
-        anime_relations::cumulative_prior_episodes(db, anilist_id, mal_id).await
-    else {
-        return;
-    };
-    let tag_season = source.tag_season_to_store(&row, anilist_id, offset).await;
-    if offset == 0 && tag_season.is_none() {
-        return;
-    }
-    let decided = matches!(source, anime_relations::OffsetSource::Rule(_));
-    if let Err(e) = series::update_cumulative_prior_episodes(
-        db,
-        series_id,
-        offset,
-        source.stored(),
-        tag_season,
-        decided,
-    )
-    .await
-    {
-        tracing::warn!(
-            series_id,
-            "failed to store where an added series starts: {e}"
-        );
-    }
 }
 
 /// Where to read the names of the release's files, which say what it holds
@@ -766,6 +728,48 @@ async fn ambiguous_row(
     }
 }
 
+/// Wait for the metadata of the series just added that `title` can name, for
+/// a caller about to ask [`resolve_or_add_series_for_grab`]: until it is in,
+/// such a series cannot be told from the show's other seasons, nor its
+/// episodes numbered. Answers every series whose metadata is not in even now.
+pub async fn wait_for_named_adds(db: &sqlx::SqlitePool, title: &str) -> Vec<i64> {
+    let mut named = Vec::new();
+    for id in library_add::awaiting_metadata(db) {
+        if let Ok(Some(row)) = series::get_by_id(db, id).await
+            && al_entry_shares_token(title, &entry_of(&row))
+        {
+            named.push(id);
+        }
+    }
+    library_add::wait_for_metadata(db, &named).await;
+    library_add::awaiting_metadata(db)
+}
+
+/// The episodes of the library series `row` that the release `title` holds,
+/// for a grab linked to it before its metadata was in. None when the release
+/// is another entry's after all.
+pub(crate) async fn episodes_of_linked(
+    db: &sqlx::SqlitePool,
+    row: &series::Series,
+    title: &str,
+    is_batch: bool,
+) -> Vec<i32> {
+    let release = release_title::parse(title);
+    if let Some((named, episodes)) = rss::match_library_title(db, title, is_batch).await {
+        return match holder_past_row(db, &release, is_batch, &named, &episodes).await {
+            Holder::Itself if named.id == row.id => episodes,
+            Holder::Part(part) if part.id == row.anilist_id => part.episodes,
+            _ => Vec::new(),
+        };
+    }
+    // Linked by the AniList search, under a name the row does not have.
+    if is_another_entrys_than_row(db, &release, row).await {
+        return Vec::new();
+    }
+    let grab_series = GrabSeries::of(db, row).await;
+    grab_episode_list(title, &grab_series, GrabFor::Whole, is_batch)
+}
+
 /// Orchestrator. See module docs for the resolution chain.
 pub async fn resolve_or_add_series_for_grab(
     state: &AppState,
@@ -1021,7 +1025,7 @@ pub async fn resolve_or_add_series_for_grab(
         season_year: detail.season_year,
         end_year: detail.end_year,
     };
-    let (id, created) = match crate::services::library_add::upsert_series(&state.db, core).await {
+    let (id, created) = match library_add::upsert_series(&state.db, core).await {
         Ok(added) => added,
         Err(e) => {
             logger::warn(
@@ -1038,7 +1042,7 @@ pub async fn resolve_or_add_series_for_grab(
         }
     };
     if created {
-        store_known_start(&state.db, detail.id, detail.id_mal, id).await;
+        library_add::store_known_start(&state.db, detail.id, detail.id_mal, id).await;
     }
     let series_row = match series::get_by_id(&state.db, id).await {
         Ok(Some(s)) => s,

@@ -221,7 +221,8 @@ Static `LazyLock`s crossing request boundaries — inventory:
 - `services::rss::RSS_SYNC_LOCK` — `try_lock` + readable error so manual run during a tick doesn't queue.
 - `services::rss::pack_files::LISTS` — file lists of up to 64 packs, by hash. **`src/services/rss/AGENTS.md`**.
 - `services::external_sync::EXTERNAL_SYNC_LOCK` — same shape; Sync-now click during the supervised loop returns "already running."
-- `services::external_sync::CHOICE_PASSES_STARTED` (`AtomicU64`) — how many watch-list passes asked for by a monitor picker's "Sync from AL/MAL" have started. A caller of `sync_after_choice` that finds, once it holds `EXTERNAL_SYNC_LOCK`, that one started after it arrived shares that pass and returns.
+- `services::external_sync::CHOICE_PASSES_STARTED` — how many watch-list passes a monitor picker's "Sync from AL/MAL" has started. `sync_after_choice` returns if, holding `EXTERNAL_SYNC_LOCK`, it finds one started since its call.
+- `services::library_add::fetching::FETCHES`: adds still fetching their metadata. **`src/handlers/library/AGENTS.md`**.
 - `services::future_seasons::CHECK_LOCK` — one Future Seasons check at a time (awaited, not `try_lock`: a check reads caches and writes rows, no network). `CHAIN_REFRESH_LOCK` beside it serializes the step before a check that does use the network: one AniList request for each chain entry outside the library, not about to be added, whose cached copy is missing or a day old.
 - `services::manual_import::import::IMPORT_LOCK` — `try_lock` shape (#122); a second confirm while an import runs returns "already running" instead of racing folder names and the post-processing lock.
 - `services::recycle::RECYCLE_UNWRITABLE` (`AtomicBool`) — set when a recycle attempt found `recycle_bin_path` configured but unwritable and refused the delete; cleared by the next successful recycle. Polled by the `/library/recycle` and `/system` banners. Not persisted; a restart clears it until the next failed delete.

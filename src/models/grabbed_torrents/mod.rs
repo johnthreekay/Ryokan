@@ -1874,11 +1874,12 @@ type GrabGates = std::collections::HashMap<(usize, i64), std::sync::Arc<tokio::s
 static GRAB_GATES: std::sync::LazyLock<std::sync::Mutex<GrabGates>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The pool's connect options are one allocation shared by its clones
-/// for the pool's life, so its address identifies the database.
-fn gate_key(db: &SqlitePool, grab_id: i64) -> (usize, i64) {
+/// A row's id with the database it is in, for a table in memory. The pool's
+/// connect options are one allocation shared by its clones for the pool's
+/// life, so its address identifies the database.
+pub(crate) fn gate_key(db: &SqlitePool, row_id: i64) -> (usize, i64) {
     let database = std::sync::Arc::as_ptr(&db.connect_options()) as usize;
-    (database, grab_id)
+    (database, row_id)
 }
 
 fn grab_gate(db: &SqlitePool, grab_id: i64) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -2323,27 +2324,27 @@ pub async fn mark_failed_by_name(
 /// row written ahead ([`AheadGrab`]) whose process died before the
 /// client answered has none. The import goes by file names, but
 /// [`find_imported_for_episode`] finds a grab by its list. Never
-/// replaces an existing list.
+/// replaces an existing list: false when there was one.
 pub async fn fill_episode_numbers(
     db: &SqlitePool,
     id: i64,
     episode_numbers: &[i32],
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let mut sorted: Vec<i32> = episode_numbers.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
     if sorted.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let eps_json = serde_json::to_string(&sorted).unwrap_or_else(|_| "[]".to_string());
-    sqlx::query(
+    let filled = sqlx::query(
         "UPDATE grabbed_torrents SET episode_numbers = ? WHERE id = ? AND episode_numbers = '[]'",
     )
     .bind(&eps_json)
     .bind(id)
     .execute(db)
     .await?;
-    Ok(())
+    Ok(filled.rows_affected() == 1)
 }
 
 /// Imported grabs of a series that cover an episode, e.g. an upgrade's

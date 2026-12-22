@@ -3099,18 +3099,40 @@ async fn later_part(
     (season, earlier): (i32, i32),
     cached: bool,
 ) -> i64 {
+    let id = just_added(rig, second).await;
+    store_its_start(rig, id, first, (season, earlier)).await;
+    if cached {
+        cache_parts(rig, id, first, second, season).await;
+    }
+    id
+}
+
+/// `entry`'s row as an add writes it, with nothing fetched yet.
+async fn just_added(rig: &Rig, entry: &Entry) -> i64 {
     let id = rig
-        .series(second.id, second.romaji, second.episodes, "FINISHED")
+        .series(entry.id, entry.romaji, entry.episodes, "FINISHED")
         .await;
     sqlx::query(
         "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', season_year = ?, \
-         end_year = ?, cumulative_prior_episodes = ?, cumulative_offset_source = 'rule', \
+         end_year = ? WHERE id = ?",
+    )
+    .bind(entry.romaji)
+    .bind(entry.english)
+    .bind(entry.year)
+    .bind(entry.year)
+    .bind(id)
+    .execute(&rig.db)
+    .await
+    .unwrap();
+    id
+}
+
+/// Where the part after `first` starts, as its metadata refresh stores it.
+async fn store_its_start(rig: &Rig, id: i64, first: &Entry, (season, earlier): (i32, i32)) {
+    sqlx::query(
+        "UPDATE series SET cumulative_prior_episodes = ?, cumulative_offset_source = 'rule', \
          cumulative_offset_season = ?, cumulative_offset_season_prior = ? WHERE id = ?",
     )
-    .bind(second.romaji)
-    .bind(second.english)
-    .bind(second.year)
-    .bind(second.year)
     .bind(earlier + first.episodes)
     .bind(season)
     .bind(first.episodes)
@@ -3118,9 +3140,10 @@ async fn later_part(
     .execute(&rig.db)
     .await
     .unwrap();
-    if !cached {
-        return id;
-    }
+}
+
+/// Both parts' details and relations, and where TVDB has them.
+async fn cache_parts(rig: &Rig, id: i64, first: &Entry, second: &Entry, season: i32) {
     let own = cour_detail(second, first, "PREQUEL");
     ryokan::models::metadata_cache::upsert(&rig.db, id, second.id, None, &own)
         .await
@@ -3138,7 +3161,6 @@ async fn later_part(
         (second.id, 1, season, Some(first.episodes)),
     ])
     .await;
-    id
 }
 
 /// A `.torrent` that lists `files` under the folder `name`.
@@ -3469,6 +3491,82 @@ async fn a_first_part_counted_from_zero_is_not_the_second_parts_pack() {
     sync_pack(&rig, title, &hash(0xd9), &files).await;
     let decisions = rig.decisions().await;
     assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+}
+
+const SLIME_2_BATCH: &str = "[Erai-raws] Tensei shitara Slime Datta Ken 2nd Season - 01 ~ 12 [1080p][BATCH][Multiple Subtitle]";
+const SLIME_2_PART_2_BATCH: &str = "[Erai-raws] Tensei shitara Slime Datta Ken 2nd Season Part 2 - 01 ~ 12 [1080p][BATCH][Multiple Subtitle]";
+
+/// Season 2's batch, in one feed with Part 2's. Before the metadata of Part
+/// 2, just added, is in, nothing tells the two apart: neither is taken, from
+/// the feed or pushed. The next sync takes the right one.
+#[tokio::test]
+async fn a_series_just_added_takes_nothing_until_its_metadata_is_in() {
+    no_live_providers();
+    let rig = Rig::new().await;
+    let cfg = config::get_config(&rig.db).await.unwrap().unwrap();
+    let push = async |title: &str| {
+        ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", None)
+            .await
+            .map(|grab| grab.series.id)
+    };
+    let id = just_added(&rig, &SLIME_2_PART_2).await;
+    let fetching = ryokan::services::library_add::begin_fetch_for_tests(&rig.db, id);
+    rig.serve(&[
+        item(SLIME_2_BATCH, &hash(0xe5)),
+        item(SLIME_2_PART_2_BATCH, &hash(0xe6)),
+    ])
+    .await;
+
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    assert_eq!(decisions.len(), 2);
+    for title in [SLIME_2_BATCH, SLIME_2_PART_2_BATCH] {
+        let pushed = push(title).await;
+        assert!(
+            pushed
+                .as_ref()
+                .is_err_and(|why| why.contains("its metadata is not in yet")),
+            "{title}: {pushed:?}"
+        );
+    }
+
+    store_its_start(&rig, id, &SLIME_2, (2, 24)).await;
+    cache_parts(&rig, id, &SLIME_2, &SLIME_2_PART_2, 2).await;
+    fetching.done().await;
+    let first = push(SLIME_2_BATCH).await;
+    assert!(
+        first.as_ref().is_err_and(|why| why.contains("Looks like")),
+        "{first:?}"
+    );
+    assert_eq!(push(SLIME_2_PART_2_BATCH).await, Ok(id));
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xe6)],
+        "{:#?}",
+        rig.decisions().await
+    );
+}
+
+/// A fetch that failed ends the wait, or nothing would be grabbed for the
+/// series before the next metadata refresh.
+#[tokio::test]
+async fn a_series_whose_metadata_could_not_be_fetched_still_takes_releases() {
+    no_live_providers();
+    let rig = Rig::new().await;
+    let id = just_added(&rig, &SLIME_2_PART_2).await;
+    drop(ryokan::services::library_add::begin_fetch_for_tests(
+        &rig.db, id,
+    ));
+    rig.serve(&[item(SLIME_2_PART_2_BATCH, &hash(0xe7))]).await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xe7)],
+        "{:#?}",
+        rig.decisions().await
+    );
 }
 
 #[tokio::test]

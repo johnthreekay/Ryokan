@@ -6,7 +6,7 @@
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{OLD_BODY, landed, library_bodies, write_library_episode};
 use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
-use crate::services::{anibridge, cour_tags, metadata_sync, post_processing};
+use crate::services::{anibridge, cour_tags, library_add, metadata_sync, post_processing};
 
 /// The fixture's series as a later cour: `episodes` of its own after
 /// `offset` earlier ones, from a rule, with TVDB season `tag_season`
@@ -580,6 +580,33 @@ async fn a_weekly_whose_file_marks_the_season_its_title_tags_is_imported() {
     // The title spelled as the file, recorded under its own number.
     let title = "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 - 15 (1080p)";
     let landed = import_rezero_weekly(title, &[15], file).await;
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains("S01E02"), "{landed:?}");
+}
+
+/// EMBER's weekly was grabbed and downloaded before the metadata of Part 2,
+/// just added, was in. It stays in the download until then, and is filed as
+/// episode 2, not as the 15 in its name.
+#[tokio::test]
+async fn a_download_waits_for_the_metadata_of_a_series_just_added() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let files = ["[EMBER] Re Zero kara Hajimeru Isekai Seikatsu S2 - 15.mkv"];
+    let fx = seed_import_fixture("rezeroearly", EMBER_TITLE, &[], false, &files).await;
+    write_sources(&fx, &files);
+    let fetching = library_add::begin_fetch(&fx.db, fx.series_id);
+
+    import_offline(&fx).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    assert!(landed(&fx).is_empty());
+    let clock = crate::models::grabbed_torrents::completed_seen_at(&fx.db, fx.grab_id).await;
+    assert_eq!(clock, None, "the wait is no stall");
+
+    make_rezero_part_2(&fx).await;
+    fetching.done().await;
+    import_offline(&fx).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let landed = landed(&fx);
     assert_eq!(landed.len(), 1, "{landed:?}");
     assert!(landed[0].contains("S01E02"), "{landed:?}");
 }

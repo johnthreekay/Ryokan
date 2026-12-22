@@ -23,7 +23,7 @@ use ryokan::services::grab_commit::commit_grab_and_expand;
 use ryokan::services::library_link::{
     LibraryLinkOutcome, ReleaseFiles, resolve_or_add_series_for_grab,
 };
-use ryokan::services::{anibridge, anilist};
+use ryokan::services::{anibridge, anilist, library_add};
 use ryokan::test_support::{build_test_app_state, count_series, in_memory_pool, seed_series};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -2239,6 +2239,191 @@ async fn closing_the_page_during_the_wait_still_records_the_grab() {
     assert_eq!(count_grabs(&db).await, 1);
 }
 
+/// Re:Zero 2nd Season Part 2 added on the Add New page, its metadata on the
+/// way: a library and the task that fetches it, which AniList answers with
+/// `answer`.
+async fn adding_rezero_part_2(
+    answer: ResponseTemplate,
+) -> (ryokan::AppState, MockServer, tokio::task::JoinHandle<()>) {
+    let mock = al_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(answer)
+        .mount(&mock)
+        .await;
+    // TVDB has the second season's two parts as one.
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (21355, 305089, 1, 1, 25),
+        (108632, 305089, 2, 1, 13),
+        (119661, 305089, 2, 14, 25),
+    ])
+    .await;
+    let db = in_memory_pool().await;
+    let file = "[EMBER] Re Zero kara Hajimeru Isekai Seikatsu S2 - 15.mkv";
+    let state = build_test_app_state(db.clone(), Some(Arc::new(FilesClient::listing(&[file]))));
+    let added = library_add::upsert_row(
+        &state,
+        series::SeriesCore {
+            anilist_id: 119661,
+            mal_id: None,
+            title: REZERO_PART_2,
+            title_romaji: REZERO_PART_2,
+            title_english: "Re:ZERO -Starting Life in Another World- Season 2 Part 2",
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "FINISHED",
+            episodes: Some(12),
+            season_year: Some(2021),
+            end_year: Some(2021),
+        },
+    )
+    .await
+    .unwrap();
+    let row = series::get_by_id(&db, added.id).await.unwrap().unwrap();
+    let hydrated = library_add::start_hydration_tracked(&state, &row);
+    (state, mock, hydrated)
+}
+
+const REZERO_PART_2: &str = "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2";
+
+/// A later part grabbed on the Search page while the metadata of its add is
+/// still on the way, or could not be fetched. TVDB's `S02E15` is its episode
+/// 2, not an episode 15.
+#[tokio::test]
+async fn a_part_just_added_is_grabbed_under_its_own_episode_number() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mut detail = detail_response(119661, REZERO_PART_2);
+    detail["data"]["Media"]["status"] = json!("FINISHED");
+    for (case, answer) in [
+        (
+            "on the way",
+            ResponseTemplate::new(200)
+                .set_body_json(detail)
+                .set_delay(Duration::from_millis(700)),
+        ),
+        ("refused", ResponseTemplate::new(404)),
+    ] {
+        let (state, _mock, hydrated) = adding_rezero_part_2(answer).await;
+        let title = "[EMBER] Re:Zero kara Hajimeru Isekai Seikatsu S02E15 [Episode-40] [1080p] [HEVC WEBRip] (Re:Zero - Starting Life in Another World)";
+        let status = grab_directly_in(&state, title).await;
+        hydrated.abort();
+        teardown();
+        assert_eq!(status, "linked", "{case}");
+        let grabbed: String = sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(grabbed, "[2]", "{case}");
+        assert_eq!(series_ids(&state.db).await, [119661], "{case}");
+    }
+}
+
+/// The grab's episode list, and the episodes that count as downloading.
+async fn claimed(db: &sqlx::SqlitePool, series_id: i64) -> (String, Vec<i32>) {
+    let list = sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+        .fetch_one(db)
+        .await
+        .unwrap();
+    let coming = ryokan::models::episode_tags::downloading_episodes(db, series_id).await;
+    let mut coming: Vec<i32> = coming.into_iter().collect();
+    coming.sort_unstable();
+    (list, coming)
+}
+
+/// Grabbed on the Search page with the metadata later than the grab waits.
+/// Once it is in, the search that follows an add has to find the episode
+/// downloading, or it takes it again.
+#[tokio::test]
+async fn a_grab_made_before_the_metadata_is_in_gets_its_episodes_with_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = al_mock_server().await;
+    for (al_id, name, episodes, title, start, expected) in [
+        (
+            154587,
+            "Sousou no Frieren",
+            28,
+            "[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv",
+            (0, None),
+            5,
+        ),
+        (
+            119661,
+            REZERO_PART_2,
+            12,
+            "[EMBER] Re:Zero kara Hajimeru Isekai Seikatsu S02E15 [Episode-40] [1080p] [HEVC WEBRip] (Re:Zero - Starting Life in Another World)",
+            (38, Some((2, 13))),
+            2,
+        ),
+    ] {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, al_id, name).await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = ? WHERE id = ?")
+            .bind(episodes)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let fetching = library_add::begin_fetch_for_tests(&db, id);
+        assert_eq!(grab_directly(&db, title, &[title]).await, "linked");
+        assert_eq!(claimed(&db, id).await, ("[]".into(), vec![]), "{title}");
+
+        let (offset, tag_season) = start;
+        sqlx::query(
+            "UPDATE series SET cumulative_prior_episodes = ?, cumulative_offset_source = 'rule', \
+             cumulative_offset_season = ?, cumulative_offset_season_prior = ?, \
+             cumulative_offset_known = 1 WHERE id = ?",
+        )
+        .bind(offset)
+        .bind(tag_season.map(|(season, _)| season))
+        .bind(tag_season.map(|(_, prior)| prior))
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+        fetching.done().await;
+        let list = format!("[{expected}]");
+        assert_eq!(claimed(&db, id).await, (list, vec![expected]), "{title}");
+    }
+    teardown();
+}
+
+/// A series added again has its metadata, so nothing waits for the fetch
+/// that add starts.
+#[tokio::test]
+async fn a_series_that_has_its_metadata_is_not_held_back() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(404).set_delay(Duration::from_secs(20)))
+        .mount(&mock)
+        .await;
+    let db = in_memory_pool().await;
+    let id = seed_series(&db, 154587, "Sousou no Frieren").await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', episodes = 28, cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    let detail = season_detail(&[(154587, "Sousou no Frieren")], 0);
+    metadata_cache::upsert(&db, id, 154587, None, &detail)
+        .await
+        .unwrap();
+    let title = "[SubsPlease] Sousou no Frieren - 05 (1080p) [ABCD1234].mkv";
+    let state = build_test_app_state(db.clone(), Some(Arc::new(FilesClient::listing(&[title]))));
+    let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+    let hydrated = library_add::start_hydration_tracked(&state, &row);
+    assert_eq!(grab_directly_in(&state, title).await, "linked");
+    assert!(!hydrated.is_finished());
+    hydrated.abort();
+    teardown();
+    assert_eq!(claimed(&db, id).await, ("[5]".into(), vec![5]));
+}
+
 // ─── The same, up to what the import lands ──────────────────────────
 
 /// A media root and the database of its library, with post-processing on.
@@ -3038,6 +3223,77 @@ async fn a_number_past_the_end_of_a_show_with_no_sequel_is_its_own() {
             assert_eq!(episode_numbers, vec![13]);
         }
         other => panic!("expected the show to be added, got {other:?}"),
+    }
+    teardown();
+}
+
+/// A film added a moment ago and grabbed before its metadata is in. Its file
+/// has no number, so the import files it by the grab's episode alone.
+#[tokio::test]
+async fn a_film_grabbed_before_its_metadata_is_in_is_imported() {
+    let _gate = ENV_LOCK.lock().await;
+    let knapsack = film(
+        161474,
+        "Seishun Buta Yarou wa Randoseru Girl no Yume wo Minai",
+        "Rascal Does Not Dream of a Knapsack Kid",
+    )
+    .with(
+        "PREQUEL",
+        film(
+            154391,
+            "Seishun Buta Yarou wa Odekake Sister no Yume wo Minai",
+            "Rascal Does Not Dream of a Sister Venturing Out",
+        ),
+    );
+    let _mock = anilist_naming(&knapsack).await;
+    let title = "[EMBER] Seishun Buta Yarou wa Randoseru Girl no Yume wo Minai (2023) (Movie) [BDRip] [1080p HEVC  10 bits DDP] (Rascal Does Not Dream of a Knapsack Kid)";
+    let file = "Seishun.Buta.Yarou.wa.Randoseru.Girl.no.Yume.wo.Minai.1080p.BDRip.10.bits.DTS.x265-EMBER.mkv";
+
+    for in_the_picker in [false, true] {
+        let library = Library::empty().await;
+        let id = seed_series(&library.db, knapsack.id, knapsack.english).await;
+        sqlx::query(
+            "UPDATE series SET format = 'MOVIE', episodes = 1, title_romaji = ?, \
+             title_english = ? WHERE id = ?",
+        )
+        .bind(knapsack.romaji)
+        .bind(knapsack.english)
+        .bind(id)
+        .execute(&library.db)
+        .await
+        .unwrap();
+        let download = tempfile::TempDir::new().unwrap();
+        std::fs::write(download.path().join(file), file).unwrap();
+        let client = FilesClient {
+            finished: Some((download.path().to_path_buf(), vec![0])),
+            ..FilesClient::listing(&[file])
+        };
+        let state = build_test_app_state(library.db.clone(), Some(Arc::new(client)));
+        let fetching = library_add::begin_fetch_for_tests(&library.db, id);
+        let status = if in_the_picker {
+            confirm_in(&state, title, &[file], &[0]).await.0.unwrap()
+        } else {
+            grab_directly_in(&state, title).await
+        };
+        assert_eq!(status, "linked");
+        if !in_the_picker {
+            assert_eq!(claimed(&library.db, id).await, ("[1]".into(), vec![1]));
+        }
+        ryokan::services::post_processing::run_once(&state).await;
+        assert!(library.videos().is_empty());
+
+        let row = series::get_by_id(&library.db, id).await.unwrap().unwrap();
+        ryokan::services::metadata_sync::refresh_series_metadata(&library.db, &row, false)
+            .await
+            .unwrap();
+        fetching.done().await;
+        assert_eq!(claimed(&library.db, id).await, ("[1]".into(), vec![1]));
+        ryokan::services::post_processing::run_once(&state).await;
+        assert_eq!(
+            library.videos(),
+            [(knapsack.english.to_string(), file.to_string())],
+            "in the picker: {in_the_picker}"
+        );
     }
     teardown();
 }
