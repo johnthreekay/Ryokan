@@ -193,25 +193,23 @@ pub(crate) fn route_offset_for(
 }
 
 /// The span a lone video with an unparseable name takes from the grab's
-/// episode list: a contiguous list of at most `MAX_FILE_SPAN` episodes,
-/// else its first episode. Only the non-batch path reaches this, so the
-/// list is a release title's `05-06`, never a pack's.
+/// episode list, when the list is one file's worth: one episode, or a
+/// contiguous run of at most `MAX_FILE_SPAN` (a title's `05-06`). A
+/// pack's list says nothing about which of its episodes one unnumbered
+/// file is (a pack narrowed to its opening, or to a bundled film), so
+/// it gives none.
 pub(crate) fn span_from_grab_episodes(episode_numbers: &[i32]) -> Option<media::EpisodeSpan> {
-    let first = *episode_numbers.first()?;
     let mut sorted: Vec<i32> = episode_numbers.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
+    let (first, last) = (*sorted.first()?, *sorted.last()?);
     let contiguous = sorted.windows(2).all(|w| w[1] == w[0] + 1);
-    let last = *sorted.last()?;
-    if contiguous && sorted.len() > 1 && last - sorted[0] < media::MAX_FILE_SPAN {
-        return Some(media::EpisodeSpan {
-            season: None,
-            first: sorted[0],
-            last,
-            special: false,
-        });
-    }
-    Some(media::EpisodeSpan::single(None, first))
+    (contiguous && last - first < media::MAX_FILE_SPAN).then_some(media::EpisodeSpan {
+        season: None,
+        first,
+        last,
+        special: false,
+    })
 }
 
 /// Resolved batch plan from [`validate_batch_episode_map`].
@@ -2483,7 +2481,13 @@ async fn import_torrent(
             *resolved
         } else {
             let parsed = name_span;
-            let fallback = if video_files.len() == 1 && routes_by_file.is_empty() {
+            // An extra the client kept alone (the episode unticked) is
+            // still no episode.
+            let fallback = if video_files.len() == 1
+                && routes_by_file.is_empty()
+                && !name_is_an_extra(&file.name, &series_anchors)
+                && !media::path_names_extras(&file.name)
+            {
                 span_from_grab_episodes(&grab.episode_numbers)
             } else {
                 None

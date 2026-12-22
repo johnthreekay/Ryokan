@@ -557,12 +557,13 @@ fn grab_episode_list_becomes_a_span_only_when_contiguous_and_short() {
     assert_eq!((span.first, span.last), (5, 6));
     let span = span_from_grab_episodes(&[6, 5]).unwrap();
     assert_eq!((span.first, span.last), (5, 6));
-    // A gap is not a span: the first episode alone.
-    let span = span_from_grab_episodes(&[5, 7]).unwrap();
-    assert_eq!((span.first, span.last), (5, 5));
-    // Longer than one cour is a pack, not a file.
-    let span = span_from_grab_episodes(&(1..=13).collect::<Vec<_>>()).unwrap();
-    assert_eq!((span.first, span.last), (1, 1));
+    // A gap, or a run longer than one file holds, is a pack's list: it
+    // says nothing about which episode one file is.
+    assert!(span_from_grab_episodes(&[5, 7]).is_none());
+    assert!(span_from_grab_episodes(&(1..=13).collect::<Vec<_>>()).is_none());
+    assert!(span_from_grab_episodes(&(1..=7).collect::<Vec<_>>()).is_none());
+    let span = span_from_grab_episodes(&(1..=6).collect::<Vec<_>>()).unwrap();
+    assert_eq!((span.first, span.last), (1, 6));
     assert_eq!(
         span_from_grab_episodes(&[9]).map(|s| (s.first, s.last)),
         Some((9, 9))

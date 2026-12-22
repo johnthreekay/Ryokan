@@ -15,6 +15,7 @@ mod hashless;
 mod import_guards;
 mod import_places;
 mod library_names;
+mod lone_video;
 mod media_server_files;
 mod own_season;
 mod run_once;
