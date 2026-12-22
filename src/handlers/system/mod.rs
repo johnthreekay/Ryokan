@@ -307,7 +307,7 @@ pub async fn system_page(
         from: log_from,
         to: log_to,
         limit: LOG_PAGE_SIZE,
-        offset: (log_page_requested - 1) * LOG_PAGE_SIZE,
+        offset: (log_page_requested - 1).saturating_mul(LOG_PAGE_SIZE),
         before_id: None,
     };
     let logs_fut = async {

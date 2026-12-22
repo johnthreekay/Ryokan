@@ -903,6 +903,24 @@ async fn a_link_from_another_site_never_puts_text_in_the_banner() {
     );
 }
 
+/// A page number past every row, the largest one an address can hold
+/// included, shows the last page.
+#[tokio::test]
+async fn a_log_page_past_the_end_is_the_last_one() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    for page in [2, i64::MAX] {
+        let uri: axum::http::Uri = format!("/system?tab=logs&page={page}").parse().unwrap();
+        let resp = system_page(
+            axum::extract::State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::http::HeaderMap::new(),
+            axum::extract::Query::<SystemQuery>::try_from_uri(&uri).unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "page {page}");
+    }
+}
+
 // ── an address naming a section that does not exist ──────────────
 
 /// An unknown section redirects to the address of the section shown: a

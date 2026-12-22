@@ -57,7 +57,7 @@ fn tvdb_slot(own: i32, ids: &ShimIds, placements: &[TvdbPlacement]) -> (i32, i32
     placements
         .iter()
         .filter(|p| p.tvdb_id == ids.tvdb_id && p.season > 0)
-        .filter_map(|p| Some((p.season, own + p.episode_offset?)))
+        .filter_map(|p| Some((p.season, own.saturating_add(p.episode_offset?))))
         .filter(|(_, number)| *number > 0)
         .min_by_key(|(_, number)| *number)
         .unwrap_or((ids.tvdb_season, own))
@@ -125,7 +125,8 @@ pub async fn queue(
                         series_id: row,
                         season_number: season,
                         episode_number: number,
-                        absolute_episode_number: own + series.cumulative_prior_episodes.max(0),
+                        absolute_episode_number: own
+                            .saturating_add(series.cumulative_prior_episodes.max(0)),
                     }),
                     id: arr_queue::record_id(
                         &base.download_id,

@@ -193,6 +193,30 @@ async fn an_entry_spanning_several_tvdb_seasons_reports_each_episode_in_its_own(
     anibridge::clear_cache_for_tests().await;
 }
 
+/// A grab can be recorded for any number the request named.
+#[tokio::test]
+async fn an_episode_number_past_every_count_still_lists() {
+    let _gate = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[(100, 4242, 2, Some(12))]).await;
+
+    let db = in_memory_pool().await;
+    seed_sonarr_enabled(&db, KEY).await;
+    let series_id = seed_listed(&db, 100, "Show", 4242, 2).await;
+    sqlx::query("UPDATE series SET cumulative_prior_episodes = 12 WHERE id = ?")
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    seed_grab(&db, series_id, HASH, "[Group] Show [1080p]", &[i32::MAX]).await;
+    let downloading = item(HASH, "Show", 0.5, DownloadItemState::Downloading);
+    let app = sonarr_router_with_series(build_test_app_state(db, client(Some(vec![downloading]))));
+
+    let body = get_json(app, "/api/v3/queue?includeEpisode=true").await;
+    assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
+
+    anibridge::clear_cache_for_tests().await;
+}
+
 #[tokio::test]
 async fn a_pack_is_a_record_per_episode_sharing_one_download_id() {
     let _gate = anibridge::TEST_CACHE_LOCK.lock().await;

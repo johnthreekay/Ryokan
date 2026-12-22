@@ -889,7 +889,9 @@ fn relative_episodes(
         Reading::Either => match searched {
             _ if bound_and_fits => 0,
             Some(ep) if raw.contains(&ep) => 0,
-            Some(ep) if cumulative > 0 && raw.contains(&(ep + cumulative)) => cumulative,
+            Some(ep) if cumulative > 0 && raw.contains(&ep.saturating_add(cumulative)) => {
+                cumulative
+            }
             _ if series.numbers_are_own(parsed, raw.iter().copied()) => 0,
             _ => post_processing::fallback_ep_offset(first, cumulative),
         },
@@ -1828,6 +1830,21 @@ mod tests {
         assert_eq!(
             file_slot_episodes(multi, either.numbering).collect::<Vec<_>>(),
             vec![1, 2]
+        );
+    }
+
+    /// The episode searched for comes from the request's address, so it can
+    /// be any number.
+    #[test]
+    fn an_episode_searched_past_every_count_is_recorded_as_asked() {
+        assert_eq!(
+            grab_episode_list(
+                "[Group] Show - 30 [1080p].mkv",
+                &offset(25),
+                GrabFor::Episode(i32::MAX),
+                false
+            ),
+            vec![i32::MAX]
         );
     }
 
