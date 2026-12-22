@@ -14,7 +14,7 @@ use time::Date;
 use crate::AppState;
 use crate::models::{config, log::LogCategory};
 use crate::services::grab_commit::series_anchors;
-use crate::services::recycle::{self, RecycleEntry, RecycleKind, RestoreOutcome};
+use crate::services::recycle::{self, PurgeReport, RecycleEntry, RecycleKind, RestoreOutcome};
 use crate::services::{logger, media};
 
 #[derive(Template)]
@@ -492,6 +492,38 @@ pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>
     }
 }
 
+async fn log_purged(state: &AppState, message: &str, detail: String, report: &PurgeReport) {
+    match &report.left {
+        None => logger::info(&state.db, LogCategory::Library, message, &detail).await,
+        Some(left) => {
+            logger::warn(
+                &state.db,
+                LogCategory::Library,
+                &format!("{message}, but part of it could not be deleted"),
+                &format!("{detail} left={left}"),
+            )
+            .await
+        }
+    }
+}
+
+/// The answer to a permanent delete. `left` names what could not go: the
+/// page then says so and reads the bin again.
+fn purged(message: String, report: PurgeReport) -> Response {
+    let message = match &report.left {
+        None => message,
+        Some(left) => format!("{message}. Could not delete {left}"),
+    };
+    Json(serde_json::json!({
+        "ok": true,
+        "entries": report.entries,
+        "bytes": report.bytes,
+        "left": report.left,
+        "message": message,
+    }))
+    .into_response()
+}
+
 /// `POST /api/library/recycle/{entry_id}/purge`: permanently delete one
 /// entry ("Delete now").
 #[utoipa::path(
@@ -511,20 +543,21 @@ pub async fn purge_entry(State(state): State<AppState>, Path(entry_id): Path<Str
         Err(r) => return *r,
     };
     match recycle::delete_entry(&bin, &entry_id).await {
-        Ok(bytes) => {
-            logger::info(
-                &state.db,
-                LogCategory::Library,
+        Ok(report) => {
+            log_purged(
+                &state,
                 "Deleted recycle bin entry permanently",
-                &format!("entry={} bytes={}", entry_id, bytes),
+                format!("entry={} bytes={}", entry_id, report.bytes),
+                &report,
             )
             .await;
-            Json(serde_json::json!({
-                "ok": true,
-                "bytes": bytes,
-                "message": format!("Deleted permanently ({})", recycle::human_bytes(bytes)),
-            }))
-            .into_response()
+            purged(
+                format!(
+                    "Deleted permanently ({})",
+                    recycle::human_bytes(report.bytes)
+                ),
+                report,
+            )
         }
         Err(e) => json_err(status_for(&e), &e),
     }
@@ -548,28 +581,30 @@ pub async fn empty(State(state): State<AppState>) -> Response {
     };
     match recycle::empty(&bin).await {
         Ok(report) => {
-            logger::info(
-                &state.db,
-                LogCategory::Library,
+            log_purged(
+                &state,
                 "Emptied recycle bin",
-                &format!(
+                format!(
                     "entries={} bytes={} date_dirs={}",
                     report.entries, report.bytes, report.date_dirs
                 ),
+                &report,
             )
             .await;
-            Json(serde_json::json!({
-                "ok": true,
-                "entries": report.entries,
-                "bytes": report.bytes,
-                "message": format!(
-                    "Recycle bin emptied ({} entr{}, {})",
-                    report.entries,
-                    if report.entries == 1 { "y" } else { "ies" },
-                    recycle::human_bytes(report.bytes)
+            let deleted = format!(
+                "({} entr{}, {})",
+                report.entries,
+                if report.entries == 1 { "y" } else { "ies" },
+                recycle::human_bytes(report.bytes)
+            );
+            match &report.left {
+                None => purged(format!("Recycle bin emptied {deleted}"), report),
+                Some(left) if report.entries == 0 => json_err(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Could not delete {left}"),
                 ),
-            }))
-            .into_response()
+                Some(_) => purged(format!("Deleted permanently {deleted}"), report),
+            }
         }
         Err(e) => json_err(status_for(&e), &e),
     }

@@ -60,6 +60,19 @@ function recycleSetBinTotals(entries, bytes) {
     btn.dataset.binBytes = String(Math.max(0, bytes));
 }
 
+// Part of the bin could not be deleted. What is still listed has to be read
+// again, so the page reloads and the toast is shown on the new one.
+function recycleReloadWithLeft(body) {
+    window.ryokanQueueToast({
+        kind: 'warn',
+        title: 'Not everything could be deleted',
+        body: body.message,
+        category: 'library',
+        sticky: true
+    });
+    window.location.reload();
+}
+
 // Drop a row (and its date section once empty), then recount.
 function recycleRemoveRow(id) {
     var row = document.getElementById('recycle-' + id);
@@ -136,7 +149,9 @@ function recycleDeleteNow(id) {
         recycleSetRowBusy(id, true);
         return recyclePost('/api/library/recycle/' + encodeURIComponent(id) + '/purge')
             .then(function (res) {
-                if (res.body && res.body.ok) {
+                if (res.body && res.body.ok && res.body.left) {
+                    recycleReloadWithLeft(res.body);
+                } else if (res.body && res.body.ok) {
                     recycleToast('success', 'Deleted', res.body.message || 'Deleted permanently');
                     recycleRemoveRow(id);
                 } else {
@@ -177,7 +192,9 @@ function recycleEmpty(btn) {
         if (btn) { btn.disabled = true; recycleSetEmptyLabel(btn, 'Emptying...'); }
         return recyclePost('/api/library/recycle/empty')
             .then(function (res) {
-                if (res.body && res.body.ok) {
+                if (res.body && res.body.ok && res.body.left) {
+                    recycleReloadWithLeft(res.body);
+                } else if (res.body && res.body.ok) {
                     recycleToast('success', 'Recycle bin emptied', res.body.message || '');
                     document.querySelectorAll('#recycle-groups .recycle-group').forEach(function (s) { s.remove(); });
                     recycleSetBinTotals(0, 0);

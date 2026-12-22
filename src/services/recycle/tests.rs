@@ -539,7 +539,8 @@ fn purge_respects_age_and_ignores_non_date_dirs() {
         PurgeReport {
             entries: 3,
             bytes: 16,
-            date_dirs: 2
+            date_dirs: 2,
+            left: None
         }
     );
     assert!(!bin.join("2026-01-01").exists());
@@ -567,10 +568,10 @@ async fn purge_old_with_zero_age_is_a_no_op_and_delete_entry_frees_bytes() {
     assert!(bin.join("2000-01-01").exists());
 
     assert_eq!(summary(bin_s).await.unwrap(), (2, 14));
-    assert_eq!(delete_entry(bin_s, "aaaaaaaa").await.unwrap(), 10);
+    assert_eq!(delete_entry(bin_s, "aaaaaaaa").await.unwrap().bytes, 10);
     assert!(!bin.join("2000-01-01").join("aaaaaaaa").exists());
     assert!(bin.join("2000-01-01").join("bbbbbbbb").exists());
-    assert_eq!(delete_entry(bin_s, "bbbbbbbb").await.unwrap(), 4);
+    assert_eq!(delete_entry(bin_s, "bbbbbbbb").await.unwrap().bytes, 4);
     assert!(!bin.join("2000-01-01").exists(), "empty date bucket tidied");
     assert!(delete_entry(bin_s, "aaaaaaaa").await.is_err());
 
@@ -1195,6 +1196,92 @@ async fn a_permanent_delete_that_stops_half_way_says_so() {
         delete().await.is_err(),
         "nothing more could go, so nothing did"
     );
+}
+
+/// A recycled series folder with a folder in it that another user made.
+/// Returns the folder that can't be emptied.
+fn seed_stuck_entry(bin: &Path, date: &str, id: &str) -> PathBuf {
+    seed_entry(bin, date, id, 1000);
+    let tiles = bin
+        .join(date)
+        .join(id)
+        .join("Show")
+        .join("Show - S01E01.trickplay");
+    write(&tiles.join("0.jpg"), b"tile");
+    tiles
+}
+
+#[tokio::test]
+async fn an_entry_that_cannot_be_deleted_does_not_stop_the_purge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path();
+    let bin_s = bin.to_str().unwrap();
+    let today = time::macros::date!(2026 - 12 - 21);
+    let dates = [
+        ("2026-11-01", "aaaaaaaa"),
+        ("2026-11-02", "bbbbbbbb"),
+        ("2026-11-03", "cccccccc"),
+        ("2026-11-04", "dddddddd"),
+        ("2026-11-05", "eeeeeeee"),
+    ];
+    for (date, id) in dates {
+        seed_entry(bin, date, id, 1000);
+    }
+    seed_entry(bin, "2026-11-03", "ffffffff", 1000);
+    let tiles = seed_stuck_entry(bin, "2026-11-03", "cccccccc");
+    let Some(_locked) = LockedFolders::new(&[&tiles]) else {
+        return;
+    };
+
+    let report = purge_blocking(bin, today, Some(7)).unwrap();
+
+    let mut left: Vec<String> = fs::read_dir(bin)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["2026-11-03"]);
+    assert!(!bin.join("2026-11-03/ffffffff").exists());
+    assert!(!bin.join("2026-11-03/cccccccc/x.mkv").exists());
+    assert_eq!(report.entries, 6);
+    assert_eq!(report.date_dirs, 4);
+    let stayed = report.left.expect("the report says what stayed");
+    assert!(stayed.contains("S01E01.trickplay/0.jpg"), "{stayed}");
+    // What is left can't be restored, so the page doesn't offer it.
+    assert!(list_entries(bin_s).await.unwrap().is_empty());
+
+    // The next hour finds only that, frees nothing and says so again.
+    let again = purge_blocking(bin, today, Some(7)).unwrap();
+    assert_eq!((again.entries, again.bytes, again.date_dirs), (0, 0, 0));
+    assert_eq!(again.left, Some(stayed));
+}
+
+#[tokio::test]
+async fn an_entry_nothing_can_be_deleted_from_stays_listed_and_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path();
+    let bin_s = bin.to_str().unwrap();
+    let tiles = seed_stuck_entry(bin, "2026-11-03", "cccccccc");
+    let entry = bin.join("2026-11-03/cccccccc");
+    fs::remove_file(entry.join("x.mkv")).unwrap();
+    let Some(_locked) = LockedFolders::new(&[&tiles]) else {
+        return;
+    };
+
+    let refused = delete_entry(bin_s, "cccccccc").await.unwrap_err();
+    assert!(refused.contains("S01E01.trickplay/0.jpg"), "{refused}");
+    assert!(empty(bin_s).await.unwrap().left.is_some());
+    assert_eq!(list_entries(bin_s).await.unwrap().len(), 1);
+    assert!(tiles.join("0.jpg").is_file());
+
+    // Beside a file that can go, "Delete now" deletes what it can.
+    write(&entry.join("x.mkv"), b"video");
+    let report = delete_entry(bin_s, "cccccccc").await.unwrap();
+    assert_eq!(report.entries, 1);
+    assert!(report.left.is_some());
+    assert!(!entry.join("x.mkv").exists());
+    assert!(list_entries(bin_s).await.unwrap().is_empty());
 }
 
 /// Two volume lines of one disk in Docker are two bind mounts. The test

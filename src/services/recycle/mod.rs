@@ -154,11 +154,14 @@ pub struct RecycleEntry {
     pub manifest: RecycleManifest,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PurgeReport {
     pub entries: u64,
     pub bytes: u64,
     pub date_dirs: u64,
+    /// What could not be deleted, such as a folder in a recycled series that
+    /// another user made. Everything else was.
+    pub left: Option<String>,
 }
 
 /// Move `path` into the recycle bin, or delete it when the bin is off.
@@ -901,20 +904,25 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
     })
 }
 
-/// Permanently delete one entry ("Delete now"). Returns bytes freed.
-pub async fn delete_entry(bin_path: &str, entry_id: &str) -> Result<u64, String> {
+/// Permanently delete one entry ("Delete now"). An error means it is still
+/// whole.
+pub async fn delete_entry(bin_path: &str, entry_id: &str) -> Result<PurgeReport, String> {
     let Some(entry) = find_entry(bin_path, entry_id).await? else {
         return Err("recycle entry not found".to_string());
     };
     invalidate_entry_count();
     tokio::task::spawn_blocking(move || {
-        let bytes = entry.manifest.size_bytes;
-        fs::remove_dir_all(&entry.dir)
-            .map_err(|e| format!("remove {}: {e}", entry.dir.display()))?;
+        let mut report = PurgeReport::default();
+        let mut removal = helpers::Removal::default();
+        purge_entry(&entry.dir, &mut report, &mut removal);
         if let Some(date_dir) = entry.dir.parent() {
             helpers::remove_dir_if_empty(date_dir);
         }
-        Ok(bytes)
+        report.left = removal.what_stayed();
+        match report.left {
+            Some(left) if report.entries == 0 => Err(format!("Could not delete {left}")),
+            _ => Ok(report),
+        }
     })
     .await
     .map_err(|e| format!("delete task panicked: {e}"))?
@@ -947,8 +955,46 @@ pub async fn empty(bin_path: &str) -> Result<PurgeReport, String> {
         .map_err(|e| format!("empty task panicked: {e}"))?
 }
 
+/// Delete one entry's folder, past what can't be deleted. The manifest goes
+/// last, and only once some of the rest did: an entry that is listed can
+/// still be restored whole.
+fn purge_entry(dir: &Path, report: &mut PurgeReport, removal: &mut helpers::Removal) {
+    let is_folder = fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+    let children = match fs::read_dir(dir) {
+        Ok(children) if is_folder => children,
+        // Not to be read, or a link, which only goes itself.
+        _ => {
+            removal.remove(dir, None);
+            return;
+        }
+    };
+    let manifest = dir.join(MANIFEST_FILE);
+    let size = read_manifest(dir)
+        .map(|m| m.size_bytes)
+        .unwrap_or_else(|_| helpers::path_size(dir));
+    let before = removal.removed;
+    let mut emptied = true;
+    for child in children.flatten() {
+        if child.path() != manifest {
+            emptied &= removal.remove(&child.path(), None);
+        }
+    }
+    if !emptied && removal.removed == before {
+        return;
+    }
+    let _ = fs::remove_file(&manifest);
+    let left = if emptied && removal.remove(dir, None) {
+        0
+    } else {
+        helpers::path_size(dir)
+    };
+    report.entries += 1;
+    report.bytes += size.saturating_sub(left);
+}
+
 /// `age_days = None` purges every date bucket; `Some(n)` only those whose
-/// date is more than `n` days before `today`.
+/// date is more than `n` days before `today`. What can't be deleted stays
+/// and stops nothing else, or the bin would never shrink again.
 fn purge_blocking(bin: &Path, today: Date, age_days: Option<i64>) -> Result<PurgeReport, String> {
     let date_dirs = match fs::read_dir(bin) {
         Ok(rd) => rd,
@@ -956,6 +1002,7 @@ fn purge_blocking(bin: &Path, today: Date, age_days: Option<i64>) -> Result<Purg
         Err(e) => return Err(format!("read {}: {e}", bin.display())),
     };
     let mut report = PurgeReport::default();
+    let mut removal = helpers::Removal::default();
     for date_entry in date_dirs.flatten() {
         let name = date_entry.file_name().to_string_lossy().into_owned();
         let Some(date) = parse_date_dir(&name) else {
@@ -970,21 +1017,21 @@ fn purge_blocking(bin: &Path, today: Date, age_days: Option<i64>) -> Result<Purg
             continue;
         }
         let dir = date_entry.path();
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let id = e.file_name().to_string_lossy().into_owned();
-                if !is_valid_entry_id(&id) {
-                    continue;
-                }
-                report.entries += 1;
-                report.bytes += read_manifest(&e.path())
-                    .map(|m| m.size_bytes)
-                    .unwrap_or_else(|_| helpers::path_size(&e.path()));
+        let Ok(entries) = fs::read_dir(&dir) else {
+            removal.remove(&dir, None);
+            continue;
+        };
+        for e in entries.flatten() {
+            if is_valid_entry_id(&e.file_name().to_string_lossy()) {
+                purge_entry(&e.path(), &mut report, &mut removal);
+            } else {
+                removal.remove(&e.path(), None);
             }
         }
-        fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))?;
-        report.date_dirs += 1;
+        // Not empty when an entry could not all go, which is noted.
+        report.date_dirs += u64::from(fs::remove_dir(&dir).is_ok());
     }
+    report.left = removal.what_stayed();
     Ok(report)
 }
 

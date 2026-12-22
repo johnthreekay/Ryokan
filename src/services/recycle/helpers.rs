@@ -135,30 +135,38 @@ pub(super) fn place(src: &Path, dst: &Path, force_copy: bool) -> io::Result<Plac
 /// may the copy be dropped: after a partial removal it is the only one.
 pub(super) fn remove_copied(src: &Path, copy: &Path) -> Result<Option<String>, String> {
     let mut removal = Removal::default();
-    removal.remove(src, copy);
-    let Some(mut left) = removal.first_left else {
-        return Ok(None);
-    };
-    if removal.left > 1 {
-        left.push_str(&format!(", and {} more", removal.left - 1));
-    }
-    if removal.removed == 0 {
-        Err(left)
-    } else {
-        Ok(Some(left))
-    }
+    removal.remove(src, Some(copy));
+    removal.outcome()
 }
 
+/// A removal that goes on past what it can't remove.
 #[derive(Default)]
-struct Removal {
-    removed: usize,
+pub(super) struct Removal {
+    pub(super) removed: usize,
     left: usize,
     first_left: Option<String>,
 }
 
 impl Removal {
-    /// `true` when nothing is at `path` any more.
-    fn remove(&mut self, path: &Path, copy: &Path) -> bool {
+    /// What stayed: the first of it with the reason, and how much more.
+    pub(super) fn what_stayed(&self) -> Option<String> {
+        let first = self.first_left.as_ref()?;
+        Some(match self.left {
+            1 => first.clone(),
+            n => format!("{first}, and {} more", n - 1),
+        })
+    }
+
+    fn outcome(self) -> Result<Option<String>, String> {
+        match self.what_stayed() {
+            Some(left) if self.removed == 0 => Err(left),
+            stayed => Ok(stayed),
+        }
+    }
+
+    /// `true` when nothing is at `path` any more. With a `copy`, a file it
+    /// doesn't hold in full stays.
+    pub(super) fn remove(&mut self, path: &Path, copy: Option<&Path>) -> bool {
         match self.try_remove(path, copy) {
             Ok(gone) => {
                 self.removed += usize::from(gone);
@@ -178,14 +186,15 @@ impl Removal {
     }
 
     /// `Ok(false)` for a folder that something inside keeps.
-    fn try_remove(&mut self, path: &Path, copy: &Path) -> io::Result<bool> {
+    fn try_remove(&mut self, path: &Path, copy: Option<&Path>) -> io::Result<bool> {
         let ty = fs::symlink_metadata(path)?.file_type();
         if ty.is_dir() {
             let entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
             let mut emptied = true;
             for entry in entries {
                 let name = entry.file_name();
-                emptied &= self.remove(&path.join(&name), &copy.join(&name));
+                let copy = copy.map(|copy| copy.join(&name));
+                emptied &= self.remove(&path.join(&name), copy.as_deref());
             }
             if emptied {
                 fs::remove_dir(path)?;
@@ -193,7 +202,7 @@ impl Removal {
             return Ok(emptied);
         }
         // Another program can write into the folder while it is copied.
-        if ty.is_file() && verify_size(path, copy).is_err() {
+        if ty.is_file() && copy.is_some_and(|copy| verify_size(path, copy).is_err()) {
             return Err(io::Error::other("changed after it was copied"));
         }
         fs::remove_file(path)?;
