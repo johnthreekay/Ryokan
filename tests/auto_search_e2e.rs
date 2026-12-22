@@ -6990,3 +6990,162 @@ async fn a_release_noted_as_another_entry_is_not_linked_to_the_first() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+// ─── A match on less than the series' own title ───────────────────
+
+/// Code Geass's first season with `on_disk` in its folder and AniList
+/// relating the first of its five Akito the Exiled films as `relation`.
+async fn code_geass_beside_akito(
+    relation: &str,
+    on_disk: &[(i32, &str)],
+) -> (AppState, i64, tempfile::TempDir) {
+    let title = "Code Geass: Hangyaku no Lelouch";
+    let (state, series_id, _client, root) =
+        series_on_disk(1575, title, on_disk, default_config()).await;
+    let mut season = detail_for(1575, title);
+    season.title_english = "Code Geass: Lelouch of the Rebellion".into();
+    season.title_native = "コードギアス 反逆のルルーシュ".into();
+    season.episodes = Some(25);
+    season.season_year = Some(2006);
+    season.end_year = Some(2007);
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 1575, None, &season)
+        .await
+        .unwrap();
+    let mut akito = detail_for(
+        8888,
+        "Code Geass: Boukoku no Akito 1 - Yokuryuu wa Maiorita",
+    );
+    akito.title_english = "Code Geass: Akito the Exiled - The Wyvern Arrives".into();
+    akito.title_native = "コードギアス 亡国のアキト 第1章 翼竜は舞い降りた".into();
+    akito.format = "MOVIE".into();
+    akito.episodes = Some(1);
+    akito.season_year = Some(2012);
+    akito.end_year = Some(2012);
+    seed_relatives_in_caches(&state.db, &season, &[(&akito, relation)]).await;
+    (state, series_id, root)
+}
+
+async fn search_episode(
+    state: &AppState,
+    series_id: i64,
+    episode: i32,
+) -> ryokan::services::auto_search::AutoSearchReport {
+    let axum::response::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, episode)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    report
+}
+
+/// Nyaa holds almost no single episode of the first season under its own
+/// titles, so the search falls back to "Code Geass", which names the
+/// films as well.
+#[tokio::test]
+async fn a_spin_off_named_after_the_franchises_name_is_not_the_first_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        (
+            "[Kogami] Code Geass - Akito the Exiled - 05 [BD][720p][MULTI : VOSTFR / VF / English Sub][10bits]",
+            0x8201,
+        ),
+        (
+            "[NOTSUBSXRAWS] Code Geass - Boukoku no Akito - 05 [720p].mkv",
+            0x8202,
+        ),
+        (
+            "[LNS] Code Geass - Boukoku no Akito (Akito the Exiled) - 01 [BD 1080p]",
+            0x8203,
+        ),
+    ])
+    .await;
+
+    // Episode 5 is missing, episode 1 a DVD rip a better copy may replace.
+    // `OTHER` is how AniList relates the two, which keeps the films out of
+    // the franchise `identify` reads. With them in it (`SIDE_STORY`),
+    // `identify` refuses the release itself.
+    let (inexact, rival) = (
+        "none named the series exactly",
+        "fit another entry of it better",
+    );
+    for (relation, episode, reason) in [
+        ("OTHER", 5, inexact),
+        ("OTHER", 1, inexact),
+        ("SIDE_STORY", 5, rival),
+    ] {
+        let (state, series_id, _root) =
+            code_geass_beside_akito(relation, &[(1, "[DVD 480p]")]).await;
+        let report = search_episode(&state, series_id, episode).await;
+        assert!(
+            report.grabbed.is_empty(),
+            "{relation}, episode {episode}: {report:?}"
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.contains(reason) && s.contains("Akito")),
+            "{relation}, episode {episode}: {report:?}"
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// The franchise's name is still the first season's short name, and a
+/// subtitle of the series' own may follow it.
+#[tokio::test]
+async fn a_short_name_still_finds_the_series() {
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = nyaa_listing(&[(r"[\ɐ\] Code Geass - 01 [720p].mkv", 0x8211)]).await;
+    let (state, series_id, _root) = code_geass_beside_akito("OTHER", &[]).await;
+    let report = search_episode(&state, series_id, 1).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    drop(nyaa);
+
+    // AniList spells it "Fatalité", so no primary title is in the release's.
+    let _nyaa = nyaa_listing(&[(
+        "[AE] Seisen Cerberus - Ryuukoku no Fatalite - 01 [720p].mp4",
+        0x8212,
+    )])
+    .await;
+    let title = "Seisen Cerberus: Ryuukoku no Fatalité";
+    let (state, series_id, _client, _root) =
+        series_on_disk(21608, title, &[], default_config()).await;
+    let report = search_episode(&state, series_id, 1).await;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    unset_nyaa_base();
+}
+
+/// The franchise pass matches an earlier entry's name and the absolute
+/// number, which a later entry's own numbering reaches too: `Ryushu no
+/// Youjo - 24` is the fourth season's, not the second's tenth.
+#[tokio::test]
+async fn an_absolute_number_after_another_entrys_subtitle_is_not_the_sequels() {
+    let _gate = ENV_LOCK.lock().await;
+    let first = "Honzuki no Gekokujou: Shisho ni Naru Tame ni wa Shudan wo Erandeiraremasen";
+    let _nyaa = nyaa_listing(&[(
+        "[Erai-raws] Honzuki no Gekokujou: Shisho ni Naru Tame ni wa Shudan wo Erandeiraremasen - Ryushu no Youjo - 24 [1080p CR WEB-DL AVC AAC][MultiSub]",
+        0x8221,
+    )])
+    .await;
+    let title = format!("{first} 2nd Season");
+    let (state, series_id, _client, _root) =
+        series_on_disk(113693, &title, &[], default_config()).await;
+    sqlx::query("UPDATE series SET cumulative_prior_episodes = 14 WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let mut season_1 = detail_for(108268, first);
+    season_1.episodes = Some(14);
+    season_1.season_year = Some(2019);
+    let mut season_2 = detail_for(113693, &title);
+    season_2.season_year = Some(2020);
+    seed_relatives_in_caches(&state.db, &season_2, &[(&season_1, "PREQUEL")]).await;
+
+    let report = search_episode(&state, series_id, 10).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    unset_nyaa_base();
+}

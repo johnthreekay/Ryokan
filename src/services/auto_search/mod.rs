@@ -1055,6 +1055,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
         require_verbatim,
         fuzzy_rejected: &fuzzy_rejected,
         aliases: &aliases,
+        own_aliases: &aliases,
         indexer_categories: &indexer_categories,
         gate: &gate,
         preferred_groups: &preferred_groups,
@@ -1391,6 +1392,7 @@ async fn collect_scored_for_target(
         require_verbatim,
         fuzzy_rejected: &fuzzy_rejected,
         aliases: &aliases,
+        own_aliases: &aliases,
         indexer_categories: &indexer_categories,
         gate: &gate,
         preferred_groups: &preferred_groups,
@@ -1721,10 +1723,20 @@ impl AutoQueryCtx<'_> {
                 (alias_match, identity)
             }
         };
+        // Matched by a looser name than the series' own titles, a release
+        // whose name goes on without the series' words is another show's.
+        let names_something_else = || {
+            !self.own_aliases.contains(&alias_match.alias)
+                && aliases::tail_names_something_else(
+                    &result.title,
+                    &[self.own_aliases, self.aliases].concat(),
+                )
+        };
         if self.require_verbatim
             && (alias_match.kind == MatchKind::Fuzzy
                 || alias_match.kind == MatchKind::Verbatim
-                    && aliases::names_more_than_the_series(&result.title, self.aliases))
+                    && (aliases::names_more_than_the_series(&result.title, self.aliases)
+                        || names_something_else()))
         {
             self.fuzzy_rejected
                 .lock()
@@ -1810,6 +1822,10 @@ struct AutoQueryCtx<'a> {
     require_verbatim: bool,
     fuzzy_rejected: &'a std::sync::Mutex<GateDiagnostics>,
     aliases: &'a [String],
+    /// The series' own titles (its alternate titles and season variants
+    /// included) in every pass. The fallback passes match by looser names
+    /// too (`aliases`).
+    own_aliases: &'a [String],
     /// Torznab / newznab categories to ask indexers for (see
     /// `indexers::search_categories`).
     indexer_categories: &'a [i32],
@@ -5070,6 +5086,7 @@ mod one_episode_entry_tests {
                 require_verbatim: automatic,
                 fuzzy_rejected: &diag,
                 aliases: &self.aliases,
+                own_aliases: &self.aliases,
                 indexer_categories: &[],
                 gate: &self.gate,
                 preferred_groups: &[],

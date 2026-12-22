@@ -1156,6 +1156,36 @@ fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     name_ends_in_a_letter || !leftover(claimed).is_empty()
 }
 
+/// Whether the release's show name runs on after a ` - ` to words of which
+/// none is in `names`: `Code Geass - Akito the Exiled` for the first season,
+/// `Mobile Suit Gundam - The Witch from Mercury` for any other Gundam.
+///
+/// [`names_more_than_the_series`] reads such a tail as an episode title,
+/// which holds only when the words before it are the series' own title. For a
+/// match on a looser name (a synonym, a segment of a title, the franchise's
+/// name) the tail names a spin-off or another entry, and `identify` can't be
+/// relied on to say so: the relations often lack a spin-off, and a film
+/// numbered as an episode fits no one-episode entry. A tail with a word of
+/// the series is its own subtitle (`Seisen Cerberus - Ryuukoku no Fatalite`).
+pub(super) fn tail_names_something_else(title: &str, names: &[String]) -> bool {
+    let Some(claimed) = crate::services::library_link::extract_anime_title(title) else {
+        return false;
+    };
+    // Each side of a title written twice has a tail of its own.
+    let tail: HashSet<String> = claimed
+        .split(" / ")
+        .flat_map(|side| side.split(" - ").skip(1))
+        .flat_map(|segment| {
+            crate::services::misgrab::verdict::content_tokens(&normalize_title(segment))
+        })
+        .collect();
+    !tail.is_empty()
+        && !names
+            .iter()
+            .flat_map(|name| name_words(name))
+            .any(|word| tail.contains(&word))
+}
+
 /// Words that mark a season, part or arc after a series title: what tells a
 /// sequel's subtitle from an episode title in `Title - X - 05`.
 pub(crate) fn is_season_marker_token(token: &str) -> bool {
@@ -1544,6 +1574,50 @@ mod tests {
             "[Group] Kimetsu no Yaiba: Yuukaku-hen - 05 [1080p].mkv",
             &kny
         ));
+    }
+
+    #[test]
+    fn a_tail_with_none_of_the_series_words_names_something_else() {
+        let geass = vec![
+            "Code Geass: Hangyaku no Lelouch".to_string(),
+            "Code Geass: Lelouch of the Rebellion".to_string(),
+            "Code Geass".to_string(),
+        ];
+        for title in [
+            "[Kogami] Code Geass - Akito the Exiled - 05 [BD][720p][MULTI : VOSTFR / VF / English Sub][10bits]",
+            "[NOTSUBSXRAWS] Code Geass - Boukoku no Akito - 05 [720p].mkv",
+            "[LNS] Code Geass - Boukoku no Akito (Akito the Exiled) - 01 [BD 1080p]",
+            // The other side's "Code Geass" is no word of a tail.
+            "[Group] Code Geass - Akito the Exiled / Code Geass - Boukoku no Akito - 05 [1080p]",
+        ] {
+            assert!(tail_names_something_else(title, &geass), "{title}");
+            assert!(!names_more_than_the_series(title, &geass), "{title}");
+        }
+        for title in [
+            r"[\ɐ\] Code Geass - 01 [720p].mkv",
+            "[Beatrice-Raws] Code Geass - Hangyaku no Lelouch [BDRip 1920x1080 HEVC FLAC]",
+            // An episode title after the number is not in the name.
+            "[Group] Code Geass - 05 - The Princess and the Witch [1080p].mkv",
+        ] {
+            assert!(!tail_names_something_else(title, &geass), "{title}");
+        }
+        // One word of the series is enough: the spelling, a translation or
+        // release noise may differ.
+        for (title, name) in [
+            (
+                "[AE] Seisen Cerberus - Ryuukoku no Fatalite - 01 [720p].mp4",
+                "Seisen Cerberus: Ryuukoku no Fatalité",
+            ),
+            (
+                "[New Wave] The King Of Fighters - Destiny 16 FULLHD PT-BR",
+                "THE KING OF FIGHTERS: DESTINY",
+            ),
+        ] {
+            assert!(
+                !tail_names_something_else(title, &[name.to_string()]),
+                "{title}"
+            );
+        }
     }
 
     // `split_title_segments`' two-token minimum, on abstract inputs.
