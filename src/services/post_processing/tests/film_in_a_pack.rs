@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::models::{episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::RelatedEntry;
 use crate::services::download_client::DownloadClient;
+use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{
@@ -1586,5 +1587,387 @@ async fn a_film_numbered_as_a_special_goes_to_its_own_entry() {
         assert!(landed[0].contains("S01E01"), "{hash}: {landed:?}");
         assert_eq!(names_in(&fx, SHOW.1).len(), 1, "{hash}");
         assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+    }
+}
+
+const IRREGULAR_PACK: &str = "[BlackRabbit] The Irregular at Magic High School (2014) - S00 \
+                              [Bluray-1080p][Opus 5.1][AV1]";
+const IRREGULAR_FILM_FILE: &str = "The Irregular at Magic High School (2014) - S00E08 - The Girl \
+                                   Who Summons The Stars [Bluray-1080p][Opus 5.1][AV1]\
+                                   -BlackRabbit.mkv";
+const IRREGULAR_ARC_FILE: &str = "The Irregular at Magic High School (2014) - S00E09 - The \
+                                  Irregular at Magic High School Reminiscence Arc \
+                                  [Bluray-1080p][Opus 2.0][Dual Audio][AV1]-BlackRabbit.mkv";
+const IRREGULAR_FILM: (&str, &str) = (
+    "Mahouka Koukou no Rettousei: Hoshi wo Yobu Shoujo",
+    "The Irregular at Magic High School The Movie: The Girl Who Summons the Stars",
+);
+const IRREGULAR_FILM_DIR: &str =
+    "The Irregular at Magic High School The Movie The Girl Who Summons the Stars";
+
+/// A grab for the Irregular at Magic High School film. With `arc`, the
+/// film's entry lists the Reminiscence Arc as a relation.
+async fn irregular_film_grab(
+    hash: &str,
+    title: &str,
+    episodes: &[i32],
+    is_batch: bool,
+    files: &[&str],
+    arc: bool,
+) -> ImportFixture {
+    let fx = seed_import_fixture(hash, title, episodes, is_batch, files).await;
+    let mut relations = vec![relation(
+        20458,
+        "Mahouka Koukou no Rettousei",
+        "The Irregular at Magic High School",
+        "TV",
+        "PREQUEL",
+    )];
+    relations[0].episodes = Some(26);
+    if arc {
+        relations.push(relation(
+            130389,
+            "Mahouka Koukou no Rettousei: Tsuioku-hen",
+            "The Irregular at Magic High School: Reminiscence Arc",
+            "SPECIAL",
+            "SIDE_STORY",
+        ));
+    }
+    become_entry(
+        &fx,
+        fx.series_id,
+        21684,
+        IRREGULAR_FILM,
+        "MOVIE",
+        1,
+        2017,
+        relations,
+    )
+    .await;
+    write_sources(&fx, files);
+    fx
+}
+
+async fn grab_list(fx: &ImportFixture) -> Vec<i32> {
+    let list: String =
+        sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
+            .bind(fx.grab_id)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    serde_json::from_str(&list).unwrap()
+}
+
+/// BlackRabbit's pack (AnimeTosho 693217) grabbed for the film. TVDB has it
+/// at 8 among the show's specials, and the film has one episode. The other
+/// file is the Reminiscence Arc's, whether or not that entry is known.
+#[tokio::test]
+async fn a_film_grabbed_for_itself_is_its_episode_1_under_tvdbs_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [IRREGULAR_FILM_FILE, IRREGULAR_ARC_FILE];
+    for (hash, arc) in [("irregulararc", true), ("irregularonly", false)] {
+        let fx = irregular_film_grab(hash, IRREGULAR_PACK, &[1], true, &files, arc).await;
+
+        import(&fx, hash, &files).await;
+
+        assert_eq!(videos_in(&fx, IRREGULAR_FILM_DIR), [IRREGULAR_FILM_FILE]);
+        let landed = names_in(&fx, IRREGULAR_FILM_DIR);
+        assert!(landed[0].contains("S01E01"), "{hash}: {landed:?}");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+        assert_eq!(grab_list(&fx).await, [1], "{hash}");
+        let other = series::get_by_anilist_id(&fx.db, 130389).await.unwrap();
+        assert_eq!(other.is_some(), arc);
+        if let Some(other) = other {
+            assert_eq!(videos_in(&fx, &other.folder_name), [IRREGULAR_ARC_FILE]);
+        }
+        // Nobody's file stays in the download, and the download with it.
+        let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+        let expected = if arc { "hardlink" } else { "partial" };
+        assert_eq!(mode.as_deref(), Some(expected), "{hash}");
+    }
+}
+
+/// The film's file alone, for a grab that lists TVDB's number (its title's)
+/// or the film's one episode (a click on it).
+#[tokio::test]
+async fn a_lone_special_grabbed_for_a_film_is_the_film() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let bare = "The Irregular at Magic High School (2014) - S00E08 [1080p].mkv";
+    for (hash, file, list, is_batch) in [
+        ("irregulareight", IRREGULAR_FILM_FILE, &[8][..], false),
+        ("irregularone", IRREGULAR_FILM_FILE, &[1], false),
+        ("irregularbatch", IRREGULAR_FILM_FILE, &[1], true),
+        ("irregularbare", bare, &[1], false),
+    ] {
+        let title = file.trim_end_matches(".mkv");
+        let fx = irregular_film_grab(hash, title, list, is_batch, &[file], true).await;
+
+        import(&fx, hash, &[file]).await;
+
+        let landed = names_in(&fx, IRREGULAR_FILM_DIR);
+        assert_eq!(landed.len(), 1, "{hash}: {landed:?}");
+        assert!(landed[0].contains("S01E01"), "{hash}: {landed:?}");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+    }
+}
+
+/// A lone special that says it is another entry's does not take the place of
+/// the film on disk. Nor does another show's, a misgrab.
+#[tokio::test]
+async fn a_lone_special_of_another_name_does_not_replace_the_film() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let stranger = "Other Show - S00E03 [1080p].mkv";
+    for (hash, file, title, list) in [
+        ("arcnine", IRREGULAR_ARC_FILE, IRREGULAR_PACK, &[9][..]),
+        ("arcone", IRREGULAR_ARC_FILE, IRREGULAR_PACK, &[1]),
+        ("filmstranger", stranger, IRREGULAR_FILM.1, &[1]),
+    ] {
+        let fx = irregular_film_grab(hash, title, list, false, &[file], true).await;
+        let old = format!("{IRREGULAR_FILM_DIR} - S01E01.mkv");
+        write_library_file(&fx, IRREGULAR_FILM_DIR, &old);
+
+        import(&fx, hash, &[file]).await;
+
+        assert!(
+            videos_in(&fx, IRREGULAR_FILM_DIR).contains(&OLD_BODY.to_string()),
+            "{hash}"
+        );
+    }
+}
+
+/// MoodiSubs' pack (AnimeTosho 685194): the three episodes of Lord of
+/// Mysteries Specials are TVDB's `S00E18` to `E20`. With a gap in the run
+/// nothing says which episode a file is, and it keeps its number.
+#[tokio::test]
+async fn an_entrys_run_of_specials_is_its_own_episodes() {
+    const PACK: &str = "[MoodiSubs] Lord of Mysteries S00E18-E20 [CR WEB-DL 1440p H.264 E-AC-3] \
+                        [Multi-Subs]";
+    const SPECIALS: (&str, &str) = ("Guimi Zhi Zhu Specials", "Lord of Mysteries Specials");
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, numbers, expected) in [
+        ("mysteries", [18, 19, 20], [1, 2, 3]),
+        ("mysteriesgap", [18, 19, 21], [18, 19, 21]),
+    ] {
+        let titles = [
+            "City of Silver",
+            "The Marked Hunt (1)",
+            "The Marked Hunt (2)",
+        ];
+        let files: Vec<String> = numbers
+            .iter()
+            .zip(titles)
+            .map(|(n, title)| {
+                format!(
+                    "[MoodiSubs] Lord of Mysteries - S00E{n} - {title} \
+                     (CR WEB-DL 1440p H.264 E-AC-3).mkv"
+                )
+            })
+            .collect();
+        let files = names(&files);
+        let fx = seed_import_fixture(hash, PACK, &[1, 2, 3], true, &files).await;
+        let mut show = relation(
+            137667,
+            "Guimi Zhi Zhu: Xiaochou Pian",
+            "Lord of Mysteries",
+            "ONA",
+            "PARENT",
+        );
+        show.episodes = Some(13);
+        become_entry(
+            &fx,
+            fx.series_id,
+            199448,
+            SPECIALS,
+            "ONA",
+            3,
+            2025,
+            vec![show],
+        )
+        .await;
+        write_sources(&fx, &files);
+
+        import(&fx, hash, &files).await;
+
+        let landed = names_in(&fx, SPECIALS.1);
+        assert_eq!(landed.len(), 3, "{hash}: {landed:?}");
+        for (name, n) in landed.iter().zip(expected) {
+            assert!(name.contains(&format!("S01E{n:02}")), "{hash}: {landed:?}");
+        }
+    }
+}
+
+/// Places entries in season 0 of the show `tvdb_id`, each as its AniList id
+/// and its numbers there.
+async fn specials_on_tvdb(
+    tvdb_id: i64,
+    entries: &[(i64, std::ops::RangeInclusive<i32>)],
+) -> tokio::sync::MutexGuard<'static, ()> {
+    let held = placed_on_tvdb(&[]).await;
+    let spans: Vec<_> = entries
+        .iter()
+        .map(|(id, at)| (tvdb_id, 0, *at.start(), *at.end(), *id, 1))
+        .collect();
+    crate::services::anibridge::add_tvdb_episode_spans_for_tests(&spans).await;
+    held
+}
+
+/// Records on the grab the episodes a dispatch would.
+async fn record_list(fx: &ImportFixture, title: &str, target: GrabFor, is_batch: bool) -> Vec<i32> {
+    let series = GrabSeries::load(&fx.db, fx.series_id).await;
+    let list = grab_episode_list(title, &series, target, is_batch);
+    sqlx::query("UPDATE grabbed_torrents SET episode_numbers = ? WHERE id = ?")
+        .bind(serde_json::to_string(&list).unwrap())
+        .bind(fx.grab_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    list
+}
+
+/// A worse file of the film in the library, from a download that seeds.
+async fn film_on_disk(fx: &ImportFixture, dir: &str) {
+    let title = "[Old] Show Title Movie (DVD 480p)";
+    seed_imported_grab(fx, "olddownload", title, &[1], "hardlink").await;
+    write_library_file(fx, dir, &format!("{dir} - S01E01.mkv"));
+    let was = crate::services::source::classify_release_sync(title, None);
+    episode_tags::record_grab(&fx.db, fx.series_id, 1, &was, title, "Old", 13, false)
+        .await
+        .unwrap();
+    episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+}
+
+/// A&C's second film (AnimeTosho 628783), taken for the first. Its name says
+/// nothing of which it is, and TVDB has the first at `S00E02`. The second is
+/// filed under its number and the first is left alone, whichever way the
+/// release was picked. The first film's own release is the first film.
+#[tokio::test]
+async fn another_film_of_the_show_is_not_the_one_grabbed() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _placed = specials_on_tvdb(81797, &[(459, 2..=2), (460, 4..=4), (461, 6..=6)]).await;
+    let first = "[A&C] One Piece - S00E02 - Movie 01 (BD 1080p HEVC) [Multi-Subs] [v2]";
+    let second = "[A&C] One Piece - S00E04 - Movie 02 (BD 1080p HEVC) [Multi-Subs] [v2]";
+    let dir = "ONE PIECE The Movie";
+    for (hash, title, target, on_disk, episode) in [
+        ("secondfilm", second, GrabFor::Single, false, 4),
+        ("secondfilmclicked", second, GrabFor::Episode(1), false, 4),
+        ("secondfilmbeside", second, GrabFor::Single, true, 4),
+        ("secondfilmpicked", second, GrabFor::Episode(1), true, 4),
+        ("firstfilm", first, GrabFor::Single, false, 1),
+        ("firstfilmclicked", first, GrabFor::Episode(1), false, 1),
+    ] {
+        let file = format!("{title}.mkv");
+        let fx = seed_import_fixture(hash, title, &[1], false, &[&file]).await;
+        let mut show = relation(21, "ONE PIECE", "ONE PIECE", "TV", "PARENT");
+        show.episodes = None;
+        let sequel = relation(
+            460,
+            "ONE PIECE: Nejimaki-jima no Bouken",
+            "One Piece: Clockwork Island Adventure",
+            "MOVIE",
+            "SEQUEL",
+        );
+        let names = ("ONE PIECE (Movie)", "ONE PIECE: The Movie");
+        let relations = vec![show, sequel];
+        become_entry(&fx, fx.series_id, 459, names, "MOVIE", 1, 2000, relations).await;
+        write_sources(&fx, &[&file]);
+        if on_disk {
+            film_on_disk(&fx, dir).await;
+        }
+        assert_eq!(
+            record_list(&fx, title, target, false).await,
+            [episode],
+            "{hash}"
+        );
+
+        let deleted = import(&fx, hash, &[&file]).await;
+
+        let mut landed = names_in(&fx, dir);
+        landed.retain(|name| name.contains(&format!("S01E{episode:02}")));
+        assert_eq!(landed.len(), 1, "{hash}: {:?}", names_in(&fx, dir));
+        let expected = if on_disk { 2 } else { 1 };
+        let held = videos_in(&fx, dir);
+        assert_eq!(held.len(), expected, "{hash}: {held:?}");
+        assert_eq!(held.contains(&OLD_BODY.to_string()), on_disk, "{hash}");
+        assert_eq!(deleted, Vec::<String>::new(), "{hash}");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+    }
+}
+
+/// What a sibling leaves of a pack is the grabbed film only when something
+/// says so. BlackRabbit's pack (AnimeTosho 700561) has Mugen Train under a
+/// name no entry goes by, and the third Infinity Castle film has no number on
+/// TVDB yet.
+#[tokio::test]
+async fn a_special_the_other_films_leave_is_not_the_one_grabbed() {
+    const PACK: &str = "[BlackRabbit] Demon Slayer - Kimetsu no Yaiba (2019) - S00 \
+                        [Bluray-1080p][Opus 5.1][Dual Audio][AV1]";
+    const TRAIN: &str = "Demon Slayer - Kimetsu no Yaiba (2019) - S00E02 - Demon Slayer Movie \
+                         Mugen Train [Bluray-1080p][Opus 5.1][Dual Audio][AV1]-BlackRabbit.mkv";
+    const CASTLE: &str = "Demon Slayer - Kimetsu no Yaiba (2019) - S00E16 - Demon Slayer Kimetsu \
+                          no Yaiba Infinity Castle I [WEBDL-1080p][Opus 5.1][Dual Audio][AV1]\
+                          -BlackRabbit.mkv";
+    const THIRD: &str = "Kimetsu no Yaiba: Mugenjou-hen Movie 3";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let trains = [(112151, 2..=2), (178788, 16..=16)];
+    // Without the mappings nothing says whose it is either.
+    for (hash, placed) in [("castlethree", &trains[..]), ("castleunplaced", &[])] {
+        let _placed = specials_on_tvdb(348545, placed).await;
+        let files = [TRAIN, CASTLE];
+        let fx = seed_import_fixture(hash, PACK, &[1], true, &files).await;
+        let relations = vec![relation(
+            178788,
+            "Kimetsu no Yaiba: Mugenjou-hen Movie 1 - Akaza Sairai",
+            "Demon Slayer: Kimetsu no Yaiba Infinity Castle",
+            "MOVIE",
+            "PREQUEL",
+        )];
+        let names = (THIRD, THIRD);
+        become_entry(
+            &fx,
+            fx.series_id,
+            195201,
+            names,
+            "MOVIE",
+            1,
+            2029,
+            relations,
+        )
+        .await;
+        write_sources(&fx, &files);
+        if placed.is_empty() {
+            // A franchise is cached until the library changes.
+            crate::test_support::seed_series(&fx.db, 900001, "Other Show").await;
+        }
+        record_list(&fx, PACK, GrabFor::Single, true).await;
+
+        import(&fx, hash, &files).await;
+
+        let landed = names_in(&fx, &THIRD.replace(':', ""));
+        assert!(
+            !landed.iter().any(|name| name.contains("S01E01")),
+            "{hash}: {landed:?}"
+        );
+    }
+}
+
+/// The same with the film on disk: a short that is not it by its number
+/// leaves the film and its download.
+#[tokio::test]
+async fn a_short_the_other_special_leaves_does_not_replace_the_film() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _placed = specials_on_tvdb(278329, &[(21684, 8..=8), (130389, 9..=9)]).await;
+    let short = "The Irregular at Magic High School (2014) - S00E05 [Bluray-1080p].mkv";
+    let pack = &[short, IRREGULAR_ARC_FILE][..];
+    for (hash, files) in [("shortandarc", pack), ("shortalone", &pack[..1])] {
+        let fx = irregular_film_grab(hash, IRREGULAR_PACK, &[1], true, files, true).await;
+        film_on_disk(&fx, IRREGULAR_FILM_DIR).await;
+
+        let deleted = import(&fx, hash, files).await;
+
+        let held = videos_in(&fx, IRREGULAR_FILM_DIR);
+        assert!(held.contains(&OLD_BODY.to_string()), "{hash}: {held:?}");
+        assert_eq!(deleted, Vec::<String>::new(), "{hash}");
     }
 }

@@ -18,6 +18,10 @@
 //!
 //! One Piece is one entry, and TVDB's `S23E01` its episode 1156
 //! ([`later_season`]). Read within its season, that tag is episode 1.
+//!
+//! Season 0 is numbered the same way: TVDB lists all of a show's films and
+//! OVAs together in it, so the file of a film grabbed for itself can be
+//! `S00E08` ([`specials_before`]).
 
 use std::sync::Arc;
 
@@ -27,9 +31,10 @@ use crate::models::metadata_cache;
 use crate::models::series::Series;
 use crate::services::anibridge::{self, TvdbPlacement};
 use crate::services::anilist::{AnimeDetail, plausible_episode_count};
-use crate::services::identify::{self, Franchise, Verdict};
+use crate::services::identify::{self, Franchise, Specials, Verdict};
 use crate::services::media::{self, EpisodeSpan};
 use crate::services::numbering::{Numbering, NumberingSetting, TagSeason};
+use crate::services::post_processing::{name_is_an_extra, single_entry};
 use crate::services::{auto_search, grab_commit};
 
 /// How far past a series' last known episode a number may be and still be
@@ -41,9 +46,14 @@ pub struct Release<'a> {
     pub title: &'a str,
     /// Its files' names. One that is no video is passed over.
     pub files: &'a [String],
+    /// Every file the client lists, the ones left out of the download too.
+    /// Empty where that is `files`.
+    pub whole_list: &'a [String],
     /// The episodes the grab is for. Read for a single release only.
     pub claimed: &'a [i32],
     pub is_batch: bool,
+    /// `files` are what is left once other entries have theirs.
+    pub left_over: bool,
 }
 
 /// How many episodes the series has.
@@ -125,12 +135,141 @@ pub(crate) fn later_season(
         .then_some(TagSeason { season, prior })
 }
 
+/// How many of the show's specials come before an entry's own in the season 0
+/// tags of its files, when those are its whole run: as many as it has
+/// `episodes`, one after another. A film's `S00E31` is its one episode. With
+/// a gap, or a part of the run, no number says which episode it is.
+///
+/// A file with no number is `None`. A run that starts later than 1 has to be
+/// all of the files: beside numbers of its own, one offset can't serve both.
+pub(crate) fn specials_before(files: &[Option<EpisodeSpan>], episodes: Option<i32>) -> Option<i32> {
+    let special = |span: &Option<EpisodeSpan>| span.filter(|s| s.season == Some(0));
+    let numbers: std::collections::BTreeSet<i32> = files
+        .iter()
+        .filter_map(special)
+        .flat_map(|span| span.episodes())
+        .collect();
+    let (first, count) = numbers.first().copied().zip(episodes)?;
+    let all_specials = files.iter().all(|span| special(span).is_some());
+    ((first == 1 || first > 1 && all_specials)
+        && numbers.into_iter().eq(first..first.saturating_add(count)))
+    .then_some(first - 1)
+}
+
+/// Whether the `count` specials called `names`, `prior` of the show's before
+/// them, are the target's episodes. A run of the right length is another
+/// entry's as likely, and as the film's one episode it would replace the
+/// film. So neither their titles nor TVDB's numbers may say it is another's.
+///
+/// One special that is `left_over` has to be known as the target's: any one
+/// file is as long as a film.
+pub(crate) fn are_the_targets(
+    franchise: &Franchise,
+    names: &[String],
+    prior: i32,
+    count: i32,
+    left_over: bool,
+) -> bool {
+    let numbers = prior.saturating_add(1)..=prior.saturating_add(count);
+    match identify::whose_specials(franchise, names, numbers) {
+        Specials::Targets => true,
+        Specials::Unclaimed => !left_over || count > 1,
+        Specials::Anothers | Specials::Unknown => false,
+    }
+}
+
+/// Season 0 as `row`'s own files in `release` count on in it
+/// ([`specials_before`]), when they start past the show's first special and
+/// are not known to be another entry's ([`are_the_targets`]). `None` for a TV
+/// series, whose specials are no episodes of it.
+pub(crate) async fn own_specials(
+    db: &SqlitePool,
+    row: &Series,
+    detail: Option<&AnimeDetail>,
+    release: &Release<'_>,
+) -> Option<TagSeason> {
+    let anchors = grab_commit::series_anchors(row);
+    if !anchors.specials_are_episodes() {
+        return None;
+    }
+    let count = if single_entry::has_one_slot(row) {
+        1
+    } else {
+        Count::of(row, detail).filter(|count| count.is_final)?.known
+    };
+    let videos = |names: &[String]| -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| {
+                auto_search::is_media_filename(name)
+                    && !media::path_names_extras(name)
+                    && !name_is_an_extra(name, &anchors)
+            })
+            .cloned()
+            .collect()
+    };
+    let before = |names: &[String]| {
+        let spans: Vec<Option<EpisodeSpan>> = names
+            .iter()
+            .map(|name| media::parse_file_path_for(name, &anchors))
+            .collect();
+        specials_before(&spans, Some(count))
+    };
+    let files = videos(release.files);
+    // A few files ticked of the run are numbered as all of it is.
+    let prior = before(&files)
+        .or_else(|| before(&videos(release.whole_list)))
+        .filter(|prior| *prior > 0)?;
+
+    let cached = cached_detail(db, row, detail).await;
+    let detail = detail.or(cached.as_ref())?;
+    anibridge::wait_if_expected().await;
+    let franchise = franchise_of(db, row, detail).await;
+    let names: Vec<String> = files.iter().map(|name| base_name(name)).collect();
+    let left_over = release.left_over;
+    // Each name is parsed once more: kept off the Tokio workers.
+    tokio::task::spawn_blocking(move || {
+        are_the_targets(&franchise, &names, prior, count, left_over)
+    })
+    .await
+    .unwrap_or(false)
+    .then_some(TagSeason { season: 0, prior })
+}
+
+/// `row`'s detail out of the cache, for a caller that has none.
+async fn cached_detail(
+    db: &SqlitePool,
+    row: &Series,
+    detail: Option<&AnimeDetail>,
+) -> Option<AnimeDetail> {
+    if detail.is_some() {
+        return None;
+    }
+    let cached = metadata_cache::get_by_series_id(db, row.id).await;
+    cached.ok().flatten().map(|cached| cached.detail)
+}
+
+/// `row`'s franchise, for reading the show's specials in a release's title
+/// ([`are_the_targets`]). `None` for a TV series and while no detail of it is
+/// cached.
+pub(crate) async fn franchise_for_specials(
+    db: &SqlitePool,
+    row: &Series,
+) -> Option<Arc<Franchise>> {
+    if media::is_tv_format(&row.format) {
+        return None;
+    }
+    let detail = cached_detail(db, row, None).await?;
+    Some(franchise_of(db, row, &detail).await)
+}
+
 /// The numbering `row`'s files in `release` are read with: the series' own,
 /// or the one where the release's season tags or markers count on from the
-/// earlier cours, or are a [`later_season`] of the entry. `None` for a pack
-/// whose run goes past the series' last episode under a season nothing
-/// explains: its first files are an earlier entry's as likely as the
-/// series' own, so none may be filed.
+/// earlier cours, or are a [`later_season`] of the entry, or season 0's that
+/// count on from the show's other specials ([`own_specials`]). `None` for a
+/// pack whose run goes past the series' last episode under a season nothing
+/// explains: its first files are an earlier entry's as likely as the series'
+/// own, so none may be filed.
 ///
 /// `detail` is the series' cached detail when the caller has it.
 pub async fn numbering_for(
@@ -140,6 +279,9 @@ pub async fn numbering_for(
     release: &Release<'_>,
 ) -> Option<Numbering> {
     let numbering = row.numbering();
+    if let Some(specials) = own_specials(db, row, detail, release).await {
+        return Some(numbering.with_tag_season(Some(specials)));
+    }
     let anchors = grab_commit::series_anchors(row);
     let files: Vec<(&String, EpisodeSpan)> = release
         .files
@@ -162,14 +304,7 @@ pub async fn numbering_for(
         return Some(numbering.with_marks_as_tags());
     }
 
-    let cached = match detail {
-        Some(_) => None,
-        None => metadata_cache::get_by_series_id(db, row.id)
-            .await
-            .ok()
-            .flatten()
-            .map(|cached| cached.detail),
-    };
+    let cached = cached_detail(db, row, detail).await;
     let detail = detail.or(cached.as_ref());
     if later.is_some() {
         let names = files.iter().map(|(name, _)| *name);
@@ -935,10 +1070,75 @@ mod tests {
         let release = Release {
             title,
             files,
+            whole_list: &[],
             claimed,
             is_batch,
+            left_over: false,
         };
         numbering_for(db, &row, None, &release).await
+    }
+
+    /// TVDB lists a show's films and OVAs together as season 0, wherever they
+    /// start. Only a whole run says which episode each file is.
+    #[tokio::test]
+    async fn an_entrys_whole_run_of_specials_counts_from_its_first() {
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::clear_cache_for_tests().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        let named = |numbers: &[i32]| -> Vec<String> {
+            let name = |n: &i32| format!("Show Title - S00E{n:02} [BD 1080p].mkv");
+            numbers.iter().map(name).collect()
+        };
+        for (format, episodes, files, whole_list, expected) in [
+            ("MOVIE", Some(1), &[8][..], &[][..], Some(7)),
+            ("MOVIE", None, &[8], &[], Some(7)),
+            ("ONA", Some(3), &[18, 19, 20], &[], Some(17)),
+            // One ticked of the run, and one of two for a film.
+            ("ONA", Some(3), &[19], &[18, 19, 20], Some(17)),
+            ("MOVIE", Some(1), &[9], &[8, 9], Some(8)),
+            // A gap, a part of the run, more than the run.
+            ("OVA", Some(3), &[7, 12, 13], &[], None),
+            ("ONA", Some(3), &[19], &[], None),
+            ("MOVIE", Some(1), &[8, 9], &[8, 9], None),
+            // It counts from 1 already, or its specials are no episodes.
+            ("OVA", Some(3), &[1, 2, 3], &[], None),
+            ("TV", Some(1), &[8], &[], None),
+        ] {
+            sqlx::query("UPDATE series SET format = ?, episodes = ? WHERE id = ?")
+                .bind(format)
+                .bind(episodes)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+            let mut detail = crate::test_support::finished_detail(1, "Show Title", "Show Title", 1);
+            (detail.format, detail.episodes) = (format.to_string(), episodes);
+            let (files, whole_list) = (named(files), named(whole_list));
+            let release = Release {
+                title: "Show Title S00 [BD 1080p]",
+                files: &files,
+                whole_list: &whole_list,
+                claimed: &[],
+                is_batch: true,
+                left_over: false,
+            };
+            let read = |release| numbering_for(&db, &row, Some(&detail), release);
+            let numbering = read(&release).await.unwrap();
+            assert_eq!(numbering.tag_prior(0), expected, "{format} {files:?}");
+            // One file that others left could be anything's.
+            let left = Release {
+                left_over: true,
+                ..release
+            };
+            let numbering = read(&left).await.unwrap();
+            let expected = expected.filter(|_| format != "MOVIE");
+            assert_eq!(numbering.tag_prior(0), expected, "{format} {files:?} left");
+            // No detail cached: whose they are isn't known.
+            let numbering = numbering_for(&db, &row, None, &release).await.unwrap();
+            assert_eq!(numbering.tag_prior(0), None, "{format} {files:?} uncached");
+        }
     }
 
     fn pack(show: &str, numbers: std::ops::RangeInclusive<i32>) -> Vec<String> {

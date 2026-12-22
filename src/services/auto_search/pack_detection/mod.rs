@@ -511,9 +511,8 @@ fn detect_siblings(
 /// far the ones it leaves count past the sibling's own episodes. The tag
 /// counts the show's specials as TVDB lists them, which has the three
 /// episodes of "Attack on Titan: Lost Girls" at `S00E20`, `E22` and `E23`,
-/// so which episode one is can't be told from its number. Only of a whole
-/// run can it: as many as the sibling has episodes, one after another. A
-/// film's `S00E31` is its one episode.
+/// so which episode one is can't be told from its number, only of a whole
+/// run (`cour_tags::specials_before`).
 ///
 /// A TV sibling keeps them: the import files them as its specials.
 fn split_off_specials(
@@ -524,24 +523,14 @@ fn split_off_specials(
     if media::is_tv_format(&sibling.format) {
         return (Vec::new(), 0);
     }
-    let season_zero =
-        |idx: usize| media::parse_file_path(&filenames[idx]).filter(|s| s.season == Some(0));
-    let numbers: std::collections::BTreeSet<i32> = files
-        .iter()
-        .filter_map(|&idx| season_zero(idx))
-        .flat_map(|span| span.episodes())
-        .collect();
-    // Beside files with numbers of its own, one offset can't serve both.
-    let all_specials = files.iter().all(|&idx| season_zero(idx).is_some());
-    if let Some((first, count)) = numbers.first().copied().zip(sibling.episodes)
-        && (first == 1 || first > 1 && all_specials)
-        && numbers.into_iter().eq(first..first.saturating_add(count))
-    {
-        return (Vec::new(), first - 1);
+    let span_of = |idx: &usize| media::parse_file_path(&filenames[*idx]);
+    let spans: Vec<_> = files.iter().map(span_of).collect();
+    if let Some(before) = crate::services::cour_tags::specials_before(&spans, sibling.episodes) {
+        return (Vec::new(), before);
     }
     let (specials, own) = std::mem::take(files)
         .into_iter()
-        .partition(|&idx| season_zero(idx).is_some());
+        .partition(|idx| span_of(idx).is_some_and(|span| span.season == Some(0)));
     *files = own;
     (specials, 0)
 }

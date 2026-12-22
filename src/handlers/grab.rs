@@ -890,9 +890,11 @@ pub async fn grab_preview_status(
             let release = crate::services::cour_tags::Release {
                 title: &release_title,
                 files: &names,
+                whole_list: &[],
                 claimed: &[],
                 is_batch: extract_release_is_batch(&row.release_metadata_json)
                     .unwrap_or(names.len() > 1),
+                left_over: false,
             };
             let numbering =
                 crate::services::cour_tags::numbering_for(&state.db, series_row, None, &release)

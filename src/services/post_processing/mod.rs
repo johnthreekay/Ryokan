@@ -818,7 +818,10 @@ pub(crate) fn is_sample_file(path: &str) -> bool {
 /// picker's reading (`handlers::grab::file_extra_tags`), so a file it
 /// leaves unticked as an extra is one the import does not file as a
 /// special either.
-fn name_is_an_extra(path: &str, anchors: &crate::services::release_title::SeriesAnchors) -> bool {
+pub(crate) fn name_is_an_extra(
+    path: &str,
+    anchors: &crate::services::release_title::SeriesAnchors,
+) -> bool {
     crate::handlers::grab::file_extra_tags(path, anchors)
         .iter()
         .any(|tag| matches!(*tag, "credits" | "promo"))
@@ -2875,8 +2878,10 @@ async fn import_torrent(
             let release = crate::services::cour_tags::Release {
                 title: &grab.torrent_name,
                 files: &names,
+                whole_list: &whole_list,
                 claimed: &grab.episode_numbers,
                 is_batch: grab.is_batch,
+                left_over: names.len() < video_files.len(),
             };
             crate::services::cour_tags::numbering_for(&state.db, &row, None, &release).await
         }

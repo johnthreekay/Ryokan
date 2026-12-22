@@ -6,6 +6,7 @@
 //! so a pack's other series get their own rows and routes.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use sqlx::SqlitePool;
 
@@ -19,6 +20,7 @@ use crate::services::anilist;
 use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::auto_search;
 use crate::services::cour_tags;
+use crate::services::identify::Franchise;
 use crate::services::logger;
 use crate::services::notifications;
 use crate::services::numbering::{self, Numbering, Reading};
@@ -104,13 +106,21 @@ pub async fn commit_grab_and_expand(
         .await
         .ok()
         .flatten();
+    let mut whole_list: Vec<String> =
+        serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(&row.file_list_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
     let (mut series, tags_are_read) = match &row_series {
         Some(row) => {
             let release = cour_tags::Release {
                 title: release_title,
                 files: &filenames,
+                whole_list: &whole_list,
                 claimed: &[],
                 is_batch,
+                left_over: false,
             };
             let numbering = cour_tags::numbering_for(&state.db, row, None, &release).await;
             let series = GrabSeries::of(&state.db, row).await;
@@ -121,12 +131,6 @@ pub async fn commit_grab_and_expand(
         }
         None => (GrabSeries::default(), true),
     };
-    let mut whole_list: Vec<String> =
-        serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(&row.file_list_json)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| f.name)
-            .collect();
     series.numbering = series.numbering_of(
         release_title,
         whole_list.iter().chain(&filenames).map(String::as_str),
@@ -492,6 +496,9 @@ pub(crate) struct GrabSeries {
     own_part: Option<i32>,
     /// The TVDB seasons the entry sits in (`cour_tags::later_season`).
     placements: Vec<TvdbPlacement>,
+    /// For an entry that is no TV series, to tell its number among the
+    /// show's specials from another's (`cour_tags::are_the_targets`).
+    franchise: Option<Arc<Franchise>>,
 }
 
 /// `1989`, `(1989)`.
@@ -588,13 +595,16 @@ impl GrabSeries {
             earlier_words: HashSet::new(),
             earlier_titles: HashSet::new(),
             placements: Vec::new(),
+            franchise: None,
         }
     }
 
-    /// The row, the names of the entries before it and its TVDB seasons.
+    /// The row, the names of the entries before it, its TVDB seasons and
+    /// what tells the show's specials apart.
     pub(crate) async fn of(db: &SqlitePool, row: &Series) -> Self {
         Self {
             placements: cour_tags::placements_of(row).await,
+            franchise: cour_tags::franchise_for_specials(db, row).await,
             ..Self::from_row(row)
                 .with_earlier_names(&auto_search::franchise_aliases_for_row(db, row).await)
         }
@@ -606,6 +616,26 @@ impl GrabSeries {
         self.earlier_titles
             .extend(names.iter().map(|name| as_written(name)));
         self
+    }
+
+    /// How many of the show's specials come before `numbers`, those a title
+    /// gives in season 0, when they are the series' whole run: TVDB's number
+    /// for a film (`S00E08`), or an OVA's `S00E18-E20`. The import asks the
+    /// same of the files (`cour_tags::own_specials`).
+    fn own_specials_before(&self, title: &str, numbers: &[i32]) -> Option<i32> {
+        if !self.anchors.specials_are_episodes() {
+            return None;
+        }
+        let specials: Vec<_> = numbers
+            .iter()
+            .map(|n| Some(media::EpisodeSpan::single(Some(0), *n)))
+            .collect();
+        let before = cour_tags::specials_before(&specials, self.episode_count)?;
+        let names = [title.to_string()];
+        let are_own = |franchise: &Arc<Franchise>| {
+            cour_tags::are_the_targets(franchise, &names, before, numbers.len() as i32, false)
+        };
+        (before == 0 || self.franchise.as_ref().is_some_and(are_own)).then_some(before)
     }
 
     /// Read with `numbering` instead of the row's own: how one release
@@ -923,7 +953,7 @@ pub(crate) fn relative_title_episodes(
     series: &GrabSeries,
     searched: Option<i32>,
 ) -> Vec<i32> {
-    relative_episodes(&release_title::parse(title), series, searched, true)
+    relative_episodes(title, &release_title::parse(title), series, searched, true)
 }
 
 /// [`relative_title_episodes`] over an already parsed title. A real tag
@@ -943,6 +973,7 @@ pub(crate) fn relative_title_episodes(
 /// that way, tags aside: a split part's `- 07` is its episode 6 whatever was
 /// searched, and `01-12` is `1-11` with 1st STAGE's `01` dropped.
 fn relative_episodes(
+    title: &str,
     parsed: &release_title::ParsedTitle,
     series: &GrabSeries,
     searched: Option<i32>,
@@ -969,7 +1000,11 @@ fn relative_episodes(
     let bound_and_fits = !pack
         && claim.is_some_and(|c| c.season.is_some())
         && series.episode_count.is_some_and(|n| last <= n);
+    let specials_before = (tag == Some(0))
+        .then(|| series.own_specials_before(title, &raw))
+        .flatten();
     let offset = match series.numbering.reading {
+        _ if specials_before.is_some() => specials_before.unwrap_or(0),
         // A tag counts within its season, unless it names the TVDB season
         // the entry starts part-way into (`S06E07`), or a later one of its
         // own.
@@ -1025,13 +1060,21 @@ pub(crate) fn grab_episode_list(
         GrabFor::Episode(ep) if !is_batch => Some(ep),
         _ => None,
     };
-    let relative = relative_episodes(&parsed, series, searched, is_batch);
+    let relative = relative_episodes(title, &parsed, series, searched, is_batch);
     let names_no_slot = parsed.extra
         || parsed.half_episode
         || (parsed.is_special_for(&series.anchors) && !series.anchors.specials_are_episodes());
     match target {
         GrabFor::Episode(ep) if !is_batch => {
-            if relative.contains(&ep) && relative.len() <= media::MAX_FILE_SPAN as usize {
+            // Another of the show's specials picked for a film is filed under
+            // its own number, which the import has to find on the list.
+            let another_special = series.episode_count == Some(1)
+                && series.anchors.specials_are_episodes()
+                && parsed.is_season_zero()
+                && !relative.is_empty();
+            if (relative.contains(&ep) || another_special)
+                && relative.len() <= media::MAX_FILE_SPAN as usize
+            {
                 relative
             } else {
                 vec![ep]
@@ -2217,6 +2260,66 @@ mod tests {
             ),
             (1..=10).collect::<Vec<i32>>()
         );
+    }
+
+    /// An entry of a show's specials, as it is read from the library.
+    async fn special_entry(id: i64, name: &str, format: &str, episodes: i32) -> GrabSeries {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, id, name).await;
+        sqlx::query("UPDATE series SET format = ?, episodes = ? WHERE id = ?")
+            .bind(format)
+            .bind(episodes)
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut detail = crate::test_support::finished_detail(id, name, name, episodes);
+        detail.format = format.to_string();
+        crate::models::metadata_cache::upsert(&db, series_id, id, None, &detail)
+            .await
+            .unwrap();
+        GrabSeries::load(&db, series_id).await
+    }
+
+    /// TVDB's numbers for a film and an OVA (AnimeTosho 685194), as titles
+    /// write them.
+    #[tokio::test]
+    async fn a_title_with_an_entrys_whole_run_of_specials_records_its_own_episodes() {
+        use crate::services::anibridge;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::clear_cache_for_tests().await;
+        anibridge::add_tvdb_episode_spans_for_tests(&[
+            (278329, 0, 8, 8, 21684, 1),
+            (278329, 0, 9, 9, 130389, 1),
+        ])
+        .await;
+        let name = "The Irregular at Magic High School The Movie";
+        let film = special_entry(21684, name, "MOVIE", 1).await;
+        let title = "The Irregular at Magic High School (2014) - S00E08 [Bluray-1080p]";
+        let targets = [GrabFor::Single, GrabFor::Whole, GrabFor::Episode(1)];
+        for target in targets {
+            assert_eq!(grab_episode_list(title, &film, target, false), [1]);
+        }
+        // Another's keeps its number, as its file does in the import, also
+        // for a click on the film's episode. So does one nothing is known of.
+        let arc = "The Irregular at Magic High School (2014) - S00E09 [Bluray-1080p]";
+        let unread = GrabSeries {
+            franchise: None,
+            ..film.clone()
+        };
+        for target in targets {
+            assert_eq!(grab_episode_list(arc, &film, target, false), [9]);
+            assert_eq!(grab_episode_list(title, &unread, target, false), [8]);
+        }
+        let ona = special_entry(199448, "Lord of Mysteries Specials", "ONA", 3).await;
+        let run = "[MoodiSubs] Lord of Mysteries S00E18-E20 [CR WEB-DL 1440p H.264 E-AC-3]";
+        assert_eq!(
+            grab_episode_list(run, &ona, GrabFor::Whole, true),
+            [1, 2, 3]
+        );
+        // A part of the run doesn't say which it is.
+        let one = "[MoodiSubs] Lord of Mysteries S00E19 [CR WEB-DL 1440p H.264 E-AC-3]";
+        assert_eq!(grab_episode_list(one, &ona, GrabFor::Whole, false), [19]);
     }
 
     #[test]

@@ -29,6 +29,7 @@ use super::graph::{
     node_names,
 };
 use super::names::undated_title;
+use super::specials::SeasonZero;
 
 /// Entries on the main chain the walk takes at most.
 pub const MAX_CHAIN: usize = 40;
@@ -248,11 +249,11 @@ async fn load_with_print(
             }
         }
     }
-    let franchise = Arc::new(
-        graph
-            .build(detail.id, alternates)
-            .unwrap_or_else(|| Franchise::from_detail(detail, alternates)),
-    );
+    let mut franchise = graph
+        .build(detail.id, alternates)
+        .unwrap_or_else(|| Franchise::from_detail(detail, alternates));
+    franchise.season_zero = SeasonZero::of(&franchise).await;
+    let franchise = Arc::new(franchise);
     if let Some(print) = print {
         store(&mut CACHE.lock().unwrap(), key, print, franchise.clone());
     }
@@ -280,10 +281,16 @@ pub async fn load_listed_franchise(
         return franchise;
     }
     let namesakes = Library::default().namesakes(db, detail).await;
-    load_graph_with(db, detail, offset, namesakes, &missing)
+    let listed = load_graph_with(db, detail, offset, namesakes, &missing)
         .await
-        .build(detail.id, alternates)
-        .map_or(franchise, Arc::new)
+        .build(detail.id, alternates);
+    match listed {
+        Some(mut listed) => {
+            listed.season_zero = SeasonZero::of(&listed).await;
+            Arc::new(listed)
+        }
+        None => franchise,
+    }
 }
 
 /// The franchise cached for `key`, when it was built from `print`.

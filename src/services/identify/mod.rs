@@ -72,6 +72,7 @@ mod pack;
 mod pack_title;
 mod reading;
 mod shared;
+mod specials;
 mod structure;
 
 use std::borrow::Cow;
@@ -89,6 +90,7 @@ pub use reading::respelled;
 
 pub use names::SeasonName;
 pub use pack::{FileOwner, OwnerEntry, files_of_other_entries};
+pub use specials::{SpecialOf, Specials, special_of, whose_specials};
 
 use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};
@@ -1364,18 +1366,19 @@ pub fn names_the_target_all_the_same(
 /// from a file that leaves the show out.
 pub fn ends_a_name_of_the_target(franchise: &Franchise, title: &str) -> bool {
     let words: Vec<String> = reading::split(&franchise.apart, &NameForm::of(title).latin);
-    let has_one = |entry: &EntryCard| {
-        NameFields::ALL
-            .iter()
-            .flat_map(|field| entry.names.get(*field))
-            .any(|form| form.latin.ends_with(&words))
-    };
     !words.is_empty()
-        && has_one(franchise.target())
+        && has_a_name_ending_in(franchise.target(), &words)
         && !franchise
             .entries
             .iter()
-            .any(|entry| !entry.is_single_entry() && has_one(entry))
+            .any(|entry| !entry.is_single_entry() && has_a_name_ending_in(entry, &words))
+}
+
+fn has_a_name_ending_in(entry: &EntryCard, words: &[String]) -> bool {
+    NameFields::ALL
+        .iter()
+        .flat_map(|field| entry.names.get(*field))
+        .any(|form| form.latin.ends_with(words))
 }
 
 /// Whether a name the title lists beside its own is word for word another

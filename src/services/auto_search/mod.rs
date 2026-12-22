@@ -6147,6 +6147,15 @@ mod one_episode_entry_tests {
     impl Search {
         fn of(entry: &AnimeDetail, target: &SearchTarget, library: &[AnimeDetail]) -> Self {
             let franchise = Arc::new(identify::Franchise::from_detail(entry, &[]));
+            Self::within(entry, target, library, franchise)
+        }
+
+        fn within(
+            entry: &AnimeDetail,
+            target: &SearchTarget,
+            library: &[AnimeDetail],
+            franchise: Arc<identify::Franchise>,
+        ) -> Self {
             // `whole_entry_for`'s condition, with no database behind it.
             let whole_entry = (matches!(target, SearchTarget::Single)
                 && media::EntryShape::of(&entry.format, entry.episodes).is_single())
@@ -6774,6 +6783,35 @@ mod one_episode_entry_tests {
                 .whole_entry_refusal("[Group] Little Witch Academia - 01 [BD 1080p]", &single),
             None
         );
+    }
+
+    /// A&C's films of One Piece (AnimeTosho 628783) go by the show's name and
+    /// TVDB's number. By the number, the second is not the first.
+    #[tokio::test]
+    async fn an_automatic_search_takes_no_other_film_by_tvdbs_number() {
+        use crate::services::anibridge;
+        let _held = anibridge::TEST_CACHE_LOCK.lock().await;
+        let first = "[A&C] One Piece - S00E02 - Movie 01 (BD 1080p HEVC) [Multi-Subs] [v2]";
+        let second = "[A&C] One Piece - S00E04 - Movie 02 (BD 1080p HEVC) [Multi-Subs] [v2]";
+        let single = SearchTarget::Single;
+        let show = related("PARENT", (21, "ONE PIECE", "TV", 0, 1999));
+        let mut film = detail((459, "ONE PIECE (Movie)", "MOVIE", 1, 2000), vec![show]);
+        film.title_english = "ONE PIECE: The Movie".to_string();
+        anibridge::clear_cache_for_tests().await;
+        let places = [(81797, 0, 2, 2, 459, 1), (81797, 0, 4, 4, 460, 1)];
+        anibridge::add_tvdb_episode_spans_for_tests(&places).await;
+        let db = in_memory_pool().await;
+        let franchise = identify::load_franchise(&db, &film, 0, &[]).await;
+        anibridge::clear_cache_for_tests().await;
+        let search = Search::within(&film, &single, &[], franchise);
+        assert!(search.takes(first));
+        let (kept, diag) = search.gate(&single, true, &hit(second, ""));
+        assert!(kept.is_none());
+        assert_eq!(diag.past_the_entry.len(), 1);
+        // A person still sees it.
+        assert!(search.listed(&single, second).is_some());
+        // Without the mappings nothing says it isn't the film.
+        assert!(Search::of(&film, &single, &[]).takes(second));
     }
 
     /// The library row beside the film is read from the database, with

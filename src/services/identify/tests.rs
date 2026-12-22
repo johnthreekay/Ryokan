@@ -495,6 +495,73 @@ fn the_first_film_of_a_run_is_none_of_the_later_ones() {
     }
 }
 
+/// TVDB numbers a show's films and OVAs together, so the title after the
+/// number says which it is.
+#[test]
+fn a_shows_special_is_told_by_the_title_after_its_number() {
+    let show = graph(
+        &[
+            tv(1, "Show Title", "", 12, 2014),
+            movie(2, "Show Title the Movie: The Quiet Harbor", 2017),
+            movie(3, "Show Title: Lantern Arc", 2021),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    let film = show.build(2, &[]).unwrap();
+    for (file, expected) in [
+        (
+            "Show Title (2014) - S00E08 - The Quiet Harbor [Bluray-1080p][AV1].mkv",
+            Some(SpecialOf::Target),
+        ),
+        (
+            "Show Title - S00E08 [The Quiet Harbor].mkv",
+            Some(SpecialOf::Target),
+        ),
+        (
+            "Show.Title.S00E08.The.Quiet.Harbor.1080p.BluRay.x264.mkv",
+            Some(SpecialOf::Target),
+        ),
+        (
+            "[Group]_Show_Title_-_S00E08v2_-_The_Quiet_Harbor_[1080p].mkv",
+            Some(SpecialOf::Target),
+        ),
+        (
+            "Show Title - S00E09 - Show Title Lantern Arc [1080p].mkv",
+            Some(SpecialOf::Another),
+        ),
+        // The show's name, a kind of special, no title, no season 0.
+        (
+            "Show Title - S00E09 - Show Title [1080p].mkv",
+            Some(SpecialOf::Another),
+        ),
+        ("Show Title - S00E09 - Movie [1080p].mkv", None),
+        ("Show Title - S00E09 - Staff Talk [1080p].mkv", None),
+        ("Show Title - S00E08 [1080p].mkv", None),
+        ("Show Title - S01E08 - The Quiet Harbor [1080p].mkv", None),
+    ] {
+        assert_eq!(special_of(&film, file), expected, "{file}");
+    }
+}
+
+/// The entries' names have a word that one of them writes apart in its
+/// pieces, so the file's title is read the same way.
+#[test]
+fn a_specials_title_is_told_by_a_word_written_apart() {
+    let mut show = graph(
+        &[
+            tv(1, "Show Title", "Show Title", 26, 2014),
+            movie(2, "Show Title the Movie: The Quiet Lighthouse", 2017),
+            movie(3, "Show Title the Movie: Lantern Arc", 2021),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    show.nodes[0].synonyms = vec!["Show Title: Light House".to_string()];
+    let file = "Show Title - S00E08 - The Quiet Lighthouse [1080p].mkv";
+    let of = |id| special_of(&show.build(id, &[]).unwrap(), file);
+    assert_eq!(of(2), Some(SpecialOf::Target));
+    assert_eq!(of(3), Some(SpecialOf::Another));
+}
+
 #[test]
 fn a_pack_across_seasons_spans() {
     let mut aot = graph(

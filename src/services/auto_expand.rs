@@ -652,6 +652,8 @@ async fn siblings_of(
     };
     let offset = match &own_film {
         Some((part, _)) => part - 1,
+        // No entry's numbers run on from the show's specials.
+        None if numbering.tag_prior(0).is_some() => 0,
         None => counts_on_from(&parents_names, numbering, anchors),
     };
     let facts = pack_facts(db, parent, neighbors, release).await;
@@ -818,12 +820,14 @@ async fn expand(
             let release = cour_tags::Release {
                 title: torrent_title,
                 files: &parents_names,
+                whole_list,
                 claimed: parent_episode_numbers,
                 is_batch: filenames
                     .iter()
                     .filter(|name| auto_search::is_media_filename(name))
                     .count()
                     > 1,
+                left_over: owners.iter().any(Option::is_some),
             };
             let Some(tags) = cour_tags::numbering_for(db, row, Some(parent_detail), &release).await
             else {
@@ -1089,6 +1093,28 @@ async fn expand(
                 && !left_specials.contains(i)
         })
         .collect();
+    let parent_paths: Vec<String> = parent_file_indices
+        .iter()
+        .map(|&i| filenames[i].clone())
+        .collect();
+    // Which of the show's specials are the parent's is known once the
+    // siblings have theirs.
+    let parent_numbering = match &parent_row {
+        Some(row) if parent_anchors.specials_are_episodes() && !claimed.is_empty() => {
+            let release = cour_tags::Release {
+                title: torrent_title,
+                files: &parent_paths,
+                whole_list: &[],
+                claimed: &[],
+                is_batch: true,
+                left_over: true,
+            };
+            let own = cour_tags::own_specials(db, row, Some(parent_detail), &release).await;
+            let others = parent_numbering.tag_season.filter(|tag| tag.season != 0);
+            parent_numbering.with_tag_season(own.or(others))
+        }
+        _ => parent_numbering,
+    };
 
     // Write grabbed rows for parent files past `parent_episode_numbers` (a
     // BD can split a double-length episode, giving 13 files for AniList's
@@ -1126,7 +1152,7 @@ async fn expand(
     // A film's pack can hold a whole series, whose episodes the grab does
     // not cover. The import reads the files the same way, a sibling series'
     // among them.
-    let not_the_parents = match &parent_row {
+    let single = match &parent_row {
         Some(row) => {
             let mut files = PackFile::all_of(filenames.iter().map(String::as_str));
             files.retain(|f| !claimed_by_films.contains(&f.idx));
@@ -1134,11 +1160,10 @@ async fn expand(
         }
         None => None,
     }
-    .map(|single| single.others)
     .unwrap_or_default();
     let mut parent_files: Vec<NamedFile<'_>> = parent_file_indices
         .iter()
-        .filter(|idx| !not_the_parents.contains(idx))
+        .filter(|idx| !single.others.contains(idx))
         .filter_map(|&idx| {
             let path = filenames.get(idx)?;
             let span = media::parse_file_path_for(path, &parent_anchors)?;
@@ -1157,8 +1182,9 @@ async fn expand(
         let later = later_season_files(&parent_files);
         parent_files.retain(|f| !later.contains(&f.idx));
     }
-    for NamedFile { span, .. } in parent_files {
+    for NamedFile { idx, span, .. } in parent_files {
         let slots: Vec<i32> = match pinned_offset {
+            _ if single.entry == Some(idx) => vec![1],
             Some(offset) => (span.first - offset..=span.last - offset).collect(),
             None => {
                 crate::services::grab_commit::file_slot_episodes(span, parent_numbering).collect()
@@ -1240,10 +1266,6 @@ async fn expand(
             .await;
         }
 
-        let parent_files: Vec<String> = parent_file_indices
-            .iter()
-            .map(|&i| filenames[i].clone())
-            .collect();
         routes.push(grabbed_torrents::GrabSeriesRoute {
             grab_id,
             series_id: parent_series_id,
@@ -1258,7 +1280,7 @@ async fn expand(
             episode_offset: match (parent_numbering.reading, pinned_offset) {
                 (Reading::Absolute, _) => parent_numbering.offset,
                 (_, Some(offset)) => offset,
-                _ => counts_on_from(&parent_files, parent_numbering, &parent_anchors),
+                _ => counts_on_from(&parent_paths, parent_numbering, &parent_anchors),
             },
         });
     }

@@ -339,6 +339,8 @@ pub struct Franchise {
     /// `reading::written_apart`. The entries' names have these words in
     /// their pieces.
     pub(super) apart: HashMap<String, Vec<String>>,
+    /// Set by `load`, which has the mappings.
+    pub(super) season_zero: Option<super::specials::SeasonZero>,
 }
 
 impl Franchise {
@@ -558,6 +560,7 @@ impl FranchiseGraph {
             entries,
             own_titled,
             apart,
+            season_zero: None,
         })
     }
 

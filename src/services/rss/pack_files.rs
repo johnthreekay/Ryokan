@@ -83,8 +83,10 @@ pub(super) async fn check(
     let release = cour_tags::Release {
         title: &item.title,
         files: &videos,
+        whole_list: &[],
         claimed: &[],
         is_batch: true,
+        left_over: false,
     };
     match cour_tags::numbering_for(db, row, None, &release).await {
         Some(numbering) if holds_the_part(row, numbering, &videos) => Ok(()),

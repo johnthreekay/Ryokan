@@ -647,6 +647,8 @@ impl GatePrecompute {
     ///   resolution or a group's own count then reads as a number
     ///   (`Slayers Premium 2001 - 063`). A special's number is left alone,
     ///   it counts the show's specials.
+    /// - It is another of the show's specials, by its title or by the number
+    ///   TVDB gives it (`One Piece - S00E04 - Movie 02` for Movie 1).
     pub fn whole_entry_refusal(
         &self,
         title: &str,
@@ -658,6 +660,9 @@ impl GatePrecompute {
         }
         let parsed = release_title::parse(title);
         let episodes = parsed.for_series(&self.anchors).episodes;
+        if let Some(number) = self.names_anothers_special(title, &parsed, &episodes) {
+            return Some(rss::WholeEntryRefusal::PastTheEntry(number));
+        }
         if let (Some(&first), Some(&last)) = (episodes.iter().min(), episodes.iter().max())
             && let Some(franchise) = self.franchise.as_ref()
             && !parsed.is_special_for(&self.anchors)
@@ -671,6 +676,24 @@ impl GatePrecompute {
             }
         }
         whole_entry.refusal(title, &episodes)
+    }
+
+    /// The number of a season 0 `title` that is another entry's
+    /// (`identify::whose_specials`), as the import would find. Not a
+    /// `S00E01`, which groups tag any film with.
+    fn names_anothers_special(
+        &self,
+        title: &str,
+        parsed: &release_title::ParsedTitle,
+        episodes: &HashSet<i32>,
+    ) -> Option<i32> {
+        let number = episodes
+            .iter()
+            .copied()
+            .find(|n| *n > 1 && episodes.len() == 1 && parsed.is_season_zero())?;
+        let names = [title.to_string()];
+        let whose = identify::whose_specials(self.franchise.as_ref()?, &names, number..=number);
+        (whose == identify::Specials::Anothers).then_some(number)
     }
 
     /// Whether `release` is a special of the show and no episode of the

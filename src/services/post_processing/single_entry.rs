@@ -22,6 +22,11 @@
 //! `Season 1/01 - Title`). A film word, the film's own title or a count no
 //! higher than the franchise's films makes it a film's.
 //!
+//! TVDB counts a show's films and OVAs through as season 0, so the number
+//! there is of no use: `Show - S00E08 - The Harbor` is told by the title after
+//! it (`identify::special_of`). An entry's only special is its episode 1
+//! whatever it is called (`cour_tags::own_specials`).
+//!
 //! A run of films (`01` to `08`, each its own entry) keeps its numbers, one
 //! tagged as a TVDB season under another name included
 //! (`may_count_its_parts`: `Monogatari - S09E02 - Kizumonogatari` of
@@ -38,7 +43,7 @@ use regex_lite::Regex;
 use sqlx::SqlitePool;
 
 use crate::models::{metadata_cache, series::Series};
-use crate::services::identify::{self, Franchise};
+use crate::services::identify::{self, Franchise, SpecialOf};
 use crate::services::manual_import::parse;
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
 use crate::services::{grab_commit, media};
@@ -217,7 +222,7 @@ pub(crate) fn read(
     let in_a_run =
         |v: &Video| v.span.is_some() && numbers.get(&v.show).is_some_and(|n| n.len() > 1);
 
-    let named: Vec<&Video> = videos
+    let mut named: Vec<&Video> = videos
         .iter()
         .filter(|v| {
             !v.parsed.half_episode
@@ -226,6 +231,31 @@ pub(crate) fn read(
                 && franchise.is_some_and(|f| identify::names_only_the_target(f, &v.parsed))
         })
         .collect();
+    // Its name on one of the show's specials, whatever the number.
+    if !named.iter().any(|v| v.wanted) {
+        let one_special = |v: &Video| v.span.filter(|s| s.season == Some(0) && s.first == s.last);
+        let specials: Vec<&Video> = videos
+            .iter()
+            .filter(|v| {
+                let named_so = |f: &Franchise| {
+                    identify::special_of(f, v.file) == Some(SpecialOf::Target)
+                        || !in_a_run(v) && identify::names_only_the_target(f, &v.parsed)
+                };
+                !v.parsed.half_episode
+                    && one_special(v).is_some()
+                    && franchise.is_some_and(named_so)
+            })
+            .collect();
+        // Under two numbers it is in two parts, and neither is known to be
+        // the entry.
+        let numbers: HashSet<i32> = specials
+            .iter()
+            .filter_map(|v| one_special(v).map(|s| s.first))
+            .collect();
+        if numbers.len() == 1 {
+            named = specials;
+        }
+    }
     let mut wanted_named = named.iter().filter(|v| v.wanted);
     let entry = match (wanted_named.next(), wanted_named.next()) {
         (Some(only), None) => Some(only.idx),
@@ -708,6 +738,64 @@ mod tests {
             landing(&["Show Title - S00E01.mkv", "The Harbor.mkv"]),
             [13]
         );
+    }
+
+    /// BlackRabbit's `(2014) - S00` pack (AnimeTosho 693217). TVDB has the
+    /// film at 8 among the show's specials.
+    #[test]
+    fn a_film_among_the_shows_specials_is_told_by_the_title_after_the_number() {
+        let show = franchise(
+            21684,
+            &[
+                (20458, "The Irregular at Magic High School", "TV", 26),
+                (
+                    21684,
+                    "The Irregular at Magic High School The Movie: The Girl Who Summons the Stars",
+                    "MOVIE",
+                    1,
+                ),
+                (
+                    130389,
+                    "The Irregular at Magic High School: Reminiscence Arc",
+                    "SPECIAL",
+                    1,
+                ),
+            ],
+        );
+        let film = "The Irregular at Magic High School (2014) - S00E08 - The Girl Who Summons \
+                    The Stars [Bluray-1080p][Opus 5.1][AV1]-BlackRabbit.mkv";
+        let arc = "The Irregular at Magic High School (2014) - S00E09 - The Irregular at Magic \
+                   High School Reminiscence Arc [Bluray-1080p][Opus 2.0][Dual Audio][AV1]\
+                   -BlackRabbit.mkv";
+        let title = "The Irregular at Magic High School The Movie: The Girl Who Summons the Stars";
+        let season: Vec<String> = (1..=26)
+            .map(|n| format!("The Irregular at Magic High School (2014) - S01E{n:02}.mkv"))
+            .collect();
+        for names in [
+            with(Vec::new(), &[film, arc]),
+            with(season.clone(), &[arc, film]),
+        ] {
+            let at = names.iter().position(|name| name == film).unwrap();
+            let read = read_names(&names, title, Some(&show));
+            assert_eq!(read.entry, Some(at));
+            assert_eq!(read.others.len(), names.len() - 1);
+        }
+        // The other one ticked: the film is in the pack, and it isn't that.
+        let read = one_ticked(&with(Vec::new(), &[film, arc]), 1, title, &show);
+        assert_eq!(read.entry, None);
+        assert!(read.others.contains(&1));
+        // No title to tell by.
+        let bare = ["Show Title - S00E08.mkv", "Show Title - S00E09.mkv"];
+        assert_eq!(
+            read_names(&with(Vec::new(), &bare), title, Some(&show)).entry,
+            None
+        );
+        // The film's own file outranks a special with its name.
+        let own =
+            "The Irregular at Magic High School The Movie - The Girl Who Summons the Stars.mkv";
+        let read = read_names(&with(Vec::new(), &[film, own]), title, Some(&show));
+        assert_eq!(read.entry, Some(1));
+        assert!(read.others.contains(&0));
     }
 
     /// A pack's specials are a run that could be the series' own. One of
