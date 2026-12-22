@@ -79,6 +79,7 @@ pub async fn add(
             Ok(SelectiveOutcome::Filtered(kept)) => Narrowing::Kept(kept),
             Ok(SelectiveOutcome::FullDownload) => Narrowing::WholePack,
             Ok(SelectiveOutcome::AwaitingFiles) => Narrowing::Owed,
+            Err(e) if download_client::is_link_error(&e) => return Err(e),
             Err(e) => {
                 logger::warn(
                     db,
@@ -89,8 +90,19 @@ pub async fn add(
                 .await;
                 // The client may have taken it before the error. Adding
                 // again says so, and is the grab's second try if not.
-                client.add_torrent(url, info_hash).await?;
-                Narrowing::Owed
+                let (_, hash) = client.add_torrent_returning_id(url, info_hash).await?;
+                // Under its real hash it can be a grab's download already,
+                // whose files are not this one's to choose.
+                let taken = !hash.eq_ignore_ascii_case(info_hash)
+                    && grabbed_torrents::pending_series_for_hash(db, &hash)
+                        .await
+                        .is_some();
+                let narrowing = if taken {
+                    Narrowing::NotAsked
+                } else {
+                    Narrowing::Owed
+                };
+                return Ok(Added { hash, narrowing });
             }
         };
         return Ok(Added {

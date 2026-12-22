@@ -155,7 +155,9 @@ You can't change a client's type from a torrent client to SABnzbd, or back, whil
 
 ### A grab never appears in qBittorrent
 
-qBittorrent reports success to Ryokan before it has fetched the `.torrent` file. If the fetch fails, the grab looks fine in Ryokan but never shows up in qBittorrent. Check qBittorrent's log:
+Ryokan downloads the `.torrent` file itself and hands it to qBittorrent, so qBittorrent doesn't need to reach your indexer. When the link gives no torrent (the indexer is down, the link has expired, or it holds an NZB), the grab fails and Ryokan says why instead of reporting it as grabbed.
+
+If the link needs a login that only qBittorrent has, Ryokan passes it the link and waits up to 35 seconds for the torrent to appear. When it doesn't, qBittorrent's log says why:
 
 ```sh
 docker compose logs qbittorrent | tail -50

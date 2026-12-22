@@ -1,5 +1,5 @@
 //! A film trilogy pack grabbed for one of its films while qBittorrent is
-//! slow to fetch the `.torrent` link, from the Grab click to the library.
+//! slow to get its file list, from the Grab click to the library.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ const FILMS: [&str; 3] = [
 ];
 
 /// qBittorrent 5.3 as far as one add goes: `torrents/add` answers before
-/// the link is fetched, the torrent is unknown until it is, and
+/// the link or the metadata is fetched, no file is known until it is, and
 /// `stopCondition=MetadataReceived` then stops it before any file
 /// downloads. A file downloads at once when the torrent runs with it
 /// ticked, and stays on disk when unticked later.
@@ -240,8 +240,22 @@ fn videos(dir: &Path) -> Vec<String> {
     found
 }
 
+/// `run_once` does nothing while another one runs in the process.
+static IMPORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A link only qBittorrent can fetch: the add waits for the torrent.
 #[tokio::test]
 async fn a_pack_whose_link_is_slow_still_brings_only_its_own_film() {
+    brings_only_its_own_film(Some("http://127.0.0.1:9/download/1.torrent")).await;
+}
+
+/// A magnet: the grab doesn't wait, and is narrowed when the list comes.
+#[tokio::test]
+async fn a_pack_whose_metadata_is_slow_still_brings_only_its_own_film() {
+    brings_only_its_own_film(None).await;
+}
+
+async fn brings_only_its_own_film(link: Option<&str>) {
     // Nothing here is to reach a provider.
     for base in [
         "RYOKAN_ANILIST_API_BASE",
@@ -299,7 +313,7 @@ async fn a_pack_whose_link_is_slow_still_brings_only_its_own_film() {
         UrlPath(PARTS[1].id),
         Json(json!({
             "url": format!("magnet:?xt=urn:btih:{HASH}"),
-            "torrent": "http://indexer.example/download/1.torrent",
+            "torrent": link,
             "title": TITLE,
             "group": "smol",
             "resolution": "1080p",
@@ -316,7 +330,10 @@ async fn a_pack_whose_link_is_slow_still_brings_only_its_own_film() {
     while videos(downloads.path()).is_empty() && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    post_processing::run_once(&state).await;
+    {
+        let _alone = IMPORT.lock().await;
+        post_processing::run_once(&state).await;
+    }
 
     assert_eq!(videos(downloads.path()), [FILMS[1]], "downloaded");
     assert_eq!(

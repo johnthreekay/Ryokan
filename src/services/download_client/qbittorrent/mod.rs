@@ -20,6 +20,7 @@
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -28,7 +29,7 @@ use tokio::sync::{Mutex, Notify};
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
-use crate::services::torrent_file::{self, FetchedRelease, TorrentFile};
+use crate::services::torrent_file::{self, FetchedRelease, LinkError, TorrentFile};
 
 /// How long a `/torrents/info` result is served from the cache. The
 /// Downloads page and every open series tab poll every 5 s, each a full
@@ -73,12 +74,13 @@ pub struct QbitClient {
     /// How long `set_seed_rules` waits for a fresh add to appear in the
     /// session ([`SESSION_WAIT`]; tests shorten it).
     session_wait: Duration,
+    /// How long an add waits for a link qBittorrent fetches itself
+    /// ([`LINK_WAIT`]; tests shorten it).
+    link_wait: Duration,
 }
 
 /// `torrents/add` answers before the torrent is in the session: the
-/// add is queued, and a `.torrent` URL is fetched first. A straight
-/// magnet is there within a few hundred milliseconds, and most links
-/// within ten seconds. qBittorrent itself gives a link thirty, and one
+/// add is queued. It is there within a few hundred milliseconds, and one
 /// slower than this wait is left to `post_processing::seed_rules`.
 const SESSION_WAIT: Duration = Duration::from_secs(10);
 
@@ -104,6 +106,9 @@ const STOP_AT_FILE_LIST: [AddOption; 3] = [
 /// How long a release's link may take to answer Ryokan. qBittorrent gets
 /// to try it after that.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// qBittorrent 5.x gives a link 30 s to answer.
+const LINK_WAIT: Duration = Duration::from_secs(35);
 
 /// How long the upload of a `.torrent` may take.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -202,14 +207,16 @@ impl QbitClient {
             torrents_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             torrents_fetch_done: Arc::new(Notify::new()),
             session_wait: SESSION_WAIT,
+            link_wait: LINK_WAIT,
         }
     }
 
-    /// A shorter wait for a torrent to appear, for a test of the case
+    /// Shorter waits for a torrent to appear, for a test of the case
     /// where it never does.
     #[cfg(test)]
     pub(crate) fn with_session_wait(mut self, wait: Duration) -> Self {
         self.session_wait = wait;
+        self.link_wait = wait;
         self
     }
 
@@ -490,7 +497,8 @@ impl QbitClient {
             let outcome = self.add_url(url, info_hash, options).await?;
             return Ok((outcome, info_hash.to_string()));
         }
-        // An indexer counts every fetch: none for a client that is down.
+        // An indexer counts every fetch: none for a client that would not
+        // let Ryokan in.
         self.ensure_login().await?;
         match torrent_file::fetch_release(url, FETCH_TIMEOUT).await {
             Ok(FetchedRelease::Torrent(file)) => {
@@ -517,18 +525,73 @@ impl QbitClient {
                 let outcome = self.add_url(&magnet, &id, options).await?;
                 Ok((outcome, id))
             }
-            Ok(FetchedRelease::Nzb) => {
-                Err("The link is an NZB, and qBittorrent takes torrents".into())
-            }
+            Ok(FetchedRelease::Nzb) => Err(super::link_error(
+                "it is an NZB, and qBittorrent takes torrents",
+            )),
             // With a hash the indexer does know a torrent here, so the
             // page may be a login that qBittorrent holds the cookie for.
             Ok(FetchedRelease::NoRelease) if info_hash.is_empty() => {
-                Err("The link is a web page, not a torrent".into())
+                Err(super::link_error("it is a web page"))
             }
-            Ok(FetchedRelease::NoRelease) | Err(_) => {
-                let outcome = self.add_url(url, info_hash, options).await?;
-                Ok((outcome, info_hash.to_string()))
+            Ok(FetchedRelease::NoRelease) => {
+                self.add_unread_link(url, info_hash, options, "it is a web page")
+                    .await
             }
+            Err(e @ LinkError::Refused(_)) => Err(super::link_error(&e.to_string())),
+            Err(e) => {
+                self.add_unread_link(url, info_hash, options, &e.to_string())
+                    .await
+            }
+        }
+    }
+
+    /// Let qBittorrent fetch a link whose torrent Ryokan could not give it
+    /// (`why`): it may hold the site's cookie or reach a host Ryokan can't.
+    /// Added only once a torrent turns up, since its answer comes before
+    /// the fetch.
+    async fn add_unread_link(
+        &self,
+        url: &str,
+        info_hash: &str,
+        options: &[AddOption],
+        why: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        let listed = || async {
+            let items = self.list_scoped_uncached().await?;
+            Ok::<HashSet<String>, String>(items.into_iter().map(|t| t.hash).collect())
+        };
+        let before = if info_hash.is_empty() {
+            listed().await?
+        } else {
+            HashSet::new()
+        };
+        let outcome = self.add_url(url, info_hash, options).await?;
+        if outcome == AddOutcome::AlreadyPresent {
+            return Ok((outcome, info_hash.to_string()));
+        }
+        let deadline = tokio::time::Instant::now() + self.link_wait;
+        loop {
+            let arrived = if info_hash.is_empty() {
+                // A new torrent shows that something came. Whether it is
+                // this release's can't be told (another add may be
+                // running), so its hash is not given as the id.
+                listed()
+                    .await
+                    .is_ok_and(|now| now.iter().any(|hash| !before.contains(hash)))
+            } else {
+                self.has_torrent(info_hash).await
+            };
+            if arrived {
+                self.invalidate_torrents_cache().await;
+                return Ok((outcome, info_hash.to_string()));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(super::link_error(&format!(
+                    "{why}, and qBittorrent did not get it from the link within {} seconds",
+                    self.link_wait.as_secs()
+                )));
+            }
+            tokio::time::sleep(Duration::from_secs(1).min(self.link_wait)).await;
         }
     }
 
@@ -579,7 +642,8 @@ impl QbitClient {
         // A proxy in front of qBittorrent can refuse a large upload
         // (nginx: over 1 MB by default). The link is short.
         if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            return self.add_url(url, info_hash, options).await;
+            let why = "the server in front of qBittorrent refused the file as too large";
+            return Ok(self.add_unread_link(url, info_hash, options, why).await?.0);
         }
         self.add_answer(resp, url, info_hash).await
     }
@@ -777,7 +841,14 @@ impl DownloadClient for QbitClient {
         }
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        let outcome = self.add(url, &hash_lc, &STOP_AT_FILE_LIST).await?.0;
+        let (outcome, id) = self.add(url, &hash_lc, &STOP_AT_FILE_LIST).await?;
+        // Waited for under the wrong hash, it would stay stopped for good.
+        // The caller asks for the right one (`grab_narrowing::add`).
+        if !id.eq_ignore_ascii_case(&hash_lc) {
+            return Err(format!(
+                "the release's torrent has the hash {id}, not the {hash_lc} its indexer gave"
+            ));
+        }
         // One that was there and sits stopped without its file list
         // fetches it only once started.
         if outcome == AddOutcome::AlreadyPresent

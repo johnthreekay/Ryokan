@@ -67,6 +67,21 @@ pub(crate) fn still_starting(err: &str) -> bool {
     err.starts_with(deluge::DAEMON_STARTING)
 }
 
+/// How the error starts when a release's link gave no torrent, as opposed
+/// to a client that failed or refused one.
+const LINK_ERROR: &str = "No torrent from the release's link";
+
+/// The error of an add whose link gave no torrent, and why.
+pub(crate) fn link_error(why: &str) -> String {
+    format!("{LINK_ERROR}: {why}")
+}
+
+/// Whether a failed add is the link's doing. The same link again would
+/// fail again.
+pub(crate) fn is_link_error(err: &str) -> bool {
+    err.starts_with(LINK_ERROR)
+}
+
 /// Refuse a release URL that isn't `magnet:`, `http://` or `https://`
 /// (case-insensitive). Every add method calls this before any request.
 /// The URLs come from feeds, indexers and autobrr; Transmission's

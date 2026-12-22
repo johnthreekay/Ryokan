@@ -299,6 +299,79 @@ async fn the_same_series_monitored_takes_a_release() {
     );
 }
 
+/// qBittorrent accepts a link before it fetches it. A link that failed
+/// once must not leave the release counted as grabbed, or no later sync
+/// takes it.
+#[tokio::test]
+async fn a_release_whose_link_failed_is_taken_by_the_next_sync() {
+    use ryokan::services::download_client::qbittorrent::QbitClient;
+    const TORRENT: &[u8] = b"d4:infod6:lengthi5e4:name5:a.mkv6:pieces0:ee";
+    let hash = ryokan::services::torrent_file::torrent_info_hash(TORRENT).unwrap();
+
+    let qbit = MockServer::start().await;
+    for (verb, at, answer) in [
+        (
+            "POST",
+            "/api/v2/auth/login",
+            ResponseTemplate::new(200).set_body_string("Ok."),
+        ),
+        (
+            "GET",
+            "/api/v2/torrents/info",
+            ResponseTemplate::new(200).set_body_string("[]"),
+        ),
+        (
+            "POST",
+            "/api/v2/torrents/add",
+            ResponseTemplate::new(202).set_body_string("{\"pending_count\":1}"),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(answer)
+            .mount(&qbit)
+            .await;
+    }
+    let mut rig = Rig::new().await;
+    let client = QbitClient::new(&qbit.uri(), "admin", "adminadmin", "anime");
+    rig.state = build_test_app_state(
+        rig.db.clone(),
+        Some(Arc::new(client) as Arc<dyn DownloadClient>),
+    );
+    rig.series(9203, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    let release = format!(
+        "<item><title>[GroupA] Yoru no Kurage wa Oyogenai - 05 (1080p)</title>\
+         <guid>guid-05</guid><nyaa:infohash>{hash}</nyaa:infohash>\
+         <enclosure url=\"{}/download/05.torrent\" type=\"application/x-bittorrent\"/></item>",
+        rig.mock.uri()
+    );
+    let link = |answer| {
+        Mock::given(method("GET"))
+            .and(path("/download/05.torrent"))
+            .respond_with(answer)
+    };
+
+    rig.serve(std::slice::from_ref(&release)).await;
+    link(ResponseTemplate::new(503)).mount(&rig.mock).await;
+    let summary = rig.sync().await;
+    assert_eq!(summary.grabbed, 0, "{:#?}", rig.decisions().await);
+
+    rig.serve(&[release]).await;
+    link(ResponseTemplate::new(200).set_body_bytes(TORRENT))
+        .mount(&rig.mock)
+        .await;
+    let summary = rig.sync().await;
+    assert_eq!(summary.grabbed, 1, "{:#?}", rig.decisions().await);
+    let sent = qbit.received_requests().await.unwrap();
+    let adds: Vec<_> = sent
+        .iter()
+        .filter(|r| r.url.path() == "/api/v2/torrents/add")
+        .collect();
+    assert_eq!(adds.len(), 1);
+    assert!(String::from_utf8_lossy(&adds[0].body).contains("filename="));
+}
+
 // ── What is already downloading ──────────────────────────────────────
 
 /// One episode's grab, set to `state` after the sync that made it (and

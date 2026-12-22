@@ -28,6 +28,7 @@ fn films() -> Vec<DownloadFile> {
 enum Add {
     NoListYet,
     Fails,
+    BadLink,
     NeverAnswers,
 }
 
@@ -35,6 +36,8 @@ struct PackClient {
     add: Add,
     /// What a plain add answers when it is no success.
     refuses: Option<&'static str>,
+    /// The hash a plain add finds in the release, when it is another.
+    holds: Option<&'static str>,
     files: Mutex<Vec<DownloadFile>>,
     fails_to_narrow: Mutex<bool>,
     /// Every call that changes the client, in order.
@@ -46,6 +49,7 @@ impl PackClient {
         Arc::new(Self {
             add,
             refuses: None,
+            holds: None,
             files: Mutex::new(files),
             fails_to_narrow: Mutex::new(false),
             calls: Mutex::new(Vec::new()),
@@ -73,6 +77,14 @@ impl DownloadClient for PackClient {
             None => Ok(AddOutcome::Added),
         }
     }
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        let outcome = self.add_torrent(url, hash).await?;
+        Ok((outcome, self.holds.unwrap_or(hash).to_string()))
+    }
     async fn add_torrent_with_file_filter(
         &self,
         _url: &str,
@@ -83,6 +95,7 @@ impl DownloadClient for PackClient {
         match self.add {
             Add::NoListYet => Ok(SelectiveOutcome::AwaitingFiles),
             Add::Fails => Err("connection reset".into()),
+            Add::BadLink => Err(download_client::link_error("it answered with status 404")),
             Add::NeverAnswers => std::future::pending().await,
         }
     }
@@ -323,6 +336,49 @@ async fn an_add_that_failed_to_narrow_is_not_taken_as_the_whole_pack() {
 
     assert_eq!(added.narrowing, Narrowing::Owed);
     assert_eq!(client.calls(), ["narrowing add", "add"]);
+}
+
+/// A second try would wait as long for the same link again.
+#[tokio::test]
+async fn a_link_that_gave_no_torrent_is_asked_once() {
+    let client = PackClient::new(Add::BadLink, films());
+    let (state, series_id) = library(&client, true).await;
+    let ahead = row_ahead(&state.db, series_id).await;
+
+    let refused = add_pack(&state.db, &client, &ahead).await;
+
+    assert!(refused.unwrap_err().contains("status 404"));
+    assert_eq!(client.calls(), ["narrowing add"]);
+}
+
+/// The indexer named another hash than the release has. The grab goes by
+/// the release's own, unless a grab downloads it already: that one chose
+/// its files.
+#[tokio::test]
+async fn a_release_with_another_hash_than_its_indexer_gave_is_narrowed_under_its_own() {
+    const REAL: &str = "4e3fb14ed7db863dfed06b609c1b0f18a8b3a91c";
+    for held in [false, true] {
+        let mut client = PackClient::new(Add::Fails, films());
+        Arc::get_mut(&mut client).unwrap().holds = Some(REAL);
+        let (state, series_id) = library(&client, true).await;
+        if held {
+            grabbed_torrents::record_grab(&state.db, REAL, PACK, series_id, &[1], true)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let ahead = row_ahead(&state.db, series_id).await;
+
+        let added = add_pack(&state.db, &client, &ahead).await.unwrap();
+
+        assert_eq!(added.hash, REAL);
+        let expected = if held {
+            Narrowing::NotAsked
+        } else {
+            Narrowing::Owed
+        };
+        assert_eq!(added.narrowing, expected, "held={held}");
+    }
 }
 
 #[tokio::test]
