@@ -1332,8 +1332,14 @@ async fn refresh_series_metadata_inner(
                 OffsetPlan::Walk => Some(anime_relations::walk_only(db, stored_anilist_id).await),
             };
         if let Some((cumulative, offset_source)) = write {
+            // With nothing before it the walk ends where it starts, however
+            // much of the rest of the tree is missing.
+            let starts_the_chain = authoritative_detail
+                && cumulative == 0
+                && !local_metadata::has_earlier_entry(db, stored_anilist_id).await;
             let offset_known = matches!(offset_source, anime_relations::OffsetSource::Rule(_))
-                || offset_authoritative;
+                || offset_authoritative
+                || starts_the_chain;
             let tag_season = offset_source
                 .tag_season_to_store(tracked, stored_anilist_id, cumulative)
                 .await;

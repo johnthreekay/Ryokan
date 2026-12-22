@@ -26,6 +26,11 @@
 //! download the episode again. And it is never replaced: an import only
 //! takes the place of an own file.
 //!
+//! An unclear season can also be one that is not known yet. A new series'
+//! relations arrive minutes after its row, and until then nothing says it
+//! is a first season ([`SeriesFiles::undecided_episodes`]). What is
+//! written down from such a file is written to be decided again.
+//!
 //! While the mappings are not loaded (the first seconds after a
 //! start, or while their download fails with no copy on disk) they could
 //! take any season away, so every later season's tag is unclear: neither
@@ -70,6 +75,9 @@ pub struct OwnSeason {
     later: bool,
     /// The series is a season's second part or later.
     later_part: bool,
+    /// More will be known: the mappings or the series' relations are not
+    /// in yet, and may make an unclear tag another season's.
+    undecided: bool,
 }
 
 /// Whose a file is, by its season tag.
@@ -172,6 +180,7 @@ impl OwnSeason {
                 alone: BTreeSet::new(),
                 later,
                 later_part,
+                undecided: true,
             };
         };
         let placements: Vec<_> = placements.into_iter().filter(|p| p.season > 0).collect();
@@ -195,19 +204,22 @@ impl OwnSeason {
                 }
             }
         }
-        let known = split.is_some()
-            || tvdb_season.is_some()
-            || !named.is_empty()
-            || (!later_part && is_first_season(db, row, &placements).await);
+        let placed = split.is_some() || tvdb_season.is_some() || !named.is_empty();
+        let first = if placed || later_part {
+            Some(false)
+        } else {
+            is_first_season(db, row, &placements).await
+        };
         Self {
             own,
             unclear,
             unconfirmed: BTreeSet::new(),
             split,
-            known,
+            known: placed || first == Some(true),
             alone,
             later,
             later_part,
+            undecided: first.is_none(),
         }
     }
 
@@ -280,6 +292,8 @@ impl OwnSeason {
                         .is_some_and(|season| self.unconfirmed.contains(&season))
                     {
                         read.unconfirmed.push(file.clone());
+                    } else if self.undecided {
+                        read.undecided.push(file.clone());
                     }
                     read.unclear.push(file);
                 }
@@ -323,26 +337,32 @@ async fn shares_tvdb_season(db: &SqlitePool, series_id: i64, tvdb_id: i64, seaso
     .is_ok_and(|others| others > 0)
 }
 
+/// Whether everything that could say whose a file in the series' folder is
+/// has come in. A season can be unclear all the same.
+pub async fn is_settled(db: &SqlitePool, row: &series::Series) -> bool {
+    !OwnSeason::of(db, row).await.undecided
+}
+
 /// Whether a series whose names and stored ids say nothing can only be a
 /// first season: its offset was worked out and is 0, and the mappings
 /// have it in TVDB's season 1 or, where they do not place it, it has no
 /// prequel of any kind. The offset alone is not enough: it counts TV
-/// seasons, and a season can follow a film.
+/// seasons, and a season can follow a film. `None` while the offset is not
+/// known.
 async fn is_first_season(
     db: &SqlitePool,
     row: &series::Series,
     placements: &[anibridge::TvdbPlacement],
-) -> bool {
-    if !matches!(
-        series::absolute_offset_if_known(db, row.id).await,
-        Ok(Some(0))
-    ) {
-        return false;
+) -> Option<bool> {
+    if !placements.is_empty() && !placements.iter().any(|p| p.season == 1) {
+        return Some(false);
     }
-    if placements.is_empty() {
-        !local_metadata::has_earlier_entry(db, row.anilist_id).await
-    } else {
-        placements.iter().any(|p| p.season == 1)
+    match series::absolute_offset_if_known(db, row.id).await {
+        Ok(Some(0)) => Some(
+            !placements.is_empty() || !local_metadata::has_earlier_entry(db, row.anilist_id).await,
+        ),
+        Ok(Some(_)) => Some(false),
+        _ => None,
     }
 }
 
@@ -356,6 +376,9 @@ pub struct SeriesFiles {
     /// The unclear files that are the series' own by its names or stored
     /// ids, read while the mappings were not loaded: shown as before.
     unconfirmed: Vec<EpisodeFile>,
+    /// The other unclear files, while more is still to come that could say
+    /// whose they are.
+    undecided: Vec<EpisodeFile>,
     shows_all: bool,
 }
 
@@ -396,6 +419,25 @@ impl SeriesFiles {
             .difference(&own)
             .copied()
             .collect()
+    }
+
+    /// The episodes held only by a file that may yet turn out to be
+    /// another season's.
+    pub fn undecided_episodes(&self) -> HashSet<i32> {
+        let settled = self
+            .own
+            .iter()
+            .chain(self.unclear.iter().filter(|file| !self.is_undecided(file)));
+        let settled = episodes(settled);
+        episodes(self.undecided.iter())
+            .difference(&settled)
+            .copied()
+            .collect()
+    }
+
+    /// Whether the file may yet turn out to be another season's.
+    pub fn is_undecided(&self, file: &EpisodeFile) -> bool {
+        self.undecided.iter().any(|f| f.filename == file.filename)
     }
 }
 

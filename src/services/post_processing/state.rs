@@ -80,6 +80,8 @@ pub struct LibraryClassifyReport {
     pub files_scanned: usize,
     pub files_classified: usize,
     pub files_needing_review: usize,
+    /// Files left alone until it is known whose season they are.
+    pub files_undecided: usize,
 }
 
 impl LibraryClassifyReport {
@@ -379,10 +381,15 @@ async fn scan_for_unclassified(
                 super::split_by_own_name(&state.db, row, shared).await
             };
 
-            // A tag row says the episode is here, so another season's file
-            // (`present` past `files.own`) never writes one.
+            // Another season's file is not in `present`. One that may yet
+            // turn out to be keeps a row that is there and writes none: a
+            // tag row says the episode is here.
             let own_files = files.own.len();
             for (at, file) in present.iter().enumerate() {
+                if files.is_undecided(file) {
+                    report.files_undecided += 1;
+                    continue;
+                }
                 report.files_scanned += 1;
 
                 // An episode needs a row when it has none, or an empty or

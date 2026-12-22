@@ -25,6 +25,11 @@
 //!   ([`settle`]). A row set by hand is never provisional.
 //! - Through episode n: the split both modes are named for.
 //!
+//! A row is provisional too when the only file that holds its episode
+//! carries a later season's tag and it is not known yet whose season that
+//! is (`own_season`, the first minutes after an add). It counts as on disk
+//! until then, and the first pass that knows decides it again.
+//!
 //! Future Episodes is "not aired yet" at the moment the mode is applied.
 //! That moment's count is kept on the series (`monitoring::future_after`),
 //! because its rows are often written later (a series added before its
@@ -40,7 +45,9 @@ use crate::{
         config, episode_airings,
         local_metadata::{self, Aired},
         metadata_cache,
-        monitoring::{self, EpisodeMonitorState, MonitorMode},
+        monitoring::{
+            self, AIRED_UNKNOWN, EpisodeMonitorState, MonitorMode, SEASON_UNKNOWN, Settled,
+        },
         series,
     },
     services::{anilist, media, own_season},
@@ -207,7 +214,7 @@ async fn recompute_locked(
         })
         .collect();
 
-    monitoring::replace_series_states_as(db, row.id, &states, facts.provisional())
+    monitoring::replace_series_states_as(db, row.id, &states, |ep| facts.provisional(ep))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -229,8 +236,8 @@ pub async fn ensure_series_monitoring_rows(
 /// series' cached detail.
 ///
 /// Gives every episode with no row the one its mode says, and touches no
-/// existing row, except a provisional one once it is known how far the
-/// series has aired ([`settle`]).
+/// existing row, except a provisional one once what it waits for is known
+/// ([`settle`]).
 pub async fn ensure_series_monitoring_rows_with_detail(
     db: &SqlitePool,
     tracked: &series::Series,
@@ -242,9 +249,11 @@ pub async fn ensure_series_monitoring_rows_with_detail(
     let (have, monitored, provisional) = monitoring::rows_within(db, tracked.id, due)
         .await
         .map_err(|e| e.to_string())?;
-    // A provisional row is no reason to walk the folder while nothing says
-    // how far the series has aired.
-    let to_settle = provisional > 0 && aired_through(db, tracked, &known).await != Aired::Unknown;
+    // A provisional row is no reason to walk the folder while what it
+    // waits for is still not known.
+    let to_settle = (provisional & AIRED_UNKNOWN != 0
+        && aired_through(db, tracked, &known).await != Aired::Unknown)
+        || (provisional & SEASON_UNKNOWN != 0 && own_season::is_settled(db, tracked).await);
     if have >= i64::from(due) && !to_settle {
         return Ok(MonitoringSummary {
             mode,
@@ -318,7 +327,7 @@ pub async fn ensure_series_monitoring_rows_with_detail(
             })
         })
         .collect();
-    monitoring::add_states_as(db, row.id, &new, facts.provisional())
+    monitoring::add_states_as(db, row.id, &new, |ep| facts.provisional(ep))
         .await
         .map_err(|e| e.to_string())?;
     settle(db, row.id, &facts).await?;
@@ -333,39 +342,54 @@ pub async fn ensure_series_monitoring_rows_with_detail(
     })
 }
 
-/// Decide a series' provisional rows again once something says how far it
-/// has aired.
+/// Decide a series' provisional rows again once what they wait for is
+/// known. How far it has aired:
 ///
 /// - Missing Episodes: unaired episodes lose their row until they air.
 /// - Future Episodes: episodes that have aired by now were the backlog and
 ///   are turned off.
 /// - A series that has ended keeps its rows: MyAnimeList calls a series
 ///   finished the day its last episode airs, before any release exists.
+///
+/// Whose season a file is of: the row is what the mode says now that the
+/// episode is known to be on disk or not, for an ended series as well.
 async fn settle(db: &SqlitePool, series_id: i64, facts: &Facts) -> Result<(), String> {
-    let Aired::Through(aired) = facts.aired else {
-        return Ok(());
-    };
-    let provisional = monitoring::provisional_episodes(db, series_id)
+    if let Aired::Through(aired) = facts.aired {
+        let rows = monitoring::provisional_episodes(db, series_id, AIRED_UNKNOWN)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|ep| {
+                let settled = match facts.mode {
+                    MonitorMode::Missing if !facts.ended && i64::from(ep) > aired => {
+                        Settled::Dropped
+                    }
+                    MonitorMode::Future if !facts.ended => {
+                        Settled::Monitored(facts.decide(ep, false) == Some(true))
+                    }
+                    _ => Settled::Stands,
+                };
+                (ep, settled)
+            })
+            .collect::<Vec<_>>();
+        monitoring::settle_provisional(db, series_id, AIRED_UNKNOWN, &rows)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let rows = monitoring::provisional_episodes(db, series_id, SEASON_UNKNOWN)
         .await
-        .map_err(|e| e.to_string())?;
-    if provisional.is_empty() {
-        return Ok(());
-    }
-    let mut decided = Vec::new();
-    let mut dropped = Vec::new();
-    match facts.mode {
-        MonitorMode::Missing if !facts.ended => {
-            dropped.extend(provisional.iter().filter(|ep| i64::from(**ep) > aired));
-        }
-        MonitorMode::Future if !facts.ended => {
-            decided.extend(provisional.iter().map(|ep| EpisodeMonitorState {
-                episode_number: *ep,
-                monitored: facts.decide(*ep, false) == Some(true),
-            }));
-        }
-        _ => {}
-    }
-    monitoring::settle_provisional(db, series_id, &decided, &dropped)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|ep| !facts.on_disk.undecided.contains(ep))
+        .map(|ep| {
+            let settled = match facts.decide(ep, false) {
+                Some(monitored) => Settled::Monitored(monitored),
+                None => Settled::Dropped,
+            };
+            (ep, settled)
+        })
+        .collect::<Vec<_>>();
+    monitoring::settle_provisional(db, series_id, SEASON_UNKNOWN, &rows)
         .await
         .map_err(|e| e.to_string())
 }
@@ -422,7 +446,7 @@ pub async fn folder_changed(
             future_after,
         };
         let decided: Vec<EpisodeMonitorState> = before
-            .symmetric_difference(&facts.on_disk)
+            .symmetric_difference(&facts.on_disk.episodes)
             .copied()
             .filter(|ep| (1..=known.total).contains(ep))
             .filter_map(|ep| {
@@ -434,7 +458,7 @@ pub async fn folder_changed(
                     })
             })
             .collect();
-        monitoring::put_states_as(db, row.id, &decided, facts.provisional())
+        monitoring::put_states_as(db, row.id, &decided, |ep| facts.provisional(ep))
             .await
             .map_err(|e| e.to_string())?;
     }
@@ -467,7 +491,9 @@ pub async fn ensure_rows_for_aired(
         let total = i64::from(s.episodes.unwrap_or(0));
         let state = local_metadata::aired_state(&s.status, total, aired.get(&s.id).copied());
         let (count, last, provisional) = rows.get(&s.id).copied().unwrap_or((0, 0, 0));
-        if provisional == 0 || state == Aired::Unknown {
+        let to_settle = (provisional & AIRED_UNKNOWN != 0 && state != Aired::Unknown)
+            || (provisional & SEASON_UNKNOWN != 0 && own_season::is_settled(db, s).await);
+        if !to_settle {
             let bound = state.or_total(total);
             let due = if total > 0 { bound.min(total) } else { bound };
             if count >= due && count == last {
@@ -649,11 +675,15 @@ fn reads_disk(mode: MonitorMode) -> bool {
 /// The episodes in a series' folder, read before [`MONITOR_LOCK`] is
 /// taken: the lock is process-wide, and a slow share walked under it
 /// would hold up every other writer.
+#[derive(Default)]
 struct OnDisk {
     /// The folder that was read. A writer that finds another one on the
     /// row once it holds the lock reads again.
     folder: String,
     episodes: HashSet<i32>,
+    /// The ones among them that may yet turn out to be another season's
+    /// (`own_season::SeriesFiles::undecided_episodes`).
+    undecided: HashSet<i32>,
 }
 
 impl OnDisk {
@@ -664,13 +694,13 @@ impl OnDisk {
             .flatten()
             .unwrap_or_default();
         let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
-        let episodes =
+        let files =
             own_season::read_files(db, row.id, i64::from(row.episodes.unwrap_or(0)), disk_files)
-                .await
-                .present_episodes();
+                .await;
         Self {
             folder: row.folder_name.clone(),
-            episodes,
+            episodes: files.present_episodes(),
+            undecided: files.undecided_episodes(),
         }
     }
 
@@ -687,21 +717,20 @@ impl OnDisk {
         }
     }
 
-    /// The episodes on disk for `row` as it stands under the lock: the
-    /// scan made before it, unless the mode or the folder changed in
-    /// between.
+    /// What is on disk for `row` as it stands under the lock: the scan made
+    /// before it, unless the mode or the folder changed in between.
     async fn current(
         scan: Option<Self>,
         db: &SqlitePool,
         row: &series::Series,
         mode: MonitorMode,
-    ) -> HashSet<i32> {
+    ) -> Self {
         if !reads_disk(mode) {
-            return HashSet::new();
+            return Self::default();
         }
         match scan {
-            Some(scan) if scan.folder == row.folder_name => scan.episodes,
-            _ => Self::read(db, row).await.episodes,
+            Some(scan) if scan.folder == row.folder_name => scan,
+            _ => Self::read(db, row).await,
         }
     }
 }
@@ -711,20 +740,28 @@ struct Facts {
     mode: MonitorMode,
     ended: bool,
     aired: Aired,
-    on_disk: HashSet<i32>,
+    on_disk: OnDisk,
     /// Under Future Episodes: how many episodes had aired when the mode
     /// was applied (`monitoring::future_after`).
     future_after: Option<i64>,
 }
 
 impl Facts {
-    /// True when the rows these facts decide are a guess: the mode asks
-    /// what has aired, and nothing says. They are written provisional
-    /// and decided again by [`settle`].
-    fn provisional(&self) -> bool {
-        !self.ended
+    /// What the row these facts decide for an episode is a guess about, as
+    /// bits: the mode asks what has aired, or what is on disk, and nothing
+    /// says. Such a row is decided again by [`settle`].
+    fn provisional(&self, episode: i32) -> i64 {
+        let mut why = 0;
+        if !self.ended
             && self.aired == Aired::Unknown
             && matches!(self.mode, MonitorMode::Missing | MonitorMode::Future)
+        {
+            why |= AIRED_UNKNOWN;
+        }
+        if self.on_disk.undecided.contains(&episode) {
+            why |= SEASON_UNKNOWN;
+        }
+        why
     }
 
     fn decide(&self, episode: i32, late: bool) -> Option<bool> {
@@ -740,11 +777,11 @@ impl Facts {
         };
         monitored_by_mode(
             self.mode,
-            self.on_disk.contains(&episode),
+            self.on_disk.episodes.contains(&episode),
             aired,
             self.ended,
             late || was_ahead,
-            self.on_disk.iter().all(|have| episode > *have),
+            self.on_disk.episodes.iter().all(|have| episode > *have),
         )
     }
 }
@@ -1370,6 +1407,99 @@ mod row_tests {
         }
     }
 
+    /// Whose season `S02E03` is of is not known until the series' relations
+    /// are in. Its episode counts as on disk until then, and is decided
+    /// again when they are.
+    #[tokio::test]
+    async fn an_episode_of_an_unknown_season_is_decided_when_the_season_is_known() {
+        let _guard = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        crate::services::anibridge::seed_tvdb_placements_for_tests(&[]).await;
+        let db = in_memory_pool().await;
+        let root = tempfile::tempdir().unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut next = 60;
+        // (mode, status, the guess, a first season, a later one). Episode 6
+        // is turned off by hand in between.
+        for (mode, status, guess, first, later) in [
+            (
+                MonitorMode::Missing,
+                "FINISHED",
+                vec![1, 2, 4, 7, 8],
+                vec![1, 2, 3, 4, 7, 8],
+                vec![1, 2, 4, 7, 8],
+            ),
+            (
+                MonitorMode::Existing,
+                "FINISHED",
+                vec![3, 5, 6],
+                vec![5],
+                vec![3, 5],
+            ),
+            // Two have aired.
+            (
+                MonitorMode::Missing,
+                "RELEASING",
+                vec![1, 2],
+                vec![1, 2],
+                vec![1, 2],
+            ),
+            (
+                MonitorMode::Future,
+                "RELEASING",
+                vec![4, 7, 8],
+                vec![3, 4, 7, 8],
+                vec![4, 7, 8],
+            ),
+        ] {
+            for (offset, expected) in [(0, &first), (12, &later)] {
+                next += 1;
+                let id = airing_series(&db, next, Some(8)).await;
+                set_status(&db, id, status).await;
+                for ep in 1..=8 {
+                    slot(&db, id, ep, i64::from(ep - 3) * 7 * DAY + 3600).await;
+                }
+                let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+                let folder = root.path().join(row.folder_name);
+                std::fs::create_dir_all(&folder).unwrap();
+                for tag in ["S01E05", "S02E03", "S02E06"] {
+                    std::fs::write(folder.join(format!("Show - {tag}.mkv")), b"x").unwrap();
+                }
+
+                choose(&db, id, mode).await;
+                let what = format!("{mode:?} {status} offset {offset}");
+                assert_eq!(monitored(&db, id).await, guess, "{what}");
+                monitoring::set_episode_monitored(&db, id, 6, false)
+                    .await
+                    .unwrap();
+                ensure(&db, id).await;
+                assert_eq!(look_at_library(&db).await, 0, "{what}: nothing new");
+
+                sqlx::query(
+                    "UPDATE series SET cumulative_offset_known = 1, \
+                     cumulative_prior_episodes = ? WHERE id = ?",
+                )
+                .bind(offset)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+                look_at_library(&db).await;
+                assert_eq!(monitored(&db, id).await, *expected, "{what}");
+                assert!(provisional(&db, id).await.is_empty(), "{what}");
+                assert_eq!(look_at_library(&db).await, 0, "{what}: settled");
+            }
+        }
+        crate::services::anibridge::clear_cache_for_tests().await;
+    }
+
     /// An episode that has aired since its series' rows were written
     /// gets its row from one look at the library, and only its series is
     /// opened for it.
@@ -1492,7 +1622,9 @@ mod row_tests {
     }
 
     async fn provisional(db: &SqlitePool, id: i64) -> Vec<i32> {
-        monitoring::provisional_episodes(db, id).await.unwrap()
+        monitoring::provisional_episodes(db, id, AIRED_UNKNOWN | SEASON_UNKNOWN)
+            .await
+            .unwrap()
     }
 
     /// The pages that list the whole library look at every series' rows.

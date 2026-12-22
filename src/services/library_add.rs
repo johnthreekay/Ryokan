@@ -412,13 +412,18 @@ impl Hydration {
 
     /// Start one series' part, and hand back its metadata task.
     fn of(&self, state: &AppState, tracked: &series::Series) -> tokio::task::JoinHandle<()> {
-        start_classify_scan(state, tracked);
-        tokio::spawn(hydrate_metadata(
+        let (hydrated, metadata_in) = tokio::sync::oneshot::channel();
+        start_classify_scan(state, tracked, metadata_in);
+        let hydration = hydrate_metadata(
             state.clone(),
             tracked.clone(),
             self.airings.clone(),
             self.turn.clone(),
-        ))
+        );
+        tokio::spawn(async move {
+            hydration.await;
+            let _ = hydrated.send(());
+        })
     }
 }
 
@@ -492,7 +497,13 @@ async fn hydrate_metadata(
     }
 }
 
-fn start_classify_scan(state: &AppState, tracked: &series::Series) {
+/// `metadata_in` ends once the series' metadata task has: a file whose
+/// season nothing says before that is looked at then.
+fn start_classify_scan(
+    state: &AppState,
+    tracked: &series::Series,
+    metadata_in: tokio::sync::oneshot::Receiver<()>,
+) {
     let id = tracked.id;
     // Classify files already in the folder now, instead of leaving them
     // UNKNOWN until the 6-hour `library_classify` sweep.
@@ -512,6 +523,9 @@ fn start_classify_scan(state: &AppState, tracked: &series::Series) {
                 ),
             )
             .await;
+        }
+        if report.files_undecided > 0 && metadata_in.await.is_ok() {
+            post_processing::scan_series_for_unclassified(&scan_state, id).await;
         }
     });
 }

@@ -2585,8 +2585,9 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // The TVDB season a split offset was confirmed in. Its tags
         // (`S06E07`) count on from the earlier parts.
         "ALTER TABLE series ADD COLUMN cumulative_offset_season INTEGER",
-        // Monitor rows a mode wrote before it was known how far the series
-        // had aired, decided again later (`monitoring::settle_provisional`).
+        // Monitor rows a mode wrote without knowing enough, decided again
+        // later (`monitoring::settle_provisional`): why, as bits
+        // (`monitoring::AIRED_UNKNOWN`, `SEASON_UNKNOWN`).
         "ALTER TABLE episode_monitor_state ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0",
         // Under Future Episodes, how many episodes had aired when the
         // mode was applied (`monitoring::future_after`). NULL: not known.

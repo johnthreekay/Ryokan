@@ -568,6 +568,98 @@ async fn a_new_series_metadata_decides_its_guessed_rows_and_no_hand_set_one() {
     assert_eq!(monitored().await.unwrap(), [3, 5, 6, 7, 8, 10, 11, 12]);
 }
 
+/// The first season added over a Sonarr folder that also holds the second.
+/// While its metadata is on its way nothing says the `S02` files are not
+/// its own. AniList never answers for the second season, so the relation
+/// tree stays short.
+#[tokio::test]
+async fn a_first_season_added_over_a_show_folder_counts_only_its_own_files() {
+    use ryokan::models::config::{Config, save_config};
+    use ryokan::models::{episode_tags, monitoring};
+    use std::time::Duration;
+
+    for (mode, expected) in [
+        ("missing", vec![1, 2, 3, 4, 6, 7, 8, 10, 11, 12]),
+        ("existing", vec![5, 9]),
+    ] {
+        let fx = fixture().await;
+        let _mappings = ryokan::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        ryokan::services::anibridge::seed_tvdb_placements_for_tests(&[
+            (21507, 307375, 1, Some(0)),
+            (101338, 307375, 2, Some(0)),
+        ])
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        for file in [
+            "Season 1/[Judas] Mob Psycho 100 - S01E05.mkv",
+            "Season 1/[Judas] Mob Psycho 100 - S01E09.mkv",
+            "Season 2/[Judas] Mob Psycho 100 - S02E03.mkv",
+            "Season 2/[Judas] Mob Psycho 100 - S02E06.mkv",
+            "Specials/[Judas] Mob Psycho 100 - OVA.mkv",
+        ] {
+            let path = root.path().join("Mob Psycho 100").join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"video").unwrap();
+        }
+        let cfg = Config {
+            media_root: root.path().display().to_string(),
+            ..Default::default()
+        };
+        save_config(&fx.db, &cfg).await.unwrap();
+        let mut node = media(21507, None, "Mob Psycho 100");
+        node["title"]["english"] = json!("Mob Psycho 100");
+        node["format"] = json!("TV");
+        node["episodes"] = json!(12);
+        node["seasonYear"] = json!(2016);
+        node["relations"]["edges"] = json!([{
+            "relationType": "SEQUEL",
+            "node": {
+                "id": 101338,
+                "idMal": null,
+                "title": { "romaji": "Mob Psycho 100 II", "english": null, "native": null },
+                "format": "TV",
+                "status": "FINISHED",
+                "episodes": 13,
+                "coverImage": { "large": null },
+                "type": "ANIME",
+                "seasonYear": 2019
+            }
+        }]);
+        anilist_has(&fx.mock, 21507, node).await;
+
+        let Json(answer) = add_series(
+            State(fx.state.clone()),
+            form(json!({ "anilist_id": 21507, "monitor_mode": mode })),
+        )
+        .await
+        .expect("the add");
+        let id = answer["id"].as_i64().unwrap();
+
+        let monitored = || async {
+            monitoring::get_monitored_episode_numbers(&fx.db, id)
+                .await
+                .unwrap()
+        };
+        let tagged = || async {
+            let tags = episode_tags::get_for_series(&fx.db, id).await.unwrap();
+            let mut episodes: Vec<i32> = tags.into_keys().collect();
+            episodes.sort_unstable();
+            episodes
+        };
+        for _ in 0..100 {
+            if monitored().await == expected && tagged().await.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Anything still on its way would only add to them.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(monitored().await, expected, "{mode}");
+        assert_eq!(tagged().await, [5, 9], "{mode}");
+        ryokan::services::anibridge::clear_cache_for_tests().await;
+    }
+}
+
 #[tokio::test]
 async fn adding_by_anilist_id_writes_the_series_from_anilists_data() {
     let fx = fixture().await;

@@ -317,6 +317,38 @@ async fn a_file_whose_season_is_unclear_keeps_the_episodes_row() {
     assert_eq!(lib.tag(5).await.unwrap().0, "completed");
 }
 
+/// A tag row reads as the episode being here, so a file that may yet turn
+/// out to be another season's writes none until its season is known. One
+/// that stays unclear (a later season under another name) then does.
+#[tokio::test]
+async fn a_file_of_an_unknown_season_writes_no_row_until_the_season_is_known() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _guard = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+    crate::services::anibridge::seed_tvdb_placements_for_tests(&[]).await;
+    for (offset, third_is_here) in [(0, false), (12, true)] {
+        let lib = Library::new().await;
+        sqlx::query("UPDATE series SET episodes = 12, format = 'TV'")
+            .execute(&lib.db)
+            .await
+            .unwrap();
+        lib.put("Season 01/Show Title - S01E05.mkv", 5);
+        lib.put("Season 02/Show Title - S02E03.mkv", 6);
+
+        lib.scan().await;
+        assert!(lib.tag(5).await.is_some());
+        assert_eq!(lib.tag(3).await, None);
+
+        sqlx::query("UPDATE series SET cumulative_offset_known = 1, cumulative_prior_episodes = ?")
+            .bind(offset)
+            .execute(&lib.db)
+            .await
+            .unwrap();
+        lib.scan().await;
+        assert_eq!(lib.tag(3).await.is_some(), third_is_here, "offset {offset}");
+    }
+    crate::services::anibridge::clear_cache_for_tests().await;
+}
+
 // ── `grabbed` rows with nothing downloading ──────────────────────────
 //
 // Every search skips an episode whose row is `grabbed`. With no download
