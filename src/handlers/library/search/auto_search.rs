@@ -9,6 +9,7 @@ use serde::Deserialize;
 use sqlx::SqlitePool;
 
 use crate::AppState;
+use crate::models::grabbed_torrents::ChosenBy;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
 use crate::services::upgrade::{GrabbedReleases, GrabsSeen};
@@ -1047,7 +1048,7 @@ async fn run_auto_search_targets_with_upgrades(
                 // The row first, then the client (`AheadGrab`): a
                 // process that dies between the two leaves a grab that
                 // is found again, not a download nobody knows about.
-                let ahead = match series_id {
+                let mut ahead = match series_id {
                     Some(sid) => {
                         crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
                             &state.db,
@@ -1070,6 +1071,9 @@ async fn run_auto_search_targets_with_upgrades(
                     }
                     None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
                 };
+                if !automatic {
+                    ahead = ahead.found_by_search().await;
+                }
                 // The series may have been removed during this target's
                 // search; then nothing is sent.
                 if ahead.series_gone() {
@@ -1238,7 +1242,11 @@ async fn run_auto_search_targets_with_upgrades(
                                     &effective_hash,
                                     sid,
                                     &ep_nums,
-                                    !automatic,
+                                    if automatic {
+                                        ChosenBy::Ryokan
+                                    } else {
+                                        ChosenBy::Search
+                                    },
                                 )
                                 .await
                                 .is_some();

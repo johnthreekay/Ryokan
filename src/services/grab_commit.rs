@@ -200,7 +200,7 @@ pub async fn commit_grab_and_expand(
                 &row.info_hash,
                 series_id,
                 &ep_nums,
-                true,
+                grabbed_torrents::ChosenBy::Person,
             )
             .await
             else {

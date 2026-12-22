@@ -3187,6 +3187,7 @@ async fn import_torrent(
     // An automatic grab replaces a file on disk only as an upgrade. The
     // episodes it is refused are in `failed_episodes` too.
     let automatic = grabbed_torrents::is_automatic(&state.db, grab.id).await;
+    let picked_by_person = grabbed_torrents::is_picked_by_person(&state.db, grab.id).await;
     let for_one_entry = series::get_by_id(&state.db, grab.series_id)
         .await
         .ok()
@@ -4012,7 +4013,7 @@ async fn import_torrent(
                 probe,
                 file.size,
                 ctx.runtime_minutes,
-                !automatic && !nobody_picked,
+                picked_by_person && !nobody_picked,
             )
         {
             let refused: Vec<i32> = resolved.episodes().collect();

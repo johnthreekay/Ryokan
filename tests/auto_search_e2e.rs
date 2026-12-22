@@ -1499,6 +1499,16 @@ async fn seed_series_with_cache(state: &AppState, anilist_id: i64, title: &str) 
     series_id
 }
 
+/// The one grab there is: a person asked for it, and picked no release.
+async fn assert_found_by_a_persons_search(state: &AppState) {
+    let id: i64 = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert!(!ryokan::models::grabbed_torrents::is_automatic(&state.db, id).await);
+    assert!(!ryokan::models::grabbed_torrents::is_picked_by_person(&state.db, id).await);
+}
+
 #[tokio::test]
 async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
     // Full happy path: the handler picks the only candidate, dispatches it to
@@ -1559,6 +1569,7 @@ async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
     .unwrap();
     assert_eq!(row.1, "[3]");
     assert!(row.2.starts_with("fedcba9876543210"));
+    assert_found_by_a_persons_search(&state).await;
 
     let tag_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ? AND episode_number = ?",
@@ -4776,6 +4787,7 @@ async fn a_batch_search_takes_the_originals_pack_and_not_the_remakes() {
         assert_eq!(grabbed, expected);
         assert_eq!(client.add_calls().len(), expected.len());
     }
+    assert_found_by_a_persons_search(&state).await;
     unset_nyaa_base();
 }
 
@@ -10432,7 +10444,8 @@ async fn mark_failed_grabs_its_replacement_as_ryokans_own_pick() {
     .expect("episode search");
     assert_eq!(report.grabbed.len(), 1, "{report:?}");
     let first = automatic().await;
-    assert_eq!(first[0].1, 0, "one episode's own search is the person's");
+    // Asked for by the person, though they picked no release.
+    assert_eq!(first[0].1, 2);
 
     let history = ryokan::models::episode_tags::get_grab_history(&state.db, series_id, 3)
         .await

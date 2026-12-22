@@ -1218,7 +1218,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             &canonical_id,
                             row.id,
                             &ep_nums,
-                            false,
+                            crate::models::grabbed_torrents::ChosenBy::Ryokan,
                         )
                         .await
                         .is_none()

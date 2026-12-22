@@ -146,6 +146,21 @@ pub async fn record_grab(
     Ok(reactivated)
 }
 
+/// Who chose a grab's release, for [`join_pending_grab`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChosenBy {
+    /// Ryokan, on its own.
+    Ryokan,
+    /// Ryokan, for a person who asked it to look
+    /// ([`AheadGrab::found_by_search`]).
+    Search,
+    /// A person, from a list.
+    Person,
+}
+
+/// `grabbed_torrents.automatic` of a grab [`ChosenBy::Search`].
+const FOUND_BY_SEARCH: i64 = 2;
+
 /// The release is already a `pending` grab of this series (picked again
 /// from another episode's list while it downloads): add `episodes` to its
 /// row and return its id, so the caller's tag rows have a grab behind
@@ -154,14 +169,15 @@ pub async fn record_grab(
 /// For the paths a person waits on, after `sent` / [`record_grab`]
 /// answered `None` ([`record_grab`] itself leaves a pending row alone).
 ///
-/// `by_hand`: a person picked the release, so an automatic grab becomes
-/// theirs ([`is_automatic`]) and lands over a file whatever its quality.
+/// An automatic grab a person picks or searches for is no longer one
+/// ([`is_automatic`]) and lands over a file whatever its quality. A person's
+/// pick stays theirs.
 pub async fn join_pending_grab(
     db: &SqlitePool,
     hash: &str,
     series_id: i64,
     episodes: &[i32],
-    by_hand: bool,
+    chosen: ChosenBy,
 ) -> Option<i64> {
     if hash.is_empty() {
         return None;
@@ -176,11 +192,19 @@ pub async fn join_pending_grab(
     .await
     .ok()
     .flatten()?;
-    if by_hand {
-        let _ = sqlx::query("UPDATE grabbed_torrents SET automatic = 0 WHERE id = ?")
-            .bind(id)
-            .execute(db)
-            .await;
+    let automatic = match chosen {
+        ChosenBy::Ryokan => None,
+        ChosenBy::Search => Some(FOUND_BY_SEARCH),
+        ChosenBy::Person => Some(0),
+    };
+    if let Some(automatic) = automatic {
+        let _ = sqlx::query(
+            "UPDATE grabbed_torrents SET automatic = ? WHERE id = ? AND automatic != 0",
+        )
+        .bind(automatic)
+        .bind(id)
+        .execute(db)
+        .await;
     }
     let mut claimed: Vec<i32> = serde_json::from_str(&stored).unwrap_or_default();
     // An empty list (a pack read by its files, a row written ahead)
@@ -377,6 +401,8 @@ pub struct AheadGrab {
     /// The upgrade settings it was chosen under, for the same grab.
     /// `None` is those in force.
     chosen_under: Option<String>,
+    /// The same for [`AheadGrab::found_by_search`].
+    found_by_search: bool,
     /// [`GrabAhead::usenet_post`], for `sent` to write.
     usenet_post: Option<UsenetPost>,
     /// Held until the grab has its outcome, or is dropped.
@@ -443,6 +469,7 @@ impl AheadGrab {
                 series_gone: true,
                 automatic: grab.automatic,
                 chosen_under,
+                found_by_search: false,
                 usenet_post: None,
                 _open: None,
             };
@@ -491,6 +518,7 @@ impl AheadGrab {
             series_gone: false,
             automatic: grab.automatic,
             chosen_under,
+            found_by_search: false,
             usenet_post: grab.usenet_post.cloned(),
             _open: Some(open),
         }
@@ -505,9 +533,32 @@ impl AheadGrab {
             series_gone: false,
             automatic: false,
             chosen_under: None,
+            found_by_search: false,
             usenet_post: None,
             _open: None,
         }
+    }
+
+    /// A person asked for the grab and Ryokan's search chose the release:
+    /// the auto search buttons. Said before the client is asked. The person
+    /// wants another release, so it replaces a file as their own pick does
+    /// ([`is_automatic`]), but nobody has looked at what it is
+    /// ([`is_picked_by_person`]).
+    pub async fn found_by_search(mut self) -> Self {
+        self.found_by_search = true;
+        if let Some(id) = self.id {
+            self.mark_found_by_search(id).await;
+        }
+        self
+    }
+
+    /// A failed write must not read as a failed grab.
+    async fn mark_found_by_search(&self, id: i64) {
+        let _ = sqlx::query("UPDATE grabbed_torrents SET automatic = ? WHERE id = ?")
+            .bind(FOUND_BY_SEARCH)
+            .bind(id)
+            .execute(&self.db)
+            .await;
     }
 
     /// The series left the library (removed while the search ran). The
@@ -581,8 +632,8 @@ impl AheadGrab {
         }
     }
 
-    /// [`record_grab`] for a grab with no row written ahead, marked
-    /// automatic when it is.
+    /// [`record_grab`] for a grab with no row written ahead, marked with who
+    /// chose it.
     async fn record_afresh(
         &self,
         hash: &str,
@@ -608,6 +659,11 @@ impl AheadGrab {
                 Some(settings) => stamp_automatic(&self.db, id, Some(settings)).await,
                 None => mark_automatic(&self.db, id).await,
             };
+        }
+        if let Some(id) = recorded
+            && self.found_by_search
+        {
+            self.mark_found_by_search(id).await;
         }
         Ok(recorded)
     }
@@ -1294,16 +1350,26 @@ pub async fn upgrade_settings_changed(db: &SqlitePool, grab_id: i64) -> bool {
         .is_some_and(|now| now != chosen_under)
 }
 
-/// Whether the grab is automatic. False for old rows and on a failed
-/// read: a grab of unknown origin counts as picked by hand.
+/// Whether the grab is automatic: nobody asked for it. False for old rows
+/// and on a failed read: a grab of unknown origin counts as picked by hand.
 pub async fn is_automatic(db: &SqlitePool, grab_id: i64) -> bool {
-    sqlx::query_scalar::<_, i64>("SELECT COALESCE(automatic, 0) FROM grabbed_torrents WHERE id = ?")
+    stored_automatic(db, grab_id).await == 1
+}
+
+/// Whether a person picked the release, from a list. Not when they only
+/// asked for one ([`AheadGrab::found_by_search`]).
+pub async fn is_picked_by_person(db: &SqlitePool, grab_id: i64) -> bool {
+    stored_automatic(db, grab_id).await == 0
+}
+
+async fn stored_automatic(db: &SqlitePool, grab_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT COALESCE(automatic, 0) FROM grabbed_torrents WHERE id = ?")
         .bind(grab_id)
         .fetch_optional(db)
         .await
         .ok()
         .flatten()
-        .is_some_and(|v| v != 0)
+        .unwrap_or(0)
 }
 
 /// Record whether the grab's download is still to be narrowed to its
@@ -1410,7 +1476,8 @@ pub async fn list_narrowing_owed(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>,
 
 /// The releases of `series_id` (of every series for `None`) whose imported
 /// grabs were all Ryokan's own choice ([`is_automatic`]), as (series id,
-/// release title). A title a person ever picked is not among them.
+/// release title). A title a person ever picked or searched for is not among
+/// them.
 pub async fn titles_picked_by_ryokan(
     db: &SqlitePool,
     series_id: Option<i64>,
@@ -1424,7 +1491,7 @@ pub async fn titles_picked_by_ryokan(
         "SELECT series_id, torrent_name FROM grabbed_torrents \
          WHERE {which} AND +state = 'imported' \
          GROUP BY series_id, torrent_name \
-         HAVING MIN(COALESCE(automatic, 0)) = 1"
+         HAVING MIN(COALESCE(automatic, 0) = 1) = 1"
     );
     let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(series_id)

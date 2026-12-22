@@ -14,8 +14,8 @@ use crate::services::source_ffprobe::Probe;
 const MAX_CLIP_BITRATE: f64 = 25e6;
 
 /// Why the file is not taken, or `None`. `runtime` is an episode's, in
-/// minutes. A person's pick (`picked`) may be as short as they like: a
-/// recap, a cut they want.
+/// minutes. A release a person picked from a list (`picked`) may be as
+/// short as they like: a recap, a cut they want.
 pub(super) fn refusal(
     probe: &Probe,
     size: i64,

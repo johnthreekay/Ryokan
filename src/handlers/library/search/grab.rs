@@ -253,7 +253,7 @@ async fn send_batch(
                 &effective_hash,
                 sid,
                 &ep_nums,
-                true,
+                crate::models::grabbed_torrents::ChosenBy::Person,
             )
             .await
             .is_none()
@@ -545,7 +545,7 @@ async fn send_episode(
                 &effective_hash,
                 sid,
                 &held,
-                true,
+                crate::models::grabbed_torrents::ChosenBy::Person,
             )
             .await
             .is_none()

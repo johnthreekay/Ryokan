@@ -835,7 +835,9 @@ async fn search_and_send_batch(
                     .await
                 }
                 None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
-            };
+            }
+            .found_by_search()
+            .await;
             // Removed while the search ran: nothing could record the grab.
             if ahead.series_gone() {
                 let message = "This series is no longer in the library.".to_string();
@@ -961,7 +963,7 @@ async fn search_and_send_batch(
                         &effective_hash,
                         sid,
                         &ep_nums,
-                        true,
+                        crate::models::grabbed_torrents::ChosenBy::Search,
                     )
                     .await
                     .is_none()

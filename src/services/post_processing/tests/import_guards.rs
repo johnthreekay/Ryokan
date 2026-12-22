@@ -2149,6 +2149,15 @@ fn every_automatic_grab_path_marks_its_grab() {
             "{by_hand} records a release a person picked"
         );
     }
+    for search in [
+        "src/handlers/library/search/auto_search.rs",
+        "src/handlers/library/search/interactive.rs",
+    ] {
+        assert!(
+            read(search).contains(".found_by_search()"),
+            "{search} chooses the release a person asked for and does not say so"
+        );
+    }
 }
 
 /// An automatic grab's row says so from the moment it is written, so a

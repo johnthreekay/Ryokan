@@ -2613,7 +2613,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         &canonical_id,
                         cand.found.series.id,
                         &ep_list,
-                        false,
+                        crate::models::grabbed_torrents::ChosenBy::Ryokan,
                     )
                     .await
                     .is_some();

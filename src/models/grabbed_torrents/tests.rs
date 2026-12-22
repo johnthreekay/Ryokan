@@ -1459,6 +1459,44 @@ async fn an_automatic_grabs_row_says_so_however_it_is_written() {
     by_hand.refused().await;
 }
 
+/// The auto search buttons: neither an automatic grab nor a person's pick,
+/// however the row is written.
+#[tokio::test]
+async fn a_grab_a_persons_search_found_says_so_however_it_is_written() {
+    let (db, series_id) = ahead_fixture().await;
+    let write = async |hash| {
+        let ahead = AheadGrab::write(&db, ahead_spec(hash, series_id)).await;
+        ahead.found_by_search().await
+    };
+    let assert_found = async |id| {
+        assert!(!is_automatic(&db, id).await);
+        assert!(!is_picked_by_person(&db, id).await);
+    };
+
+    let ahead = write("abc").await;
+    let id = ahead.id().unwrap();
+    assert_found(id).await;
+    let sent = ahead.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert_found(id).await;
+
+    let ahead = write("").await;
+    let sent = ahead.sent("SABnzbd_nzo_1", "Show.E04", series_id, &[4], false);
+    assert_found(sent.await.unwrap().unwrap()).await;
+
+    // Taken again after its import, first by a search and then by hand.
+    mark_imported(&db, id).await.unwrap();
+    let sent = write("abc").await;
+    let sent = sent.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert_found(id).await;
+    mark_imported(&db, id).await.unwrap();
+    let ahead = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
+    let sent = ahead.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert!(is_picked_by_person(&db, id).await);
+}
+
 /// An automatic grab's row keeps the upgrade settings it was chosen
 /// under, however it is written, and a re-grab takes the ones in force
 /// then. A row without them (a person's pick, an older row) reads as
@@ -2030,7 +2068,7 @@ async fn a_grab_joined_by_hand_is_no_longer_automatic() {
         .unwrap();
     mark_automatic(&db, id).await.unwrap();
 
-    let joined = join_pending_grab(&db, "joined", series, &[1], true).await;
+    let joined = join_pending_grab(&db, "joined", series, &[1], ChosenBy::Person).await;
 
     assert_eq!(joined, Some(id));
     assert!(!is_automatic(&db, id).await);
@@ -2042,14 +2080,22 @@ async fn a_grab_joined_by_hand_is_no_longer_automatic() {
         .unwrap();
     mark_automatic(&db, bare).await.unwrap();
     assert_eq!(
-        join_pending_grab(&db, "bare", series, &[1], true).await,
+        join_pending_grab(&db, "bare", series, &[1], ChosenBy::Person).await,
         Some(bare)
     );
     assert!(!is_automatic(&db, bare).await);
     // One Ryokan joins by itself stays its own.
     mark_automatic(&db, bare).await.unwrap();
-    join_pending_grab(&db, "bare", series, &[2], false).await;
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Ryokan).await;
     assert!(is_automatic(&db, bare).await);
+    // One that a person's search finds is theirs to land over a file, and
+    // still no release they looked at. One they did look at stays that.
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Search).await;
+    assert!(!is_automatic(&db, bare).await);
+    assert!(!is_picked_by_person(&db, bare).await);
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Person).await;
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Search).await;
+    assert!(is_picked_by_person(&db, bare).await);
 }
 
 /// A release the client never got from the indexer is off the blocklist,

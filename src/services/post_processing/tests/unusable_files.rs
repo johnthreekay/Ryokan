@@ -113,6 +113,47 @@ async fn a_clip_is_taken_only_from_a_person() {
     }
 }
 
+/// The episode's Auto search button: a person asked, and Ryokan chose what
+/// to take.
+#[tokio::test]
+async fn a_clip_the_auto_search_button_found_is_not_taken() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let found = async |hash: &'static str| {
+        let mut fx = seed_import_fixture(hash, TITLE, &[1], false, &[FILE]).await;
+        sqlx::query("DELETE FROM grabbed_torrents")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let grab = grabbed_torrents::GrabAhead {
+            hash,
+            torrent_name: TITLE,
+            series_id: fx.series_id,
+            is_batch: false,
+            download_client_id: Some(1),
+            source_url: "",
+            automatic: false,
+            indexer_id: None,
+            usenet_post: None,
+        };
+        let ahead = grabbed_torrents::AheadGrab::write(&fx.db, grab).await;
+        let ahead = ahead.found_by_search().await;
+        let sent = ahead.sent(hash, TITLE, fx.series_id, &[1], false).await;
+        fx.grab_id = sent.unwrap().unwrap();
+        fx.seed_grab_tags(TITLE, &[1]).await;
+        fx
+    };
+    let fx = found("clipfound").await;
+    import(&fx, &[(FILE, "clip")], false).await;
+    assert_eq!(landed(&fx), Vec::<String>::new());
+    assert_unusable(&fx).await;
+
+    // An episode it found replaces the file there, as before.
+    let fx = found("wholefound").await;
+    write_library_episode(&fx, 1);
+    import(&fx, &[(FILE, "whole")], false).await;
+    assert_eq!(library_bodies(&fx), vec!["whole"]);
+}
+
 #[tokio::test]
 async fn an_episode_of_full_length_still_lands() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
