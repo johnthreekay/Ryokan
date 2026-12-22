@@ -1665,18 +1665,21 @@ async fn async_main() {
     // Load the anibridge mappings now, so the first Seerr request doesn't
     // wait for the download; then store the split offset of any library
     // series that continues its MAL entry, and the TVDB season any other
-    // series starts part-way into (cache only). `expect_mappings`
+    // series starts part-way into (cache only). Then finish the adds the
+    // last stop cut short, which read the mappings. `expect_mappings`
     // runs before any task, so `services::own_season` treats the tables
     // as unknown, not empty, until they arrive.
     services::anibridge::expect_mappings();
     {
         let db = db.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             if services::anibridge::ensure_loaded().await {
                 services::metadata_sync::apply_split_offsets(&db).await;
                 services::metadata_sync::apply_tag_seasons(&db).await;
             }
             release_free_memory().await;
+            drop(services::library_add::resume_hydration(&state).await);
         });
     }
 

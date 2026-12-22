@@ -195,6 +195,36 @@ pub async fn get_all(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     Ok(rows.into_iter().map(map_series_row).collect())
 }
 
+/// Record that the background work of an add has started for a series, or
+/// that it is done. A stop in between leaves it recorded, which is what
+/// `services::library_add::resume_hydration` reads at the next start.
+pub async fn set_hydration_pending(
+    db: &SqlitePool,
+    id: i64,
+    pending: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE series SET hydration_pending = ? WHERE id = ?")
+        .bind(pending)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The series whose background work after an add was started and not done,
+/// oldest add first.
+pub async fn with_hydration_pending(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
+    let ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM series WHERE hydration_pending != 0 ORDER BY id")
+            .fetch_all(db)
+            .await?;
+    let mut rows = Vec::with_capacity(ids.len());
+    for id in ids {
+        rows.extend(get_by_id(db, id).await?);
+    }
+    Ok(rows)
+}
+
 /// Every series id in the order the upgrade search walks them, with
 /// its `upgrade_checked_at`: never checked first, then the one checked
 /// longest ago. A pass the time limit cuts short is followed by one

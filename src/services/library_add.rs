@@ -9,7 +9,9 @@
 //!
 //! The metadata task reads the mode when it ends: it writes the new
 //! episodes' monitor rows, settles the guessed ones, and for Future
-//! Seasons runs the sequel check on the relations it cached.
+//! Seasons runs the sequel check on the relations it cached. Until it is
+//! done the row says so (`series.hydration_pending`), and the next start
+//! picks up what a stop cut short ([`resume_hydration`]).
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -372,6 +374,36 @@ pub fn start_hydration_group(
         .collect()
 }
 
+/// Start again the background work of the adds a stop cut short, and of the
+/// ones whose metadata could not be fetched. Called once, at startup.
+///
+/// Nothing else does that work soon. A page view shows the provider's copy
+/// of the entry or fetches one for itself, so the guessed monitor rows and
+/// the unknown numbering offset would stand until the 12-hour refresh.
+pub async fn resume_hydration(state: &AppState) -> Vec<(i64, tokio::task::JoinHandle<()>)> {
+    let cut_short = series::with_hydration_pending(&state.db)
+        .await
+        .unwrap_or_default();
+    if cut_short.is_empty() {
+        return Vec::new();
+    }
+    logger::info(
+        &state.db,
+        LogCategory::Library,
+        &format!(
+            "Fetching the metadata of {} series whose add was not finished",
+            cut_short.len()
+        ),
+        &cut_short
+            .iter()
+            .map(|s| s.title.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+    .await;
+    start_hydration_group(state, &cut_short)
+}
+
 /// What the series of one add share.
 struct Hydration {
     /// True once their air dates are stamped, or could not be.
@@ -437,6 +469,8 @@ async fn hydrate_metadata(
 ) {
     let db = &state.db;
     let id = tracked.id;
+    // Until all of this is done, a stop must not lose it.
+    let _ = series::set_hydration_pending(db, id, true).await;
     let force_fallback = crate::models::config::get_config(db)
         .await
         .ok()
@@ -484,6 +518,7 @@ async fn hydrate_metadata(
             if mode == Some(MonitorMode::FutureSeasons) {
                 future_seasons::check_series(&state, id).await;
             }
+            let _ = series::set_hydration_pending(db, id, false).await;
         }
         Err(err) => {
             logger::warn(
