@@ -118,6 +118,71 @@ pub struct TagSeason {
     pub prior: i32,
 }
 
+/// Seasons of a show, small enough to go with a [`Numbering`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SeasonSet(u64);
+
+impl SeasonSet {
+    fn contains(self, season: i32) -> bool {
+        self.0 & Self::bit(season) != 0
+    }
+
+    /// 0 for a number no season has (a year read as one).
+    fn bit(season: i32) -> u64 {
+        match season {
+            0..=63 => 1 << season,
+            _ => 0,
+        }
+    }
+}
+
+impl FromIterator<i32> for SeasonSet {
+    fn from_iter<T: IntoIterator<Item = i32>>(seasons: T) -> Self {
+        SeasonSet(seasons.into_iter().fold(0, |set, s| set | Self::bit(s)))
+    }
+}
+
+/// The seasons of one download that are other entries' of the show
+/// (`own_season::other_seasons`). A tag's number starts over with its
+/// season. A folder's need not: groups put one entry of 220 episodes in
+/// `Season 01` to `Season 05` and number straight through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OtherSeasons {
+    /// The ones whose tag (`S02E05`) says so.
+    pub by_tag: SeasonSet,
+    /// The ones whose name, a file's or its folder's, does.
+    pub by_name: SeasonSet,
+    /// The series' own, where its files with no tag count from an earlier
+    /// part's first episode: `Season 2/Show - 05` for the season's second
+    /// part.
+    pub from_an_earlier_part: SeasonSet,
+}
+
+impl OtherSeasons {
+    /// `seasons`, however a file says that it is of one.
+    pub fn all(seasons: impl IntoIterator<Item = i32>) -> Self {
+        let seasons: SeasonSet = seasons.into_iter().collect();
+        OtherSeasons {
+            by_tag: seasons,
+            by_name: seasons,
+            from_an_earlier_part: SeasonSet::default(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == OtherSeasons::default()
+    }
+
+    /// Whether a file of `season` is another entry's. `tagged` is whether
+    /// its own tag gives the season.
+    pub fn has(self, season: i32, tagged: bool) -> bool {
+        match tagged {
+            true => self.by_tag.contains(season),
+            false => self.by_name.contains(season),
+        }
+    }
+}
+
 /// The day each episode of a series airs, as far as it is known
 /// (`local_metadata::episode_air_dates`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -163,6 +228,11 @@ pub struct Numbering {
     /// (`cour_tags::numbering_for`), never of a series: `S2 - 05` is as
     /// often the entry's own fifth.
     pub marks_are_tags: bool,
+    /// The seasons whose files hold none of the series' episodes. A tag of
+    /// season 1 is the series' own by itself, as Ryokan and some groups name
+    /// every entry; beside `S02` files it is the show's first season. Said of
+    /// one release (`cour_tags::numbering_for`), empty for a series' row.
+    pub other_seasons: OtherSeasons,
 }
 
 impl Default for Numbering {
@@ -243,6 +313,11 @@ impl Numbering {
             tag_season: None,
             own_count: None,
             marks_are_tags: false,
+            other_seasons: OtherSeasons {
+                by_tag: SeasonSet(0),
+                by_name: SeasonSet(0),
+                from_an_earlier_part: SeasonSet(0),
+            },
         }
     }
 
@@ -271,6 +346,7 @@ impl Numbering {
             tag_season: None,
             own_count: None,
             marks_are_tags: false,
+            other_seasons: OtherSeasons::default(),
         }
     }
 
@@ -328,6 +404,27 @@ impl Numbering {
     /// True when a tag of `season` counts on from the earlier entries.
     pub fn tag_counts_on(&self, season: i32) -> bool {
         self.tag_prior(season).is_some()
+    }
+
+    /// Whether a file of `season` in this release holds none of the series'
+    /// episodes ([`Numbering::other_seasons`]). `span` is what its name says.
+    pub fn leaves_out(&self, season: i32, span: &crate::services::media::EpisodeSpan) -> bool {
+        let others = self.other_seasons;
+        let counts_in = self.season_of(span);
+        if counts_in == Some(season) {
+            // A later season of a show in one entry is one of the others
+            // until the mappings have placed it.
+            return others.has(season, true) && !self.tag_counts_on(season);
+        }
+        // A number read as the season's tag would be is the series' own.
+        let reads_as_its_tag = || {
+            counts_in.is_none()
+                && self
+                    .tag_prior(season)
+                    .is_some_and(|prior| span.first > prior && self.run_offset(span.first) == prior)
+        };
+        others.has(season, false)
+            || others.from_an_earlier_part.contains(season) && !reads_as_its_tag()
     }
 
     /// The episodes the `numbers` of a release of season `season` are when

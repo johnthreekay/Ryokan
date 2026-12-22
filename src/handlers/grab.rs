@@ -308,7 +308,8 @@ pub(crate) fn file_episodes(name: &str, cumulative_prior_episodes: i32) -> Vec<i
 /// [`file_episodes`] for a known series: a number in the series' own name
 /// is never an episode (`Mob Psycho 100 (BD).mkv`), and a bare number
 /// reads by the series' numbering (a split part's `- 07` is its episode 6,
-/// its `- 01` none).
+/// its `- 01` none). Nor does another season's file hold one, in a pack of
+/// several (`cour_tags::is_another_seasons`).
 pub(crate) fn file_episodes_for(
     name: &str,
     numbering: impl Into<crate::services::numbering::Numbering>,
@@ -317,8 +318,12 @@ pub(crate) fn file_episodes_for(
     if !crate::services::auto_search::is_media_filename(name) {
         return Vec::new();
     }
+    let numbering = numbering.into();
     match crate::services::media::parse_file_path_for(name, anchors) {
-        Some(span) if !span.special => {
+        Some(span)
+            if !span.special
+                && !crate::services::cour_tags::is_another_seasons(&numbering, name, &span) =>
+        {
             crate::services::grab_commit::file_slot_episodes(span, numbering).collect()
         }
         _ => Vec::new(),
@@ -906,6 +911,7 @@ pub async fn grab_preview_status(
                 title: &release_title,
                 files: &names,
                 whole_list: &[],
+                listed: &names,
                 claimed: &[],
                 is_batch: extract_release_is_batch(&row.release_metadata_json)
                     .unwrap_or(names.len() > 1),
@@ -1717,6 +1723,113 @@ mod tests {
             .map(|f| f.episodes.clone())
             .collect();
         assert_eq!(labels, (251..=500).map(|n| vec![n]).collect::<Vec<_>>());
+    }
+
+    /// A pack of both seasons, opened for the second one's second part:
+    /// only `S02E14` to `S02E25` are its episodes, and season 1's files are
+    /// labelled with none.
+    #[tokio::test]
+    async fn preview_labels_only_the_series_own_season_of_a_pack_of_two() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 1, "Show Title").await;
+        crate::services::cour_tags::fixtures::make_rezero_part_2(&db, series_id).await;
+        pending_grabs::create(
+            &db,
+            "pid-1",
+            "abc",
+            "qbittorrent",
+            None,
+            Some(series_id),
+            "{\"title\":\"[Group] Re Zero S1+S2+OVAs+Movies [BD][1080p]\"}",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut files: Vec<PreviewFile> = Vec::new();
+        for season in [1, 2] {
+            files.extend((1..=25).map(|n| PreviewFile {
+                name: format!("Season {season}/ReZERO - S{season:02}E{n:02}.mkv"),
+                size: 8192,
+                episodes: Vec::new(),
+                extra: Vec::new(),
+            }));
+        }
+        pending_grabs::set_file_list(&db, "pid-1", &serde_json::to_string(&files).unwrap())
+            .await
+            .unwrap();
+
+        let state = build_test_app_state(db, None);
+        let status = grab_preview_status(State(state), Path("pid-1".to_string()))
+            .await
+            .unwrap();
+        let labelled: Vec<(&str, &[i32])> = status
+            .file_list
+            .iter()
+            .filter(|f| !f.episodes.is_empty())
+            .map(|f| (f.name.as_str(), f.episodes.as_slice()))
+            .collect();
+        let expected: Vec<(String, Vec<i32>)> = (1..=12)
+            .map(|n| (format!("Season 2/ReZERO - S02E{}.mkv", n + 13), vec![n]))
+            .collect();
+        assert_eq!(
+            labelled,
+            expected
+                .iter()
+                .map(|(name, eps)| (name.as_str(), eps.as_slice()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// A long show's pack in season folders is its own from the first file
+    /// to the last.
+    #[tokio::test]
+    async fn preview_labels_every_folder_of_a_long_show() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        for show in crate::services::cour_tags::fixtures::LONG_SHOWS {
+            let db = in_memory_pool().await;
+            let series_id = seed_series(&db, 1, "Show Title").await;
+            show.make(&db, series_id).await;
+            pending_grabs::create(
+                &db,
+                "pid-1",
+                "abc",
+                "qbittorrent",
+                None,
+                Some(series_id),
+                "{\"title\":\"[Group] Show Title S1+S2+S3+S4 [BD][1080p]\"}",
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            let files: Vec<PreviewFile> = show
+                .files()
+                .into_iter()
+                .map(|name| PreviewFile {
+                    name,
+                    size: 8192,
+                    episodes: Vec::new(),
+                    extra: Vec::new(),
+                })
+                .collect();
+            pending_grabs::set_file_list(&db, "pid-1", &serde_json::to_string(&files).unwrap())
+                .await
+                .unwrap();
+
+            let state = build_test_app_state(db, None);
+            let status = grab_preview_status(State(state), Path("pid-1".to_string()))
+                .await
+                .unwrap();
+            let labels: Vec<Vec<i32>> = status
+                .file_list
+                .iter()
+                .map(|f| f.episodes.clone())
+                .collect();
+            let expected: Vec<Vec<i32>> = (1..=show.episodes).map(|n| vec![n]).collect();
+            assert_eq!(labels, expected);
+        }
     }
 
     /// The Wanted page ticks the files whose `episodes` hold the wanted

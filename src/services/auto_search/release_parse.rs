@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 use crate::services::anilist::AnimeDetail;
-use crate::services::{media, release_title};
+use crate::services::{cour_tags, media, release_title};
 
 use super::collect_aliases;
 
@@ -119,6 +119,18 @@ pub(crate) fn numbers_a_film(title: &str) -> bool {
     RE_FILM_N.is_match(title)
 }
 
+/// Whether the files are of more than one season: the second episode of
+/// each season of the show (`S01E02`, `S02E02`), and no film's second part.
+fn are_of_several_seasons(filenames: &[String], ids: &[usize]) -> bool {
+    let mut seasons = ids.iter().filter_map(|&i| {
+        let span = media::parse_file_path(&filenames[i])?;
+        cour_tags::season_of_file(&filenames[i], &span)
+    });
+    seasons
+        .next()
+        .is_some_and(|first| seasons.any(|season| season != first))
+}
+
 /// The indices of a pack's files that belong to the target, or `None`
 /// when it can't be narrowed (keeping everything beats skipping the one
 /// file wanted).
@@ -142,14 +154,21 @@ pub(crate) fn numbers_a_film(title: &str) -> bool {
 /// sibling.
 pub fn pick_wanted_file_indices(filenames: &[String], detail: &AnimeDetail) -> Option<Vec<usize>> {
     let part = PartInPack::read(filenames, detail);
+    let of_one_season = |ids: &Vec<usize>| !are_of_several_seasons(filenames, ids);
     part.as_ref()
         .and_then(PartInPack::files_that_write_it)
         .or_else(|| {
             let subtitle = extract_season_subtitle(detail)?;
             pick_by_subtitle_include(filenames, &subtitle, detail)
         })
-        .or_else(|| part.as_ref()?.files_numbered_after_the_show())
-        .or_else(|| part.as_ref()?.files_with_the_number())
+        .or_else(|| {
+            let numbered = part.as_ref()?.files_numbered_after_the_show();
+            numbered.filter(of_one_season)
+        })
+        .or_else(|| {
+            let numbered = part.as_ref()?.files_with_the_number();
+            numbered.filter(of_one_season)
+        })
 }
 
 /// The words a part's number follows. The first two count any series'
@@ -880,6 +899,30 @@ mod tests {
         assert_eq!(film_part_number(&series), None);
         let first = detail_with_titles("Show Title Part 1: First", "Show Title Part 1");
         assert_eq!(film_part_number(&first), None);
+    }
+
+    /// The second episode of each season is no film's second part. One
+    /// season's can be: TVDB numbers the films of a trilogy in one.
+    #[test]
+    fn pick_wanted_file_indices_takes_no_seasons_episodes_for_a_film_part() {
+        let film = detail_with_titles("Show Title Movie 2", "Show Title Movie 2");
+        let mut files: Vec<String> = Vec::new();
+        for season in [1, 2] {
+            files.extend((1..=3).map(|n| format!("[Group] Show Title - S{season:02}E{n:02}.mkv")));
+        }
+        files.push("[Group] Show Title Second Film.mkv".to_string());
+        assert_eq!(pick_wanted_file_indices(&files, &film), None);
+        let in_folders: Vec<String> = files
+            .iter()
+            .map(|name| match name.split_once(" - S0") {
+                Some((show, rest)) => format!("Season {}/{show} - {}", &rest[..1], &rest[2..]),
+                None => name.clone(),
+            })
+            .collect();
+        assert_eq!(in_folders[1], "Season 1/[Group] Show Title - 02.mkv");
+        assert_eq!(pick_wanted_file_indices(&in_folders, &film), None);
+        let trilogy = files[3..].to_vec();
+        assert_eq!(pick_wanted_file_indices(&trilogy, &film), Some(vec![1]));
     }
 
     #[test]

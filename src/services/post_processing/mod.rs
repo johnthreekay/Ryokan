@@ -14,7 +14,7 @@ use crate::services::notifications::script;
 use crate::services::numbering::Numbering;
 use crate::services::recycle;
 use crate::services::source::{self, SeriesContext};
-use crate::services::{grab_narrowing, logger, media, naming, nfo, plexmatch};
+use crate::services::{cour_tags, grab_narrowing, logger, media, naming, nfo, plexmatch};
 
 mod artwork_copy;
 pub mod client_cleanup;
@@ -331,6 +331,8 @@ pub(crate) struct PackSeries {
 pub(crate) const OVERFLOW_ALLOWANCE: usize = 3;
 
 const SKIP_OTHER_SEASON: &str = "its name gives a later season, and this series is a first season";
+const SKIP_ANOTHER_ENTRYS_SEASON: &str =
+    "the download holds several seasons of the show, and this file is or may be from another one";
 const SKIP_UNREAD_TAG: &str = "the pack runs past the series' last episode and its season number doesn't say whose episodes they are, so they can't be told from an earlier season's";
 const SKIP_PAST_THE_END: &str =
     "it is one of a run numbered past the series' last episode, another entry's";
@@ -539,6 +541,10 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             && facts.get(series_id).is_some_and(|f| f.first_season_only)
         {
             skipped.insert(*file_idx, SKIP_OTHER_SEASON);
+            continue;
+        }
+        if !the_entry && cour_tags::is_another_seasons(&numbering, name, &span) {
+            skipped.insert(*file_idx, SKIP_ANOTHER_ENTRYS_SEASON);
             continue;
         }
         if span.season.or(span.marked_season).is_some()
@@ -2717,9 +2723,23 @@ async fn import_torrent(
     // How the grab's series reads this download, judged by the client's
     // whole list: a file left out of the download still shows which
     // numbering the pack uses.
-    let pack_numbering = crate::services::grab_commit::GrabSeries::load(&state.db, grab.series_id)
-        .await
-        .numbering_of(&grab.torrent_name, files.iter().map(|f| f.name.as_str()));
+    let mut pack_numbering =
+        crate::services::grab_commit::GrabSeries::load(&state.db, grab.series_id)
+            .await
+            .numbering_of(&grab.torrent_name, files.iter().map(|f| f.name.as_str()));
+    let whole_list: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    // A walk can be of the folder every usenet job shares, whose other
+    // files say nothing of a single episode's grab.
+    let listed: &[String] = if files_from_walk && !grab.is_batch {
+        &[]
+    } else {
+        &whole_list
+    };
+    if let Ok(Some(row)) = series::get_by_id(&state.db, grab.series_id).await {
+        let anchors = crate::services::grab_commit::series_anchors(&row);
+        pack_numbering.other_seasons =
+            cour_tags::other_seasons(&state.db, &row, listed, &anchors).await;
+    }
 
     // Auto-expand's per-file routes; empty means every file targets
     // `grab.series_id`.
@@ -2729,7 +2749,6 @@ async fn import_torrent(
 
     let grab_detail = metadata_cache::get_by_series_id(&state.db, grab.series_id).await;
     // The files whose names give them to another entry of the franchise.
-    let whole_list: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
     let named_elsewhere = match &grab_detail {
         Ok(Some(cached)) => {
             let row = series::get_by_id(&state.db, grab.series_id)
@@ -2931,15 +2950,16 @@ async fn import_torrent(
                 .filter(|(file_idx, _)| named_elsewhere[*file_idx].is_none())
                 .map(|(_, f)| f.name.clone())
                 .collect();
-            let release = crate::services::cour_tags::Release {
+            let release = cour_tags::Release {
                 title: &grab.torrent_name,
                 files: &names,
                 whole_list: &whole_list,
+                listed,
                 claimed: &grab.episode_numbers,
                 is_batch: grab.is_batch,
                 left_over: names.len() < video_files.len(),
             };
-            crate::services::cour_tags::numbering_for(&state.db, &row, None, &release).await
+            cour_tags::numbering_for(&state.db, &row, None, &release).await
         }
         // The series gone or unreadable: said where the row is needed.
         _ => Some(Numbering::relative()),
@@ -3654,13 +3674,21 @@ async fn import_torrent(
                 }
                 continue;
             };
-            // The preflight's season rule for a lone file: a later
-            // season's tag is no episode of a first season.
-            if ctx.first_season_only
-                && span.season.is_some_and(|season| {
-                    season > 1 && !numbering_of(&ctx.series).tag_counts_on(season)
-                })
-            {
+            // The preflight's season rules for a lone file: a later
+            // season's tag is no episode of a first season, and one file
+            // ticked of several seasons is of the season it names.
+            let numbering = numbering_of(&ctx.series);
+            let is_of_a_later_season = span
+                .season
+                .is_some_and(|season| season > 1 && !numbering.tag_counts_on(season));
+            let other_season = if ctx.first_season_only && is_of_a_later_season {
+                Some(SKIP_OTHER_SEASON)
+            } else {
+                name_span
+                    .filter(|named| cour_tags::is_another_seasons(&numbering, &file.name, named))
+                    .map(|_| SKIP_ANOTHER_ENTRYS_SEASON)
+            };
+            if let Some(reason) = other_season {
                 if !claims_by_name(*file_idx, Some(span)) {
                     settled.insert(*file_idx);
                     continue;
@@ -3669,7 +3697,7 @@ async fn import_torrent(
                     logger::warn(
                         &state.db,
                         LogCategory::PostProcess,
-                        &format!("Skipping '{}': {}", filename_only, SKIP_OTHER_SEASON),
+                        &format!("Skipping '{}': {}", filename_only, reason),
                         &format!("series={}", ctx.series.title),
                     )
                     .await;

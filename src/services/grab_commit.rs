@@ -351,6 +351,7 @@ pub(crate) async fn read_pick(
         title: release_title,
         files: kept,
         whole_list,
+        listed: whole_list,
         claimed: &[],
         is_batch,
         left_over: false,
@@ -569,7 +570,7 @@ pub(crate) fn episode_numbers_for_commit(
         let Some(span) = media::parse_file_path_for(name, &series.anchors) else {
             continue;
         };
-        if span.special {
+        if span.special || cour_tags::is_another_seasons(&numbering, name, &span) {
             continue;
         }
         eps.extend(file_slot_episodes(span, numbering));
@@ -3095,6 +3096,59 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(tagged, vec![251, 252, 254]);
+    }
+
+    /// A file ticked in a pack of two seasons is recorded by the season it
+    /// names, also when nothing of the other one is ticked beside it.
+    #[tokio::test]
+    async fn commit_records_no_episode_for_another_seasons_file() {
+        for provider in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(provider, "http://127.0.0.1:9") };
+        }
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        cour_tags::fixtures::make_rezero_part_2(&db, series_id).await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut names: Vec<String> = Vec::new();
+        for season in [1, 2] {
+            names.extend(
+                (1..=25).map(|n| format!("Season {season}/ReZERO - S{season:02}E{n:02}.mkv")),
+            );
+        }
+        let listed: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| serde_json::json!({ "name": name, "size": 1 }))
+            .collect();
+        let (s01e05, s02e18) = (4, 25 + 17);
+        for (hash, ticked, expected) in [
+            ("bothseasons", &[s01e05, s02e18][..], "[5]"),
+            ("ownseason", &[s02e18], "[5]"),
+            ("firstseason", &[s01e05], "[]"),
+        ] {
+            let mut row = pending_grab_for(Some(series_id), hash);
+            row.file_list_json = serde_json::to_string(&listed).unwrap();
+            let grab_id = commit_grab_and_expand(
+                &state,
+                &row,
+                selected_file_names(names.iter().map(String::as_str), ticked),
+                "[Group] Re Zero S1+S2+OVAs+Movies [BD][1080p]",
+                true,
+            )
+            .await
+            .expect("a grab row");
+            let recorded: String =
+                sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
+                    .bind(grab_id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(recorded, expected, "{hash}");
+        }
     }
 
     #[test]

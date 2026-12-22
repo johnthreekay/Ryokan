@@ -8,8 +8,8 @@ use super::{is_sample_file, is_video_file, resolve_episode, route_offset_for};
 use crate::models::grabbed_torrents::GrabbedTorrent;
 use crate::models::{episode_tags, series};
 use crate::services::download_client::DownloadFile;
-use crate::services::media;
 use crate::services::numbering::Numbering;
+use crate::services::{cour_tags, media};
 
 /// Undo what the grab wrote for the episodes only an unticked file of it
 /// holds, for its own series and each routed sibling. Only rows still
@@ -56,7 +56,8 @@ pub(super) async fn undo_rows(
             .into_iter()
             .filter_map(|(idx, name)| {
                 let span = media::parse_file_path_for(name, &anchors)
-                    .filter(|span| !(span.special && media::is_tv_format(&row.format)))?;
+                    .filter(|span| !(span.special && media::is_tv_format(&row.format)))
+                    .filter(|span| !cour_tags::is_another_seasons(&numbering, name, span))?;
                 let offset = route_offset_for(routes.get(&idx).copied(), grab.series_id, numbering);
                 resolve_episode(span, offset, numbering, &[], row.episodes.unwrap_or(0)).ok()
             })

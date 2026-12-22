@@ -10,7 +10,7 @@
 //! that timed out). Takes the file list as an argument, so no client is
 //! needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sqlx::SqlitePool;
 
@@ -20,7 +20,7 @@ use crate::models::{config, episode_tags, grabbed_torrents, metadata_cache, seri
 use crate::services::anilist::AnimeDetail;
 use crate::services::grab_commit::GrabSeries;
 use crate::services::identify::{self, FileOwner, OwnerEntry};
-use crate::services::numbering::{Numbering, Reading};
+use crate::services::numbering::{Numbering, OtherSeasons, Reading};
 use crate::services::post_processing::first_season_only;
 use crate::services::post_processing::other_files::{NamedFile, later_season_files};
 use crate::services::post_processing::single_entry::{self, PackFile};
@@ -434,7 +434,9 @@ fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAn
         let Some(span) = media::parse_file_path_for(name, anchors) else {
             continue;
         };
-        if span.special && !anchors.specials_are_episodes() {
+        if span.special && !anchors.specials_are_episodes()
+            || cour_tags::is_another_seasons(&numbering, name, &span)
+        {
             continue;
         }
         match numbering.season_of(&span) {
@@ -617,6 +619,25 @@ fn names_left_to_the_parent(filenames: &[String], owners: &[Option<FileOwner>]) 
         .collect()
 }
 
+/// The files of a pack that `numbering` gives to another season than the
+/// parent's (`cour_tags::is_another_seasons`).
+fn files_of_other_seasons(
+    filenames: &[String],
+    numbering: Numbering,
+    anchors: &SeriesAnchors,
+) -> HashSet<usize> {
+    if numbering.other_seasons.is_empty() {
+        return HashSet::new();
+    }
+    (0..filenames.len())
+        .filter(|&i| {
+            let name = &filenames[i];
+            media::parse_file_path_for(name, anchors)
+                .is_some_and(|span| cour_tags::is_another_seasons(&numbering, name, &span))
+        })
+        .collect()
+}
+
 /// The sibling entries a pack's files belong to.
 pub(crate) struct PackSiblings {
     pub(crate) siblings: Vec<auto_search::SiblingMatch>,
@@ -705,7 +726,22 @@ async fn siblings_of(
         None if numbering.tag_prior(0).is_some() => 0,
         None => counts_on_from(&parents_names, numbering, anchors),
     };
-    let facts = pack_facts(db, parent, neighbors, release).await;
+    let mut facts = pack_facts(db, parent, neighbors, release).await;
+    let others = numbering.other_seasons;
+    let apart = match others.has(1, true) {
+        true => others,
+        // A first season's sequel can number on from it: `S02E13` after
+        // twelve episodes.
+        false => OtherSeasons {
+            from_an_earlier_part: others.from_an_earlier_part,
+            ..Default::default()
+        },
+    };
+    let apart = Numbering {
+        other_seasons: apart,
+        ..numbering
+    };
+    facts.numbered_apart = files_of_other_seasons(filenames, apart, anchors);
     let detect = |names: &[String]| {
         // A film part whose own number is not in the pack as an episode
         // (TVDB's `S00E19`): the numbers do not say where the parts begin, so
@@ -865,12 +901,20 @@ async fn expand(
     let owners = files_of_other_entries(db, parent_row.as_ref(), &walked.parent, whole_list).await;
     let named_elsewhere = |i: usize| owners.get(i).is_some_and(Option::is_some);
     let parents_names = names_left_to_the_parent(filenames, &owners);
+    // The import's list can hold other downloads' files. It has judged the
+    // seasons of the ones that don't.
+    let judged_empty = parent_numbering.is_some_and(|n| n.other_seasons.is_empty());
+    let listed = match when {
+        When::Importing if judged_empty => &[],
+        _ => whole_list,
+    };
     let (parent_numbering, parent_anchors) = match &parent_row {
         Some(row) => {
             let release = cour_tags::Release {
                 title: torrent_title,
                 files: &parents_names,
                 whole_list,
+                listed,
                 claimed: parent_episode_numbers,
                 is_batch: filenames
                     .iter()
@@ -1131,7 +1175,10 @@ async fn expand(
         std::collections::HashSet::new()
     };
 
-    // Every other media file no sibling claimed goes to the parent.
+    // Every other media file no sibling claimed goes to the parent, but for
+    // another season's, which the import leaves as well.
+    let another_seasons = files_of_other_seasons(filenames, parent_numbering, &parent_anchors);
+    let elsewhere = |i: usize| named_elsewhere(i) || another_seasons.contains(&i);
     let parent_file_indices: Vec<usize> = (0..filenames.len())
         .filter(|i| {
             filenames
@@ -1139,7 +1186,7 @@ async fn expand(
                 .map(|n| auto_search::is_media_filename(n))
                 .unwrap_or(false)
                 && !claimed.contains(i)
-                && !named_elsewhere(*i)
+                && !elsewhere(*i)
                 && !left_specials.contains(i)
         })
         .collect();
@@ -1155,6 +1202,7 @@ async fn expand(
                 title: torrent_title,
                 files: &parent_paths,
                 whole_list: &[],
+                listed: &[],
                 claimed: &[],
                 is_batch: true,
                 left_over: true,
@@ -1178,7 +1226,7 @@ async fn expand(
     // For a film or one-episode entry a sibling's `01` is no such sign: its
     // own file seldom has the number of its one slot.
     let one_slot = parent_row.as_ref().is_some_and(single_entry::has_one_slot);
-    let is_anothers = |i: &usize| named_elsewhere(*i) || (!one_slot && claimed.contains(i));
+    let is_anothers = |i: &usize| elsewhere(*i) || (!one_slot && claimed.contains(i));
     let numbers_of = |anothers: bool| -> std::collections::HashSet<i32> {
         (0..filenames.len())
             .filter(|i| is_anothers(i) == anothers && !left_specials.contains(i))
@@ -1190,10 +1238,10 @@ async fn expand(
             })
             .collect()
     };
-    let (elsewhere, here) = (numbers_of(true), numbers_of(false));
+    let (theirs, here) = (numbers_of(true), numbers_of(false));
     let (not_held, parent_episode_numbers): (Vec<i32>, Vec<i32>) = parent_episode_numbers
         .iter()
-        .partition(|n| elsewhere.contains(n) && !here.contains(n));
+        .partition(|n| theirs.contains(n) && !here.contains(n));
     if !not_held.is_empty() {
         let _ = episode_tags::clear_grab_rows_for_removal(
             db,
@@ -2233,6 +2281,59 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(grab.episode_numbers, (1..=26).collect::<Vec<_>>());
+    }
+
+    /// A pack grabbed for a season's second part that ends with the first:
+    /// season 1's `S01E01` to `S01E12` are not the part's twelve episodes,
+    /// so the grab is for none of them.
+    #[tokio::test]
+    async fn a_pack_without_the_parts_own_files_covers_none_of_its_episodes() {
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        cour_tags::fixtures::make_rezero_part_2(&db, id).await;
+        let detail = metadata_cache::get_by_series_id(&db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail;
+        let title = "[Group] Re Zero S1+S2 [BD][1080p]";
+        let episodes: Vec<i32> = (1..=12).collect();
+        let grab_id = grabbed_torrents::record_grab(&db, "nopart", title, id, &episodes, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = [(1, 25), (2, 13)]
+            .into_iter()
+            .flat_map(|(season, last)| {
+                (1..=last).map(move |n| format!("Season {season}/ReZERO - S{season:02}E{n:02}.mkv"))
+            })
+            .collect();
+        expand_from_files(
+            &db,
+            &files,
+            &detail,
+            id,
+            &episodes,
+            grab_id,
+            title,
+            &unknown_ctx(),
+        )
+        .await;
+        let recorded: String =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
+                .bind(grab_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(recorded, "[]");
     }
 
     /// Two one-film parts of a trilogy in the library, the second with the

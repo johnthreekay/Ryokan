@@ -4,8 +4,13 @@
 //! counting on.
 
 use super::POST_PROC_TEST_SERIALIZER;
-use super::import_guards::{OLD_BODY, landed, library_bodies, write_library_episode};
-use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
+use super::import_guards::{
+    OLD_BODY, ScriptedClient, landed, library_bodies, seeding, write_library_episode,
+};
+use super::run_once::{
+    ImportFixture, install_pool, seed_import_fixture, state_and_reason, write_sources,
+};
+use crate::services::download_client::DownloadClient;
 use crate::services::library_link::{self, LibraryLinkOutcome};
 use crate::services::{anibridge, cour_tags, library_add, metadata_sync, post_processing};
 
@@ -454,6 +459,18 @@ async fn make_rezero_part_2(fx: &ImportFixture) {
 /// The fixture's series as the third of `entries`, with `offset` episodes
 /// before it in the show, and the whole franchise cached.
 async fn make_third_entry(fx: &ImportFixture, entries: &[Entry; 4], offset: i32) {
+    cache_third_entry(fx, entries, Some(offset)).await;
+    assert_eq!(metadata_sync::apply_tag_seasons(&fx.db).await, 1);
+}
+
+/// The same for a third entry TVDB has among the specials: it has no season
+/// to start part-way into, and nothing counts the episodes before it.
+async fn make_an_entry_with_no_season(fx: &ImportFixture, entries: &[Entry; 4]) {
+    cache_third_entry(fx, entries, None).await;
+    assert_eq!(metadata_sync::apply_tag_seasons(&fx.db).await, 0);
+}
+
+async fn cache_third_entry(fx: &ImportFixture, entries: &[Entry; 4], offset: Option<i32>) {
     for pair in entries.windows(2) {
         for (from, to, relation) in [
             (&pair[0], &pair[1], "SEQUEL"),
@@ -481,13 +498,14 @@ async fn make_third_entry(fx: &ImportFixture, entries: &[Entry; 4], offset: i32)
     sqlx::query(
         "UPDATE series SET anilist_id = ?, title_romaji = ?, title_english = ?, format = 'TV', \
          status = 'FINISHED', episodes = ?, cumulative_prior_episodes = ?, \
-         cumulative_offset_source = 'rule' WHERE id = ?",
+         cumulative_offset_source = ? WHERE id = ?",
     )
     .bind(id)
     .bind(romaji)
     .bind(english)
     .bind(episodes)
-    .bind(offset)
+    .bind(offset.unwrap_or(0))
+    .bind(offset.map_or("", |_| "rule"))
     .bind(fx.series_id)
     .execute(&fx.db)
     .await
@@ -510,7 +528,6 @@ async fn make_third_entry(fx: &ImportFixture, entries: &[Entry; 4], offset: i32)
     // Any one id will do for the show on TVDB.
     let placements = entries.map(|(id, .., season, before)| (id, 900, season, Some(before)));
     anibridge::seed_tvdb_placements_for_tests(&placements).await;
-    assert_eq!(metadata_sync::apply_tag_seasons(&fx.db).await, 1);
 }
 
 /// `title` grabbed for episode `claimed` of Stone Ocean Part 2 and imported,
@@ -1089,4 +1106,314 @@ async fn a_later_seasons_tag_nothing_places_is_not_filed() {
         );
         assert_eq!(landed(&fx), Vec::<String>::new(), "{release}");
     }
+}
+
+const REZERO_PACK: &str = "[Group] Re Zero S1+S2+OVAs+Movies [BD][1080p]";
+
+/// Both seasons in folders of their own, as `Season 2/ReZERO - S02E14`.
+fn rezero_seasons() -> Vec<String> {
+    [1, 2]
+        .into_iter()
+        .flat_map(|season| {
+            (1..=25).map(move |n| format!("Season {season}/ReZERO - S{season:02}E{n:02}.mkv"))
+        })
+        .collect()
+}
+
+/// Each source holds its own name.
+fn write_sources_in_folders(fx: &ImportFixture, files: &[&str]) {
+    for file in files {
+        let path = fx.source_dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, file).unwrap();
+    }
+}
+
+/// One pass that reaches no metadata provider, now or in a task it leaves.
+async fn import_with_no_provider(fx: &ImportFixture) {
+    for provider in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(provider, "http://127.0.0.1:9") };
+    }
+    post_processing::run_once(&fx.state).await;
+}
+
+/// Two whole seasons grabbed for the second one's second part: it gets its
+/// twelve episodes, and the first season's `S01E01` to `S01E25` are neither
+/// filed over them nor taken for the season after.
+#[tokio::test]
+async fn a_pack_of_two_seasons_gives_a_later_part_its_own_episodes_only() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names = rezero_seasons();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let episodes: Vec<i32> = (1..=12).collect();
+    let fx = seed_import_fixture("twoseasons", REZERO_PACK, &episodes, true, &files).await;
+    make_rezero_part_2(&fx).await;
+    write_sources_in_folders(&fx, &files);
+    write_named_episode(&fx, REZERO[2].1, 5);
+
+    import_with_no_provider(&fx).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(
+        library_bodies(&fx),
+        (14..=25)
+            .map(|n| format!("Season 2/ReZERO - S02E{n:02}.mkv"))
+            .collect::<Vec<_>>()
+    );
+    let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    assert_eq!(series, 1, "the pack holds nothing of another season");
+}
+
+/// One file ticked of that pack is read with the ones beside it: season 1's
+/// fifth episode is not the later part's, and its own file still is.
+#[tokio::test]
+async fn one_file_ticked_of_two_seasons_is_of_the_season_it_names() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names = rezero_seasons();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (s01e05, s02e18) = (4, 25 + 17);
+    for (hash, is_batch, ticked, recorded, lands) in [
+        ("tickedfirst", true, s01e05, &[][..], false),
+        ("tickedfirstsingle", false, s01e05, &[], false),
+        // A grab recorded before the pack was read by its seasons.
+        ("tickedfirstold", false, s01e05, &[5], false),
+        ("tickedown", true, s02e18, &[5], true),
+        ("tickedownsingle", false, s02e18, &[5], true),
+    ] {
+        let fx = seed_import_fixture(hash, REZERO_PACK, recorded, is_batch, &files).await;
+        make_rezero_part_2(&fx).await;
+        write_sources_in_folders(&fx, &files);
+        write_named_episode(&fx, REZERO[2].1, 5);
+        let client: std::sync::Arc<dyn DownloadClient> = std::sync::Arc::new(
+            ScriptedClient::new(vec![seeding(hash, &fx.source_dir)])
+                .with_files(hash, &files)
+                .with_only_wanted(hash, &[ticked]),
+        );
+        install_pool(&fx.state, vec![(1, client, true)]).await;
+
+        import_with_no_provider(&fx).await;
+
+        let state = state_and_reason(&fx.db, fx.grab_id).await.0;
+        assert_eq!(state == "imported", lands, "{hash}: {state}");
+        let expected = if lands { files[ticked] } else { OLD_BODY };
+        assert_eq!(library_bodies(&fx), [expected], "{hash}");
+    }
+}
+
+/// A long show's pack in season folders lands whole, and so does one file
+/// ticked in a later folder. Three files of each season stand for it.
+#[tokio::test]
+async fn every_season_folder_of_a_long_show_is_imported() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for show in cour_tags::fixtures::LONG_SHOWS {
+        let all = show.files();
+        let folder = |name: &str| name.split_once('/').unwrap().0.to_string();
+        let mut files: Vec<&str> = Vec::new();
+        for season in all.chunk_by(|a, b| folder(a) == folder(b)) {
+            let (first, last) = (&season[..2], &season[season.len() - 1]);
+            files.extend(first.iter().chain([last]).map(String::as_str));
+        }
+        assert_eq!(files.len(), 12);
+        let ticked_one = [4];
+        let every_one: Vec<usize> = (0..files.len()).collect();
+        for (hash, ticked) in [("longpack", &every_one[..]), ("longone", &ticked_one)] {
+            let episodes: Vec<i32> = (1..=show.episodes).collect();
+            let title = "[Group] Show Title S1+S2+S3+S4 [BD][1080p]";
+            let fx = seed_import_fixture(hash, title, &episodes, true, &files).await;
+            show.make(&fx.db, fx.series_id).await;
+            write_sources_in_folders(&fx, &files);
+            let client: std::sync::Arc<dyn DownloadClient> = std::sync::Arc::new(
+                ScriptedClient::new(vec![seeding(hash, &fx.source_dir)])
+                    .with_files(hash, &files)
+                    .with_only_wanted(hash, ticked),
+            );
+            install_pool(&fx.state, vec![(1, client, true)]).await;
+
+            import_with_no_provider(&fx).await;
+
+            let state = state_and_reason(&fx.db, fx.grab_id).await;
+            assert_eq!(state.0, "imported", "{state:?}");
+            let expected: Vec<&str> = ticked.iter().map(|at| files[*at]).collect();
+            let mut landed = library_bodies(&fx);
+            landed.sort();
+            assert_eq!(landed, expected);
+        }
+    }
+}
+
+/// The same two seasons told apart by their folders alone, each numbered
+/// from 1. The second season's files before the later part's first are the
+/// earlier part's and are not filed as its own, whichever file is ticked.
+#[tokio::test]
+async fn folders_alone_never_file_the_earlier_part_as_the_later_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names: Vec<String> = [1, 2]
+        .into_iter()
+        .flat_map(|season| (1..=25).map(move |n| format!("Season {season}/ReZERO - {n:02}.mkv")))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let every_one: Vec<usize> = (0..files.len()).collect();
+    let (first_05, second_05, second_14) = ([4], [25 + 4], [25 + 13]);
+    for (hash, ticked, recorded) in [
+        (
+            "foldersonly",
+            &every_one[..],
+            (1..=12).collect::<Vec<i32>>(),
+        ),
+        ("foldersfirst", &first_05, vec![]),
+        ("folderspart1", &second_05, vec![]),
+        ("folderspart1old", &second_05, vec![5]),
+        ("folderspart2", &second_14, vec![]),
+    ] {
+        let fx = seed_import_fixture(hash, REZERO_PACK, &recorded, true, &files).await;
+        make_rezero_part_2(&fx).await;
+        write_sources_in_folders(&fx, &files);
+        let client: std::sync::Arc<dyn DownloadClient> = std::sync::Arc::new(
+            ScriptedClient::new(vec![seeding(hash, &fx.source_dir)])
+                .with_files(hash, &files)
+                .with_only_wanted(hash, ticked),
+        );
+        install_pool(&fx.state, vec![(1, client, true)]).await;
+
+        import_with_no_provider(&fx).await;
+
+        let state = state_and_reason(&fx.db, fx.grab_id).await;
+        assert_ne!(state.0, "imported", "{hash}");
+        assert_eq!(
+            library_bodies(&fx),
+            Vec::<String>::new(),
+            "{hash}: {state:?}"
+        );
+        let series: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+        assert_eq!(series, 1, "{hash}: nothing is left for the season after");
+    }
+}
+
+/// One file or one season ticked of a complete pack of a show in one entry:
+/// the first season's rule leaves the later ones out, and the mappings say
+/// where in the entry the ticked one falls.
+#[tokio::test]
+async fn a_later_season_ticked_of_a_one_entry_shows_pack_is_its_own() {
+    use cour_tags::fixtures::DRAGON_BALL;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mut names = tagged(1, 1..=13);
+    names.extend(tagged(2, 1..=15));
+    names.extend(tagged(3, 1..=40));
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] Show Title S01+S02+S03 (BD 1080p)";
+    let season_3: Vec<usize> = (28..68).collect();
+    for (hash, ticked) in [("oneseason", &season_3[..]), ("oneseasonsfile", &[28])] {
+        let recorded: Vec<i32> = ticked.iter().map(|at| *at as i32 + 1).collect();
+        let fx = seed_import_fixture(hash, title, &recorded, true, &files).await;
+        make_one_entry_show(&fx, DRAGON_BALL, "Show Title", Some(153), Some(0)).await;
+        write_tagged_sources(&fx, &names);
+        let client: std::sync::Arc<dyn DownloadClient> = std::sync::Arc::new(
+            ScriptedClient::new(vec![seeding(hash, &fx.source_dir)])
+                .with_files(hash, &files)
+                .with_only_wanted(hash, ticked),
+        );
+        install_pool(&fx.state, vec![(1, client, true)]).await;
+
+        import_with_no_provider(&fx).await;
+
+        let state = state_and_reason(&fx.db, fx.grab_id).await;
+        assert_eq!(state.0, "imported", "{hash}: {state:?}");
+        assert_eq!(landed(&fx).len(), ticked.len(), "{hash}");
+        assert_eq!(episode_body(&fx, 29), "tvdb S03E01", "{hash}");
+    }
+}
+
+/// Break Time 2nd Season is shorts TVDB keeps with the specials, so
+/// `Season 2` in its name is not the show's season 2. A pack of the show's
+/// seasons holds none of its episodes.
+#[tokio::test]
+async fn a_specials_entry_named_like_a_season_takes_none_of_that_seasons_files() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names = rezero_seasons();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let recorded: Vec<i32> = (1..=13).collect();
+    let fx = seed_import_fixture("breaktime", REZERO_PACK, &recorded, true, &files).await;
+    let mut entries = REZERO;
+    entries[2] = (
+        120700,
+        "Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 2nd Season",
+        "Re:ZERO ~Starting Break Time From Zero~ Season 2",
+        13,
+        2020,
+        0,
+        29,
+    );
+    make_an_entry_with_no_season(&fx, &entries).await;
+    write_sources_in_folders(&fx, &files);
+
+    import_with_no_provider(&fx).await;
+
+    let state = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(library_bodies(&fx), Vec::<String>::new(), "{state:?}");
+    assert_ne!(state.0, "imported");
+}
+
+/// Durarara!!x2, whose third arc is TVDB's `S02E25` to `S02E36`.
+const DURARARA: [Entry; 4] = [
+    (20652, "Durarara!!×2 Shou", "Durarara!! X2", 12, 2015, 2, 0),
+    (
+        20879,
+        "Durarara!!×2 Ten",
+        "Durarara!! X2 The Second Arc",
+        12,
+        2015,
+        2,
+        12,
+    ),
+    (
+        20880,
+        "Durarara!!×2 Ketsu",
+        "Durarara!! X2 The Third Arc",
+        12,
+        2016,
+        2,
+        24,
+    ),
+    // Made up: nothing follows the third arc, and the helper wants an entry.
+    (999_001, "Durarara!!×3", "Durarara!! X3", 12, 2018, 3, 0),
+];
+
+/// Season folders numbered straight through the show: `Season 2/ - 25` is
+/// the first arc's opening episode, not the third arc's.
+#[tokio::test]
+async fn folders_numbered_through_the_show_never_file_an_earlier_part() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names: Vec<String> = (1..=24)
+        .map(|n| format!("Season 1/Durarara - {n:02}.mkv"))
+        .chain((25..=60).map(|n| format!("Season 2/Durarara - {n:02}.mkv")))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let recorded: Vec<i32> = (1..=12).collect();
+    let title = "[Group] Durarara!! S1+S2 (BD 1080p)";
+    let fx = seed_import_fixture("numberedthrough", title, &recorded, true, &files).await;
+    make_third_entry(&fx, &DURARARA, 24).await;
+    write_sources_in_folders(&fx, &files);
+
+    import_with_no_provider(&fx).await;
+
+    let state = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(library_bodies(&fx), Vec::<String>::new(), "{state:?}");
+    assert_ne!(state.0, "imported");
 }

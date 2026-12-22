@@ -84,6 +84,7 @@ pub(super) async fn check(
         title: &item.title,
         files: &videos,
         whole_list: &[],
+        listed: &videos,
         claimed: &[],
         is_batch: true,
         left_over: false,

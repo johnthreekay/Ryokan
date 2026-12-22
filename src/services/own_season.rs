@@ -82,17 +82,17 @@ use std::path::Path;
 use sqlx::SqlitePool;
 
 use crate::models::{local_metadata, series};
-use crate::services::anilist::AnimeEntry;
+use crate::services::anilist::{AnimeEntry, plausible_episode_count};
 use crate::services::anime_relations::{self, EpisodeRange};
 use crate::services::grab_commit::{series_anchors, series_names};
 use crate::services::identify::{self, Franchise, SeasonName};
 use crate::services::manual_import::parse::folder_season;
 use crate::services::media::{self, EpisodeFile, folder_names_season, is_library_file};
-use crate::services::numbering::Reading;
-use crate::services::post_processing::{self, ReleaseNames, franchise_of};
+use crate::services::numbering::{OtherSeasons, Reading, TagSeason};
+use crate::services::post_processing::{self, ReleaseNames, franchise_of, single_entry};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::UpgradeRejection;
-use crate::services::{anibridge, monitoring, release_title};
+use crate::services::{anibridge, grab_commit, monitoring, release_title};
 
 /// A series' season as the tags of its files are read by it. The default
 /// knows nothing: a later season's tag is unclear.
@@ -851,6 +851,246 @@ async fn shares_tvdb_season(db: &SqlitePool, series_id: i64, tvdb_id: i64, seaso
     .fetch_one(db)
     .await
     .is_ok_and(|others| others > 0)
+}
+
+/// The lowest and the highest episode some files hold, `None` for no file.
+type Run = Option<(i32, i32)>;
+
+fn joined(a: Run, b: Run) -> Run {
+    match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        _ => a.or(b),
+    }
+}
+
+/// The files of one season in a download, by how they say that they are of
+/// it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SeasonRun {
+    /// `S02E05`.
+    tagged: Run,
+    /// `Show S2 - 05`.
+    marked: Run,
+    /// By their folder or the show's name alone (`Season 2/Show - 05`).
+    unmarked: Run,
+}
+
+impl SeasonRun {
+    pub fn add(&mut self, season: i32, span: &media::EpisodeSpan) {
+        let run = if span.season == Some(season) {
+            &mut self.tagged
+        } else if span.marked_season == Some(season) {
+            &mut self.marked
+        } else {
+            &mut self.unmarked
+        };
+        *run = joined(*run, Some((span.first, span.last)));
+    }
+
+    fn untagged(&self) -> Run {
+        joined(self.marked, self.unmarked)
+    }
+
+    fn whole(&self) -> Run {
+        joined(self.tagged, self.untagged())
+    }
+
+    fn last(&self) -> i32 {
+        self.whole().map_or(0, |(_, last)| last)
+    }
+}
+
+/// The seasons of a download that are other entries' of the show than
+/// `row`. `held` is every season its files name.
+///
+/// Only a download that names several says so. One with nothing but
+/// `S01Exx` can be a later season's own, numbered from 1 as AniList has it.
+///
+/// - A first season's download: the later ones. Not a folder that only
+///   numbers on inside the series' own episodes: AniList keeps Naruto as one
+///   entry of 220, and groups put it in `Season 01` to `Season 05`.
+/// - Where the series' own season is there and certain: all the others.
+///   Its names give it (`Season 2`), or it is the TVDB season the series
+///   starts part-way into and the files run to the series' last episode.
+/// - Where only the mappings give it: season 1. Groups count the later
+///   seasons of some shows another way than TVDB. Not where season 2's files
+///   would then be the only ones to read as the series' episodes.
+///
+/// A series whose season is not in the download is left alone: its cours
+/// may be what the download calls `S01` and `S02`. So is one whose names and
+/// TVDB disagree on its season, when only the names' is there.
+///
+/// Leaving a season out takes away the clash of two files for one episode,
+/// which is what stops the import from filing an earlier part's episodes as
+/// a later part's. So a later part is left alone as well where its own
+/// season's files can be that part's ([`counts_from_an_earlier_part`]).
+pub async fn other_seasons(
+    db: &SqlitePool,
+    row: &series::Series,
+    held: &BTreeMap<i32, SeasonRun>,
+) -> OtherSeasons {
+    if held.len() < 2 || single_entry::has_one_slot(row) {
+        return OtherSeasons::default();
+    }
+    // Not in yet, the mappings can't say that TVDB's season is another than
+    // the names'.
+    let Some(placements) = anibridge::tvdb_placements_if_loaded(row.anilist_id).await else {
+        return OtherSeasons::default();
+    };
+    // TVDB keeps it with the specials, so none of the show's seasons is its
+    // own, whatever number its name has (Re:Zero's Break Time 2nd Season).
+    if !placements.is_empty() && placements.iter().all(|p| p.season == 0) {
+        return OtherSeasons::default();
+    }
+    if post_processing::first_season_only(db, row).await {
+        let later = held.keys().copied().filter(|season| *season > 1);
+        return OtherSeasons {
+            by_tag: later.clone().collect(),
+            by_name: later
+                .filter(|season| !numbers_on(row, *season, held))
+                .collect(),
+            ..OtherSeasons::default()
+        };
+    }
+    let names = grab_commit::series_names(row);
+    let by_name: BTreeSet<i32> = names
+        .iter()
+        .filter_map(|name| release_title::named_season(name))
+        .collect();
+    let mut own: BTreeSet<i32> = row.tag_season().map(|tag| tag.season).into_iter().collect();
+    // A season TVDB's id was stored without reads as 1.
+    let stored = series::tvdb_ids(db, row.id).await.ok().flatten();
+    own.extend(stored.map(|(_, season)| season).filter(|s| *s > 1));
+    own.extend(placements.iter().map(|p| p.season).filter(|s| *s > 0));
+
+    // Whose the season is that the names give is not certain.
+    let is_there = |season: &i32| held.contains_key(season);
+    if !own.is_empty()
+        && !by_name.is_empty()
+        && own.is_disjoint(&by_name)
+        && !own.iter().any(is_there)
+    {
+        return OtherSeasons::default();
+    }
+    own.extend(&by_name);
+
+    let starts = row.numbering().tag_season;
+    // A later part whose start is not on record, or the user has its
+    // releases count from 1.
+    let is_a_part = || {
+        row.tag_season().is_some()
+            || placements
+                .iter()
+                .any(|p| p.season > 0 && p.episode_offset > Some(0))
+            || names.iter().any(|name| {
+                let part = release_title::parse(name).seasons.part;
+                part.is_some_and(|part| part > 1)
+            })
+    };
+    let starts_a_season = placements
+        .iter()
+        .any(|p| p.season > 0 && p.episode_offset == Some(0));
+    if starts.is_none() && !starts_a_season && is_a_part() {
+        return OtherSeasons::default();
+    }
+    let Ok(from_an_earlier_part) = counts_from_an_earlier_part(row, held) else {
+        return OtherSeasons::default();
+    };
+
+    let runs_to_its_end = starts.is_some_and(|tag| {
+        let run = held.get(&tag.season);
+        run.is_some_and(|run| reaches_the_end(row, tag, run.last()))
+    });
+    let named_so = by_name.len() == 1 && by_name.iter().all(is_there);
+    let mut others: Vec<i32> = held.keys().copied().filter(|s| !own.contains(s)).collect();
+    if !(named_so || runs_to_its_end) {
+        // Season 2's files stay in, and would pass for the series' own with
+        // season 1's gone and none of its own beside them.
+        let holds_its_own = own.iter().any(|season| {
+            let prior = starts.filter(|tag| tag.season == *season);
+            let prior = prior.map_or(0, |tag| tag.prior);
+            let run = held.get(season).and_then(SeasonRun::whole);
+            run.is_some_and(|(first, last)| last > prior && !is_past_the_end(row, prior, first))
+        });
+        let is_alone = others.len() == 1 && own.iter().any(is_there);
+        others.retain(|season| *season == 1 && (is_alone || holds_its_own));
+    }
+    OtherSeasons {
+        from_an_earlier_part: from_an_earlier_part.into_iter().collect(),
+        ..OtherSeasons::all(others)
+    }
+}
+
+/// Whether a run of TVDB's season `tag` up to `last` holds the last episode
+/// of `row`, which starts part-way into it.
+fn reaches_the_end(row: &series::Series, tag: TagSeason, last: i32) -> bool {
+    is_past_the_end(row, tag.prior, last.saturating_add(1))
+}
+
+/// Whether `number` of a season comes after the last episode of `row`, which
+/// has `prior` before it there. False when its count is not known.
+fn is_past_the_end(row: &series::Series, prior: i32, number: i32) -> bool {
+    let count = row.episodes.filter(|n| *n > 0);
+    count.is_some_and(|count| number > prior.saturating_add(count))
+}
+
+/// The season `row` starts part-way into, when the files of it with no tag
+/// count from the first episode of an earlier part and would be read as the
+/// series' own: `Season 2/Show - 01` to `25`, for a second part of twelve
+/// after thirteen.
+///
+/// `Err` where nothing says whose they are. They stop before the season does,
+/// and a folder of the part alone can go by the season. Or they are numbered
+/// straight through the show, and would be read from the season's start.
+fn counts_from_an_earlier_part(
+    row: &series::Series,
+    held: &BTreeMap<i32, SeasonRun>,
+) -> Result<Option<i32>, ()> {
+    let numbering = row.numbering();
+    let Some(tag) = numbering.tag_season else {
+        return Ok(None);
+    };
+    let run = held.get(&tag.season).copied().unwrap_or_default();
+    // Numbered straight through the show (`Season 2/Show - 25` after 24),
+    // where the series' own bare numbers count from its season's start.
+    let before = held.range(..tag.season).map(|(_, run)| run.last()).max();
+    if numbering.absolute_offset() == tag.prior
+        && let (Some((first, _)), Some(before)) = (run.untagged(), before)
+        && first == before.saturating_add(1)
+    {
+        return Err(());
+    }
+    let Some((_, last)) = run.untagged().filter(|(first, _)| *first <= tag.prior) else {
+        return Ok(None);
+    };
+    // A split part reads every number from there by itself.
+    if numbering.run_offset(1) == tag.prior {
+        return Ok(None);
+    }
+    // Beside `S02E14` they are extras in the season's folder.
+    if reaches_the_end(row, tag, last) || run.tagged.is_some() {
+        return Ok(Some(tag.season));
+    }
+    Err(())
+}
+
+/// Whether the files of `season` that have no tag of it may be episodes of
+/// `row`, a first season, all the same: they number on from the seasons
+/// before in the download, and the series has that many. With no count known
+/// it may have.
+fn numbers_on(row: &series::Series, season: i32, held: &BTreeMap<i32, SeasonRun>) -> bool {
+    let Some((first, last)) = held.get(&season).and_then(SeasonRun::untagged) else {
+        return false;
+    };
+    let before = held.range(..season).map(|(_, run)| run.last()).max();
+    let follows = first > before.unwrap_or(1);
+    let count = row
+        .episodes
+        .and_then(|n| plausible_episode_count(n.into()))
+        .unwrap_or(i32::MAX);
+    // A bundled OVA is numbered on, and a disc splits an episode in two.
+    let end = count.saturating_add(post_processing::OVERFLOW_ALLOWANCE as i32);
+    follows && first <= count && last <= end
 }
 
 /// Whether everything that could say whose a file in the series' folder is

@@ -3,7 +3,7 @@
 //! one-hop relation graft for sagas AniList doesn't link directly
 //! (Owarimonogatari and its 2nd Season).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::models::local_metadata::same_relation_entry;
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
@@ -181,8 +181,8 @@ pub fn expand_parent_with_transitive_relations(
 }
 
 /// What is on record about a pack and its parent's relations besides the
-/// relation cards. Only a series told by its whole name is read by it
-/// (`FullName`): two seasons can share that name.
+/// relation cards. All but `numbered_apart` is only for a series told by its
+/// whole name (`FullName`): two seasons can share that name.
 #[derive(Default)]
 pub struct PackFacts {
     /// The release's own title.
@@ -193,6 +193,10 @@ pub struct PackFacts {
     /// A relation's own relations, by its AniList id. One whose details are
     /// not at hand is absent.
     pub relations: HashMap<i64, Vec<RelatedEntry>>,
+    /// Files of a season that numbers its own episodes from 1, in a pack of
+    /// several. Season 1's `S01E13` to `S01E25` are not what comes after a
+    /// later part's twelve episodes, so the range fallback passes them over.
+    pub numbered_apart: HashSet<usize>,
 }
 
 /// Sibling anime entries of the parent whose own episodes are in a
@@ -480,8 +484,12 @@ fn detect_siblings(
     // supplement partial matches): attribute files numbered past the
     // parent's count to siblings whose episode counts fit the range.
     if out.is_empty() && range_fallback {
+        let mut in_the_run = filenames.to_vec();
+        for &at in &facts.numbered_apart {
+            in_the_run[at].clear();
+        }
         out.extend(detect_sibling_via_episode_range(
-            filenames,
+            &in_the_run,
             parent_detail,
             parent_offset,
         ));
