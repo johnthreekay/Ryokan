@@ -270,23 +270,27 @@ async fn the_later_show_in_the_library_takes_its_own_releases() {
     assert_eq!(pending[0].episode_numbers, [161]);
 }
 
-/// The cached relation of a series to its remake.
-async fn relate_remake(
+/// A cached relation: `to` (its id, romaji and English titles, format,
+/// episodes and year) is `from`'s `relation`.
+async fn relate(
     db: &sqlx::SqlitePool,
-    original: i64,
-    remake: i64,
-    (romaji, english): (&str, &str),
-    year: i32,
+    from: i64,
+    relation: &str,
+    to: (i64, (&str, &str), &str, Option<i32>, i32),
 ) {
+    let (id, (romaji, english), format, episodes, year) = to;
     sqlx::query(
         "INSERT INTO provider_relations_cache (provider_id, related_provider_id, relation_type, \
-         title_romaji, title_english, format, status, season_year, media_type) \
-         VALUES (?, ?, 'ALTERNATIVE', ?, ?, 'TV', 'RELEASING', ?, 'ANIME')",
+         title_romaji, title_english, format, episodes, season_year, media_type) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ANIME')",
     )
-    .bind(original)
-    .bind(remake)
+    .bind(from)
+    .bind(id)
+    .bind(relation)
     .bind(romaji)
     .bind(english)
+    .bind(format)
+    .bind(episodes)
     .bind(year)
     .execute(db)
     .await
@@ -453,7 +457,8 @@ async fn an_ended_series_takes_nothing_of_a_remake_on_the_air() {
     let _serial = SYNC_SERIAL.lock().await;
     let db = in_memory_pool().await;
     seed_cached(&db, 516, ("Keroro Gunsou", "Sgt. Frog"), 358, (2004, 2011)).await;
-    relate_remake(&db, 516, 216557, ("Keroro Gunsou☆", "KERORO☆"), 2026).await;
+    let remake = (216557, ("Keroro Gunsou☆", "KERORO☆"), "TV", None, 2026);
+    relate(&db, 516, "ALTERNATIVE", remake).await;
 
     let own = "[Group] Keroro Gunsou (2004) - 12 [480p]";
     let (summary, hashes, decisions) = sync(&db, &[REMAKE_DATED, REMAKE_BARE, own]).await;
@@ -482,7 +487,9 @@ async fn an_ended_series_takes_nothing_of_a_remakes_first_season() {
     let name = "Rurouni Kenshin: Meiji Kenkaku Romantan";
     seed_cached(&db, 45, (name, "Rurouni Kenshin"), 94, (1996, 1998)).await;
     let remake = format!("{name} (2023)");
-    relate_remake(&db, 45, 142877, (&remake, "Rurouni Kenshin (2023)"), 2023).await;
+    let titles = (remake.as_str(), "Rurouni Kenshin (2023)");
+    let remake = (142877, titles, "TV", None, 2023);
+    relate(&db, 45, "ALTERNATIVE", remake).await;
 
     let remakes = [
         "Rurouni Kenshin S01E21 Meiji Swordsman Romantic Story Act Zero Part Two 1080p CR WEB-DL AAC2.0 H 264-VARYG (Rurouni Kenshin: Meiji Kenkaku Romantan, Dual-Audio, Multi-Subs)",
@@ -500,5 +507,56 @@ async fn an_ended_series_takes_nothing_of_a_remakes_first_season() {
         assert_eq!(decision.decision, "rejected");
         let reason = "Could be Rurouni Kenshin: Meiji Kenkaku Romantan (2023), a later show";
         assert!(decision.reason.starts_with(reason), "{}", decision.reason);
+    }
+}
+
+#[tokio::test]
+async fn an_ended_series_takes_nothing_of_a_remake_only_its_films_lead_to() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let titles = ("Kenpuu Denki Berserk", "Berserk");
+    let original = seed_cached(&db, 33, titles, 25, (1997, 1998)).await;
+    // As AniList has them: the 2016 series follows the last of the films
+    // that retell the 1997 one.
+    let film = "Berserk: Ougon Jidai-hen III - Kourin";
+    for (from, relation, to) in [
+        (
+            33,
+            "ALTERNATIVE",
+            (12115, (film, ""), "MOVIE", Some(1), 2013),
+        ),
+        (
+            12115,
+            "SEQUEL",
+            (21560, ("Berserk", "Berserk (2016)"), "TV", Some(12), 2016),
+        ),
+        (
+            21560,
+            "SEQUEL",
+            (97643, ("Berserk 2", "Berserk 2"), "TV", Some(12), 2017),
+        ),
+    ] {
+        relate(&db, from, relation, to).await;
+    }
+
+    let first = "[HorribleSubs] Berserk - 05 [720p].mkv";
+    // The 2017 season, numbered on from the 2016 one.
+    let second = "[HorribleSubs] Berserk - 17 [720p].mkv";
+    let own = "[Group] Kenpuu Denki Berserk - 06 [480p]";
+    let (summary, hashes, decisions) = sync(&db, &[first, second, own]).await;
+
+    assert_eq!(hashes, [hash(3)], "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].series_id, original);
+    assert_eq!(pending[0].episode_numbers, [6]);
+    for title in [first, second] {
+        let decision = decisions
+            .iter()
+            .find(|d| d.title == title)
+            .unwrap_or_else(|| panic!("no decision for {title}"));
+        assert_eq!(decision.decision, "rejected");
+        let why = "Could be Berserk (2016), a later show of the same name";
+        assert!(decision.reason.starts_with(why), "{}", decision.reason);
     }
 }

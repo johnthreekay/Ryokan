@@ -556,6 +556,73 @@ fn an_older_series_pack_is_not_the_show_titled_with_a_year() {
     }
 }
 
+/// The remakes AniList links to the original only through another telling
+/// of it: Berserk (2016) follows the films, and the 2012 JoJo series is
+/// the prequel of the Stardust Crusaders one. Titles from Nyaa, each with
+/// the year it was posted.
+#[test]
+fn a_remake_past_another_telling_is_told_by_the_year_of_the_post() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    let later = |id: i64, title: &str, posted: i32| {
+        let franchise = index.franchise(id).expect("an entry of the graph");
+        let parsed = release_title::parse(title);
+        let verdict = identify::identify_parsed(&franchise, &parsed);
+        assert!(!verdict.is_veto(), "{title}: {verdict:?}");
+        identify::later_namesake(&franchise, &parsed, Some(posted)).map(|tie| tie.entry)
+    };
+    for (title, posted) in [
+        ("[HorribleSubs] Berserk - 05 [1080p].mkv", 2016),
+        ("Berserk - 05 (1280x720 HEVC2 AAC).mkv", 2016),
+        ("[TW] Berserk - 05 [720p]", 2016),
+        ("Berserk 01-12 (1280x720 HEVC2 AAC) (Batch)", 2016),
+        ("[HorribleSubs] Berserk - 13 [720p].mkv", 2017),
+        ("[HorribleSubs] Berserk - 24 [720p].mkv", 2017),
+        (
+            "[Erai-raws] Berserk - 05 [1080p][Multiple Subtitle][10B2A837].mkv",
+            2017,
+        ),
+    ] {
+        assert_eq!(later(33, title, posted), Some(21560), "{title}");
+    }
+    for (title, posted) in [
+        ("[DeadFish] Berserk - Batch [BD][720p][MP4][AAC]", 2013),
+        (
+            "Kenpuu Denki Berserk [BD JP, 1080p, x264 10-bit, AAC] [DEXA]",
+            2018,
+        ),
+        (
+            "[BNDR] Berserk (1997) (Kenpuu Denki Berserk) [Bluray] [Dual Audio] [1080p] [x265] [AAC]",
+            2019,
+        ),
+        (
+            "[SAD] Berserk (1997) [BD 1080p AVC] [Dual Audio AAC] | Kenpuu Denki Berserk",
+            2022,
+        ),
+        (
+            "[Erai-raws] Kenpuu Denki Berserk - 01 ~ 25 [1080p NF WEB-DL AVC AAC][MultiSub] [BATCH]",
+            2025,
+        ),
+    ] {
+        assert_eq!(later(33, title, posted), None, "{title}");
+    }
+    // The 1993 OVA.
+    for title in [
+        "[DeadFish] JoJo no Kimyou na Bouken - 05 [720p][AAC].mp4",
+        "[Commie] JoJo's Bizarre Adventure - 05 [DBE36A0F].mkv",
+        "[MMM] Jojo's Bizarre Adventure 05",
+    ] {
+        assert_eq!(later(666, title, 2012), Some(14719), "{title}");
+        assert_eq!(later(666, title, 2011), None, "{title}");
+    }
+    // Not when the title says it is the OVA.
+    let own = "[Group] JoJo's Bizarre Adventure OVA 01-06 [DVD]";
+    assert_eq!(later(666, own, 2018), None);
+    // The third season of the 2024 Ranma has no episode count yet, and
+    // claims no pack of the 1989 series' 18 for that.
+    assert_eq!(later(210, "[Group] Ranma 1/2 01-18 [DVD]", 2026), None);
+}
+
 /// Vendors `franchises.json.gz`: loads anibridge's mappings (cached under
 /// `ID_CACHE`, default `target/identify-cache`), labels every corpus AniDB
 /// anime with its AniList entries, then fetches from AniList, level by

@@ -2121,3 +2121,102 @@ fn a_volume_is_read_off_a_shows_name_and_not_a_films() {
     let v = verdict(&gintama, 97889, disc);
     assert!(!v.is_veto(), "{v:?}");
 }
+
+/// The 1997 Berserk as its franchise walk finds it: AniList links it to
+/// the films that retell it, and the 2016 series, whose later season was
+/// numbered on from it, to the last of those.
+fn berserk() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(33, "Kenpuu Denki Berserk", "Berserk", 25, 1997),
+            movie(12115, "Berserk: Ougon Jidai-hen III - Kourin", 2013),
+            tv(21560, "Berserk", "Berserk (2016)", 12, 2016),
+            tv(97643, "Berserk 2", "Berserk 2", 12, 2017),
+        ],
+        &[(97643, 21560)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([1998, 2013, 2016, 2017]) {
+        node.end_year = Some(end);
+    }
+    for (from, to, relation) in [(33, 12115, "ALTERNATIVE"), (12115, 21560, "SEQUEL")] {
+        g.edges.push(GraphEdge {
+            from,
+            to,
+            relation: relation.to_string(),
+        });
+    }
+    g.around(33).expect("the 1997 series is a node")
+}
+
+#[test]
+fn a_remake_reached_past_another_telling_is_a_later_show() {
+    let g = berserk();
+    let franchise = g.build(33, &[]).unwrap();
+    assert!(franchise.entry(21560).is_some_and(|e| !e.on_chain));
+    for (title, posted) in [
+        ("[HorribleSubs] Berserk - 05 [1080p].mkv", 2016),
+        ("Berserk - 05 (1280x720 HEVC2 AAC).mkv", 2016),
+        ("Berserk 01-12 (1280x720 HEVC2 AAC) (Batch)", 2016),
+        (
+            "[Erai-raws] Berserk - 05 [1080p][Multiple Subtitle][10B2A837].mkv",
+            2017,
+        ),
+    ] {
+        // The name alone is either's: no veto.
+        assert!(!verdict(&g, 33, title).is_veto(), "{title}");
+        assert_eq!(
+            later(&g, 33, title, posted).as_deref(),
+            Some("Berserk (2016)"),
+            "{title}"
+        );
+    }
+    // What only the 1997 series can be.
+    for (title, posted) in [
+        ("[DeadFish] Berserk - Batch [BD][720p][MP4][AAC]", 2013),
+        ("[Group] Berserk 01-25 [1080p]", 2018),
+        ("[Group] Berserk (1997) - 05 [1080p]", 2019),
+        (
+            "[Erai-raws] Kenpuu Denki Berserk - 01 ~ 25 [1080p NF WEBRip HEVC AAC][MultiSub] [BATCH]",
+            2025,
+        ),
+        (
+            "Kenpuu Denki Berserk [BD JP, 1080p, x264 10-bit, AAC] [DEXA]",
+            2018,
+        ),
+    ] {
+        assert_eq!(later(&g, 33, title, posted), None, "{title}");
+    }
+}
+
+#[test]
+fn a_remakes_later_season_numbered_on_from_it_is_the_remakes() {
+    let g = berserk();
+    let title = "[HorribleSubs] Berserk - 17 [720p].mkv";
+    for posted in [Some(2017), None] {
+        assert_eq!(
+            later(&g, 33, title, posted).as_deref(),
+            Some("Berserk (2016)")
+        );
+    }
+    // The remake had 12 episodes until its second season began.
+    assert_eq!(later(&g, 33, title, 2016), None);
+    // And has 24 with it.
+    let last = "[Group] Berserk - 25 [720p]";
+    assert_eq!(later(&g, 33, last, 2018), None);
+    // A pack of both seasons is the remake's, one of the original's 25 is
+    // not.
+    for (pack, show) in [
+        (
+            "[Group] Berserk (01-24) [1080p] (Batch)",
+            Some("Berserk (2016)"),
+        ),
+        (
+            "[Group] Berserk (13-24) [1080p] (Batch)",
+            Some("Berserk (2016)"),
+        ),
+        ("[Group] Berserk (01-25) [1080p] (Batch)", None),
+        ("[Group] Berserk (05-24) [1080p] (Batch)", None),
+    ] {
+        assert_eq!(later(&g, 33, pack, 2018).as_deref(), show, "{pack}");
+    }
+}

@@ -228,6 +228,8 @@ pub struct EntryCard {
     /// Reached from the target through `PREQUEL` / `SEQUEL` / `PARENT`
     /// edges alone (the target included).
     pub on_chain: bool,
+    /// The entries its `SEQUEL` edges lead to.
+    pub(super) sequels: Vec<i64>,
     /// The entry's Latin titles (romaji, English, synonyms, the target's
     /// alternates) as `names::clean_title` reads them: a title that is exactly
     /// one of these names the entry outright, as Sonarr matches a series.
@@ -284,6 +286,22 @@ impl Franchise {
 
     pub fn entry(&self, id: i64) -> Option<&EntryCard> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Every entry reached from `entry` through `SEQUEL` edges.
+    pub(super) fn seasons_after(&self, entry: &EntryCard) -> Vec<&EntryCard> {
+        let mut seen: HashSet<i64> = HashSet::from([entry.id]);
+        let mut queue = entry.sequels.clone();
+        let mut after = Vec::new();
+        while let Some(id) = queue.pop() {
+            if seen.insert(id)
+                && let Some(next) = self.entry(id)
+            {
+                queue.extend(&next.sequels);
+                after.push(next);
+            }
+        }
+        after
     }
 
     /// Whether an entry of the target's main chain besides it is known to
@@ -386,6 +404,18 @@ impl FranchiseGraph {
         for entry in &mut entries {
             entry.on_chain = chain.contains(&entry.id);
             entry.frames.spans = spans.remove(&entry.id).unwrap_or_default();
+        }
+        for edge in &self.edges {
+            let (before, after) = match Relation::parse(&edge.relation) {
+                Relation::Sequel => (edge.from, edge.to),
+                Relation::Prequel => (edge.to, edge.from),
+                _ => continue,
+            };
+            if let Some(entry) = entries.iter_mut().find(|e| e.id == before)
+                && !entry.sequels.contains(&after)
+            {
+                entry.sequels.push(after);
+            }
         }
         // A first TV entry with no season marker and no TVDB row is
         // season 1 by convention. Not one whose TV prequels were passed
@@ -600,6 +630,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
             ..Frames::default()
         },
         on_chain: false,
+        sequels: Vec::new(),
         exact_names,
         marked_names,
     }

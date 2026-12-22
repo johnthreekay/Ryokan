@@ -4184,6 +4184,199 @@ async fn mal_sourced_series_only_kitsu_answers_for_keep_their_links() {
     ryokan::services::jikan::reset_state_for_tests().await;
 }
 
+/// The 1997 Berserk in the library, with its franchise cached as the add's
+/// hydration leaves it: AniList leads to the 2016 series only through the
+/// films that retell the 1997 one, and to the 2017 season through that.
+async fn seed_berserk_1997(state: &AppState) {
+    let entry = |id, romaji: &str, english: &str, format: &str, episodes, years: (i32, i32)| {
+        let mut detail = detail_for(id, romaji);
+        detail.title_english = english.into();
+        detail.format = format.into();
+        detail.episodes = Some(episodes);
+        detail.season_year = Some(years.0);
+        detail.end_year = Some(years.1);
+        detail
+    };
+    let film = "Berserk: Ougon Jidai-hen III - Kourin";
+    let mut entries = [
+        entry(
+            33,
+            "Kenpuu Denki Berserk",
+            "Berserk",
+            "TV",
+            25,
+            (1997, 1998),
+        ),
+        entry(12115, film, "", "MOVIE", 1, (2013, 2013)),
+        entry(21560, "Berserk", "Berserk (2016)", "TV", 12, (2016, 2016)),
+        entry(97643, "Berserk 2", "Berserk 2", "TV", 12, (2017, 2017)),
+    ];
+    for (from, relation) in [(0, "ALTERNATIVE"), (1, "SEQUEL"), (2, "SEQUEL")] {
+        let to = entries[from + 1].clone();
+        entries[from].relations = vec![ryokan::services::anilist::RelatedEntry {
+            id: to.id,
+            id_mal: None,
+            title_romaji: to.title_romaji,
+            title_english: to.title_english,
+            title_native: to.title_native,
+            cover_url: String::new(),
+            format: to.format,
+            status: to.status,
+            status_display: String::new(),
+            episodes: to.episodes,
+            relation_type: relation.into(),
+            season_year: to.season_year,
+            media_type: "ANIME".into(),
+        }];
+    }
+    let series_id = seed_series_with_cache(state, 33, "Kenpuu Denki Berserk").await;
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 33, None, &entries[0])
+        .await
+        .unwrap();
+    for detail in &entries {
+        ryokan::models::local_metadata::replace_relations_for_provider(
+            &state.db, detail.id, detail,
+        )
+        .await
+        .unwrap();
+        ryokan::models::metadata_cache::upsert_provider(&state.db, detail.id, None, detail)
+            .await
+            .unwrap();
+    }
+}
+
+/// A Nyaa answering every search with `releases`, each a title and the day
+/// it was posted.
+async fn nyaa_with(releases: &[(&str, &str)]) -> MockServer {
+    let rows: String = releases
+        .iter()
+        .enumerate()
+        .map(|(n, (title, posted))| {
+            let row = nyaa_row(
+                &format!("{:040x}", n + 1),
+                1 + n as u64,
+                title,
+                "1.4 GiB",
+                50,
+            );
+            assert!(row.contains("01 Apr 2024"));
+            row.replace("01 Apr 2024", posted)
+        })
+        .collect();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn searches_leave_a_remake_only_the_originals_films_lead_to() {
+    let _gate = ENV_LOCK.lock().await;
+    let state = build_state().await;
+    seed_berserk_1997(&state).await;
+    let client = install_recording_default_torrent_client(&state).await;
+
+    // The 2016 series' episode 5, and the 2017 season's fifth episode as
+    // two groups number it.
+    for (episode, releases) in [
+        (
+            5,
+            &[
+                ("[HorribleSubs] Berserk - 05 [1080p].mkv", "29 Jul 2016"),
+                ("Berserk - 05 (1280x720 HEVC2 AAC).mkv", "30 Jul 2016"),
+                (
+                    "[DeadFish] Berserk (2016) - 05 [720p][AAC].mp4",
+                    "08 Sep 2016",
+                ),
+                (
+                    "[BakedFish] Berserk (2017) - 05 [720p][AAC].mp4",
+                    "28 Apr 2017",
+                ),
+                (
+                    "[Erai-raws] Berserk - 05 [1080p][Multiple Subtitle][10B2A837].mkv",
+                    "29 Apr 2017",
+                ),
+            ][..],
+        ),
+        (
+            17,
+            &[("[HorribleSubs] Berserk - 17 [720p].mkv", "28 Apr 2017")][..],
+        ),
+    ] {
+        let server = nyaa_with(releases).await;
+        set_nyaa_base(&server.uri());
+        let result = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((33, episode)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let axum::response::Json(report) = result.expect("auto-search must succeed");
+        assert!(report.grabbed.is_empty(), "report={report:?}");
+        assert!(client.add_calls().is_empty());
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.contains("could be a later show of the same name")
+                    && s.contains("(or Berserk (2016))")),
+            "report={report:?}"
+        );
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_batch_search_takes_the_originals_pack_and_not_the_remakes() {
+    let _gate = ENV_LOCK.lock().await;
+    let state = build_state().await;
+    seed_berserk_1997(&state).await;
+    let client = install_recording_default_torrent_client(&state).await;
+    let own =
+        "[Erai-raws] Kenpuu Denki Berserk - 01 ~ 25 [1080p NF WEBRip HEVC AAC][MultiSub] [BATCH]";
+    let releases = [
+        (
+            "[AnimeRG] Berserk (2016) Season 01 (EP 01-12) [1080p] [Dual-Audio] [Multi-Sub] [HEVC] [x265] [Batch] [pseudo]",
+            "27 Apr 2018",
+        ),
+        (
+            "[NewbSubs] Berserk 2016 01-12 (1080p Blu-ray Dual Audio x265 AAC) [NoobSubs]",
+            "02 Jun 2018",
+        ),
+        ("Berserk 01-12 (1280x720 HEVC2 AAC) (Batch)", "17 Sep 2016"),
+        (own, "04 Apr 2025"),
+    ];
+    // The remake's packs alone, then the original's among them.
+    for (listed, expected) in [(&releases[..3], &[][..]), (&releases[..], &[own][..])] {
+        let server = nyaa_with(listed).await;
+        set_nyaa_base(&server.uri());
+        let result = ryokan::handlers::library::search::search_batch_releases(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(33),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let grabbed: Vec<String> = match result {
+            Ok(axum::response::Json(report)) => report
+                .grabbed
+                .into_iter()
+                .map(|g| g.release_title)
+                .collect(),
+            Err((status, message)) => {
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{message}");
+                Vec::new()
+            }
+        };
+        assert_eq!(grabbed, expected);
+        assert_eq!(client.add_calls().len(), expected.len());
+    }
+    unset_nyaa_base();
+}
+
 /// Hunter x Hunter 2011 tracked with the alternate title `Hunter x
 /// Hunter`, and `[DP] Hunter x Hunter - 003`: the name is the 1999
 /// series' exactly and, through the alternate, the 2011 one's too.

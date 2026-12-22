@@ -692,6 +692,11 @@ pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> boo
 /// release posted since the remake began may be either's, and an automatic
 /// path leaves it. One posted earlier can only be the original's.
 ///
+/// The show may be one the walk reaches only past another telling: AniList
+/// has Berserk (2016) as the sequel of the films that are the 1997 series'
+/// alternatives. And its seasons are its own, whatever number they are
+/// given: the 2017 one was posted as `Berserk - 13` to `- 24`.
+///
 /// `posted` is `None` when the caller doesn't know it, which counts as
 /// now: a feed item or a push is a new release.
 pub fn later_namesake(
@@ -701,12 +706,15 @@ pub fn later_namesake(
 ) -> Option<Tie> {
     let target = franchise.target();
     let ended = target.end_year?;
+    let began_later = |e: &EntryCard| {
+        e.season_year
+            .filter(|_| !e.on_chain && e.is_series())
+            .filter(|&began| began > ended && posted.is_none_or(|year| year >= began))
+    };
     let later: Vec<(&EntryCard, i32)> = franchise
         .entries()
         .iter()
-        .filter(|e| !e.on_chain && e.is_series())
-        .filter_map(|e| Some((e, e.season_year?)))
-        .filter(|&(_, began)| began > ended && posted.is_none_or(|year| year >= began))
+        .filter_map(|e| Some((e, began_later(e)?)))
         .collect();
     if later.is_empty() {
         return None;
@@ -716,10 +724,43 @@ pub fn later_namesake(
     if t.said.is_empty() {
         return None;
     }
+    // The show by its name; the episode may be one of a later season's, and
+    // a pack may run from the start of one season to the end of another.
+    let holds = |r: &Evidence| {
+        // An OVA that says so is not the TV series. `Season 0` says less:
+        // it is a whole series to one group.
+        let says = Some(structure::Fit::Yes);
+        let written = parsed.seasons.numbers != [0];
+        if written && t.fits.format == says && r.fits.format != says {
+            return false;
+        }
+        if !r.fits.incompatible() {
+            return true;
+        }
+        let episodes = view.claims.episodes;
+        let seasons = franchise.seasons_after(r.entry);
+        let later = || seasons.iter().filter(|e| began_later(e).is_some());
+        let one_season = later().any(|e| {
+            // With no count yet it holds only what comes after the seasons
+            // before it, not every pack of the original.
+            let past = |(first, _)| e.episodes.is_some() || first > e.frames.absolute;
+            episodes.is_none_or(past) && !structure::fit(e, &view.claims).incompatible()
+        });
+        let starts = |first| {
+            r.entry.frames.absolute == first - 1 || later().any(|e| e.frames.absolute == first - 1)
+        };
+        let ends =
+            |last| later().any(|e| e.episodes.is_some_and(|n| e.frames.absolute + n == last));
+        one_season
+            || r.fits.first_no() == Some("episode")
+                && r.fits.year != Some(structure::Fit::No)
+                && r.fits.format != Some(structure::Fit::No)
+                && episodes.is_some_and(|(first, last)| starts(first) && ends(last))
+    };
     later
         .into_iter()
         .map(|(e, began)| (Evidence::against(e, target, &view), began))
-        .filter(|(r, _)| !r.fits.incompatible() && names_as_well(&t, r))
+        .filter(|(r, _)| names_as_well(&t, r) && holds(r))
         .min_by_key(|(r, began)| (r.unsaid_marked, *began))
         .map(|(r, began)| Tie {
             entry: r.entry.id,
