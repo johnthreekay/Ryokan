@@ -16,6 +16,11 @@ fn titan(on_record: bool) -> crate::models::series::Series {
     row
 }
 
+/// Read with the row's own numbering, as most packs are.
+fn holds(row: &crate::models::series::Series, files: &[String]) -> bool {
+    holds_the_part(row, row.numbering(), files)
+}
+
 fn tagged(numbers: std::ops::RangeInclusive<i32>) -> Vec<String> {
     numbers
         .map(|n| format!("Attack.on.Titan.S03E{n:02}.1080p.BluRay.x265.FLAC.2.0-GapMoe.mkv"))
@@ -44,23 +49,23 @@ fn bare(numbers: std::ops::RangeInclusive<i32>) -> Vec<String> {
 #[case::no_videos(Vec::new(), false)]
 fn a_seasons_pack_holds_the_second_part_when_every_episode_is_there(
     #[case] files: Vec<String>,
-    #[case] holds: bool,
+    #[case] expected: bool,
 ) {
-    assert_eq!(holds_the_part(&titan(true), &files), holds);
+    assert_eq!(holds(&titan(true), &files), expected);
 }
 
 #[test]
 fn a_tag_places_nothing_while_the_season_is_not_on_record() {
     // Nothing says how many of season 3's episodes come before the row.
-    assert!(!holds_the_part(&titan(false), &tagged(1..=22)));
-    assert!(holds_the_part(&titan(false), &bare(50..=59)));
+    assert!(!holds(&titan(false), &tagged(1..=22)));
+    assert!(holds(&titan(false), &bare(50..=59)));
 }
 
 #[test]
 fn a_series_with_no_episode_count_can_not_be_covered() {
     let mut row = titan(true);
     row.episodes = None;
-    assert!(!holds_the_part(&row, &tagged(1..=22)));
+    assert!(!holds(&row, &tagged(1..=22)));
 }
 
 #[test]
@@ -73,7 +78,7 @@ fn a_recap_between_the_parts_is_no_episode() {
         |n: &str| format!("86 - Eighty-Six - S01E{n} - MULTi 480p WEB x264 -NanDesuKa (CR).mkv");
     let mut files: Vec<String> = (1..=11).map(|n| file(&format!("{n:02}"))).collect();
     files.push(file("11.5"));
-    assert!(!holds_the_part(&row, &files));
+    assert!(!holds(&row, &files));
     files.extend((12..=23).map(|n| file(&n.to_string())));
-    assert!(holds_the_part(&row, &files));
+    assert!(holds(&row, &files));
 }

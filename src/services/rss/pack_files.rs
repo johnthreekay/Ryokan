@@ -10,11 +10,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use sqlx::SqlitePool;
+
 use super::{RssItem, RssSource, item_protocol};
 use crate::models::series::Series;
 use crate::services::download_client::protocol_for_indexer_kind;
-use crate::services::numbering::Reading;
-use crate::services::{auto_search, grab_commit, media, torrent_file};
+use crate::services::numbering::Numbering;
+use crate::services::{auto_search, cour_tags, grab_commit, media, torrent_file};
 
 /// File lists kept, all dropped when there are more.
 const MAX_LISTS: usize = 64;
@@ -31,31 +33,73 @@ static LISTS: LazyLock<Mutex<HashMap<String, Listed>>> = LazyLock::new(Mutex::de
 
 type Listed = (Instant, Option<Arc<Vec<String>>>);
 
+/// Why a pack that may be an earlier part of the season is not taken for a
+/// later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackRefusal {
+    /// There is no file list to say what it holds.
+    Unread,
+    /// Its files are not this series' episodes, or not all of them.
+    OtherFiles,
+}
+
+impl PackRefusal {
+    /// For a report line that has said the rest.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Unread => "its file list can't be read",
+            Self::OtherFiles => "its files don't hold this series' episodes",
+        }
+    }
+}
+
+impl std::fmt::Display for PackRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Its name fits an earlier part of the season as well, and {}",
+            self.reason()
+        )
+    }
+}
+
 /// Whether `item`, a pack whose name fits an earlier part of the season
 /// as well as `row`, holds every episode of `row`. `named` is the range its
-/// title gives (`S01 (14-23)`), empty for most. `Err` is why it isn't taken.
+/// title gives (`S01 (14-23)`), empty for most.
 pub(super) async fn check(
+    db: &SqlitePool,
     row: &Series,
     item: &RssItem,
     named: &HashSet<i32>,
-) -> Result<(), String> {
+) -> Result<(), PackRefusal> {
     if names_the_part(row, named) {
         return Ok(());
     }
     let Some(videos) = videos_of(item).await else {
-        return Err(
-            "Its name fits an earlier part of the season as well, and its file list can't be read"
-                .to_string(),
-        );
+        return Err(PackRefusal::Unread);
     };
-    if holds_the_part(row, &videos) {
-        Ok(())
-    } else {
-        Err(
-            "Its name fits an earlier part of the season as well, and its files don't hold this series' episodes"
-                .to_string(),
-        )
+    // The import's own reading of the download (`cour_tags`), `None` where
+    // it files nothing.
+    let release = cour_tags::Release {
+        title: &item.title,
+        files: &videos,
+        claimed: &[],
+        is_batch: true,
+    };
+    match cour_tags::numbering_for(db, row, None, &release).await {
+        Some(numbering) if holds_the_part(row, numbering, &videos) => Ok(()),
+        _ => Err(PackRefusal::OtherFiles),
     }
+}
+
+/// Whether the range a title gives starts among the episodes before `row`,
+/// and so can be an earlier part's.
+pub(super) fn starts_before_the_part(row: &Series, named: &HashSet<i32>) -> bool {
+    let numbering = row.numbering();
+    let before = numbering
+        .tag_season
+        .map_or(numbering.absolute_offset(), |tag| tag.prior);
+    named.iter().any(|n| *n <= before)
 }
 
 /// Whether the title's range is `row`'s episodes, counted on, and nothing
@@ -74,14 +118,13 @@ fn names_the_part(row: &Series, named: &HashSet<i32>) -> bool {
 }
 
 /// Whether the pack's videos hold every episode of `row`, numbered so that
-/// the import places them.
+/// the import places them. `numbering` is what it reads them with.
 ///
 /// A season's tag counts from its start, and the import leaves the earlier
 /// part's files. A bare number at or below what came before says nothing:
-/// the import reads the first cour's `- 01` to `- 13` as this series' own,
-/// so a pack with one is refused whole.
-pub(super) fn holds_the_part(row: &Series, videos: &[String]) -> bool {
-    let numbering = row.numbering();
+/// where the import reads the first cour's `- 01` to `- 13` as this series'
+/// own, a pack with one is refused whole.
+pub(super) fn holds_the_part(row: &Series, numbering: Numbering, videos: &[String]) -> bool {
     let Some(count) = row.episodes.filter(|count| *count > 0) else {
         return false;
     };
@@ -99,17 +142,17 @@ pub(super) fn holds_the_part(row: &Series, videos: &[String]) -> bool {
         if span.special && !anchors.specials_are_episodes() {
             continue;
         }
-        let offset = match span.season {
-            Some(season) => match numbering.tag_prior(season) {
-                Some(prior) => prior,
-                None => continue,
-            },
-            None if numbering.reading != Reading::Absolute && span.first <= before => {
-                return false;
-            }
-            None => numbering.run_offset(span.first),
-        };
-        held.extend(span.episodes().map(|n| n - offset));
+        if span
+            .season
+            .is_some_and(|season| !numbering.tag_counts_on(season))
+        {
+            continue;
+        }
+        let mut episodes = grab_commit::file_slot_episodes(span, numbering).peekable();
+        if span.season.is_none() && span.first <= before && episodes.peek() == Some(&span.first) {
+            return false;
+        }
+        held.extend(episodes);
     }
     (1..=count).all(|episode| held.contains(&episode))
 }

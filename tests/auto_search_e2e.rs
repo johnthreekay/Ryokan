@@ -7837,6 +7837,475 @@ async fn a_grab_waits_while_the_nyaa_cards_client_is_turned_off() {
     unset_nyaa_base();
 }
 
+// ── The batch button on a later part of a season ─────────────────────
+
+/// One AniList entry of a chain, and where TVDB keeps it: the season, and
+/// how many of its episodes come before the entry.
+struct Part {
+    id: i64,
+    romaji: &'static str,
+    english: &'static str,
+    episodes: i32,
+    year: i32,
+    season: (i32, i32),
+}
+
+const fn part(
+    id: i64,
+    romaji: &'static str,
+    english: &'static str,
+    episodes: i32,
+    year: i32,
+    season: (i32, i32),
+) -> Part {
+    Part {
+        id,
+        romaji,
+        english,
+        episodes,
+        year,
+        season,
+    }
+}
+
+const TITAN: [Part; 4] = [
+    part(
+        16498,
+        "Shingeki no Kyojin",
+        "Attack on Titan",
+        25,
+        2013,
+        (1, 0),
+    ),
+    part(
+        20958,
+        "Shingeki no Kyojin Season 2",
+        "Attack on Titan Season 2",
+        12,
+        2017,
+        (2, 0),
+    ),
+    part(
+        99147,
+        "Shingeki no Kyojin Season 3",
+        "Attack on Titan Season 3",
+        12,
+        2018,
+        (3, 0),
+    ),
+    part(
+        104578,
+        "Shingeki no Kyojin Season 3 Part 2",
+        "Attack on Titan Season 3 Part 2",
+        10,
+        2019,
+        (3, 12),
+    ),
+];
+
+const SLIME: [Part; 3] = [
+    part(
+        101280,
+        "Tensei Shitara Slime Datta Ken",
+        "That Time I Got Reincarnated as a Slime",
+        24,
+        2018,
+        (1, 0),
+    ),
+    part(
+        108511,
+        "Tensei Shitara Slime Datta Ken 2nd Season",
+        "That Time I Got Reincarnated as a Slime Season 2",
+        12,
+        2021,
+        (2, 0),
+    ),
+    part(
+        116742,
+        "Tensei Shitara Slime Datta Ken 2nd Season Part 2",
+        "That Time I Got Reincarnated as a Slime Season 2 Part 2",
+        12,
+        2021,
+        (2, 12),
+    ),
+];
+
+const MUSHOKU: [Part; 4] = [
+    part(
+        108465,
+        "Mushoku Tensei: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation",
+        11,
+        2021,
+        (1, 0),
+    ),
+    part(
+        127720,
+        "Mushoku Tensei: Isekai Ittara Honki Dasu Part 2",
+        "Mushoku Tensei: Jobless Reincarnation Cour 2",
+        12,
+        2021,
+        (1, 11),
+    ),
+    part(
+        146065,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+        12,
+        2023,
+        (2, 0),
+    ),
+    part(
+        166873,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+        "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+        12,
+        2024,
+        (2, 12),
+    ),
+];
+
+/// The entry `chain[at]` in the library with nothing on disk, and the whole
+/// chain in the caches, as a finished refresh leaves them.
+async fn part_in_library(state: &AppState, chain: &[Part], at: usize) -> i64 {
+    use ryokan::models::{local_metadata, metadata_cache};
+    use ryokan::services::anilist::RelatedEntry;
+    let related = |entry: &Part, relation: &str| RelatedEntry {
+        id: entry.id,
+        id_mal: None,
+        title_romaji: entry.romaji.into(),
+        title_english: entry.english.into(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".into(),
+        status: "FINISHED".into(),
+        status_display: String::new(),
+        episodes: Some(entry.episodes),
+        relation_type: relation.into(),
+        season_year: Some(entry.year),
+        media_type: "ANIME".into(),
+    };
+    let own = &chain[at];
+    let series_id = ryokan::test_support::seed_series(&state.db, own.id, own.romaji).await;
+    let before: i32 = chain[..at].iter().map(|entry| entry.episodes).sum();
+    sqlx::query(
+        "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', \
+         status = 'FINISHED', episodes = ?, season_year = ?, end_year = ?, \
+         cumulative_prior_episodes = ?, cumulative_offset_source = 'walk', \
+         cumulative_offset_season = ?, cumulative_offset_season_prior = ? WHERE id = ?",
+    )
+    .bind(own.romaji)
+    .bind(own.english)
+    .bind(own.episodes)
+    .bind(own.year)
+    .bind(own.year)
+    .bind(before)
+    .bind(own.season.0)
+    .bind(own.season.1)
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    for (n, entry) in chain.iter().enumerate() {
+        let mut detail = detail_for(entry.id, entry.romaji);
+        detail.title_english = entry.english.into();
+        detail.title_native = String::new();
+        detail.episodes = Some(entry.episodes);
+        detail.season_year = Some(entry.year);
+        detail.end_year = Some(entry.year);
+        if n > 0 {
+            detail.relations.push(related(&chain[n - 1], "PREQUEL"));
+        }
+        if let Some(next) = chain.get(n + 1) {
+            detail.relations.push(related(next, "SEQUEL"));
+        }
+        if n == at {
+            metadata_cache::upsert(&state.db, series_id, entry.id, None, &detail)
+                .await
+                .unwrap();
+        }
+        metadata_cache::upsert_provider(&state.db, entry.id, None, &detail)
+            .await
+            .unwrap();
+        local_metadata::replace_relations_for_provider(&state.db, entry.id, &detail)
+            .await
+            .unwrap();
+    }
+    let placements: Vec<_> = chain
+        .iter()
+        .map(|entry| (entry.id, 1, entry.season.0, Some(entry.season.1)))
+        .collect();
+    ryokan::services::anibridge::seed_tvdb_placements_for_tests(&placements).await;
+    series_id
+}
+
+/// A pack Nyaa lists. `files` is what its `.torrent` says, `None` for a
+/// link that answers 404.
+struct Pack {
+    title: &'static str,
+    seeders: i32,
+    files: Option<Vec<String>>,
+}
+
+/// `{before}{number}{after}` for each number, two digits.
+fn numbered(before: &str, numbers: std::ops::RangeInclusive<i32>, after: &str) -> Vec<String> {
+    numbers.map(|n| format!("{before}{n:02}{after}")).collect()
+}
+
+/// What the batch button did.
+struct Pressed {
+    /// The toast of a search that grabbed nothing.
+    refused: Option<String>,
+    /// The packs grabbed, by their place in the list.
+    grabbed: Vec<usize>,
+    /// The packs whose `.torrent` was asked for.
+    read: Vec<usize>,
+}
+
+/// Press "Search batch" for the entry `chain[at]` while Nyaa lists `packs`.
+async fn press_search_batch(chain: &[Part], at: usize, packs: &[Pack]) -> Pressed {
+    let state = build_state().await;
+    let series_id = part_in_library(&state, chain, at).await;
+    press_search_batch_for(&state, series_id, packs).await
+}
+
+async fn press_search_batch_for(state: &AppState, series_id: i64, packs: &[Pack]) -> Pressed {
+    // File lists are kept by hash for the whole process: no two packs share one.
+    static PACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0xf363_0000);
+    let first = PACKS.fetch_add(packs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let server = MockServer::start().await;
+    let mut items = String::new();
+    for (view, pack) in (first..).zip(packs) {
+        items.push_str(
+            &nyaa_row(
+                &format!("{view:040x}"),
+                view,
+                pack.title,
+                "20.0 GiB",
+                pack.seeders,
+            )
+            .replace(
+                "https://nyaa.si/download",
+                &format!("{}/download", server.uri()),
+            ),
+        );
+        let Some(files) = &pack.files else { continue };
+        let files: String = files
+            .iter()
+            .map(|file| format!("d6:lengthi5e4:pathl{}:{file}ee", file.len()))
+            .collect();
+        let torrent = format!(
+            "d8:announce9:http://t/4:infod5:filesl{files}e4:name4:pack12:piece lengthi16384e6:pieces0:ee"
+        );
+        Mock::given(method("GET"))
+            .and(path(format!("/download/{view}.torrent")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(torrent))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&items)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    set_provider_bases(&server.uri());
+
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    install_clients(
+        state,
+        &[(1, RoutedClient::new("torrent", None))],
+        Some(1),
+        None,
+    )
+    .await;
+    let refused = ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .err()
+    .map(|(_, message)| message);
+
+    let hashes: Vec<String> = sqlx::query_scalar("SELECT hash FROM grabbed_torrents")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    let asked = server.received_requests().await.unwrap();
+    let places = |found: &dyn Fn(usize) -> bool| (0..packs.len()).filter(|n| found(*n)).collect();
+    unset_nyaa_base();
+    unset_provider_bases();
+    Pressed {
+        refused,
+        grabbed: places(&|n| hashes.contains(&format!("{:040x}", first + n as u64))),
+        read: places(&|n| {
+            let route = format!("/download/{}.torrent", first + n as u64);
+            asked.iter().any(|request| request.url.path() == route)
+        }),
+    }
+}
+
+/// The first part's 12 episodes, named by the season alone.
+fn the_first_part() -> Pack {
+    Pack {
+        title: "[Group] Attack on Titan S03 (1080p BluRay HEVC FLAC 2.0)",
+        seeders: 900,
+        files: Some(numbered("Attack on Titan - S03E", 1..=12, ".mkv")),
+    }
+}
+
+/// All 22 episodes of TVDB's season 3.
+fn the_whole_season() -> Pack {
+    Pack {
+        title: "[GapMoe] Attack on Titan (2013) S03 (1080p BluRay HEVC Dual-Audio FLAC 2.0)",
+        seeders: 3,
+        files: Some(numbered(
+            "Attack.on.Titan.S03E",
+            1..=22,
+            ".1080p.BluRay.x265.FLAC.2.0-GapMoe.mkv",
+        )),
+    }
+}
+
+#[tokio::test]
+async fn the_batch_button_leaves_a_first_parts_pack_for_the_second_part() {
+    // TVDB and the groups keep both parts in one season, so the season
+    // alone, or "Part 1" beside it, was enough for the title gate.
+    let _gate = ENV_LOCK.lock().await;
+    let vodes = Pack {
+        title: "[Vodes] Tensei Shitara Slime Datta Ken S2 Part 1 [BD 1080p HEVC 10bit FLAC]",
+        seeders: 40,
+        files: Some(numbered(
+            "Tensei Shitara Slime Datta Ken S02E",
+            1..=12,
+            ".mkv",
+        )),
+    };
+    // The first says its part. Only the files tell the second apart.
+    for (chain, pack, says_its_part) in [
+        (&SLIME[..], vodes, true),
+        (&TITAN[..], the_first_part(), false),
+    ] {
+        let title = pack.title;
+        let pressed = press_search_batch(chain, chain.len() - 1, &[pack]).await;
+        assert_eq!(pressed.grabbed, Vec::<usize>::new(), "{title}");
+        let refused = if says_its_part {
+            format!(
+                "1 batch release(s) named the series but fit another entry of it better, for \
+                 example \"{title}\" (looks like Tensei Shitara Slime Datta Ken 2nd Season)."
+            )
+        } else {
+            format!(
+                "1 batch release(s) could be an earlier part of the season, for example \
+                 \"{title}\" (its files don't hold this series' episodes). Interactive search \
+                 still lists them."
+            )
+        };
+        assert_eq!(pressed.refused, Some(refused));
+    }
+}
+
+#[tokio::test]
+async fn the_batch_button_goes_on_to_the_pack_that_holds_the_second_part() {
+    let _gate = ENV_LOCK.lock().await;
+    let packs = [the_first_part(), the_whole_season()];
+    let pressed = press_search_batch(&TITAN, 3, &packs).await;
+    assert_eq!(pressed.refused, None);
+    assert_eq!(pressed.read, [0, 1], "the first part ranks first");
+    assert_eq!(pressed.grabbed, [1]);
+}
+
+#[tokio::test]
+async fn the_batch_button_leaves_a_season_pack_whose_files_nobody_can_list() {
+    let _gate = ENV_LOCK.lock().await;
+    let packs = [Pack {
+        files: None,
+        ..the_whole_season()
+    }];
+    let pressed = press_search_batch(&TITAN, 3, &packs).await;
+    assert_eq!(pressed.grabbed, Vec::<usize>::new());
+    let message = pressed.refused.expect("nothing was grabbed");
+    assert!(
+        message.contains("(its file list can't be read)"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn the_batch_button_reads_no_files_where_the_name_is_enough() {
+    let _gate = ENV_LOCK.lock().await;
+    for (chain, at, title) in [
+        // It names the part.
+        (
+            &TITAN[..],
+            3,
+            "[Erai-raws] Shingeki no Kyojin Season 3 Part 2 - 01 ~ 10 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+        ),
+        // Its range runs past the first part.
+        (
+            &SLIME[..],
+            2,
+            "[Group] Tensei Shitara Slime Datta Ken S2 (01-24) [BD 1080p]",
+        ),
+        // The season starts with this entry, and the sequel's files are
+        // the import's to sort.
+        (
+            &MUSHOKU[..],
+            2,
+            "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
+        ),
+        (
+            &TITAN[..],
+            2,
+            "[GapMoe] Attack on Titan (2013) S03 (1080p BluRay HEVC Dual-Audio FLAC 2.0)",
+        ),
+    ] {
+        let packs = [Pack {
+            title,
+            seeders: 40,
+            files: None,
+        }];
+        let pressed = press_search_batch(chain, at, &packs).await;
+        assert_eq!(pressed.refused, None, "{title}");
+        assert_eq!(pressed.grabbed, [0], "{title}");
+        assert_eq!(pressed.read, Vec::<usize>::new(), "{title}");
+    }
+}
+
+#[tokio::test]
+async fn the_batch_button_does_not_ask_what_a_films_pack_holds() {
+    // The second film of three is no later part of a season.
+    let _gate = ENV_LOCK.lock().await;
+    let state = build_state().await;
+    let title = "Kizumonogatari Part 2: Nekketsu";
+    let series_id = seed_series_with_cache(&state, 21399, title).await;
+    let mut detail = detail_for(21399, title);
+    detail.format = "MOVIE".into();
+    detail.episodes = Some(1);
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, 21399, None, &detail)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, \
+         alternate_titles = 'Kizumonogatari' WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let packs = [Pack {
+        title: "[DB] Kizumonogatari (Complete Movie Pack) [10bit BD1080p][HEVC-x265]",
+        seeders: 40,
+        files: None,
+    }];
+    let pressed = press_search_batch_for(&state, series_id, &packs).await;
+    assert_eq!(pressed.refused, None);
+    assert_eq!(pressed.grabbed, [0]);
+}
+
 /// A newznab answer holding one NZB.
 fn newznab_feed(title: &str) -> String {
     format!(
@@ -12523,15 +12992,22 @@ async fn the_batch_button_leaves_a_range_no_offset_explains() {
             batch_grab_of_oshi_no_ko_2(offset, setting, &packs, curated).await;
         assert_eq!(grab.sent, Vec::<String>::new(), "{case}");
         assert_eq!(grab.episodes, Vec::<String>::new(), "{case}");
-        assert_eq!(
-            grab.refused,
-            Some(format!(
+        // Counted on from 12, its first number is the season before's. A
+        // SeaDex pick is not asked which seasons its title holds.
+        let refused = if offset == 12 && !curated {
+            format!(
+                "1 batch release(s) held other seasons than this one, for example \
+                 \"{RUNS_PAST_THE_END}\" (holds earlier seasons too). Interactive search still \
+                 lists them."
+            )
+        } else {
+            format!(
                 "1 batch release(s) had an episode range that runs past the last episode of the \
                  season, for example \"{RUNS_PAST_THE_END}\". Interactive search still lists \
                  them."
-            )),
-            "{case}"
-        );
+            )
+        };
+        assert_eq!(grab.refused, Some(refused), "{case}");
         // A person's list still holds it.
         let listed = collect_scored_batches_for_target(
             &state.db,

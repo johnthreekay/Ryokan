@@ -126,6 +126,10 @@ pub struct GateDiagnostics {
     /// (`identify::names_another_season`), or of earlier ones too
     /// (`identify::holds_an_earlier_season`).
     pub other_season: Vec<(String, &'static str)>,
+    /// Packs that may be an earlier part of the series' season, by their
+    /// names, and why their files don't make them the series' own
+    /// (`rss::LaterPart`).
+    pub earlier_part: Vec<(String, rss::PackRefusal)>,
     /// `(release title, why the group filter refused it)`
     /// (`group_filter::Refusal::reason`).
     pub outside_group_filter: Vec<(String, String)>,
@@ -150,6 +154,7 @@ impl GateDiagnostics {
             && self.unnumbered.is_empty()
             && self.past_the_entry.is_empty()
             && self.other_season.is_empty()
+            && self.earlier_part.is_empty()
             && self.outside_group_filter.is_empty()
             && self.dub_only.is_empty()
     }
@@ -181,6 +186,16 @@ impl GateDiagnostics {
             .any(|(t, _)| t.eq_ignore_ascii_case(title))
         {
             self.other_season.push((title.to_string(), why));
+        }
+    }
+
+    fn note_earlier_part(&mut self, title: &str, refusal: rss::PackRefusal) {
+        if !self
+            .earlier_part
+            .iter()
+            .any(|(t, _)| t.eq_ignore_ascii_case(title))
+        {
+            self.earlier_part.push((title.to_string(), refusal));
         }
     }
 
@@ -388,6 +403,20 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.earlier_part.is_empty() {
+            let sample = self
+                .earlier_part
+                .iter()
+                .take(2)
+                .map(|(t, why)| format!("\"{t}\" ({})", why.reason()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) could be an earlier part of the season, for example {}. Interactive search still lists them.",
+                self.earlier_part.len(),
+                sample
+            ));
+        }
         if !self.outside_group_filter.is_empty() {
             let sample = self
                 .outside_group_filter
@@ -471,6 +500,11 @@ impl GateDiagnostics {
                     .map(|(t, why)| format!("{t} ({why})")),
             )
             .chain(
+                self.earlier_part
+                    .iter()
+                    .map(|(t, why)| format!("{t} ({})", why.reason())),
+            )
+            .chain(
                 self.outside_group_filter
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
@@ -494,6 +528,7 @@ impl GateDiagnostics {
             + self.unnumbered.len()
             + self.past_the_entry.len()
             + self.other_season.len()
+            + self.earlier_part.len()
             + self.outside_group_filter.len()
             + self.dub_only.len()
     }
@@ -1101,7 +1136,15 @@ pub async fn find_best_batch_for_target(
         .0
 }
 
+/// Packs whose file lists one batch search looks into, best first. A season
+/// has a handful of packs worth grabbing, and each list is a request.
+const FILE_LISTS_READ: usize = 15;
+
 /// `find_best_batch_for_target` plus what the gate turned away.
+///
+/// For a later part of a season, a pack that may be an earlier part by its
+/// name is passed over unless its files are the series'. A SeaDex pick is
+/// curated for the series and not asked.
 pub async fn find_best_batch_for_target_with_diag(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -1110,7 +1153,7 @@ pub async fn find_best_batch_for_target_with_diag(
     cfs: &[CompiledCustomFormat],
     indexers_cache: &crate::IndexerCache,
 ) -> (Option<SearchResult>, GateDiagnostics) {
-    let (scored, rejected) = collect_scored_batches_for_target_with_diag(
+    let (scored, mut rejected) = collect_scored_batches_for_target_with_diag(
         db,
         detail,
         config,
@@ -1120,7 +1163,39 @@ pub async fn find_best_batch_for_target_with_diag(
         BatchList::AutoGrab,
     )
     .await;
-    (scored.into_iter().next(), rejected)
+    if scored.is_empty() {
+        return (None, rejected);
+    }
+    let Some(later_part) = later_part_for(db, detail).await else {
+        return (scored.into_iter().next(), rejected);
+    };
+    let indexers = indexers_cache.read().await.clone();
+    let mut asked = 0;
+    for pack in scored {
+        let curated = pack
+            .match_provenance
+            .as_ref()
+            .is_some_and(|p| p.kind == MatchKind::SeadexCurated);
+        if curated || !later_part.is_asked_about(&pack.title) {
+            return (Some(pack), rejected);
+        }
+        if asked == FILE_LISTS_READ {
+            continue;
+        }
+        asked += 1;
+        let indexer_kind = pack
+            .indexer_id
+            .and_then(|id| indexers.iter().find(|i| i.id() == id))
+            .map(|i| i.kind());
+        match later_part.check(db, &pack, indexer_kind).await {
+            Ok(()) => return (Some(pack), rejected),
+            Err(refusal) => {
+                tracing::debug!("auto-search: {:?}: {refusal}", pack.title);
+                rejected.note_earlier_part(&pack.title, refusal);
+            }
+        }
+    }
+    (None, rejected)
 }
 
 /// Who a batch list is for. The automatic batch grab takes only releases
@@ -3309,6 +3384,25 @@ async fn whole_entry_for(
     Some(std::sync::Arc::new(
         rss::WholeEntry::load(db, detail, row, franchise.clone()).await,
     ))
+}
+
+/// The library series as a later part of its season (`rss::LaterPart`),
+/// `None` for any other and for one that is not in the library. A film or
+/// one-episode entry is no part of a season: a trilogy's pack is its second
+/// film's too, and [`whole_entry_for`] judges the titles it takes.
+async fn later_part_for(db: &SqlitePool, detail: &AnimeDetail) -> Option<rss::LaterPart> {
+    if media::EntryShape::of(&detail.format, detail.episodes).is_single() {
+        return None;
+    }
+    let row = series_row_for_detail(db, detail).await?;
+    let franchise = identify::load_franchise(
+        db,
+        detail,
+        row.numbering().offset,
+        &row.alternate_title_list(),
+    )
+    .await;
+    rss::LaterPart::load(db, detail, row, franchise).await
 }
 
 /// Nyaa categories for one series, or none when the built-in Nyaa search

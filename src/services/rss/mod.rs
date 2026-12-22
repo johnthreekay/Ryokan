@@ -24,6 +24,7 @@ use crate::{
 pub mod feed;
 mod pack_files;
 use feed::{build_item_key, fetch_feeds, hashless_item_key};
+pub use pack_files::PackRefusal;
 
 /// The `(rss_seen.source, rss_seen.source_id)` pair for a source.
 fn source_dedup_key(s: &RssSource) -> (&'static str, Option<i64>) {
@@ -886,35 +887,54 @@ impl SeriesMeta {
             .is_some_and(|franchise| identify::tied_entry(franchise, &parsed.title).is_some())
     }
 
-    /// Whether the release says no more than an earlier part of the row's
-    /// season does: `Umamusume.Cinderella.Gray.S01` for the second cour,
-    /// which TVDB keeps in season 1, or `Show S3` for "Show Season 3 Part
-    /// 2". Such a pack can hold the first part alone, so its files have to
-    /// say (`pack_files`). Not one that names the row's own part, or a
-    /// season of the row's own, nor one that fits no other entry of the
-    /// franchise. With no franchise to compare with, nothing says so.
+    /// Whether the row's own names say it is a part after the first
+    /// (`Season 3 Part 2`).
+    fn named_a_later_part(&self) -> bool {
+        self.named_parts.iter().any(|part| *part > 1)
+    }
+
+    /// Whether earlier entries share the row's season: its names say it is
+    /// a later part, or TVDB has the season start before it.
+    fn is_later_part(&self) -> bool {
+        self.named_a_later_part() || self.series.numbering().tag_season.is_some()
+    }
+
+    /// Whether the release's name leaves open that an earlier part of the
+    /// row's season is all it holds: `Umamusume.Cinderella.Gray.S01` for
+    /// the second cour, which TVDB keeps in season 1, or `Show S3` for
+    /// "Show Season 3 Part 2". Its files have to say (`pack_files`).
+    ///
+    /// Not a release that names the row's own part. One that names another
+    /// part (`Season 4 Part 3` for "The Final Season Part 2") is asked
+    /// about whatever else it says. One that names no part is when it gives
+    /// the shared season, alone or among others (`Season 2 + Season 1
+    /// Recap`), or no season, and fits another entry of the franchise as
+    /// well. With no franchise to compare with, nothing says so.
     fn named_by_a_shared_season(&self, parsed: &ParsedRelease) -> bool {
+        if !self.is_later_part() {
+            return false;
+        }
         let tag_season = self.series.numbering().tag_season.map(|tag| tag.season);
-        let later_part = self.named_parts.iter().any(|part| *part > 1);
-        if tag_season.is_none() && !later_part {
-            return false;
-        }
-        let shared = |season: i32| {
-            tag_season == Some(season) || (later_part && self.named_season.unwrap_or(1) == season)
-        };
+        let later_part = self.named_a_later_part();
         let seasons = &parsed.title.seasons;
-        if !seasons.numbers.is_empty() && !parsed.season_hint.is_some_and(shared) {
+        if let Some(part) = seasons.part.filter(|_| !seasons.part_is_volume) {
+            if self.named_parts.contains(&part) {
+                return false;
+            }
+            if later_part {
+                return true;
+            }
+        }
+        let shared = |season: &i32| {
+            tag_season == Some(*season) || (later_part && self.named_season.unwrap_or(1) == *season)
+        };
+        if !seasons.numbers.is_empty() && !seasons.numbers.iter().any(shared) {
             return false;
         }
-        let own_part = !seasons.part_is_volume
-            && seasons
-                .part
-                .is_some_and(|part| self.named_parts.contains(&part));
-        !own_part
-            && self.franchise.as_ref().is_none_or(|franchise| {
-                franchise.entries().len() < 2
-                    || identify::tied_entry(franchise, &parsed.title).is_some()
-            })
+        self.franchise.as_ref().is_none_or(|franchise| {
+            franchise.entries().len() < 2
+                || identify::tied_entry(franchise, &parsed.title).is_some()
+        })
     }
 
     /// How much of the release's title the row's aliases account for:
@@ -1430,6 +1450,62 @@ impl WholeEntry {
             collapsed_core: &parsed.collapsed_core_title,
         };
         rule(&self.metas[0], &parsed, &item_view)
+    }
+}
+
+/// A library series that is a later part of its season, for the batch
+/// search: the rule a feed item's pack is held to, for a caller outside the
+/// matcher.
+pub struct LaterPart {
+    meta: SeriesMeta,
+}
+
+impl LaterPart {
+    /// `None` for a series that shares its season with no earlier part.
+    /// `detail` is the series as the search holds it, `franchise` the one
+    /// the search's gate judges by.
+    pub async fn load(
+        db: &sqlx::SqlitePool,
+        detail: &AnimeDetail,
+        row: series::Series,
+        franchise: Arc<identify::Franchise>,
+    ) -> Option<Self> {
+        let details = HashMap::from([(row.id, detail.clone())]);
+        let meta = named_metas(db, &[row], &details).await.pop()?;
+        meta.is_later_part().then(|| Self {
+            meta: meta.with_franchise(Some(franchise)),
+        })
+    }
+
+    /// Whether the pack `title` can be an earlier part of the season and no
+    /// more, so that its files have to say.
+    pub fn is_asked_about(&self, title: &str) -> bool {
+        self.meta
+            .named_by_a_shared_season(&parse_release(&title_item(title)))
+    }
+
+    /// Why the pack is not the series', by its files. `indexer_kind` is its
+    /// indexer's protocol, `None` for Nyaa's own.
+    pub async fn check(
+        &self,
+        db: &sqlx::SqlitePool,
+        pack: &crate::services::nyaa::SearchResult,
+        indexer_kind: Option<&str>,
+    ) -> Result<(), PackRefusal> {
+        let mut item = title_item(&pack.title);
+        item.info_hash = pack.info_hash.clone();
+        item.torrent = pack.torrent.clone();
+        if let (Some(id), Some(kind)) = (pack.indexer_id, indexer_kind) {
+            item.source = RssSource::Indexer {
+                id,
+                name: String::new(),
+                kind: kind.to_string(),
+            };
+        }
+        let named = release_title::parse(&pack.title)
+            .for_series(&self.meta.anchors)
+            .episodes;
+        pack_files::check(db, &self.meta.series, &item, &named).await
     }
 }
 
@@ -2994,12 +3070,17 @@ impl<'a> Gates<'a> {
 
         // Last: it may have to read the release's link.
         if item.is_batch
-            && found.resolved_eps.is_empty()
             && let Some(meta) = meta
             && meta.named_by_a_shared_season(&found.parsed)
         {
             let named = found.parsed.title.for_series(&meta.anchors).episodes;
-            pack_files::check(&found.series, item, &named).await?;
+            if found.resolved_eps.is_empty()
+                || pack_files::starts_before_the_part(&found.series, &named)
+            {
+                pack_files::check(&self.state.db, &found.series, item, &named)
+                    .await
+                    .map_err(|refusal| refusal.to_string())?;
+            }
         }
 
         Ok(Accepted {

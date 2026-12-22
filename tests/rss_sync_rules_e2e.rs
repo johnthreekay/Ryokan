@@ -2891,19 +2891,32 @@ fn cour_detail(
 /// `second`, the cour that goes on from `first` in TVDB's season 1, in the
 /// library with nothing on disk, its caches as an add leaves them.
 async fn second_cour(rig: &Rig, first: &Entry, second: &Entry, cached: bool) -> i64 {
+    later_part(rig, first, second, (1, 0), cached).await
+}
+
+/// [`second_cour`] in the TVDB season `season`, with `earlier` episodes in
+/// the seasons before it.
+async fn later_part(
+    rig: &Rig,
+    first: &Entry,
+    second: &Entry,
+    (season, earlier): (i32, i32),
+    cached: bool,
+) -> i64 {
     let id = rig
         .series(second.id, second.romaji, second.episodes, "FINISHED")
         .await;
     sqlx::query(
         "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', season_year = ?, \
          end_year = ?, cumulative_prior_episodes = ?, cumulative_offset_source = 'rule', \
-         cumulative_offset_season = 1, cumulative_offset_season_prior = ? WHERE id = ?",
+         cumulative_offset_season = ?, cumulative_offset_season_prior = ? WHERE id = ?",
     )
     .bind(second.romaji)
     .bind(second.english)
     .bind(second.year)
     .bind(second.year)
-    .bind(first.episodes)
+    .bind(earlier + first.episodes)
+    .bind(season)
     .bind(first.episodes)
     .bind(id)
     .execute(&rig.db)
@@ -2925,8 +2938,8 @@ async fn second_cour(rig: &Rig, first: &Entry, second: &Entry, cached: bool) -> 
             .unwrap();
     }
     ryokan::services::anibridge::seed_tvdb_placements_for_tests(&[
-        (first.id, 1, 1, Some(0)),
-        (second.id, 1, 1, Some(first.episodes)),
+        (first.id, 1, season, Some(0)),
+        (second.id, 1, season, Some(first.episodes)),
     ])
     .await;
     id
@@ -3155,6 +3168,132 @@ async fn a_season_pack_is_the_second_cours_when_its_files_are() {
             rig.decisions().await
         );
         assert_eq!(reads(&rig).await, 1, "{title}");
+    }
+}
+
+const SLIME_2: Entry = Entry {
+    id: 108511,
+    romaji: "Tensei Shitara Slime Datta Ken 2nd Season",
+    english: "That Time I Got Reincarnated as a Slime Season 2",
+    episodes: 12,
+    year: 2021,
+};
+const SLIME_2_PART_2: Entry = Entry {
+    id: 116742,
+    romaji: "Tensei Shitara Slime Datta Ken 2nd Season Part 2",
+    english: "That Time I Got Reincarnated as a Slime Season 2 Part 2",
+    episodes: 12,
+    year: 2021,
+};
+const FINAL: Entry = Entry {
+    id: 110277,
+    romaji: "Shingeki no Kyojin: The Final Season",
+    english: "Attack on Titan Final Season",
+    episodes: 16,
+    year: 2020,
+};
+const FINAL_PART_2: Entry = Entry {
+    id: 131681,
+    romaji: "Shingeki no Kyojin: The Final Season Part 2",
+    english: "Attack on Titan Final Season Part 2",
+    episodes: 12,
+    year: 2022,
+};
+
+#[tokio::test]
+async fn a_pack_of_more_than_the_season_or_of_another_part_is_not_taken() {
+    let slime = |numbers| {
+        let mut files = numbered(
+            "That Time I Got Reincarnated as a Slime - S02E",
+            numbers,
+            ".mkv",
+        );
+        files
+            .push("That Time I Got Reincarnated as a Slime - S00E07 - (S1 Recap E24.9).mkv".into());
+        files
+    };
+    let by_files = "its files don't hold this series' episodes";
+    let another_season = "Holds earlier seasons too";
+    for (n, title, files, reason, lists_read) in [
+        // The first part's, and the recap before it.
+        (
+            0xd1,
+            "[neoHEVC] That Time I Got Reincarnated as a Slime [Season 2 + Season 1 Recap E24.9] [BD 1080p x265 HEVC AAC] [Dual Audio]",
+            slime(1..=12),
+            another_season,
+            0,
+        ),
+        (
+            0xd2,
+            "[Group] That Time I Got Reincarnated as a Slime [Season 2 + Season 1 Recap] [BD 1080p]",
+            slime(1..=24),
+            another_season,
+            0,
+        ),
+        // A range that is the second part's own numbers as well.
+        (
+            0xd3,
+            "[Group] Tensei Shitara Slime Datta Ken S2 Part 1 (01-12) [BD 1080p]",
+            slime(1..=12),
+            "Looks like Tensei Shitara Slime Datta Ken 2nd Season",
+            0,
+        ),
+        // Another part, which no other entry here is either.
+        (
+            0xd4,
+            "[EMBER] Shingeki no Kyojin (2023) (Season 4 Part 03 [EP: 29-31]) [1080p] [Dual Audio HEVC WEBRip DDP] (Attack on Titan Season 4 Part 3) (Batch)",
+            vec![
+                "[EMBER] Shingeki no Kyojin - The Final Season Part 3 [BDRip] [1080p Dual Audio HEVC DDP].mkv".to_string(),
+            ],
+            by_files,
+            1,
+        ),
+    ] {
+        let rig = Rig::new().await;
+        if title.starts_with("[EMBER]") {
+            later_part(&rig, &FINAL, &FINAL_PART_2, (4, 59), true).await;
+        } else {
+            later_part(&rig, &SLIME_2, &SLIME_2_PART_2, (2, 24), true).await;
+        }
+        sync_pack(&rig, title, &hash(n), &files).await;
+        let decisions = rig.decisions().await;
+        assert_eq!(rig.client.added(), Vec::<String>::new(), "{title}");
+        assert_eq!(reads(&rig).await, lists_read, "{title}");
+        assert!(decisions[0].contains(reason), "{title}\n{decisions:#?}");
+    }
+}
+
+#[tokio::test]
+async fn a_range_that_runs_past_the_first_part_is_taken_unread() {
+    for (n, title) in [
+        // The whole season.
+        (
+            0xd5,
+            "[Group] Tensei Shitara Slime Datta Ken S2 (01-24) [BD 1080p]",
+        ),
+        (
+            0xe1,
+            "[Group] Tensei Shitara Slime Datta Ken (37-48) [BD 1080p]",
+        ),
+        (
+            0xe2,
+            "[Group] Tensei Shitara Slime Datta Ken (37-42) [BD 1080p]",
+        ),
+        (
+            0xe3,
+            "[Group] Tensei Shitara Slime Datta Ken S2 Part 2 (01-12) [BD 1080p]",
+        ),
+    ] {
+        let rig = Rig::new().await;
+        later_part(&rig, &SLIME_2, &SLIME_2_PART_2, (2, 24), true).await;
+        rig.serve(&[item(title, &hash(n))]).await;
+        rig.sync().await;
+        assert_eq!(
+            rig.client.added(),
+            vec![hash(n)],
+            "{title}\n{:#?}",
+            rig.decisions().await
+        );
     }
 }
 
