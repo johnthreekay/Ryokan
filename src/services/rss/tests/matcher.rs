@@ -2835,3 +2835,31 @@ fn a_range_past_the_seasons_end_is_not_the_seasons_own_numbers() {
         assert_eq!(found.resolution_mode, "explicit_season", "{title}");
     }
 }
+
+// ── Specials numbered across a spaced dash ─────────────────────────────────
+
+/// `OVA 01 - 02` holds two OVAs, not the season's first two episodes: a TV
+/// series takes no release that reads as a special.
+#[test]
+fn an_ova_range_across_a_spaced_dash_is_not_the_seasons() {
+    for (show, title) in [
+        (
+            "Kami-sama Hajimemashita",
+            "[Anime-Koi] Kami-sama Hajimemashita OVA 01 - 02 [h264-480p][0F53BE83].mkv",
+        ),
+        (
+            "Fullmetal Alchemist Brotherhood",
+            "[DarkLegends] Fullmetal Alchemist Brotherhood OVA 01 - 04 [720p]",
+        ),
+    ] {
+        let metas = [SeriesMeta::from_series(&series(1, show, 13, 0))];
+        assert!(
+            identified_series_match(&item(title), &metas)
+                .found()
+                .is_none_or(
+                    |m| resolved(&m).is_empty() && m.parsed.title.is_special_for(&metas[0].anchors)
+                ),
+            "{title}"
+        );
+    }
+}

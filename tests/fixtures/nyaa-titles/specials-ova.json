@@ -438,6 +438,52 @@
       },
       "verified": "hand",
       "note": "OAD before Episode: the eighth OAD, not the TV series' episode 8"
+    },
+    {
+      "title": "[DarkLegends] Fullmetal Alchemist Brotherhood OVA 01 - 04 [720p]",
+      "url": "https://nyaa.si/view/359077",
+      "expect": {
+        "group": "DarkLegends",
+        "episodes": {
+          "first": 1,
+          "last": 4
+        },
+        "special": true,
+        "resolution": 720,
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "Fullmetal Alchemist: Brotherhood",
+          "Fullmetal Alchemist Brotherhood"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a marker right before a range across a spaced dash numbers the specials, not the TV series' first four episodes"
+    },
+    {
+      "title": "[Anime-Koi] Kami-sama Hajimemashita OVA 01 - 02 [h264-480p][0F53BE83].mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Anime-Koi",
+        "episodes": {
+          "first": 1,
+          "last": 2
+        },
+        "special": true,
+        "resolution": 480,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Kami-sama Hajimemashita"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "two OVAs in one file"
     }
   ]
 }

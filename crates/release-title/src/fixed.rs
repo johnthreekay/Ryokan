@@ -749,3 +749,33 @@ fn the_seasons_a_disc_or_box_holds() {
     let disc = parse("Mob.Psycho.100.S02D01.1080p.BluRay");
     assert!(disc.seasons.numbers.is_empty() && !disc.is_batch());
 }
+
+/// `OVA 01 - 04`: the marker numbers a range across a spaced dash too. A
+/// show whose name ends in a marker and a number keeps its episode.
+#[test]
+fn a_special_range_across_a_spaced_dash_is_no_episode() {
+    let file = |name: &str| super::file_mode::parse_episode_span(&name.to_lowercase());
+    for title in [
+        "[Anime-Koi] Kami-sama Hajimemashita OVA 01 - 02 [h264-480p][0F53BE83].mkv",
+        "[DarkLegends] Fullmetal Alchemist Brotherhood OVA 01 - 04 [720p]",
+    ] {
+        assert!(parse(title).special, "{title}");
+        assert!(episodes(title).is_empty(), "{title}");
+        assert_eq!(
+            file(title).map(|s| (s.first, s.special)),
+            Some((1, true)),
+            "{title}"
+        );
+    }
+    for title in [
+        "[Group] Special 7 - 05 [1080p].mkv",
+        "[Group] Special 7 - 10 [1080p].mkv",
+    ] {
+        assert!(!parse(title).special, "{title}");
+        assert_eq!(
+            file(title).map(|s| vec![s.first]),
+            Some(episodes(title)),
+            "{title}"
+        );
+    }
+}

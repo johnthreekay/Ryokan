@@ -1261,15 +1261,16 @@ fn dash_claim(ctx: &Ctx) -> Option<(EpisodeClaim, usize)> {
         if ctx.skip[d] || ctx.toks[d].kind != Kind::SegDash || ctx.toks[d].depth > 0 {
             continue;
         }
-        // `Epi 1 - 4`: the right end of a marked range, not a dash episode.
+        let Some(k) = ctx.next(d) else { continue };
+        // `Epi 1 - 4`, `OVA 01 - 04`: the right end of a marked range, not a
+        // dash episode.
         if let Some(p) = ctx.prev(d)
             && ctx.num(p).is_some()
             && let Some(w) = ctx.prev(p)
-            && ctx.class[w] == Class::EpisodeWord
+            && (ctx.class[w] == Class::EpisodeWord || special_range(ctx, w, p, k))
         {
             continue;
         }
-        let Some(k) = ctx.next(d) else { continue };
         let Some(a) = ctx.episode_num(k) else {
             continue;
         };
@@ -1342,6 +1343,17 @@ fn dash_claim(ctx: &Ctx) -> Option<(EpisodeClaim, usize)> {
         }
     }
     None
+}
+
+/// Whether the special marker `w` numbers a range from `left` to `right`
+/// across a spaced dash (`OVA 01 - 04`). `Special 7 - 08` is a show and its
+/// episode, so the widths match or the left number is padded.
+fn special_range(ctx: &Ctx, w: usize, left: usize, right: usize) -> bool {
+    matches!(ctx.class[w], Class::Special | Class::Sp)
+        && !after_plus(ctx, w)
+        && ctx.toks[w].depth == ctx.toks[left].depth
+        && matches!((ctx.num(left), ctx.num(right)), (Some((a, a_digits, _)), Some((b, b_digits, _)))
+            if a < b && (a_digits == b_digits || ctx.toks[left].text.starts_with('0')))
 }
 
 fn prefix_claim(ctx: &Ctx) -> Option<EpisodeClaim> {

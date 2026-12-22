@@ -1826,6 +1826,31 @@ async fn an_oad_picked_from_an_episodes_row_is_filed_as_a_special() {
     );
 }
 
+/// Two OVAs in one file, `OVA 01 - 02`, picked from episode 2's own list.
+#[tokio::test]
+async fn an_ova_range_across_a_spaced_dash_replaces_no_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let ova = "[Group] Show Title OVA 01 - 02 [480p].mkv";
+    let fx = seed_import_fixture("ovarange", ova, &[2], false, &[ova]).await;
+    write_sources(&fx, &[ova]);
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 13 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 2);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+    let specials = specials_in(&fx);
+    assert!(
+        specials.len() == 1 && specials[0].contains("S00E01"),
+        "{specials:?}"
+    );
+}
+
 /// A special's grab lists no episode. A file with no history is
 /// classified under the newest grab that lists none, which is meant for
 /// old batches: the special is not the release it came from.

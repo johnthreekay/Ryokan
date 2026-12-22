@@ -42,7 +42,7 @@ The episode claim is the first of these that matches (doc comment at the top of 
 2. The number after ` - ` / `_-_`, only when a boundary follows it (bracket, metadata, another dash, the end). `Series - 100 Years Quest - 05` is 5; `- 39 Fanart Corner` claims nothing, and so do a figure's digits (`- 10% Survival Rate`, `- 100,000,000 Yen`). Past an episode mark of rules 3 and 4 it counts only when written like an episode against every such mark, so zero-padded or wider: `Episode 23 - The Origin of Blind Obedience - 2` is 23, `Marginal#4 - Kiss kara Tsukuru Big Bang - 05` and `- 12` are the dash's. Where the mark wins, the dash's claim is kept (`dash_past_mark`) and a series whose own name holds every mark takes it back (`SeriesAnchors::hold_the_marks`: `Monster #8 - 5` is 5). A number between two glued dashes (`Hunter X hunter 1999 -02- Encounter`) is one too.
 3. `E05` / `EP05` / `Ep 05` / `Ep-04`, with `to` as a range (`S1 ep. 1 to 11`). Skipped when it follows a `+` after a season marker (`S1 + Ep. 0` is a pack with a bonus episode). A tag range may write the season again (`S01E138-S01E198`).
 4. `Episode 05` (`Episode 1 to 12` a range), `#05`, `第05话`, `04 of 12` / `04 из 12`.
-5. `OVA 01` / `SP01` / `[SP][01]` (sets `special`).
+5. `OVA 01` / `SP01` / `[SP][01]` (sets `special`), a range across a spaced dash included (`OVA 01 - 04`, `special_range`: equal widths or a padded left number, since `Special 7 - 05` is a show and its episode).
 6. A bracketed number or range (`[03]`, `[08v2]`, `(01-12)`).
 7. A bare range in the title text (`01-25`, `1100-1104`).
 8. A season marker then a bare number (`S2 05`, `2nd Season 05`, `II 05`).
