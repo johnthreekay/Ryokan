@@ -384,6 +384,16 @@ fn segment_title_tokens(segment: &str, known: &HashSet<String>) -> HashSet<Strin
     tokens
 }
 
+/// Whether a file's own name opens with its episode number (`01 - Special
+/// Training.mkv`), so that what follows is the episode's title.
+fn opens_with_number(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    normalize_title(name)
+        .split_whitespace()
+        .next()
+        .is_some_and(is_structural_token)
+}
+
 /// Only tokens written with Latin letters count as signal. A file named
 /// only in a script the aliases lack (a Chinese raw group's "死神
 /// 千年血战篇 - 01" for a Japanese series) matches none of them even when
@@ -607,7 +617,8 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
     let known = alias_words(&aliases);
     let prepared = prepare_aliases(&aliases, input.franchise_names);
     let mut claimed_memo: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut any_signal = false;
+    let mut titled = 0;
+    let mut numbered = 0;
     let mut shares_a_word = false;
     for file in &media {
         let normalized = normalize_path(file);
@@ -635,7 +646,9 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
             }
         }
         if has_title_signal(&claimed) {
-            any_signal = true;
+            titled += 1;
+        } else if claimed.is_empty() && opens_with_number(file) {
+            numbered += 1;
         }
         let content = content_tokens(&normalized);
         if content
@@ -647,7 +660,11 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
         }
     }
 
-    if !any_signal {
+    // A pack that names its episodes by number and title (`02 - Present.mkv`)
+    // names its extras and specials by their titles too (`Clean Opening.mkv`,
+    // `EX - Dream (Yume).mkv`). With no number to tell those few by, they
+    // read as another show's name.
+    if titled == 0 || numbered > titled {
         Verdict::Unverifiable {
             reason: "file names carry no title to check",
         }
@@ -762,6 +779,62 @@ mod tests {
             0,
         );
         assert_eq!(v.as_str(), "unverifiable", "{v:?}");
+    }
+
+    /// AnimeTosho 239409, as qBittorrent lists it when it is set to create
+    /// no subfolder.
+    const MINI_TOJI: &[&str] = &[
+        "00 - 205-Second Introduction Special.mkv",
+        "01 - Special Training.mkv",
+        "02 - Present.mkv",
+        "03 - Evening Cherry Blossoms.mkv",
+        "04 - Getting Along.mkv",
+        "05 - Big Sister.mkv",
+        "06 - Omusubi.mkv",
+        "07 - Horizon Alliance.mkv",
+        "08 - Sulking.mkv",
+        "09 - Festival.mkv",
+        "10 - Fireworks.mkv",
+        "Bluray Extras/Clean Opening.mkv",
+        "Bluray Extras/Preview 1.mkv",
+        "Bluray Extras/Preview 6.mkv",
+        "EX - Dream (Yume).mkv",
+        "[DmonHiro] Mini Toji (BD, 720p).7z",
+    ];
+
+    #[test]
+    fn a_pack_of_episode_titles_is_not_condemned_by_its_extras() {
+        for own in [
+            &["Mini Toji: Yume"][..],
+            &["Mini Toji", "Katana Maidens ~ Mini Toji"],
+        ] {
+            let v = run(own, &["Katana Maidens ~ Toji No Miko"], MINI_TOJI, 0);
+            assert_eq!(v.as_str(), "unverifiable", "{own:?}: {v:?}");
+            // With the torrent's own folder it names the series.
+            let in_folder: Vec<String> = MINI_TOJI
+                .iter()
+                .map(|file| format!("[DmonHiro] Mini Toji (BD, 720p)/{file}"))
+                .collect();
+            let in_folder: Vec<&str> = in_folder.iter().map(String::as_str).collect();
+            let v = run(own, &[], &in_folder, 0);
+            assert_eq!(v.as_str(), "verified", "{own:?}: {v:?}");
+        }
+        // Another show's pack still says so in most of its files, or in
+        // its folder's name.
+        for files in [
+            &[
+                "[Group] Other Show - 01.mkv",
+                "[Group] Other Show - 02.mkv",
+                "Extras/01 - Interview.mkv",
+            ][..],
+            &[
+                "Other Show/01 - Present.mkv",
+                "Other Show/02 - Festival.mkv",
+            ],
+        ] {
+            let v = run(&["Mini Toji: Yume"], &[], files, 0);
+            assert_eq!(v.as_str(), "misgrab", "{files:?}: {v:?}");
+        }
     }
 
     #[test]
