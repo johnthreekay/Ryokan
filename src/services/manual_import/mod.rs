@@ -271,8 +271,8 @@ pub struct ImportSession {
     pub include_hidden: bool,
     pub status: SessionStatus,
     pub stats: walk::WalkStats,
-    /// The source and the media root are on different filesystems, so
-    /// hardlink mode would copy (a preview warning). `None` when unknown.
+    /// The source and the media root are on different filesystems or mounts,
+    /// so hardlink mode would copy (a preview warning). `None` when unknown.
     pub cross_fs: Option<bool>,
     /// Files with no title hint from the filename or any folder.
     pub unmatched_files: Vec<CandidateFile>,

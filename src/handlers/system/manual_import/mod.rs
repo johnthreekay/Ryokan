@@ -828,8 +828,8 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
     render(t)
 }
 
-/// Hardlink mode across filesystems: the import would copy, and the
-/// review says so.
+/// Hardlink mode across filesystems or mounts: the import would copy, and
+/// the review says so.
 fn cross_fs_warning(session: &ImportSession) -> bool {
     session.mode == ImportMode::Hardlink && session.cross_fs == Some(true)
 }
@@ -861,7 +861,7 @@ async fn fill_start(state: &AppState, ctx: &RenderContext, t: &mut ImportTemplat
                             "On the same disk as the media root, so hardlinks work.".to_string()
                         }
                         Some(false) => {
-                            "On a different disk from the media root, so files are copied or moved."
+                            "On a different disk or Docker mount from the media root, so files are copied or moved."
                                 .to_string()
                         }
                         None => String::new(),

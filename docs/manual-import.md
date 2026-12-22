@@ -16,7 +16,7 @@ The start form asks for:
 - **Follow symlinks**: off by default.
 - **Include hidden files and folders**: off by default.
 
-Folders you've scanned are listed under **Scanned before**. Click one to scan it again with the same options. Each one shows whether it's on the same disk as your media root, which hardlinks need. The × takes a folder off the list without touching anything on disk.
+Folders you've scanned are listed under **Scanned before**. Click one to scan it again with the same options. Each one shows whether files can be hardlinked from there to your media root. The × takes a folder off the list without touching anything on disk.
 
 You choose how the files reach your media root later, on the preview.
 
@@ -95,7 +95,7 @@ Ryokan only does this renumbering for matches it made itself. If you pick a matc
 - **N of M selected**: how many series are ticked. Its checkbox ticks or unticks them all.
 - **Monitor**: how the series this import adds are monitored. Changing it sets every ticked series together. A new series also has its own choice at the right of its row. The modes are explained under [What is monitored](wanted.md#what-is-monitored). The default is **Future Episodes**, so importing doesn't start downloads for episodes you are missing.
 - **Files**: how the files reach your media root.
-    - **Hardlink**: the original stays where it is and no extra space is used. This only works when both folders are on the same disk. If they aren't, the preview warns you and the files are copied.
+    - **Hardlink**: the original stays where it is and no extra space is used. This only works when both folders are on the same disk and, in Docker, under the same volume line. If they aren't, the preview warns you and the files are copied.
     - **Copy**: uses twice the space.
     - **Move**: removes the files from the source folder.
 

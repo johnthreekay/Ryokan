@@ -1899,7 +1899,7 @@ pub async fn settings_general_submit(
                             .to_string(),
                     ),
                     Some(false) => notices.push(
-                        "Recycle bin is on a different filesystem than the media root. Moves copy then delete, and use extra disk space while in progress."
+                        "Recycle bin is on a different filesystem or Docker mount than the media root. Moves copy then delete, and use extra disk space while in progress."
                             .to_string(),
                     ),
                     None => {}

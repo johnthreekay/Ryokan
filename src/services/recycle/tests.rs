@@ -1196,3 +1196,62 @@ async fn a_permanent_delete_that_stops_half_way_says_so() {
         "nothing more could go, so nothing did"
     );
 }
+
+/// Two volume lines of one disk in Docker are two bind mounts. The test
+/// runs itself again in a mount namespace that has them, and passes without
+/// checking where the machine gives it none.
+#[cfg(target_os = "linux")]
+#[test]
+fn two_mounts_of_one_disk_are_not_an_instant_move() {
+    use std::os::unix::fs::MetadataExt;
+    const NAME: &str = "services::recycle::tests::two_mounts_of_one_disk_are_not_an_instant_move";
+    const INSIDE: &str = "RYOKAN_TEST_TWO_MOUNTS";
+    if let Some(root) = std::env::var_os(INSIDE) {
+        let root = Path::new(&root);
+        let media = root.join("data/media/anime");
+        let own_volume = root.join("recycle");
+        let device = |dir: &Path| fs::metadata(dir).unwrap().dev();
+        assert_eq!(device(&own_volume), device(&media));
+        assert_eq!(same_filesystem(&own_volume, &media), Some(false));
+        assert_eq!(
+            same_filesystem(&root.join("data/recycle"), &media),
+            Some(true)
+        );
+        for dir in [&own_volume, &media] {
+            assert!(fs::read_dir(dir).unwrap().next().is_none(), "{dir:?}");
+        }
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    for dir in ["data/media/anime", "data/recycle", "recycle"] {
+        fs::create_dir_all(tmp.path().join(dir)).unwrap();
+    }
+    let script = "for d in data recycle; do mount --bind \"$1/$d\" \"$1/$d\" || exit 77; done; \
+                  exec \"$2\" --exact \"$3\"";
+    let Ok(out) = std::process::Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "sh",
+            "-c",
+            script,
+            "sh",
+        ])
+        .arg(tmp.path())
+        .arg(std::env::current_exe().unwrap())
+        .arg(NAME)
+        .env(INSIDE, tmp.path())
+        .output()
+    else {
+        return;
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // libtest exits 101 for a failed test. Anything else is no namespace.
+    assert_ne!(out.status.code(), Some(101), "{stdout}");
+    if out.status.success() {
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    } else {
+        eprintln!("skipped: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}

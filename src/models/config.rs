@@ -164,7 +164,7 @@ pub struct Config {
     /// path and RSS; the Search page still uses it.
     pub nyaa_enabled: bool,
     /// Recycle bin root; empty makes every library delete permanent. See
-    /// `services::recycle`. On the same filesystem as `media_root` a
+    /// `services::recycle`. On the same mount as `media_root` a
     /// recycle is a rename, elsewhere a copy and unlink.
     pub recycle_bin_path: String,
     /// Days before the `cleanup` task purges a recycled entry's date

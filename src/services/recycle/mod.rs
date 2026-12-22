@@ -1014,14 +1014,25 @@ pub async fn probe_writable(bin_path: &str) -> Result<(), String> {
     .map_err(|e| format!("probe task panicked: {e}"))?
 }
 
-/// `true` when `bin` and `media_root` share a filesystem, so recycle is a
-/// rename.
+/// `true` when a file can be renamed or hardlinked between the two folders.
+/// `None` when one can't be read.
+///
+/// One filesystem is not enough: the kernel also wants one mount, and two
+/// Docker volume lines of a disk are two mounts with the same device number.
+/// It compares the mounts before it looks for the file, so renaming a name
+/// that isn't there tells them apart and changes nothing.
 #[cfg(unix)]
 pub fn same_filesystem(bin: &Path, media_root: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt;
     let a = fs::metadata(bin).ok()?;
     let b = fs::metadata(media_root).ok()?;
-    Some(a.dev() == b.dev())
+    if a.dev() != b.dev() {
+        return Some(false);
+    }
+    let probe = format!(".ryokan-rename-probe-{}", helpers::new_entry_id());
+    let refused = fs::rename(bin.join(&probe), media_root.join(&probe))
+        .is_err_and(|e| e.kind() == io::ErrorKind::CrossesDevices);
+    Some(!refused)
 }
 
 #[cfg(not(unix))]

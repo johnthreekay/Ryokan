@@ -110,7 +110,7 @@ A SABnzbd client has a **Remove failed downloads** box (on by default) that also
 
 How the recycle bin behaves:
 
-- Put the bin on the same filesystem as the media root, so the move is instant and keeps hardlinks to seeding torrents.
+- Put the bin on the same filesystem as the media root, so the move is instant and keeps hardlinks to seeding torrents. In Docker, that means a folder under the same volume line as the media root, for example `/srv/media/recycle` next to `/srv/media/anime`. With a volume line of its own, the bin gets a full copy of every file, even on the same disk.
 - If Ryokan can't write to the path, it refuses deletes until you fix or clear it.
 - If an episode in your library is a symlink, only the link is moved or deleted. The file it points to stays where it is, and so does its download.
 - If part of a series folder can't be deleted, such as a folder your media server made as another user, everything else still goes to the bin and Ryokan tells you what stayed. Delete what stayed before you restore the series folder.
