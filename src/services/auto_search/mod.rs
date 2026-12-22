@@ -123,7 +123,8 @@ pub struct GateDiagnostics {
     /// one-episode entry (`rss::WholeEntryRefusal::PastTheEntry`).
     pub past_the_entry: Vec<(String, String)>,
     /// `(release title, why)`: packs of a season the series is not
-    /// (`identify::names_another_season`).
+    /// (`identify::names_another_season`), or of earlier ones too
+    /// (`identify::holds_an_earlier_season`).
     pub other_season: Vec<(String, &'static str)>,
     /// `(release title, why the group filter refused it)`
     /// (`group_filter::Refusal::reason`).
@@ -2047,8 +2048,8 @@ impl AutoQueryCtx<'_> {
         Some(provenance)
     }
 
-    /// What makes a release that names the series other seasons' too, if
-    /// anything.
+    /// What makes a release that names the series another season's, or
+    /// earlier ones' too, if anything.
     fn other_seasons(&self, title: &str) -> Option<&'static str> {
         let franchise = self.gate.franchise()?;
         let release = release_title::parse(title);
@@ -2062,7 +2063,15 @@ impl AutoQueryCtx<'_> {
         {
             return Some("names another season");
         }
-        None
+        // The import would read the earlier season's files as this one's,
+        // find two for one episode and refuse the pack. The franchise pass
+        // searches by another numbering than the series'.
+        let own = self.own_reading.map_or(self.numbering, |(own, _)| own);
+        let numbers = release.for_series(self.gate.anchors()).episodes;
+        (own.pack_spans_entries(&release, &numbers)
+            && !identify::holds_the_target_and_the_next(franchise, &release, &numbers)
+            || identify::holds_an_earlier_season(franchise, &release))
+        .then_some("holds earlier seasons too")
     }
 
     /// [`Numbering::posted_too_early`] for the episode searched for.

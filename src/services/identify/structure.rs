@@ -1,6 +1,30 @@
 //! What a title claims (season, part, episodes, year, format) and how an
 //! entry fits each claim: `Yes`, `No`, or `Unknown` when the entry's data
 //! can't say. Only claims the title makes are judged.
+//!
+//! # The final season
+//!
+//! `The Final Season` is a season with no number (`Claims::final_season`).
+//! An entry fits when any of its names says it, and in a franchise where
+//! none does the claim is not judged. A target that fails it is refused
+//! even when the numbers fit no part (`the_final_season`), unless the name
+//! says a word of the target's own titles the final season lacks (a
+//! spin-off). Those are its romaji, English and native titles: only the
+//! target has alternate ones, so every entry is asked.
+//!
+//! By such a title alone the final season's own entries look alike as
+//! well. The one whose own titles add nothing (`Part 2`, `Kanketsu-hen`)
+//! is meant when the numbers are its own. Beside a word of the entry's own
+//! titles its alternate titles don't count (`named_for`,
+//! `Franchise::own_titled`: the franchise built without them). They are
+//! mostly the show's plain name, which every part's release says in full,
+//! and a one-episode special took a part's pack by one. They can still
+//! refuse a title that doesn't fit the entry.
+//!
+//! A year no part has (`S04 - 2020`, where AniList dates the first 2021)
+//! means neither another season nor a part whose name has more words. A
+//! pack that lists other seasons too still spans. `The Final Season 2`
+//! counts its parts.
 
 use crate::services::release_title::ParsedTitle;
 

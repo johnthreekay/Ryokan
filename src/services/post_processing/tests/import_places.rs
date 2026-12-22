@@ -1009,6 +1009,117 @@ async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
     assert_eq!(in_third, of("Show Title III"));
 }
 
+/// A pack of a whole season that AniList has as two entries, grabbed for the
+/// first: each gets its files. This is why the automatic paths take such a
+/// pack (`identify::holds_the_target_and_the_next`).
+#[tokio::test]
+async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
+    use crate::models::metadata_cache;
+    use crate::services::anilist::RelatedEntry;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // The entry, the season before it, and the season's other half.
+    let cases = [
+        (
+            "mushoku",
+            "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
+            "[SubsPlease] Mushoku Tensei S2 - {}v2 (1080p).mkv",
+            ("Mushoku Tensei: Jobless Reincarnation Season 2", 12, 23),
+            ("Mushoku Tensei: Jobless Reincarnation Cour 2", 12),
+            "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+        ),
+        (
+            "jojo",
+            "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders (1-48) [720p] (Unofficial Batch)",
+            "[G] JoJo's Bizarre Adventure - Stardust Crusaders - {} [720p].mkv",
+            ("JoJo's Bizarre Adventure: Stardust Crusaders", 24, 26),
+            ("JoJo's Bizarre Adventure (TV)", 26),
+            "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+        ),
+    ];
+    // Nothing here reaches a provider.
+    for base in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+    }
+    for (hash, pack, file, (title, count, offset), before, after) in cases {
+        let names: Vec<String> = (1..=2 * count)
+            .map(|n| file.replace("{}", &format!("{n:02}")))
+            .collect();
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let own: Vec<i32> = (1..=count).collect();
+        let fx = seed_import_fixture(hash, pack, &own, true, &files).await;
+        write_sources(&fx, &files);
+        sqlx::query(
+            "UPDATE series SET format = 'TV', episodes = ?, title = ?, title_romaji = ?, \
+             title_english = ?, cumulative_prior_episodes = ?, cumulative_offset_known = 1, \
+             cumulative_offset_source = 'walk' WHERE id = ?",
+        )
+        .bind(count)
+        .bind(title)
+        .bind(title)
+        .bind(title)
+        .bind(offset)
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        cache_detail(&fx, count).await;
+        let mut detail = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail;
+        detail.title_romaji = title.into();
+        detail.title_english = title.into();
+        let related = |id: i64, title: &str, episodes: i32, relation: &str| RelatedEntry {
+            id,
+            id_mal: None,
+            title_romaji: title.to_string(),
+            title_english: title.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(episodes),
+            relation_type: relation.to_string(),
+            season_year: Some(2020),
+            media_type: "ANIME".to_string(),
+        };
+        detail.relations = vec![
+            related(2, before.0, before.1, "PREQUEL"),
+            related(3, after, count, "SEQUEL"),
+        ];
+        metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
+            .await
+            .unwrap();
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            "imported",
+            "{pack}"
+        );
+        for anilist_id in [1, 3] {
+            let landed: Vec<i32> = sqlx::query_scalar(
+                "SELECT t.episode_number FROM episode_quality_tags t \
+                 JOIN series s ON s.id = t.series_id \
+                 WHERE s.anilist_id = ? AND t.state = 'completed' ORDER BY t.episode_number",
+            )
+            .bind(anilist_id)
+            .fetch_all(&fx.db)
+            .await
+            .unwrap();
+            assert_eq!(landed, own, "{pack}: entry {anilist_id}");
+        }
+    }
+}
+
 async fn stamp_unverifiable(fx: &ImportFixture, reason: &str, file_count: usize) {
     let detail = serde_json::json!({"reason": reason, "files": [], "file_count": file_count});
     crate::models::grabbed_torrents::stamp_verification(

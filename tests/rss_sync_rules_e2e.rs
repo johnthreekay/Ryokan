@@ -4021,3 +4021,64 @@ async fn a_range_no_numbering_explains_is_refused_as_a_pack_too() {
         );
     }
 }
+
+/// AniList has Mushoku Tensei's second season as two entries of twelve. The
+/// pack of both is the first one's, though a pack of an earlier season and
+/// this one has the same numbers.
+#[tokio::test]
+async fn a_pack_of_a_season_in_two_entries_goes_to_the_first() {
+    const PACK: &str = "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]";
+    const FIRST: (i64, &str) = (146065, "Mushoku Tensei: Jobless Reincarnation Season 2");
+    const SECOND: (i64, &str) = (
+        166873,
+        "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+    );
+    for (own, other, relation, offset, taken) in [
+        (FIRST, SECOND, "SEQUEL", 23, true),
+        (SECOND, FIRST, "PREQUEL", 12, false),
+    ] {
+        let rig = Rig::new().await;
+        let id = rig.series(own.0, own.1, 12, "FINISHED").await;
+        sqlx::query(
+            "UPDATE series SET format = 'TV', cumulative_prior_episodes = ?, \
+             cumulative_offset_known = 1, cumulative_offset_source = 'walk' WHERE id = ?",
+        )
+        .bind(offset)
+        .bind(id)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+        cache_detail(
+            &rig,
+            id,
+            own.0,
+            own.1,
+            "TV",
+            2023,
+            (other.0, other.1, "TV", 12, 2024, relation),
+        )
+        .await;
+        let mut detail = ryokan::models::metadata_cache::get_by_series_id(&rig.db, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail;
+        detail.episodes = Some(12);
+        ryokan::models::metadata_cache::upsert(&rig.db, id, own.0, None, &detail)
+            .await
+            .unwrap();
+        rig.serve(&[item(PACK, &hash(0x77))]).await;
+        rig.sync().await;
+        let want: Vec<String> = taken.then(|| hash(0x77)).into_iter().collect();
+        let decisions = rig.decisions().await;
+        assert_eq!(rig.client.added(), want, "{}\n{decisions:#?}", own.1);
+        assert_eq!(
+            decisions
+                .iter()
+                .any(|d| d.contains("Holds earlier seasons too")),
+            !taken,
+            "{}\n{decisions:#?}",
+            own.1
+        );
+    }
+}

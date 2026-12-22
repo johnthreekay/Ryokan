@@ -10372,6 +10372,155 @@ async fn best_episode(
     (best.map(|r| r.title), diag)
 }
 
+/// The import reads `01` and `13` of a pack of both seasons as the second
+/// one's episode 1 and refuses the whole of it, so an upgrade search does
+/// not send it.
+#[tokio::test]
+async fn a_pack_numbered_through_both_seasons_upgrades_no_episode_of_the_second() {
+    let _gate = ENV_LOCK.lock().await;
+    const BOTH: &str =
+        "[SubsPlease] Sono Bisque Doll wa Koi wo Suru (01-24) (1080p) [Unofficial Batch]";
+    const SECOND: &str = "[Group] Sono Bisque Doll wa Koi wo Suru (13-24) (1080p) [Batch]";
+    let server = MockServer::start().await;
+    set_nyaa_base(&server.uri());
+    let state = build_state().await;
+    let title = "Sono Bisque Doll wa Koi wo Suru Season 2";
+    let series_id = seed_franchise_chain(
+        &state.db,
+        154768,
+        title,
+        132405,
+        "Sono Bisque Doll wa Koi wo Suru",
+        12,
+    )
+    .await;
+    sqlx::query("UPDATE series SET episodes = 12 WHERE id = ?")
+        .bind(series_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE provider_relations_cache SET episodes = 12 WHERE provider_id = 154768")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let detail = detail_for(154768, title);
+    let both = nyaa_row(
+        "1540154015401540154015401540154015401540",
+        1540,
+        BOTH,
+        "32.3 GiB",
+        90,
+    );
+    let second = nyaa_row(
+        "1541154115411541154115411541154115411541",
+        1541,
+        SECOND,
+        "16.0 GiB",
+        10,
+    );
+    for (rows, expect) in [
+        (both.clone(), None),
+        (format!("{both}{second}"), Some(SECOND)),
+    ] {
+        server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(Listing(nyaa_results_page(&rows)))
+            .mount(&server)
+            .await;
+        let (best, diag) = best_episode(&state, &detail, 12, true).await;
+        assert_eq!(best.as_deref(), expect);
+        assert_eq!(
+            diag.other_season,
+            vec![(BOTH.to_string(), "holds earlier seasons too")]
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// AniList has these seasons as two entries, so a pack of the whole
+/// season has the numbers of one that holds the season before it. The first
+/// entry takes it, and the import gives the next one the rest. Grabbed for
+/// the next one, its `01` and `13` would both be episode 1.
+#[tokio::test]
+async fn a_pack_of_a_season_in_two_entries_is_taken_for_the_first() {
+    let _gate = ENV_LOCK.lock().await;
+    let mushoku = (
+        "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
+        (146065, "Mushoku Tensei: Jobless Reincarnation Season 2", 12),
+        (
+            166873,
+            "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+            12,
+        ),
+    );
+    let jojo = (
+        "[NoobSubs] JoJo's Bizarre Adventure Stardust Crusaders 01-48 (1080p Blu-ray 8bit AAC MP4)",
+        (20474, "JoJo's Bizarre Adventure: Stardust Crusaders", 24),
+        (
+            20799,
+            "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+            24,
+        ),
+    );
+    let mushoku_before = (127720, "Mushoku Tensei: Jobless Reincarnation Cour 2", 12);
+    let jojo_before = (14719, "JoJo's Bizarre Adventure (TV)", 26);
+    for ((pack, first, second), before, offset) in
+        [(mushoku, mushoku_before, 23), (jojo, jojo_before, 26)]
+    {
+        for (own, before, offset, after, expect) in [
+            (first, before, offset, Some(second), Some(pack)),
+            (second, first, first.2, None, None),
+        ] {
+            let server = MockServer::start().await;
+            set_nyaa_base(&server.uri());
+            let state = build_state().await;
+            let (id, title, episodes) = own;
+            let series_id =
+                seed_franchise_chain(&state.db, id, title, before.0, before.1, offset).await;
+            sqlx::query("UPDATE series SET episodes = ? WHERE id = ?")
+                .bind(episodes)
+                .bind(series_id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE provider_relations_cache SET episodes = ? WHERE provider_id = ?")
+                .bind(before.2)
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            if let Some((next, title, episodes)) = after {
+                sqlx::query(
+                    "INSERT INTO provider_relations_cache \
+                     (provider_id, related_provider_id, related_mal_id, title_romaji, \
+                      title_english, title_native, cover_url, format, status, episodes, \
+                      relation_type, season_year, media_type) \
+                     VALUES (?, ?, NULL, ?, '', '', '', 'TV', 'FINISHED', ?, 'SEQUEL', 2025, 'ANIME')",
+                )
+                .bind(id)
+                .bind(next)
+                .bind(title)
+                .bind(episodes)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            }
+            let row = nyaa_row(&"7e".repeat(20), 2179199, pack, "32.4 GiB", 79);
+            Mock::given(method("GET"))
+                .and(path("/"))
+                .respond_with(Listing(nyaa_results_page(&row)))
+                .mount(&server)
+                .await;
+            let mut detail = detail_for(id, title);
+            detail.episodes = Some(episodes);
+            let (best, diag) = best_episode(&state, &detail, 1, true).await;
+            assert_eq!(best.as_deref(), expect, "{title}: {diag:?}");
+        }
+    }
+    unset_nyaa_base();
+}
+
 /// Most groups number Oshi no Ko's second season from 1. New-raws writes
 /// `S2` too and counts on from the first season's 11, so its `S2 - 12` is
 /// episode 1, out the day that aired. The search for episode 12 took it

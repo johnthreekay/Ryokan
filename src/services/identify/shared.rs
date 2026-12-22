@@ -7,6 +7,24 @@
 //! season before it) hold some of the same numbers, so a number under a
 //! name the cours share has to be read in the numbering they share:
 //! [`holder`] says whose it is.
+//!
+//! An entry that holds the number only by one of those other counts fails
+//! its episode claim, and the holder vetoes. Limits:
+//!
+//! - It stands down when the title tells the entry apart from the holder
+//!   (`told_apart`: a word, a stated part or season, `Cour 4 Episode 1`),
+//!   when the title has only a name an earlier season shares and the
+//!   number counts every season (`JoJo's Bizarre Adventure - 27` for
+//!   Stardust Crusaders), when a number in the name is neither entry's
+//!   (`Spy x Family 3 - 01`), and when a curated rule joins two whole
+//!   seasons rather than two cours of one.
+//! - A number no dash marks (`Hataraku Maou-sama!! 22`) is read as an
+//!   episode only where it separates the target from another entry this
+//!   way (`counted`).
+//! - A cour with no episode count holds nothing. A first cour with an
+//!   episode 0 holds 0 to 12: `Mushoku Tensei S2 - 13` is the second
+//!   cour's first. Some groups count that episode 0 as 1, so a 13 marked
+//!   `END` is not read as the second cour's (`The Cross - 13 END`).
 
 use std::collections::HashMap;
 
@@ -108,6 +126,27 @@ pub(super) fn spans_of(graph: &FranchiseGraph) -> HashMap<i64, Vec<Span>> {
         });
     }
     out
+}
+
+/// The entry that counts on from the target's last episode in a numbering
+/// the two share and ends at `last`: Egypt-hen for the 48 of Stardust
+/// Crusaders, 24 of them the target's. By its place in the franchise.
+pub(super) fn ends_after_target(franchise: &Franchise, last: i32) -> Option<usize> {
+    let target = franchise.target();
+    let count = target.episodes?;
+    let from_one = |shared: Shared| {
+        target
+            .frames
+            .spans
+            .iter()
+            .any(|own| own.shared == shared && own.first == 1)
+    };
+    franchise.entries().iter().position(|e| {
+        e.id != target.id
+            && e.frames.spans.iter().any(|theirs| {
+                theirs.first == count + 1 && theirs.last == Some(last) && from_one(theirs.shared)
+            })
+    })
 }
 
 /// [`holder`] for every entry, by its place in the franchise.

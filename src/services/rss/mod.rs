@@ -2784,6 +2784,21 @@ impl<'a> Gates<'a> {
                 "Posted long before episode {episode} airs, so the number counts on from an earlier season"
             ));
         }
+        // A pack of this season and earlier ones. The import would read the
+        // earlier files as this season's, find two for one episode and
+        // refuse it (`InPack`).
+        let title = &found.parsed.title;
+        if meta.is_some_and(|m| {
+            let numbers = title.for_series(&m.anchors).episodes;
+            first_season_of_pack(title)
+                .is_some_and(|first| m.place_in_pack(first, title) == Some(InPack::Later))
+                || found.series.numbering().pack_spans_entries(title, &numbers)
+                    && !m.franchise.as_ref().is_some_and(|f| {
+                        identify::holds_the_target_and_the_next(f, title, &numbers)
+                    })
+        }) {
+            return Err("Holds earlier seasons too, which the import can't tell apart".to_string());
+        }
         if let Err(refusal) =
             GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.title, &item.group)
         {

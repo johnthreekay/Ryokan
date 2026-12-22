@@ -529,6 +529,34 @@ impl Numbering {
         }
     }
 
+    /// Whether the pack `release`, its bare `numbers` as the series' names
+    /// read them, can hold an earlier entry's episodes and this one's,
+    /// numbered through (`01-24` for twelve episodes after twelve). The
+    /// import reads each file on its own, so `01` and `13` are both episode
+    /// 1 and it refuses the pack. Not when the series has every number
+    /// itself, nor while its count is unknown.
+    ///
+    /// The numbers of a season in two entries are the same: ask
+    /// [`identify::holds_the_target_and_the_next`] too.
+    ///
+    /// [`identify::holds_the_target_and_the_next`]: crate::services::identify::holds_the_target_and_the_next
+    pub fn pack_spans_entries(
+        &self,
+        release: &crate::services::release_title::ParsedTitle,
+        numbers: &HashSet<i32>,
+    ) -> bool {
+        let (Some(&first), Some(&last)) = (numbers.iter().min(), numbers.iter().max()) else {
+            return false;
+        };
+        self.reading == Reading::Either
+            && self.offset > 0
+            && release.is_batch()
+            && season_tag(release).is_none()
+            && first <= self.offset
+            && last.saturating_sub(self.offset) >= first
+            && self.own_count.is_some_and(|count| last > count)
+    }
+
     /// True when a release whose seasons `parsed` reads may be this
     /// series under the season gate: its own `expected` season, or the
     /// TVDB season its tags count on in (`S06E07` for Steel Ball Run 2nd -
@@ -638,6 +666,33 @@ mod tests {
         #[case] reading: Reading,
     ) {
         assert_eq!(Numbering::resolve(offset, source, setting).reading, reading);
+    }
+
+    #[test]
+    fn a_pack_numbered_through_two_seasons_spans_them() {
+        let spans = |numbering: Numbering, title: &str| {
+            let release = crate::services::release_title::parse(title);
+            let anchors = crate::services::release_title::SeriesAnchors::default();
+            let numbers = release.for_series(&anchors).episodes;
+            numbering.pack_spans_entries(&release, &numbers)
+        };
+        let both =
+            "[SubsPlease] Sono Bisque Doll wa Koi wo Suru (01-24) (1080p) [Unofficial Batch]";
+        let second = Numbering::either(12).with_own_count(Some(12));
+        assert!(spans(second, both));
+        // Its own run, counted on or not, and a tag's own season.
+        assert!(!spans(second, "[Group] Show (13-24) (1080p) [Batch]"));
+        assert!(!spans(second, "[Group] Show (01-12) (1080p) [Batch]"));
+        assert!(!spans(second, "[Group] Show S02E01-E24 (1080p) [Batch]"));
+        // A sequel longer than what came before has the whole run itself.
+        let longer = Numbering::either(12).with_own_count(Some(24));
+        assert!(!spans(longer, both));
+        // Its count unknown, a first season, and a split part, which drops
+        // the earlier part's files.
+        assert!(!spans(Numbering::either(12), both));
+        assert!(!spans(Numbering::relative().with_own_count(Some(12)), both));
+        let split = Numbering::resolve(12, OffsetSource::Split, NumberingSetting::Automatic);
+        assert!(!spans(split.with_own_count(Some(12)), both));
     }
 
     #[test]

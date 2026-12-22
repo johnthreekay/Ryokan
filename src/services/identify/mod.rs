@@ -1007,6 +1007,55 @@ pub fn names_another_season(franchise: &Franchise, parsed: &ParsedTitle) -> bool
     others.peek().is_some() && others.any(|(_, e)| words_only_in(&own, e, &view).is_empty())
 }
 
+/// Whether a pack whose `numbers` run past the target's last episode is the
+/// target's and the next entry's of the same season, whole: `Mushoku Tensei
+/// S2 (01-24)` for the first of the two entries AniList has it as. The
+/// import gives each its files. Under an earlier season's name the same
+/// numbers are that season and the target's
+/// (`Numbering::pack_spans_entries`): `Sono Bisque Doll wa Koi wo Suru
+/// (01-24)` for the second.
+///
+/// The title has to say the target's season, or be exactly its name and no
+/// earlier entry's. A season in three entries is not one: the import can't
+/// tell two that follow apart (`auto_expand`), and refuses the pack.
+pub fn holds_the_target_and_the_next(
+    franchise: &Franchise,
+    parsed: &ParsedTitle,
+    numbers: &HashSet<i32>,
+) -> bool {
+    let Some(next) = numbers
+        .iter()
+        .max()
+        .and_then(|last| shared::ends_after_target(franchise, *last))
+    else {
+        return false;
+    };
+    let target = franchise.target();
+    let view = TitleView::of(parsed);
+    let stated = &view.claims.seasons;
+    if !parsed.seasons.hint_only && !stated.is_empty() {
+        return stated.iter().all(|s| target.seasons.contains(s));
+    }
+    let names = view.exact_in(franchise);
+    TitleView::is_exactly(&names, target)
+        && !franchise.entries().iter().enumerate().any(|(i, e)| {
+            i != franchise.target && i != next && e.on_chain && TitleView::is_exactly(&names, e)
+        })
+}
+
+/// Whether a pack of several seasons (`Season 1-3`) holds the target's and
+/// one before it. The import reads each season's files from their own
+/// episode 1, so unless it knows the earlier files for another entry's it
+/// finds two for one episode and refuses the pack.
+pub fn holds_an_earlier_season(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    let own = franchise.target().seasons_in_a_pack();
+    let held = || parsed.seasons.numbers.iter().filter(|s| **s > 0);
+    !parsed.seasons.hint_only
+        && !franchise.target().is_single_entry()
+        && held().any(|season| own.contains(season))
+        && held().min().is_some_and(|first| !own.contains(first))
+}
+
 /// Whether a numbered file, one of a run, can be another entry's episode,
 /// for a target with one episode: the name names an entry with several at
 /// least as well, or it leaves part of the target's name out and either

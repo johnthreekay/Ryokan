@@ -1402,6 +1402,36 @@ async fn the_address_settings_shows_holds_no_key_before_there_is_one() {
     assert_eq!(shown_setup(&state).await.0, "/api/webhook/autobrr");
 }
 
+#[tokio::test]
+async fn a_push_of_a_pack_with_the_seasons_before_is_skipped() {
+    // The import would find `S01E01` and `S02E01` for the second season's
+    // episode 1 and refuse the pack.
+    const PACK: &str = "[Judas] Mob Psycho 100 (Seasons 1-2 + OVA + Specials) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)";
+    let (state, id, count) =
+        pushed_app("Mob Psycho 100 II", "Mob Psycho 100 II", 13, "FINISHED").await;
+    sqlx::query(
+        "UPDATE series SET cumulative_prior_episodes = 12, cumulative_offset_source = 'rule' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(PACK, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(body.contains("Holds earlier seasons too"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+
+    // The first season's import leaves the later seasons' files.
+    let (state, _, count) = pushed_app("Mob Psycho 100", "Mob Psycho 100", 12, "FINISHED").await;
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(PACK, 'b')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+}
+
 // ── The blocklist by title, and two pushes at once ──
 
 /// A push with no hash and a link nothing answers at, so it goes on

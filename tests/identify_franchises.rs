@@ -1104,6 +1104,131 @@ fn a_stated_season_the_target_is_not_is_another_seasons() {
     }
 }
 
+/// Packs of several seasons, and whether one comes before the target's.
+#[test]
+fn a_pack_of_several_seasons_holds_the_ones_before_a_later_season() {
+    let jjk = "[Anime Time] Jujutsu Kaisen (Season 1,2,3 & Fixed S03E05,S03E06 + Movie) [BD] [Dual Audio][1080p][HEVC 10bit x265][OPUS][Eng Sub] [Batch]";
+    let spy =
+        "[neoDESU] SPY x FAMILY [Season 1-3 + Movie] [BD 1080p HEVC AV1 OPUS AAC] [Dual Audio]";
+    let cases: &[(&str, i64, &str, bool)] = &[
+        ("jujutsu-kaisen", 113415, jjk, false),
+        ("jujutsu-kaisen", 145064, jjk, true),
+        ("jujutsu-kaisen", 172463, jjk, true),
+        ("jujutsu-kaisen", 131573, jjk, false),
+        ("spy-x-family", 140960, spy, false),
+        ("spy-x-family", 158927, spy, true),
+        ("spy-x-family", 158928, spy, false),
+        // One season, and seasons that begin with the target's.
+        (
+            "spy-x-family",
+            158927,
+            "[Group] SPY x FAMILY (Season 2) [1080p] (Batch)",
+            false,
+        ),
+        (
+            "spy-x-family",
+            158927,
+            "[Group] SPY x FAMILY (Season 2-3) [1080p] (Batch)",
+            false,
+        ),
+    ];
+    for &(name, target, title, expect) in cases {
+        let franchise = load(name)
+            .around(target)
+            .and_then(|graph| graph.build(target, &[]))
+            .unwrap_or_else(|| panic!("{name}: {target} is no entry"));
+        let parsed = ryokan::services::release_title::parse(title);
+        assert_eq!(
+            identify::holds_an_earlier_season(&franchise, &parsed),
+            expect,
+            "{name} {target}: {title}"
+        );
+    }
+}
+
+/// Packs numbered past the target's last episode, and whether they are a
+/// season AniList has as two entries, the target the first.
+#[test]
+fn a_pack_of_one_season_in_two_entries_is_the_firsts() {
+    let mushoku = "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]";
+    let jojo =
+        "[NoobSubs] JoJo's Bizarre Adventure Stardust Crusaders 01-48 (1080p Blu-ray 8bit AAC MP4)";
+    let drrr = "[HorribleSubs] Durarara!! X2 (01-36) [1080p] (Batch)";
+    let cases: &[(&str, i64, &str, bool)] = &[
+        // By the season it states. The season's second entry has no `01`,
+        // and the import would file it as that entry's episode 1.
+        ("mushoku-tensei", 146065, mushoku, true),
+        ("mushoku-tensei", 166873, mushoku, false),
+        ("mushoku-tensei", 178789, mushoku, false),
+        // By its name.
+        ("jojo", 20474, jojo, true),
+        ("jojo", 20799, jojo, false),
+        // Three entries, which the import can't tell apart.
+        ("durarara", 20652, drrr, false),
+        ("durarara", 20879, drrr, false),
+        // The rest of the titles are constructed. An earlier season's name
+        // or season.
+        (
+            "jojo",
+            20474,
+            "[Group] JoJo's Bizarre Adventure (01-48) [Batch]",
+            false,
+        ),
+        (
+            "mushoku-tensei",
+            146065,
+            "[Group] Mushoku Tensei S1 (01-24) [Batch]",
+            false,
+        ),
+        (
+            "mushoku-tensei",
+            146065,
+            "[Group] Mushoku Tensei (01-24) [Batch]",
+            false,
+        ),
+        (
+            "spy-x-family",
+            142838,
+            "[Group] SPY x FAMILY S1 (01-25) [Batch]",
+            false,
+        ),
+        // Neither the second part's end nor past it.
+        (
+            "mushoku-tensei",
+            146065,
+            "[Group] Mushoku Tensei S2 (01-25) [Batch]",
+            false,
+        ),
+        (
+            "mushoku-tensei",
+            146065,
+            "[Group] Mushoku Tensei S2 (01-13) [Batch]",
+            false,
+        ),
+        // A season in one entry has nothing for the rest to be.
+        (
+            "jujutsu-kaisen",
+            145064,
+            "[Group] Jujutsu Kaisen S2 (01-47) [Batch]",
+            false,
+        ),
+    ];
+    for &(name, target, title, expect) in cases {
+        let franchise = load(name)
+            .around(target)
+            .and_then(|graph| graph.build(target, &[]))
+            .unwrap_or_else(|| panic!("{name}: {target} is no entry"));
+        let parsed = ryokan::services::release_title::parse(title);
+        let numbers = parsed.for_series(&Default::default()).episodes;
+        assert!(numbers.len() > 12, "{title}: {numbers:?}");
+        assert_eq!(
+            identify::holds_the_target_and_the_next(&franchise, &parsed, &numbers),
+            expect,
+            "{name} {target}: {title}"
+        );
+    }
+}
+
 #[test]
 fn real_titles_identify_against_real_franchises() {
     let mut failures = Vec::new();
