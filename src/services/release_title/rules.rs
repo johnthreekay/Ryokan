@@ -300,6 +300,21 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         {
             class[i] = Class::Plain;
         }
+        // `S01E24.9`: a recap between two episodes, as `S01E07.5` is a half
+        // episode. Not `.0`, a clock time (`S01E04.2-45.PM`) or a dotted
+        // run (`S02E03.0.21`).
+        if let Class::Tag { season, .. } = class[i]
+            && tok.lower.starts_with('s')
+            && tok
+                .lower
+                .rsplit_once('.')
+                .is_some_and(|(_, f)| matches!(f.as_bytes(), [b'1'..=b'9']))
+            && lexed.toks.get(i + 1).is_none_or(|n| {
+                n.kind != Kind::RangeOp && !(n.sep == Sep::Dot && n.num().is_some())
+            })
+        {
+            class[i] = Class::HalfTag(season);
+        }
     }
     let mut ctx = Ctx {
         text: &text,
@@ -1247,6 +1262,45 @@ fn marker_number_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
 
 /// `- 07.5`, `_-_12.5_`, `ep 13.5`, `S01E07.5`, `(12.5)`, `Title 12.5 [`.
 fn half_episode(ctx: &Ctx) -> bool {
+    let in_slot = |prev: Option<usize>| {
+        prev.is_some_and(|p| {
+            ctx.toks[p].kind == Kind::SegDash
+                || ctx.class[p] == Class::EpisodeWord
+                || matches!(ctx.toks[p].kind, Kind::Open(_))
+        })
+    };
+    let before_meta = |i: usize| {
+        ctx.next(i).is_none_or(|n| {
+            matches!(
+                ctx.toks[n].kind,
+                Kind::Open(_) | Kind::Close(_) | Kind::SegDash
+            ) || matches!(ctx.class[n], Class::Special | Class::End)
+        })
+    };
+    // `- S01E05 - Chapter 7.5`: past a marked episode a decimal is the
+    // episode title's or metadata's, even in a dash's or `Episode`'s
+    // slot (`- S01E24 - 2.5 Dimensional Ririsa`, `- 23 [1080p
+    // VMAF-93.5]`). Only a claim before the slot counts: `Fairy Tail -
+    // 100 Years Quest - 13.5` is still a half episode. A tag anywhere is
+    // the episode, so a decimal before it is the name's
+    // (`2.5-jigen no Ririsa - 2.5 Dimensional Seduction - S01E05`).
+    let tag_anywhere =
+        (0..ctx.toks.len()).any(|j| !ctx.skip[j] && matches!(ctx.class[j], Class::Tag { .. }));
+    let claimed_before_slot = |prev: Option<usize>| {
+        tag_anywhere
+            || (0..prev.unwrap_or(0)).any(|j| {
+                !ctx.skip[j]
+                    && (matches!(
+                        ctx.class[j],
+                        Class::Tag { .. } | Class::EpPrefix(..) | Class::SpecialNum(_)
+                    ) || matches!(ctx.class[j], Class::EpisodeWord)
+                        && ctx.next(j).is_some_and(|n| ctx.num(n).is_some())
+                        || ctx.toks[j].kind == Kind::SegDash
+                            && ctx
+                                .next(j)
+                                .is_some_and(|n| ctx.num(n).is_some() && ctx.boundary_after(n)))
+            })
+    };
     for i in 0..ctx.toks.len() {
         if ctx.skip[i] {
             continue;
@@ -1267,48 +1321,31 @@ fn half_episode(ctx: &Ctx) -> bool {
             {
                 return true;
             }
+            // `- 24.9v2`, `- 13.25`: a fraction the lexer split off, since
+            // a version or a second digit follows it.
+            if ctx.num(i).is_some_and(|(_, _, v)| v.is_none())
+                && ctx.episode_num(i).is_some()
+                && let Some(n) = ctx.next(i)
+                && ctx.toks[n].sep == Sep::Dot
+                && ctx.num(n).is_some_and(|(_, d, _)| d <= 2)
+                && in_slot(ctx.prev(i))
+                && ctx.boundary_after(n)
+                && !claimed_before_slot(ctx.prev(i))
+            {
+                return true;
+            }
             continue;
         };
-        if !half || digits > 4 {
+        // Any fraction in an episode's slot is no episode (`- 24.9`, a
+        // recap between two seasons). Only `.5` counts outside one, and a
+        // one-digit whole part or `.0` is a name's (`Evangelion - 3.0`).
+        if digits > 4 || !half && (digits < 2 || ctx.toks[i].lower.ends_with(".0")) {
             continue;
         }
         let prev = ctx.prev(i);
-        let slot = prev.is_some_and(|p| {
-            ctx.toks[p].kind == Kind::SegDash
-                || ctx.class[p] == Class::EpisodeWord
-                || matches!(ctx.toks[p].kind, Kind::Open(_))
-        });
-        let before_meta = ctx.next(i).is_none_or(|n| {
-            matches!(
-                ctx.toks[n].kind,
-                Kind::Open(_) | Kind::Close(_) | Kind::SegDash
-            ) || matches!(ctx.class[n], Class::Special | Class::End)
-        });
-        // `- S01E05 - Chapter 7.5`: past a marked episode a decimal is the
-        // episode title's or metadata's, even in a dash's or `Episode`'s
-        // slot (`- S01E24 - 2.5 Dimensional Ririsa`, `- 23 [1080p
-        // VMAF-93.5]`). Only a claim before the slot counts: `Fairy Tail -
-        // 100 Years Quest - 13.5` is still a half episode. A tag anywhere is
-        // the episode, so a decimal before it is the name's
-        // (`2.5-jigen no Ririsa - 2.5 Dimensional Seduction - S01E05`).
         let marked_before = (0..i).any(|j| !ctx.skip[j] && ctx.marks_episode(j));
-        let tag_anywhere =
-            (0..ctx.toks.len()).any(|j| !ctx.skip[j] && matches!(ctx.class[j], Class::Tag { .. }));
-        let claimed_before_slot = tag_anywhere
-            || (0..prev.unwrap_or(0)).any(|j| {
-                !ctx.skip[j]
-                    && (matches!(
-                        ctx.class[j],
-                        Class::Tag { .. } | Class::EpPrefix(..) | Class::SpecialNum(_)
-                    ) || matches!(ctx.class[j], Class::EpisodeWord)
-                        && ctx.next(j).is_some_and(|n| ctx.num(n).is_some())
-                        || ctx.toks[j].kind == Kind::SegDash
-                            && ctx
-                                .next(j)
-                                .is_some_and(|n| ctx.num(n).is_some() && ctx.boundary_after(n)))
-            });
-        if slot && !claimed_before_slot
-            || (ctx.toks[i].depth == 0 && before_meta && i > 0 && !marked_before)
+        if in_slot(prev) && !claimed_before_slot(prev) && (half || before_meta(i))
+            || (half && ctx.toks[i].depth == 0 && before_meta(i) && i > 0 && !marked_before)
         {
             return true;
         }

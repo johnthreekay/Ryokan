@@ -671,4 +671,43 @@ mod tests {
             Some(5)
         );
     }
+
+    /// A recap numbered `24.9` (Tensei Shitara Slime Datta Ken, every
+    /// group's name for it) is no episode, as `24.5` is not. Read as 24 it
+    /// replaced the season's real finale on disk.
+    #[test]
+    fn a_fraction_in_an_episode_slot_is_no_episode() {
+        let span = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+        assert_eq!(
+            span("[SubsPlease] Tensei Shitara Slime Datta Ken - 24.5 (1080p) [68981671].mkv"),
+            None
+        );
+        for name in [
+            "[SubsPlease] Tensei Shitara Slime Datta Ken - 24.9 (1080p) [68981671].mkv",
+            "[SSA] Tensei shitara Slime Datta Ken - 24.9 [1080p].mkv",
+            "[LoliHouse] Tensei Shitara Slime Datta Ken - 24.9 [WebRip 1080p HEVC-10bit AAC SRTx3].mkv",
+            "[Murraya-Subs] Tensei Shitara Slime Datta Ken - 24.9v2 [1080p].mkv",
+            "[Group] Show - 13.25 (1080p).mkv",
+            "[DeadFish] Shingeki no Kyojin - 13.5v2 [720p][AAC].mp4",
+        ] {
+            assert_eq!(span(name), None, "{name}");
+        }
+        // EMBER's tag form: the title reader claims episode 24 for it, so
+        // the automatic search and the upgrade sweep take it for E24.
+        let ember = "[EMBER] Tensei shitara Slime Datta Ken S01E24.9 [1080p] [HEVC WEBRip] (That Time I Got Reincarnated as a Slime)";
+        let claimed: Vec<i32> = super::super::parse(ember)
+            .release_episodes()
+            .into_iter()
+            .collect();
+        assert!(claimed.is_empty(), "{ember} claims {claimed:?}");
+        // Not a fraction: a clock time after a tag, a dotted run, `.0`.
+        for (name, ep) in [
+            ("Series.S01E04.2-45.PM.[HDTV-720p].mkv", 4),
+            ("Series.S02E03.0.21.2160p.WEB-DL.mkv", 3),
+            ("[Group] Show - 05.mkv", 5),
+            ("[Group] Show - 05 (1080p).mkv", 5),
+        ] {
+            assert_eq!(span(name), Some(ep), "{name}");
+        }
+    }
 }

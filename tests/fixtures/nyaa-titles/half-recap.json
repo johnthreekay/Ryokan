@@ -287,6 +287,49 @@
       },
       "verified": "hand",
       "note": "a bare decimal .5 before metadata is a half episode too"
+    },
+    {
+      "title": "[SubsPlease] Tensei Shitara Slime Datta Ken - 24.9 (1080p) [68981671].mkv",
+      "url": "https://nyaa.si/view/1323495",
+      "category": "1_2",
+      "expect": {
+        "group": "SubsPlease",
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a recap between two seasons numbered 24.9: any fraction in an episode's slot is no episode, not only .5"
+    },
+    {
+      "title": "[EMBER] Tensei shitara Slime Datta Ken S01E24.9 [1080p] [HEVC WEBRip] (That Time I Got Reincarnated as a Slime)",
+      "url": "https://nyaa.si/view/1323545",
+      "category": "1_2",
+      "expect": {
+        "group": "EMBER",
+        "seasons": [
+          1
+        ],
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a recap between two seasons numbered 24.9: any fraction in an episode's slot is no episode, not only .5; in a tag too"
+    },
+    {
+      "title": "[Murraya-Subs] Tensei Shitara Slime Datta Ken - 24.9v2 [1080p] [ซับไทย]",
+      "url": "https://nyaa.si/view/1323674",
+      "category": "1_3",
+      "expect": {
+        "group": "Murraya-Subs",
+        "half_episode": true,
+        "version": 2,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a recap between two seasons numbered 24.9: any fraction in an episode's slot is no episode, not only .5; a glued version splits the fraction off"
     }
   ]
 }
