@@ -22,6 +22,7 @@ mod lone_video;
 mod media_server_files;
 mod own_season;
 mod run_once;
+mod sabnzbd_failures;
 mod seed_rules;
 mod tvdb_tags;
 mod walk_video_files;

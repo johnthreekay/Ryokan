@@ -1561,6 +1561,13 @@ async fn download_progress_within(
                 }
                 None => failed_clients.is_empty(),
             };
+            // Under a new id, the next poll finds it by that.
+            if listing_came_back
+                && crate::services::post_processing::retried::follow(&state.db, grab, &all_torrents)
+                    .await
+            {
+                continue;
+            }
             // Only a still-pending grab: post-processing may have imported
             // it since this poll read it, and `removed` over `imported`
             // would take the episode's tags.
@@ -1596,6 +1603,9 @@ async fn download_progress_within(
             continue;
         };
 
+        // An import pass busy with a long copy may not see the job before
+        // it is retried.
+        crate::services::post_processing::retried::remember(&state.db, grab, t).await;
         for ep in ep_nums {
             results.push(EpisodeProgress {
                 episode: ep,

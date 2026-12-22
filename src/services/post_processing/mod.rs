@@ -19,6 +19,7 @@ pub mod client_cleanup;
 mod client_paths;
 pub mod extras;
 mod hashless;
+pub(crate) mod retried;
 mod seed_rules;
 pub(crate) mod single_entry;
 mod state;
@@ -4519,6 +4520,14 @@ async fn import_pending(
             hit.as_ref().map(|(_, _, t)| t);
 
         let Some(torrent) = matched else {
+            // Under a new id, the next pass finds it by that.
+            let listed = candidate_ids
+                .iter()
+                .filter_map(|cid| by_hash_per_client.get(cid))
+                .flat_map(|items| items.values());
+            if retried::follow(&state.db, grab, listed).await {
+                continue;
+            }
             // Not in the client's list: a grab over a minute old was
             // removed there. The minute counts up to when the list was
             // taken, not now: a slow pass would otherwise mark a fresh
@@ -4557,6 +4566,8 @@ async fn import_pending(
             }
             continue;
         };
+
+        retried::remember(&state.db, grab, torrent).await;
 
         if torrent.state_kind.is_errored() {
             // The client's own failure report: the grab fails with a

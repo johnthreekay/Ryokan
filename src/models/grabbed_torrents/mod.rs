@@ -1170,6 +1170,75 @@ pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
     .is_some()
 }
 
+/// Whether any grab has `hash`, ended ones included. A failed read says
+/// yes: whoever asks is about to take the download for its own.
+pub async fn was_ever_grabbed(db: &SqlitePool, hash: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS (SELECT 1 FROM grabbed_torrents WHERE hash = ? COLLATE NOCASE)",
+    )
+    .bind(hash)
+    .fetch_one(db)
+    .await
+    .map_or(true, |found| found != 0)
+}
+
+/// Keep the name the client lists a grab's download under.
+pub async fn set_client_name(db: &SqlitePool, id: i64, name: &str) -> Result<(), sqlx::Error> {
+    // Read first: the series page asks every few seconds, and an UPDATE
+    // takes the write lock even when it changes nothing.
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT client_name FROM grabbed_torrents WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?;
+    if kept.is_none_or(|kept| kept == name) {
+        return Ok(());
+    }
+    sqlx::query("UPDATE grabbed_torrents SET client_name = ? WHERE id = ?")
+        .bind(name)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The name [`set_client_name`] kept. `None` when there is none, or when a
+/// grab of another release had the same: an indexer that gives every file
+/// one name doesn't say which release it is.
+pub async fn client_name(db: &SqlitePool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT client_name FROM grabbed_torrents AS g \
+         WHERE id = ? AND client_name != '' \
+           AND NOT EXISTS (SELECT 1 FROM grabbed_torrents AS other \
+                           WHERE other.client_name = g.client_name \
+                             AND other.torrent_name != g.torrent_name)",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Move a pending grab to the id its download runs under now
+/// (`post_processing::retried`). `false`, with nothing changed, when the
+/// grab ended or moved since it was read, or a grab has the new id.
+pub async fn follow_to_new_id(
+    db: &SqlitePool,
+    grab: &GrabbedTorrent,
+    new_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let moved = sqlx::query(
+        "UPDATE grabbed_torrents SET hash = ?1 \
+         WHERE id = ?2 AND state = 'pending' AND hash = ?3 \
+           AND NOT EXISTS (SELECT 1 FROM grabbed_torrents WHERE hash = ?1 COLLATE NOCASE)",
+    )
+    .bind(new_id)
+    .bind(grab.id)
+    .bind(&grab.hash)
+    .execute(db)
+    .await?;
+    Ok(moved.rows_affected() > 0)
+}
+
 /// Whether a hash is a live grab's, seen from a moment in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashGrabbed {

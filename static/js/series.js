@@ -325,6 +325,7 @@ function setStatusCell(cell, state) {
 function clientStateLabel(item) {
     const kind = item.state_kind || '';
     if (kind === 'errored') return { key: 'error', text: 'Error' };
+    if (kind === 'warning') return { key: 'warning', text: 'Warning' };
     if (kind === 'paused' || kind === 'paused-complete' || item.seeding_done) return { key: 'paused', text: 'Paused' };
     if (kind.startsWith('seeding') || kind === 'checking-seed') return { key: 'seeding', text: 'Seeding' };
     if (kind === 'downloading-stalled') return { key: 'stalled', text: 'Stalled' };
@@ -645,8 +646,11 @@ function pollDownloadProgress() {
                         qualityCell.dataset.originalHtml = qualityCell.innerHTML;
                     }
                     const kind = item.state_kind || '';
-                    const isComplete = kind.startsWith('seeding') || kind === 'paused-complete'
-                        || kind === 'checking-seed' || item.progress >= 1.0;
+                    // SABnzbd reports a job it had no room to unpack at
+                    // 100%: downloaded, and not on its way in.
+                    const warned = kind === 'warning';
+                    const isComplete = !warned && (kind.startsWith('seeding') || kind === 'paused-complete'
+                        || kind === 'checking-seed' || item.progress >= 1.0);
                     if (isComplete) {
                         if (window.POST_PROCESSING_ENABLED) {
                             // Finished, not yet imported: a full bar
@@ -663,8 +667,8 @@ function pollDownloadProgress() {
                         const pct = (item.progress * 100).toFixed(1);
                         // A paused download says so on its bar.
                         const paused = kind === 'paused';
-                        const text = paused ? 'Paused at ' + pct + '%' : pct + '%';
-                        setQualityHtml(qualityCell, `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`);
+                        const text = warned ? 'Warning' : paused ? 'Paused at ' + pct + '%' : pct + '%';
+                        setQualityHtml(qualityCell, `<div class="dl-progress-wrap${paused || warned ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`);
                     }
                 } else if (showingProgress) {
                     // The download left the answer: fetch fresh state.

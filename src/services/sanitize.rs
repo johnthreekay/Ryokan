@@ -137,6 +137,12 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
             + redact_url_column(&pool, "rss_seen", "link", false, redact_url).await?
             + redact_item_keys(&pool).await?;
 
+    // SABnzbd can name a job after its link, key included.
+    sqlx::query("UPDATE grabbed_torrents SET client_name = ''")
+        .execute(&pool)
+        .await
+        .map_err(|e| format!("scrub grabbed_torrents: {e}"))?;
+
     // Addresses the admin typed can hold a credential too (an indexer URL
     // with `?apikey=` pasted in, `http://user:password@host`). An indexer URL
     // gets the scheme-and-host cut. A client or Jellyfin address keeps its
@@ -960,8 +966,9 @@ mod tests {
             &[1],
         )
         .await;
-        sqlx::query("UPDATE grabbed_torrents SET source_url = ? WHERE id = ?")
+        sqlx::query("UPDATE grabbed_torrents SET source_url = ?, client_name = ? WHERE id = ?")
             .bind("http://prowlarr:9696/1/download?apikey=indexer-key-123&link=abc&file=x.torrent")
+            .bind("download?apikey=indexer-key-123&link=abc")
             .bind(gid)
             .execute(&pool)
             .await
@@ -1147,6 +1154,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(source_url, "http://prowlarr:9696/[redacted]");
+        let client_name: String = sqlx::query_scalar("SELECT client_name FROM grabbed_torrents")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(client_name, "");
         let feed_url: String = sqlx::query_scalar("SELECT url FROM direct_rss_feeds")
             .fetch_one(&pool)
             .await

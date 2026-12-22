@@ -726,6 +726,59 @@ async fn a_grab_imported_while_the_poll_listed_stays_imported() {
     );
 }
 
+/// SABnzbd's Retry runs a job again under a new id. The episode's
+/// download is that job now, not one the user removed.
+#[tokio::test]
+async fn the_poll_follows_a_job_that_was_retried_under_a_new_id() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9025, "Lifecycle Show").await;
+    let grab = in_flight(&db, series_id, &[1], UPGRADE, "nzo-first").await;
+    let client = Arc::new(Recorder {
+        items: vec![item("nzo-retried", UPGRADE)],
+        deleted: Mutex::new(Vec::new()),
+        usenet: true,
+        on_list: None,
+    });
+    let state = build_test_app_state(db.clone(), Some(client));
+
+    poll(&state, 9025).await;
+
+    assert_eq!(grab_state(&db, grab).await, "pending");
+    let shown = poll(&state, 9025).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].episode, 1);
+    assert_eq!(tag(&db, series_id, 1).await.unwrap().0, "grabbed");
+}
+
+/// The indexer named the NZB otherwise than its title. The poll keeps the
+/// job's name from before the Retry and knows it by that after.
+#[tokio::test]
+async fn the_poll_knows_a_retried_job_by_the_name_the_client_gave_it() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9026, "Lifecycle Show").await;
+    let grab = in_flight(&db, series_id, &[1], UPGRADE, "nzo-first").await;
+    let named = "lifecycle.show.e01.repost";
+    let listing = |id: &str| {
+        Arc::new(Recorder {
+            items: vec![item(id, named)],
+            deleted: Mutex::new(Vec::new()),
+            usenet: true,
+            on_list: None,
+        })
+    };
+
+    poll(
+        &build_test_app_state(db.clone(), Some(listing("nzo-first"))),
+        9026,
+    )
+    .await;
+    let retried = build_test_app_state(db.clone(), Some(listing("nzo-retried")));
+    poll(&retried, 9026).await;
+
+    assert_eq!(grab_state(&db, grab).await, "pending");
+    assert_eq!(poll(&retried, 9026).await.len(), 1);
+}
+
 // ─── Deleting an episode's file ─────────────────────────────────────
 
 /// A library with one series and episode 5 on disk, and a folder that

@@ -399,9 +399,10 @@ pub enum DownloadItemState {
     /// A problem the client may recover from, with the item not moving:
     /// qBittorrent's `error` (a full disk) and `missingFiles` (an
     /// unmounted download path), a Transmission local error, Deluge's
-    /// `Error`, an rTorrent item stopped with a message. Sonarr's
-    /// `Warning`. Post-processing waits on it, so a dropped mount never
-    /// becomes a blocklisted grab whose data is deleted.
+    /// `Error`, an rTorrent item stopped with a message, a SABnzbd job
+    /// that found no room to unpack or move. Sonarr's `Warning`.
+    /// Post-processing waits on it, so a dropped mount never becomes a
+    /// blocklisted grab whose data is deleted.
     Warning,
     /// The client's own failed-download verdict (only SABnzbd `Failed`):
     /// the grab fails, the release is blocklisted, the item is removed
@@ -1039,6 +1040,7 @@ mod tests {
             CheckingSeed,
             Paused,
             PausedComplete,
+            Warning,
         ] {
             assert!(!v.is_errored(), "{v:?} should not be errored");
         }

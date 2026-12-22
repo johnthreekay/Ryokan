@@ -614,3 +614,113 @@ async fn list_scoped_pages_the_category_and_keeps_fresh_uncategorized_jobs() {
     let unique: std::collections::HashSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), ids.len(), "no job listed twice");
 }
+
+/// The state `list_scoped` gives each of these history slots, in order.
+async fn history_states(mut slots: serde_json::Value) -> Vec<DownloadItemState> {
+    for (n, slot) in slots.as_array_mut().unwrap().iter_mut().enumerate() {
+        slot["nzo_id"] = format!("job-{n}").into();
+    }
+    let (server, client) = new_fixture().await;
+    mount_empty_queue(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "history"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"history": {"slots": slots}})),
+        )
+        .mount(&server)
+        .await;
+    client
+        .list_scoped()
+        .await
+        .expect("list_scoped")
+        .into_iter()
+        .map(|item| item.state_kind)
+        .collect()
+}
+
+/// A failed job as SABnzbd 5.2.0 lists it.
+fn failed_slot(fail_message: &str, stage_log: serde_json::Value) -> serde_json::Value {
+    let name = "[ASW] Tsuihou sareta Tensei Juukishi wa Game Chishiki de Musou suru - 18 [1080p HEVC x265 10Bit][AAC]";
+    serde_json::json!({
+        "name": name,
+        "category": "ryokan-test",
+        "status": "Failed",
+        "report": "",
+        "fail_message": fail_message,
+        "stage_log": stage_log,
+        "path": format!("/downloads/incomplete/{name}"),
+        "storage": format!("/downloads/complete/ryokan-test/_FAILED_{name}"),
+        "bytes": 918_552_576,
+        "url": "http://prowlarr:9696/1/download?apikey=k&link=x",
+    })
+}
+
+/// SABnzbd had no room to unpack, or could not get at the completed
+/// folder. The download is whole in its incomplete folder and Retry
+/// finishes it, so it must not read as a failed one: `Errored` blocklists
+/// the release and deletes that data.
+#[tokio::test]
+async fn list_scoped_a_full_disk_is_a_warning_not_a_failed_download() {
+    // SABnzbd's own wordings (`newsunpack.py`, `par2repair.py`,
+    // `postproc.py`), and what the system says in the ones that quote it.
+    let messages = [
+        "Unpacking failed, write error or disk is full?",
+        "Unpacking failed, write error or disk is full? in the file 18.mkv",
+        "Unpacking failed, disk full",
+        "Repairing failed, Disk full",
+        "Unpacking failed, [Errno 28] No space left on device",
+        "Unpacking failed, [WinError 112] There is not enough space on the disk",
+        // The job's own folder could not be made in the completed one.
+        "Post-processing was aborted",
+        "Failed to move files",
+    ];
+    let slots: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| failed_slot(m, serde_json::json!([])))
+        .collect();
+    for (state, message) in history_states(slots.into()).await.iter().zip(messages) {
+        assert_eq!(*state, DownloadItemState::Warning, "{message}");
+    }
+}
+
+/// A post that is a plain `.mkv` has nothing to unpack. When SABnzbd can't
+/// move it to the completed folder it fails the job with no message; only
+/// the stage log says why, in SABnzbd's own language.
+#[tokio::test]
+async fn list_scoped_a_failed_move_to_the_completed_folder_is_a_warning() {
+    let slot = |action: &str| {
+        let from = "/downloads/incomplete/[ASW] Tsuihou sareta Tensei Juukishi wa Game Chishiki de Musou suru - 18 [1080p HEVC x265 10Bit][AAC]/18.mkv";
+        let to = "/downloads/complete/ryokan-test/_UNPACK_18/18.mkv";
+        failed_slot(
+            "",
+            serde_json::json!([
+                {"name": "Download", "actions": ["Downloaded in 8 seconds at an average of 105 MB/s"]},
+                {"name": "Unpack", "actions": [action.replace("{from}", from).replace("{to}", to)]},
+            ]),
+        )
+    };
+    let states = history_states(serde_json::json!([
+        slot("Failed moving {from} to {to}"),
+        slot("Verschieben von {from} nach {to} fehlgeschlagen"),
+    ]))
+    .await;
+    assert_eq!(states, [DownloadItemState::Warning; 2]);
+}
+
+/// Everything else SABnzbd fails is still the release's failure, one with
+/// no message and no failed move included.
+#[tokio::test]
+async fn list_scoped_a_bad_release_is_still_errored() {
+    let states = history_states(serde_json::json!([
+        failed_slot("Download failed - Not on your server(s) - https://sabnzbd.org/not-complete", serde_json::json!([])),
+        failed_slot("Repair failed, not enough repair blocks (12 short)", serde_json::json!([])),
+        failed_slot("Unpacking failed, archive requires a password", serde_json::json!([])),
+        failed_slot("Unpacking failed, CRC error", serde_json::json!([])),
+        failed_slot("", serde_json::json!([{"name": "Unpack", "actions": ["[18] Unpacked 1 files/folders in 2 seconds"]}])),
+        failed_slot("", serde_json::Value::Null),
+    ]))
+    .await;
+    assert_eq!(states, [DownloadItemState::Errored; 6]);
+}

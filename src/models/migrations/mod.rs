@@ -2389,6 +2389,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         sqlx::query(sql).execute(db).await.ok();
     }
 
+    // `client_name`: what the download client lists a usenet job as, to
+    // know it by when it runs again under a new id.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN client_name TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+
     // `completed_seen_at`: the first tick that saw the client report the
     // grab complete, so the stall timer measures the stuck time, not the
     // download. `import_stall_hours` is the limit; 0 turns it off.

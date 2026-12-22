@@ -29,6 +29,10 @@
 //!   selector, like the qBit category.
 //! - `storage` (the unpacked output path) exists only on history slots,
 //!   so `content_path` is empty while queued.
+//! - `Failed` covers more than bad releases (`HistorySlot::failure`). SAB
+//!   writes `fail_message` and `stage_log` in its own interface language.
+//! - Retry in SAB runs the job again under a new `nzo_id`
+//!   (`post_processing::retried`).
 
 use async_trait::async_trait;
 use reqwest::Client;
@@ -50,6 +54,22 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const HISTORY_PAGE: usize = 200;
 /// Pages read at most: 10,000 jobs of Ryokan's category.
 const HISTORY_MAX_PAGES: usize = 50;
+
+/// Failures that say nothing about the release, as a `fail_message` puts
+/// them, in lower case. The download is whole and Retry finishes it.
+const NOT_THE_RELEASE: [&str; 6] = [
+    // No room on the disk: SAB's two wordings, then the system's own,
+    // which SAB quotes in some messages.
+    "disk is full",
+    "disk full",
+    "no space left on device",
+    "not enough space on the disk",
+    // SAB could not make the job's folder in the completed one (no room,
+    // no permission), hit an error of its own, or was told to stop.
+    "post-processing was aborted",
+    // Its sorter could not move the finished files.
+    "failed to move files",
+];
 
 /// Add a scheme to a bare `host:port`: `http://` for local addresses,
 /// `https://` otherwise. reqwest would read `localhost:8085` as scheme
@@ -393,6 +413,11 @@ impl DownloadClient for SabClient {
             // parent complete dir. Narrow it to the job folder, or the
             // import walks and the delete removes other grabs' files.
             let canonical_job_path = canonical_job_path(&slot.storage, &slot.name);
+            let state_kind = if slot.status == "Failed" {
+                slot.failure()
+            } else {
+                Self::map_state(&slot.status, true)
+            };
 
             out.push(DownloadItem {
                 hash: slot.nzo_id,
@@ -405,7 +430,7 @@ impl DownloadClient for SabClient {
                 eta: 0,
                 save_path: canonical_job_path.clone(),
                 content_path: canonical_job_path,
-                state_kind: Self::map_state(&slot.status, true),
+                state_kind,
                 seeding_done: false,
             });
         }
@@ -1014,6 +1039,51 @@ struct HistorySlot {
     bytes: i64,
     #[serde(default)]
     url: String,
+    #[serde(default)]
+    fail_message: Option<String>,
+    /// The job's folder in SAB's incomplete dir.
+    #[serde(default)]
+    path: Option<String>,
+    /// `[{"name": "Unpack", "actions": ["..."]}]`, read loosely: a shape
+    /// this doesn't know must not fail the whole listing.
+    #[serde(default)]
+    stage_log: serde_json::Value,
+}
+
+impl HistorySlot {
+    /// What a `Failed` job's failure says. Only a verdict on the release
+    /// itself is `Errored`, which blocklists it and deletes its data.
+    fn failure(&self) -> DownloadItemState {
+        let message = self.fail_message.as_deref().unwrap_or_default().trim();
+        let lower = message.to_lowercase();
+        let not_the_release = NOT_THE_RELEASE.iter().any(|said| lower.contains(said));
+        if not_the_release || (message.is_empty() && self.move_failed()) {
+            DownloadItemState::Warning
+        } else {
+            DownloadItemState::Errored
+        }
+    }
+
+    /// SAB could not move the finished files to the completed folder (a
+    /// full disk, a share that went away). It gives no message;
+    /// the unpack stage logs `Failed moving <file> to <file>`, known here
+    /// by the job's own folder since the words are translated.
+    fn move_failed(&self) -> bool {
+        let Some(folder) = self.path.as_deref().filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let stages = self.stage_log.as_array().map(Vec::as_slice);
+        stages.unwrap_or_default().iter().any(|stage| {
+            let actions = stage["actions"].as_array().map(Vec::as_slice);
+            // SAB splits the log on `;`, which a file name can hold.
+            let log: Vec<&str> = actions
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| a.as_str())
+                .collect();
+            stage["name"] == "Unpack" && log.join(";").contains(folder)
+        })
+    }
 }
 
 #[derive(Deserialize, Default)]
