@@ -540,3 +540,53 @@ async fn opening_the_picker_does_not_start_a_stopped_release() {
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
     assert!(!methods(&server).await.iter().any(|m| m == "d.start"));
 }
+
+/// The picker's add on a link that takes longer to answer than rtorrent
+/// takes to list a torrent. Started, the whole pack downloads for as long as
+/// the picker is open.
+#[tokio::test]
+async fn the_picker_loads_a_slow_links_torrent_stopped_with_every_file_skipped() {
+    let (server, client) = new_fixture().await;
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(
+        ResponseTemplate::new(200)
+            .set_body_bytes(file)
+            .set_delay(std::time::Duration::from_millis(2500)),
+    )
+    .await;
+    install_load(&server, "load.raw", vec![hash_row(&hash)]).await;
+    install_xmlrpc(&server, "load.start_verbose", int_response(0)).await;
+    let files: Vec<String> = ["Pack/01.mkv", "Pack/02.mkv", "Pack/03.mkv"]
+        .iter()
+        .map(|name| {
+            format!(
+                "<array><data>\
+                    <value><string>{name}</string></value>\
+                    <value><i8>1000</i8></value>\
+                    <value><i8>1</i8></value>\
+                    <value><i8>0</i8></value>\
+                    <value><i8>10</i8></value>\
+                </data></array>"
+            )
+        })
+        .collect();
+    install_xmlrpc(&server, "f.multicall", array_response(&files)).await;
+    install_xmlrpc(&server, "f.priority.set", int_response(0)).await;
+    install_xmlrpc(&server, "d.update_priorities", int_response(0)).await;
+
+    let outcome = client
+        .add_torrent_paused(&format!("{}/dl?file=pack", link.uri()), &hash)
+        .await
+        .expect("add paused");
+    assert_eq!(outcome, AddOutcome::Added);
+
+    let methods = methods(&server).await;
+    assert_eq!(methods.iter().filter(|m| *m == "load.raw").count(), 1);
+    for started in ["load.raw_start", "load.start_verbose", "d.start"] {
+        assert!(!methods.iter().any(|m| m == started), "{methods:?}");
+    }
+    let skipped = calls(&server, "f.priority.set").await;
+    assert_eq!(skipped.len(), 3);
+    assert!(skipped.iter().all(|c| c.contains("<i8>0</i8>")));
+    assert_eq!(methods.last().unwrap(), "d.update_priorities");
+}

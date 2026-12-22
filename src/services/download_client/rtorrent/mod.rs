@@ -253,12 +253,7 @@ impl RtorrentClient {
     }
 
     /// `add_torrent`, with the hash the torrent has in rtorrent.
-    async fn add(
-        &self,
-        url: &str,
-        info_hash: &str,
-        purpose: Purpose,
-    ) -> Result<(AddOutcome, String), String> {
+    async fn add(&self, url: &str, info_hash: &str, purpose: Purpose) -> Result<Added, String> {
         super::check_release_url(url)?;
 
         // rtorrent accepts duplicate adds silently, so check first. This
@@ -284,15 +279,9 @@ impl RtorrentClient {
         };
         if let Some(held) = held {
             self.adopt(info_hash, &held, purpose).await?;
-            return Ok((AddOutcome::AlreadyPresent, info_hash.to_string()));
+            return Ok(Added::already_present(info_hash.to_string()));
         }
-        match self.load(url, info_hash).await? {
-            Loaded::Fresh { hash } => Ok((AddOutcome::Added, hash)),
-            Loaded::Held { hash, held } => {
-                self.adopt(&hash, &held, purpose).await?;
-                Ok((AddOutcome::AlreadyPresent, hash))
-            }
-        }
+        self.load(url, info_hash, purpose).await
     }
 
     /// Adopt an existing torrent: stamp the label so list_scoped sees it, as
@@ -319,7 +308,7 @@ impl RtorrentClient {
     }
 
     /// Load a release the pre-check did not find, and see it listed.
-    async fn load(&self, url: &str, info_hash: &str) -> Result<Loaded, String> {
+    async fn load(&self, url: &str, info_hash: &str, purpose: Purpose) -> Result<Added, String> {
         let url = url.trim();
         let is_magnet = url
             .get(..7)
@@ -338,8 +327,17 @@ impl RtorrentClient {
         if !hash.eq_ignore_ascii_case(info_hash)
             && let Some(held) = self.find(&hash).await?
         {
-            return Ok(Loaded::Held { hash, held });
+            self.adopt(&hash, &held, purpose).await?;
+            return Ok(Added::already_present(hash));
         }
+        // A magnet has to run to get its file list.
+        let start = purpose != Purpose::Preview;
+        let running = start || matches!(release, FetchedRelease::Magnet(_));
+        let (by_file, by_link) = if start {
+            ("load.raw_start", "load.start_verbose")
+        } else {
+            ("load.raw", "load.verbose")
+        };
         match release {
             FetchedRelease::Magnet(uri) => {
                 self.call_load("load.start_verbose", XmlValue::String(uri))
@@ -347,10 +345,7 @@ impl RtorrentClient {
                 self.expect_listed(&hash, LISTED_WAIT).await?;
             }
             FetchedRelease::Torrent { bytes, .. } => {
-                match self
-                    .call_load("load.raw_start", XmlValue::Base64(bytes))
-                    .await
-                {
+                match self.call_load(by_file, XmlValue::Base64(bytes)).await {
                     Ok(()) => self.expect_listed(&hash, LISTED_WAIT).await?,
                     // rtorrent and the web server before it cap a request's
                     // size (512 KB by default on 0.9), which a big pack's
@@ -362,7 +357,7 @@ impl RtorrentClient {
                             error = %refused,
                             "the .torrent was refused; handing over its link"
                         );
-                        self.call_load("load.start_verbose", XmlValue::String(url.to_string()))
+                        self.call_load(by_link, XmlValue::String(url.to_string()))
                             .await?;
                         self.expect_listed(&hash, LINK_WAIT).await.map_err(|e| {
                             // The list was just read, so rtorrent is up. A
@@ -377,7 +372,11 @@ impl RtorrentClient {
                 }
             }
         }
-        Ok(Loaded::Fresh { hash })
+        Ok(Added {
+            outcome: AddOutcome::Added,
+            hash,
+            running,
+        })
     }
 
     /// `load.*` takes (target, source, commands...). The commands run before
@@ -473,17 +472,23 @@ fn wanted_done(partially: Option<i64>, wanted: Option<i64>, completed: Option<i6
     partially.is_some_and(|v| v != 0) && wanted == Some(0) && completed.is_some_and(|v| v > 0)
 }
 
-/// What came of [`RtorrentClient::load`], with the torrent's own hash.
-enum Loaded {
-    Fresh {
-        hash: String,
-    },
-    /// Nothing was loaded: rtorrent has it, under another hash than the one
-    /// the caller knew.
-    Held {
-        hash: String,
-        held: Held,
-    },
+/// What came of an add.
+struct Added {
+    outcome: AddOutcome,
+    /// The torrent's own hash, which an indexer can have wrong or not have.
+    hash: String,
+    /// Whether the add started it.
+    running: bool,
+}
+
+impl Added {
+    fn already_present(hash: String) -> Self {
+        Self {
+            outcome: AddOutcome::AlreadyPresent,
+            hash,
+            running: false,
+        }
+    }
 }
 
 struct FileRow {
@@ -505,7 +510,7 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
-        Ok(self.add(url, info_hash, Purpose::Grab).await?.0)
+        Ok(self.add(url, info_hash, Purpose::Grab).await?.outcome)
     }
 
     /// The torrent's own hash when the caller knew none, or another.
@@ -514,22 +519,28 @@ impl DownloadClient for RtorrentClient {
         url: &str,
         info_hash: &str,
     ) -> Result<(AddOutcome, String), String> {
-        let (outcome, hash) = self.add(url, info_hash, Purpose::Grab).await?;
-        if hash.eq_ignore_ascii_case(info_hash) {
-            return Ok((outcome, info_hash.to_string()));
+        let added = self.add(url, info_hash, Purpose::Grab).await?;
+        if added.hash.eq_ignore_ascii_case(info_hash) {
+            return Ok((added.outcome, info_hash.to_string()));
         }
-        Ok((outcome, hash))
+        Ok((added.outcome, added.hash))
     }
 
-    /// Add for the interactive file picker. `d.pause` is soft (peers keep
-    /// talking and chunks can still arrive), so as in the other clients the
-    /// torrent is added running, every file set to priority 0 once metadata
-    /// arrives, and only then paused. Priority 0 is what stops the data.
+    /// Add for the interactive file picker: every file is set to priority 0,
+    /// so nothing downloads until the picker's Confirm.
+    ///
+    /// A `.torrent` is loaded stopped, and Confirm starts it. A magnet has to
+    /// run to get its file list, and `d.pause` is soft (peers keep talking and
+    /// chunks can still arrive), so it is added running, skipped once the list
+    /// is there and only then paused.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
-        super::check_release_url(url)?;
-        let (outcome, _) = self.add(url, info_hash, Purpose::Preview).await?;
+        let Added {
+            outcome,
+            hash,
+            running,
+        } = self.add(url, info_hash, Purpose::Preview).await?;
 
-        if info_hash.is_empty() {
+        if hash.is_empty() {
             // Nothing to address the torrent by; it may be left running.
             return Ok(outcome);
         }
@@ -540,38 +551,13 @@ impl DownloadClient for RtorrentClient {
             return Ok(outcome);
         }
 
-        // `load.start_verbose` returns before the torrent is registered, and
-        // commands before that answer "No such download" on some versions.
-        // Wait up to 2s for the hash to appear.
-        let hash_uc = info_hash.to_ascii_uppercase();
-        let start = Instant::now();
-        let mut delay = Duration::from_millis(100);
-        loop {
-            match self.hash_exists(&hash_uc).await {
-                Ok(true) => break,
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::debug!(
-                        target: "ryokan::download_client::rtorrent",
-                        error = %e,
-                        "hash_exists poll failed during paused-add settle"
-                    );
-                }
-            }
-            if start.elapsed() >= Duration::from_secs(2) {
-                return Ok(outcome);
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_millis(500));
-        }
-
         // Wait for metadata. The raw `f.multicall` lists the `<HASH>.meta`
         // placeholder until then, so an empty check is not enough: wait for
         // one non-`.meta` entry, which means the whole list is real.
         let metadata_start = Instant::now();
         let mut metadata_delay = Duration::from_millis(500);
         let file_count = loop {
-            match self.file_list(info_hash).await {
+            match self.file_list(&hash).await {
                 Ok(files) if files.iter().any(|f| !f.path.ends_with(".meta")) => {
                     break files.len();
                 }
@@ -587,7 +573,7 @@ impl DownloadClient for RtorrentClient {
             if metadata_start.elapsed() >= METADATA_WAIT_TIMEOUT {
                 // As in the other clients: pause and return. The picker
                 // shows an error, and the sweep handles the row on its TTL.
-                let _ = self.pause(info_hash).await;
+                let _ = self.pause(&hash).await;
                 return Ok(outcome);
             }
             tokio::time::sleep(metadata_delay).await;
@@ -596,6 +582,7 @@ impl DownloadClient for RtorrentClient {
 
         // Skip every file, then flush with `d.update_priorities` or the
         // writes don't take effect.
+        let hash_uc = hash.to_ascii_uppercase();
         for i in 0..file_count {
             self.call(
                 "f.priority.set",
@@ -609,7 +596,9 @@ impl DownloadClient for RtorrentClient {
         self.call("d.update_priorities", &[XmlValue::String(hash_uc)])
             .await?;
 
-        self.pause(info_hash).await?;
+        if running {
+            self.pause(&hash).await?;
+        }
         Ok(outcome)
     }
 
