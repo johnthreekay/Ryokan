@@ -898,6 +898,31 @@ impl SeriesMeta {
         .place(first, title)
     }
 
+    /// Whether `title` is a pack of this season and earlier ones. The import
+    /// would read the earlier files as this season's, find two for one
+    /// episode and refuse it ([`InPack`]).
+    fn joins_a_pack_late(&self, title: &release_title::ParsedTitle) -> bool {
+        let later_season = first_season_of_pack(title)
+            .is_some_and(|first| self.place_in_pack(first, title) == Some(InPack::Later));
+        later_season
+            || self
+                .series
+                .numbering()
+                .pack_spans_entries(title, &title.for_series(&self.anchors).episodes)
+                && !self.begins_a_two_part_pack(title)
+    }
+
+    /// Whether `title` is a pack of the row's season, which AniList has as
+    /// two entries, and the row the first
+    /// ([`identify::holds_the_target_and_the_next`]). Never without a cached
+    /// franchise.
+    fn begins_a_two_part_pack(&self, title: &release_title::ParsedTitle) -> bool {
+        self.franchise.as_ref().is_some_and(|franchise| {
+            let numbers = title.for_series(&self.anchors).episodes;
+            identify::holds_the_target_and_the_next(franchise, title, &numbers)
+        })
+    }
+
     /// More names the franchise's absolute-numbered releases carry
     /// (`franchise_names`).
     fn with_franchise_names(mut self, names: &[String]) -> Self {
@@ -3267,19 +3292,7 @@ impl<'a> Gates<'a> {
                 "Posted long before episode {episode} airs, so the number counts on from an earlier season"
             ));
         }
-        // A pack of this season and earlier ones. The import would read the
-        // earlier files as this season's, find two for one episode and
-        // refuse it (`InPack`).
-        let title = &found.parsed.title;
-        if meta.is_some_and(|m| {
-            let numbers = title.for_series(&m.anchors).episodes;
-            first_season_of_pack(title)
-                .is_some_and(|first| m.place_in_pack(first, title) == Some(InPack::Later))
-                || found.series.numbering().pack_spans_entries(title, &numbers)
-                    && !m.franchise.as_ref().is_some_and(|f| {
-                        identify::holds_the_target_and_the_next(f, title, &numbers)
-                    })
-        }) {
+        if meta.is_some_and(|m| m.joins_a_pack_late(&found.parsed.title)) {
             return Err("Holds earlier seasons too, which the import can't tell apart".to_string());
         }
         if let Err(refusal) =
@@ -4778,6 +4791,43 @@ impl SeriesMatch {
     }
 }
 
+/// Whether the library row `row` is entry `entry` of `franchise`.
+fn is_entry(row: &series::Series, franchise: &identify::Franchise, entry: i64) -> bool {
+    row.anilist_id == entry
+        || franchise
+            .entry(entry)
+            .and_then(|e| e.mal_id)
+            .is_some_and(|mal| row.anilist_id < 0 && row.mal_id == Some(mal))
+}
+
+/// The first part of a season in two entries, for a pack of both parts that
+/// the matcher gave the second. The season's name names both, so the row
+/// added first wins, and as the second part it can't take the pack
+/// (`Gates::judge`).
+///
+/// Only a row of the same franchise that the pack is known to begin with. One
+/// that is merely not refused can be another show the title fits: `Lupin the
+/// Third (Seasons 1-3)` and the 2012 series about Fujiko Mine.
+fn first_part_of_pack(
+    item: &RssItem,
+    all_meta: &[SeriesMeta],
+    winner: &MatchResult,
+) -> Option<MatchResult> {
+    let title = &winner.parsed.title;
+    all_meta
+        .iter()
+        .find(|m| m.series.id == winner.series.id)
+        .filter(|m| m.joins_a_pack_late(title))?;
+    best_series_match_among(item, all_meta, |m| {
+        m.begins_a_two_part_pack(title)
+            && m.franchise.as_ref().is_some_and(|f| {
+                f.entries()
+                    .iter()
+                    .any(|e| is_entry(&winner.series, f, e.id))
+            })
+    })
+}
+
 /// `best_series_match`, then `identify` on the winner. When another entry
 /// of the winner's franchise fits the release better, that entry takes it
 /// if it is a tracked series the release also matches and its own
@@ -4791,20 +4841,13 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
     let Some(winner) = best_series_match(item, all_meta) else {
         return SeriesMatch::None;
     };
+    let winner = first_part_of_pack(item, all_meta, &winner).unwrap_or(winner);
     let Some(franchise) = all_meta
         .iter()
         .find(|m| m.series.id == winner.series.id)
         .and_then(|m| m.franchise.as_ref())
     else {
         return SeriesMatch::Found(winner);
-    };
-    // Whether a library row is entry `entry` of `franchise`.
-    let is_entry = |row: &series::Series, franchise: &identify::Franchise, entry: i64| {
-        row.anilist_id == entry
-            || franchise
-                .entry(entry)
-                .and_then(|e| e.mal_id)
-                .is_some_and(|mal| row.anilist_id < 0 && row.mal_id == Some(mal))
     };
     // The other library row that is that entry, if any.
     let row_for = |franchise: &identify::Franchise, entry: i64| {

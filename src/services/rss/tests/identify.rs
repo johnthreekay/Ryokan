@@ -1537,6 +1537,114 @@ fn a_season_numbered_on_through_its_parts_reaches_the_later_one() {
     }
 }
 
+/// The pack of both parts is the first one's, also when the second is the
+/// older row, and nobody's while the first is not in the library.
+#[test]
+fn a_pack_of_both_parts_is_handed_to_the_first() {
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/franchises/mushoku-tensei.json"
+    ))
+    .unwrap();
+    let release = item("[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]");
+    // The rows in the order they were added, each with the episodes before it.
+    let cases: [(&[(i64, i32)], Option<i64>); 3] = [
+        (&[(146065, 23), (166873, 12)], Some(146065)),
+        (&[(166873, 12), (146065, 23)], Some(146065)),
+        (&[(166873, 12), (108465, 0), (127720, 11)], None),
+    ];
+    for (rows, want) in cases {
+        let library: Vec<SeriesMeta> = rows
+            .iter()
+            .zip(1..)
+            .map(|(&(anilist_id, before), id)| {
+                let node = graph.nodes.iter().find(|n| n.id == anilist_id).unwrap();
+                let mut row = series(
+                    id,
+                    anilist_id,
+                    &node.title_romaji,
+                    node.episodes.unwrap(),
+                    node.season_year.unwrap(),
+                );
+                row.title_english = node.title_english.clone();
+                row.alternate_titles = "Mushoku Tensei Season 2".to_string();
+                row.cumulative_prior_episodes = before;
+                meta(&row, &graph)
+            })
+            .collect();
+        // Matched, and not refused as a later part's (`Gates::judge`).
+        let taken = identified_series_match(&release, &library)
+            .found()
+            .filter(|m| {
+                let row = library.iter().find(|r| r.series.id == m.series.id);
+                !row.unwrap().joins_a_pack_late(&m.parsed.title)
+            })
+            .map(|m| m.series.anilist_id);
+        assert_eq!(taken, want, "{rows:?}");
+    }
+}
+
+/// The third series can't take the pack, and the 2012 one is refused by
+/// nothing. It is still not what the pack begins with.
+#[test]
+fn a_pack_a_later_season_cant_take_is_not_handed_to_another_show() {
+    let mut third = node(1426, "Lupin III: Part III", "TV", 50, 1984);
+    third.title_english = "Lupin the Third Part 3".to_string();
+    let mut fujiko = node(
+        13203,
+        "LUPIN the Third: Mine Fujiko to Iu Onna",
+        "TV",
+        13,
+        2012,
+    );
+    fujiko.title_english = "Lupin the Third: The Woman Called Fujiko Mine".to_string();
+    let edge = |from, to, relation: &str| GraphEdge {
+        from,
+        to,
+        relation: relation.to_string(),
+    };
+    let graph = FranchiseGraph {
+        nodes: vec![
+            node(1412, "Lupin III", "TV", 23, 1971),
+            node(1425, "Lupin III: Part II", "TV", 155, 1977),
+            third,
+            fujiko,
+        ],
+        edges: vec![
+            edge(1425, 1412, "PREQUEL"),
+            edge(1426, 1425, "PREQUEL"),
+            edge(13203, 1412, "ALTERNATIVE"),
+        ],
+        ..FranchiseGraph::default()
+    };
+    let library: Vec<SeriesMeta> = [(1, 1426, 178), (2, 13203, 0)]
+        .into_iter()
+        .map(|(id, anilist_id, before)| {
+            let node = graph.nodes.iter().find(|n| n.id == anilist_id).unwrap();
+            let mut row = series(
+                id,
+                anilist_id,
+                &node.title_romaji,
+                node.episodes.unwrap(),
+                node.season_year.unwrap(),
+            );
+            row.title_english = node.title_english.clone();
+            row.alternate_titles = "Lupin the Third".to_string();
+            row.cumulative_prior_episodes = before;
+            meta(&row, &graph)
+        })
+        .collect();
+    let release = item(
+        "[Judas] Lupin the Third (Seasons 1-3) [BD 1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+    );
+    let title = release_title::parse(&release.title);
+    let given = best_series_match_among(&release, &library, |m| m.joins_a_pack_late(&title))
+        .expect("the third series");
+    assert_eq!(given.series.anilist_id, 1426);
+    let not_refused = best_series_match_among(&release, &library, |m| !m.joins_a_pack_late(&title));
+    assert_eq!(not_refused.map(|m| m.series.anilist_id), Some(13203));
+    assert!(first_part_of_pack(&release, &library, &given).is_none());
+}
+
 /// `Show 2 - 05` is the sequel's, whatever AniList calls it, and never the
 /// first season's.
 #[test]

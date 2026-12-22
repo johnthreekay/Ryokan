@@ -4726,52 +4726,66 @@ async fn a_tagged_range_past_a_later_parts_end_is_not_sent_for_it() {
     }
 }
 
-/// AniList has Mushoku Tensei's second season as two entries of twelve. The
-/// pack of both is the first one's, though a pack of an earlier season and
-/// this one has the same numbers.
-#[tokio::test]
-async fn a_pack_of_a_season_in_two_entries_goes_to_the_first() {
-    const PACK: &str = "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]";
-    const FIRST: (i64, &str) = (146065, "Mushoku Tensei: Jobless Reincarnation Season 2");
-    const SECOND: (i64, &str) = (
-        166873,
-        "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
-    );
-    for (own, other, relation, offset, taken) in [
-        (FIRST, SECOND, "SEQUEL", 23, true),
-        (SECOND, FIRST, "PREQUEL", 12, false),
-    ] {
-        let rig = Rig::new().await;
-        let id = rig.series(own.0, own.1, 12, "FINISHED").await;
-        sqlx::query(
-            "UPDATE series SET format = 'TV', cumulative_prior_episodes = ?, \
-             cumulative_offset_known = 1, cumulative_offset_source = 'walk' WHERE id = ?",
-        )
-        .bind(offset)
-        .bind(id)
-        .execute(&rig.db)
+/// AniList has Mushoku Tensei's second season as two entries of twelve:
+/// each with its id, title and the episodes before it.
+const FIRST_PART: (i64, &str, i32) = (146065, "Mushoku Tensei: Jobless Reincarnation Season 2", 23);
+const SECOND_PART: (i64, &str, i32) = (
+    166873,
+    "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+    12,
+);
+const BOTH_PARTS: &str = "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]";
+
+/// Adds one of the two parts, the other its `relation`.
+async fn add_part(
+    rig: &Rig,
+    own: (i64, &str, i32),
+    other: (i64, &str, i32),
+    relation: &str,
+) -> i64 {
+    let id = rig.series(own.0, own.1, 12, "FINISHED").await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', cumulative_prior_episodes = ?, \
+         cumulative_offset_known = 1, cumulative_offset_source = 'walk' WHERE id = ?",
+    )
+    .bind(own.2)
+    .bind(id)
+    .execute(&rig.db)
+    .await
+    .unwrap();
+    cache_detail(
+        rig,
+        id,
+        own.0,
+        own.1,
+        "TV",
+        2023,
+        (other.0, other.1, "TV", 12, 2024, relation),
+    )
+    .await;
+    let mut detail = ryokan::models::metadata_cache::get_by_series_id(&rig.db, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .detail;
+    detail.episodes = Some(12);
+    ryokan::models::metadata_cache::upsert(&rig.db, id, own.0, None, &detail)
         .await
         .unwrap();
-        cache_detail(
-            &rig,
-            id,
-            own.0,
-            own.1,
-            "TV",
-            2023,
-            (other.0, other.1, "TV", 12, 2024, relation),
-        )
-        .await;
-        let mut detail = ryokan::models::metadata_cache::get_by_series_id(&rig.db, id)
-            .await
-            .unwrap()
-            .unwrap()
-            .detail;
-        detail.episodes = Some(12);
-        ryokan::models::metadata_cache::upsert(&rig.db, id, own.0, None, &detail)
-            .await
-            .unwrap();
-        rig.serve(&[item(PACK, &hash(0x77))]).await;
+    id
+}
+
+/// The pack of both parts is the first one's, though a pack of an earlier
+/// season and this one has the same numbers.
+#[tokio::test]
+async fn a_pack_of_a_season_in_two_entries_goes_to_the_first() {
+    for (own, other, relation, taken) in [
+        (FIRST_PART, SECOND_PART, "SEQUEL", true),
+        (SECOND_PART, FIRST_PART, "PREQUEL", false),
+    ] {
+        let rig = Rig::new().await;
+        add_part(&rig, own, other, relation).await;
+        rig.serve(&[item(BOTH_PARTS, &hash(0x77))]).await;
         rig.sync().await;
         let want: Vec<String> = taken.then(|| hash(0x77)).into_iter().collect();
         let decisions = rig.decisions().await;
@@ -4784,5 +4798,47 @@ async fn a_pack_of_a_season_in_two_entries_goes_to_the_first() {
             "{}\n{decisions:#?}",
             own.1
         );
+    }
+}
+
+/// With both parts in the library it is still the first's, whichever was
+/// added first, and only when the first wants it.
+#[tokio::test]
+async fn a_pack_of_both_parts_is_the_firsts_whichever_was_added_first() {
+    for second_added_first in [false, true] {
+        for unmonitored in [None, Some(SECOND_PART.0), Some(FIRST_PART.0)] {
+            let rig = Rig::new().await;
+            let second = async || add_part(&rig, SECOND_PART, FIRST_PART, "PREQUEL").await;
+            if second_added_first {
+                second().await;
+            }
+            let first = add_part(&rig, FIRST_PART, SECOND_PART, "SEQUEL").await;
+            if !second_added_first {
+                second().await;
+            }
+            sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE anilist_id = ?")
+                .bind(unmonitored)
+                .execute(&rig.db)
+                .await
+                .unwrap();
+            rig.serve(&[item(BOTH_PARTS, &hash(0x78))]).await;
+            rig.sync().await;
+
+            let taken_for: Vec<i64> = sqlx::query_scalar("SELECT series_id FROM grabbed_torrents")
+                .fetch_all(&rig.db)
+                .await
+                .unwrap();
+            let want = if unmonitored == Some(FIRST_PART.0) {
+                vec![]
+            } else {
+                vec![first]
+            };
+            let decisions = rig.decisions().await;
+            assert_eq!(
+                taken_for, want,
+                "second first: {second_added_first}, unmonitored: {unmonitored:?}\n{decisions:#?}"
+            );
+            assert_eq!(rig.client.added().len(), want.len());
+        }
     }
 }

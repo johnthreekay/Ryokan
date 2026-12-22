@@ -1459,6 +1459,76 @@ async fn a_push_of_a_pack_with_the_seasons_before_is_skipped() {
     assert_eq!(adds(&count), 1);
 }
 
+/// AniList has the season as two entries, and the pack names both alike. The
+/// first can take it, so it does not matter that the second is the older row.
+#[tokio::test]
+async fn a_push_of_both_parts_is_grabbed_for_the_first_part() {
+    use crate::services::anilist::RelatedEntry;
+    const PACK: &str = "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]";
+    const FIRST: (i64, &str, &str) = (
+        146065,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+    );
+    const SECOND: (i64, &str, &str) = (
+        166873,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+        "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+    );
+    let (state, second, count) = pushed_app(SECOND.1, SECOND.2, 12, "FINISHED").await;
+    let first = crate::test_support::seed_series(&state.db, FIRST.0, FIRST.1).await;
+    for (id, own, other, relation, before) in [
+        (second, SECOND, FIRST, "PREQUEL", 12),
+        (first, FIRST, SECOND, "SEQUEL", 23),
+    ] {
+        sqlx::query(
+            "UPDATE series SET anilist_id = ?, title_english = ?, format = 'TV', \
+             status = 'FINISHED', episodes = 12, monitor_mode = 'all', \
+             monitor_mode_manual_override = 1, cumulative_prior_episodes = ?, \
+             cumulative_offset_source = 'rule' WHERE id = ?",
+        )
+        .bind(own.0)
+        .bind(own.2)
+        .bind(before)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let detail = crate::services::anilist::AnimeDetail {
+            relations: vec![RelatedEntry {
+                id: other.0,
+                id_mal: None,
+                title_romaji: other.1.to_string(),
+                title_english: other.2.to_string(),
+                title_native: String::new(),
+                cover_url: String::new(),
+                format: "TV".to_string(),
+                status: "FINISHED".to_string(),
+                status_display: "Finished".to_string(),
+                episodes: Some(12),
+                relation_type: relation.to_string(),
+                season_year: Some(2023),
+                media_type: "ANIME".to_string(),
+            }],
+            ..crate::test_support::finished_detail(own.0, own.1, own.2, 12)
+        };
+        crate::models::metadata_cache::upsert(&state.db, id, own.0, None, &detail)
+            .await
+            .unwrap();
+    }
+
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(PACK, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+    let taken_for: Vec<i64> = sqlx::query_scalar("SELECT series_id FROM grabbed_torrents")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(taken_for, [first]);
+}
+
 // ── The blocklist by title, and two pushes at once ──
 
 /// A push with no hash and a link nothing answers at, so it goes on
