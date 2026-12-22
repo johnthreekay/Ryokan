@@ -1830,67 +1830,67 @@ pub(crate) async fn reclassify_on_disk_episode(
     )
     .await;
 
-    // UPDATE when a row exists, `record_grab` otherwise. One row per
-    // episode the file holds; a pinned sibling episode keeps its pin.
+    // One row per episode the file holds; a pinned sibling episode keeps its
+    // pin. While a download holds the episode's row, the file's verdict goes
+    // under it. A row that changed during the probe is not this file's.
     let file_size = tokio::fs::metadata(&file_path)
         .await
         .map(|m| m.len() as i64)
         .unwrap_or(0);
-    let imported_basename = file_path
+    let library_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(&classify_title)
-        .to_string();
+        .unwrap_or(&classify_title);
+    let internal = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     for ep in file.episodes() {
-        if ep != episode_number && existing_tags.get(&ep).is_some_and(|t| t.manual_override) {
+        let listed = existing_tags.get(&ep);
+        if ep != episode_number && listed.is_some_and(|t| t.manual_override) {
             continue;
         }
-        let row_exists = existing_tags.contains_key(&ep);
-        if row_exists {
-            episode_tags::update_classification(&state.db, series_id, ep, &result)
-                .await
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            if result.needs_review {
-                let verdict = result.label();
-                crate::services::notifications::emit_classifier_needs_review(
-                    state,
+        let written = match listed {
+            Some(row) => {
+                episode_tags::classify_file_under_download(
+                    &state.db,
                     series_id,
                     ep,
-                    result.confidence,
-                    &verdict,
+                    &result,
+                    &classify_title,
                 )
-                .await;
+                .await
+                .map_err(internal)?
+                    || episode_tags::update_classification(&state.db, series_id, ep, &result, row)
+                        .await
+                        .map_err(internal)?
             }
-        } else {
-            episode_tags::record_grab(
+            None => episode_tags::record_file_on_disk(
                 &state.db,
                 series_id,
                 ep,
                 &result,
                 &classify_title,
-                "",
+                library_name,
                 file_size,
                 is_batch,
             )
             .await
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            episode_tags::stamp_classification_attempted(&state.db, series_id, ep)
-                .await
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            // `record_grab` writes `grabbed`, but the file is on disk:
-            // mark it completed, as the scan does.
-            episode_tags::mark_completed(&state.db, series_id, &[ep])
-                .await
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            episode_tags::mark_grab_history_completed(
-                &state.db,
+            .map_err(internal)?,
+        };
+        if !written && ep == episode_number {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "The episode changed while its file was being read. Try again.".to_string(),
+            ));
+        }
+        if written && listed.is_some() && result.needs_review {
+            let verdict = result.label();
+            crate::services::notifications::emit_classifier_needs_review(
+                state,
                 series_id,
                 ep,
-                &imported_basename,
-                file_size,
+                result.confidence,
+                &verdict,
             )
-            .await
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .await;
         }
     }
 
@@ -1924,7 +1924,7 @@ pub(crate) async fn reclassify_on_disk_episode(
     responses(
         (status = 200, description = "Classification applied", body = serde_json::Value),
         (status = 404, description = "Series or on-disk file not found"),
-        (status = 409, description = "Episode is pinned via manual_override"),
+        (status = 409, description = "Episode is pinned via manual_override, or it changed while its file was being read"),
         (status = 500, description = "Database or classifier error"),
     ),
 )]

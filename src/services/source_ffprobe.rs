@@ -215,6 +215,15 @@ pub fn parallelism() -> usize {
 /// Fixed size, never closed.
 static FFPROBE_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(parallelism()));
 
+/// Every permit: no probe starts until it is dropped.
+#[cfg(test)]
+pub(crate) async fn hold_every_probe() -> tokio::sync::SemaphorePermit<'static> {
+    FFPROBE_PERMITS
+        .acquire_many(parallelism() as u32)
+        .await
+        .expect("never closed")
+}
+
 /// The stream fields [`scan_ffprobe_json_with_facts`] reads and the length
 /// [`ProbeJson::seconds`] does, and no others. The keys match full
 /// `-show_streams` output, so older cached rows still scan the same.

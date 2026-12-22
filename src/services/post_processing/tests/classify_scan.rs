@@ -127,6 +127,71 @@ impl Library {
     async fn scan(&self) {
         post_processing::scan_series_for_unclassified(&self.state, self.series_id).await;
     }
+
+    /// A scan during which `meanwhile` happens: after it has listed its
+    /// files and before it has read any, as while a slow disk is probed.
+    async fn scan_during(&self, meanwhile: impl Future<Output = ()>) -> usize {
+        let probes = crate::services::source_ffprobe::hold_every_probe().await;
+        let import = post_processing::POST_PROC_LOCK.lock().await;
+        let (state, series_id) = (self.state.clone(), self.series_id);
+        let scan = tokio::spawn(async move {
+            post_processing::scan_series_for_unclassified(&state, series_id)
+                .await
+                .files_classified
+        });
+        // The scan takes its place in line for the lock. The lock goes
+        // round in order, so holding it again means the listing is over.
+        tokio::task::yield_now().await;
+        drop(import);
+        drop(post_processing::POST_PROC_LOCK.lock().await);
+        assert!(!scan.is_finished(), "the scan did not wait for its probes");
+        meanwhile.await;
+        drop(probes);
+        scan.await.unwrap()
+    }
+
+    /// Back to unclassified, as a changed group table leaves a row.
+    async fn unclassify(&self, episode: i32) {
+        sqlx::query(
+            "UPDATE episode_quality_tags SET source = '', resolution = '', quality_tag = '',
+                 classification_attempted_at = NULL
+             WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(self.series_id)
+        .bind(episode)
+        .execute(&self.db)
+        .await
+        .unwrap();
+    }
+
+    /// The grab-time rows of a release, and its grab under way.
+    async fn downloading(&self, episode: i32, release: &str) -> i64 {
+        let class = source::classify_release_sync(release, None);
+        let grab = grabbed_torrents::record_grab(
+            &self.db,
+            &format!("down{episode:02}{}", release.len()),
+            release,
+            self.series_id,
+            &[episode],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        episode_tags::record_grab(
+            &self.db,
+            self.series_id,
+            episode,
+            &class,
+            release,
+            "",
+            9,
+            false,
+        )
+        .await
+        .unwrap();
+        grab
+    }
 }
 
 const BD_10: &str = "[BH25bd] Show Title - 10 (BD 1080p FLAC) [EEEE0001].mkv";
@@ -630,7 +695,147 @@ async fn a_needs_review_event_carries_the_confidence_as_a_percent() {
         "one each, scan and Reclassify"
     );
 }
+
+// ── What happens while the scan reads its files ──────────────────────
+
 const WEB_480: &str = "[BH25] Show Title - 10 (WEB 480p) [AAAA0480].mkv";
+const WEB_720: &str = "[BH25] Show Title - 10 (WEB 720p) [AAAA0720].mkv";
+
+fn tag_of(state: &str, resolution: &str, release: &str) -> Option<Tag> {
+    let own = str::to_string;
+    Some((own(state), own("Web"), own(resolution), own(release)))
+}
+
+/// An upgrade is grabbed while the old file is read. The row is the
+/// download's by then, and the import names the new file by it.
+#[tokio::test]
+async fn a_grab_during_the_scan_keeps_its_own_quality() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put("Season 01/Show Title - S01E10.mkv", 10);
+    lib.imported(10, WEB_480, "Show Title - S01E10.mkv", 10)
+        .await;
+    lib.unclassify(10).await;
+
+    let classified = lib
+        .scan_during(async {
+            lib.downloading(10, WEB_720).await;
+        })
+        .await;
+
+    assert_eq!(lib.tag(10).await, tag_of("grabbed", "720p", WEB_720));
+    assert_eq!(classified, 0);
+
+    // Nor does a later scan read the old file onto it.
+    sqlx::query("UPDATE episode_quality_tags SET source = 'Unknown', resolution = '720p'")
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    lib.scan().await;
+    assert_eq!(lib.tag(10).await.unwrap().1, "Unknown");
+}
+
+/// The upgrade is imported before the old file is read. The row says what
+/// is on disk now.
+#[tokio::test]
+async fn an_import_during_the_scan_keeps_its_own_quality() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // Under a name of its own, and under the old file's.
+    for new_name in ["Show Title - S01E10 [720p].mkv", "Show Title - S01E10.mkv"] {
+        let lib = Library::new().await;
+        let old = lib.put("Season 01/Show Title - S01E10.mkv", 10);
+        lib.imported(10, WEB_480, "Show Title - S01E10.mkv", 10)
+            .await;
+        lib.unclassify(10).await;
+
+        lib.scan_during(async {
+            let grab = lib.downloading(10, WEB_720).await;
+            std::fs::remove_file(&old).unwrap();
+            lib.put(&format!("Season 01/{new_name}"), 20);
+            grabbed_torrents::mark_imported(&lib.db, grab)
+                .await
+                .unwrap();
+            let class = source::classify_release_sync(WEB_720, None);
+            episode_tags::record_landed(&lib.db, lib.series_id, 10, &class, WEB_720, "")
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            lib.tag(10).await,
+            tag_of("completed", "720p", WEB_720),
+            "{new_name}"
+        );
+    }
+}
+
+/// A file with no row yet: the grab that came first keeps the row, and no
+/// second history entry is made up.
+#[tokio::test]
+async fn a_grab_during_the_scan_of_an_unlisted_file_keeps_the_row() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put(WEB_480, 10);
+
+    lib.scan_during(async {
+        lib.downloading(10, WEB_720).await;
+    })
+    .await;
+
+    assert_eq!(lib.tag(10).await, tag_of("grabbed", "720p", WEB_720));
+    assert_eq!(
+        lib.history(10).await,
+        vec![("grabbed".to_string(), WEB_720.to_string())]
+    );
+}
+
+/// The file was swapped by hand while it was read: the verdict is about
+/// bytes that are gone, so the next scan reads the new ones.
+#[tokio::test]
+async fn a_file_swapped_during_the_scan_is_read_again() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put(WEB_480, 10);
+
+    let classified = lib
+        .scan_during(async {
+            lib.put(WEB_480, 30);
+        })
+        .await;
+    assert_eq!((lib.tag(10).await, classified), (None, 0));
+
+    lib.scan().await;
+    assert_eq!(lib.tag(10).await, tag_of("completed", "480p", WEB_480));
+    assert_eq!(
+        lib.history(10).await,
+        vec![("completed".to_string(), WEB_480.to_string())]
+    );
+}
+
+/// Reclassify while an upgrade downloads: the verdict is about the file,
+/// so the download's row keeps its quality and the file's comes back with
+/// it when the download fails.
+#[tokio::test]
+async fn reclassify_during_a_download_is_about_the_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put("Season 01/Show Title - S01E10.mkv", 10);
+    lib.imported(10, WEB_480, "Show Title - S01E10.mkv", 10)
+        .await;
+    lib.unclassify(10).await;
+    lib.downloading(10, WEB_720).await;
+
+    crate::handlers::library::crud::reclassify_on_disk_episode(&lib.state, lib.series_id, 10)
+        .await
+        .expect("reclassified");
+    assert_eq!(lib.tag(10).await, tag_of("grabbed", "720p", WEB_720));
+
+    episode_tags::mark_grab_failed_for_release(&lib.db, lib.series_id, WEB_720)
+        .await
+        .unwrap();
+    assert_eq!(lib.tag(10).await, tag_of("completed", "480p", WEB_480));
+}
 
 /// The file was deleted outside Ryokan and its upgrade failed. A restart
 /// must not give the row back to a file that is not there.

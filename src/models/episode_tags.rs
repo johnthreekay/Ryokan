@@ -138,7 +138,7 @@ pub struct EpisodeQualityTag {
     /// Serialized `Vec<SourceEvidence>`. Empty for old and overridden rows.
     pub classification_evidence: String,
     /// When the full post-download classifier last ran on the file
-    /// (`update_classification`, `stamp_classification_attempted`); NULL
+    /// (`update_classification`, `record_file_on_disk`); NULL
     /// after a grab-time write. The library sweep skips an unknown-source
     /// row that has it, so an undecidable file isn't re-probed every pass.
     pub classification_attempted_at: Option<String>,
@@ -511,16 +511,21 @@ pub async fn get_grab_history(
     Ok(rows)
 }
 
-/// Overwrite an existing tag row's classification columns (and
-/// `quality_tag`) with the post-download verdict, and stamp
-/// `classification_attempted_at`. Rows with `manual_override` are left
-/// alone: the user's tag wins.
+/// Overwrite a tag row's classification columns (and `quality_tag`) with
+/// the post-download verdict, and stamp `classification_attempted_at`.
+/// Rows with `manual_override` are left alone: the user's tag wins.
+///
+/// `read_for` is the row as it stood when the file was picked to classify.
+/// A probe can take a minute, and a grab or an import may have made the row
+/// another release's since. Then nothing is written, and `false` comes
+/// back.
 pub async fn update_classification(
     db: &SqlitePool,
     series_id: i64,
     episode_number: i32,
     classification: &ClassificationResult,
-) -> Result<(), sqlx::Error> {
+    read_for: &EpisodeQualityTag,
+) -> Result<bool, sqlx::Error> {
     let quality_tag = classification.label();
     let source_str = classification.source.as_str();
     let resolution_str = classification.resolution.as_str();
@@ -539,7 +544,7 @@ pub async fn update_classification(
     };
     let evidence_json = serde_json::to_string(&classification.evidence).unwrap_or_default();
 
-    sqlx::query(
+    let written = sqlx::query(
         "UPDATE episode_quality_tags SET
              quality_tag = ?,
              source = ?,
@@ -554,7 +559,9 @@ pub async fn update_classification(
              updated_at = CURRENT_TIMESTAMP
          WHERE series_id = ?
            AND episode_number = ?
-           AND COALESCE(manual_override, 0) = 0",
+           AND COALESCE(manual_override, 0) = 0
+           AND release_title = ? AND state = ?
+           AND classification_attempted_at IS ?",
     )
     .bind(&quality_tag)
     .bind(source_str)
@@ -567,31 +574,115 @@ pub async fn update_classification(
     .bind(&evidence_json)
     .bind(series_id)
     .bind(episode_number)
+    .bind(&read_for.release_title)
+    .bind(&read_for.state)
+    .bind(&read_for.classification_attempted_at)
     .execute(db)
     .await?;
 
-    Ok(())
+    Ok(written.rows_affected() > 0)
 }
 
-/// Stamp `classification_attempted_at` after a post-download classify,
-/// so the library sweep knows the file has been seen. Skipped on
-/// overridden rows.
-pub async fn stamp_classification_attempted(
+/// The verdict of a library file whose tag row is a download's: it goes
+/// under the row, in `displaced_tag`, as the file the download would
+/// replace. `false` when the row is no such download's.
+pub async fn classify_file_under_download(
     db: &SqlitePool,
     series_id: i64,
     episode_number: i32,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE episode_quality_tags SET classification_attempted_at = CURRENT_TIMESTAMP
-         WHERE series_id = ?
-           AND episode_number = ?
-           AND COALESCE(manual_override, 0) = 0",
+    classification: &ClassificationResult,
+    file_release: &str,
+) -> Result<bool, sqlx::Error> {
+    let written = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE episode_quality_tags SET
+             displaced_tag = json_set(
+                 COALESCE(displaced_tag,
+                          json_object('release_title', ?3, 'release_group', '')),
+                 '$.quality_tag', ?4, '$.source', ?5, '$.resolution', ?6,
+                 '$.is_remux', ?7, '$.is_bdmv', ?8, '$.web_kind', ?9,
+                 '$.classification_confidence', ?10, '$.needs_review', ?11,
+                 '$.classification_evidence', ?12,
+                 '$.classification_attempted_at', CURRENT_TIMESTAMP),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE series_id = ?1 AND episode_number = ?2 AND state = 'grabbed'
+           AND COALESCE(manual_override, 0) = 0 AND {STILL_DOWNLOADING}"
+    )))
+    .bind(series_id)
+    .bind(episode_number)
+    .bind(file_release)
+    .bind(classification.label())
+    .bind(classification.source.as_str())
+    .bind(classification.resolution.as_str())
+    .bind(i64::from(classification.is_remux))
+    .bind(i64::from(classification.is_bdmv))
+    .bind(classification.web_kind.as_str())
+    .bind(f64::from(classification.confidence))
+    .bind(i64::from(classification.needs_review))
+    .bind(serde_json::to_string(&classification.evidence).unwrap_or_default())
+    .execute(db)
+    .await?;
+    Ok(written.rows_affected() > 0)
+}
+
+/// The tag row and the `completed` history row of a library file for an
+/// episode that has no tag row. `false`, with nothing written, when a grab
+/// or an import has made one since the file was picked to classify.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_file_on_disk(
+    db: &SqlitePool,
+    series_id: i64,
+    episode_number: i32,
+    classification: &ClassificationResult,
+    release_title: &str,
+    file_name: &str,
+    size_bytes: i64,
+    is_batch: bool,
+) -> Result<bool, sqlx::Error> {
+    let quality_tag = classification.label();
+    let mut tx = db.begin().await?;
+    let written = sqlx::query(
+        "INSERT INTO episode_quality_tags (
+             series_id, episode_number, quality_tag, release_title, release_group, state,
+             source, resolution, is_remux, is_bdmv, web_kind,
+             classification_confidence, needs_review, classification_evidence,
+             classification_attempted_at)
+         VALUES (?, ?, ?, ?, '', 'completed', ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+         ON CONFLICT(series_id, episode_number) DO NOTHING",
     )
     .bind(series_id)
     .bind(episode_number)
-    .execute(db)
+    .bind(&quality_tag)
+    .bind(release_title)
+    .bind(classification.source.as_str())
+    .bind(classification.resolution.as_str())
+    .bind(i64::from(classification.is_remux))
+    .bind(i64::from(classification.is_bdmv))
+    .bind(classification.web_kind.as_str())
+    .bind(f64::from(classification.confidence))
+    .bind(i64::from(classification.needs_review))
+    .bind(serde_json::to_string(&classification.evidence).unwrap_or_default())
+    .execute(&mut *tx)
     .await?;
-    Ok(())
+    if written.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO episode_grab_history (
+             series_id, episode_number, quality_tag, release_title, release_group,
+             file_name, size_bytes, is_batch, state)
+         VALUES (?, ?, ?, ?, '', ?, ?, ?, 'completed')",
+    )
+    .bind(series_id)
+    .bind(episode_number)
+    .bind(&quality_tag)
+    .bind(release_title)
+    .bind(file_name)
+    .bind(size_bytes)
+    .bind(i64::from(is_batch))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Pin a user's classification for an episode: upsert the row (inserted
@@ -962,9 +1053,8 @@ pub async fn mark_completed(
 /// library file name and (non-batch rows only: a batch row keeps the pack
 /// total) the file's size.
 ///
-/// Only for a caller that has just written that row itself (the classify
-/// scan, Reclassify, Library Import). An import goes by its release
-/// ([`complete_grab_history`]).
+/// Only for a caller that has just written that row itself (Library
+/// Import). An import goes by its release ([`complete_grab_history`]).
 pub async fn mark_grab_history_completed(
     db: &SqlitePool,
     series_id: i64,

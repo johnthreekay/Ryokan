@@ -252,10 +252,18 @@ struct PendingClassification {
     /// or empty. Preferred as the L1 input: the import renames files
     /// without release tags, and the renamed file classifies as unknown.
     original_torrent_name: String,
-    /// The span's episodes that need a row, each with whether a tag row
-    /// exists (update it, else `record_grab` + `mark_completed`). Pinned and
-    /// confidently classified episodes are left out.
-    episodes_to_write: Vec<(i32, bool)>,
+    /// The file's size and modification time when it was listed.
+    stamp: FileStamp,
+    /// The span's episodes that need a row, each with its tag row as it was
+    /// listed, `None` for one with no row. Pinned and confidently
+    /// classified episodes are left out.
+    episodes_to_write: Vec<(i32, Option<episode_tags::EpisodeQualityTag>)>,
+}
+
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    (meta.len(), meta.modified().ok())
 }
 
 /// Classify every tracked series' video files that lack a confident tag
@@ -269,8 +277,10 @@ struct PendingClassification {
 /// Locking: enumeration holds `POST_PROC_LOCK` so the work list is a
 /// consistent snapshot. The lock is released before ffprobe, which can take
 /// hundreds of ms a file and would otherwise stall the one-minute
-/// post-processing loop. An import landing between classify and persist
-/// leaves one row briefly stale, fixed by the next scan.
+/// post-processing loop. So a grab or an import can come between the
+/// listing and the write, minutes later on a slow disk: a verdict is
+/// written only while its file is the one listed and the episode's row
+/// still says what it said then. A dropped one is left to the next scan.
 pub async fn scan_library_for_unclassified(state: &AppState) -> LibraryClassifyReport {
     scan_for_unclassified(state, None).await
 }
@@ -409,7 +419,8 @@ async fn scan_for_unclassified(
 
                 // An episode needs a row when it has none, or an empty or
                 // "unknown" source the full pipeline has not tried yet.
-                // Pinned rows are never touched. `needs_review` is not
+                // Pinned rows are never touched, nor is a download's: it
+                // describes a file that is not here yet. `needs_review` is not
                 // checked on purpose: an unknown row in review holds no
                 // user decision (resolving it pins the row). A
                 // multi-episode file is picked up when any episode needs a
@@ -418,7 +429,9 @@ async fn scan_for_unclassified(
                     match existing.get(&ep) {
                         None => true,
                         Some(t) => {
-                            if t.manual_override {
+                            let downloading = t.state == "grabbed"
+                                && !dead_rows.iter().any(|d| d.episode_number == ep);
+                            if t.manual_override || downloading {
                                 return false;
                             }
                             let src = t.source.trim();
@@ -454,9 +467,9 @@ async fn scan_for_unclassified(
                 }
 
                 let file_path = series_root.join(&file.filename);
-                if !file_path.exists() {
+                let Ok(meta) = std::fs::metadata(&file_path) else {
                     continue;
-                }
+                };
 
                 let title = Path::new(&file.filename)
                     .file_name()
@@ -483,11 +496,12 @@ async fn scan_for_unclassified(
                     file_path,
                     title,
                     original_torrent_name,
+                    stamp: file_stamp(&meta),
                     episodes_to_write: file
                         .episodes()
                         .filter(|ep| replaced_by_hand || writes_row(*ep))
                         // A hand-replaced file's rows were cleared above.
-                        .map(|ep| (ep, !replaced_by_hand && existing.contains_key(&ep)))
+                        .map(|ep| (ep, existing.get(&ep).filter(|_| !replaced_by_hand).cloned()))
                         .collect(),
                 });
             }
@@ -517,56 +531,54 @@ async fn scan_for_unclassified(
         };
         let classify_title = item.classify_title();
 
-        // One verdict per file, written to each episode in its list. A
-        // missing row is inserted through `record_grab` (an upsert) and
-        // completed, since `update_classification` only updates. The size
-        // is read only when a row is inserted (0 on failure).
-        let file_size = if item.episodes_to_write.iter().any(|(_, exists)| !exists) {
-            tokio::fs::metadata(&item.file_path)
-                .await
-                .map(|m| m.len() as i64)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let imported_basename = item
+        // The file may have been replaced or recycled during the probe,
+        // and the verdict is then the old one's.
+        let as_listed = tokio::fs::metadata(&item.file_path)
+            .await
+            .is_ok_and(|now| file_stamp(&now) == item.stamp);
+        if !as_listed {
+            continue;
+        }
+        let library_name = item
             .file_path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(classify_title)
-            .to_string();
-        for (ep, row_exists) in item.episodes_to_write.iter().copied() {
-            if !row_exists {
-                let _ = episode_tags::record_grab(
-                    &state.db,
-                    item.series_id,
-                    ep,
-                    &result,
-                    classify_title,
-                    "",
-                    file_size,
-                    is_batch,
-                )
-                .await;
-                let _ = episode_tags::mark_completed(&state.db, item.series_id, &[ep]).await;
-                // `record_grab` leaves the attempt stamp NULL (grab-time
-                // rows want a retry), so stamp it: the next sweep skips an
-                // unknown verdict.
-                let _ = episode_tags::stamp_classification_attempted(&state.db, item.series_id, ep)
-                    .await;
-                let _ = episode_tags::mark_grab_history_completed(
-                    &state.db,
-                    item.series_id,
-                    ep,
-                    &imported_basename,
-                    file_size,
-                )
-                .await;
-            } else {
-                // Stamps classification_attempted_at itself.
-                let _ = episode_tags::update_classification(&state.db, item.series_id, ep, &result)
-                    .await;
+            .unwrap_or(classify_title);
+
+        // One verdict per file, written to each episode in its list.
+        let mut written: Vec<i32> = Vec::new();
+        for (ep, listed) in &item.episodes_to_write {
+            let wrote = match listed {
+                Some(row) => {
+                    episode_tags::update_classification(
+                        &state.db,
+                        item.series_id,
+                        *ep,
+                        &result,
+                        row,
+                    )
+                    .await
+                }
+                None => {
+                    episode_tags::record_file_on_disk(
+                        &state.db,
+                        item.series_id,
+                        *ep,
+                        &result,
+                        classify_title,
+                        library_name,
+                        item.stamp.0 as i64,
+                        is_batch,
+                    )
+                    .await
+                }
+            };
+            if wrote.unwrap_or(false) {
+                written.push(*ep);
             }
+        }
+        if written.is_empty() {
+            continue;
         }
 
         report.files_classified += 1;
@@ -575,7 +587,7 @@ async fn scan_for_unclassified(
             // Off by default in the event matrix: one sweep can flip dozens
             // of rows.
             let verdict = result.label();
-            for (ep, _) in item.episodes_to_write.iter().copied() {
+            for ep in written {
                 crate::services::notifications::emit_classifier_needs_review(
                     state,
                     item.series_id,
