@@ -229,6 +229,7 @@ mod router_tests {
             unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }
@@ -1279,6 +1280,7 @@ mod import_router_tests {
                 unticked_for: None,
                 episode_count: 1,
                 special: false,
+                special_by_place: false,
                 source_episode: None,
             });
         }

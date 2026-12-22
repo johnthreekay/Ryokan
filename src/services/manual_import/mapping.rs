@@ -133,7 +133,7 @@ async fn tmdb_show_for(
 }
 
 /// An entry's titles and synonyms.
-fn every_name(d: &AnimeDetail) -> Vec<&str> {
+pub fn every_name(d: &AnimeDetail) -> Vec<&str> {
     [&d.title_romaji, &d.title_english, &d.title_native]
         .into_iter()
         .chain(&d.synonyms)
@@ -183,7 +183,7 @@ pub async fn apply_season_mapping(mut group: SeriesGroup) -> Vec<SeriesGroup> {
     // are one key) but a special's `13` is no episode 13.
     let number = |f: &CandidateFile| {
         f.episode
-            .filter(|_| !f.special && f.season.is_none_or(|s| s == season))
+            .filter(|_| !f.special && !f.special_by_place && f.season.is_none_or(|s| s == season))
     };
 
     // Two entries can hold the same TMDB episodes: Saint Seiya's 114 and
@@ -352,6 +352,7 @@ mod tests {
             unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }
@@ -684,6 +685,12 @@ fn entries_reached(last: i32, chain: &[AnimeEntry]) -> usize {
     chain.len()
 }
 
+/// Whether the file's number counts the show's specials. Past the entry's
+/// count it is then no sequel's episode.
+fn counts_specials(f: &CandidateFile, entry: &AnimeEntry) -> bool {
+    f.special_by_place || f.is_special_of(entry)
+}
+
 /// Untick the files numbered past the last episode of `group`'s entry when
 /// a later entry could hold them too: one release's extra is another's
 /// first episode of the next season. A disc release beside the season's own
@@ -693,7 +700,7 @@ fn untick_unplaced(group: &mut SeriesGroup) {
         return;
     };
     let count = entry.episodes.unwrap_or(i32::MAX);
-    let numbers = |f: &CandidateFile| f.episode.filter(|_| !f.is_special_of(&entry));
+    let numbers = |f: &CandidateFile| f.episode.filter(|_| !counts_specials(f, &entry));
     let with_its_season = entry.format != "MOVIE"
         && group
             .files
@@ -789,6 +796,7 @@ pub async fn apply_season_offset(db: &SqlitePool, mut group: SeriesGroup) -> Ser
     };
     let past = |f: &CandidateFile| {
         !f.special
+            && !f.special_by_place
             && f.source_episode.is_none()
             && f.episode > pick.episodes.filter(|count| *count > 0)
     };
@@ -804,7 +812,7 @@ pub async fn apply_season_offset(db: &SqlitePool, mut group: SeriesGroup) -> Ser
         .files
         .iter()
         .enumerate()
-        .filter(|(_, f)| !f.special && f.source_episode.is_none())
+        .filter(|(_, f)| !f.special && !f.special_by_place && f.source_episode.is_none())
         .filter_map(|(at, f)| {
             let mut file = EpisodeFile::at(&f.rel_path)?;
             if file.tag_season().is_some() {
@@ -915,7 +923,7 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
     let last = group
         .files
         .iter()
-        .filter(|f| !f.is_special_of(&pick))
+        .filter(|f| !counts_specials(f, &pick))
         .filter_map(|f| f.episode)
         .max()
         .unwrap_or(0);
@@ -931,11 +939,23 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
     } else {
         entries_reached(last, &chain)
     };
-    let (buckets, leftovers) = route_absolute(&group.files, &chain[..reached]);
+    let (specials, episodes): (Vec<CandidateFile>, Vec<CandidateFile>) = group
+        .files
+        .iter()
+        .cloned()
+        .partition(|f| counts_specials(f, &pick));
+    let (mut buckets, leftovers) = route_absolute(&episodes, &chain[..reached]);
     if !buckets.iter().any(|(idx, _)| *idx > 0) {
         let mut group = group;
         untick_unplaced(&mut group);
         return vec![group];
+    }
+    // They stay with the matched entry.
+    if !specials.is_empty() {
+        match buckets.first_mut() {
+            Some((0, files)) => files.extend(specials),
+            _ => buckets.insert(0, (0, specials)),
+        }
     }
 
     let mut candidates = group.candidates.clone();
@@ -1019,6 +1039,7 @@ mod absolute_tests {
             unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }
@@ -1191,6 +1212,15 @@ mod absolute_tests {
             monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         };
         // Fits: no change, and no fetch (which would hit the network).
+        let out = apply_absolute_numbering(g.clone()).await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].mapping_note.is_none());
+        // `S00E55` is the show's 55th special, not a sequel's episode.
+        let mut special = file(Some(55));
+        special.special = true;
+        special.special_by_place = true;
+        g.files = vec![file(Some(5)), special];
+        g.candidates[0].format = "ONA".into();
         let out = apply_absolute_numbering(g.clone()).await;
         assert_eq!(out.len(), 1);
         assert!(out[0].mapping_note.is_none());

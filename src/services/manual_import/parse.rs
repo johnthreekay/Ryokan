@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
+use crate::services::post_processing::SPECIALS_FOLDER;
 use crate::services::{library_link, media};
 
 /// Where a file's title hint came from, shown in the preview so a wrong
@@ -33,10 +34,15 @@ pub struct ParsedFile {
     pub episode: Option<i32>,
     /// How many episodes the file holds: 1 usually, 2 for `S01E05-E06`.
     pub episode_count: i32,
-    /// The name marks a special (`OVA 01`, `SP1`, `S00E01`). Whether
-    /// that means the Specials folder depends on the matched entry's
-    /// format (`media::is_tv_format`).
+    /// The name marks a special (`OVA 01`, `SP1`) or a `Specials/`
+    /// parent does. Whether that means the Specials folder depends on
+    /// the matched entry's format (`media::is_tv_format`).
     pub special: bool,
+    /// It is kept as a special: under `Season 00` or `Specials/`, or
+    /// tagged `S00E01`. The number then counts the show's specials,
+    /// whatever the entry's format, unless the match tells otherwise
+    /// (`specials::settle`).
+    pub special_by_place: bool,
     /// Year from the file name, else from the title's folder. Ranking input
     /// only.
     pub year: Option<i32>,
@@ -159,6 +165,68 @@ pub fn strip_special_marker(title: &str) -> String {
     t.to_string()
 }
 
+/// Whether two titles name one show: one holds the other.
+pub fn same_show(a: &str, b: &str) -> bool {
+    let a = crate::services::manual_import::matching::normalize_title(a);
+    let b = crate::services::manual_import::matching::normalize_title(b);
+    !a.is_empty() && !b.is_empty() && (a.contains(&b) || b.contains(&a))
+}
+
+/// A folder named after a show.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ShowFolder {
+    pub title: String,
+    pub year: Option<i32>,
+}
+
+impl ShowFolder {
+    fn read(name: &str) -> Option<Self> {
+        let title = title_from_folder(name).filter(|_| !is_season_folder(name))?;
+        Some(Self {
+            title,
+            year: year_hint(name),
+        })
+    }
+}
+
+/// The `Season 00` or `Specials` folder a file is kept in.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpecialsFolder {
+    /// The show whose specials it holds: the nearest folder above it.
+    pub show: Option<ShowFolder>,
+    /// The folders between it and the file, nearest the file first. A
+    /// `Specials` folder can be a collection of shows
+    /// (`Anime/Specials/Show OVA/01.mkv`). A `Season 00` is one show's,
+    /// so it lists none.
+    pub inside: Vec<ShowFolder>,
+}
+
+/// The specials folder that holds the file at `path`, whose path below the
+/// scanned folder is `rel_path`. The scanned folder may be that folder
+/// itself, and then its show is the folder above it.
+pub fn specials_folder(path: &Path, rel_path: &Path) -> Option<SpecialsFolder> {
+    let name = |dir: &Path| Some(dir.file_name()?.to_string_lossy().into_owned());
+    let mut inside = Vec::new();
+    for dir in path.ancestors().skip(1).take(rel_path.components().count()) {
+        let folder = name(dir)?;
+        let season_zero = folder_season(&folder) == Some(0);
+        if season_zero || folder.eq_ignore_ascii_case(SPECIALS_FOLDER) {
+            if season_zero {
+                inside.clear();
+            }
+            let show = dir
+                .ancestors()
+                .skip(1)
+                .map_while(name)
+                .find(|n| !is_season_folder(n))
+                .and_then(|n| ShowFolder::read(&n));
+            return Some(SpecialsFolder { show, inside });
+        }
+        inside.extend(ShowFolder::read(&folder));
+    }
+    None
+}
+
 /// Season marker on the series folder when it names the same show as the
 /// file (`Overlord IV/Overlord - 03.mkv` gives 4), climbing past
 /// season-style folders. A folder naming another show is ignored, so a
@@ -170,11 +238,7 @@ fn season_from_series_folder(rel_path: &Path, file_title: &str) -> Option<i32> {
         if !is_season_folder(name) {
             let folder_title = title_from_folder(name)?;
             let (clean, marker) = split_season_marker(&folder_title);
-            let a = crate::services::manual_import::matching::normalize_title(&clean);
-            let b = crate::services::manual_import::matching::normalize_title(file_title);
-            let related =
-                !a.is_empty() && !b.is_empty() && (a == b || a.contains(&b) || b.contains(&a));
-            return if related { marker } else { None };
+            return marker.filter(|_| same_show(&clean, file_title));
         }
         cur = dir.parent();
     }
@@ -272,6 +336,12 @@ fn parent_title(rel_path: &Path) -> Option<(String, String)> {
 /// Parse one candidate file. `rel_path` is relative to the walk root
 /// so the folder fallback never climbs above what the user pointed at.
 pub fn parse_file(rel_path: &Path) -> ParsedFile {
+    parse_file_under(Path::new(""), rel_path)
+}
+
+/// [`parse_file`] for a file of the scanned folder `root`, whose own name
+/// is read only to tell a `Season 00` or `Specials` folder.
+pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
     let file_name = rel_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -304,12 +374,6 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
             Some(span) => (span.season, Some(span.first), span.count(), span.special),
             None => (None, None, 1, false),
         };
-    // A `Specials/` or `Season 00` parent is authoritative whatever
-    // the file is called (the Sonarr / Jellyfin layout).
-    if media::path_names_specials(rel_path) || season == Some(0) {
-        special = true;
-    }
-
     let mut title_source = if title.is_some() {
         TitleSource::Filename
     } else {
@@ -333,6 +397,7 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
     // is a library with one series per AniList entry, Ryokan's own naming
     // included. The S01 counts within that entry, and the title is all that
     // says which entry it is.
+    let tagged_season = season;
     let mut season = season;
     if let Some(t) = title.take() {
         let (clean, marker) = split_season_marker(&t);
@@ -345,9 +410,16 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
             }
         }
     }
+    // A `Specials/` or `Season 00` parent is authoritative whatever
+    // the file is called (the Sonarr / Jellyfin layout).
+    let special_by_place =
+        tagged_season == Some(0) || specials_folder(&root.join(rel_path), rel_path).is_some();
+    special |= media::path_names_specials(rel_path);
     // The marker that flagged the special (`- OVA 02`) names the Specials
     // folder, not the show; left in, it groups the file apart.
-    if special && let Some(t) = title.take() {
+    if (special || special_by_place)
+        && let Some(t) = title.take()
+    {
         title = Some(strip_special_marker(&t));
     }
     if season.is_none()
@@ -367,6 +439,7 @@ pub fn parse_file(rel_path: &Path) -> ParsedFile {
         episode,
         episode_count,
         special,
+        special_by_place,
         year,
         group,
     }
@@ -396,6 +469,76 @@ mod tests {
             "Mob Psycho 100"
         );
         assert_eq!(strip_special_marker("Kowaremono"), "Kowaremono");
+    }
+
+    #[test]
+    fn a_special_by_place_is_told_from_one_by_name() {
+        let by_place = |root: &str, rel: &str| {
+            let f = parse_file_under(Path::new(root), Path::new(rel));
+            f.special_by_place
+        };
+        let named = "[SubsPlease] Lord of Mysteries - Specials - 02 (1080p) [94F7C2CE].mkv";
+        for (root, rel) in [
+            // The tag alone, wherever the file is.
+            (
+                "/dl",
+                "Lord of Mysteries (2025) - S00E12 (WEBRip-1080p AV1 AAC)-NOGRP.mkv",
+            ),
+            // The folder alone, whatever the file is called.
+            ("/tv", "Show/Season 00/Show - 02.mkv"),
+            ("/tv", "Show/Season 0/Disc 1/02.mkv"),
+            ("/tv", &format!("Lord of Mysteries (2025)/Specials/{named}")),
+            ("/tv/Lord of Mysteries (2025)", &format!("specials/{named}")),
+            // A release's own folder inside it.
+            (
+                "/tv/Lord of Mysteries (2025)",
+                &format!("Specials/[SubsPlease] Lord of Mysteries - Specials (1080p)/{named}"),
+            ),
+            // The scanned folder is the show's specials.
+            ("/tv/Lord of Mysteries (2025)/Season 00", named),
+            ("/tv/Lord of Mysteries (2025)/Specials", named),
+        ] {
+            assert!(by_place(root, rel), "{root} {rel}");
+        }
+        for (root, rel) in [
+            ("/tv", "Show OVA/Show OVA 01.mkv"),
+            ("/tv", "Show/Season 01/Show - S01E02.mkv"),
+            ("/tv", named),
+            // Above the scanned folder.
+            ("/anime/Specials/Show OVA", "Show OVA - 01.mkv"),
+        ] {
+            assert!(!by_place(root, rel), "{root} {rel}");
+        }
+    }
+
+    #[test]
+    fn a_specials_folder_names_its_show_and_the_shows_in_it() {
+        let read = |root: &str, rel: &str| {
+            let rel = Path::new(rel);
+            let folder = specials_folder(&Path::new(root).join(rel), rel).unwrap();
+            let inside: Vec<String> = folder.inside.into_iter().map(|s| s.title).collect();
+            (folder.show.map(|s| (s.title, s.year)), inside.join(", "))
+        };
+        let show = Some(("Show".to_string(), Some(2025)));
+        for (root, rel, inside) in [
+            ("/tv", "Show (2025)/Specials/01.mkv", ""),
+            ("/tv", "Show (2025)/Season 01/Specials/01.mkv", ""),
+            (
+                "/tv",
+                "Show (2025)/Specials/Side OVA/Disc 1/01.mkv",
+                "Side OVA",
+            ),
+            ("/tv", "Show (2025)/Season 00/Side OVA/01.mkv", ""),
+            // The show is above the scanned folder.
+            ("/tv/Show (2025)/Season 00", "01.mkv", ""),
+            ("/tv/Show (2025)/Specials", "Side OVA/01.mkv", "Side OVA"),
+        ] {
+            assert_eq!(
+                read(root, rel),
+                (show.clone(), inside.into()),
+                "{root} {rel}"
+            );
+        }
     }
 
     #[test]

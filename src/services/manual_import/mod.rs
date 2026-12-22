@@ -24,6 +24,7 @@ pub mod matching;
 pub mod parse;
 pub mod preview;
 pub mod session;
+pub mod specials;
 pub mod walk;
 
 pub use import::{GroupReport, ImportOptions, ImportReport};
@@ -123,6 +124,9 @@ pub struct CandidateFile {
     pub episode_count: i32,
     /// See `parse::ParsedFile::special`.
     pub special: bool,
+    /// See `parse::ParsedFile::special_by_place`. Settled anew for each
+    /// pick by [`specials::settle`].
+    pub special_by_place: bool,
     pub year: Option<i32>,
     pub group: Option<String>,
     /// Classification label from the file name alone (`BD-1080p`,
@@ -160,10 +164,15 @@ impl CandidateFile {
         }
     }
 
-    /// Whether the file goes to the Specials folder of the series `entry`:
-    /// a special of a TV series, whose number is no episode's.
+    /// Whether the file goes to the Specials folder of the series `entry`,
+    /// its number being no episode's. A special of a TV series does, and
+    /// for any other format one kept as a special, since there a marker in
+    /// the name alone is the series' own (`OVA 01`). An entry called the
+    /// show's specials (`Lord of Mysteries Specials`) has them as its
+    /// episodes.
     pub fn is_special_of(&self, entry: &AnimeEntry) -> bool {
         self.special && media::is_tv_format(&entry.format)
+            || self.special_by_place && !matching::is_the_specials(entry)
     }
 }
 
@@ -405,7 +414,12 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
 
     // CPU-only, but 50k parses add up: keep it off the runtime threads.
     let files: Vec<CandidateFile> = tokio::task::spawn_blocking(move || {
-        walked.files.into_iter().map(candidate_from_raw).collect()
+        let root = walked.root;
+        walked
+            .files
+            .into_iter()
+            .map(|f| candidate_from_raw(&root, f))
+            .collect()
     })
     .await
     .map_err(|e| format!("parse task failed: {e}"))?;
@@ -498,8 +512,8 @@ async fn scan_canceled(state: &AppState, root: &Path) {
     .await;
 }
 
-fn candidate_from_raw(f: walk::RawFile) -> CandidateFile {
-    let parsed = parse::parse_file(&f.rel_path);
+fn candidate_from_raw(root: &Path, f: walk::RawFile) -> CandidateFile {
+    let parsed = parse::parse_file_under(root, &f.rel_path);
     let file_name = f
         .rel_path
         .file_name()
@@ -518,6 +532,7 @@ fn candidate_from_raw(f: walk::RawFile) -> CandidateFile {
         episode: parsed.episode,
         episode_count: parsed.episode_count,
         special: parsed.special,
+        special_by_place: parsed.special_by_place,
         year: parsed.year,
         group: parsed.group,
         quality_label,
@@ -607,6 +622,28 @@ pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<Candidat
     (groups, unmatched)
 }
 
+/// The first of `query` and, `with_fallbacks`, its
+/// [`matching::fallback_queries`] that finds something, with what it found.
+/// `query` itself when none does. An error ends it, rather than spend more
+/// of the budget.
+async fn first_answer(
+    title: &str,
+    query: &str,
+    with_fallbacks: bool,
+) -> Result<(String, Vec<AnimeEntry>), String> {
+    let mut queries = vec![query.to_string()];
+    if with_fallbacks {
+        queries.extend(matching::fallback_queries(title, query));
+    }
+    for q in queries {
+        let hits = anilist::search_anime(&q).await?;
+        if !hits.is_empty() {
+            return Ok((q, hits));
+        }
+    }
+    Ok((query.to_string(), Vec::new()))
+}
+
 /// Search and rank one group. A failed search leaves `candidates` empty
 /// and sets `search_error`, so the preview can say why.
 ///
@@ -621,29 +658,9 @@ pub async fn search_and_rank(group: &mut SeriesGroup, with_fallbacks: bool) {
         year: group.year,
         file_count: group.files.len(),
     };
-    let mut queries = vec![group.query.clone()];
-    if with_fallbacks {
-        queries.extend(matching::fallback_queries(
-            &group.parsed_title,
-            &group.query,
-        ));
-    }
-    let mut result: Result<Vec<AnimeEntry>, String> = Ok(Vec::new());
-    for q in &queries {
-        result = anilist::search_anime(q).await;
-        match &result {
-            Ok(hits) if !hits.is_empty() => {
-                group.query = q.clone();
-                break;
-            }
-            // Empty: try the next shape. Error: stop, rather than spend more
-            // of the budget.
-            Ok(_) => continue,
-            Err(_) => break,
-        }
-    }
-    match result {
-        Ok(hits) => {
+    match first_answer(&group.parsed_title, &group.query, with_fallbacks).await {
+        Ok((query, hits)) => {
+            group.query = query;
             group.candidates = matching::rank_entries(&input, hits);
             group.pick = if group.candidates.is_empty() {
                 None
@@ -685,7 +702,7 @@ pub async fn match_groups(
                 return (i, vec![g]);
             }
             search_and_rank(&mut g, true).await;
-            reread_with_pick(&mut g);
+            reread_with_pick(&mut g).await;
             // The resolvers may split a group into several.
             let mut resolved = Vec::new();
             for g in mapping::apply_season_mapping(g).await {
@@ -733,7 +750,8 @@ fn names_do_not_fit(g: &SeriesGroup) -> bool {
     matching::names_something_else(&g.parsed_title, entry)
         || !entry.format.eq_ignore_ascii_case("MOVIE")
             && numbered.any(|f| {
-                release_title::parse(&f.file_name).extra_number(&anchors) != ExtraNumber::No
+                !f.is_special_of(entry)
+                    && release_title::parse(&f.file_name).extra_number(&anchors) != ExtraNumber::No
             })
 }
 
@@ -798,8 +816,9 @@ fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
 /// after the name a bare number is. A disc extra's number (`Show -
 /// Interview 4.mkv`) is none either, and only the name can tell it from a
 /// show called that. With no pick the plain reading returns. A file whose
-/// name reads nothing keeps the parse step's number.
-fn reread_with_pick(g: &mut SeriesGroup) {
+/// name reads nothing keeps the parse step's number. Whether a file in a
+/// specials folder is a special depends on the pick too.
+async fn reread_with_pick(g: &mut SeriesGroup) {
     let anchors = g.picked().map(entry_anchors);
     for f in &mut g.files {
         let Some(plain) = media::parse_file_path(&f.rel_path) else {
@@ -814,6 +833,7 @@ fn reread_with_pick(g: &mut SeriesGroup) {
         f.episode = read.map(|s| s.first);
         f.episode_count = read.map_or(1, |s| s.count());
     }
+    specials::settle(g).await;
 }
 
 /// Snapshot of a tracked series' episode tags, for the merge preview.
@@ -1034,7 +1054,7 @@ pub async fn pick_by_id(
     group.skipped = false;
     group.low_confidence = false;
     revert_renumbering(&mut group);
-    reread_with_pick(&mut group);
+    reread_with_pick(&mut group).await;
     resolve_existing(&state.db, &mut group).await;
     store_group(state, session_id, idx, group)
 }
@@ -1056,7 +1076,7 @@ pub async fn research_group(
     group.skipped = false;
     revert_renumbering(&mut group);
     search_and_rank(&mut group, false).await;
-    reread_with_pick(&mut group);
+    reread_with_pick(&mut group).await;
     resolve_existing(&state.db, &mut group).await;
     store_group(state, session_id, idx, group)
 }
@@ -1079,7 +1099,7 @@ pub async fn pick_candidate(
     group.skipped = false;
     group.low_confidence = false;
     revert_renumbering(&mut group);
-    reread_with_pick(&mut group);
+    reread_with_pick(&mut group).await;
     resolve_existing(&state.db, &mut group).await;
     store_group(state, session_id, idx, group)
 }
@@ -1115,12 +1135,13 @@ mod tests {
             unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }
 
-    #[test]
-    fn the_picked_series_name_vetoes_its_own_number() {
+    #[tokio::test]
+    async fn the_picked_series_name_vetoes_its_own_number() {
         let entry = AnimeEntry {
             id: 1,
             id_mal: None,
@@ -1170,12 +1191,12 @@ mod tests {
             search_results: Vec::new(),
             monitor: crate::services::manual_import::DEFAULT_MONITOR.to_string(),
         };
-        reread_with_pick(&mut g);
+        reread_with_pick(&mut g).await;
         assert_eq!(g.files[0].episode, None);
         assert_eq!(g.files[1].episode, Some(5));
         // "None of these": the plain reading comes back.
         g.pick = None;
-        reread_with_pick(&mut g);
+        reread_with_pick(&mut g).await;
         assert_eq!(g.files[0].episode, Some(100));
         // Another pick whose names the file does not hold reads it plainly.
         let mut other = g.candidates[0].clone();
@@ -1183,7 +1204,7 @@ mod tests {
         other.title_english = String::new();
         g.candidates.push(other);
         g.pick = Some(1);
-        reread_with_pick(&mut g);
+        reread_with_pick(&mut g).await;
         assert_eq!(g.files[0].episode, Some(100));
         assert_eq!(g.files[1].episode, Some(5));
     }
@@ -1220,8 +1241,8 @@ mod tests {
         g
     }
 
-    #[test]
-    fn a_disc_extra_has_no_episode_until_an_entry_for_it_is_picked() {
+    #[tokio::test]
+    async fn a_disc_extra_has_no_episode_until_an_entry_for_it_is_picked() {
         let mut g = picked_group(
             "Kakegurui Picture Drama",
             vec![cf(
@@ -1233,35 +1254,38 @@ mod tests {
             )],
             tv(1, "Kakegurui"),
         );
-        reread_with_pick(&mut g);
+        reread_with_pick(&mut g).await;
         assert_eq!(g.files[0].episode, None);
         g.candidates.push(tv(2, "Kakegurui Picture Drama"));
         g.pick = Some(1);
-        reread_with_pick(&mut g);
+        reread_with_pick(&mut g).await;
         assert_eq!(g.files[0].episode, Some(1));
     }
 
-    #[test]
-    fn extras_of_an_entry_that_is_not_tv_are_in_doubt() {
-        let doubt = |file: &str, title: &str, format: &str, name: &str| {
+    #[tokio::test]
+    async fn extras_of_an_entry_that_is_not_tv_are_in_doubt() {
+        let doubt = async |file: &str, title: &str, format: &str, name: &str| {
             let mut entry = tv(1, name);
             entry.format = format.into();
             let mut g = picked_group(title, vec![cf(file, None, None, Some(4), None)], entry);
-            reread_with_pick(&mut g);
+            reread_with_pick(&mut g).await;
             names_do_not_fit(&g)
         };
         let interview = ("Show Interview 04 [BD 1080p].mkv", "Show Interview");
-        assert!(doubt(interview.0, interview.1, "ONA", "Show"));
+        assert!(doubt(interview.0, interview.1, "ONA", "Show").await);
         // A TV entry's extra has no episode left to doubt.
-        assert!(!doubt(interview.0, interview.1, "TV", "Show"));
-        assert!(!doubt(
-            interview.0,
-            interview.1,
-            "SPECIAL",
-            "Show Interviews: Interview"
-        ));
-        assert!(!doubt("Show 04 [BD 1080p].mkv", "Show", "ONA", "Show"));
-        assert!(!doubt("Show Movie 04.mkv", "Show Movie", "MOVIE", "Show"));
+        assert!(!doubt(interview.0, interview.1, "TV", "Show").await);
+        assert!(
+            !doubt(
+                interview.0,
+                interview.1,
+                "SPECIAL",
+                "Show Interviews: Interview"
+            )
+            .await
+        );
+        assert!(!doubt("Show 04 [BD 1080p].mkv", "Show", "ONA", "Show").await);
+        assert!(!doubt("Show Movie 04.mkv", "Show Movie", "MOVIE", "Show").await);
     }
 
     #[test]

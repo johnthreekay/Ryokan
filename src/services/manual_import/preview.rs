@@ -67,8 +67,8 @@ pub enum FileStatus {
     /// An untagged file already sits at the destination. Never overwritten:
     /// that would bypass the recycle bin.
     AlreadyOnDisk,
-    /// The name marks a special (`OVA 01`) of a TV series: it goes to
-    /// the Specials folder as `S00Exx`, with no episode row.
+    /// A special of the series ([`CandidateFile::is_special_of`]): it goes
+    /// to the Specials folder under its own name, with no episode row.
     Special,
     /// Another file in this group lands on the same destination name.
     DuplicateName,
@@ -152,7 +152,7 @@ pub struct GroupCounts {
     pub pinned: usize,
     pub no_episode: usize,
     pub deselected: usize,
-    /// Specials of a TV entry, bound for the Specials folder.
+    /// Specials, bound for the Specials folder.
     pub special: usize,
     /// Untagged file already at the destination, left alone.
     pub on_disk: usize,
@@ -533,8 +533,8 @@ pub fn project_group_among(
                     } else if f.episode.is_none() {
                         FileStatus::NoEpisodeNumber
                     } else if picked.is_some_and(|e| f.is_special_of(e)) {
-                        // A TV entry's special: no tag lookup or replace
-                        // decision, it goes to the Specials folder.
+                        // No tag lookup or replace decision, it goes to the
+                        // Specials folder.
                         FileStatus::Special
                     } else {
                         let (status, held) = episode_status(f, group.existing.as_ref());
@@ -732,6 +732,7 @@ mod tests {
             unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }
@@ -1205,6 +1206,36 @@ mod tests {
         );
         assert_eq!(v.counts.duplicate, 1);
         assert_eq!(v.counts.writes(), 2);
+    }
+
+    #[test]
+    fn a_special_by_place_is_no_episode_of_any_format() {
+        let owned = HashSet::new();
+        let disk = HashSet::new();
+        let status = |rel: &str, format: &str, title: &str| {
+            let parsed = super::super::parse::parse_file(std::path::Path::new(rel));
+            let mut f = file(rel.rsplit('/').next().unwrap(), parsed.episode);
+            f.special = parsed.special;
+            f.special_by_place = parsed.special_by_place;
+            let mut picked = entry(1, title, title);
+            picked.format = format.into();
+            let g = group(vec![f], vec![picked], Some(0));
+            project_group(&g, &ctx(&owned, &disk)).files[0].status
+        };
+        let kept = "Show/Season 00/Show - S00E02.mkv";
+        for format in ["TV", "ONA", "OVA", "SPECIAL", "MOVIE"] {
+            assert_eq!(status(kept, format, "Show"), FileStatus::Special);
+        }
+        assert_eq!(
+            status("Show/Season 00/Show - 02.mkv", "TV", "Show"),
+            FileStatus::Special
+        );
+        // The entry for the specials, picked by hand.
+        assert_eq!(status(kept, "ONA", "Show Specials"), FileStatus::Import);
+        // A marker in the name alone is an OVA entry's own.
+        let named = "Show/Show - OVA 02.mkv";
+        assert_eq!(status(named, "OVA", "Show"), FileStatus::Import);
+        assert_eq!(status(named, "TV", "Show"), FileStatus::Special);
     }
 
     #[test]

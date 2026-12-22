@@ -1121,6 +1121,7 @@ window.addEventListener('DOMContentLoaded', function () {
                 unticked_for: None,
                 episode_count: 1,
                 special: false,
+                special_by_place: false,
                 source_episode: None,
             }
         }

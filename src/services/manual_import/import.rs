@@ -575,8 +575,8 @@ pub async fn run_import(
                 FileStatus::Import => false,
                 FileStatus::WouldReplace => true,
                 FileStatus::Special => {
-                    // A TV entry's special: into the Specials folder under
-                    // its own name, no episode row, never replacing anything.
+                    // Into the Specials folder under its own name, no
+                    // episode row, never replacing anything.
                     progress::emit(
                         "import",
                         "info",
@@ -1196,6 +1196,7 @@ mod tests {
             unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }

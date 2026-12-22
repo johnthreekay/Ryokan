@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
-use super::parse::split_season_marker;
+use super::parse::{split_season_marker, strip_special_marker};
 use crate::services::anilist::AnimeEntry;
 use crate::services::library_link::share_substantive_token;
 use crate::services::release_title;
@@ -277,6 +277,13 @@ pub fn lacks_stated_season(title: &str, entry: &AnimeEntry) -> bool {
         .is_some_and(|n| n > 1 && title_slots(entry).all(|slot| season_marker(slot) != Some(n)))
 }
 
+/// True for an entry that is a show's specials by name (`Guimi Zhi Zhu
+/// Specials`, `Mob Psycho 100 OVA`), so files kept as that show's specials
+/// can be its episodes.
+pub fn is_the_specials(entry: &AnimeEntry) -> bool {
+    title_slots(entry).any(|slot| strip_special_marker(slot) != slot.trim())
+}
+
 /// A title's words, a closing season marker read as one, so
 /// `Overlord Season 4` and `Overlord IV` are the same name.
 fn name_words(title: &str) -> HashSet<String> {
@@ -420,6 +427,24 @@ pub fn names_something_else(title: &str, entry: &AnimeEntry) -> bool {
     })
 }
 
+/// True when `title` names `pick` in full and not the show called
+/// `show_names`: [`names_over`], with every word of it one of `pick`'s name.
+/// `Show Picture Drama 2` is nearer to `Show 2` than to `Show` and names
+/// neither.
+pub fn names_only(title: &str, pick: &AnimeEntry, show_names: &[&str]) -> bool {
+    name_gap(&name_words(title), title_slots(pick)).0 == 0 && names_over(title, pick, show_names)
+}
+
+/// True when `title` has no word that `other` lacks.
+pub fn says_no_more(title: &str, other: &str) -> bool {
+    name_words(title).is_subset(&name_words(other))
+}
+
+/// True when the two titles are the same words.
+pub fn same_name(a: &str, b: &str) -> bool {
+    name_words(a) == name_words(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +495,40 @@ mod tests {
         );
         // Nothing left to try when the bare title IS the query.
         assert!(fallback_queries("Naruto", "Naruto").is_empty());
+    }
+
+    #[test]
+    fn a_title_names_a_side_entry_only_in_full() {
+        let coleus = entry(
+            161802,
+            "Tensei Shitara Slime Datta Ken: Coleus no Yume",
+            "That Time I Got Reincarnated as a Slime: Visions of Coleus",
+            "OVA",
+            Some(2023),
+        );
+        let show = [
+            "Tensei Shitara Slime Datta Ken",
+            "That Time I Got Reincarnated as a Slime",
+        ];
+        let names = |title: &str| names_only(title, &coleus, &show);
+        assert!(names("Tensei shitara Slime Datta Ken - Coleus no Yume"));
+        // The show's own name, though the entry's holds it.
+        assert!(!names("Tensei shitara Slime Datta Ken"));
+        // More than the entry's name.
+        assert!(!names(
+            "Tensei shitara Slime Datta Ken - Coleus no Yume Mini"
+        ));
+
+        assert!(same_name(
+            show[1],
+            "That Time I Got Reincarnated as a Slime!"
+        ));
+        assert!(!same_name(
+            "Guimi Zhi Zhu",
+            "Guimi Zhi Zhu: Wu Mian Ren Pian"
+        ));
+        assert!(says_no_more("Show", "Show - Another Name"));
+        assert!(!says_no_more("Show OVA", "Show"));
     }
 
     #[test]

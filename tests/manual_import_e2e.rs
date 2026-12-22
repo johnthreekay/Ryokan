@@ -55,6 +55,7 @@ fn file(name: &str, ep: i32) -> CandidateFile {
         unticked_for: None,
         episode_count: 1,
         special: false,
+        special_by_place: false,
         source_episode: None,
     }
 }
@@ -582,6 +583,106 @@ const MEDIA: &[Media] = &[
         None,
     ),
     (100663, "ULTRAMAN", "ULTRAMAN", "ONA", 13, 2019, None),
+    (
+        137667,
+        "Guimi Zhi Zhu: Xiaochou Pian",
+        "Lord of Mysteries",
+        "ONA",
+        13,
+        2025,
+        Some(206874),
+    ),
+    (
+        199448,
+        "Guimi Zhi Zhu Specials",
+        "Lord of Mysteries Specials",
+        "ONA",
+        3,
+        2026,
+        None,
+    ),
+    (
+        161802,
+        "Tensei Shitara Slime Datta Ken: Coleus no Yume",
+        "That Time I Got Reincarnated as a Slime: Visions of Coleus",
+        "OVA",
+        3,
+        2023,
+        None,
+    ),
+    (
+        194884,
+        "Kaguya-sama wa Kokurasetai: Otona e no Kaidan",
+        "Kaguya-sama: Love Is War -Stairway to Adulthood-",
+        "SPECIAL",
+        2,
+        2025,
+        None,
+    ),
+    (
+        206875,
+        "Guimi Zhi Zhu: Caidan",
+        "Lord of Mysteries: Chibi Theatre",
+        "ONA",
+        9,
+        2025,
+        None,
+    ),
+    (
+        101280,
+        "Tensei Shitara Slime Datta Ken",
+        "That Time I Got Reincarnated as a Slime",
+        "TV",
+        24,
+        2018,
+        None,
+    ),
+    (
+        101921,
+        "Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen",
+        "Kaguya-sama: Love is War",
+        "TV",
+        12,
+        2019,
+        None,
+    ),
+    (
+        16498,
+        "Shingeki no Kyojin",
+        "Attack on Titan",
+        "TV",
+        25,
+        2013,
+        None,
+    ),
+    (
+        20811,
+        "Shingeki no Kyojin Gaiden: Kuinaki Sentaku",
+        "Attack on Titan: No Regrets",
+        "OVA",
+        2,
+        2015,
+        None,
+    ),
+    (
+        21780,
+        "Re:Zero kara Hajimeru Kyuukei Jikan (Break Time)",
+        "Re:ZERO ~Starting Break Time From Zero~",
+        "TV_SHORT",
+        11,
+        2016,
+        None,
+    ),
+    // Not out yet, so AniList has no count: 0 reads as unknown.
+    (
+        206874,
+        "Guimi Zhi Zhu: Wu Mian Ren Pian",
+        "",
+        "ONA",
+        0,
+        2027,
+        None,
+    ),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -615,6 +716,16 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ),
     ("SPY x FAMILY Cour 2", &[142838]),
     ("Case Closed", &[235, 2512]),
+    ("Lord of Mysteries", &[137667, 199448, 206874, 206875]),
+    ("Guimi Zhi Zhu", &[206874, 206875, 199448, 137667]),
+    ("That Time I Got Reincarnated as a Slime", &[101280, 161802]),
+    ("Kaguya-sama Love Is War", &[101921, 112641, 194884]),
+    ("Kaguya-sama Stairway to Adulthood", &[194884]),
+    ("Attack on Titan", &[16498, 20811]),
+    ("Shingeki no Kyojin: Kuinaki Sentaku", &[20811]),
+    ("Re Zero kara Hajimeru Break Time", &[21780]),
+    ("Tensei shitara Slime Datta Ken - Coleus no Yume", &[161802]),
+    ("Kaguya-sama wa Kokurasetai - Otona e no Kaidan", &[194884]),
     ("kaguya-sama love is war season 2", &[112641]),
     ("Reincarnated as a Sword season 2", &[159042]),
     ("Tensei Shitara Ken Deshita season 2", &[159042]),
@@ -698,6 +809,7 @@ fn scanned(rel: &str) -> CandidateFile {
         selected: true,
         episode_count: parsed.episode_count,
         special: parsed.special,
+        special_by_place: parsed.special_by_place,
         source_episode: None,
         unticked_for: None,
     }
@@ -729,6 +841,8 @@ async fn start_franchises() -> MockServer {
     let mock = MockServer::start().await;
     unsafe {
         std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", "http://127.0.0.1:9");
+        std::env::set_var("RYOKAN_KITSU_API_BASE", "http://127.0.0.1:9");
     }
     Mock::given(method("POST"))
         .and(path("/"))
@@ -1139,7 +1253,138 @@ async fn a_season_of_a_namesake_is_flagged_and_unticked() {
     };
     assert_eq!(g.picked().map(|e| e.id), Some(10526));
     assert!(g.low_confidence && g.skipped);
+}
+
+/// A web series' `Season 00` numbers its specials: `S00E16` is no episode
+/// of the sequel that follows its 13, where a plain `- 17` is. (`- 14` to
+/// `- 16` could be a disc's extras.)
+#[tokio::test]
+async fn a_web_series_specials_are_not_counted_on_to_its_sequel() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let special = "Lord of Mysteries (2025)/Season 00/Lord of Mysteries (2025) - S00E16 (WEBRip-1080p AV1 AAC)-NOGRP.mkv";
+    assert_proposed(&[
+        (special, 137667, 16),
+        (
+            "Lord of Mysteries (2025)/Lord of Mysteries - 17.mkv",
+            206874,
+            4,
+        ),
+    ])
+    .await;
     stop_franchises().await;
+}
+
+/// Every path's match, and whether the file is a special of it.
+async fn assert_specials(expected: &[(&str, i64, bool)]) {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let files = expected.iter().map(|(p, _, _)| scanned(p)).collect();
+    let (mut groups, _) = manual_import::group_files(files);
+    let db = ryokan::test_support::in_memory_pool().await;
+    manual_import::match_groups(&db, &mut groups, &|| false).await;
+    for (path, id, special) in expected {
+        let found = groups.iter().find_map(|g| {
+            let f = g.files.iter().find(|f| f.rel_path == *path)?;
+            let entry = g.picked()?;
+            Some((entry.id, f.is_special_of(entry)))
+        });
+        assert_eq!(found, Some((*id, *special)), "{path}");
+    }
+    stop_franchises().await;
+}
+
+/// An entry of its own in the show's folder: an OVA and a short.
+#[tokio::test]
+async fn a_side_entrys_episodes_are_told_from_the_shows_specials() {
+    assert_specials(&[
+        (
+            "Attack on Titan/Specials/[DeadFish] Shingeki no Kyojin: Kuinaki Sentaku - 01 - OVA.mkv",
+            20811,
+            false,
+        ),
+        // Past the entry's end, or tagged: a number of the show's.
+        (
+            "Attack on Titan/Specials/Shingeki no Kyojin: Kuinaki Sentaku - 03.mkv",
+            20811,
+            true,
+        ),
+        (
+            "Attack on Titan/Specials/Shingeki no Kyojin: Kuinaki Sentaku - S00E02.mkv",
+            20811,
+            true,
+        ),
+        (
+            "Re ZERO Starting Life in Another World/Season 00/Re Zero kara Hajimeru Break Time - 03.mkv",
+            21780,
+            false,
+        ),
+    ])
+    .await;
+}
+
+/// `Anime/Specials` is no show's folder.
+#[tokio::test]
+async fn a_specials_folder_can_be_a_collection_of_shows() {
+    assert_specials(&[
+        // The show's folder is in English, its files are not.
+        (
+            "Anime/Specials/Kaguya-sama Stairway to Adulthood/[SubsPlease] Kaguya-sama wa Kokurasetai - Otona e no Kaidan - 01 (1080p) [32DA56DA].mkv",
+            194884,
+            false,
+        ),
+        // Each show's specials, by the file's own name.
+        (
+            "Anime/Specials/Lord of Mysteries/[SubsPlease] Lord of Mysteries - Specials - 02 (1080p) [94F7C2CE].mkv",
+            137667,
+            true,
+        ),
+        // Nothing says whose specials they are.
+        ("Anime/Specials/Lord of Mysteries - 03.mkv", 137667, true),
+    ])
+    .await;
+}
+
+/// With the folder's show not to be looked up, the file stays a special.
+#[tokio::test]
+async fn a_specials_folder_nobody_can_look_up_holds_specials() {
+    let _gate = ENV_LOCK.lock().await;
+    unsafe {
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            std::env::set_var(base, "http://127.0.0.1:9");
+        }
+    }
+    let path = "Not Searched Before/Specials/Show OVA/Show - 01.mkv";
+    let (mut groups, _) = manual_import::group_files(vec![scanned(path)]);
+    let g = &mut groups[0];
+    g.candidates = vec![anilist::AnimeEntry {
+        id: 1,
+        id_mal: None,
+        title_romaji: "Show: Side Story".into(),
+        title_english: String::new(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "OVA".into(),
+        status: "FINISHED".into(),
+        status_display: String::new(),
+        episodes: Some(2),
+        season_year: None,
+        source: "anilist".into(),
+        average_score: None,
+    }];
+    g.pick = Some(0);
+    manual_import::specials::settle(g).await;
+    assert!(g.files[0].special_by_place);
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
 }
 
 mod imports {
@@ -1245,6 +1490,119 @@ mod imports {
 
         assert_eq!(report.files_written, 1, "{:?}", report.groups);
         assert_eq!(videos(&l.media), [format!("{name}.mkv")]);
+        stop_franchises().await;
+    }
+
+    /// The files under the media root by path, less the name of the show's
+    /// own folder.
+    fn placed(l: &Library) -> Vec<String> {
+        let mut found: Vec<String> = walkdir::WalkDir::new(&l.media)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "mkv"))
+            .map(|e| {
+                let rel = e.path().strip_prefix(&l.media).unwrap();
+                rel.iter()
+                    .skip(1)
+                    .map(|c| c.to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    async fn completed(l: &Library, anilist_id: i64) -> Vec<i32> {
+        let row = series::get_by_anilist_id(&l.state.db, anilist_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut held: Vec<i32> = episode_tags::get_for_series(&l.state.db, row.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, t)| t.state == "completed")
+            .map(|(n, _)| n)
+            .collect();
+        held.sort();
+        held
+    }
+
+    /// A release's `Season 00` beside a library that holds the web series'
+    /// real episode 12 at a lower quality. AniList lists the series as an
+    /// ONA, where the special `S00E12` used to replace it.
+    #[tokio::test]
+    async fn a_season_00_folder_replaces_no_episode_of_a_web_series() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let mut l = library().await;
+        let real = "[SubsPlease] Lord of Mysteries - 12 (480p) [6B8732FC].mkv";
+        put(&l.src.join("have").join(real));
+        let base = l.src.clone();
+        l.src = base.join("have");
+        let id = scan(&l, ImportMode::Copy).await;
+        confirm(&l, id).await;
+        assert_eq!(placed(&l), [format!("Season 01/{real}")]);
+
+        l.src = base.join("breeze");
+        let specials: Vec<String> = [4, 12, 16]
+            .iter()
+            .map(|n| {
+                format!("Lord of Mysteries (2025) - S00E{n:02} (WEBRip-1080p AV1 AAC)-NOGRP.mkv")
+            })
+            .collect();
+        for name in &specials {
+            put(&l.src.join("Lord of Mysteries (2025)/Season 00").join(name));
+        }
+        let id = scan(&l, ImportMode::Copy).await;
+        let report = confirm(&l, id).await;
+
+        assert_eq!(
+            (
+                report.series_created,
+                report.files_written,
+                report.files_replaced,
+                report.files_failed
+            ),
+            (0, 3, 0, 0),
+            "{report:?}"
+        );
+        let mut expected = vec![format!("Season 01/{real}")];
+        expected.extend(specials.iter().map(|n| format!("Specials/{n}")));
+        assert_eq!(placed(&l), expected);
+        assert_eq!(completed(&l, 137667).await, [12]);
+        stop_franchises().await;
+    }
+
+    /// The whole show at once, then its specials folder scanned by itself:
+    /// the special is never the missing episode 2.
+    #[tokio::test]
+    async fn a_specials_folder_fills_no_missing_episode_of_a_web_series() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let mut l = library().await;
+        let real = "[SubsPlease] Lord of Mysteries - 12 (720p) [D1CC2281].mkv";
+        let special = "[SubsPlease] Lord of Mysteries - Specials - 02 (1080p) [94F7C2CE].mkv";
+        let show = l.src.join("Lord of Mysteries (2025)");
+        put(&show.join("Season 01").join(real));
+        put(&show.join("Season 00").join(special));
+        let both = [format!("Season 01/{real}"), format!("Specials/{special}")];
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let report = confirm(&l, id).await;
+        assert_eq!((report.files_written, report.files_failed), (2, 0));
+        assert_eq!(placed(&l), both);
+        assert_eq!(completed(&l, 137667).await, [12]);
+
+        l.src = show.join("Season 00");
+        std::fs::remove_dir_all(&l.media).unwrap();
+        std::fs::create_dir_all(&l.media).unwrap();
+        let id = scan(&l, ImportMode::Copy).await;
+        confirm(&l, id).await;
+        assert_eq!(placed(&l), both[1..]);
         stop_franchises().await;
     }
 
@@ -1412,6 +1770,120 @@ mod imports {
         assert_eq!(videos(&l.media), [ova, new]);
         unsafe {
             std::env::remove_var("JIKAN_API_BASE");
+        }
+        stop_franchises().await;
+    }
+
+    /// What an import of `files` leaves under the media root and which
+    /// episodes of `id` it holds, with `have` imported first.
+    async fn imported(id: i64, have: &[&str], files: &[&str]) -> (Vec<String>, Vec<i32>, usize) {
+        let mut l = library().await;
+        let base = l.src.clone();
+        let mut replaced = 0;
+        for (dir, names) in [("have", have), ("new", files)] {
+            if names.is_empty() {
+                continue;
+            }
+            l.src = base.join(dir);
+            names.iter().for_each(|f| put(&l.src.join(f)));
+            let s = scan(&l, ImportMode::Copy).await;
+            replaced = confirm(&l, s).await.files_replaced;
+        }
+        (placed(&l), completed(&l, id).await, replaced)
+    }
+
+    const COLEUS: [&str; 2] = [
+        "[ASW] Tensei shitara Slime Datta Ken - Coleus no Yume - 01 [1080p HEVC x265 10Bit][AAC].mkv",
+        "[ASW] Tensei shitara Slime Datta Ken - Coleus no Yume - 02 [1080p HEVC x265 10Bit][AAC].mkv",
+    ];
+    const OTONA: [&str; 2] = [
+        "[SubsPlease] Kaguya-sama wa Kokurasetai - Otona e no Kaidan - 01 (1080p) [32DA56DA].mkv",
+        "[SubsPlease] Kaguya-sama wa Kokurasetai - Otona e no Kaidan - 02 (720p) [FEA2AEF9].mkv",
+    ];
+
+    /// An OVA or special with an AniList entry of its own, kept in the
+    /// show's specials folder under the name it was released with: the
+    /// name and the number are that entry's.
+    #[tokio::test]
+    async fn a_side_entry_in_its_shows_specials_folder_keeps_its_episodes() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        for (id, folder, names) in [
+            (
+                161802,
+                "That Time I Got Reincarnated as a Slime/Season 00",
+                COLEUS,
+            ),
+            (194884, "Kaguya-sama Love Is War/Specials", OTONA),
+        ] {
+            let rel = names.map(|n| format!("{folder}/{n}"));
+            let got = imported(id, &[], &rel.each_ref().map(String::as_str)).await;
+            let expected = names.map(|n| format!("Season 01/{n}")).to_vec();
+            assert_eq!(got, (expected, vec![1, 2], 0), "{folder}");
+        }
+        stop_franchises().await;
+    }
+
+    /// The show's folder, a release's own folder in it and the file name one
+    /// show in two languages. AniList's first answer for the Chinese name is
+    /// the sequel.
+    #[tokio::test]
+    async fn a_specials_folder_in_another_language_replaces_no_episode() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let real = "[SubsPlease] Lord of Mysteries - 12 (480p) [6B8732FC].mkv";
+        for (folder, special) in [
+            (
+                "Lord of Mysteries (2025)/Season 00",
+                "Guimi Zhi Zhu - 12 [1080p].mkv",
+            ),
+            (
+                "Lord of Mysteries (2025)/Specials/Guimi Zhi Zhu Specials [1080p]",
+                "Guimi Zhi Zhu - Specials - 12 [1080p].mkv",
+            ),
+            (
+                "Guimi Zhi Zhu/Specials",
+                "Lord of Mysteries - 12 [1080p].mkv",
+            ),
+            (
+                "Guimi Zhi Zhu/Specials/Lord of Mysteries Specials [1080p]",
+                "Lord of Mysteries - 12 [1080p].mkv",
+            ),
+        ] {
+            let got = imported(137667, &[real], &[&format!("{folder}/{special}")]).await;
+            let expected = vec![format!("Season 01/{real}"), format!("Specials/{special}")];
+            assert_eq!(got, (expected, vec![12], 0), "{folder}");
+        }
+        stop_franchises().await;
+    }
+
+    /// Whether a file in a specials folder is an episode follows the match
+    /// picked by hand.
+    #[tokio::test]
+    async fn a_hand_pick_settles_the_specials_folder_again() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        put(&l
+            .src
+            .join("Kaguya-sama Love Is War/Specials")
+            .join(OTONA[0]));
+        let id = scan(&l, ImportMode::Copy).await;
+        manual_import::live_search(&l.state, &id, 0, "Kaguya-sama Love Is War")
+            .await
+            .unwrap();
+        for (pick, special) in [(101921, true), (194884, false)] {
+            manual_import::pick_by_id(&l.state, &id, 0, pick)
+                .await
+                .unwrap();
+            let s = session::get(&l.state.import_sessions, &id).unwrap();
+            let g = &s.groups[0];
+            let entry = g.picked().unwrap();
+            assert_eq!(entry.id, pick);
+            assert_eq!(g.files[0].is_special_of(entry), special, "{pick}");
         }
         stop_franchises().await;
     }

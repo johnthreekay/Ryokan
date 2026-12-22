@@ -58,7 +58,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
 | Duplicate episode | Another file in this import is the same episode, maybe under the show's other name. The better copy is imported, or the larger one if they are the same quality. Untick that one to import this one instead. |
 | Duplicate name | Another file in this import has the same destination name. Only the first is written. |
-| Special | An OVA or special belonging to a TV series. It goes into the series' `Specials` folder and isn't counted as an episode. |
+| Special | An OVA or special belonging to a TV series, or a file kept in a show's `Season 00` or `Specials` folder or named like `S00E01`. It goes into the series' `Specials` folder and isn't counted as an episode. An OVA or web short with an AniList entry of its own can stay in the show's folder: if its files carry its full name, they are imported as its episodes. |
 
 Files keep their original names. They are placed in `<media root>/<series folder>/<season folder>/`.
 
