@@ -961,6 +961,7 @@ mod tests {
             f.episode_count = 2;
             let mut g = group(vec![f], vec![entry(1, "Show", "Show")], Some(0));
             g.existing = Some(ExistingSeries {
+                episodes: None,
                 id: 5,
                 anilist_id: 1,
                 title: "Show".into(),
@@ -1026,6 +1027,7 @@ mod tests {
             Some(0),
         );
         g.existing = Some(ExistingSeries {
+            episodes: None,
             id: 5,
             anilist_id: 1,
             title: "Show".into(),
@@ -1095,6 +1097,7 @@ mod tests {
             Some(0),
         );
         g.existing = Some(ExistingSeries {
+            episodes: None,
             id: 7,
             anilist_id: 1,
             title: "Show".into(),
@@ -1174,6 +1177,7 @@ mod tests {
             Some(0),
         );
         g.existing = Some(ExistingSeries {
+            episodes: None,
             id: 7,
             anilist_id: 1,
             title: "Show".into(),

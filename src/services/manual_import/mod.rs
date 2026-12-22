@@ -201,6 +201,7 @@ pub struct ExistingSeries {
     pub title_english: String,
     pub title_native: String,
     pub season_year: Option<i32>,
+    pub episodes: Option<i32>,
     pub folder_name: String,
     pub tags: HashMap<i32, ExistingTag>,
 }
@@ -464,6 +465,9 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
         return Ok(());
     }
     resolve_existing_all(&state.db, &mut groups).await;
+    for g in &mut groups {
+        mapping::doubt_a_mal_match(g);
+    }
     let sure = sure_episodes(&groups);
     for g in &mut groups {
         untick_unsure(g, &sure);
@@ -880,7 +884,9 @@ pub async fn match_groups(
             // After the resolvers, which vouch for what they map: a
             // resolved season says nothing about a subtitle no name holds.
             for g in &mut resolved {
-                g.low_confidence |= names_do_not_fit(g) || is_named_over_a_bracket(g);
+                g.low_confidence |= names_do_not_fit(g)
+                    || is_named_over_a_bracket(g)
+                    || mapping::runs_past_the_end(g);
             }
             (i, size, resolved)
         })
@@ -1146,6 +1152,7 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
         title_english: row.title_english.clone(),
         title_native: row.title_native.clone(),
         season_year: row.season_year,
+        episodes: row.episodes,
         anilist_id: row.anilist_id,
         title,
         folder_name: row.folder_name,
@@ -1354,6 +1361,7 @@ pub async fn research_group(
     reread_with_pick(&mut group).await;
     mapping::number_for_pick(&mut group).await;
     resolve_existing(&state.db, &mut group).await;
+    mapping::doubt_a_mal_match(&mut group);
     store_group(state, session_id, idx, group)
 }
 
@@ -1680,6 +1688,7 @@ mod tests {
             ),
         };
         let library = ExistingSeries {
+            episodes: None,
             id: 1,
             anilist_id: 2,
             title: "Show 2".into(),

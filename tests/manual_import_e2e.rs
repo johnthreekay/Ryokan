@@ -1587,6 +1587,29 @@ async fn a_folder_numbered_through_two_cours_is_still_split() {
     stop_franchises().await;
 }
 
+/// The sequel can't be looked up: whether it holds the numbers past the
+/// season's end is not known, so they are the user's to tick.
+#[tokio::test]
+async fn numbers_past_a_season_wait_when_the_sequel_cannot_be_looked_up() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = start_franchises().await;
+    Mock::given(|req: &wiremock::Request| {
+        !String::from_utf8_lossy(&req.body).contains("SEARCH_MATCH")
+    })
+    .respond_with(ResponseTemplate::new(503))
+    .with_priority(1)
+    .mount(&mock)
+    .await;
+    let got = ticked(&[
+        "SPY x FAMILY - 12 [1080p].mkv",
+        "SPY x FAMILY - 32 [1080p].mkv",
+    ])
+    .await;
+    assert_eq!(got, [(140960, Some(12), true), (140960, Some(32), false)]);
+    stop_franchises().await;
+}
+
 /// Weeklies of a later season, numbered on from the first one, kept under
 /// the season's name. The mappings have no such season of the show on TMDB.
 #[tokio::test]
@@ -1621,6 +1644,17 @@ async fn a_season_s_absolute_numbers_are_read_under_its_own_folder() {
     assert_eq!(
         proposed(&past).await,
         [(195516, Some(61), true), (195516, Some(55), true)]
+    );
+    // Numbers of the season's own, past its end, and in a tag. The card says
+    // to check it: 55 and 61 are no episodes of a season of 12.
+    let paths = [
+        "Kusuriya no Hitorigoto/Season 03/[Group] Kusuriya no Hitorigoto - 05 [1080p].mkv",
+        "Kusuriya no Hitorigoto/Season 03/[Other] Kusuriya no Hitorigoto - 61 [1080p].mkv",
+        "Kusuriya no Hitorigoto/Season 03/Kusuriya no Hitorigoto - S03E55 [1080p].mkv",
+    ];
+    assert_eq!(
+        proposed(&paths).await,
+        [5, 61, 55].map(|ep| (195516, Some(ep), true))
     );
     stop_franchises().await;
 }
@@ -2825,6 +2859,58 @@ mod imports {
         );
         assert_eq!(videos(&l.media), [better]);
         assert_eq!(videos(&l.src), [worse]);
+        stop_franchises().await;
+    }
+
+    /// Later seasons numbered on from the first, while AniList is down: MAL's
+    /// first season has none of the numbers.
+    #[tokio::test]
+    async fn a_match_from_mal_takes_no_later_seasons_episodes() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let anilist_mock = start_franchises().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(&anilist_mock)
+            .await;
+        let mal_mock = MockServer::start().await;
+        unsafe {
+            std::env::set_var("JIKAN_API_BASE", mal_mock.uri());
+        }
+        Mock::given(method("GET"))
+            .and(path("/anime"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [{
+                "mal_id": 50265,
+                "title": "Spy x Family",
+                "title_english": "Spy x Family",
+                "type": "TV",
+                "status": "Finished Airing",
+                "episodes": 12,
+                "year": 2022,
+            }]})))
+            .mount(&mal_mock)
+            .await;
+        let l = library().await;
+        for name in [
+            "[SubsPlease] Spy x Family - 32 (1080p) [DA259138].mkv",
+            "[SubsPlease] Spy x Family - 43 (1080p) [E1048BCE].mkv",
+            "[SubsPlease] Spy x Family - 50 (1080p) [42C2C63B].mkv",
+        ] {
+            put(&l.src.join(name));
+        }
+        let id = scan(&l, ImportMode::Copy).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        assert_eq!(s.groups.len(), 1);
+        let g = &s.groups[0];
+        assert_eq!(g.picked().map(|e| e.id), Some(-50265));
+        assert!(g.low_confidence, "one to check");
+        assert!(g.files.iter().all(|f| !f.selected));
+        assert_eq!(confirm(&l, id).await.files_written, 0);
+        assert!(videos(&l.media).is_empty());
+        unsafe {
+            std::env::remove_var("JIKAN_API_BASE");
+        }
         stop_franchises().await;
     }
 

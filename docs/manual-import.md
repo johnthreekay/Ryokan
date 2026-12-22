@@ -39,7 +39,7 @@ Under the title, **From "..."** is the name Ryokan read from your files.
 
 Two badges are worth checking:
 
-- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
+- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, some episode numbers are higher than the show has episodes, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here, and so can files numbered past the show's last episode. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
 - **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
 ### The file table

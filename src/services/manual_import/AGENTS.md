@@ -40,6 +40,14 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 - **Such a file stays with its season, unticked** (`untick_unplaced`) when a later entry follows, since `- 25` alone is also how a weekly release names the next season's first episode. A name that says BD or DVD beside the season's own episodes settles it; without those it does not (Kaizoku's Jujutsu Kaisen season 2 is `- 25 (BD 1080p)`). A film's number is its place among the films and is never followed.
 - **Part of a season reached through the chain takes nothing that is held** (`untick_unsure`, `mapping::is_part_of_a_run`): a file that would replace the library's, or that another card holds under the entry's own number, starts unticked and the card is flagged. A whole season counted on is sure.
 
+- **Numbers further past the end than an extra goes flag the card** (`runs_past_the_end`), whatever led to the match: no resolver placed them. They are unticked too when a sequel is there or could not be looked up (`sequel_chain`'s flag), and beyond the last entry of the chain.
+
+## A match from the MAL fallback
+
+One failed AniList search is enough to get one, and its id is `-mal_id`.
+
+- **No resolver follows it to a later season**, so the files past its last episode are flagged and unticked (`doubt_a_mal_match`): SubsPlease's `Spy x Family - 32` is season 2's and went into season 1. A disc extra of the season's own stays ticked.
+
 ## `S01` that is not TMDB's
 
 A library with one series per AniList entry writes `S01` for every one of them (`Show Season 4 - S01E05`), Ryokan's own naming included, so an import has to read Ryokan's output back.

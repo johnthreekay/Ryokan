@@ -1634,8 +1634,9 @@ mod tests {
 pub const MAX_SEQUEL_HOPS: usize = 8;
 
 /// Forward chain from `start_id`: the entry, then each TV `SEQUEL`, until
-/// one has none, a fetch fails, or the hop cap.
-async fn sequel_chain(start_id: i64) -> Vec<AnimeEntry> {
+/// one has none, a fetch fails, or the hop cap. The flag says whether it is
+/// known to end there, which a failed fetch leaves open.
+async fn sequel_chain(start_id: i64) -> (Vec<AnimeEntry>, bool) {
     let mut chain: Vec<AnimeEntry> = Vec::new();
     let mut next = Some(start_id);
     while let Some(id) = next {
@@ -1643,7 +1644,7 @@ async fn sequel_chain(start_id: i64) -> Vec<AnimeEntry> {
             break;
         }
         let Ok(d) = anilist::get_anime_detail(id).await else {
-            break;
+            return (chain, false);
         };
         let start_format = chain
             .first()
@@ -1661,7 +1662,7 @@ async fn sequel_chain(start_id: i64) -> Vec<AnimeEntry> {
             .map(|r| r.id);
         chain.push(entry_from_detail(&d));
     }
-    chain
+    (chain, true)
 }
 
 /// How far past an entry's last episode a number still reads as the
@@ -1696,25 +1697,82 @@ fn counts_specials(f: &CandidateFile, entry: &AnimeEntry) -> bool {
 /// Untick the files numbered past the last episode of `group`'s entry when
 /// a later entry could hold them too: one release's extra is another's
 /// first episode of the next season. A disc release beside the season's own
-/// episodes is an extra. A film's number is its place among the films.
-fn untick_unplaced(group: &mut SeriesGroup) {
+/// episodes is an extra, as far as [`extras_allowed`]. A film's number is
+/// its place among the films. Returns whether it unticked any.
+fn untick_unplaced(group: &mut SeriesGroup) -> bool {
     let Some(entry) = group.picked().cloned() else {
-        return;
+        return false;
     };
-    let count = entry.episodes.unwrap_or(i32::MAX);
-    let numbers = |f: &CandidateFile| f.episode.filter(|_| !counts_specials(f, &entry));
+    untick_past(group, &entry, entry.episodes.filter(|n| *n > 0))
+}
+
+/// [`untick_unplaced`] for an entry of `count` episodes, none of them past
+/// an unknown count.
+fn untick_past(group: &mut SeriesGroup, entry: &AnimeEntry, count: Option<i32>) -> bool {
+    let Some(count) = count else {
+        return false;
+    };
+    let numbers = |f: &CandidateFile| f.episode.filter(|_| !counts_specials(f, entry));
     let with_its_season = entry.format != "MOVIE"
         && group
             .files
             .iter()
             .filter_map(numbers)
             .any(|e| (1..=count).contains(&e));
+    let mut unticked = false;
     for f in &mut group.files {
-        let past = numbers(f).is_some_and(|e| e > count);
-        if past && !(with_its_season && is_from_a_disc(&f.file_name)) {
-            f.untick_for(&entry);
+        let Some(number) = numbers(f).filter(|e| *e > count) else {
+            continue;
+        };
+        let an_extra = with_its_season
+            && number <= count + extras_allowed(count)
+            && is_from_a_disc(&f.file_name);
+        if !an_extra {
+            f.untick_for(entry);
+            unticked = true;
         }
     }
+    unticked
+}
+
+/// Whether a file is numbered further past the end of the group's entry than
+/// its extras go, so the number is another entry's or the match is wrong. A
+/// film's number is its place among the films and says neither.
+pub(super) fn runs_past_the_end(group: &SeriesGroup) -> bool {
+    let Some(entry) = group.picked().filter(|e| e.format != "MOVIE") else {
+        return false;
+    };
+    let Some(count) = entry.episodes.filter(|n| *n > 0) else {
+        return false;
+    };
+    group
+        .files
+        .iter()
+        .filter(|f| !counts_specials(f, entry))
+        .filter_map(|f| f.episode)
+        .any(|number| number > count + extras_allowed(count))
+}
+
+/// Check the numbers of a match from the MAL fallback, which AniList did not
+/// answer for: no resolver can follow it to a later season (`Spy x Family -
+/// 32` with the first season as the match), so the files past its last
+/// episode are flagged and unticked.
+///
+/// Run once the library row is known. AniList splits some MAL entries, and
+/// the row can be one part of this one: its count is then the one to go by.
+pub(super) fn doubt_a_mal_match(group: &mut SeriesGroup) {
+    let Some(entry) = group.picked().filter(|e| e.id <= 0).cloned() else {
+        return;
+    };
+    let known = |count: Option<i32>| count.filter(|n| *n > 0);
+    let held = group.existing.as_ref().and_then(|row| known(row.episodes));
+    let of_mal = known(entry.episodes);
+    if let (Some(held), Some(of_mal)) = (held, of_mal)
+        && held < of_mal
+    {
+        group.low_confidence = true;
+    }
+    group.low_confidence |= untick_past(group, &entry, held.or(of_mal));
 }
 
 fn is_from_a_disc(file_name: &str) -> bool {
@@ -1934,8 +1992,13 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
     if pick.id <= 0 || last <= count {
         return vec![group];
     }
-    let chain = sequel_chain(pick.id).await;
+    let (chain, ends) = sequel_chain(pick.id).await;
     if chain.len() < 2 {
+        let mut group = group;
+        // Whether a next season holds the rest is not known.
+        if !ends && untick_unplaced(&mut group) {
+            group.low_confidence = true;
+        }
         return vec![group];
     }
     let reached = if pick.format == "MOVIE" {
@@ -1987,7 +2050,7 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
         } else {
             format!("Absolute numbering; episodes {lo} to {hi} through the sequel chain")
         });
-        if idx + 1 < chain.len() {
+        if idx + 1 < chain.len() || !ends {
             untick_unplaced(&mut g);
         }
         out.push(g);
@@ -1997,6 +2060,9 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
         g.files = leftovers;
         g.resolved_by_id = true;
         g.mapping_note = Some("Beyond the sequel chain; kept as parsed".to_string());
+        if untick_unplaced(&mut g) {
+            g.low_confidence = true;
+        }
         out.push(g);
     }
     out
@@ -2156,6 +2222,52 @@ mod absolute_tests {
         assert_eq!(ticks(&disc, "MOVIE"), [true, false]);
         let plain = [("Show - 24.mkv", 24), ("Show - 25.mkv", 25)];
         assert_eq!(ticks(&plain, "TV"), [true, false]);
+    }
+
+    /// Without AniList nothing can follow a MAL match to its later seasons.
+    #[test]
+    fn a_mal_matchs_files_past_its_end_are_flagged_and_unticked() {
+        let checked = |names: &[(&str, i32)], id: i64| {
+            let files = names
+                .iter()
+                .map(|(name, ep)| CandidateFile {
+                    file_name: name.to_string(),
+                    ..file(Some(*ep))
+                })
+                .collect();
+            let mut g = picked(files, entry(id, Some(12)));
+            doubt_a_mal_match(&mut g);
+            let ticks: Vec<bool> = g.files.iter().map(|f| f.selected).collect();
+            (g.low_confidence, ticks)
+        };
+        let weekly = [("Show - 12.mkv", 12), ("Show - 32.mkv", 32)];
+        assert_eq!(checked(&weekly, -7), (true, vec![true, false]));
+        assert_eq!(checked(&weekly[..1], -7), (false, vec![true]));
+        // The season's own disc extra, and what is too far on to be one.
+        let disc = [
+            ("Show - 12 [BD].mkv", 12),
+            ("Show - 13 [BD].mkv", 13),
+            ("Show - 25 [BD].mkv", 25),
+        ];
+        assert_eq!(checked(&disc[..2], -7), (false, vec![true, true]));
+        assert_eq!(checked(&disc, -7), (true, vec![true, true, false]));
+        // An AniList match goes through the resolvers instead.
+        assert_eq!(checked(&weekly, 7), (false, vec![true, true]));
+    }
+
+    #[test]
+    fn a_number_further_past_the_end_than_an_extra_is_one_to_check() {
+        let runs_past = |eps: &[i32], format: &str, count| {
+            let mut show = entry(1, count);
+            show.format = format.into();
+            let files = eps.iter().map(|n| file(Some(*n))).collect();
+            runs_past_the_end(&picked(files, show))
+        };
+        assert!(runs_past(&[1, 32], "TV", Some(12)));
+        assert!(!runs_past(&[1, 12, 15], "TV", Some(12)));
+        assert!(!runs_past(&[32], "TV", None), "still airing");
+        assert!(!runs_past(&[3], "MOVIE", Some(1)), "the third film");
+        assert!(runs_past(&[2], "ONA", Some(1)));
     }
 
     #[test]

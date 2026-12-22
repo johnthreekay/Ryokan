@@ -1110,6 +1110,7 @@ mod router_tests {
         );
         session::update(&state.import_sessions, &id, |s| {
             s.groups[0].existing = Some(ExistingSeries {
+                episodes: None,
                 id: series_id,
                 anilist_id: 100,
                 title: "Show On Disk".into(),
