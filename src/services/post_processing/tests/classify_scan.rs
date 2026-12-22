@@ -630,3 +630,47 @@ async fn a_needs_review_event_carries_the_confidence_as_a_percent() {
         "one each, scan and Reclassify"
     );
 }
+const WEB_480: &str = "[BH25] Show Title - 10 (WEB 480p) [AAAA0480].mkv";
+
+/// The file was deleted outside Ryokan and its upgrade failed. A restart
+/// must not give the row back to a file that is not there.
+#[tokio::test]
+async fn a_settled_row_with_no_file_stays_failed_over_a_restart() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put("Season 01/Show Title - S01E01.mkv", 5);
+    lib.imported(3, WEB_480, "Show Title - S01E03.mkv", 5).await;
+    lib.grabbed(&[3]).await;
+    lib.pack_grab("failedpack", &[3], "failed").await;
+
+    lib.scan().await;
+    assert_eq!(lib.tag(3).await.unwrap().0, "failed");
+    crate::models::migrate(&lib.db).await.unwrap();
+    assert_eq!(lib.tag(3).await.unwrap().0, "failed");
+}
+
+/// An empty media root is what a share that is not mounted leaves. Nothing
+/// is settled over it, and the file has its tag again once it is back.
+#[tokio::test]
+async fn a_row_over_an_empty_media_root_keeps_the_files_release() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    // An episode on record tells the empty root from a new library's.
+    let other = "[Group] Show Title - 01 [WEB 480p].mkv";
+    lib.imported(1, other, "Show Title - S01E01.mkv", 5).await;
+    lib.imported(3, WEB_480, "Show Title - S01E03.mkv", 5).await;
+    lib.grabbed(&[3]).await;
+    lib.pack_grab("failedpack", &[3], "failed").await;
+
+    lib.scan().await;
+    assert_eq!(lib.tag(3).await.unwrap().0, "grabbed");
+    lib.put("Season 01/Show Title - S01E01.mkv", 5);
+    lib.put("Season 01/Show Title - S01E03.mkv", 5);
+    crate::models::migrate(&lib.db).await.unwrap();
+    lib.scan().await;
+    let (state, source, _, release) = lib.tag(3).await.unwrap();
+    assert_eq!(
+        (state.as_str(), source.as_str(), release.as_str()),
+        ("completed", "Web", WEB_480)
+    );
+}

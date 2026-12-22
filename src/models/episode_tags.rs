@@ -1664,20 +1664,14 @@ pub async fn grabbed_rows_with_no_download(
 ///   grab was removed and no file is known for the episode.
 /// * A `failed` tag row on an episode with a `completed` history row: a
 ///   failed upgrade's quality on the file still on disk, which read as
-///   at the cutoff. The row is rebuilt from that history row and
-///   classified by its release title, as the grab was. Leaving source
-///   and resolution empty for the classify sweep is not enough: the
-///   sweep writes Unknown, for good where there is no file to classify.
-///   A pinned row keeps its classification and gets only `completed`
-///   back.
+///   at the cutoff. The row is rebuilt from that history row
+///   ([`restore_overwritten_file_tags`]). A pinned row keeps its
+///   classification and gets only `completed` back.
 pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Error> {
     use crate::models::group_source_map::{
         ensure_schema_migrations_table, mark_migration_applied, migration_already_applied,
     };
     const ID: &str = "tags_of_ended_grabs_v1";
-    /// Between the statement that rebuilds a row and the step that
-    /// classifies it, inside the one transaction.
-    const REBUILT: &str = "rebuilt";
     ensure_schema_migrations_table(db).await?;
     if migration_already_applied(db, ID).await? {
         return Ok(());
@@ -1704,15 +1698,6 @@ pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Err
                             WHERE h.series_id = episode_quality_tags.series_id
                               AND h.episode_number = episode_quality_tags.episode_number
                               AND h.state = 'completed')";
-    let from_history = |column: &str| {
-        format!(
-            "(SELECT h.{column} FROM episode_grab_history h
-               WHERE h.series_id = episode_quality_tags.series_id
-                 AND h.episode_number = episode_quality_tags.episode_number
-                 AND h.state = 'completed'
-               ORDER BY h.grabbed_at DESC, h.id DESC LIMIT 1)"
-        )
-    };
     let statements = [
         // Tags first: they are judged by the history as it stood.
         format!(
@@ -1738,26 +1723,6 @@ pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Err
             failed = grab_in("episode_grab_history", "'failed'"),
             over = over("episode_grab_history"),
         ),
-        format!(
-            "UPDATE episode_quality_tags SET
-                 quality_tag = {quality_tag},
-                 release_title = {release_title},
-                 release_group = {release_group},
-                 state = '{REBUILT}',
-                 source = '', resolution = '', is_remux = 0, is_bdmv = 0, web_kind = '',
-                 classification_confidence = 0, needs_review = 0,
-                 classification_evidence = '', classification_attempted_at = NULL,
-                 displaced_tag = NULL,
-                 updated_at = CURRENT_TIMESTAMP
-             WHERE state = 'failed' AND COALESCE(manual_override, 0) = 0 AND {on_disk}",
-            quality_tag = from_history("quality_tag"),
-            release_title = from_history("release_title"),
-            release_group = from_history("release_group"),
-        ),
-        format!(
-            "UPDATE episode_quality_tags SET state = 'completed', updated_at = CURRENT_TIMESTAMP
-             WHERE state = 'failed' AND {on_disk}"
-        ),
     ];
     let mut tx = db.begin().await?;
     for sql in statements {
@@ -1765,44 +1730,133 @@ pub async fn repair_tags_of_ended_grabs(db: &SqlitePool) -> Result<(), sqlx::Err
             .execute(&mut *tx)
             .await?;
     }
-    let rebuilt: Vec<(i64, i32, String)> = sqlx::query_as(
-        "SELECT series_id, episode_number, release_title FROM episode_quality_tags
-         WHERE state = ?",
-    )
-    .bind(REBUILT)
-    .fetch_all(&mut *tx)
-    .await?;
-    for (series_id, episode, release_title) in rebuilt {
-        let class = crate::services::source::classify_release_sync(&release_title, None);
-        // A title that says nothing leaves the history's label and the
-        // empty columns the classify sweep looks for.
-        let known = class.source != crate::services::source::Source::Unknown
-            || class.resolution != crate::services::source::Resolution::Unknown;
-        sqlx::query(
-            "UPDATE episode_quality_tags SET
-                 state = 'completed',
-                 quality_tag = CASE WHEN ?1 THEN ?2 ELSE quality_tag END,
-                 source = CASE WHEN ?1 THEN ?3 ELSE source END,
-                 resolution = CASE WHEN ?1 THEN ?4 ELSE resolution END,
-                 is_remux = ?5, is_bdmv = ?6, web_kind = ?7,
-                 classification_confidence = ?8
-             WHERE series_id = ?9 AND episode_number = ?10",
-        )
-        .bind(known)
-        .bind(class.label())
-        .bind(class.source.as_str())
-        .bind(class.resolution.as_str())
-        .bind(i64::from(class.is_remux))
-        .bind(i64::from(class.is_bdmv))
-        .bind(class.web_kind.as_str())
-        .bind(f64::from(class.confidence))
-        .bind(series_id)
-        .bind(episode)
-        .execute(&mut *tx)
-        .await?;
-    }
+    restore_from_history(&mut tx).await?;
     mark_migration_applied(&mut tx, ID).await?;
     tx.commit().await
+}
+
+/// Give files their own tags back where a grab wrote over one and kept no
+/// copy, as versions without `displaced_tag` did. A `failed` row on an
+/// episode with a `completed` history row describes the release that never
+/// landed, so it is put right now. A `grabbed` one gets the file's tag
+/// kept in `displaced_tag`, so a grab that was under way when the version
+/// changed ends like any other.
+///
+/// Every start, not once: the older version may have run in between. A row
+/// that is right matches neither case.
+pub async fn restore_overwritten_file_tags(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    restore_from_history(&mut tx).await?;
+    tx.commit().await
+}
+
+/// What a library file is, from its history row: what its release title
+/// says, and where that names no source, the group table's as the classify
+/// sweep has it, or else the recorded label's. Left Unknown at a known
+/// resolution, a WEB file would take any WEB release for an upgrade.
+///
+/// A `BD` only the label has is not believed. It was mostly a guess (an old
+/// show's batch, a raw group once listed as BluRay), and a wrong one ends
+/// the file's upgrades for good. Unless source and resolution are both
+/// known neither is given, so that nothing is judged against the file
+/// before the sweep has read it.
+async fn quality_on_record(
+    db: &mut sqlx::SqliteConnection,
+    release_title: &str,
+    label: &str,
+) -> Result<ClassificationResult, sqlx::Error> {
+    use crate::services::source::{Resolution, Source, WebKind};
+
+    let mut class = crate::services::source::classify_release_sync(release_title, None);
+    let recorded = ClassificationResult::from_label(label);
+    if class.source == Source::Unknown {
+        let group = crate::services::source_filename::classify_filename(release_title)
+            .release_group
+            .unwrap_or_default();
+        let listed: Option<(String, String, f32)> = sqlx::query_as(
+            "SELECT source, COALESCE(web_kind, ''), confidence
+             FROM group_source_map WHERE group_name = ?",
+        )
+        .bind(group)
+        .fetch_optional(&mut *db)
+        .await?;
+        if let Some((source, web_kind, confidence)) = listed {
+            class.source = Source::from_str(&source);
+            class.web_kind = WebKind::from_str(&web_kind);
+            class.confidence = confidence;
+        } else if recorded.source != Source::BluRay {
+            class.source = recorded.source;
+            class.web_kind = recorded.web_kind;
+        }
+    }
+    if class.resolution == Resolution::Unknown {
+        class.resolution = recorded.resolution;
+    }
+    if class.source == Source::Unknown || class.resolution == Resolution::Unknown {
+        return Ok(ClassificationResult::unknown());
+    }
+    Ok(class)
+}
+
+async fn restore_from_history(db: &mut sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct Overwritten {
+        series_id: i64,
+        episode_number: i32,
+        state: String,
+        release_title: String,
+        file_quality_tag: String,
+        file_release_title: String,
+        file_release_group: String,
+    }
+
+    let rows: Vec<Overwritten> = sqlx::query_as(
+        "SELECT t.series_id, t.episode_number, t.state, t.release_title,
+                h.quality_tag AS file_quality_tag,
+                h.release_title AS file_release_title,
+                h.release_group AS file_release_group
+         FROM episode_quality_tags t
+         JOIN episode_grab_history h ON h.id = (
+             SELECT id FROM episode_grab_history
+             WHERE series_id = t.series_id AND episode_number = t.episode_number
+               AND state = 'completed'
+             ORDER BY grabbed_at DESC, id DESC LIMIT 1)
+         WHERE t.state = 'failed' OR (t.state = 'grabbed' AND t.displaced_tag IS NULL)",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for row in rows {
+        let class = quality_on_record(db, &row.file_release_title, &row.file_quality_tag).await?;
+        let file_tag = serde_json::json!({
+            "quality_tag": class.label(),
+            "release_title": row.file_release_title,
+            "release_group": row.file_release_group,
+            "source": class.source.as_str(),
+            "resolution": class.resolution.as_str(),
+            "is_remux": i64::from(class.is_remux),
+            "is_bdmv": i64::from(class.is_bdmv),
+            "web_kind": class.web_kind.as_str(),
+            "classification_confidence": class.confidence,
+            "needs_review": 0,
+            "classification_evidence": "",
+            "classification_attempted_at": null,
+        });
+        // Then a failed row ends the way a failing grab ends one.
+        sqlx::query(
+            "UPDATE episode_quality_tags SET displaced_tag = ?, state = 'grabbed'
+             WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(file_tag.to_string())
+        .bind(row.series_id)
+        .bind(row.episode_number)
+        .execute(&mut *db)
+        .await?;
+        if row.state == "failed" {
+            let episode = [row.episode_number];
+            restore_displaced_tags(db, row.series_id, &row.release_title, Some(&episode)).await?;
+        }
+    }
+    Ok(())
 }
 
 /// One-time repair (`schema_migrations` id `grabbed_tags_with_no_grab_v1`)
@@ -2723,13 +2777,8 @@ mod grab_history_state_tests {
             .unwrap();
         repair_tags_of_ended_grabs(&db).await.unwrap();
 
-        // The file's own release again, classified by its title.
-        let rebuilt = Some((
-            "completed".to_string(),
-            "Unknown".to_string(),
-            "720p".to_string(),
-            "[W] Show - 720p".to_string(),
-        ));
+        // The file's own release again, of the quality on record for it.
+        let rebuilt = web_file("[W] Show - 720p");
         assert_eq!(tag_of(&db, sid, 1).await, rebuilt);
         assert_eq!(tag_of(&db, sid, 2).await, None);
         assert_eq!(
@@ -2762,7 +2811,7 @@ mod grab_history_state_tests {
             .unwrap()
         };
         let after_the_repair = labels().await;
-        assert_eq!(after_the_repair[0], (1, "720p".to_string()));
+        assert_eq!(after_the_repair[0], (1, "WEB-720p".to_string()));
         crate::models::migrate(&db).await.unwrap();
         assert_eq!(labels().await, after_the_repair);
 
@@ -2773,6 +2822,181 @@ mod grab_history_state_tests {
             .unwrap();
         repair_tags_of_ended_grabs(&db).await.unwrap();
         assert_eq!(tag_of(&db, sid, 1).await.unwrap().0, "failed");
+    }
+
+    /// Upgrades that a version without `displaced_tag` sent, still
+    /// downloading when this one starts, or failed while the older version
+    /// ran again. The file gets its own tag back however and whenever the
+    /// grab ends.
+    #[tokio::test]
+    async fn a_grab_from_before_the_kept_tag_gives_the_file_its_tag_back() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let upgrade = "[B] Show - 1080p";
+        for ep in 1..=5 {
+            file_then_upgrade(&db, sid, ep).await;
+        }
+        // 4 was pinned since; 5 failed under the older version.
+        sqlx::query(
+            "UPDATE episode_quality_tags SET displaced_tag = NULL,
+                 manual_override = episode_number = 4,
+                 state = CASE episode_number WHEN 5 THEN 'failed' ELSE state END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        // 6: a first download, with no file under it.
+        let bd = quality(source::Source::BluRay, source::Resolution::R1080p);
+        record_grab(&db, sid, 6, &bd, upgrade, "B", 2, false)
+            .await
+            .unwrap();
+        grab_row(&db, sid, upgrade, "pending").await;
+
+        // The one-time repairs are in the ledger already.
+        crate::models::migrate(&db).await.unwrap();
+
+        // What is downloading still says so.
+        for ep in [1, 2, 3, 4, 6] {
+            let tag = tag_of(&db, sid, ep).await.unwrap();
+            assert_eq!((tag.0.as_str(), tag.3.as_str()), ("grabbed", upgrade));
+        }
+        let file = web_file("[W] Show - 720p");
+        assert_eq!(tag_of(&db, sid, 5).await, file);
+
+        // One imports; one is cancelled; the rest fail.
+        record_landed(&db, sid, 1, &bd, upgrade, "B").await.unwrap();
+        clear_grab_rows_for_removal(&db, sid, upgrade, Some(&[2]))
+            .await
+            .unwrap();
+        let grab: i64 = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        end_rows_of_grab(&db, grab, sid, upgrade, GrabEnd::Failed)
+            .await
+            .unwrap();
+        crate::models::migrate(&db).await.unwrap();
+
+        let landed = tag_of(&db, sid, 1).await.unwrap();
+        assert_eq!(
+            (landed.0.as_str(), landed.3.as_str()),
+            ("completed", upgrade)
+        );
+        assert_eq!(tag_of(&db, sid, 2).await, file);
+        assert_eq!(tag_of(&db, sid, 3).await, file);
+        let pinned = tag_of(&db, sid, 4).await.unwrap();
+        assert_eq!(
+            (pinned.0.as_str(), pinned.1.as_str(), pinned.2.as_str()),
+            ("completed", "BluRay", "1080p"),
+            "the user's pin stays"
+        );
+        assert_eq!(tag_of(&db, sid, 6).await.unwrap().0, "failed");
+    }
+
+    /// A title that names no source is no unknown file: with its WEB lost,
+    /// any WEB release would pass for an upgrade of it.
+    #[tokio::test]
+    async fn a_file_that_gets_its_tag_back_keeps_its_source() {
+        use crate::services::auto_search::resolve_existing_classification;
+        use crate::services::source::{Resolution, Source, WebKind, is_valid_upgrade};
+        const SUBS: &str = "[SubsPlease] Show Title - 01 (1080p) [A6802FB7].mkv";
+        const RAWS: &str = "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv";
+        const PLAIN: &str = "[W] Show Title - 01 [1080p].mkv";
+        const EMBER: &str = "[EMBER] Show Title - 01 [1080p].mkv";
+        let web = Some((Source::Web, "1080p"));
+        let cases = [
+            // The group table's, whatever was recorded.
+            (SUBS, "WEB-1080p", web),
+            (SUBS, "1080p", web),
+            (RAWS, "BD-1080p", web),
+            // A group the table does not have: what was recorded.
+            (PLAIN, "WEB-1080p", web),
+            // The table's kind of WEB, and the label's.
+            (EMBER, "WEB-1080p", web),
+            (PLAIN, "WEBRip-1080p", web),
+            (PLAIN, "DVD-1080p", Some((Source::Dvd, "1080p"))),
+            ("Show Title - S01E01.mkv", "WEB-1080p", web),
+            // The title first.
+            (
+                "[W] Show Title - 01 [BDRip][1080p].mkv",
+                "WEB-1080p",
+                Some((Source::BluRay, "1080p")),
+            ),
+            // Nothing sure: left to the sweep, and no upgrade until then.
+            (PLAIN, "BD-1080p", None),
+            (PLAIN, "1080p", None),
+            ("Show Title - S01E01.mkv", "Unknown", None),
+        ];
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        for (ep, (title, label, _)) in (1..).zip(cases) {
+            sqlx::query(
+                "INSERT INTO episode_grab_history
+                     (series_id, episode_number, quality_tag, release_title, file_name, state)
+                 VALUES (?, ?, ?, ?, 'file.mkv', 'completed')",
+            )
+            .bind(sid)
+            .bind(ep)
+            .bind(label)
+            .bind(title)
+            .execute(&db)
+            .await
+            .unwrap();
+            let bd = quality(Source::BluRay, Resolution::R1080p);
+            record_grab(&db, sid, ep, &bd, "[B] Show - 1080p", "B", 2, false)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE episode_quality_tags SET state = 'failed'")
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::models::migrate(&db).await.unwrap();
+
+        let tags = get_for_series(&db, sid).await.unwrap();
+        for (ep, (title, label, expected)) in (1..).zip(cases) {
+            let tag = &tags[&ep];
+            let case = format!("{title} recorded as {label}: {tag:?}");
+            assert_eq!(
+                (tag.state.as_str(), tag.release_title.as_str()),
+                ("completed", title)
+            );
+            let (source, resolution) = match expected {
+                Some((source, resolution)) => (source.as_str(), resolution),
+                None => ("Unknown", "Unknown"),
+            };
+            assert_eq!(
+                (tag.source.as_str(), tag.resolution.as_str()),
+                (source, resolution),
+                "{case}"
+            );
+            assert_eq!(tag.classification_attempted_at, None, "{case}");
+            let file = crate::services::media::EpisodeFile {
+                filename: "file.mkv".into(),
+                episode_number: ep,
+                episode_last: ep,
+                season_number: Some(1),
+                quality: String::new(),
+                size_bytes: 1,
+                size_display: String::new(),
+                modified_secs: None,
+                is_special: false,
+            };
+            let on_disk = resolve_existing_classification(&file, Some(tag));
+            let another_web = quality(Source::Web, Resolution::R1080p);
+            let unclassified =
+                on_disk.source == Source::Unknown && on_disk.resolution == Resolution::Unknown;
+            assert_eq!(unclassified, expected.is_none(), "{case}");
+            assert!(
+                unclassified
+                    || on_disk.source == Source::Dvd
+                    || !is_valid_upgrade(&on_disk, &another_web),
+                "{case}"
+            );
+        }
+        for ep in [5, 6] {
+            assert_eq!(tags[&ep].web_kind, WebKind::WebRip.as_str(), "{ep}");
+        }
     }
 
     /// A pack downloading for one series left another series' episodes

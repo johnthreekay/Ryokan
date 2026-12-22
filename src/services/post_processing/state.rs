@@ -699,6 +699,9 @@ async fn settle_rows_with_no_download(
             .await
         } else {
             let _ = episode_tags::forget_displaced_tag(&state.db, row.id, ep).await;
+            // Its history says so too, or the next start would give the
+            // row back to the file.
+            let _ = episode_tags::mark_file_history_removed(&state.db, row.id, ep).await;
             if dead.behind_imported || dead.behind_failed {
                 episode_tags::mark_grab_failed_for_episodes(
                     &state.db,

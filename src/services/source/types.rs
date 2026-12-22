@@ -355,6 +355,21 @@ impl ClassificationResult {
         }
     }
 
+    /// What a stored [`Self::label`] says. WebDl comes back without its kind,
+    /// which the label leaves out.
+    pub fn from_label(label: &str) -> Self {
+        let (quality, tier) = label.split_once(' ').unwrap_or((label, ""));
+        let (source, resolution) = quality.rsplit_once('-').unwrap_or((quality, quality));
+        Self {
+            source: Source::from_str(source),
+            resolution: Resolution::from_str(resolution),
+            is_remux: tier == "Remux",
+            web_kind: WebKind::from_str(source),
+            is_bdmv: tier == "RAW",
+            ..Self::unknown()
+        }
+    }
+
     /// Ranking tuple, higher is better. Resolution leads, so Web-1080p beats
     /// BluRay-720p. Then source and BluRay tier (plain < Remux < BDMV).
     ///
@@ -694,6 +709,45 @@ mod tests {
             cr(Source::Dvd, Resolution::R480p, false, false).label(),
             "DVD-480p"
         );
+    }
+
+    #[test]
+    fn a_label_reads_back_as_what_it_was_made_from() {
+        use Resolution::*;
+        for source in [
+            Source::Unknown,
+            Source::Tv,
+            Source::Hdtv,
+            Source::Dvd,
+            Source::Web,
+            Source::BluRay,
+        ] {
+            for resolution in [Unknown, R480p, R576p, R720p, R1080p, R2160p] {
+                for (remux, bdmv) in [(false, false), (true, false), (false, true)] {
+                    if source != Source::BluRay && (remux || bdmv) {
+                        continue;
+                    }
+                    let made = cr(source, resolution, remux, bdmv);
+                    let read = ClassificationResult::from_label(&made.label());
+                    assert_eq!(
+                        (read.source, read.resolution, read.is_remux, read.is_bdmv),
+                        (source, resolution, remux, bdmv),
+                        "{}",
+                        made.label()
+                    );
+                }
+            }
+        }
+        let rip = ClassificationResult::from_label("WEBRip-1080p");
+        assert_eq!((rip.source, rip.web_kind), (Source::Web, WebKind::WebRip));
+        for nothing in ["", "Unknown", "SDTV", "[G] Show - 01"] {
+            let read = ClassificationResult::from_label(nothing);
+            assert_eq!(
+                (read.source, read.resolution),
+                (Source::Unknown, Unknown),
+                "{nothing}"
+            );
+        }
     }
 
     #[test]
