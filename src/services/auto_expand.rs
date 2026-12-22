@@ -1124,9 +1124,16 @@ async fn expand(
     // The grab's list was read off the ticked files as if all were the
     // parent's. An episode only another entry's file has is not on it, and
     // what the grab wrote for it is undone: nothing of the parent's failed.
-    let numbers_of = |named: bool| -> std::collections::HashSet<i32> {
+    //
+    // For a film or one-episode entry a sibling's `01` is no such sign: its
+    // own file seldom has the number of its one slot.
+    let one_slot = parent_row.as_ref().is_some_and(single_entry::has_one_slot);
+    let is_anothers = |i: &usize| named_elsewhere(*i) || (!one_slot && claimed.contains(i));
+    let numbers_of = |anothers: bool| -> std::collections::HashSet<i32> {
         (0..filenames.len())
-            .filter(|i| named_elsewhere(*i) == named && !left_specials.contains(i))
+            .filter(|i| is_anothers(i) == anothers && !left_specials.contains(i))
+            // A subtitle left beside a sibling's video holds no episode.
+            .filter(|i| auto_search::is_media_filename(&filenames[*i]))
             .filter_map(|i| media::parse_file_path_for(&filenames[i], &parent_anchors))
             .flat_map(|span| {
                 crate::services::grab_commit::file_slot_episodes(span, parent_numbering)
@@ -1887,6 +1894,75 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(grab.episode_numbers, (1..=13).collect::<Vec<_>>());
+    }
+
+    /// The next cour's subtitles are no more the first's episodes than its
+    /// videos are.
+    #[tokio::test]
+    async fn a_next_cours_subtitles_hold_no_episode_of_the_first() {
+        // The neighbor fetch goes to a dead address, for good: the refresh of
+        // an added series outlives the test.
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 990_001, "Quiet Harbor").await;
+        crate::test_support::seed_series(&db, 990_002, "Quiet Harbor Cour 2").await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12 WHERE id = ?")
+            .bind(first)
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut detail = empty_anime_detail(990_001, "Quiet Harbor", Some(12));
+        let mut sequel = related_entry(990_002, "Quiet Harbor Cour 2", Some(12));
+        sequel.relation_type = "SEQUEL".to_string();
+        detail.relations.push(sequel);
+        let title = "[Group] Quiet Harbor (01-24) [1080p]";
+        let ticked: Vec<i32> = (12..=24).collect();
+        let grab_id = grabbed_torrents::record_grab(&db, "harborpack", title, first, &ticked, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let ctx = unknown_ctx();
+        for n in &ticked {
+            episode_tags::record_grab(&db, first, *n, &ctx.classification, title, "", 0, true)
+                .await
+                .unwrap();
+        }
+        let whole_list: Vec<String> = (1..=24)
+            .flat_map(|n| {
+                ["mkv", "ass"].map(|ext| format!("[Group] Quiet Harbor - {n:02} [1080p].{ext}"))
+            })
+            .collect();
+        let mut files = whole_list.clone();
+        files[..22].fill(String::new());
+
+        expand_from_picked_files(
+            &db,
+            &files,
+            &whole_list,
+            &detail,
+            first,
+            &ticked,
+            grab_id,
+            title,
+            &ctx,
+            Numbering::default(),
+        )
+        .await;
+
+        let grab = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, [12]);
+        let tags = episode_tags::get_for_series(&db, first).await.unwrap();
+        let tagged: Vec<i32> = tags.into_keys().collect();
+        assert_eq!(tagged, [12]);
     }
 
     /// TVDB has the 40-episode first series in two seasons. Its `S02E01` is

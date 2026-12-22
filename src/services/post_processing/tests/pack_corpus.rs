@@ -465,6 +465,32 @@ async fn a_second_season_ticked_alone_goes_to_its_series() {
     }
 }
 
+/// The second cour's `13` to `25` name no other entry than the first's `01` to
+/// `12` do. The first cour's page says nothing of them, whether it gets files
+/// of its own or none.
+#[tokio::test]
+async fn a_next_cour_told_by_number_leaves_nothing_on_the_first() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (140960, 142838);
+    let starts = "[SweetSpot] Spy x Family (01-38)";
+    let before = "Family - ";
+    for (hash, ticked_from) in [("spynext", 13), ("spylastandnext", 12), ("spyboth", 1)] {
+        let ticked = |name: &str| {
+            let number = name.split_once(before).and_then(|(_, rest)| rest.get(..2));
+            let number = number.and_then(|n| n.parse::<i32>().ok());
+            number.is_some_and(|n| n >= ticked_from)
+        };
+        let (landed, first_says) = import_ticked(hash, first, &[second], starts, ticked).await;
+
+        let own: Vec<i32> = (ticked_from..=12).collect();
+        assert_eq!(numbers(&landed, first, before), own, "{hash}");
+        let next = numbers(&landed, second, before);
+        assert_eq!(next, (13..=25).collect::<Vec<_>>(), "{hash}");
+        let completed = own.iter().map(|n| (*n, "completed".to_string())).collect();
+        assert_eq!(first_says, completed, "{hash}");
+    }
+}
+
 /// `S02E11 OVA` is past the second season's ten, and no reason to file that
 /// season's first ten anywhere else.
 #[tokio::test]
