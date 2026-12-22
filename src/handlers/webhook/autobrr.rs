@@ -38,7 +38,7 @@ use crate::handlers::auth::sanitize_for_log_capped;
 use crate::models::log::LogCategory;
 use crate::models::{config, grabbed_torrents};
 use crate::services::download_client::{self, AddOutcome};
-use crate::services::{logger, rss};
+use crate::services::{grab_narrowing, logger, rss};
 
 /// The JSON body autobrr POSTs (see the module docs). Fields default, so
 /// a hand-edited template that leaves one out still parses.
@@ -484,6 +484,21 @@ pub async fn webhook_autobrr(
         .await;
         return skipped("another release of this episode was grabbed since the push arrived");
     }
+    // A pack that holds other series' films or seasons brings only this
+    // one's. The `.torrent` link carries the file list that takes; a
+    // magnet waits on peers for it.
+    let narrow_by = grab_narrowing::detail_to_narrow_by(
+        &state.db,
+        &*client,
+        &info_hash_lc,
+        series.id,
+        is_batch,
+    )
+    .await;
+    let download_url = match payload.torrent_url.trim() {
+        link if narrow_by.is_some() && !link.is_empty() => link.to_string(),
+        _ => download_url,
+    };
     // The row first, then the client (`AheadGrab`): a process that dies
     // between the two leaves a grab that is found again.
     let ahead = grabbed_torrents::AheadGrab::write(
@@ -513,11 +528,23 @@ pub async fn webhook_autobrr(
     if ahead.id().is_some() {
         last_look = None;
     }
-    let (add_outcome, canonical_id) = match client
-        .add_torrent_returning_id(&download_url, &info_hash_lc)
-        .await
+    let narrow_by = if grab_narrowing::is_downloading(&state.db, &ahead, &info_hash_lc).await {
+        None
+    } else {
+        narrow_by
+    };
+    let added = match grab_narrowing::add(
+        &state.db,
+        &*client,
+        &ahead,
+        &download_url,
+        &info_hash_lc,
+        &payload.torrent_name,
+        narrow_by.as_ref(),
+    )
+    .await
     {
-        Ok(t) => t,
+        Ok(added) => added,
         Err(e) => {
             ahead.refused().await;
             logger::error(
@@ -539,12 +566,12 @@ pub async fn webhook_autobrr(
         is_batch,
     )
     .await;
-    // Record the grab under the client's own id (`canonical_id`: the
-    // hash for BT, SAB's `nzo_id`). With no row the release is already in
+    // Record the grab under the client's own id (the hash for BT, SAB's
+    // `nzo_id`). With no row the release is already in
     // the client, so nothing is unwound: the stamps below are skipped.
     let grab_id = ahead
         .sent(
-            &canonical_id,
+            &added.hash,
             &payload.torrent_name,
             series.id,
             &recorded,
@@ -553,6 +580,11 @@ pub async fn webhook_autobrr(
         .await
         .ok()
         .flatten();
+    if let Some(detail) = &narrow_by {
+        added
+            .recorded(&state.db, &client, grab_id, &payload.torrent_name, detail)
+            .await;
+    }
     drop(last_look);
     // The tag and history rows every grab path writes. Without them the
     // episode reads as missing while it downloads, and a search grabs it
@@ -578,8 +610,7 @@ pub async fn webhook_autobrr(
             crate::models::grabbed_torrents::set_source_url(&state.db, gid, &download_url).await;
     }
     if let Some(gid) = grab_id {
-        download_client::stamp_seed_rules(&state.db, &*client, gid, &canonical_id, indexer_id)
-            .await;
+        download_client::stamp_seed_rules(&state.db, &*client, gid, &added.hash, indexer_id).await;
         // Post-processing routes by this stamp. NULL would fall back to
         // the default, wrong for a grab sent to another client.
         let _ =
@@ -600,7 +631,7 @@ pub async fn webhook_autobrr(
         .await;
     }
 
-    let outcome_label = match add_outcome {
+    let outcome_label = match added.outcome {
         AddOutcome::Added => "added",
         AddOutcome::AlreadyPresent => "already_present",
     };
@@ -624,7 +655,10 @@ pub async fn webhook_autobrr(
             "autobrr push: '{}' → series #{} ({}) [{}]{routing}",
             safe_release, series.id, series.title, outcome_label
         ),
-        &format!("indexer={safe_indexer}, filter={safe_filter}{size_label}"),
+        &format!(
+            "indexer={safe_indexer}, filter={safe_filter}{size_label}{}",
+            added.log_suffix()
+        ),
     )
     .await;
     ok(format!(

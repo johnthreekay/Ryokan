@@ -28,7 +28,9 @@ use crate::models::grabbed_torrents::{self, AheadGrab};
 use crate::models::log::LogCategory;
 use crate::models::{metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
-use crate::services::download_client::{self, DownloadClient, DownloadFile, SelectiveOutcome};
+use crate::services::download_client::{
+    self, AddOutcome, DownloadClient, DownloadFile, SelectiveOutcome,
+};
 use crate::services::{auto_search, logger, post_processing};
 
 /// How long the task started at the grab waits for the file list.
@@ -53,13 +55,57 @@ pub struct Added {
     /// The client's id for it, which goes on the grab's row.
     pub hash: String,
     pub narrowing: Narrowing,
+    /// Whether the client had it already. A narrowing add does not say.
+    pub outcome: AddOutcome,
     /// The files kept, when the client already had others wanted.
     own_files: Option<Vec<usize>>,
 }
 
+/// Whether a grab narrows its release to this series' files. Only for a
+/// torrent client: SABnzbd takes an NZB whole, and a filtered add returns
+/// no id, so the grab's row would never match its job.
+pub fn narrows_to_series(
+    client: &dyn DownloadClient,
+    info_hash: &str,
+    detail: &AnimeDetail,
+) -> bool {
+    client.protocol() == "torrent"
+        && !info_hash.is_empty()
+        && auto_search::has_selective_discriminator(detail)
+}
+
+/// The metadata RSS, autobrr and the upgrade search narrow a release with,
+/// or `None` when it is taken as it is. Only a pack is narrowed, or any
+/// release for one film of several: a trilogy's title often does not say
+/// it is one (`[nav1ko] Kizumonogatari [BD 1080p AV1 10-bit OPUS]`).
+///
+/// The cached copy only: these paths ask no provider.
+pub async fn detail_to_narrow_by(
+    db: &SqlitePool,
+    client: &dyn DownloadClient,
+    info_hash: &str,
+    series_id: i64,
+    is_batch: bool,
+) -> Option<AnimeDetail> {
+    let detail = cached_detail(db, series_id).await?;
+    let one_film_of_several = detail.effective_episode_count() == 1
+        && auto_search::extract_part_number(&detail).is_some();
+    ((is_batch || one_film_of_several) && narrows_to_series(client, info_hash, &detail))
+        .then_some(detail)
+}
+
+/// Whether the release is a download still under way, which is never
+/// narrowed: what its grab chose stays wanted. A row written ahead is the
+/// caller's own grab of a release no other holds.
+pub async fn is_downloading(db: &SqlitePool, ahead: &AheadGrab, info_hash: &str) -> bool {
+    ahead.id().is_none()
+        && grabbed_torrents::pending_series_for_hash(db, info_hash)
+            .await
+            .is_some()
+}
+
 /// Send a release to its client, narrowed to the files of `narrow_to`
-/// when the grab asks for that (never for a usenet client, which has no
-/// file selection: `search::grab::narrows_to_series`). `Err` is the
+/// when the grab asks for that ([`narrows_to_series`]). `Err` is the
 /// client's refusal.
 ///
 /// The caller records the grab, then calls [`Added::recorded`].
@@ -102,7 +148,7 @@ pub async fn add(
                 .await;
                 // The client may have taken it before the error. Adding
                 // again says so, and is the grab's second try if not.
-                let (_, hash) = client.add_torrent_returning_id(url, info_hash).await?;
+                let (outcome, hash) = client.add_torrent_returning_id(url, info_hash).await?;
                 // Under its real hash it can be a grab's download already,
                 // whose files are not this one's to choose.
                 let taken = !hash.eq_ignore_ascii_case(info_hash)
@@ -114,7 +160,12 @@ pub async fn add(
                 } else {
                     Narrowing::Owed
                 };
-                return Ok(Added { hash, narrowing });
+                return Ok(Added {
+                    hash,
+                    narrowing,
+                    outcome,
+                    own_files: None,
+                });
             }
         };
         let own_files = match &narrowing {
@@ -124,13 +175,15 @@ pub async fn add(
         return Ok(Added {
             hash: info_hash.to_string(),
             narrowing,
+            outcome: AddOutcome::Added,
             own_files,
         });
     }
-    let (_, hash) = client.add_torrent_returning_id(url, info_hash).await?;
+    let (outcome, hash) = client.add_torrent_returning_id(url, info_hash).await?;
     Ok(Added {
         hash,
         narrowing: Narrowing::NotAsked,
+        outcome,
         own_files: None,
     })
 }

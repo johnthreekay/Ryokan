@@ -16,8 +16,9 @@ use crate::{
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
-        anilist::AnimeDetail, auto_search, identify, indexers, library_root, logger, media,
-        monitoring as monitoring_service, numbering, own_season, quality, release_title,
+        anilist::AnimeDetail, auto_search, grab_narrowing, identify, indexers, library_root,
+        logger, media, monitoring as monitoring_service, numbering, own_season, quality,
+        release_title,
     },
 };
 
@@ -2460,8 +2461,33 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             skipped += 1;
             continue;
         }
-        match client.add_torrent_returning_id(&grab_url, &info_hash).await {
-            Ok((_outcome, canonical_id)) => {
+        // A pack that holds other series' films or seasons brings only this
+        // one's.
+        let narrow_by = if grab_narrowing::is_downloading(&state.db, &ahead, &info_hash).await {
+            None
+        } else {
+            grab_narrowing::detail_to_narrow_by(
+                &state.db,
+                &*client,
+                &info_hash,
+                cand.found.series.id,
+                cand.item.is_batch,
+            )
+            .await
+        };
+        match grab_narrowing::add(
+            &state.db,
+            &*client,
+            &ahead,
+            &grab_url,
+            &info_hash,
+            &cand.item.title,
+            narrow_by.as_ref(),
+        )
+        .await
+        {
+            Ok(added) => {
+                let canonical_id = added.hash.clone();
                 grabbed += 1;
                 taken.insert(bucket);
                 let action = if cand.is_upgrade { "upgrade" } else { "new" };
@@ -2520,6 +2546,11 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     .ok()
                     .flatten();
                 gates.grabs_seen.add_own(grab_id);
+                if let Some(detail) = &narrow_by {
+                    added
+                        .recorded(&state.db, &client, grab_id, &cand.item.title, detail)
+                        .await;
+                }
                 // Tag rows only with a grab behind them: this one's own
                 // row, or the pending grab of this series the release
                 // already is.
@@ -2600,9 +2631,11 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 // them. AniList ids only: a MAL-fallback row can't walk
                 // relations. Detached, with up to 180 s waiting for the
                 // file list. A usenet job is routed at import only
-                // (`auto_expand_library_from_pack`).
+                // (`auto_expand_library_from_pack`), and a narrowed pack's
+                // other files are skipped.
                 if cand.item.is_batch
                     && client.protocol() != "usenet"
+                    && added.is_whole()
                     && let Some(grab_id) = grab_id
                     && cand.found.series.anilist_id > 0
                 {

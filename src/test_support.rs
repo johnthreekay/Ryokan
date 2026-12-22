@@ -233,7 +233,7 @@ pub const STONE_OCEAN_2: Sequel = Sequel {
 };
 
 /// A finished TV entry's AniList detail, with its names and count.
-fn finished_detail(
+pub fn finished_detail(
     id: i64,
     romaji: &str,
     english: &str,

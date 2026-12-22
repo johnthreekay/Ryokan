@@ -980,7 +980,7 @@ async fn run_auto_search_targets_with_upgrades(
                 // A selective add prefers the `.torrent` URL: the client
                 // reads the file list from it without waiting on DHT.
                 let wants_selective =
-                    super::grab::narrows_to_series(&*qbit, &result.info_hash, &detail);
+                    grab_narrowing::narrows_to_series(&*qbit, &result.info_hash, &detail);
                 let url = if wants_selective && !result.torrent.is_empty() {
                     result.torrent.clone()
                 } else if !result.magnet.is_empty() {

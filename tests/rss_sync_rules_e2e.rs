@@ -24,12 +24,15 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A client that records its adds. `refuse` holds URLs it answers with
-/// an error, `queue` what `list_scoped` returns.
+/// an error, `queue` what `list_scoped` returns, `files` what a release
+/// holds. `narrowed` gets the files each narrowed add kept.
 struct RecordingClient {
     protocol: &'static str,
     add_calls: Mutex<Vec<(String, String)>>,
     refuse: Mutex<Vec<String>>,
     queue: Mutex<Vec<DownloadItem>>,
+    files: Mutex<Vec<String>>,
+    narrowed: Mutex<Vec<Vec<String>>>,
 }
 
 impl RecordingClient {
@@ -39,6 +42,8 @@ impl RecordingClient {
             add_calls: Mutex::new(Vec::new()),
             refuse: Mutex::new(Vec::new()),
             queue: Mutex::new(Vec::new()),
+            files: Mutex::new(Vec::new()),
+            narrowed: Mutex::new(Vec::new()),
         })
     }
 
@@ -89,11 +94,20 @@ impl DownloadClient for RecordingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        url: &str,
+        hash: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
+        self.add_torrent(url, hash).await?;
+        let files = self.files.lock().unwrap().clone();
+        let Some(kept) = pick(&files) else {
+            return Ok(SelectiveOutcome::FullDownload);
+        };
+        self.narrowed
+            .lock()
+            .unwrap()
+            .push(kept.iter().map(|&i| files[i].clone()).collect());
+        Ok(SelectiveOutcome::Filtered(kept))
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(self.queue.lock().unwrap().clone())
@@ -2463,6 +2477,71 @@ async fn a_monitored_film_is_taken_and_its_trailer_is_not() {
         .await
         .unwrap();
     assert_eq!(episodes, "[1]");
+}
+
+/// One film of a trilogy whose three films come in one pack: Part 2 alone
+/// in the library, and Part 3 beside it.
+#[tokio::test]
+async fn a_trilogys_pack_brings_only_the_film_it_is_taken_for() {
+    for with_part_three in [false, true] {
+        let rig = Rig::new().await;
+        let mut films = vec![(21399, "Kizumonogatari Part 2: Nekketsu")];
+        if with_part_three {
+            films.push((21400, "Kizumonogatari Part 3: Reiketsu"));
+        }
+        for (anilist_id, title) in films {
+            let id = rig.series(anilist_id, title, 1, "FINISHED").await;
+            set_format(&rig, id, "MOVIE").await;
+            sqlx::query("UPDATE series SET alternate_titles = 'Kizumonogatari' WHERE id = ?")
+                .bind(id)
+                .execute(&rig.db)
+                .await
+                .unwrap();
+            cache_detail(
+                &rig,
+                id,
+                anilist_id,
+                title,
+                "MOVIE",
+                2016,
+                (
+                    9520,
+                    "Kizumonogatari Part 1: Tekketsu",
+                    "MOVIE",
+                    1,
+                    2016,
+                    "PREQUEL",
+                ),
+            )
+            .await;
+        }
+        *rig.client.files.lock().unwrap() = (1..=3)
+            .map(|n| format!("Kizumonogatari/Kizumonogatari - 0{n} [BD 1080p].mkv"))
+            .collect();
+        rig.serve(&[item(
+            "[DB] Kizumonogatari (Complete Movie Pack) [10bit BD1080p][HEVC-x265]",
+            &hash(0x01),
+        )])
+        .await;
+
+        rig.sync().await;
+
+        let taken_for: String = sqlx::query_scalar(
+            "SELECT s.title FROM grabbed_torrents g JOIN series s ON s.id = g.series_id",
+        )
+        .fetch_one(&rig.db)
+        .await
+        .unwrap();
+        let film = if taken_for.contains("Part 2") { 2 } else { 3 };
+        assert_eq!(rig.client.added(), vec![hash(0x01)], "{taken_for}");
+        assert_eq!(
+            *rig.client.narrowed.lock().unwrap(),
+            vec![vec![format!(
+                "Kizumonogatari/Kizumonogatari - 0{film} [BD 1080p].mkv"
+            )]],
+            "{taken_for}, with Part 3: {with_part_three}"
+        );
+    }
 }
 
 // ── A title another entry can claim ──────────────────────────────────

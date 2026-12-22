@@ -18,7 +18,7 @@ use super::super::reconcile::{
     resolve_error_status, resolve_series_context, resolve_tracked_series,
 };
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
-use super::grab::{joins_own_download, narrows_to_series};
+use super::grab::joins_own_download;
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::group_filter::GroupFilter;
 
@@ -780,7 +780,8 @@ async fn search_and_send_batch(
             // A pack of a franchise's films or seasons is narrowed to this
             // entry's files, as on the other grab paths. The `.torrent`
             // link then goes first: it carries the file list.
-            let wants_selective = narrows_to_series(&*qbit, &result.info_hash, &detail);
+            let wants_selective =
+                grab_narrowing::narrows_to_series(&*qbit, &result.info_hash, &detail);
             let url = if wants_selective && !result.torrent.is_empty() {
                 result.torrent.clone()
             } else if !result.magnet.is_empty() {

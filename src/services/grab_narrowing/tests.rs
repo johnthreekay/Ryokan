@@ -707,3 +707,34 @@ async fn the_first_film_of_a_pack_records_no_file() {
         None
     );
 }
+
+/// What RSS, autobrr and the upgrade search narrow: a pack, and any release
+/// for one film of several. Not a single episode of a series, not a
+/// Usenet download, and nothing without a hash to find it by.
+#[tokio::test]
+async fn automatic_grabs_narrow_packs_and_films_of_a_set() {
+    let client = PackClient::new(Add::Narrows, films());
+    let (state, film) = library(&client, true).await;
+    let arc = seed_series(&state.db, 20829, "Owarimonogatari: Ougi Formula").await;
+    let detail = AnimeDetail {
+        id: 20829,
+        title_romaji: "Owarimonogatari: Ougi Formula".to_string(),
+        title_english: "Owarimonogatari: Ougi Formula".to_string(),
+        format: "TV".to_string(),
+        episodes: Some(12),
+        ..part_two()
+    };
+    metadata_cache::upsert(&state.db, arc, 20829, None, &detail)
+        .await
+        .unwrap();
+    let narrows = async |hash: &str, series: i64, is_batch: bool| {
+        detail_to_narrow_by(&state.db, &*client, hash, series, is_batch)
+            .await
+            .map(|detail| detail.id)
+    };
+    assert_eq!(narrows(HASH, film, true).await, Some(21399));
+    assert_eq!(narrows(HASH, film, false).await, Some(21399));
+    assert_eq!(narrows("", film, true).await, None);
+    assert_eq!(narrows(HASH, arc, true).await, Some(20829));
+    assert_eq!(narrows(HASH, arc, false).await, None);
+}

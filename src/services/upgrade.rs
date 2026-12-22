@@ -5,7 +5,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, metadata_cache, series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::source::{self, ClassificationResult};
-use crate::services::{auto_search, logger, media, own_season};
+use crate::services::{auto_search, grab_narrowing, logger, media, own_season};
 
 static UPGRADE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
@@ -980,12 +980,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     }
                 }
 
-                let url = if !result.magnet.is_empty() {
-                    result.magnet.clone()
-                } else {
-                    result.torrent.clone()
-                };
-                if url.is_empty() {
+                if result.magnet.is_empty() && result.torrent.is_empty() {
                     break;
                 }
 
@@ -1056,10 +1051,28 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     .await;
                     continue;
                 }
+                // A pack that holds other series' films or seasons brings
+                // only this one's. The `.torrent` link carries the file
+                // list that takes; a magnet waits on peers for it.
+                let narrow_by = grab_narrowing::detail_to_narrow_by(
+                    &state.db,
+                    &*client,
+                    &result.info_hash,
+                    row.id,
+                    result.is_batch,
+                )
+                .await;
+                let prefers_link = narrow_by.is_some() && !result.torrent.is_empty();
+                let url = if prefers_link || result.magnet.is_empty() {
+                    result.torrent.clone()
+                } else {
+                    result.magnet.clone()
+                };
                 picked = Some((
                     result,
                     incoming_classification,
                     upgrade,
+                    narrow_by,
                     url,
                     ep_nums,
                     release_key,
@@ -1072,6 +1085,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 result,
                 incoming_classification,
                 upgrade,
+                narrow_by,
                 url,
                 ep_nums,
                 release_key,
@@ -1138,11 +1152,25 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             if ahead.series_gone() {
                 continue 'series;
             }
-            match client
-                .add_torrent_returning_id(&url, &result.info_hash)
-                .await
+            let narrow_by =
+                if grab_narrowing::is_downloading(&state.db, &ahead, &result.info_hash).await {
+                    None
+                } else {
+                    narrow_by
+                };
+            match grab_narrowing::add(
+                &state.db,
+                &*client,
+                &ahead,
+                &url,
+                &result.info_hash,
+                &result.title,
+                narrow_by.as_ref(),
+            )
+            .await
             {
-                Ok((_outcome, canonical_id)) => {
+                Ok(added) => {
+                    let canonical_id = added.hash.clone();
                     let grab_id = ahead
                         .sent(
                             &canonical_id,
@@ -1154,6 +1182,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         .await
                         .ok()
                         .flatten();
+                    if let Some(detail) = &narrow_by {
+                        added
+                            .recorded(&state.db, &client, grab_id, &result.title, detail)
+                            .await;
+                    }
                     // Tag rows only with a grab behind them: this one's
                     // own row, or the pending grab of this series the
                     // release already is.
@@ -1179,11 +1212,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         LogCategory::Grab,
                         &format!("Upgrade grabbed: {}", result.title),
                         &format!(
-                            "series={}, target={}, group={}, tier={}{}",
+                            "series={}, target={}, group={}, tier={}{}{}",
                             title,
                             label,
                             result.group,
                             incoming_classification.label(),
+                            added.log_suffix(),
                             crate::services::auto_search::MatchProvenance::log_suffix(
                                 result.match_provenance.as_ref()
                             )
@@ -1761,6 +1795,7 @@ mod tests {
             _h: &str,
             _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
         ) -> Result<SelectiveOutcome, String> {
+            self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(self.error.into())
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {

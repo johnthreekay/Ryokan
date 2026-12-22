@@ -60,10 +60,11 @@ impl DownloadClient for RecordingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _url: &str,
-        _hash: &str,
+        url: &str,
+        hash: &str,
         _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
+        self.add_torrent(url, hash).await?;
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {

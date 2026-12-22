@@ -233,12 +233,18 @@ async fn an_info_hash_that_is_not_a_hash_returns_400() {
 }
 
 /// Accepts every add and counts them; nothing else is called on the
-/// push path. `usenet` makes it report the Usenet protocol.
+/// push path. `usenet` makes it report the Usenet protocol. `files` is what
+/// a release holds, and `narrowed` gets the link a narrowed add came with and
+/// the files it asked to keep.
 #[derive(Default)]
 struct AcceptingClient {
     adds: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     usenet: bool,
+    files: Vec<String>,
+    narrowed: NarrowedAdd,
 }
+
+type NarrowedAdd = std::sync::Arc<std::sync::Mutex<Option<(String, Option<Vec<usize>>)>>>;
 
 #[async_trait::async_trait]
 impl crate::services::download_client::DownloadClient for AcceptingClient {
@@ -258,11 +264,14 @@ impl crate::services::download_client::DownloadClient for AcceptingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _u: &str,
-        _h: &str,
-        _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        u: &str,
+        h: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-        Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
+        use crate::services::download_client::SelectiveOutcome;
+        self.add_torrent(u, h).await?;
+        *self.narrowed.lock().unwrap() = Some((u.to_string(), pick(&self.files)));
+        Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(
         &self,
@@ -338,10 +347,11 @@ impl crate::services::download_client::DownloadClient for WatchingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _u: &str,
-        _h: &str,
+        u: &str,
+        h: &str,
         _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
+        self.add_torrent(u, h).await?;
         Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(
@@ -948,7 +958,7 @@ async fn pushed_app(
         db,
         Some(std::sync::Arc::new(AcceptingClient {
             adds: adds.clone(),
-            usenet: false,
+            ..Default::default()
         })),
     );
     (state, id, adds)
@@ -1773,4 +1783,79 @@ async fn a_push_tagged_season_zero_is_a_films_and_no_episode_of_an_ona_series() 
     .await;
     assert!(body.contains("grabbed"), "body: {body}");
     assert_eq!(adds(&count), 2);
+}
+
+/// The second film of a trilogy in the library, and a pack of all three
+/// pushed for it. The push carries a magnet and the `.torrent` link.
+#[tokio::test]
+async fn a_pushed_trilogy_pack_brings_only_the_film_it_is_for() {
+    let (state, id, count) = pushed_app(
+        "Kizumonogatari II: Nekketsu-hen",
+        "Kizumonogatari Part 2: Nekketsu",
+        1,
+        "FINISHED",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', alternate_titles = 'Kizumonogatari' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let detail = crate::services::anilist::AnimeDetail {
+        format: "MOVIE".to_string(),
+        relations: vec![crate::services::anilist::RelatedEntry {
+            id: 4241,
+            id_mal: None,
+            title_romaji: "Kizumonogatari I: Tekketsu-hen".to_string(),
+            title_english: "Kizumonogatari Part 1: Tekketsu".to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "MOVIE".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(1),
+            relation_type: "PREQUEL".to_string(),
+            season_year: Some(2016),
+            media_type: "ANIME".to_string(),
+        }],
+        ..crate::test_support::finished_detail(
+            4242,
+            "Kizumonogatari II: Nekketsu-hen",
+            "Kizumonogatari Part 2: Nekketsu",
+            1,
+        )
+    };
+    crate::models::metadata_cache::upsert(&state.db, id, 4242, None, &detail)
+        .await
+        .unwrap();
+    let narrowed = NarrowedAdd::default();
+    let client = AcceptingClient {
+        adds: count.clone(),
+        files: (1..=3)
+            .map(|n| format!("Kizumonogatari/Kizumonogatari - 0{n} [BD 1080p].mkv"))
+            .collect(),
+        narrowed: narrowed.clone(),
+        ..Default::default()
+    };
+    let state = build_test_app_state(state.db.clone(), Some(std::sync::Arc::new(client)));
+
+    let hash = "a".repeat(40);
+    let link = "https://nyaa.example/download/1.torrent";
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &format!(
+            r#"{{"torrent_name": "[DB] Kizumonogatari (Complete Movie Pack) [10bit BD1080p][HEVC-x265]", "info_hash": "{hash}", "magnet_uri": "magnet:?xt=urn:btih:{hash}", "torrent_url": "{link}", "indexer": "nyaa"}}"#
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+    assert_eq!(
+        *narrowed.lock().unwrap(),
+        Some((link.to_string(), Some(vec![1])))
+    );
 }

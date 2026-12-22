@@ -861,8 +861,8 @@ mod pure_helpers {
     /// one) does not make a usenet client's grab a narrowing one.
     #[test]
     fn only_a_torrent_client_narrows_a_release() {
-        use super::super::grab::narrows_to_series;
         use crate::services::download_client::{qbittorrent::QbitClient, sabnzbd::SabClient};
+        use crate::services::grab_narrowing::narrows_to_series;
 
         let hash = "bff4afebcd50c21949ed6a06323d2120c649bd82";
         let qbit = QbitClient::new("http://q", "", "", "ryokan");
