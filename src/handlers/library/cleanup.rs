@@ -1454,6 +1454,31 @@ mod shared_folder_tests {
         anibridge::clear_cache_for_tests().await;
     }
 
+    /// TVDB's first season of SPY x FAMILY is two entries of 12 and 13
+    /// episodes, and only the first is being removed.
+    #[tokio::test]
+    async fn removing_the_first_cour_leaves_the_second_in_the_season_folder() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (21507, 405920, 1, 1, 12),
+            (142838, 405920, 1, 13, 25),
+        ])
+        .await;
+        let season: Vec<String> = (1..=25)
+            .map(|e| format!("Season 1/SPY x FAMILY - S01E{e:02}.mkv"))
+            .collect();
+        let files: Vec<&str> = season.iter().map(String::as_str).collect();
+        let library = Library::with(&files, false).await;
+        assert_eq!(
+            library.dialog().await,
+            "Its 12 episode files (12 KiB) will be deleted from disk. The series folder stays: \
+             13 other videos in it may belong to another season."
+        );
+        assert_eq!(library.remove().await["folder"], "kept");
+        assert_eq!(library.left(), [&["Season 1"], &files[12..]].concat());
+        anibridge::clear_cache_for_tests().await;
+    }
+
     /// A season on a mount that dropped reads as an empty folder: the scan
     /// can't say the folder is the series' alone.
     #[cfg(unix)]
@@ -1553,6 +1578,7 @@ mod shared_folder_tests {
         }
         // The other way round: the second season goes, and the first is
         // the one on disc.
+        anibridge::seed_tvdb_placements_for_tests(&[(21507, 307375, 2, Some(0))]).await;
         let first = "Season 1/[Judas] Mob Psycho 100 - S01E05.m2ts";
         let library = Library::with(&[SECOND_SEASON[0], first], false).await;
         sqlx::query("UPDATE series SET title_romaji = 'Mob Psycho 100 II' WHERE id = ?")
