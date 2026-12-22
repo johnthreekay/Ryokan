@@ -201,6 +201,15 @@ pub struct ProjectionContext<'a> {
     pub episode_file_format: &'a str,
 }
 
+impl ProjectionContext<'_> {
+    /// Whether a tracked series has the folder `name`, in any case.
+    fn owns_folder(&self, name: &str) -> bool {
+        self.owned_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(name))
+    }
+}
+
 /// The folder name `series::upsert` would generate for an entry: the
 /// series-folder template in the preferred title language.
 pub fn default_folder_name(
@@ -284,41 +293,30 @@ pub fn import_file_name(
     naming::episode_file(episode_file_format, &ctx).file_name
 }
 
-/// A folder name that collides with nothing: the plain name when free (or
-/// owned by a series row, which is a merge), else ` (2)`, ` (3)`, ...
-/// Returns whether a suffix was needed.
+/// The folder of a series that has none yet: the plain name when no folder
+/// on disk and no other series has it, else ` (2)`, ` (3)`, ... Another
+/// series' folder is never free, since two series in one folder read each
+/// other's files. Returns whether a suffix was needed.
 pub fn unique_folder_name(base: &str, ctx: &ProjectionContext<'_>) -> (String, bool) {
-    let taken = |name: &str| ctx.disk_folders.contains(name) && !ctx.owned_folders.contains(name);
-    if !taken(base) {
-        return (base.to_string(), false);
-    }
-    for n in 2..1000 {
-        let candidate = format!("{base} ({n})");
-        if !taken(&candidate) {
-            return (candidate, true);
-        }
-    }
-    (format!("{base} ({})", ctx.disk_folders.len() + 2), true)
+    let name = crate::models::series::unique_folder_among(base.to_string(), None, |n| {
+        ctx.disk_folders.contains(n) || ctx.owns_folder(n)
+    });
+    let suffixed = name != base;
+    (name, suffixed)
 }
 
 /// The folder a new series' files land in, picked as the import picks it:
 /// `series::upsert`'s name no other row has (`base (year)`, `base (2)`,
 /// ...), then [`unique_folder_name`] around a stranger folder on disk.
-/// [`unique_folder_name`] alone would treat another row's folder as a
-/// merge target. Returns whether either step suffixed.
+/// Returns whether either step suffixed.
 fn new_series_folder_name(
     entry: &crate::services::anilist::AnimeEntry,
     ctx: &ProjectionContext<'_>,
 ) -> (String, bool) {
     let base = default_folder_name(entry, ctx);
-    let owned: HashSet<String> = ctx
-        .owned_folders
-        .iter()
-        .map(|f| f.to_ascii_lowercase())
-        .collect();
     let row_name =
         crate::models::series::unique_folder_among(base.clone(), entry.season_year, |n| {
-            owned.contains(&n.to_ascii_lowercase())
+            ctx.owns_folder(n)
         });
     let (folder, disk_suffixed) = unique_folder_name(&row_name, ctx);
     let suffixed = disk_suffixed || row_name != base;
@@ -481,11 +479,37 @@ pub(super) fn would_replace(f: &CandidateFile, existing: Option<&ExistingSeries>
 }
 
 /// Every group's projection, for a whole review.
+///
+/// As the import goes group by group, a new series' folder is another
+/// series' for the groups after it, and a second group of the same series
+/// shares it.
 pub fn project_groups(groups: &[SeriesGroup], ctx: &ProjectionContext<'_>) -> Vec<GroupView> {
+    let mut owned = ctx.owned_folders.clone();
+    let mut given: HashMap<i64, String> = HashMap::new();
     groups
         .iter()
         .zip(&episode_losers(groups))
-        .map(|(g, losers)| project_group_among(g, losers, ctx))
+        .map(|(g, losers)| {
+            let series = series_of(g);
+            if let Some(own) = series.and_then(|id| given.get(&id)) {
+                owned.remove(own);
+            }
+            let ctx = ProjectionContext {
+                owned_folders: &owned,
+                ..*ctx
+            };
+            let view = project_group_among(g, losers, &ctx);
+            if let Some(id) = series
+                && view.kind == GroupKind::New
+                && view.counts.writes() > 0
+            {
+                given.insert(id, view.folder_name.clone());
+            }
+            if let Some(own) = series.and_then(|id| given.get(&id)) {
+                owned.insert(own.clone());
+            }
+            view
+        })
         .collect()
 }
 
@@ -858,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_collision_suffixes_unless_owned() {
+    fn folder_collision_suffixes() {
         let mut disk = HashSet::new();
         disk.insert("Show".to_string());
         let owned = HashSet::new();
@@ -866,11 +890,52 @@ mod tests {
         assert_eq!(name, "Show (2)");
         assert!(collided);
 
-        let mut owned = HashSet::new();
-        owned.insert("Show".to_string());
+        // Another series' folder is no freer than a stranger's, whether it
+        // is on disk yet or not.
+        let owned: HashSet<String> = ["show (2)".to_string()].into_iter().collect();
         let (name, collided) = unique_folder_name("Show", &ctx(&owned, &disk));
-        assert_eq!(name, "Show");
+        assert_eq!(name, "Show (3)");
+        assert!(collided);
+
+        let (name, collided) = unique_folder_name("Other", &ctx(&owned, &disk));
+        assert_eq!(name, "Other");
         assert!(!collided);
+
+        // The suffix fits a name that is as long as a name can be.
+        let long = "n".repeat(naming::MAX_COMPONENT_BYTES);
+        let disk: HashSet<String> = [long.clone()].into_iter().collect();
+        let (name, _) = unique_folder_name(&long, &ctx(&owned, &disk));
+        assert!(name.ends_with(" (2)"), "{name}");
+        assert!(name.len() <= naming::MAX_COMPONENT_BYTES, "{name}");
+    }
+
+    /// Two series called Dororo in English and a stranger's `Dororo` in the
+    /// media root: the review gives each a folder of its own, as the import
+    /// does. A second folder of the first one is the same series.
+    #[test]
+    fn new_series_of_one_review_do_not_share_a_folder() {
+        let owned = HashSet::new();
+        let disk: HashSet<String> = ["Dororo".to_string()].into_iter().collect();
+        let of = |name: &str, episode: i32, id: i64, year: i32| {
+            let mut e = entry(id, "Dororo", "Dororo");
+            e.season_year = Some(year);
+            group(vec![file(name, Some(episode))], vec![e], Some(0))
+        };
+        let groups = [
+            of("Dororo - 01.mkv", 1, 101347, 2019),
+            of("Dororo (1969) - 01.mkv", 1, 5760, 1969),
+            of("Dororo - 02.mkv", 2, 101347, 2019),
+        ];
+        let views = project_groups(&groups, &ctx(&owned, &disk));
+        let folders: Vec<&str> = views.iter().map(|v| v.folder_name.as_str()).collect();
+        assert_eq!(folders, vec!["Dororo (2)", "Dororo (3)", "Dororo (2)"]);
+
+        // A group that writes nothing takes no folder.
+        let mut left_out = groups.clone();
+        left_out[0].files[0].selected = false;
+        left_out[2].files[0].selected = false;
+        let views = project_groups(&left_out, &ctx(&owned, &disk));
+        assert_eq!(views[1].folder_name, "Dororo (2)");
     }
 
     /// A Replace takes the library's file of every episode the new file

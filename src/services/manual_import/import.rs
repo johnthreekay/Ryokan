@@ -375,8 +375,8 @@ pub async fn run_import(
     let mut sync_wanted = false;
     let mut future_seasons_roots: Vec<i64> = Vec::new();
 
-    // Folders owned by a series row: a same-named folder on disk is a
-    // merge target, not a collision. Grows as this run creates series.
+    // Folders owned by a series row, which no other series may be given.
+    // Grows as this run creates series.
     let mut owned_folders: HashSet<String> = series::get_all(&state.db)
         .await
         .unwrap_or_default()
@@ -477,7 +477,7 @@ pub async fn run_import(
 
         // Folder: a created series keeps the upsert's name unless an
         // unowned folder of that name exists (the preview showed the
-        // suffixed name). A tracked series with no folder, or an unusable
+        // suffixed name, which no other series has either). A tracked series with no folder, or an unusable
         // one (`.` / `..` from an old row, which would put files in or
         // above the media root), gets one the same way.
         let usable = media::usable_folder_name(&row.folder_name);
@@ -2473,6 +2473,96 @@ mod tests {
         assert!(
             !f.media.join("Show/Season 01").exists(),
             "the stranger's folder is untouched"
+        );
+    }
+
+    /// Dororo (2019) and Dororo (1969), both "Dororo" in English.
+    fn the_two_dororos() -> (AnimeEntry, AnimeEntry) {
+        let of = |id: i64, romaji: &str, year: i32| {
+            let mut e = entry(id, "Dororo");
+            e.title_romaji = romaji.into();
+            e.season_year = Some(year);
+            e
+        };
+        (
+            of(101347, "Dororo", 2019),
+            of(5760, "Dororo to Hyakkimaru", 1969),
+        )
+    }
+
+    /// The folder each of the two has, and the episodes the scan reads in
+    /// it.
+    async fn dororo_folders(f: &Fixture) -> Vec<(String, Vec<i32>)> {
+        let root = f.media.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        for id in [101347, 5760] {
+            let row = series::get_by_anilist_id(&f.state.db, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let episodes = media::scan_series_folder(&root, &row.folder_name)
+                .await
+                .iter()
+                .map(|f| f.episode_number)
+                .collect();
+            out.push((row.folder_name, episodes));
+        }
+        out
+    }
+
+    /// A stranger's `Dororo` in the media root pushes the first of the two
+    /// to `Dororo (2)`, which is then the first one's and not the second's.
+    #[tokio::test]
+    async fn two_same_titled_series_beside_a_stranger_folder_get_one_each() {
+        let f = fixture("copy", false).await;
+        touch(&f.media.join("Dororo/stranger.txt"));
+        let (new, old) = the_two_dororos();
+        let g1 = group(
+            vec![candidate(&f.src, "Dororo (2019)/Dororo - 01.mkv", Some(1))],
+            new,
+        );
+        let g2 = group(
+            vec![candidate(&f.src, "Dororo (1969)/Dororo - 02.mkv", Some(2))],
+            old,
+        );
+        let id = ready_session(&f.state, &f.src, ImportMode::Copy, vec![g1, g2]);
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(report.files_written, 2, "{report:?}");
+        assert_eq!(
+            dororo_folders(&f).await,
+            vec![
+                ("Dororo (2)".to_string(), vec![1]),
+                ("Dororo (3)".to_string(), vec![2]),
+            ]
+        );
+        let left: Vec<_> = fs::read_dir(f.media.join("Dororo"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(left, vec!["stranger.txt"]);
+    }
+
+    /// The same two in imports of their own, another day.
+    #[tokio::test]
+    async fn a_later_import_does_not_take_a_same_titled_series_folder() {
+        let f = fixture("copy", false).await;
+        touch(&f.media.join("Dororo/stranger.txt"));
+        let (new, old) = the_two_dororos();
+        for (rel, episode, entry) in [
+            ("Dororo/Dororo - 01 [BD 1080p].mkv", 1, new),
+            ("Dororo to Hyakkimaru/Dororo to Hyakkimaru - 02.mkv", 2, old),
+        ] {
+            let g = group(vec![candidate(&f.src, rel, Some(episode))], entry);
+            let id = ready_session(&f.state, &f.src, ImportMode::Copy, vec![g]);
+            run_import(f.state.clone(), id, OPTS).await.unwrap();
+        }
+        assert_eq!(
+            dororo_folders(&f).await,
+            vec![
+                ("Dororo (2)".to_string(), vec![1]),
+                ("Dororo (3)".to_string(), vec![2]),
+            ]
         );
     }
 

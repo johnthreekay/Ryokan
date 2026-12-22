@@ -105,7 +105,7 @@ The **Import** button shows how many files will be written and how much space th
 
 What the import does:
 
-- **New series** are added the way **Add New** adds them, monitored as you chose in the bar or on their row.
+- **New series** are added the way **Add New** adds them, monitored as you chose in the bar or on their row. If the media root already has a folder of that name, or another series uses it, the new one gets a number: `Dororo (2)`.
 - **Series already in your library** keep their monitoring and folder.
 - **Replaced files** go to the recycle bin if you have one, and are deleted otherwise. Only a file whose name says it is that episode is replaced. Specials, extras and other seasons' files in the series folder stay where they are.
 - Each imported episode gets a quality tag, and Ryokan writes artwork and the [files your media server reads](configuration.md#media-server-files).
