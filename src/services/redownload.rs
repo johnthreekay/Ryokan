@@ -193,7 +193,7 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
     let state = state.clone();
     tokio::spawn(async move {
         use crate::handlers::library::search::{
-            AutoSearchQuery, auto_search_series, run_auto_search_targets,
+            AutoSearchQuery, auto_search_series, run_replacement_search,
         };
         let _ =
             grabbed_torrents::block_not_fetched(&state.db, series_id, grab_id, WINDOW_HOURS).await;
@@ -203,12 +203,10 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
                     Ok(Some(cached)) => auto_search::SearchTarget::for_episode(&cached.detail, ep),
                     _ => auto_search::SearchTarget::Episode(ep),
                 };
-                run_auto_search_targets(
+                run_replacement_search(
                     &state,
-                    series_id,
+                    &series_row,
                     vec![target],
-                    false,
-                    Some(series_id),
                     crate::services::nyaa::Asked::Automatically,
                 )
                 .await

@@ -117,55 +117,89 @@ pub(super) async fn auto_expand_library_from_pack(
     .await
 }
 
-/// `asked`: whether a person waits on the search, which sends it to
-/// Nyaa during a cooldown already running when a target's search
-/// begins (`nyaa::Asked`; a person's `since` is set there).
-pub async fn run_auto_search_targets(
-    state: &AppState,
-    request_id: i64,
-    targets: Vec<auto_search::SearchTarget>,
-    allow_batch: bool,
-    series_id: Option<i64>,
-    asked: nyaa::Asked,
-) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
-    run_auto_search_targets_with_upgrades(
-        state,
-        request_id,
-        false,
-        targets,
-        allow_batch,
-        series_id,
-        UpgradeContext::default(),
-        asked,
-    )
-    .await
-}
-
-/// [`run_auto_search_targets`] for Mark failed. The person asked for
-/// another release and waits on it, so it goes out during a Nyaa
-/// cooldown, but which one is Ryokan's pick: the import may replace the
-/// file on disk with it only as an upgrade
-/// (`grabbed_torrents::is_automatic`).
+/// The search for another release of episodes of `row` whose download
+/// failed: Mark failed, the failed-download re-search, the misgrab sweep.
+///
+/// Which release it takes is Ryokan's pick, also when a person asked for
+/// another one and waits on it (`grabbed_torrents::is_automatic`): the
+/// import replaces a file on disk with it only as an upgrade. So the
+/// search is told what is on disk, or it downloads a release the import
+/// then refuses and blocklists. An episode with no file still gets the
+/// best release there is. One that another download holds is left to that
+/// download.
 pub async fn run_replacement_search(
     state: &AppState,
-    request_id: i64,
-    target: auto_search::SearchTarget,
-    series_id: i64,
+    row: &series::Series,
+    targets: Vec<auto_search::SearchTarget>,
+    asked: nyaa::Asked,
 ) -> Result<auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
-    run_auto_search_targets_with_upgrades(
-        state,
-        request_id,
-        false,
-        vec![target],
-        false,
-        Some(series_id),
-        UpgradeContext {
+    let cfg = config::get_config(&state.db)
+        .await
+        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .unwrap_or_default();
+    // Before the files and tags it is judged by (`GrabsSeen::read`).
+    let grabs_seen = GrabsSeen::read(&state.db, Some(row.id)).await;
+    let downloading = episode_tags::downloading_episodes(&state.db, row.id).await;
+    let (under_way, targets): (Vec<_>, Vec<_>) = targets
+        .into_iter()
+        .partition(|target| downloading.contains(&own_episode(target)));
+    let mut report = if targets.is_empty() {
+        auto_search::AutoSearchReport {
+            notes: Vec::new(),
+            grabbed: Vec::new(),
+            skipped: Vec::new(),
+            quality_profile: cfg.quality_profile,
+            cancelled: false,
+        }
+    } else {
+        let files = crate::services::own_season::read_files(
+            &state.db,
+            row.id,
+            i64::from(row.episodes.unwrap_or(0)),
+            media::scan_series_folder(&cfg.media_root, &row.folder_name).await,
+        )
+        .await;
+        let on_disk = UpgradeContext {
+            // None for the targets: with one, the search judges only the
+            // best release for the episode and never the next.
+            classifications: std::collections::HashMap::new(),
+            quality_tags: episode_tags::get_for_series(&state.db, row.id)
+                .await
+                .unwrap_or_default(),
+            disk_files: files.present(),
+            unclear: files.unclear_episodes(),
+            allow_pt_upgrades: row.allow_pt_upgrades,
+            allow_upgrades: row.allow_upgrades,
+            grabs_seen: Some(grabs_seen),
             ryokans_pick: true,
-            ..Default::default()
-        },
-        nyaa::Asked::by_person(),
-    )
-    .await
+        };
+        run_auto_search_targets_with_upgrades(
+            state,
+            row.id,
+            false,
+            targets,
+            false,
+            Some(row.id),
+            on_disk,
+            asked,
+        )
+        .await?
+    };
+    report.skipped.extend(under_way.iter().map(|target| {
+        format!(
+            "{}: another download of it is already under way",
+            auto_search::target_label(target)
+        )
+    }));
+    Ok(report)
+}
+
+/// The episode number a target's file has on disk.
+fn own_episode(target: &auto_search::SearchTarget) -> i32 {
+    match target {
+        auto_search::SearchTarget::Episode(n) => *n,
+        auto_search::SearchTarget::Single => 1,
+    }
 }
 
 /// What the upgrade half of a search needs to judge a found release
@@ -389,6 +423,10 @@ const MAX_REFUSALS_PER_TARGET: usize = 3;
 
 /// `by_anilist` says `request_id` is an AniList id (`?by=anilist`, see
 /// [`AutoSearchQuery::by`]); otherwise it is read internal-first.
+///
+/// `asked`: whether a person waits on the search, which sends it to
+/// Nyaa during a cooldown already running when a target's search
+/// begins (`nyaa::Asked`; a person's `since` is set there).
 #[allow(clippy::too_many_arguments)]
 async fn run_auto_search_targets_with_upgrades(
     state: &AppState,
@@ -779,10 +817,14 @@ async fn run_auto_search_targets_with_upgrades(
                         &result.title,
                     )
                     .await;
-                    passed_over.get_or_insert(format!(
-                        "skipped a release that would also replace episode {} ({})",
-                        refusal.episode, refusal.rejection
-                    ));
+                    passed_over.get_or_insert(if refusal.episode == own_episode(&search_target) {
+                        refusal.rejection.to_string()
+                    } else {
+                        format!(
+                            "skipped a release that would also replace episode {} ({})",
+                            refusal.episode, refusal.rejection
+                        )
+                    });
                 }
             }
         }

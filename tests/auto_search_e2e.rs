@@ -2259,6 +2259,90 @@ async fn misgrab_sweep_re_searches_the_whole_series_for_a_batch_grab() {
     unset_nyaa_base();
 }
 
+/// The client's failure report for a download.
+fn errored_item(hash: &str, name: &str) -> DownloadItem {
+    DownloadItem {
+        hash: hash.to_string(),
+        name: name.to_string(),
+        size: 0,
+        progress: 0.4,
+        dlspeed: 0,
+        state: "error".to_string(),
+        category: "anime".to_string(),
+        eta: 0,
+        save_path: String::new(),
+        content_path: String::new(),
+        state_kind: DownloadItemState::Errored,
+        seeding_done: false,
+    }
+}
+
+/// Pending grabs by episode list and title.
+async fn pending_grabs(db: &sqlx::SqlitePool) -> Vec<(Vec<i32>, String)> {
+    let mut grabs: Vec<_> = ryokan::models::grabbed_torrents::get_all_pending(db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|g| (g.episode_numbers, g.torrent_name))
+        .collect();
+    grabs.sort();
+    grabs
+}
+
+/// The download of an upgrade fails. The file on disk is still there, so
+/// the re-search takes nothing that is no upgrade of it: the import would
+/// refuse the release after the download and blocklist it.
+#[tokio::test]
+async fn a_failed_upgrade_is_replaced_by_an_upgrade_only() {
+    let _gate = ENV_LOCK.lock().await;
+    let failed = "[Bd] Replaced Show - 03 (1080p) [BD].mkv";
+    let web = "[One] Replaced Show - 03 (1080p) [WEB].mkv";
+    let other_bd = "[Two] Replaced Show - 03 (1080p) [BD].mkv";
+    for (listing, taken) in [
+        (vec![(failed, 0x7c01), (web, 0x7c02)], None),
+        (
+            vec![(failed, 0x7c01), (web, 0x7c02), (other_bd, 0x7c03)],
+            Some(other_bd),
+        ),
+    ] {
+        let _nyaa = nyaa_listing(&listing).await;
+        let (state, series_id, client, _root) = series_on_disk(
+            9964,
+            "Replaced Show",
+            &[(3, "(1080p) [WEB]")],
+            Config {
+                post_processing_enabled: true,
+                auto_redownload_failed: true,
+                ..default_config()
+            },
+        )
+        .await;
+        let hash = format!("{:040x}", 0x7c01);
+        ryokan::test_support::seed_grabbed_torrent(&state.db, series_id, &hash, failed, &[3]).await;
+        client
+            .listed
+            .lock()
+            .unwrap()
+            .push(errored_item(&hash, failed));
+
+        ryokan::services::post_processing::run_once(&state).await;
+
+        assert_eq!(
+            wait_for_log_like(&state.db, "Re-search after a failed download for %").await,
+            1,
+            "{}",
+            dump_logs(&state.db).await
+        );
+        let grabs = pending_grabs(&state.db).await;
+        assert_eq!(
+            grabs.iter().map(|(_, title)| title.as_str()).next(),
+            taken,
+            "{grabs:?}"
+        );
+    }
+    unset_nyaa_base();
+}
+
 /// SABnzbd could not get a release's NZB (the indexer's daily grab limit).
 /// The re-search takes the next best release, not the refused one again;
 /// a later search, with the limit reset, takes the best one.
@@ -7843,6 +7927,106 @@ async fn mark_failed_grabs_its_replacement_as_ryokans_own_pick() {
     assert_eq!(second[0].1, 1);
     assert_eq!(client.add_calls().len(), 2);
     unset_nyaa_base();
+}
+
+/// Mark failed on `title`'s grab of episode 3, the newest in its history.
+async fn mark_episode_three_failed(
+    state: &AppState,
+    series_id: i64,
+) -> ryokan::services::auto_search::AutoSearchReport {
+    let history = ryokan::models::episode_tags::get_grab_history(&state.db, series_id, 3)
+        .await
+        .unwrap();
+    let form = serde_json::from_value(serde_json::json!({ "history_id": history[0].id })).unwrap();
+    ryokan::handlers::library::episodes::mark_episode_failed(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::Json(form),
+    )
+    .await
+    .expect("mark failed")
+    .0
+}
+
+/// Mark failed on an upgrade over a WEB 1080p file. What is left is
+/// another WEB 1080p, which the import would refuse once it had
+/// downloaded. Nothing is taken, and the answer says why.
+#[tokio::test]
+async fn mark_failed_takes_no_release_the_import_would_refuse() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[
+        ("[Bd] Replaced Show - 03 (1080p) [BD].mkv", 0x7b01),
+        ("[One] Replaced Show - 03 (1080p) [WEB].mkv", 0x7b02),
+    ])
+    .await;
+    let (state, series_id, client, _root) = series_on_disk(
+        9963,
+        "Replaced Show",
+        &[(3, "(1080p) [WEB]")],
+        default_config(),
+    )
+    .await;
+    let axum::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    let first = pending_grabs(&state.db).await;
+    assert!(first[0].1.contains("[BD]"), "{first:?}");
+
+    let report = mark_episode_three_failed(&state, series_id).await;
+
+    unset_nyaa_base();
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert!(
+        report.skipped[0].contains("Existing file"),
+        "the reason is the file on disk: {report:?}"
+    );
+    assert!(pending_grabs(&state.db).await.is_empty());
+    assert_eq!(client.add_calls().len(), 1);
+}
+
+/// A second download of the episode is under way beside the one marked
+/// failed. That is the replacement: a third is not started.
+#[tokio::test]
+async fn mark_failed_leaves_the_episode_to_its_other_download() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Two] Replaced Show - 03 (1080p) [WEB].mkv", 0x7d02)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9965, "Replaced Show", &[], default_config()).await;
+    let axum::Json(report) = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((series_id, 3)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("episode search");
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    let other = "[One] Replaced Show - 03v2 (1080p) [WEB].mkv";
+    ryokan::test_support::seed_grabbed_torrent(
+        &state.db,
+        series_id,
+        &format!("{:040x}", 0x7d09),
+        other,
+        &[3],
+    )
+    .await;
+
+    let report = mark_episode_three_failed(&state, series_id).await;
+
+    unset_nyaa_base();
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert_eq!(
+        report.skipped,
+        ["Episode 3: another download of it is already under way"]
+    );
+    let pending = pending_grabs(&state.db).await;
+    assert_eq!(pending, [(vec![3], other.to_string())]);
+    assert_eq!(client.add_calls().len(), 1);
 }
 
 // ─── A one-episode entry and a series of the same name ──────────

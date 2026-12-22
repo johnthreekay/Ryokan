@@ -311,7 +311,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
                     kind: 'warn',
                     category: 'auto_search',
                     title: `No replacement for episode ${epNum}`,
-                    body: 'No other release was found.',
+                    body: (Array.isArray(data.skipped) && data.skipped[0]) || 'No other release was found.',
                 });
             }
             reloadGrabHistory(epNum);

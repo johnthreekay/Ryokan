@@ -70,7 +70,7 @@ mod shim_search_queue_tests {
 
 pub use auto_search::{
     __path_auto_search_episode, __path_auto_search_series, AutoSearchQuery, auto_search_episode,
-    auto_search_series, run_auto_search_targets, run_replacement_search,
+    auto_search_series, run_replacement_search,
 };
 pub(crate) use auto_search::{SearchScope, search_series, series_still_in_library};
 pub use grab::{

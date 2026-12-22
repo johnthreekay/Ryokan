@@ -1251,14 +1251,12 @@ pub async fn mark_episode_failed(
         .await
         .map_err(|e| (resolve_error_status(&e), e))?;
 
-    let series_id = tracked_row
-        .ok_or((
-            axum::http::StatusCode::BAD_REQUEST,
-            "Series not in library".to_string(),
-        ))?
-        .id;
+    let row = tracked_row.ok_or((
+        axum::http::StatusCode::BAD_REQUEST,
+        "Series not in library".to_string(),
+    ))?;
 
-    let failed = fail_chosen_grab(&state, series_id, episode_number, form.history_id).await?;
+    let failed = fail_chosen_grab(&state, row.id, episode_number, form.history_id).await?;
 
     let target = auto_search::SearchTarget::for_episode(&detail, episode_number);
     let state_clone = state.clone();
@@ -1266,7 +1264,13 @@ pub async fn mark_episode_failed(
     // The search and what follows run in their own task: a request dropped
     // mid-search must still take an unticked release off the blocklist.
     let handle = tokio::spawn(async move {
-        let report = run_replacement_search(&state_clone, request_id, target, series_id).await;
+        let report = run_replacement_search(
+            &state_clone,
+            &row,
+            vec![target],
+            crate::services::nyaa::Asked::by_person(),
+        )
+        .await;
         settle_failed_grab(&state_clone.db, &failed, blocklist).await;
         report
     });
