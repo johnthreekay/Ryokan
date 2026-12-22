@@ -64,7 +64,11 @@ impl DownloadClientPool {
     /// first: those of the id's protocol, or with no id, or one that tells
     /// nothing, all of them.
     pub fn could_hold(&self, id: &str) -> Vec<i64> {
-        let protocol = services::download_client::protocol_of_id(id);
+        self.ids_of(services::download_client::protocol_of_id(id))
+    }
+
+    /// The clients of a protocol, or all of them, the defaults first.
+    fn ids_of(&self, protocol: Option<&str>) -> Vec<i64> {
         let mut ids: Vec<i64> = self
             .clients
             .iter()
@@ -373,7 +377,7 @@ impl AppState {
     ///    and says it did.
     /// 2. With no stamp, or one whose client was deleted: a usenet client
     ///    for a usenet job's id
-    ///    ([`services::download_client::protocol_of_id`]). A torrent client
+    ///    ([`services::download_client::is_usenet_job_id`]). A torrent client
     ///    answers a delete of an unknown id with success and the job
     ///    stays.
     /// 3. The torrent default.
@@ -403,11 +407,10 @@ impl AppState {
                 return None;
             }
         }
-        let id = match services::download_client::protocol_of_id(hash) {
-            Some("usenet") => pool.could_hold(hash).first().copied(),
-            _ => None,
-        }
-        .or(pool.default_torrent_id)?;
+        let usenet = services::download_client::is_usenet_job_id(hash)
+            .then(|| pool.ids_of(Some("usenet")).first().copied())
+            .flatten();
+        let id = usenet.or(pool.default_torrent_id)?;
         let client = pool.clients.get(&id)?.clone();
         Some((id, client))
     }
@@ -540,6 +543,27 @@ mod resolve_grab_client_tests {
         assert_eq!(client.protocol(), "usenet");
     }
 
+    /// SABnzbd 5.x names its jobs with UUIDs. The usenet default takes
+    /// the job, not whichever usenet client the pool lists first.
+    #[tokio::test]
+    async fn null_stamp_with_a_sabnzbd_5_job_id_routes_to_the_usenet_default() {
+        let state = build_state(Some(1));
+        let mut clients = state.download_clients.read().await.clients.clone();
+        for id in 3..20 {
+            clients.insert(id, Arc::new(ProtoClient("usenet")));
+        }
+        *state.download_clients.write().await = Arc::new(DownloadClientPool {
+            clients,
+            default_torrent_id: Some(1),
+            default_usenet_id: Some(11),
+        });
+        let (id, client) = state
+            .resolve_grab_client_with_id(None, "ccfffbbf-02dd-4f22-a44d-f42d3fdc0df6")
+            .await
+            .expect("resolved");
+        assert_eq!((id, client.protocol()), (11, "usenet"));
+    }
+
     /// No stamp and a BT infohash: the torrent default.
     #[tokio::test]
     async fn null_stamp_with_bt_hash_falls_through_to_torrent_default() {
@@ -598,17 +622,6 @@ mod resolve_grab_client_tests {
         );
     }
 
-    /// SABnzbd 5 names its jobs by UUID, not `SABnzbd_nzo_`.
-    #[tokio::test]
-    async fn an_unstamped_uuid_job_routes_to_the_usenet_client() {
-        let state = build_state(Some(1));
-        let (id, _) = state
-            .resolve_grab_client_with_id(None, "5f0c1f0e-0d5a-4c1e-9a53-0f6c4e2b7a11")
-            .await
-            .expect("resolved");
-        assert_eq!(id, 2);
-    }
-
     #[tokio::test]
     async fn a_download_can_only_be_in_a_client_of_its_kind() {
         let state = build_state(Some(1));
@@ -630,6 +643,8 @@ mod resolve_grab_client_tests {
         };
         assert_eq!(several.could_hold(HASH), [6, 1, 9], "the default first");
         assert!(several.could_hold("SABnzbd_nzo_abcdef12").is_empty());
+        // SABnzbd 5 names a job with a UUID.
+        assert_eq!(pool.could_hold("ccfffbbf-02dd-4f22-a44d-f42d3fdc0df6"), [2]);
         assert_eq!(pool.could_hold("some other id"), [1, 2]);
     }
 

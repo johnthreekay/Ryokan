@@ -38,7 +38,7 @@ pub(crate) fn normalize_info_hash(raw: &str) -> Option<String> {
 
 /// The protocol of the client a grab's id came from: an info-hash is a
 /// torrent's, `SABnzbd_nzo_...` or a UUID (SABnzbd 5) a usenet job's.
-/// `None` for an id that is neither.
+/// `None` for an id that is neither, which rules no client out.
 pub(crate) fn protocol_of_id(id: &str) -> Option<&'static str> {
     if normalize_info_hash(id).is_some() {
         return Some("torrent");
@@ -46,6 +46,14 @@ pub(crate) fn protocol_of_id(id: &str) -> Option<&'static str> {
     let is_uuid = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
         && id.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
     (is_uuid || id.starts_with("SABnzbd_nzo_")).then_some("usenet")
+}
+
+/// Whether a grab's stored id is to be taken for a usenet job's, when one
+/// client has to be chosen for it. Told by what it is not, so the shape
+/// SABnzbd uses next is one too. A grab with no id is a torrent whose hash
+/// is not known yet. To rule clients out, ask [`protocol_of_id`].
+pub(crate) fn is_usenet_job_id(id: &str) -> bool {
+    !id.trim().is_empty() && normalize_info_hash(id).is_none()
 }
 
 /// Refuse a hash [`normalize_info_hash`] wouldn't accept, before it is

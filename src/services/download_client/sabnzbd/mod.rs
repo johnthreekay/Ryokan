@@ -3,10 +3,11 @@
 //! every request; there is no session.
 //!
 //! Usenet has no precomputed id: SAB returns an opaque `nzo_id`
-//! (`SABnzbd_nzo_...`) from `mode=addurl`, and every later call keys off
-//! it. So this impl overrides [`DownloadClient::add_torrent_returning_id`];
-//! callers store the id on `grabbed_torrents.hash` and pass it back as
-//! `info_hash`, used verbatim (Sonarr's `Download(...) -> string`).
+//! (`SABnzbd_nzo_...`, a UUID since 5.x) from `mode=addurl`, and every
+//! later call keys off it. So this impl overrides
+//! [`DownloadClient::add_torrent_returning_id`]; callers store the id on
+//! `grabbed_torrents.hash` and pass it back as `info_hash`, used verbatim
+//! (Sonarr's `Download(...) -> string`).
 //!
 //! Wire quirks (SAB 4.x):
 //! - Every call is `GET <base>/api?apikey=...&mode=...&output=json`. The

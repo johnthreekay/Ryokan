@@ -201,7 +201,7 @@ pub(super) async fn sources_to_unlink(
         .await
     {
         Some(client) => client.protocol() == "usenet",
-        None => crate::services::download_client::protocol_of_id(&grab.hash) == Some("usenet"),
+        None => crate::services::download_client::is_usenet_job_id(&grab.hash),
     };
     if !usenet {
         return Vec::new();
