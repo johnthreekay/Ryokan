@@ -3909,6 +3909,35 @@ fn the_number_a_name_ends_in_is_the_season() {
     assert_eq!(verdict(&roman, 2, title), Verdict::Target);
 }
 
+/// British releases count a season as a series.
+#[test]
+fn a_series_number_after_the_name_is_the_season() {
+    let g = graph(
+        &[
+            tv(
+                1575,
+                "Code Geass: Hangyaku no Lelouch",
+                "Code Geass: Lelouch of the Rebellion",
+                25,
+                2006,
+            ),
+            tv(
+                2904,
+                "Code Geass: Hangyaku no Lelouch R2",
+                "Code Geass: Lelouch of the Rebellion R2",
+                25,
+                2008,
+            ),
+        ],
+        &[(2904, 1575)],
+    );
+    let title = "[Baka-Subs] Code Geass Series 2 Episode 01";
+    assert!(verdict(&g, 1575, title).is_veto());
+    assert!(!verdict(&g, 2904, title).is_veto());
+    let first = "[Group] Code Geass Episode 01";
+    assert!(!verdict(&g, 1575, first).is_veto());
+}
+
 #[test]
 fn a_season_the_franchise_lacks_is_still_not_the_first() {
     let alone = graph(&[tv(1, "First Show", "First Show", 24, 2020)], &[]);
