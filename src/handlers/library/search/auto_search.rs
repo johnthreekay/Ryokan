@@ -76,7 +76,10 @@ pub(super) async fn auto_expand_library_from_pack(
     torrent_title: &str,
     grab_ctx: &AutoExpandGrabContext,
 ) -> usize {
-    if parent_detail.id <= 0 || info_hash.is_empty() {
+    // A usenet job is routed at import only: SAB's list for a queued job
+    // is what was posted (par2 first), and a route's file numbers would not
+    // be those of the unpacked folder.
+    if parent_detail.id <= 0 || info_hash.is_empty() || client.protocol() == "usenet" {
         return 0;
     }
 

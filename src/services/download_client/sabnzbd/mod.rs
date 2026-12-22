@@ -473,7 +473,12 @@ impl DownloadClient for SabClient {
         if !resp.status().is_success() {
             return Err(format!("SAB get_files HTTP {}", resp.status()));
         }
-        let body: GetFilesResponse = resp.json().await.unwrap_or_default();
+        // An answer that can't be read is an error: an empty list says
+        // "not ready yet", and the caller waits on it.
+        let body: GetFilesResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("SAB get_files parse failed: {}", e.without_url()))?;
         Ok(body
             .files
             .into_iter()
@@ -1134,10 +1139,19 @@ struct GetFilesResponse {
 struct GetFilesEntry {
     #[serde(default)]
     filename: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "number_or_text")]
     mb: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "number_or_text")]
     mbleft: f64,
+}
+
+/// SAB writes these numbers as text (`"mb": "1398.20"`).
+fn number_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+        .ok_or_else(|| serde::de::Error::custom(format!("not a number: {value}")))
 }
 
 // ── Wire-format helpers ─────────────────────────────────────────────

@@ -44,6 +44,10 @@ impl Sab {
         self.0.lock().unwrap().config = config;
     }
 
+    pub(super) fn list_files(&self, files: Vec<Value>) {
+        self.0.lock().unwrap().files = files;
+    }
+
     pub(super) fn deleted(&self) -> Vec<String> {
         self.0.lock().unwrap().deleted.clone()
     }

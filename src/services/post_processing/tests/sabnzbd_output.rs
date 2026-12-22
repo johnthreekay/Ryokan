@@ -166,3 +166,22 @@ async fn the_log_says_when_sabnzbd_forgets_every_finished_job() {
 }
 
 // ── SABnzbd's own file list ──────────────────────────────────────────
+
+/// SABnzbd lists what was posted, the par2 first and its numbers as text.
+/// The import goes by the unpacked folder.
+#[tokio::test]
+async fn an_import_never_goes_by_sabnzbds_list_of_posted_files() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let sab = Sab::default();
+    let posted = |name: &str| json!({"filename": name, "mb": "0.05", "mbleft": "0.00"});
+    sab.list_files(vec![posted("show.par2"), posted("show.part01.rar")]);
+    let (fx, _server) = grab_in(&sab).await;
+    let folder = fx.source_dir.join(RELEASE);
+    write(&folder.join(format!("{RELEASE}.mkv")));
+    sab.set(vec![], vec![finished(JOB, RELEASE, &folder)]);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(landed(&fx).len(), 1);
+}

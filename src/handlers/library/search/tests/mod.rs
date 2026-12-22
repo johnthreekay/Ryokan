@@ -46,6 +46,49 @@ fn test_grab_ctx() -> AutoExpandGrabContext {
     }
 }
 
+/// SABnzbd lists a queued job's posted files, par2 first, so a route made
+/// from that list would name other files than the unpacked folder holds. A
+/// usenet pack is not routed before its import, and nothing waits on it.
+#[tokio::test]
+async fn a_usenet_pack_is_not_expanded_from_the_queue() {
+    use crate::services::download_client::{DownloadClient, sabnzbd::SabClient};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::query_param};
+
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 101338, "Show Title II").await;
+    let server = MockServer::start().await;
+    let posted = |name: &str| serde_json::json!({"filename": name, "mb": "0.05", "mbleft": "0.05"});
+    Mock::given(query_param("mode", "get_files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "files": [posted("pack.par2"), posted("[Group] Show Title - 13.mkv")]
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client: std::sync::Arc<dyn DownloadClient> =
+        std::sync::Arc::new(SabClient::new(&server.uri(), "", "key", "anime"));
+
+    let added = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::auto_search::auto_expand_library_from_pack(
+            &db,
+            client,
+            "81444f9d-0358-40cd-b4a7-3ba5fd41d23e",
+            &empty_anime_detail(101338, "Show Title II"),
+            series_id,
+            &[1, 2],
+            1,
+            "[Group] Show Title II + III [1080p]",
+            &test_grab_ctx(),
+        ),
+    )
+    .await
+    .expect("nothing to wait for");
+
+    assert_eq!(added, 0);
+    server.verify().await;
+}
+
 fn related_entry(id: i64, title_english: &str, episodes: Option<i32>) -> anilist::RelatedEntry {
     anilist::RelatedEntry {
         id,

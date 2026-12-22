@@ -2019,10 +2019,23 @@ async fn import_torrent(
     // the outcome is on the row.
     filing: &mut Option<grabbed_torrents::Filing>,
 ) -> Result<ImportOutcome, ImportError> {
-    let mut files = client
-        .get_files(torrent_hash)
-        .await
-        .map_err(|e| ImportError::NoAnswer(format!("get torrent files: {}", e)))?;
+    // SAB lists a job's files only while it is queued, and names what was
+    // posted, not what it unpacked, so a finished usenet job's folder is
+    // walked instead. Never for a torrent client: an empty list means not
+    // ready or gone (qBittorrent's 404 reads as no files), and a
+    // single-file torrent's save path is the folder every download shares.
+    //
+    // The subtitle import needs to know whether the list is the client's
+    // (every file) or the walk's (videos only).
+    let files_from_walk = client.protocol() == "usenet";
+    let mut files = if files_from_walk {
+        Vec::new()
+    } else {
+        client
+            .get_files(torrent_hash)
+            .await
+            .map_err(|e| ImportError::NoAnswer(format!("get torrent files: {}", e)))?
+    };
     // Wanted videos this pass settled: landed, failed, or not the
     // import's to file (a sample, a superseded version, an extra, a
     // stranger). After the loop, every other wanted video is left behind,
@@ -2045,15 +2058,6 @@ async fn import_torrent(
         return Ok(ImportOutcome::NotReady);
     }
 
-    // SAB lists a job's files only while it is queued, so a finished
-    // usenet job's folder is walked instead. Never for a torrent client:
-    // an empty list means not ready or gone (qBittorrent's 404 reads as
-    // no files), and a single-file torrent's save path is the folder
-    // every download shares.
-    //
-    // The subtitle import needs to know whether the list is the client's
-    // (every file) or the walk's (videos only).
-    let files_from_walk = files.is_empty() && client.protocol() == "usenet";
     // The usenet job is one file in a folder other downloads share
     // (`sabnzbd::canonical_job_path`): nothing else there is its own.
     let mut lone_file = false;
@@ -2082,9 +2086,9 @@ async fn import_torrent(
                     .await
                     .ok()
                     .flatten()
-                        .unwrap_or_else(|| {
-                            "check that the download folder is mounted and that the client's download path is set to where Ryokan sees it".to_string()
-                        });
+                    .unwrap_or_else(|| {
+                        "check that the download folder is mounted and that the client's download path is set to where Ryokan sees it".to_string()
+                    });
                     logger::warn(
                         &state.db,
                         LogCategory::PostProcess,

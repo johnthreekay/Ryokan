@@ -2208,8 +2208,10 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 // shows them under that series before the import routes
                 // them. AniList ids only: a MAL-fallback row can't walk
                 // relations. Detached, with up to 180 s waiting for the
-                // file list.
+                // file list. A usenet job is routed at import only
+                // (`auto_expand_library_from_pack`).
                 if cand.item.is_batch
+                    && client.protocol() != "usenet"
                     && let Some(grab_id) = grab_id
                     && cand.found.series.anilist_id > 0
                 {

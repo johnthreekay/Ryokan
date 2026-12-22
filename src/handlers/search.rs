@@ -1068,8 +1068,11 @@ async fn send_release(
 
                 // A batch gets auto-expand once the client lists its files
                 // (up to 180 s, hence the spawn). Not for a MAL-only series
-                // (negative id): there is no AniList graph to walk.
+                // (negative id): there is no AniList graph to walk. A usenet
+                // job is routed at import only
+                // (`auto_expand_library_from_pack`).
                 if is_batch
+                    && client.protocol() != "usenet"
                     && series.anilist_id > 0
                     && let Some(grab_id) = grab_id
                 {
