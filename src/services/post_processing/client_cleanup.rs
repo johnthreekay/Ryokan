@@ -1,7 +1,8 @@
 //! Removing finished downloads from their client, gated by the client
 //! row's `remove_completed` switch (Sonarr's "Remove Completed"), and
 //! [`DownloadDeleter`], the delete behind an upgrade, an episode delete
-//! and a series removal, which no switch gates.
+//! and a series removal, which no switch gates. [`delete_with_files`] is a
+//! person's own Remove or Cancel.
 //!
 //! - [`remove_after_import`] runs on a fully imported grab: a usenet job,
 //!   or a torrent imported in move mode, has nothing left to seed.
@@ -17,8 +18,8 @@
 //!
 //! Removal deletes the client's copy of the files: the library has its own
 //! (a hardlink, a copy) or the file was moved out. SAB's `del_files=1`
-//! no-ops when the history `storage` is the parent complete folder, so the
-//! stamped `imported_source_paths` outside the media root are unlinked too.
+//! leaves what a finished job unpacked, so the stamped
+//! `imported_source_paths` outside the media root are unlinked too.
 //! With no media root nothing is unlinked.
 //!
 //! The "source files gone" rule is deliberately narrow: only rows imported
@@ -33,8 +34,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::AppState;
+use crate::models::download_clients::DownloadClientRow;
 use crate::models::log::LogCategory;
 use crate::models::{config, grabbed_torrents};
+use crate::services::download_client::sabnzbd::{Reported, reported_output};
 use crate::services::download_client::{DownloadClient, DownloadItem};
 use crate::services::logger;
 
@@ -319,6 +322,334 @@ impl DownloadDeleter {
     }
 }
 
+/// Files a delete did not take, for the person who asked for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilesLeft {
+    /// They are there, and may not be this download's alone.
+    At(PathBuf),
+    /// They are not where Ryokan looked.
+    NotFoundAt(PathBuf),
+}
+
+/// Delete a download a person asked to be rid of, with its files: the
+/// queue's Remove and Cancel download. The answer is what was left.
+///
+/// SABnzbd's `del_files` takes only what a job has not unpacked yet. What a
+/// finished job left in the complete folder is removed here, as Sonarr does
+/// it (`Sabnzbd.cs::RemoveItem`), and only when it is shown to be that
+/// job's alone ([`remove_output`]). Everything is looked up first: the job
+/// leaves the history with the delete. A failed lookup never holds the
+/// delete up.
+pub async fn delete_with_files(
+    state: &AppState,
+    client_id: i64,
+    client: &Arc<dyn DownloadClient>,
+    hash: &str,
+) -> Result<Option<FilesLeft>, String> {
+    let output = if client.protocol() == "usenet" {
+        finished_output(state, client_id, client, hash).await
+    } else {
+        None
+    };
+    client.delete(hash, true).await?;
+    let Some(output) = output else {
+        return Ok(None);
+    };
+    let (job, path, reported_at) = (
+        output.job.clone(),
+        output.path.clone(),
+        output.reported_at.clone(),
+    );
+    let removal = tokio::task::spawn_blocking(move || remove_output(&output))
+        .await
+        .unwrap_or_else(|e| Removal::Left(e.to_string()));
+    match removal {
+        Removal::NothingThere => Ok(None),
+        Removal::Removed => {
+            logger::info(
+                &state.db,
+                LogCategory::DownloadClient,
+                &format!("Deleted the files of '{job}'"),
+                &path.display().to_string(),
+            )
+            .await;
+            Ok(None)
+        }
+        Removal::NotFound => {
+            logger::warn(
+                &state.db,
+                LogCategory::DownloadClient,
+                &format!("Removed '{job}' from the download client, but its files were not found"),
+                &format!(
+                    "Looked for {}. The client had them at {reported_at}. If they are still there, \
+                     check the client's Download path.",
+                    path.display()
+                ),
+            )
+            .await;
+            Ok(Some(FilesLeft::NotFoundAt(path)))
+        }
+        Removal::Left(why) => {
+            logger::warn(
+                &state.db,
+                LogCategory::DownloadClient,
+                &format!("Removed '{job}' from the download client, but its files are still there"),
+                &format!("{}: {why}", path.display()),
+            )
+            .await;
+            Ok(Some(FilesLeft::At(path)))
+        }
+    }
+}
+
+/// What a finished usenet job left.
+struct JobOutput {
+    /// The job's name in SAB.
+    job: String,
+    /// The path in SAB's words.
+    reported_at: String,
+    /// The same as Ryokan sees it.
+    path: PathBuf,
+    /// What SAB says is there.
+    reported: Reported,
+    /// Why it may be another download's too.
+    doubt: Option<String>,
+    /// The library. Blank: nothing can be shown to be outside it.
+    media_root: String,
+    /// The clients' Download paths.
+    download_folders: Vec<PathBuf>,
+}
+
+/// What became of a job's files.
+enum Removal {
+    Removed,
+    /// Already gone from a folder Ryokan sees as SAB does.
+    NothingThere,
+    NotFound,
+    /// Still there, and why.
+    Left(String),
+}
+
+async fn finished_output(
+    state: &AppState,
+    client_id: i64,
+    client: &Arc<dyn DownloadClient>,
+    hash: &str,
+) -> Option<JobOutput> {
+    let listed = client
+        .list_scoped()
+        .await
+        .inspect_err(|e| tracing::debug!(error = %e, "could not look up a job before its delete"))
+        .ok()?;
+    let job = listed.iter().find(|i| i.hash.eq_ignore_ascii_case(hash))?;
+    if !job.state_kind.is_complete() || job.save_path.is_empty() {
+        return None;
+    }
+    let storage = client.finished_storage(hash).await.ok().flatten();
+    let (reported, at) = match storage.as_deref().filter(|storage| !storage.is_empty()) {
+        Some(storage) => reported_output(storage, &job.name, &job.category),
+        None => (Reported::Unclear, Path::new(&job.save_path)),
+    };
+    let clients = crate::models::download_clients::list_all(&state.db)
+        .await
+        .unwrap_or_default();
+    let row = clients.iter().find(|row| row.id == client_id);
+    let download_path = row.map_or("", |row| row.download_path.as_str());
+    // By the folder the job was put in, the deepest one Ryokan sees. The
+    // import goes by the job's own name instead, and finds whatever has it
+    // anywhere below the Download path: a torrent of the same release.
+    let parent = at.parent().unwrap_or(Path::new("")).to_string_lossy();
+    let map = super::client_paths::resolve(&parent, "", download_path, false).await;
+    let path = PathBuf::from(map.apply(&at.to_string_lossy()));
+
+    let in_this_client = listed.iter().any(|other| {
+        let other_at = Path::new(&other.save_path);
+        !other.hash.eq_ignore_ascii_case(hash)
+            && !other.save_path.is_empty()
+            && (other_at.starts_with(at) || at.starts_with(other_at))
+    });
+    let doubt = if in_this_client {
+        Some("another job of the same client was saved there".to_string())
+    } else if row.is_none() {
+        Some("the client's settings could not be read".to_string())
+    } else if reported == Reported::Unclear || tokio::fs::symlink_metadata(&path).await.is_err() {
+        // Not deleted whatever the other clients say.
+        None
+    } else {
+        another_downloads(state, &clients, client_id, hash, &path).await
+    };
+    let cfg = config::get_config(&state.db).await.ok().flatten();
+    Some(JobOutput {
+        job: job.name.clone(),
+        reported_at: at.display().to_string(),
+        path,
+        reported,
+        doubt,
+        media_root: cfg.map(|cfg| cfg.media_root).unwrap_or_default(),
+        download_folders: clients
+            .iter()
+            .map(|row| row.download_path.trim())
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .collect(),
+    })
+}
+
+/// How long another client gets to list its downloads.
+const OTHER_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Why what is at `path` may be another download's than usenet job
+/// `hash`'s. A torrent of the same release has the job's name, and a
+/// Download path that points at the wrong folder makes its files look like
+/// the job's. A client that can't be asked can't be ruled out.
+async fn another_downloads(
+    state: &AppState,
+    clients: &[DownloadClientRow],
+    client_id: i64,
+    hash: &str,
+    path: &Path,
+) -> Option<String> {
+    let pool = state.download_clients.read().await.clone();
+    let not_asked = |name: &str| {
+        Some(format!(
+            "'{name}' is off or did not answer, and they may be one of its downloads"
+        ))
+    };
+    if let Some(off) = clients
+        .iter()
+        .find(|row| row.id != client_id && !pool.clients.contains_key(&row.id))
+    {
+        return not_asked(&off.name);
+    }
+    // (the download, where it can be)
+    let mut others: Vec<(String, PathBuf)> =
+        match grabbed_torrents::other_content_paths(&state.db, hash).await {
+            Ok(grabs) => grabs
+                .into_iter()
+                .map(|(name, at)| (name, PathBuf::from(at)))
+                .collect(),
+            Err(e) => return Some(format!("the other grabs could not be read: {e}")),
+        };
+    let to_ask = pool.clients.iter().filter(|(id, _)| **id != client_id);
+    let lists = futures_util::future::join_all(to_ask.map(|(id, client)| async move {
+        let list = tokio::time::timeout(OTHER_CLIENT_TIMEOUT, client.list_scoped()).await;
+        (*id, list)
+    }))
+    .await;
+    for (id, list) in lists {
+        let row = clients.iter().find(|row| row.id == id);
+        let Ok(Ok(items)) = list else {
+            return not_asked(row.map_or("Another download client", |row| &row.name));
+        };
+        let download_path = row.map_or("", |row| row.download_path.as_str());
+        for item in items {
+            // Two client rows can be one SABnzbd.
+            if item.hash.eq_ignore_ascii_case(hash) {
+                continue;
+            }
+            // Not the save path, which is every torrent's in that folder.
+            let at = match (item.content_path.is_empty(), item.save_path.is_empty()) {
+                (false, _) => item.content_path,
+                (true, false) => format!("{}/{}", item.save_path, item.name),
+                (true, true) => continue,
+            };
+            others.extend(
+                super::client_paths::places(&at, download_path)
+                    .into_iter()
+                    .map(|place| (item.name.clone(), place)),
+            );
+        }
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        others
+            .into_iter()
+            .find(|(_, other)| overlap(other, &path))
+            .map(|(name, _)| format!("the download '{name}' is there"))
+    })
+    .await
+    .unwrap_or_else(|e| Some(e.to_string()))
+}
+
+/// Whether one of the two is the other or lies inside it. By what is on
+/// disk too: a folder can be linked or mounted at two paths.
+fn overlap(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let on_disk = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    };
+    #[cfg(not(unix))]
+    let on_disk = |path: &Path| path.canonicalize().ok();
+    let holds = |outer: &Path, inner: &Path| {
+        inner.starts_with(outer)
+            || inner.ancestors().any(|dir| {
+                dir.file_name().is_some()
+                    && dir.file_name() == outer.file_name()
+                    && on_disk(outer).is_some_and(|id| on_disk(dir) == Some(id))
+            })
+    };
+    holds(a, b) || holds(b, a)
+}
+
+/// Removes the job's files when they are shown to be that job's alone.
+fn remove_output(output: &JobOutput) -> Removal {
+    let path = &output.path;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        // Where SAB and Ryokan see the same folder, the user deleted them.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && path == Path::new(&output.reported_at)
+                && path.parent().is_some_and(Path::is_dir) =>
+        {
+            return Removal::NothingThere;
+        }
+        Err(_) => return Removal::NotFound,
+    };
+    if let Some(doubt) = &output.doubt {
+        return Removal::Left(doubt.clone());
+    }
+    if !is_jobs_own(output, &meta) {
+        return Removal::Left("Ryokan cannot tell that they are this download's alone".to_string());
+    }
+    let removed = if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    removed.map_or_else(|e| Removal::Left(e.to_string()), |()| Removal::Removed)
+}
+
+/// Whether what is at the output's path is what SAB says is there: the
+/// job's folder, or its one video. A torrent that is one file can have the
+/// name of a job's folder. Never a link, never anything in the library, and
+/// never a folder that holds the library or a client's whole download
+/// folder.
+fn is_jobs_own(output: &JobOutput, meta: &std::fs::Metadata) -> bool {
+    let as_reported = match output.reported {
+        Reported::Folder => meta.is_dir(),
+        Reported::Video => meta.is_file(),
+        Reported::Unclear => false,
+    };
+    let media_root = output.media_root.trim();
+    if !as_reported || media_root.is_empty() {
+        return false;
+    }
+    let Ok(real) = output.path.canonicalize() else {
+        return false;
+    };
+    let real_or_as_is = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let library = real_or_as_is(Path::new(media_root));
+    !real.starts_with(&library)
+        && !library.starts_with(&real)
+        && !output
+            .download_folders
+            .iter()
+            .any(|folder| real_or_as_is(folder).starts_with(&real))
+}
+
 /// The client row's "Remove completed downloads" switch. A client the
 /// pool has but the table does not (only tests) reads as off: removal
 /// is the destructive side and needs the row to say yes.
@@ -386,8 +717,8 @@ async fn remove_from_client(
         grab.hash
     );
     if client.protocol() == "usenet" {
-        // SAB's del_files=1 no-ops when the history storage path is the
-        // parent complete folder; the stamped source paths are exact.
+        // SAB's del_files=1 leaves what a finished job unpacked; the
+        // stamped source paths are exact.
         let stamped = grabbed_torrents::get_imported_source_paths(&state.db, grab.id).await;
         let outside_library = paths_outside(&stamped, &cfg.media_root);
         if !outside_library.is_empty() {

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::AppState;
 use crate::models::grabbed_torrents;
 use crate::services::download_client::{DownloadClient, DownloadItemState};
+use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
 
 /// The client a queue action (pause, resume, delete) goes to. `listed_by`,
 /// the client whose queue listed the item (the row's `data-client`),
@@ -26,14 +27,14 @@ async fn resolve_client_for_hash(
     state: &AppState,
     hash: &str,
     listed_by: Option<i64>,
-) -> Option<Arc<dyn DownloadClient>> {
+) -> Option<(i64, Arc<dyn DownloadClient>)> {
     if let Some(id) = listed_by
         && let Some(client) = state.client_by_id(id).await
     {
-        return Some(client);
+        return Some((id, client));
     }
     let dc_id = grabbed_torrents::client_id_for_hash(&state.db, hash).await;
-    state.resolve_grab_client(dc_id, hash).await
+    state.resolve_grab_client_with_id(dc_id, hash).await
 }
 
 struct QueueTorrentView {
@@ -527,7 +528,7 @@ pub async fn api_pause_torrent(
     State(state): State<AppState>,
     Json(form): Json<TorrentActionForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let client = resolve_client_for_hash(&state, &form.hash, form.client_id)
+    let (_, client) = resolve_client_for_hash(&state, &form.hash, form.client_id)
         .await
         .ok_or((
             axum::http::StatusCode::BAD_REQUEST,
@@ -556,7 +557,7 @@ pub async fn api_resume_torrent(
     State(state): State<AppState>,
     Json(form): Json<TorrentActionForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let client = resolve_client_for_hash(&state, &form.hash, form.client_id)
+    let (_, client) = resolve_client_for_hash(&state, &form.hash, form.client_id)
         .await
         .ok_or((
             axum::http::StatusCode::BAD_REQUEST,
@@ -574,7 +575,7 @@ pub async fn api_resume_torrent(
     path = "/api/downloads/delete",
     tag = "Downloads",
     summary = "Delete a torrent",
-    description = "Remove a torrent from the configured download client. Optionally delete downloaded files.",
+    description = "Remove a torrent from the configured download client. Optionally delete downloaded files. `files_left` in the answer is the path of files that were not deleted, `files_not_found` the path where they were looked for in vain.",
     request_body = TorrentDeleteForm,
     responses(
         (status = 200, description = "Torrent deleted", body = serde_json::Value),
@@ -585,17 +586,29 @@ pub async fn api_delete_torrent(
     State(state): State<AppState>,
     Json(form): Json<TorrentDeleteForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let client = resolve_client_for_hash(&state, &form.hash, form.client_id)
+    let (client_id, client) = resolve_client_for_hash(&state, &form.hash, form.client_id)
         .await
         .ok_or((
             axum::http::StatusCode::BAD_REQUEST,
             "Download client not configured".to_string(),
         ))?;
-    client
-        .delete(&form.hash, form.delete_files)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(serde_json::json!({"ok": true})))
+    let left = if form.delete_files {
+        delete_with_files(&state, client_id, &client, &form.hash).await
+    } else {
+        client.delete(&form.hash, false).await.map(|()| None)
+    }
+    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut body = serde_json::json!({"ok": true});
+    match left {
+        Some(FilesLeft::At(path)) => {
+            body["files_left"] = serde_json::json!(path.display().to_string());
+        }
+        Some(FilesLeft::NotFoundAt(path)) => {
+            body["files_not_found"] = serde_json::json!(path.display().to_string());
+        }
+        None => {}
+    }
+    Ok(Json(body))
 }
 
 #[utoipa::path(

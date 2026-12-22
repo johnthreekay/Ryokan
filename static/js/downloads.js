@@ -77,7 +77,21 @@ function queueAction(action, failed, body) {
         body: JSON.stringify(body),
     })
         .then(async function (r) {
-            if (r.ok) return;
+            if (r.ok) {
+                const data = await r.json().catch(function () { return {}; });
+                if (data.files_left || data.files_not_found) {
+                    window.ryokanToast({
+                        kind: 'warn',
+                        category: 'download_client',
+                        title: data.files_left
+                            ? 'Removed, but its files are still there'
+                            : 'Removed, but its files were not found',
+                        body: data.files_left || `Looked for ${data.files_not_found}`,
+                        sticky: true,
+                    });
+                }
+                return;
+            }
             const text = (await r.text().catch(function () { return ''; })).trim();
             throw new Error(text && text.charAt(0) !== '<' ? text.slice(0, 400) : 'The download client refused.');
         })

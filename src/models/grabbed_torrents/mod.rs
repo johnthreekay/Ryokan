@@ -989,6 +989,21 @@ pub async fn get_client_content_path(db: &SqlitePool, grab_id: i64) -> String {
     .unwrap_or_default()
 }
 
+/// Where the downloads of every grab but `hash`'s were when they finished:
+/// (release, `client_content_path`), whatever became of the grab.
+pub async fn other_content_paths(
+    db: &SqlitePool,
+    hash: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT torrent_name, client_content_path FROM grabbed_torrents
+         WHERE COALESCE(client_content_path, '') <> '' AND lower(hash) <> lower(?)",
+    )
+    .bind(hash)
+    .fetch_all(db)
+    .await
+}
+
 /// Whether `file` is all of some grab's download: a usenet job SAB gave
 /// no folder of its own. A row stamped before that was told apart has a
 /// path below the file.

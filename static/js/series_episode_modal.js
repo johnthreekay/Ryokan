@@ -454,6 +454,18 @@ function canceledToast(epNum, data, holds) {
     }
     const what = data.cancelled > 1 ? `${data.cancelled} downloads were`
         : (holds && holds.whole_download_needed ? 'The pack was' : 'The download was');
+    const filesLeft = data.files_left || [];
+    const notFound = data.files_not_found || [];
+    if (filesLeft.length || notFound.length) {
+        return {
+            kind: 'warn',
+            category: 'library',
+            title: `Episode ${epNum} canceled, but the downloaded files `
+                + (filesLeft.length ? 'are still there' : 'were not found'),
+            body: filesLeft[0] || `Looked for ${notFound[0]}`,
+            sticky: true,
+        };
+    }
     return {
         kind: 'success',
         category: 'library',

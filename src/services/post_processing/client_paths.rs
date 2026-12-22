@@ -98,6 +98,25 @@ pub(crate) async fn resolve(
     .unwrap_or_else(|_| ClientPathMap::same_paths())
 }
 
+/// Every place `path`, as its client reports it, can be for Ryokan: each
+/// end of it below the client row's Download path, or `path` itself with
+/// none set. For showing that nothing of the client's is somewhere, where
+/// the first place that exists ([`resolve`]) proves nothing.
+pub(crate) fn places(path: &str, download_path: &str) -> Vec<PathBuf> {
+    let local = download_path.trim();
+    if local.is_empty() {
+        return vec![PathBuf::from(path)];
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    (0..parts.len())
+        .map(|from| {
+            let mut place = PathBuf::from(local);
+            place.extend(&parts[from..]);
+            place
+        })
+        .collect()
+}
+
 /// [`resolve`] with the filesystem passed in.
 ///
 /// The save path's components are tried as "this many of the last ones
@@ -273,6 +292,23 @@ mod tests {
         // missing and waits on, never `/mnt/complete` itself.
         let m = map(job, job, "/mnt/complete", true, &[]);
         assert_eq!(m.apply(job), "/mnt/complete/Show.S01E01");
+    }
+
+    #[test]
+    fn places_are_every_end_of_the_path_below_the_download_folder() {
+        assert_eq!(
+            places("/downloads/anime/Pack/", "/mnt/dl/"),
+            [
+                "/mnt/dl/downloads/anime/Pack",
+                "/mnt/dl/anime/Pack",
+                "/mnt/dl/Pack"
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(
+            places("/downloads/Pack", " "),
+            [PathBuf::from("/downloads/Pack")]
+        );
     }
 
     #[test]

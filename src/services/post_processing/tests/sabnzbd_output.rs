@@ -1,16 +1,26 @@
 //! Where SABnzbd leaves a finished job, and SABnzbd's own settings that
 //! take it out of Ryokan's reach: a Sorter, a category without job folders,
-//! a history that keeps nothing. The real `SabClient` against a scripted
-//! SABnzbd.
+//! a history that keeps nothing. And what a Remove or a Cancel does with the
+//! files. The real `SabClient` against a scripted SABnzbd.
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::landed;
-use super::run_once::{ImportFixture, state_and_reason};
+use super::run_once::{
+    ImportFixture, RecordingClient, fake_torrent, install_pool, state_and_reason,
+};
 use super::sabnzbd_failures::{JOB, RELEASE, Sab, grab_in};
 use crate::models::download_clients::set_remove_completed;
+use crate::models::grabbed_torrents;
+use crate::services::download_client::{DownloadItem, DownloadItemState};
 use crate::services::post_processing;
+use axum::extract::{Json, Path as UrlPath, Query, State};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A release that has one name on usenet and on Nyaa, its video's.
+const MIRRORED: &str = "[SubsPlease] Sousou no Frieren S2 - 06 (1080p) [31F231BC].mkv";
+const TORRENT: &str = "9c55bde28d84cded9d46963efa9187b0331b5935";
 
 /// A finished job as the history lists it.
 fn finished(id: &str, name: &str, storage: &Path) -> Value {
@@ -184,4 +194,618 @@ async fn an_import_never_goes_by_sabnzbds_list_of_posted_files() {
 
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     assert_eq!(landed(&fx).len(), 1);
+}
+
+// ── Remove and Cancel, with the files ────────────────────────────────
+
+/// The queue's Remove.
+async fn answer_to_remove(fx: &ImportFixture, delete_files: bool) -> Value {
+    let form = json!({"hash": JOB, "client_id": 1, "delete_files": delete_files});
+    let Json(answer) = crate::handlers::downloads::api_delete_torrent(
+        State(fx.state.clone()),
+        Json(serde_json::from_value(form).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answer["ok"], true);
+    answer
+}
+
+/// The queue's Remove. The path files were left at, if any.
+async fn remove(fx: &ImportFixture, delete_files: bool) -> Option<String> {
+    let answer = answer_to_remove(fx, delete_files).await;
+    assert_eq!(answer["files_not_found"], Value::Null, "{answer}");
+    answer["files_left"].as_str().map(str::to_string)
+}
+
+/// Rid of the job with its files, by the queue's Remove or by Cancel
+/// download: (where files were left, where they were not found).
+async fn rid_of(fx: &ImportFixture, cancel: bool) -> (Option<String>, Option<String>) {
+    let (left, missing) = if cancel {
+        let (_, Json(answer)) = crate::handlers::library::episodes::cancel_pending_episode(
+            State(fx.state.clone()),
+            UrlPath((fx.series_id, 5)),
+            Query(Default::default()),
+        )
+        .await;
+        assert_eq!(answer["cancelled"], 1, "{answer}");
+        assert_eq!(answer["torrent_failures"], json!([]));
+        (
+            answer["files_left"][0].clone(),
+            answer["files_not_found"][0].clone(),
+        )
+    } else {
+        let answer = answer_to_remove(fx, true).await;
+        (
+            answer["files_left"].clone(),
+            answer["files_not_found"].clone(),
+        )
+    };
+    let text = |value: Value| value.as_str().map(str::to_string);
+    (text(left), text(missing))
+}
+
+async fn set_download_path(fx: &ImportFixture, client_id: i64, path: &Path) {
+    sqlx::query("UPDATE download_clients SET download_path = ? WHERE id = ?")
+        .bind(path.display().to_string())
+        .bind(client_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+}
+
+/// A torrent client beside SABnzbd, with the folder Ryokan sees its files
+/// in. `None` is one that is switched off.
+async fn add_torrent_client(
+    fx: &ImportFixture,
+    download_path: &Path,
+    client: Option<RecordingClient>,
+) {
+    sqlx::query(
+        "INSERT INTO download_clients (id, name, kind, url, enabled) \
+         VALUES (2, 'Torrents', 'qbittorrent', 'http://127.0.0.1:9', ?)",
+    )
+    .bind(client.is_some())
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    set_download_path(fx, 2, download_path).await;
+    if let Some(client) = client {
+        let sab = fx.state.client_by_id(1).await.unwrap();
+        install_pool(
+            &fx.state,
+            vec![(1, sab, false), (2, Arc::new(client), true)],
+        )
+        .await;
+    }
+}
+
+/// A torrent as its client lists it.
+fn seeding(save_path: &str, content_path: &str) -> DownloadItem {
+    DownloadItem {
+        save_path: save_path.to_string(),
+        content_path: content_path.to_string(),
+        ..fake_torrent(TORRENT, DownloadItemState::Seeding)
+    }
+}
+
+/// `complete/anime` with the job's folder, and another job's beside it.
+fn two_jobs(fx: &ImportFixture) -> (PathBuf, PathBuf) {
+    let category = fx.source_dir.join("complete/anime");
+    let own = category.join(RELEASE);
+    let other = category.join("[Group] Show Title - 06 (1080p)");
+    write(&own.join(format!("{RELEASE}.mkv")));
+    write(&other.join("06.mkv"));
+    (own, other)
+}
+
+#[tokio::test]
+async fn removing_a_finished_job_with_its_files_takes_its_folder_and_nothing_else() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let (own, other) = two_jobs(&fx);
+    // As SABnzbd reports a job of one file.
+    sab.set(
+        vec![],
+        vec![
+            finished(JOB, RELEASE, &own.join(format!("{RELEASE}.mkv"))),
+            finished("other", "[Group] Show Title - 06 (1080p)", &other),
+        ],
+    );
+
+    assert_eq!(remove(&fx, true).await, None);
+
+    assert_eq!(sab.deleted(), vec![JOB]);
+    assert!(!own.exists());
+    assert!(other.join("06.mkv").exists());
+}
+
+#[tokio::test]
+async fn removing_a_finished_job_without_its_files_keeps_them() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let (own, _) = two_jobs(&fx);
+    sab.set(vec![], vec![finished(JOB, RELEASE, &own)]);
+
+    assert_eq!(remove(&fx, false).await, None);
+
+    assert_eq!(sab.deleted(), vec![JOB]);
+    assert!(own.join(format!("{RELEASE}.mkv")).exists());
+}
+
+/// SABnzbd in a container of its own: its path is found through the
+/// client row's Download path.
+#[tokio::test]
+async fn the_job_folder_is_looked_for_where_ryokan_sees_it() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let (own, other) = two_jobs(&fx);
+    sqlx::query("UPDATE download_clients SET download_path = ? WHERE id = 1")
+        .bind(fx.source_dir.join("complete").display().to_string())
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let inside = Path::new("/sab/complete/anime").join(RELEASE);
+    sab.set(vec![], vec![finished(JOB, RELEASE, &inside)]);
+
+    assert_eq!(remove(&fx, true).await, None);
+
+    assert!(!own.exists());
+    assert!(other.exists());
+}
+
+/// Cancel download, for a finished job the import still waits on.
+#[tokio::test]
+async fn cancelling_a_finished_job_takes_its_folder() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let (own, other) = two_jobs(&fx);
+    sab.set(vec![], vec![finished(JOB, RELEASE, &own)]);
+
+    let (_, Json(answer)) = crate::handlers::library::episodes::cancel_pending_episode(
+        State(fx.state.clone()),
+        UrlPath((fx.series_id, 5)),
+        Query(Default::default()),
+    )
+    .await;
+
+    assert_eq!(answer["cancelled"], 1, "{answer}");
+    assert_eq!(answer["files_left"], json!([]));
+    assert_eq!(sab.deleted(), vec![JOB]);
+    assert!(!own.exists());
+    assert!(other.exists());
+}
+
+/// What is not shown to be the job's alone is left, and the answer says
+/// where it is. The job itself always goes.
+#[tokio::test]
+async fn files_that_may_be_someone_elses_are_left_and_named() {
+    type Arrange = fn(&ImportFixture) -> (PathBuf, Vec<Value>);
+    let cases: [(&str, Arrange); 5] = [
+        ("another job saved in the same folder", |fx| {
+            let (own, _) = two_jobs(fx);
+            let again = finished("again", RELEASE, &own);
+            (own, vec![again])
+        }),
+        ("another job saved inside it", |fx| {
+            let (own, _) = two_jobs(fx);
+            let inner = finished("inner", "Extras", &own.join("Extras"));
+            (own, vec![inner])
+        }),
+        ("a link", |fx| {
+            let real = fx.source_dir.join("elsewhere");
+            write(&real.join("kept.mkv"));
+            let link = fx.source_dir.join(RELEASE);
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            (link, vec![])
+        }),
+        ("in the library", |fx| {
+            let folder = fx.media_root.path().join(RELEASE);
+            write(&folder.join("05.mkv"));
+            (folder, vec![])
+        }),
+        ("another client's whole download folder", |fx| {
+            let folder = fx.source_dir.join(RELEASE);
+            write(&folder.join("complete/06.mkv"));
+            (folder, vec![])
+        }),
+    ];
+    for (case, arrange) in cases {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        let (path, others) = arrange(&fx);
+        if case.contains("download folder") {
+            let none = RecordingClient::new(vec![]);
+            add_torrent_client(&fx, &path.join("complete"), Some(none)).await;
+        }
+        let mut history = vec![finished(JOB, RELEASE, &path)];
+        history.extend(others);
+        sab.set(vec![], history);
+
+        let left = remove(&fx, true).await;
+
+        assert!(path.exists(), "{case}");
+        assert_eq!(sab.deleted(), vec![JOB], "{case}");
+        assert_eq!(left.as_deref(), path.to_str(), "{case}");
+    }
+}
+
+/// No media root: nothing shows the folder is outside the library.
+#[tokio::test]
+async fn with_no_media_root_the_files_are_left() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let (own, _) = two_jobs(&fx);
+    set_config(&fx, "UPDATE config SET media_root = ''").await;
+    sab.set(vec![], vec![finished(JOB, RELEASE, &own)]);
+
+    assert_eq!(remove(&fx, true).await.as_deref(), own.to_str());
+
+    assert!(own.exists());
+}
+
+/// Files the user deleted by hand are not said to be left.
+#[tokio::test]
+async fn a_job_whose_files_are_gone_leaves_nothing_to_say() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let (own, _) = two_jobs(&fx);
+    std::fs::remove_dir_all(&own).unwrap();
+    sab.set(vec![], vec![finished(JOB, RELEASE, &own)]);
+
+    assert_eq!(remove(&fx, true).await, None);
+    assert_eq!(sab.deleted(), vec![JOB]);
+    assert_eq!(
+        grabbed_torrents::client_removed_at(&fx.db, fx.grab_id).await,
+        None
+    );
+}
+
+/// How Ryokan can know of the torrent.
+enum Known {
+    /// Not at all: added by hand, or gone from its client.
+    No,
+    /// By where its own grab finished.
+    ByGrab,
+    /// Its client lists it, at (save path, content path).
+    Listed(&'static str, &'static str),
+    /// As `Listed`, and Ryokan reaches the client's folder by a link.
+    Linked(&'static str, &'static str),
+    /// Its client does not answer.
+    NoAnswer,
+    /// Its client is switched off.
+    TurnedOff,
+}
+
+/// SABnzbd saves where Ryokan can't see (its image's default), and its
+/// Download path is the folder the torrents are in. The torrent of the same
+/// release looks like the job's files, and stays.
+#[tokio::test]
+async fn a_torrent_of_the_release_outlives_the_usenet_job() {
+    const COMPLETE: &str = "/config/Downloads/complete";
+    const PACK: &str = "anime/[Group] Show Title - 05 (1080p)";
+    let one_file = format!("{MIRRORED}/{MIRRORED}");
+    // (what SABnzbd reports, the job's name, the torrent's files, what is
+    // at the job's place, how the torrent is known)
+    let cases: [(String, &str, String, String, Known); 11] = [
+        (
+            format!("anime/{one_file}"),
+            MIRRORED,
+            format!("anime/{MIRRORED}"),
+            format!("anime/{MIRRORED}"),
+            Known::No,
+        ),
+        // Without the category's folder in common.
+        (
+            format!("tv/{one_file}"),
+            MIRRORED,
+            MIRRORED.to_string(),
+            MIRRORED.to_string(),
+            Known::No,
+        ),
+        // Several files, or a category without job folders: the path is
+        // the video's either way.
+        (
+            format!("anime/{MIRRORED}"),
+            MIRRORED,
+            format!("anime/{MIRRORED}"),
+            format!("anime/{MIRRORED}"),
+            Known::No,
+        ),
+        (
+            PACK.to_string(),
+            RELEASE,
+            format!("{PACK}/05.mkv"),
+            PACK.to_string(),
+            Known::ByGrab,
+        ),
+        (
+            PACK.to_string(),
+            RELEASE,
+            format!("{PACK}/05.mkv"),
+            PACK.to_string(),
+            Known::Listed(
+                "/downloads/anime",
+                "/downloads/anime/[Group] Show Title - 05 (1080p)",
+            ),
+        ),
+        (
+            PACK.to_string(),
+            RELEASE,
+            format!("{PACK}/05.mkv"),
+            PACK.to_string(),
+            Known::Linked(
+                "/downloads/anime",
+                "/downloads/anime/[Group] Show Title - 05 (1080p)",
+            ),
+        ),
+        // The torrent's one file, in a folder made for it.
+        (
+            PACK.to_string(),
+            RELEASE,
+            format!("{PACK}/05.mkv"),
+            PACK.to_string(),
+            Known::Listed(
+                "/downloads/anime/[Group] Show Title - 05 (1080p)",
+                "/downloads/anime/[Group] Show Title - 05 (1080p)/05.mkv",
+            ),
+        ),
+        // One folder of the torrent's.
+        (
+            PACK.to_string(),
+            RELEASE,
+            format!("{PACK}/05.mkv"),
+            PACK.to_string(),
+            Known::Listed("/downloads", "/downloads/anime"),
+        ),
+        (
+            PACK.to_string(),
+            RELEASE,
+            format!("{PACK}/05.mkv"),
+            PACK.to_string(),
+            Known::NoAnswer,
+        ),
+        (
+            PACK.to_string(),
+            RELEASE,
+            format!("{PACK}/05.mkv"),
+            PACK.to_string(),
+            Known::TurnedOff,
+        ),
+        // The category makes no job folders.
+        (
+            format!("{PACK}.mkv"),
+            RELEASE,
+            format!("{PACK}.mkv"),
+            format!("{PACK}.mkv"),
+            Known::Listed(
+                "/downloads/anime",
+                "/downloads/anime/[Group] Show Title - 05 (1080p).mkv",
+            ),
+        ),
+    ];
+    for (case, (storage, job, files, at, known)) in cases.iter().enumerate() {
+        for cancel in [false, true] {
+            let sab = Sab::default();
+            let (fx, _server) = grab_in(&sab).await;
+            set_download_path(&fx, 1, &fx.source_dir).await;
+            let torrent = fx.source_dir.join(files);
+            write(&torrent);
+            let links = tempfile::tempdir().unwrap();
+            match known {
+                Known::No => {
+                    let none = RecordingClient::new(vec![]);
+                    add_torrent_client(&fx, &fx.source_dir, Some(none)).await;
+                }
+                Known::ByGrab => {
+                    let none = RecordingClient::new(vec![]);
+                    add_torrent_client(&fx, &fx.source_dir, Some(none)).await;
+                    let id = grabbed_torrents::record_grab(
+                        &fx.db,
+                        TORRENT,
+                        job,
+                        fx.series_id,
+                        &[6],
+                        false,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    let finished_at = fx.source_dir.join(at).display().to_string();
+                    grabbed_torrents::stamp_client_content_path(&fx.db, id, &finished_at)
+                        .await
+                        .unwrap();
+                }
+                Known::Listed(save_path, content_path) => {
+                    let lists = RecordingClient::new(vec![seeding(save_path, content_path)]);
+                    add_torrent_client(&fx, &fx.source_dir, Some(lists)).await;
+                }
+                Known::Linked(save_path, content_path) => {
+                    let link = links.path().join("torrents");
+                    std::os::unix::fs::symlink(&fx.source_dir, &link).unwrap();
+                    let lists = RecordingClient::new(vec![seeding(save_path, content_path)]);
+                    add_torrent_client(&fx, &link, Some(lists)).await;
+                }
+                Known::NoAnswer => {
+                    let fails = RecordingClient::failing();
+                    add_torrent_client(&fx, &fx.source_dir, Some(fails)).await;
+                }
+                Known::TurnedOff => add_torrent_client(&fx, &fx.source_dir, None).await,
+            }
+            let storage = Path::new(COMPLETE).join(storage);
+            sab.set(vec![], vec![finished(JOB, job, &storage)]);
+
+            let (left, missing) = rid_of(&fx, cancel).await;
+
+            let case = format!("case {case}, cancel {cancel}");
+            assert!(torrent.exists(), "{case}: the torrent's files went");
+            assert_eq!(sab.deleted(), vec![JOB], "{case}");
+            assert_eq!(left.as_deref(), fx.source_dir.join(at).to_str(), "{case}");
+            assert_eq!(missing, None, "{case}");
+        }
+    }
+}
+
+/// A torrent client with nothing at the job's place does not keep its files:
+/// neither other torrents in the same folder, nor the same release in the
+/// torrents' own folder.
+#[tokio::test]
+async fn a_torrent_somewhere_else_does_not_keep_the_jobs_files() {
+    for cancel in [false, true] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        let (usenet, torrents) = (fx.source_dir.join("usenet"), fx.source_dir.join("torrents"));
+        set_download_path(&fx, 1, &usenet).await;
+        let own = usenet.join("anime").join(RELEASE);
+        let torrent = torrents.join("anime").join(RELEASE).join("05.mkv");
+        write(&own.join("05.mkv"));
+        write(&torrent);
+        let same = format!("/downloads/anime/{RELEASE}");
+        let lists = RecordingClient::new(vec![
+            seeding("/downloads/anime", &same),
+            seeding(
+                "/downloads/anime",
+                "/downloads/anime/[Group] Show Title - 06",
+            ),
+        ]);
+        add_torrent_client(&fx, &torrents, Some(lists)).await;
+        let grab =
+            grabbed_torrents::record_grab(&fx.db, TORRENT, RELEASE, fx.series_id, &[6], false)
+                .await
+                .unwrap()
+                .unwrap();
+        let finished_at = torrent.parent().unwrap().display().to_string();
+        grabbed_torrents::stamp_client_content_path(&fx.db, grab, &finished_at)
+            .await
+            .unwrap();
+        let storage = Path::new("/config/Downloads/complete/anime").join(RELEASE);
+        sab.set(vec![], vec![finished(JOB, RELEASE, &storage)]);
+
+        assert_eq!(rid_of(&fx, cancel).await, (None, None));
+
+        assert!(!own.exists());
+        assert!(own.parent().unwrap().is_dir());
+        assert!(torrent.exists());
+    }
+}
+
+/// Two client rows can be one SABnzbd. The job in the other's list is this
+/// one, not another download.
+#[tokio::test]
+async fn the_same_job_in_a_second_clients_list_does_not_keep_its_files() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let (own, other) = two_jobs(&fx);
+    let at = own.display().to_string();
+    let itself = DownloadItem {
+        hash: JOB.to_string(),
+        ..seeding(&at, &at)
+    };
+    let lists = RecordingClient::new(vec![itself]);
+    add_torrent_client(&fx, Path::new(""), Some(lists)).await;
+    sab.set(vec![], vec![finished(JOB, RELEASE, &own)]);
+
+    assert_eq!(remove(&fx, true).await, None);
+
+    assert!(!own.exists());
+    assert!(other.exists());
+}
+
+/// The job's folder is gone from the folder it was saved in. One of its name
+/// higher up is not the job's, though no client and no grab knows of it.
+#[tokio::test]
+async fn a_folder_of_the_jobs_name_elsewhere_is_not_taken_for_it() {
+    for (seen_as_reported, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        set_download_path(&fx, 1, &fx.source_dir).await;
+        let category = fx.source_dir.join("complete/anime");
+        std::fs::create_dir_all(&category).unwrap();
+        let torrent = fx.source_dir.join(RELEASE).join("05.mkv");
+        write(&torrent);
+        let saved_in = if seen_as_reported {
+            category.clone()
+        } else {
+            PathBuf::from("/sab/complete/anime")
+        };
+        sab.set(
+            vec![],
+            vec![finished(JOB, RELEASE, &saved_in.join(RELEASE))],
+        );
+
+        let (left, missing) = rid_of(&fx, cancel).await;
+
+        assert!(torrent.exists(), "the torrent's folder went");
+        assert_eq!(left, None);
+        let looked_for = category.join(RELEASE).display().to_string();
+        assert_eq!(missing, (!seen_as_reported).then_some(looked_for));
+    }
+}
+
+/// A job added by hand and named like the category, with a folder of its own
+/// and without one: its folder and the whole category's have one name.
+#[tokio::test]
+async fn a_job_named_like_a_folder_above_it_leaves_that_folder() {
+    for file in ["anime/x.mkv", "x.mkv"] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        let category = fx.source_dir.join("complete/anime");
+        let own = category.join(file);
+        write(&own);
+        let other = category.join("[Group] Show Title - 06 (1080p)/06.mkv");
+        write(&other);
+        sab.set(vec![], vec![finished(JOB, "anime", &own)]);
+
+        assert_eq!(remove(&fx, true).await.as_deref(), category.to_str());
+
+        assert!(own.exists() && other.exists(), "{file}");
+        assert_eq!(sab.deleted(), vec![JOB]);
+    }
+}
+
+/// Two jobs' files in one season folder: nothing says which is whose, and
+/// the answer names the folder.
+#[tokio::test]
+async fn files_in_a_shared_folder_are_left_and_named() {
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let season = fx.source_dir.join("complete/anime/Show Title/Season 1");
+    let files = ["04", "05"].map(|ep| season.join(format!("Show Title - S01E{ep} -.mkv")));
+    files.iter().for_each(|file| write(file));
+    sab.set(vec![], vec![finished(JOB, RELEASE, &season)]);
+
+    assert_eq!(remove(&fx, true).await.as_deref(), season.to_str());
+
+    assert!(files.iter().all(|file| file.exists()));
+}
+
+/// Files Ryokan can't find are not said to be deleted, and the answer says
+/// where it looked: no Download path set, or one that is another folder.
+#[tokio::test]
+async fn files_ryokan_cannot_find_are_said_to_be_missing() {
+    let saved_at = format!("/config/Downloads/complete/anime/{RELEASE}");
+    for (download_path, category_there) in [(false, false), (true, false), (true, true)] {
+        for cancel in [false, true] {
+            let sab = Sab::default();
+            let (fx, _server) = grab_in(&sab).await;
+            let mut looked_for = PathBuf::from(&saved_at);
+            if download_path {
+                set_download_path(&fx, 1, &fx.source_dir).await;
+                looked_for = fx.source_dir.join(RELEASE);
+            }
+            if category_there {
+                std::fs::create_dir_all(fx.source_dir.join("anime")).unwrap();
+                looked_for = fx.source_dir.join("anime").join(RELEASE);
+            }
+            sab.set(vec![], vec![finished(JOB, RELEASE, Path::new(&saved_at))]);
+
+            let (left, missing) = rid_of(&fx, cancel).await;
+
+            assert_eq!(left, None);
+            assert_eq!(missing.as_deref(), looked_for.to_str());
+            let said = details(&fx, "Removed '").await;
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains(&saved_at), "{said:?}");
+        }
+    }
 }

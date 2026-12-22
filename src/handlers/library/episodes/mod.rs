@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents};
+use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 use crate::services::{auto_search, logger, media};
 
@@ -1035,6 +1036,8 @@ pub async fn cancel_pending_episode(
     let mut removed_count = 0;
     let mut being_imported = false;
     let mut torrent_failures: Vec<String> = Vec::new();
+    let mut files_left: Vec<String> = Vec::new();
+    let mut files_not_found: Vec<String> = Vec::new();
     for grab in &pending {
         // The row first, and only while still `pending`: one imported
         // since the lookup is not this handler's to delete. Nor is one
@@ -1066,9 +1069,18 @@ pub async fn cancel_pending_episode(
         // download and took the delete. A hashless grab or a switched-off
         // client otherwise reads as removed while it keeps downloading.
         let removed = match download_to_remove(&state, grab).await {
-            Ok((client, hash)) => client.delete(&hash, true).await,
+            Ok((client_id, client, hash)) => {
+                delete_with_files(&state, client_id, &client, &hash).await
+            }
             Err(why) => Err(why.to_string()),
         };
+        match &removed {
+            Ok(Some(FilesLeft::At(path))) => files_left.push(path.display().to_string()),
+            Ok(Some(FilesLeft::NotFoundAt(path))) => {
+                files_not_found.push(path.display().to_string());
+            }
+            _ => {}
+        }
         if let Err(e) = removed {
             torrent_failures.push(format!("{}: {}", grab.torrent_name, e));
             logger::warn(
@@ -1109,6 +1121,8 @@ pub async fn cancel_pending_episode(
         "ok": true,
         "cancelled": removed_count,
         "torrent_failures": torrent_failures,
+        "files_left": files_left,
+        "files_not_found": files_not_found,
     });
     if being_imported && removed_count == 0 {
         body["note"] = serde_json::json!("The download has finished and is being imported.");
@@ -1133,6 +1147,7 @@ async fn download_to_remove(
     grab: &grabbed_torrents::GrabbedTorrent,
 ) -> Result<
     (
+        i64,
         std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
         String,
     ),
@@ -1142,7 +1157,7 @@ async fn download_to_remove(
     let pool = state.download_clients.read().await.clone();
     let its_client = match grab.download_client_id {
         Some(id) => match pool.clients.get(&id) {
-            Some(client) => Some(client.clone()),
+            Some(client) => Some((id, client.clone())),
             None => match crate::models::download_clients::get_by_id(&state.db, id).await {
                 Ok(None) => None,
                 _ => return Err("its download client is turned off"),
@@ -1151,25 +1166,31 @@ async fn download_to_remove(
         None => None,
     };
     if !grab.hash.is_empty() {
-        let client = match its_client {
+        let (client_id, client) = match its_client {
             Some(client) => client,
             None => state
-                .resolve_grab_client(None, &grab.hash)
+                .resolve_grab_client_with_id(None, &grab.hash)
                 .await
                 .ok_or(NO_CLIENT)?,
         };
-        return Ok((client, grab.hash.clone()));
+        return Ok((client_id, client, grab.hash.clone()));
     }
-    let candidates: Vec<std::sync::Arc<dyn crate::services::download_client::DownloadClient>> =
-        match its_client {
-            Some(client) => vec![client],
-            None => pool.clients.values().cloned().collect(),
-        };
+    let candidates: Vec<(
+        i64,
+        std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
+    )> = match its_client {
+        Some(client) => vec![client],
+        None => pool
+            .clients
+            .iter()
+            .map(|(id, client)| (*id, client.clone()))
+            .collect(),
+    };
     if candidates.is_empty() {
         return Err(NO_CLIENT);
     }
     let mut listed: Vec<(usize, crate::services::download_client::DownloadItem)> = Vec::new();
-    for (at, client) in candidates.iter().enumerate() {
+    for (at, (_, client)) in candidates.iter().enumerate() {
         let items = tokio::time::timeout(
             crate::handlers::downloads::QUEUE_LIST_TIMEOUT,
             client.list_scoped(),
@@ -1189,7 +1210,8 @@ async fn download_to_remove(
         .find(|(_, item)| std::ptr::eq(item, found))
         .map(|(at, _)| *at)
         .ok_or(NO_CLIENT)?;
-    Ok((candidates[at].clone(), found.hash.clone()))
+    let (client_id, client) = candidates[at].clone();
+    Ok((client_id, client, found.hash.clone()))
 }
 
 /// Get grab history for a specific episode.

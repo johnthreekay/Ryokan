@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 /// Captures `list_scoped` calls and returns canned torrents per client.
-struct RecordingClient {
+pub(super) struct RecordingClient {
     list_calls: Mutex<u32>,
     list_fails: bool,
     /// Every `delete(hash, _)` issued.
@@ -35,7 +35,7 @@ struct RecordingClient {
 }
 
 impl RecordingClient {
-    fn new(canned: Vec<DownloadItem>) -> Self {
+    pub(super) fn new(canned: Vec<DownloadItem>) -> Self {
         Self {
             list_calls: Mutex::new(0),
             list_fails: false,
@@ -44,7 +44,7 @@ impl RecordingClient {
         }
     }
 
-    fn failing() -> Self {
+    pub(super) fn failing() -> Self {
         Self {
             list_calls: Mutex::new(0),
             list_fails: true,
@@ -112,7 +112,7 @@ impl DownloadClient for RecordingClient {
     }
 }
 
-fn fake_torrent(hash: &str, state_kind: DownloadItemState) -> DownloadItem {
+pub(super) fn fake_torrent(hash: &str, state_kind: DownloadItemState) -> DownloadItem {
     DownloadItem {
         hash: hash.to_string(),
         name: format!("torrent-{hash}"),

@@ -459,6 +459,15 @@ impl DownloadClient for SabClient {
         Ok(out)
     }
 
+    async fn finished_storage(&self, id: &str) -> Result<Option<String>, String> {
+        let history = self.fetch_history().await?;
+        Ok(history
+            .slots
+            .into_iter()
+            .find(|slot| slot.nzo_id.eq_ignore_ascii_case(id))
+            .map(|slot| slot.storage))
+    }
+
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
         // `{"files":[{"filename","mb","mbleft",...}]}`, empty until SAB has
         // parsed the NZB (the trait's "not ready").
@@ -1244,6 +1253,54 @@ fn title_matching_ancestor(path: &str, title: &str) -> Option<String> {
     found.map(|p| p.display().to_string())
 }
 
+/// What SAB says is at a finished job's `storage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reported {
+    /// The job's own folder.
+    Folder,
+    /// The job's one video, in a folder that is not the job's.
+    Video,
+    /// A folder that may hold more than the job.
+    Unclear,
+}
+
+/// Where a finished job's files are and what is there, for a delete.
+/// [`canonical_job_path`] settles for the likeliest folder, which is enough
+/// for an import: a wrong one finds nothing, or files that are judged. Here
+/// it would be someone else's folder gone, so two folders of the job's name
+/// on the path (a job `anime` in the category folder `anime`), or a job
+/// named like its category, are not told apart.
+pub(crate) fn reported_output<'a>(
+    storage: &'a str,
+    title: &str,
+    category: &str,
+) -> (Reported, &'a std::path::Path) {
+    let storage = std::path::Path::new(storage.trim_end_matches('/'));
+    let name = |path: &std::path::Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let is_video = crate::services::post_processing::is_video_file(&name(storage));
+    // Innermost first.
+    let mut own: Vec<&std::path::Path> = storage
+        .ancestors()
+        .filter(|path| names_job_folder(&name(path), title))
+        .collect();
+    // `<title>.mkv/<title>.mkv`: a job named after its one video.
+    if own.len() > 1 && is_video && own[0] == storage {
+        own.remove(0);
+    }
+    match own[..] {
+        [] if is_video => (Reported::Video, storage),
+        [] => (Reported::Unclear, storage),
+        [folder] if !name(folder).eq_ignore_ascii_case(category.trim()) => {
+            (Reported::Folder, folder)
+        }
+        [.., outermost] => (Reported::Unclear, outermost),
+    }
+}
+
 /// SAB's percentage string ("47") as 0.47, clamped to 0..=1.
 fn parse_percentage(s: &str) -> f64 {
     s.trim()
@@ -1418,6 +1475,51 @@ mod tests {
             canonical_job_path(&format!("/downloads/complete/{title}"), title),
             format!("/downloads/complete/{title}")
         );
+    }
+
+    /// What a delete may go by: the job's one folder, or the video SAB
+    /// names in a folder that is not the job's.
+    #[test]
+    fn reported_output_is_only_what_is_surely_the_jobs() {
+        use Reported::*;
+        let video = "[Group] Show - 05.mkv";
+        let cases: [(&str, &str, Reported, &str); 11] = [
+            ("/c/anime/Job", "Job", Folder, "/c/anime/Job"),
+            ("/c/anime/Job/", "Job", Folder, "/c/anime/Job"),
+            ("/c/anime/Job.1/a.mkv", "Job", Folder, "/c/anime/Job.1"),
+            // Named after its video, with and without other files.
+            (
+                "/c/anime/[Group] Show - 05.mkv/[Group] Show - 05.mkv",
+                video,
+                Folder,
+                "/c/anime/[Group] Show - 05.mkv",
+            ),
+            (
+                "/c/anime/[Group] Show - 05.mkv",
+                video,
+                Folder,
+                "/c/anime/[Group] Show - 05.mkv",
+            ),
+            (
+                "/c/tv/Show/Season 1/Show - S01E05.mkv",
+                "Job",
+                Video,
+                "/c/tv/Show/Season 1/Show - S01E05.mkv",
+            ),
+            ("/c/tv/Show/Season 1", "Job", Unclear, "/c/tv/Show/Season 1"),
+            ("/c/anime/anime/a.mkv", "anime", Unclear, "/c/anime"),
+            ("/c/anime/anime", "anime", Unclear, "/c/anime"),
+            // The category makes no job folders.
+            ("/c/anime/a.mkv", "anime", Unclear, "/c/anime"),
+            ("/c/anime/Job/Job", "Job", Unclear, "/c/anime/Job"),
+        ];
+        for (storage, title, reported, path) in cases {
+            assert_eq!(
+                reported_output(storage, title, "anime"),
+                (reported, std::path::Path::new(path)),
+                "{storage}"
+            );
+        }
     }
 
     #[test]

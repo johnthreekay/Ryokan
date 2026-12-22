@@ -77,8 +77,7 @@ async fn delete_tries_queue_first_for_in_flight_cancel() {
 
 #[tokio::test]
 async fn delete_falls_through_to_history_when_queue_does_not_have_the_nzo_id() {
-    // Imported: only history holds it, and the call carries
-    // `del_files=1` so the unpacked output goes too.
+    // Finished: only history holds it.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -169,7 +168,8 @@ async fn delete_surfaces_error_when_both_queue_and_history_fail() {
 
 #[tokio::test]
 async fn delete_with_delete_files_true_passes_del_files_one_to_sab() {
-    // `del_files=1` removes the files; `0`, SAB's default, keeps them.
+    // `del_files=1` removes a failed job's incomplete folder. A finished
+    // job's output stays either way (`client_cleanup::delete_with_files`).
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))

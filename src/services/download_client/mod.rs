@@ -204,6 +204,14 @@ pub trait DownloadClient: Send + Sync {
     /// SABnzbd by category.
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
 
+    /// Where a finished usenet job was unpacked, word for word as the client
+    /// reports it. [`list_scoped`](Self::list_scoped) gives the likeliest
+    /// folder of the job, which is not enough to delete by. `None` for a job
+    /// the client doesn't know, and for every torrent client.
+    async fn finished_storage(&self, _id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
     /// Files inside a torrent; empty while metadata isn't in yet (qBit
     /// answers 404, Deluge and Transmission an empty list). See
     /// [`wait_for_files`].
