@@ -357,11 +357,11 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 /// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
-    const RECOGNIZED_MIN: usize = 16_075;
-    const MISSED_MAX: usize = 1_273;
-    const BLOCKED_MIN: usize = 6_544;
-    const WRONG_TARGET_MAX: usize = 1_204;
-    const WRONG_TIE_MAX: usize = 302;
+    const RECOGNIZED_MIN: usize = 16_099;
+    const MISSED_MAX: usize = 1_250;
+    const BLOCKED_MIN: usize = 6_568;
+    const WRONG_TARGET_MAX: usize = 1_181;
+    const WRONG_TIE_MAX: usize = 301;
 
     let judged = judge_corpus();
     let count = |f: fn(&Judged) -> bool| judged.iter().filter(|j| f(j)).count();
@@ -738,4 +738,61 @@ fn probe() {
         );
     }
     eprintln!("{:?}", identify::identify(&franchise, title));
+}
+
+/// A year of the run beside a series' own name leaves the title that
+/// series': the name of the one that began in it differs by a lone letter,
+/// a cour or a word the title doesn't write, or it is another season than
+/// the title states.
+#[test]
+fn a_year_of_the_run_stays_with_the_series_the_title_names() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    let verdict = |id, title| identify::identify(&index.franchise(id).unwrap(), title);
+    let mut wrong = Vec::new();
+    for (own, later, title) in [
+        (740, 532, "[Group] Sailor Moon R (1994) - 36 [480p]"),
+        (740, 532, "[Group] Sailor Moon R Season 2 (1994) [480p]"),
+        (
+            740,
+            532,
+            "[Group] Pretty Guardian Sailor Moon R (1994) [480p]",
+        ),
+        (98, 99, "[Group] My-HiME (2005) - 25 [480p]"),
+        (98, 99, "[Group] My-HiME Season 1 (2005) [480p]"),
+        (223, 813, "[Group] Dragon Ball (1989) - 150 [480p]"),
+        (223, 813, "[Group] Dragon Ball Season 5 (1989) [480p]"),
+        (223, 813, "[Group] ドラゴンボール (1989) - 150 [480p]"),
+        (3579, 4486, "[Group] Getter Robo (1975) - 38 [480p]"),
+        (
+            20605,
+            20850,
+            "[Group] Tokyo Ghoul (2015) (Season 1) [BDRip 1080p]",
+        ),
+        (
+            180082,
+            198727,
+            "[Group] Chitose Is in the Ramune Bottle (2026) - S01E11 [1080p]",
+        ),
+        (
+            99733,
+            101594,
+            "[Group] Cardfight!! Vanguard G Z (2018) - 14 [1080p]",
+        ),
+        (
+            99733,
+            101594,
+            "[Group] Cardfight!! Vanguard G Z S04 (2018) - 14 [1080p]",
+        ),
+    ] {
+        if verdict(own, title).is_veto() {
+            wrong.push(format!("{title} for {own}: {:?}", verdict(own, title)));
+        }
+        // Two later ones alone take their predecessor's: `NameForm` drops
+        // the `G` and the `Z`, and the `√A`.
+        if ![101594, 20850].contains(&later) && verdict(later, title) == Verdict::Target {
+            wrong.push(format!("{title} is taken for {later}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

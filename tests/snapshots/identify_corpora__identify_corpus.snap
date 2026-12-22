@@ -538,12 +538,14 @@ missed [481] [481: rival 482 (names_more)] relatives [482: target] x2
     [ColdYawn] Yu-Gi-Oh! Duel Monsters GX 001-033 (English Sub)
 missed [4898, 6793, 9136, 20670, 21425] [4898: rival 179054 (structure), 21425: rival 179054 (structure)] relatives [179054: target] x6
     [Sokudo] Kuroshitsuji - Midori no Majo-hen | Black Butler: Emerald Witch Arc - S05E05 [1080p AV1][Dual Audio] (weekly)
-missed [501] [501: rival 2471 (structure)] relatives [2471: target, 8687: rival 2471 (names_fully)] x62
+missed [501] [501: rival 2471 (structure)] relatives [2471: target, 8687: rival 2471 (names_fully)] x7
     Doraemon - 0303 - Terrifying Gorgon's Head [Orange-Flash][9752649B].ass
 missed [501] [501: rival 2471 (structure)] relatives [2471: target, 8687: rival 2471 (structure)] x27
     Doraemon (1979) - Episode 1601 – Bird Caps (720p)
 missed [501] [501: rival 2634 (structure)] relatives [2471: target, 8687: rival 2634 (structure)] x1
     [STI-Subs] Doraemon (1979) 1979.10.03 - (SP01) (640x480) [1978 pilot]
+missed [501] [501: rival 8687 (structure)] relatives [2471: rival 8687 (structure), 8687: target] x55
+    [BlueMoon] Doraemon (2005) - 356 [720p][F033C59F].mkv
 missed [5098] [5098: rival 7779 (structure)] relatives [] x1
     [Blasphemboys] Andersen Monogatari TV / Andersen's Stories / アンデルセン物語 (1971) - Episode 49 ("Psyche") [DVD AVC AC3]
 missed [516] [516: rival by year] relatives [] x7
@@ -610,8 +612,6 @@ missed [8460, 16762] [16762: rival 12503 (structure)] relatives [10620: target] 
     [BlackRose] The Future Diary - S00E02 - OVA: Redial (BD Remux 1080p x264 8-bit FLAC) [Dual Audio] | Mirai Nikki: Redial
 missed [856] [856: rival 21218 (names_more)] relatives [21218: target] x4
     [BlurayDesuYo] Utawarerumono - Itsuwari no Kamen - BD Box 1 (BD 1280x720 10bit AAC)
-missed [8687] [8687: rival 2471 (names_fully)] relatives [501: rival 2471 (structure), 2471: target] x23
-    [Ommex] Doraemon (2005) Episode 912 [ENG SUB][1080p x265 AAC]
 missed [87, 88, 1090, 1091, 1092, 5270, 7060, 7113, 18449, 19977, 105595, 113138, 114841, 139273] [105595: rival 113971 (structure)] relatives [80: rival 113971 (structure), 95: rival 113971 (structure), 113971: target] x5
     MOBILE SUIT GUNDAM HATHAWAY The Sorcery of Nymph Circe 2026 REPACK 1080p AMZN WEB-DL Dual-Audio DDP 5.1 H.264-ppkhoa | Kidou Senshi Gundam: Senkou no Hathaway - Circe no Majo | 機動戦士ガンダム 閃光のハサウェイ キルケーの魔女
 missed [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 149073, 168013, 169402, 182896, 194403, 204356, 211711] [182896: rival 185736 (structure)] relatives [21459: rival 182896 (names_fully)] x1
@@ -880,8 +880,6 @@ tie [8675] [8675: target] relatives [10119: tie 8675, 20448: rival 8675 (structu
     [Dragon-Releases] Seitokai Yakuindomo Season 1 (BD 1080p x264 Hi10P FLAC)
 tie [8675] [8675: tie 20448] relatives [10119: rival 8675 (names_fully), 20448: tie 8675] x1
     [Coalgirls]_Seitokai_Yakuindomo_(1280x720_Blu-Ray_FLAC)
-tie [8687] [8687: tie 2471] relatives [501: rival 2471 (structure), 2471: tie 8687] x1
-    NEW Doraemon (2005) - 2009.01.23 (157) [RG][696C71E5].mkv
 tie [8687] [8687: tie 501] relatives [501: tie 2471, 2471: tie 501] x1
     NEW Doraemon Assorted BATCH [Orange-Flash]
 tie [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 149073, 168013, 169402, 182896, 194403, 204356, 211711] [182896: tie 21459] relatives [21459: tie 182896] x4
@@ -1478,12 +1476,14 @@ wrong [4898, 6793, 9136, 20670, 21425] [4898: rival 179054 (names_more), 21425: 
     [Erai-raws] Kuroshitsuji - Midori no Majo-hen - 06 [1080p CR WEB-DL AVC AAC][MultiSub][2ED53E86].mkv
 wrong [4898, 6793, 9136, 20670, 21425] [4898: rival 179054 (structure), 21425: rival 179054 (structure)] relatives [179054: target] x6
     [Sokudo] Kuroshitsuji - Midori no Majo-hen | Black Butler: Emerald Witch Arc - S05E05 [1080p AV1][Dual Audio] (weekly)
-wrong [501] [501: rival 2471 (structure)] relatives [2471: target, 8687: rival 2471 (names_fully)] x62
+wrong [501] [501: rival 2471 (structure)] relatives [2471: target, 8687: rival 2471 (names_fully)] x7
     Doraemon - 0303 - Terrifying Gorgon's Head [Orange-Flash][9752649B].ass
 wrong [501] [501: rival 2471 (structure)] relatives [2471: target, 8687: rival 2471 (structure)] x27
     Doraemon (1979) - Episode 1601 – Bird Caps (720p)
 wrong [501] [501: rival 2634 (structure)] relatives [2471: target, 8687: rival 2634 (structure)] x1
     [STI-Subs] Doraemon (1979) 1979.10.03 - (SP01) (640x480) [1978 pilot]
+wrong [501] [501: rival 8687 (structure)] relatives [2471: rival 8687 (structure), 8687: target] x55
+    [BlueMoon] Doraemon (2005) - 356 [720p][F033C59F].mkv
 wrong [502, 891, 892, 893, 2520] [] relatives [223: target] x1
     Dragon Ball The Movies 1986-1995 480p DVD NTSC DD 2.0 DIY-ADC - 8xDVD9 [Dragon Box]
 wrong [5233] [] relatives [534: rival 1172 (structure), 1172: target, 4028: rival 1172 (structure)] x1
@@ -1538,8 +1538,6 @@ wrong [849, 4382] [849: target, 4382: tie 5118] relatives [7311: target] x1
     [Exiled-Destiny] The Melancholy Of Haruhi Suzumiya (Movie) - The Disappearance Of Haruhi Suzumiya [Dual Audio]
 wrong [856] [856: rival 21218 (names_more)] relatives [21218: target] x4
     [BlurayDesuYo] Utawarerumono - Itsuwari no Kamen - BD Box 1 (BD 1280x720 10bit AAC)
-wrong [8687] [8687: rival 2471 (names_fully)] relatives [501: rival 2471 (structure), 2471: target] x23
-    [Ommex] Doraemon (2005) Episode 912 [ENG SUB][1080p x265 AAC]
 wrong [8687] [8687: target] relatives [501: target, 2471: target] x2
     [夜莺家族&YYQ字幕组]New Doraemon 哆啦A梦新番[856][2025.03.29][AVC][1080P][GB_JP]
 wrong [8687] [8687: tie 2471] relatives [501: rival 2471 (structure), 2471: target] x1
@@ -1554,10 +1552,10 @@ wrong [8857] [8857: target] relatives [10165: target] x2
     [Genesis] Nichijou - S00E01 (OVA) (BD 1080p x265 Opus) | Nichijou: My Ordinary Life - Episode 0
 wrong [8917] [8917: rival 14817 (names_more)] relatives [14817: target] x2
     [Kametsu] Bodacious Space Pirates - Abyss of Hyperspace v2 (BD 1080p Hi10 FLACx2) [E3F3B1D9].mkv
-wrong [894, 895, 896, 897, 898, 899, 900, 901, 902, 903, 904, 905, 906, 984, 985, 986, 5152, 6714, 10017, 12231, 14837, 20778, 138864] [] relatives [223: rival 813 (names_fully), 813: target] x3
+wrong [894, 895, 896, 897, 898, 899, 900, 901, 902, 903, 904, 905, 906, 984, 985, 986, 5152, 6714, 10017, 12231, 14837, 20778, 138864] [] relatives [223: rival 813 (names_fully), 813: target] x2
     [BlackRabbit] Dragon Ball Z (1989) - S00 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]
-wrong [894, 895, 896, 897, 898, 899, 900, 901, 902, 903, 904, 905, 906, 984, 985, 986, 5152, 6714, 10017, 12231, 14837, 20778, 138864] [] relatives [223: rival 813 (structure), 813: target] x1
-    [Anime Time] Dragon Ball Z Episode 3,9,20,26,36,37,44,46,56,63,69,83,87,108,109,110,111,118,135,136,139,147,157,169,170,184,213,214,276 (Fixed) (Colour Corrected) [SoM] [DVD] [Dual Audio] [480p][HEVC 10bit x265][AAC,AC3][Eng Sub]
+wrong [894, 895, 896, 897, 898, 899, 900, 901, 902, 903, 904, 905, 906, 984, 985, 986, 5152, 6714, 10017, 12231, 14837, 20778, 138864] [] relatives [223: rival 813 (structure), 813: target] x2
+    [BlackRabbit] Dragon Ball Z (1989) - S01 [DVD-480p][Opus 1.0][Dual Audio][AV1]
 wrong [91, 2273, 3626] [] relatives [80: rival 90 (names_more), 90: target] x1
     [LoliHouse] 新机动战记高达W 30周年纪念 / Mobile Suit Gundam Wing: 30th Anniversary [WebRip 1080p HEVC-10bit AAC][简繁英韩内封字幕]
 wrong [918, 2951, 6945, 7472, 9735, 10643, 15335, 20760, 20882, 21501, 21588, 114129, 126819, 169000, 178436] [918: rival 97889 (structure)] relatives [9969: rival 97889 (structure), 15417: rival 97889 (structure), 20996: rival 97889 (structure), 97889: target, 99714: rival 97889 (structure)] x1

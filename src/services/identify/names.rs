@@ -57,6 +57,10 @@ pub(super) struct NameForm {
     pub sequence: Option<i32>,
     /// The name carries a format word (`HUNTER×HUNTER OVA`).
     pub format_word: bool,
+    /// Every word of the name ([`clean_words`]), what the tokens leave
+    /// out included: lone letters, markers, the year. `Sailor Moon R` and
+    /// `Sailor Moon S` hold the same tokens and are two names.
+    pub words: Vec<String>,
 }
 
 impl NameForm {
@@ -84,6 +88,7 @@ impl NameForm {
             season: season.filter(|s| *s > 0),
             part,
             sequence,
+            words: clean_words(raw),
             ..Self::default()
         };
         let mut latin: Vec<String> = Vec::new();

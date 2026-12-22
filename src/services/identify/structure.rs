@@ -4,7 +4,7 @@
 
 use crate::services::release_title::ParsedTitle;
 
-use super::graph::{EntryCard, Franchise};
+use super::graph::{EntryCard, Field, Franchise, NameFields};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
@@ -258,15 +258,20 @@ pub(super) fn tvdb_files(entry: &EntryCard, claims: &Claims) -> Option<bool> {
     Some(holds)
 }
 
+/// A title of the entry, in one of `fields`, carries the year.
+fn titled_in(entry: &EntryCard, fields: &[Field], year: i32) -> bool {
+    fields
+        .iter()
+        .flat_map(|f| entry.names.get(*f))
+        .any(|form| form.year == Some(year))
+}
+
 pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
-    let named = [
-        &entry.names.romaji,
-        &entry.names.english,
-        &entry.names.synonyms,
-    ]
-    .iter()
-    .flat_map(|forms| forms.iter())
-    .any(|f| f.year == Some(year));
+    let named = titled_in(
+        entry,
+        &[Field::Romaji, Field::English, Field::Synonyms],
+        year,
+    );
     if named || entry.frames.tvdb_start_year == Some(year) {
         return Fit::Yes;
     }
@@ -292,7 +297,7 @@ pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
 pub(super) fn year_after_the_run(entry: &EntryCard, claims: &Claims) -> Option<i32> {
     let year = claims.name_year?;
     let end = entry.end_year?;
-    let by_alternate = entry.names.alternates.iter().any(|f| f.year == Some(year));
+    let by_alternate = titled_in(entry, &[Field::Alternates], year);
     (year > end + 1 && !by_alternate && year_fit(entry, year) == Fit::No).then_some(year)
 }
 
@@ -312,6 +317,25 @@ pub(super) fn is_the_films_year(franchise: &Franchise, claims: &Claims) -> bool 
     };
     of_year().any(|e| e.format == "MOVIE")
         && !of_year().any(|e| e.is_series() && !e.seasons.iter().any(|s| *s > 1))
+}
+
+/// A title of the entry, one of the user's included, carries the year.
+pub(super) fn is_titled_with(entry: &EntryCard, year: i32) -> bool {
+    titled_in(entry, &NameFields::ALL, year)
+}
+
+/// Whether the year is the entry's own: it began then, or a title of it
+/// or its TVDB show carries the year.
+pub(super) fn is_own_year(entry: &EntryCard, year: i32) -> bool {
+    entry.season_year == Some(year)
+        || entry.frames.tvdb_start_year == Some(year)
+        || is_titled_with(entry, year)
+}
+
+/// Whether the year came after the entry began and is not its own: it
+/// was still running then, or had ended.
+pub(super) fn is_a_later_year(entry: &EntryCard, year: i32) -> bool {
+    entry.season_year.is_some_and(|began| began < year) && !is_own_year(entry, year)
 }
 
 fn format_fit(entry: &EntryCard, claims: &Claims) -> Option<Fit> {

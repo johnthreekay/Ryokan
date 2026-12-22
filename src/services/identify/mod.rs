@@ -30,11 +30,14 @@
 //!
 //! A year beside the title's name that the target had ended by is a veto
 //! with no rival in reach: `Pocket Monsters (2023) 161` is not the 1997
-//! series', though AniList links the two by no edge the walk takes. The
-//! other way round, a target titled with a year (`Pocket Monsters
-//! (2023)`) is not the show of the bare name: a title that leaves the
-//! year out and carries that name on with words the target has no name
-//! for (`Pocket Monsters (Pokemon) - Full Diamond & Pearl`) is vetoed too.
+//! series', though AniList links the two by no edge the walk takes. A year
+//! the target was still running in is one when a later series of that name
+//! began in it: `Doraemon (2005) - 946` is not the 1979 series', which
+//! ended that year. The other way round, a target titled with a year
+//! (`Pocket Monsters (2023)`) is not the show of the bare name: a title
+//! that leaves the year out and carries that name on with words the target
+//! has no name for (`Pocket Monsters (Pokemon) - Full Diamond & Pearl`) is
+//! vetoed too.
 //!
 //! With no veto, a rival that names the title at least as well (or fits
 //! claims the target fails) makes the verdict `Ambiguous`, unless notes
@@ -192,18 +195,6 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     if all.iter().all(|e| e.said.is_empty()) {
         return Verdict::Neither;
     }
-    // The year beside the title's name when the target had ended by it.
-    let later = structure::year_after_the_run(target, &view.claims);
-    // Groups date a pack by its first season (`(2013-2021) (Season 1+2+3)`),
-    // so with such a year every season in it came after the target: `Fruits
-    // Basket (2019) S1 & S2 & S3` is the remake's, no pack across the 2001
-    // series' own. A film listed last may have brought its own year.
-    let dated_later = later.is_some() && !structure::is_the_films_year(franchise, &view.claims);
-    // Another show the title carries the target's name on to.
-    let namesake = view.carried_past_the_year(franchise, &t);
-    if !dated_later && namesake.is_none() && spans(franchise, view, &t, &all) {
-        return Verdict::Spans;
-    }
     // A number that is another entry's in the numbering the two share fits
     // no other way of counting.
     let holders = shared::holders(franchise, view, &all);
@@ -216,7 +207,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
 
     // `against` reads a subset of the fields `own` does: an entry whose
     // own names say nothing of the title says nothing as a rival either.
-    let (rivals, unfit): (Vec<Evidence>, Vec<Evidence>) = franchise
+    let mut rivals: Vec<Evidence> = franchise
         .entries()
         .iter()
         .enumerate()
@@ -229,7 +220,27 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             r
         })
         .filter(|r| !r.said.is_empty())
-        .partition(|r| !r.fits.incompatible());
+        .collect();
+    // The year beside the title's name when it is a later show's of that
+    // name, or the target had ended by it.
+    let later_shows = settle_year(&mut t, &mut rivals, view);
+    let past_the_run = structure::year_after_the_run(target, &view.claims);
+    let later = later_shows.or(past_the_run);
+    // Groups date a pack by its first season (`(2013-2021) (Season 1+2+3)`),
+    // so with such a year every season in it came after the target's:
+    // `Fruits Basket (2019) S1 & S2 & S3` is the remake's, no pack across
+    // the 2001 series' own, and `Fairy Tail Season 5-7 | FAIRY TAIL (2014)`
+    // holds nothing of the 2009 series. A film listed last may have brought
+    // its own year.
+    let dated_later = later.is_some() && !structure::is_the_films_year(franchise, &view.claims);
+    // Another show the title carries the target's name on to.
+    let namesake = view.carried_past_the_year(franchise, &t);
+    if !dated_later && namesake.is_none() && spans(franchise, view, &t, &all) {
+        return Verdict::Spans;
+    }
+
+    let (rivals, unfit): (Vec<Evidence>, Vec<Evidence>) =
+        rivals.into_iter().partition(|r| !r.fits.incompatible());
     // Among equal rivals, the closer one: fewer unsaid words, then an
     // entry on the target's main chain.
     let closeness = |r: &Evidence| (r.unsaid_marked.unwrap_or(usize::MAX), !r.entry.on_chain);
@@ -390,17 +401,24 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .iter()
         .filter(|r| ties_with(&t, r) && !noted.contains(&r.entry.id))
         .collect();
-    // The title's name carries a year the target had ended by: another
-    // show of that name, in reach or not (`Pocket Monsters (2023)` hangs
-    // off the 1997 series by no edge the franchise walk takes).
+    // The title's name carries a later show's year, or one the target had
+    // ended by: another show of that name, in reach or not (`Pocket
+    // Monsters (2023)` hangs off the 1997 series by no edge the franchise
+    // walk takes).
     if let Some(year) = later {
         // An entry of that year only when the title says its whole name:
-        // `Pocket Monsters: Mezase Pokémon Master` is of 2023 too.
+        // `Pocket Monsters: Mezase Pokémon Master` is of 2023 too. One
+        // whose numbers don't fit is no tie: `Fruits Basket (2019) S3` is
+        // a later entry's than the one that began in 2019.
         let of_that_year = ties
             .iter()
             .filter(|r| r.fits.year == Some(Fit::Yes) && r.unsaid_marked == Some(0))
             .min_by_key(|r| closeness(r));
-        let reason = format!("the title says {year}, after {} ended", target.title);
+        let reason = if past_the_run.is_some() {
+            format!("the title says {year}, after {} ended", target.title)
+        } else {
+            format!("the title says {year}, the year of a later show of that name")
+        };
         return match of_that_year {
             Some(r) => rival(r.entry, Tier::Structure, reason),
             None => Verdict::Rival(Rival {
@@ -474,6 +492,62 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         entry: r.entry.id,
         title: r.entry.title.clone(),
     }
+}
+
+/// Settles whose the year beside the title's name is: the series of that
+/// name that began in it or is titled with it. A remake can begin in the
+/// year the original ends, which then fits both: `Doraemon (2005)` is the
+/// series that began that April, not the one of 1979 that ran until March.
+/// An earlier entry the title names by the same words fails the year.
+/// Answers with the year when the target is such an entry.
+///
+/// The title has to say one of the show's names in every word, lone
+/// letters and markers too, and nothing that only the earlier entry is. A
+/// year of the run is that entry's own otherwise: `Dragon Ball (1989)`
+/// says no name of Dragon Ball Z, which began that year, and `Vanguard G
+/// Z (2018)` names the series that ended in 2018, not the plain
+/// `Vanguard` that followed it. Groups date a disc by its own year too:
+/// `Tokyo Ghoul (2015) (Season 1)` is not `Tokyo Ghoul √A`, the second
+/// season, though that began in 2015. A show titled with the year is that
+/// show whatever season a group calls it (`Fairy Tail - S2 (2014) - 102`:
+/// TVDB files it as season 5).
+///
+/// Whether the show's own episodes fit doesn't matter: it has no count
+/// while it airs. A film or OVA is no such show.
+fn settle_year(t: &mut Evidence, rivals: &mut [Evidence], view: &TitleView) -> Option<i32> {
+    let year = view.claims.name_year?;
+    let shows: Vec<&Evidence> = std::iter::once(&*t)
+        .chain(&*rivals)
+        .filter(|e| {
+            e.entry.is_series()
+                && !e.said.is_empty()
+                && e.unsaid_marked == Some(0)
+                && e.fits.format != Some(structure::Fit::No)
+                && structure::is_own_year(e.entry, year)
+                && view.says_every_word(e.entry, year)
+        })
+        .collect();
+    // A claim of the title the earlier entry fits and the show doesn't.
+    let only = |entry, show| entry == Some(structure::Fit::Yes) && show != entry;
+    let is_a_shows = |e: &Evidence| {
+        structure::is_a_later_year(e.entry, year)
+            && shows.iter().any(|show| {
+                show.said == e.said
+                    && !only(e.fits.format, show.fits.format)
+                    && (!only(e.fits.season, show.fits.season)
+                        || structure::is_titled_with(show.entry, year))
+                    && !view.says_a_word_only_of(e.entry, show.entry)
+            })
+    };
+    let targets = is_a_shows(t);
+    let theirs: Vec<bool> = rivals.iter().map(is_a_shows).collect();
+    for (r, _) in rivals.iter_mut().zip(theirs).filter(|(_, lost)| *lost) {
+        r.fits.year = Some(structure::Fit::No);
+    }
+    if targets {
+        t.fits.year = Some(structure::Fit::No);
+    }
+    targets.then_some(year)
 }
 
 /// Whether a rival that fits every claim names the title at least as
@@ -996,6 +1070,38 @@ impl TitleView {
                         && rest.iter().any(|w| !names::says_no_entry(w))
                 })
         })
+    }
+
+    /// The title's main names hold every word of one of the entry's
+    /// canonical names, `year` aside, the words `NameForm` drops included.
+    fn says_every_word(&self, entry: &EntryCard, year: i32) -> bool {
+        let year = year.to_string();
+        NameFields::CANONICAL
+            .iter()
+            .flat_map(|f| entry.names.get(*f))
+            .any(|form| form.words.iter().all(|w| *w == year || self.writes(w)))
+    }
+
+    /// The title's main names hold a word that a name of `entry` has and
+    /// none of `other` does.
+    fn says_a_word_only_of(&self, entry: &EntryCard, other: &EntryCard) -> bool {
+        fn words(entry: &EntryCard) -> HashSet<&str> {
+            NameFields::ALL
+                .iter()
+                .flat_map(|f| entry.names.get(*f))
+                .flat_map(|form| form.words.iter().map(String::as_str))
+                .collect()
+        }
+        words(entry)
+            .difference(&words(other))
+            .any(|w| self.writes(w))
+    }
+
+    /// The word is in one of the title's main names as written.
+    fn writes(&self, word: &str) -> bool {
+        self.exact
+            .iter()
+            .any(|(_, words)| words.iter().any(|w| w == word))
     }
 
     /// The words by which a note carrying the name on finishes one of

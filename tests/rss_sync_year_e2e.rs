@@ -3,7 +3,8 @@
 //! RSS sync loop (`services::rss::sync_once`), with the series read out of
 //! the metadata caches as in production. The titles are real
 //! (Nyaa, December 2026): the 2023 Pocket Monsters series numbers its
-//! episodes into the 1997 series' 276.
+//! episodes into the 1997 series' 276, and the 2005 Doraemon began in the
+//! year the 1979 one ended. Titles by `[Group]` are made up.
 
 use async_trait::async_trait;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
@@ -115,19 +116,19 @@ fn feed_body(titles: &[&str]) -> String {
 }
 
 /// A monitored library series with its AniList detail cached, as the
-/// add's hydration leaves it. With no episode count it is on the air,
-/// episode 163 next.
+/// add's hydration leaves it. One with no end year is on the air: `episodes`
+/// have aired, and their count isn't known.
 async fn seed_cached(
     db: &sqlx::SqlitePool,
     id: i64,
     (romaji, english): (&str, &str),
-    episodes: impl Into<Option<i32>>,
+    episodes: i32,
     (start, end): (i32, impl Into<Option<i32>>),
 ) -> i64 {
-    let (episodes, end) = (episodes.into(), end.into());
-    let (status, status_display) = match episodes {
-        Some(_) => ("FINISHED", "Finished"),
-        None => ("RELEASING", "Releasing"),
+    let end = end.into();
+    let (status, count, next) = match end {
+        Some(_) => ("FINISHED", Some(episodes), None),
+        None => ("RELEASING", None, Some(episodes + 1)),
     };
     let series_id = seed_series(db, id, romaji).await;
     sqlx::query(
@@ -136,7 +137,7 @@ async fn seed_cached(
     )
     .bind(english)
     .bind(status)
-    .bind(episodes)
+    .bind(count)
     .bind(start)
     .bind(end)
     .bind(series_id)
@@ -153,8 +154,8 @@ async fn seed_cached(
         banner_url: String::new(),
         format: "TV".into(),
         status: status.into(),
-        status_display: status_display.into(),
-        episodes,
+        status_display: String::new(),
+        episodes: count,
         duration: Some(24),
         season: String::new(),
         season_year: Some(start),
@@ -166,7 +167,7 @@ async fn seed_cached(
         average_score_display: None,
         score_is_ten_point: false,
         score_class: String::new(),
-        next_airing_episode: episodes.is_none().then_some(163),
+        next_airing_episode: next,
         next_airing_at: None,
         synonyms: vec![],
         streaming_episodes: vec![],
@@ -276,10 +277,20 @@ async fn the_later_show_in_the_library_takes_its_own_releases() {
     assert_eq!(pending[0].episode_numbers, [161]);
 }
 
-/// The cached relation of a series to its remake.
-async fn relate_remake(db: &sqlx::SqlitePool, original: i64, remake: i64, title: &str, year: i32) {
-    let remake = (remake, (title, ""), "TV", None, year);
-    relate(db, original, "ALTERNATIVE", remake).await;
+/// The cached relation of a series to a later show of its name.
+async fn relate_later(
+    db: &sqlx::SqlitePool,
+    original: i64,
+    relation: &str,
+    (later, title, year): (i64, &str, i32),
+) {
+    relate(
+        db,
+        original,
+        relation,
+        (later, (title, ""), "TV", None, year),
+    )
+    .await;
 }
 
 /// A cached relation: `to` (its id, romaji and English titles, format,
@@ -415,7 +426,7 @@ async fn a_series_titled_with_a_year_takes_no_pack_of_the_older_ones() {
         &db,
         158871,
         ("Pocket Monsters (2023)", "Pokémon Horizons: The Series"),
-        None,
+        162,
         (2023, None),
     )
     .await;
@@ -467,8 +478,7 @@ async fn an_ended_series_takes_nothing_of_a_remake_on_the_air() {
     let _serial = SYNC_SERIAL.lock().await;
     let db = in_memory_pool().await;
     seed_cached(&db, 516, ("Keroro Gunsou", "Sgt. Frog"), 358, (2004, 2011)).await;
-    let remake = (216557, ("Keroro Gunsou☆", "KERORO☆"), "TV", None, 2026);
-    relate(&db, 516, "ALTERNATIVE", remake).await;
+    relate_later(&db, 516, "ALTERNATIVE", (216557, "Keroro Gunsou☆", 2026)).await;
 
     let own = "[Group] Keroro Gunsou (2004) - 12 [480p]";
     let (summary, hashes, decisions) = sync(&db, &[REMAKE_DATED, REMAKE_BARE, own]).await;
@@ -583,7 +593,13 @@ async fn an_ended_series_takes_no_pack_of_its_remakes_seasons() {
         (2001, 2001),
     )
     .await;
-    relate_remake(&db, 120, 105334, "Fruits Basket: 1st Season", 2019).await;
+    relate_later(
+        &db,
+        120,
+        "ALTERNATIVE",
+        (105334, "Fruits Basket: 1st Season", 2019),
+    )
+    .await;
     let own = "[Group] Fruits Basket (2001) S1 [480p] [Batch]";
 
     // The Search page links no grab of it to the 2001 series, whose
@@ -625,7 +641,13 @@ async fn the_remake_in_the_library_takes_the_pack_of_its_seasons() {
         (2019, 2019),
     )
     .await;
-    relate_remake(&db, 120, 105334, "Fruits Basket: 1st Season", 2019).await;
+    relate_later(
+        &db,
+        120,
+        "ALTERNATIVE",
+        (105334, "Fruits Basket: 1st Season", 2019),
+    )
+    .await;
 
     let (summary, hashes, decisions) = sync(&db, &[REMAKE_PACK]).await;
 
@@ -641,8 +663,7 @@ async fn an_ended_series_takes_no_pack_of_a_later_series_on_its_chain() {
     let db = in_memory_pool().await;
     // AniList has the 1979 series as the 1973 one's sequel.
     seed_cached(&db, 501, ("Doraemon", "Doraemon"), 26, (1973, 1973)).await;
-    let later = (2471, ("Doraemon (1979)", ""), "TV", None, 1979);
-    relate(&db, 501, "SEQUEL", later).await;
+    relate_later(&db, 501, "SEQUEL", (2471, "Doraemon (1979)", 1979)).await;
 
     let pack = "Doraemon (1979) - S01-S04 - Hindi+Tamil+Telugu dub (India) [ATTKC]";
     let (summary, hashes, decisions) = sync(&db, &[pack]).await;
@@ -655,4 +676,127 @@ async fn an_ended_series_takes_no_pack_of_a_later_series_on_its_chain() {
         "{}",
         decisions[0].reason
     );
+}
+
+/// The 2005 series' episode 946 as two groups title it, and an episode of
+/// the 1979 one.
+const DORAEMON_2005: [&str; 2] = [
+    "[Ommex] Doraemon (2005) Episode 946 [ENG SUB][1080p x265 AAC]",
+    "[NanakoRaws] Doraemon (2005) - 946 (NBN TV 1080p HEVC AAC)",
+];
+const DORAEMON_1979: &str = "[BlueMoon] Doraemon (1979) - 1769 [480p][647B1F17].mkv";
+
+/// The 1979 series in the library, its sequel of 2005 a cached relation.
+async fn seed_doraemon_1979(db: &sqlx::SqlitePool) -> i64 {
+    let names = ("Doraemon (1979)", "Doraemon");
+    let series_id = seed_cached(db, 2471, names, 1787, (1979, 2005)).await;
+    relate_later(db, 2471, "SEQUEL", (8687, "Doraemon (2005)", 2005)).await;
+    series_id
+}
+
+#[tokio::test]
+async fn a_series_takes_nothing_of_the_one_that_began_in_its_last_year() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let original = seed_doraemon_1979(&db).await;
+
+    let titles = [DORAEMON_2005[0], DORAEMON_2005[1], DORAEMON_1979];
+    let (summary, hashes, decisions) = sync(&db, &titles).await;
+
+    assert_eq!(hashes, [hash(3)], "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].series_id, original);
+    assert_eq!(pending[0].episode_numbers, [1769]);
+    for title in DORAEMON_2005 {
+        let decision = decisions
+            .iter()
+            .find(|d| d.title == title)
+            .unwrap_or_else(|| panic!("no decision for {title}"));
+        assert_eq!(decision.decision, "rejected");
+        assert!(
+            decision
+                .reason
+                .starts_with("Looks like Doraemon (2005) (structure: "),
+            "{}",
+            decision.reason
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_series_a_year_names_takes_its_releases_from_both_earlier_ones() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    // The first series, of 1973, has the bare name.
+    seed_cached(&db, 501, ("Doraemon", ""), 26, (1973, 1973)).await;
+    relate_later(&db, 501, "SEQUEL", (2471, "Doraemon (1979)", 1979)).await;
+    let original = seed_doraemon_1979(&db).await;
+    let current = seed_cached(&db, 8687, ("Doraemon (2005)", ""), 946, (2005, None)).await;
+
+    let (summary, hashes, decisions) = sync(&db, &[DORAEMON_2005[0], DORAEMON_1979]).await;
+
+    assert_eq!(hashes.len(), 2, "{summary:?}\n{decisions:#?}");
+    let mut pending: Vec<(i64, Vec<i32>)> = grabbed_torrents::get_all_pending(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|grab| (grab.series_id, grab.episode_numbers))
+        .collect();
+    pending.sort();
+    let mut expected = vec![(original, vec![1769]), (current, vec![946])];
+    expected.sort();
+    assert_eq!(pending, expected, "{decisions:#?}");
+}
+
+#[tokio::test]
+async fn a_series_the_title_names_keeps_its_release_from_the_one_that_began_in_its_last_year() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    // On the air from October 2017 to April 2018, when the next one began.
+    let names = ("Cardfight!! Vanguard G: Z", "Cardfight!! Vanguard G: Z");
+    let own = seed_cached(&db, 99733, names, 24, (2017, 2018)).await;
+    let later = (101594, "Cardfight!! Vanguard (2018)", 2018);
+    relate_later(&db, 99733, "ALTERNATIVE", later).await;
+    let names = ("Cardfight!! Vanguard (2018)", "CARDFIGHT!! VANGUARD");
+    let current = seed_cached(&db, 101594, names, 52, (2018, 2019)).await;
+
+    let titles = [
+        "[Group] Cardfight!! Vanguard G Z (2018) - 14 [1080p]",
+        "[Group] Cardfight!! Vanguard G Z S01 (2018) - 15 [1080p]",
+        "[Group] Cardfight!! Vanguard (2018) - 16 [1080p]",
+    ];
+    let (summary, _, decisions) = sync(&db, &titles).await;
+
+    let mut pending: Vec<(i64, Vec<i32>)> = grabbed_torrents::get_all_pending(&db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|grab| (grab.series_id, grab.episode_numbers))
+        .collect();
+    pending.sort();
+    let mut expected = vec![(own, vec![14]), (own, vec![15]), (current, vec![16])];
+    expected.sort();
+    assert_eq!(pending, expected, "{summary:?}\n{decisions:#?}");
+}
+
+#[tokio::test]
+async fn a_first_seasons_disc_of_the_next_year_is_not_grabbed_for_the_second() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let names = ("Tokyo Ghoul", "Tokyo Ghoul");
+    seed_cached(&db, 20605, names, 12, (2014, 2014)).await;
+    relate_later(&db, 20605, "SEQUEL", (20850, "Tokyo Ghoul √A", 2015)).await;
+    let names = ("Tokyo Ghoul √A", "Tokyo Ghoul √A");
+    seed_cached(&db, 20850, names, 12, (2015, 2015)).await;
+
+    let title = "[Group] Tokyo Ghoul S01E05 (2015) [BDRip 1080p]";
+    let (summary, hashes, decisions) = sync(&db, &[title]).await;
+
+    // Nothing here says which season the second one is, so it is a tie.
+    assert!(hashes.is_empty(), "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    assert!(pending.is_empty(), "{decisions:#?}");
+    let reason = "Fits Tokyo Ghoul √A as well, also in the library";
+    assert!(decisions[0].reason.starts_with(reason), "{decisions:#?}");
 }

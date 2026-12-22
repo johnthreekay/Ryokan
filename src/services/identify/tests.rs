@@ -1623,6 +1623,242 @@ fn a_films_year_behind_the_seasons_dates_no_pack() {
     }
 }
 
+/// AniList's three Doraemon series, each the sequel of the one before.
+/// The 1979 one ended in the year the 2005 one began, which is on the air
+/// with no episode count.
+fn doraemon() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(501, "Doraemon", "", 26, 1973),
+            Node {
+                format: "TV_SHORT",
+                ..tv(2471, "Doraemon (1979)", "Doraemon", 1787, 1979)
+            },
+            tv(8687, "Doraemon (2005)", "", 0, 2005),
+        ],
+        &[(2471, 501), (8687, 2471)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([Some(1973), Some(2005), None]) {
+        node.end_year = end;
+        node.title_native = "ドラえもん".to_string();
+    }
+    g.nodes[2].title_native = "ドラえもん (2005)".to_string();
+    g.nodes[2].episodes = None;
+    g
+}
+
+#[test]
+fn the_year_beside_the_name_is_the_show_that_began_in_it() {
+    let g = doraemon();
+    for title in [
+        "[Ommex] Doraemon (2005) Episode 946 [ENG SUB][1080p x265 AAC]",
+        "[NanakoRaws] Doraemon (2005) - 946 (NBN TV 1080p HEVC AAC)",
+        "[NanakoRaws] Doraemon (2005) S01E935 (NBN TV 1080p HEVC AAC)",
+        "[Xera] Doraemon (2005) - 857 (Story 1448 + 1228) (1080p) [90BC292B]",
+        "[ZG] Doraemon (2005) 143 (720p)",
+        "[shincaps] Doraemon (2005) - 001 (CS-EX1 1440x1080 MPEG2 AAC).ts",
+        "[Ommex] Doraemon (2005) Episodes 922-935 [ENG SUB][1080p x265 AAC]",
+    ] {
+        assert_eq!(verdict(&g, 8687, title), Verdict::Target, "{title}");
+        assert_rival(verdict(&g, 2471, title), 8687, Tier::Structure);
+        // Nor is it the 1979 series', seen from the first one.
+        assert_rival(verdict(&g, 501, title), 8687, Tier::Structure);
+        let is_dated = |id| {
+            is_target_by_year(
+                &g.build(id, &[]).unwrap(),
+                &crate::services::release_title::parse(title),
+            )
+        };
+        assert!(is_dated(8687) && !is_dated(2471), "{title}");
+    }
+    for title in [
+        "[BlueMoon] Doraemon (1979) - 1769 [480p][647B1F17].mkv",
+        "[NanakoRaws] Doraemon (1979) - 1661-1668 (EX-CS2 TV 1080p HEVC AAC)",
+        // A year of the run that no show began in.
+        "[NanakoRaws] Doraemon (1980) - 1670+768 (EX-CS2 1440x1080 x265 AAC).mkv",
+        "Doraemon - 0480 - Peach Boy Dumplings [Orange-Flash]",
+    ] {
+        assert_eq!(verdict(&g, 2471, title), Verdict::Target, "{title}");
+        assert_rival(
+            verdict(&g, 8687, title),
+            2471,
+            if title.contains("(19") {
+                Tier::Structure
+            } else {
+                Tier::NamesFully
+            },
+        );
+    }
+}
+
+#[test]
+fn a_later_shows_year_stands_whatever_its_numbers() {
+    // TVDB files both under one show, the 2014 series as seasons 5 to 7.
+    // Some groups call it season 2.
+    let mut g = graph(
+        &[
+            tv(6702, "FAIRY TAIL", "Fairy Tail", 175, 2009),
+            tv(20626, "FAIRY TAIL (2014)", "Fairy Tail (2014)", 102, 2014),
+        ],
+        &[(20626, 6702)],
+    );
+    g.nodes[0].end_year = Some(2013);
+    g.nodes[1].end_year = Some(2016);
+    let season = |id, season, before: i32| TvdbRow {
+        id,
+        tvdb_id: 114801,
+        season,
+        episode_offset: Some(-before),
+    };
+    g.tvdb = vec![
+        season(6702, 1, 0),
+        season(6702, 2, 48),
+        season(6702, 3, 96),
+        season(6702, 4, 150),
+        season(20626, 5, 0),
+        season(20626, 6, 51),
+        season(20626, 7, 90),
+    ];
+    let own = |id, title: &str| assert_eq!(verdict(&g, id, title), Verdict::Target, "{title}");
+    // Numbers that don't fit the 2014 series: another show, not named.
+    let misnumbered = "[Chinurarete Subs]Fairy Tail - S2 (2014) - 102 [10BIT][GERSUB]";
+    assert_other_show(verdict(&g, 6702, misnumbered), "Fairy Tail - S2 (2014)");
+    own(20626, misnumbered);
+    let weekly = "[DeadFish] Fairy Tail (2014) - 102 [720p][AAC].mp4";
+    assert_rival(verdict(&g, 6702, weekly), 20626, Tier::Structure);
+    own(20626, weekly);
+    // A pack of its seasons is none across the two series.
+    let pack = "[hose] Fairy Tail Season 5-7 (BD 1080p x264 Hi10P FLAC) [Dual Audio] | Fairy Tail Series 2 | FAIRY TAIL (2014)";
+    assert_rival(verdict(&g, 6702, pack), 20626, Tier::Structure);
+    let both = "[Judas] Fairy Tail (2009-2014) (Seasons 1-8 + OVAs) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)";
+    assert_eq!(verdict(&g, 6702, both), Verdict::Spans);
+    // The first series' year is on its own seasons.
+    own(
+        6702,
+        "[BlackRabbit] Fairy Tail (2009) - S02 [Bluray-1080p][Opus 2.0][Dual Audio][AV1]",
+    );
+}
+
+#[test]
+fn a_year_of_the_run_is_a_later_shows_only_when_the_title_is_its_whole_name() {
+    // On the air from 2003 to 2006.
+    let with = |other: Node| {
+        let mut g = graph(&[tv(1, "Show", "", 100, 2003), other], &[(2, 1)]);
+        g.nodes[0].end_year = Some(2006);
+        g
+    };
+    let title = "[Group] Show (2005) - 45 [480p]";
+    let later = with(tv(2, "Show", "", 50, 2005));
+    assert_rival(verdict(&later, 1, title), 2, Tier::Structure);
+    // A later season's marker or a word of its name the title doesn't
+    // say (one letter is a word), a film, and a show that began in
+    // another year.
+    for other in [
+        tv(2, "Show 2nd Season", "", 50, 2005),
+        tv(2, "Show 2nd Cour", "", 50, 2005),
+        tv(2, "Show Gaiden", "", 50, 2005),
+        tv(2, "Show Z", "", 50, 2005),
+        movie(2, "Show", 2005),
+        tv(2, "Show", "", 50, 2004),
+    ] {
+        let v = verdict(&with(other), 1, title);
+        assert!(!v.is_veto(), "{v:?}");
+    }
+    // The user gave the series that year.
+    let alternate = ["Show (2005)".to_string()];
+    let named = later.build(1, &alternate).unwrap();
+    assert!(!identify(&named, title).is_veto());
+    // Nothing says when the series began.
+    let mut undated = later;
+    undated.nodes[0].season_year = None;
+    assert!(!verdict(&undated, 1, title).is_veto());
+}
+
+#[test]
+fn a_year_of_the_run_stays_with_the_series_only_the_name_says() {
+    // `Show G` ran into the year `Show` began again in.
+    let mut g = graph(
+        &[
+            tv(1, "Show G", "", 48, 2017),
+            tv(2, "Show (2018)", "Show", 52, 2018),
+        ],
+        &[(2, 1)],
+    );
+    g.nodes[0].end_year = Some(2018);
+    g.nodes[0].title_native = "番組G".to_string();
+    g.nodes[1].title_native = "番組".to_string();
+    for title in [
+        "[Group] Show G (2018) - 14 [1080p]",
+        "[Group] Show G S01 (2018) - 14 [1080p]",
+        "[Group] Show G Season 1 (2018) [1080p]",
+        "[Group] 番組G (2018) - 14 [1080p]",
+    ] {
+        let v = verdict(&g, 1, title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+    // Words neither goes by say nothing of the earlier one.
+    for title in [
+        "[Group] Show (2018) - 14 [1080p]",
+        "[Group] Show S01 (2018) - 14 [1080p]",
+        "[Group] New Show (2018) - 14 [1080p]",
+        "[Group] 番組 (2018) - 14 [1080p]",
+    ] {
+        assert_rival(verdict(&g, 1, title), 2, Tier::Structure);
+        assert_eq!(verdict(&g, 2, title), Verdict::Target, "{title}");
+    }
+}
+
+#[test]
+fn a_season_or_format_the_title_says_keeps_the_year_from_a_series_without_it() {
+    // A sequel told apart by a mark alone, and the first season on a disc
+    // of the next year.
+    let seasons = |sequel: &'static str| {
+        let mut g = graph(
+            &[tv(1, "Show", "", 12, 2014), tv(2, sequel, "", 12, 2015)],
+            &[(2, 1)],
+        );
+        g.nodes[0].end_year = Some(2014);
+        g.nodes[1].end_year = Some(2015);
+        g.tvdb = [(1, 1), (2, 2)]
+            .map(|(id, season)| TvdbRow {
+                id,
+                tvdb_id: 9,
+                season,
+                episode_offset: Some(0),
+            })
+            .to_vec();
+        g
+    };
+    let marked = seasons("Show!");
+    for title in [
+        "[Group] Show (2015) (Season 1) [BDRip]",
+        "[Group] Show S01E05 (2015) [1080p]",
+    ] {
+        let v = verdict(&marked, 1, title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+    let bare = "[Group] Show (2015) - 05 [1080p]";
+    assert_rival(verdict(&marked, 1, bare), 2, Tier::Structure);
+    // A year in the sequel's own title is its name, whatever season a
+    // group calls it.
+    let dated = seasons("Show (2015)");
+    assert_other_show(
+        verdict(&dated, 1, "[Group] Show (2015) - S01E05 [1080p]"),
+        "Show (2015)",
+    );
+
+    let ova = Node {
+        format: "OVA",
+        ..tv(1, "Show", "", 12, 2008)
+    };
+    let mut g = graph(&[ova, tv(2, "Show", "", 12, 2010)], &[(2, 1)]);
+    g.nodes[0].end_year = Some(2015);
+    let v = verdict(&g, 1, "[Group] Show OVA (2010) - 05 [720p]");
+    assert!(!v.is_veto(), "{v:?}");
+    let v = verdict(&g, 1, "[Group] Show (2010) - 05 [720p]");
+    assert_rival(v, 2, Tier::Structure);
+}
+
 /// A 2004 series that ended in 2011 and its 2026 remake, on the air with no
 /// episode count, as AniList has them: the remake is an `ALTERNATIVE`, and
 /// so is a 2014 short whose name is one word of the series'.

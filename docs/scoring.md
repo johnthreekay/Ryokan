@@ -91,7 +91,7 @@ Automatic search and RSS only grab a release whose name contains one of the seri
 
 A release named in two languages, such as a Chinese title followed by the romaji one, counts when one of the two is the series' title.
 
-A year after the name counts too. "Pocket Monsters (2023)" isn't grabbed for the Pocket Monsters series that ended in 2002. If the 2023 series is in your library, it gets the release. The same goes for a pack of several seasons: "Fruits Basket (2019) S1 & S2 & S3" isn't grabbed for the 2001 series.
+A year after the name counts too. "Pocket Monsters (2023)" isn't grabbed for the Pocket Monsters series that ended in 2002, and "Doraemon (2005)" isn't grabbed for the 1979 series, though that one ran into 2005. If the later series is in your library, it gets the release. The same goes for a pack of several seasons: "Fruits Basket (2019) S1 & S2 & S3" isn't grabbed for the 2001 series.
 
 When a search skips releases for this reason, the toast and the log list them. If one of them is right:
 

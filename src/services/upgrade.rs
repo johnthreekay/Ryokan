@@ -1870,9 +1870,13 @@ mod tests {
             .replace("Mon, 01 Apr 2024 12:00:00 -0000", posted)
     }
 
-    /// Episode 11 of the 2004 series on disk at 480p, its 2026 remake on
-    /// the air, and `rows` on Nyaa: how many releases the sweep tried.
-    async fn adds_for_the_original_of_a_remake(rows: &str) -> (usize, sqlx::SqlitePool) {
+    /// `detail`'s series with `file` in its folder, and `rows` on Nyaa: how
+    /// many releases the sweep tried.
+    async fn adds_for_a_file_on_disk(
+        detail: &crate::services::anilist::AnimeDetail,
+        file: &str,
+        rows: &str,
+    ) -> (usize, sqlx::SqlitePool) {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, ResponseTemplate};
 
@@ -1887,14 +1891,24 @@ mod tests {
             .mount(&fixture.server)
             .await;
 
-        let series_id = seed_series(&fixture.db, 516, "Keroro Gunsou").await;
-        let folder = fixture._media_root.path().join("Keroro Gunsou");
+        let series_id = seed_series(&fixture.db, detail.id, &detail.title_romaji).await;
+        let folder = fixture._media_root.path().join(&detail.title_romaji);
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(
-            folder.join("[Erai-raws] Keroro Gunsou - 011 [480p][3C00E4C8].mkv"),
-            b"x",
-        )
-        .unwrap();
+        std::fs::write(folder.join(file), b"x").unwrap();
+        crate::models::metadata_cache::upsert(&fixture.db, series_id, detail.id, None, detail)
+            .await
+            .unwrap();
+        fixture.run().await;
+        let adds = fixture
+            .client
+            .adds
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (adds, fixture.db)
+    }
+
+    /// Episode 11 of the 2004 series on disk at 480p, its 2026 remake on
+    /// the air, and `rows` on Nyaa: how many releases the sweep tried.
+    async fn adds_for_the_original_of_a_remake(rows: &str) -> (usize, sqlx::SqlitePool) {
         let mut detail = finished_detail(516, "Keroro Gunsou", "TV", 358);
         detail.title_english = "Sgt. Frog".into();
         detail.season_year = Some(2004);
@@ -1914,15 +1928,8 @@ mod tests {
             season_year: Some(2026),
             media_type: "ANIME".into(),
         }];
-        crate::models::metadata_cache::upsert(&fixture.db, series_id, 516, None, &detail)
-            .await
-            .unwrap();
-        fixture.run().await;
-        let adds = fixture
-            .client
-            .adds
-            .load(std::sync::atomic::Ordering::SeqCst);
-        (adds, fixture.db)
+        let file = "[Erai-raws] Keroro Gunsou - 011 [480p][3C00E4C8].mkv";
+        adds_for_a_file_on_disk(&detail, file, rows).await
     }
 
     #[tokio::test]
@@ -1948,6 +1955,43 @@ mod tests {
             "Wed, 03 Jul 2024 12:00:00 -0000",
         );
         let (adds, _db) = adds_for_the_original_of_a_remake(&(remake + &own)).await;
+        assert_eq!(adds, 1, "its own upgrade is still taken");
+    }
+
+    #[tokio::test]
+    async fn a_sequels_weekly_is_no_upgrade_for_the_series_that_ended_as_it_began() {
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let mut detail = finished_detail(2471, "Doraemon (1979)", "TV_SHORT", 1787);
+        detail.title_english = "Doraemon".into();
+        detail.season_year = Some(1979);
+        detail.end_year = Some(2005);
+        detail.relations = vec![crate::services::anilist::RelatedEntry {
+            id: 8687,
+            id_mal: None,
+            title_romaji: "Doraemon (2005)".into(),
+            title_english: String::new(),
+            title_native: "ドラえもん (2005)".into(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "RELEASING".into(),
+            status_display: "Releasing".into(),
+            episodes: None,
+            relation_type: "SEQUEL".into(),
+            season_year: Some(2005),
+            media_type: "ANIME".into(),
+        }];
+        let file = "[Group] Doraemon (1979) - 946 [480p].mkv";
+        let posted = "Sat, 12 Dec 2026 03:00:00 -0000";
+        let weekly = episode_row(
+            "[Ommex] Doraemon (2005) Episode 946 [ENG SUB][1080p x265 AAC]",
+            7320,
+            posted,
+        );
+        let (adds, _db) = adds_for_a_file_on_disk(&detail, file, &weekly).await;
+        assert_eq!(adds, 0, "the user's 1979 episode stays");
+
+        let own = episode_row("[Group] Doraemon (1979) - 946 [1080p WEB-DL]", 7321, posted);
+        let (adds, _db) = adds_for_a_file_on_disk(&detail, file, &(weekly + &own)).await;
         assert_eq!(adds, 1, "its own upgrade is still taken");
     }
 

@@ -4377,6 +4377,72 @@ async fn a_batch_search_takes_the_originals_pack_and_not_the_remakes() {
     unset_nyaa_base();
 }
 
+#[tokio::test]
+async fn auto_search_episode_handler_tells_a_series_from_the_one_that_ended_as_it_began() {
+    let _gate = ENV_LOCK.lock().await;
+
+    // The 1979 series ended in 2005 with 1,787 episodes, and the one that
+    // began that year is past 900: both can miss an episode 946.
+    let title = "[Ommex] Doraemon (2005) Episode 946 [ENG SUB][1080p x265 AAC]";
+    let server = MockServer::start().await;
+    let html = nyaa_results_page(&nyaa_row(
+        "5757575757575757575757575757575757575757",
+        99212,
+        title,
+        "343.8 MiB",
+        200,
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let mut original = detail_for(2471, "Doraemon (1979)");
+    original.title_english = "Doraemon".into();
+    original.format = "TV_SHORT".into();
+    original.episodes = Some(1787);
+    original.season_year = Some(1979);
+    original.end_year = Some(2005);
+    let mut current = detail_for(8687, "Doraemon (2005)");
+    current.status = "RELEASING".into();
+    current.episodes = None;
+    current.season_year = Some(2005);
+    current.end_year = None;
+
+    for (wanted, other, relation, grabs) in [
+        (&original, &current, "SEQUEL", false),
+        (&current, &original, "PREQUEL", true),
+    ] {
+        let state = build_state().await;
+        let series_id = seed_series_with_cache(&state, wanted.id, &wanted.title_romaji).await;
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, wanted.id, None, wanted)
+            .await
+            .unwrap();
+        seed_relatives_in_caches(&state.db, wanted, &[(other, relation)]).await;
+        let client = install_recording_default_torrent_client(&state).await;
+
+        let result = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((wanted.id, 946_i32)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let axum::response::Json(report) = result.expect("auto-search must succeed");
+        assert_eq!(report.grabbed.len(), usize::from(grabs), "{report:?}");
+        assert_eq!(client.add_calls().len(), usize::from(grabs));
+        let named = report
+            .skipped
+            .iter()
+            .any(|s| s.contains("looks like Doraemon (2005)"));
+        assert_eq!(named, !grabs, "{report:?}");
+    }
+
+    unset_nyaa_base();
+}
+
 /// Hunter x Hunter 2011 tracked with the alternate title `Hunter x
 /// Hunter`, and `[DP] Hunter x Hunter - 003`: the name is the 1999
 /// series' exactly and, through the alternate, the 2011 one's too.
