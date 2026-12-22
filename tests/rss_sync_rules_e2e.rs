@@ -1654,6 +1654,153 @@ async fn a_series_disc_release_is_not_sent_for_a_one_episode_ova_of_its_name() {
 }
 
 #[tokio::test]
+async fn a_pack_of_a_series_specials_is_not_sent_for_its_season() {
+    // Real releases, as Nyaa names them and as Prowlarr's Nyaa sends them
+    // with its Sonarr option on (`S01` after a name that states no
+    // season). The OADs' `01 ~ 08` are not the season's episodes 1-8, and
+    // with nothing on disk an OAD pack is not the whole season either.
+    let rig = Rig::new().await;
+    for (anilist_id, title, episodes) in [
+        (16498, "Shingeki no Kyojin", 25),
+        (14713, "Kamisama Kiss", 13),
+    ] {
+        let id = rig.series(anilist_id, title, episodes, "FINISHED").await;
+        set_format(&rig, id, "TV").await;
+    }
+    let specials = [
+        "[Erai-raws] Shingeki no Kyojin OAD S01  - 01 ~ 08 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+        "[Erai-raws] Shingeki no Kyojin OAD S01  - 08 END [1080p][Multiple Subtitle].mkv",
+        "[Erai-raws] Shingeki no Kyojin OAD - 01 ~ 08 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+        "[SubsPlease] Kamisama Kiss Specials S01 (01-05) (1080p) [Batch]",
+        "[SubsPlease] Kamisama Kiss Specials (01-05) (1080p) [Batch]",
+    ];
+    let mut items: Vec<String> = specials
+        .iter()
+        .zip(0xa0..)
+        .map(|(title, n)| item(title, &hash(n)))
+        .collect();
+    rig.serve(&items).await;
+    let summary = rig.sync().await;
+    assert!(
+        rig.client.added().is_empty(),
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+
+    // The season's own pack in the same feed is taken.
+    items.push(item(
+        "[Erai-raws] Shingeki no Kyojin S01  - 01 ~ 25 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+        &hash(0xb0),
+    ));
+    rig.serve(&items).await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xb0)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_pack_of_specials_is_not_sent_for_a_one_episode_entry_of_its_series_name() {
+    // A pack of a series' specials is several videos, none of them the
+    // one-episode OVA "Yuru Yuri,", nor the film "Little Witch Academia" or
+    // the first One Piece film, which have their series' name. With the
+    // `S01` Prowlarr's Nyaa adds or without, with the range stated or not.
+    let rig = Rig::new().await;
+    let ova = rig.series(9404, "Yuru Yuri,", 1, "FINISHED").await;
+    set_format(&rig, ova, "OVA").await;
+    cache_detail(
+        &rig,
+        ova,
+        9404,
+        "Yuru Yuri,",
+        "OVA",
+        2019,
+        (9400, "Yuru Yuri", "TV", 12, 2011, "PARENT"),
+    )
+    .await;
+    let film = rig
+        .series(9402, "Little Witch Academia", 1, "FINISHED")
+        .await;
+    set_format(&rig, film, "MOVIE").await;
+    cache_detail(
+        &rig,
+        film,
+        9402,
+        "Little Witch Academia",
+        "MOVIE",
+        2013,
+        (
+            9403,
+            "Little Witch Academia (TV)",
+            "TV",
+            25,
+            2017,
+            "ALTERNATIVE",
+        ),
+    )
+    .await;
+    let one_piece = rig.series(459, "ONE PIECE (Movie)", 1, "FINISHED").await;
+    set_format(&rig, one_piece, "MOVIE").await;
+    cache_detail(
+        &rig,
+        one_piece,
+        459,
+        "ONE PIECE (Movie)",
+        "MOVIE",
+        2000,
+        (21, "ONE PIECE", "TV", 0, 1999, "PARENT"),
+    )
+    .await;
+    let packs = [
+        "[AnimeRG] One Piece Specials S01  - Episodes of Luffy, Nami, Merry, and Sabo [BD] [1080p] [HEVC] [x265] [Batch] [pseudo]",
+        "[AnimeRG] One Piece Specials - Episodes of Luffy, Nami, Merry, and Sabo [BD] [1080p] [HEVC] [x265] [Batch] [pseudo]",
+        "[Group] Yuru Yuri Specials S01 [BD 1080p]",
+        "[Group] Yuru Yuri Specials S01 (01-05) (1080p) [Batch]",
+        "[Group] Yuru Yuri OAD S01  - 01 ~ 08 [1080p][BATCH]",
+        "[Group] Little Witch Academia Specials S01 [BD 1080p]",
+        "[Group] Little Witch Academia Specials S01 (01-05) (1080p) [Batch]",
+        "[Group] Little Witch Academia OAD S01  - 01 ~ 08 [1080p][BATCH]",
+        "[Group] Little Witch Academia OVA S01 [Blu-ray][1080p]",
+    ];
+    let items: Vec<String> = packs
+        .iter()
+        .zip(0xd0..)
+        .map(|(title, n)| item(title, &hash(n)))
+        .collect();
+    rig.serve(&items).await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        Vec::<String>::new(),
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_tv_series_named_special_keeps_its_own_pack() {
+    let rig = Rig::new().await;
+    let own = "A Returner's Magic Should Be Special";
+    let id = rig.series(154473, own, 13, "FINISHED").await;
+    set_format(&rig, id, "TV").await;
+    rig.serve(&[item(
+        "[Group] A Returner's Magic Should Be Special S01 - 01 ~ 13 [1080p][BATCH]",
+        &hash(0xb1),
+    )])
+    .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xb1)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
 async fn a_series_pack_is_not_sent_for_a_one_episode_entry_of_its_name() {
     // The same series, its release titled as a pack. A pack that names
     // no range is taken for a finished entry with nothing on disk, and a

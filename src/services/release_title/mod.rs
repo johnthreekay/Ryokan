@@ -170,6 +170,12 @@ pub struct ParsedTitle {
     /// `special` rests only on a marker ending the title text, which a
     /// series named that way vetoes (see [`ParsedTitle::is_special_for`]).
     special_from_title_word: bool,
+    /// The title text ends in a special marker and an indexer's `S01`
+    /// (`OAD S01 - 01 ~ 08`). Kept apart from `special`, which would hand
+    /// a series' pack of specials to the film or one-episode OVA of its
+    /// name: a TV series alone reads this, through
+    /// [`ParsedTitle::is_special_for`].
+    tagged_special: bool,
     anchor_words: Vec<anchors::Word>,
     /// Alternate names written beside the main one (see
     /// [`ParsedTitle::name_zones`]).
@@ -526,8 +532,10 @@ impl ParsedTitle {
     /// Whether the release is a special for a known series: a trailing
     /// `Special` / `OVA` that belongs to the series' own name is not one.
     pub fn is_special_for(&self, anchors: &SeriesAnchors) -> bool {
-        self.special
-            && !(self.special_from_title_word && anchors.name_ends_in_marker(&self.anchor_words))
+        if self.special && !self.special_from_title_word {
+            return true;
+        }
+        (self.special || self.tagged_special) && !anchors.name_ends_in_marker(&self.anchor_words)
     }
 
     /// A release that names the show and nothing of what it holds: no
@@ -610,6 +618,116 @@ mod tests {
         assert_eq!(season_marker("Steins;Gate 0"), None);
         assert_eq!(season_marker("Kimetsu no Yaiba: Yuukaku-hen"), None);
         assert_eq!(season_marker("Lupin III: Part 6"), Some(6));
+    }
+
+    /// Real Nyaa titles with the `S01` Prowlarr's and Jackett's Nyaa add,
+    /// for Sonarr, to a name that states no season. After a special marker
+    /// it is no season of a TV series.
+    #[test]
+    fn a_season_one_tag_after_a_special_marker_is_a_tv_series_special() {
+        for (title, names) in [
+            (
+                "[Erai-raws] Shingeki no Kyojin OAD S01  - 01 ~ 08 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+                &["Shingeki no Kyojin", "Attack on Titan"][..],
+            ),
+            (
+                "[Erai-raws] Shingeki no Kyojin OAD S01  - 08 END [1080p][Multiple Subtitle].mkv",
+                &["Shingeki no Kyojin", "Attack on Titan"],
+            ),
+            (
+                "[LostYears] Attack on Titan OAD S01 (01-08) (WEB 1080p x265 10-bit AAC FLAC) [Dual-Audio] | Shingeki no Kyojin OAD (Batch)",
+                &["Shingeki no Kyojin", "Attack on Titan"],
+            ),
+            (
+                "[SubsPlease] Kamisama Kiss Specials S01 (01-05) (1080p) [Batch]",
+                &["Kamisama Kiss"],
+            ),
+            (
+                "[Erai-raws] Watashi no Shiawase na Kekkon Special S01  - 01 ~ 03 [1080p NF WEB-DL AVC AAC][MultiSub] [BATCH]",
+                &["Watashi no Shiawase na Kekkon"],
+            ),
+            (
+                "[IceBlue] Jujutsu Kaisen Special S01  - [Multi-Sub][Legendado] 1080p WEB-DL",
+                &["Jujutsu Kaisen"],
+            ),
+            (
+                "[Fluke] Mob Psycho 100 Specials S01 (BD 1080p HEVC Opus)",
+                &["Mob Psycho 100"],
+            ),
+            (
+                "[SubsPlease] Lord of Mysteries - Specials S01 (01-03) (1080p) [Batch]",
+                &["Lord of Mysteries"],
+            ),
+        ] {
+            let parsed = super::parse(title);
+            let tv = super::SeriesAnchors::new(names);
+            assert!(parsed.is_special_for(&tv), "{title}");
+            assert!(parsed.for_series(&tv).episodes.is_empty(), "{title}");
+        }
+
+        // An entry that is the special keeps its episodes and its pack.
+        let ova = super::SeriesAnchors::new(&["Show Title OVA"]).with_specials_as_episodes(true);
+        let ranged = super::parse("[Group] Show Title OVA S01 - 01 ~ 03 [1080p]");
+        assert_eq!(
+            ranged.for_series(&ova).episodes,
+            std::collections::HashSet::from([1, 2, 3])
+        );
+        assert!(super::parse("[Group] Show Title OVA S01 [Blu-ray][1080p]").is_batch());
+    }
+
+    #[test]
+    fn a_season_that_is_the_shows_own_is_no_specials_tag() {
+        // A season with its special.
+        let tv = super::SeriesAnchors::new(&["Show Title"]);
+        for title in [
+            "[Kametsu] Free! Eternal Summer + Special S01 (BD 720p Hi10 AAC) [Dual-Audio]",
+            "[ShadyCrab] Fullmetal Alchemist Brotherhood + OVAs + Specials S01 [BD 1080p Hi10 FLAC] [Dual Audio]",
+            "[Mo7tas] Fate/strange Fake + TV Special S01 [BD 1080p] [Multi language subs]",
+        ] {
+            let parsed = super::parse(title);
+            assert!(!parsed.is_special_for(&tv) && parsed.is_batch(), "{title}");
+        }
+        // A series named that way keeps its first season, under any tag.
+        let own = super::SeriesAnchors::new(&["A Returner's Magic Should Be Special"]);
+        for (title, first, last) in [
+            (
+                "[Group] A Returner's Magic Should Be Special S01 - 05 [1080p]",
+                5,
+                5,
+            ),
+            (
+                "[Group] A Returner's Magic Should Be Special S01 - 01 ~ 13 [1080p][BATCH]",
+                1,
+                13,
+            ),
+            (
+                "[Group] A Returner's Magic Should Be Special S01E05 [1080p]",
+                5,
+                5,
+            ),
+        ] {
+            let parsed = super::parse(title);
+            assert!(!parsed.is_special_for(&own), "{title}");
+            assert_eq!(
+                parsed.for_series(&own).episodes,
+                (first..=last).collect(),
+                "{title}"
+            );
+        }
+        assert!(
+            !super::parse(
+                "[Delta] A Returner's Magic Should Be Special S01 BATCH [1080p CR-WEB-DL AAC-192 H.264]"
+            )
+            .is_special_for(&own)
+        );
+        // An episode tag, and a season those indexers never add, are the
+        // release's own.
+        for title in [
+            "[Group] Show Title Special S01E05 [1080p]",
+            "[Group] Show Title Special S02 - 05 [1080p]",
+        ] {
+            assert!(!super::parse(title).is_special_for(&tv), "{title}");
+        }
     }
 
     #[test]

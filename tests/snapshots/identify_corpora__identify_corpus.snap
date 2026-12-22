@@ -764,8 +764,6 @@ tie [1531, 1815, 3221, 6330, 6572, 7375, 12823, 14957, 17551] [] relatives [355:
     Shakugan.no.Shana.OVA.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD
 tie [153344] [] relatives [103555: tie 153344] x2
     [Commie] Mix 2nd Season - Volume 1 [BD 1080p AAC]
-tie [154966] [] relatives [166617: target, 209984: tie 166617] x1
-    [Mo7tas] Fate/strange Fake + TV Special [BD 1080p] [Multi language subs]
 tie [15809] [15809: target] relatives [130592: tie 15809] x1
     [Exiled-Destiny] The Devil Is A Part Timer
 tie [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 146984 (names_fully), 146984: target] relatives [110277: rival 146984 (names_fully), 131681: tie 16498] x9
@@ -1144,9 +1142,7 @@ wrong [14889] [14889: rival 14073 (structure)] relatives [14073: target] x1
     [Headpatter] Ebiten S00E06 (BD Remux 1080p x264 8-bit FLAC) | Ebiten: Kouritsu Ebisugawa Koukou Tenmonbu OVA
 wrong [1514] [1514: target] relatives [1127: target] x1
     [Exiled-Destiny] UFO Ultramaiden Valkyrie 3 [Dual Audio]
-wrong [154966] [] relatives [166617: target, 209984: rival 166617 (names_fully)] x1
-    [Salieri] Fate Strange Fake S1 +Whispers of Dawn - BD (1080p) (HDR) [Dual Audio]
-wrong [154966] [] relatives [166617: target, 209984: tie 166617] x1
+wrong [154966] [] relatives [166617: target, 209984: rival 166617 (names_fully)] x2
     [Mo7tas] Fate/strange Fake + TV Special [BD 1080p] [Multi language subs]
 wrong [15583] [15583: rival 20741 (names_more)] relatives [20741: target] x3
     DATE A LIVE - Mayuri Judgement (English sub only)

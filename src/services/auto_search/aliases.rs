@@ -2183,6 +2183,11 @@ mod tests {
         let title = "[Group] Hellsing Ultimate OVA 03 (BD 1080p)";
         assert!(accepts(title, &["Hellsing Ultimate"], 3, "OVA"));
         assert!(!accepts(title, &["Hellsing Ultimate"], 3, "TV"));
+        // The `S01` Prowlarr's Nyaa adds names no season of the show.
+        let title =
+            "[Erai-raws] Shingeki no Kyojin OAD S01  - 08 END [1080p][Multiple Subtitle].mkv";
+        assert!(!accepts(title, &["Shingeki no Kyojin"], 8, "TV"));
+        assert!(accepts(title, &["Shingeki no Kyojin OAD"], 8, "OVA"));
     }
 
     #[test]

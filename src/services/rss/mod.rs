@@ -2310,6 +2310,15 @@ impl<'a> Gates<'a> {
         }
     }
 
+    /// Whether the release is a special for the series it matched, whose
+    /// own name may end in the marker.
+    fn names_special(&self, found: &MatchResult) -> bool {
+        self.all_meta
+            .iter()
+            .find(|m| m.series.id == found.series.id)
+            .is_some_and(|m| found.parsed.title.is_special_for(&m.anchors))
+    }
+
     /// Every check between "the title names this series exactly" and
     /// scoring. `Err` is the reason the release is not taken, as the
     /// decision log words it.
@@ -2359,8 +2368,13 @@ impl<'a> Gates<'a> {
 
         // A special (`OVA 01`, `- SP1`) of a TV series is not one of its
         // episodes. The interactive picker is the way to grab one; the
-        // import then files it under Specials.
-        if media::is_tv_format(&found.series.format) && media::is_special_release(&item.title) {
+        // import then files it under Specials. `is_special_for` is the
+        // automatic search's rule: it also knows a pack of specials
+        // (`OAD - 01 ~ 08`), which the file-name check reads as the show's
+        // own name.
+        if media::is_tv_format(&found.series.format)
+            && (media::is_special_release(&item.title) || self.names_special(found))
+        {
             return Err("Special release of a TV series".to_string());
         }
 
@@ -4128,17 +4142,18 @@ fn resolve_episode_numbers(
         // episode 1, as the grab side records it
         // (`grab_commit::grab_episode_list`). Not an extra, and not a
         // title something else can claim (`whole_entry_refusal`), which
-        // `Gates::judge` refuses, pack or not. A pack nothing else claims
-        // follows the pack rules.
+        // `Gates::judge` refuses, pack or special or not: a pack of a
+        // series' specials names no episode either. A pack nothing else
+        // claims follows the pack rules.
         let title = &parsed.title;
         let single = media::EntryShape::of(&meta.series.format, meta.series.episodes).is_single();
-        if !single || title.extra || title.half_episode || title.special {
+        if !single || title.extra || title.half_episode {
             return (HashSet::new(), "unresolved");
         }
         if !nothing_else_claims() {
             return (HashSet::new(), CLAIMED_BY_ANOTHER);
         }
-        return if title.is_batch() {
+        return if title.special || title.is_batch() {
             (HashSet::new(), "unresolved")
         } else {
             (HashSet::from([1]), "single_entry")

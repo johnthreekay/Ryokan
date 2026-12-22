@@ -5205,6 +5205,20 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// A pack of the series' specials under Prowlarr's `S01` is the series'
+    /// by its season, and never the film's of the same name.
+    #[test]
+    fn a_pack_of_a_series_specials_is_not_the_film_of_its_name() {
+        let search = Search::of(&lwa_film(), &SearchTarget::Single, &[]);
+        for title in [
+            "[Group] Little Witch Academia Specials S01 (01-05) (1080p) [Batch]",
+            "[Group] Little Witch Academia OAD S01  - 01 ~ 08 [1080p][BATCH]",
+            "[Group] Little Witch Academia Specials S01 [BD 1080p]",
+        ] {
+            assert!(!search.takes(title), "{title}");
+        }
+    }
+
     /// A series' disc release names no episode, like a film's one
     /// release, and the `Single` target asks for no episode: the
     /// 25-episode series' BD was grabbed for the 2013 film of the same

@@ -420,6 +420,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
     out.seasons = seasons(&ctx);
     out.includes_specials = includes_specials(&ctx);
     (out.special, out.special_from_title_word) = special(&ctx, out.episodes.as_ref(), &out.seasons);
+    out.tagged_special = tagged_special(&ctx, out.episodes.as_ref());
     keywords(&ctx, &mut out);
     // `[Unofficial HorribleSubs Batch]`: a batch word in the group bracket.
     if out.group.as_deref().is_some_and(|g| {
@@ -1611,11 +1612,12 @@ fn after_plus(ctx: &Ctx, i: usize) -> bool {
     while let Some(p) = ctx.prev(at) {
         match ctx.toks[p].kind {
             Kind::Plus => return true,
-            // `+ NCOP & NCED`, `+ NCOP/NCED`, `+ NCOP, NCED`, `+ 2 OVAs`.
+            // `+ NCOP & NCED`, `+ NCOP/NCED`, `+ NCOP, NCED`, `+ 2 OVAs`,
+            // `+ TV Special`.
             Kind::Amp | Kind::Alt | Kind::Comma | Kind::Num { .. } => at = p,
             Kind::Word
                 if matches!(ctx.class[p], Class::Extra | Class::Special | Class::Sp)
-                    || ctx.toks[p].lower == "and" =>
+                    || matches!(ctx.toks[p].lower.as_str(), "and" | "tv") =>
             {
                 at = p
             }
@@ -1932,6 +1934,53 @@ fn includes_specials(ctx: &Ctx) -> bool {
     false
 }
 
+/// Whether the title text ends before token `at`: a bracket, a dash, a
+/// `|` or the end of the title.
+fn ends_title(ctx: &Ctx, at: Option<usize>) -> bool {
+    at.is_none_or(|n| {
+        matches!(
+            ctx.toks[n].kind,
+            Kind::Open(_) | Kind::Close(_) | Kind::SegDash | Kind::Alt
+        )
+    })
+}
+
+/// Whether the title text ends in a special marker and a bare `S01`:
+/// `OAD S01 - 01 ~ 08`, `Specials S01 (01-05)`, `OVA S01 [BD]`. Prowlarr
+/// and Jackett write that `S01`, and no other number, after a name that
+/// states no season, for Sonarr.
+fn tagged_special(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> bool {
+    // `S01E05` is the release's own word on its season.
+    if claim.is_some_and(|c| c.rule == ClaimRule::Tag) {
+        return false;
+    }
+    let mut metadata_seen = false;
+    (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]).any(|i| {
+        metadata_seen |= ctx.class[i].is_meta();
+        // `Show + Specials S01` is the season with its specials.
+        if ctx.class[i] != Class::Special || after_plus(ctx, i) {
+            return false;
+        }
+        let depth = ctx.toks[i].depth;
+        let tagged = ctx.next(i).is_some_and(|tag| {
+            ctx.class[tag] == Class::SeasonShort(1)
+                && ctx.toks[tag].depth == depth
+                && ends_title(ctx, ctx.next(tag))
+        });
+        // Where `special` reads the marker with no tag behind it: after a
+        // dash or a number, or as the title's last word.
+        tagged
+            && ctx.prev(i).is_some_and(|p| {
+                matches!(
+                    ctx.toks[p].kind,
+                    Kind::SegDash | Kind::Num { .. } | Kind::Decimal { .. }
+                ) || (depth == 0
+                    && !metadata_seen
+                    && !(claim.is_some() && (0..i).any(|j| !ctx.skip[j] && ctx.marks_episode(j))))
+            })
+    })
+}
+
 /// `(special, from a title word)`. The second is set when the only
 /// evidence is a marker ending the title text (`... Kekkon Special - 01`),
 /// which a series named that way (`A Returner's Magic Should Be Special`)
@@ -1971,7 +2020,6 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
         if ctx.class[i] != Class::Special {
             continue;
         }
-        let next_kind = next.map(|n| &ctx.toks[n].kind);
         // `(OVA)`, `[Special]`: a bracket holding only the marker.
         if tok.depth > 0
             && let Some(g) = ctx.group(tok.group)
@@ -1980,12 +2028,7 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
             return (true, false);
         }
         // ` - OVA`, `- 01 - Special`, `13.5 OVA`, `05 Special`, `E02 OVA`.
-        let ends = next.is_none_or(|_| {
-            matches!(
-                next_kind,
-                Some(Kind::Open(_) | Kind::Close(_) | Kind::SegDash | Kind::Alt)
-            )
-        });
+        let ends = ends_title(ctx, next);
         if prev.is_some_and(|p| {
             ctx.toks[p].kind == Kind::SegDash
                 || matches!(ctx.toks[p].kind, Kind::Num { .. } | Kind::Decimal { .. })
