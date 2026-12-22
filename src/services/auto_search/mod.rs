@@ -32,10 +32,10 @@ pub use aliases::{
     MatchOutcome, bracketed_words, can_be_a_season, classify_match, classify_match_detailed,
     collect_aliases, collect_extended_aliases, collect_extended_aliases_for_single,
     collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio, entry_name_segments,
-    entry_names_for_single, franchise_names, is_generic_title_token, matches_target, name_words,
-    names_beside_its_season, names_more_than_the_series, normalize_title, season_variant_aliases,
-    sequel_base, sequel_variant_aliases, series_title_names_more, sole_bracket_group,
-    token_overlap_ratio, token_set, with_alternate_titles,
+    entry_names_for_single, franchise_names, is_generic_title_token, matches_target, name_marks,
+    name_words, names_beside_its_season, names_more_than_the_series, normalize_title,
+    season_variant_aliases, sequel_base, sequel_variant_aliases, series_title_names_more,
+    sole_bracket_group, token_overlap_ratio, token_set, with_alternate_titles,
 };
 pub(crate) use aliases::{distinctive_words, is_season_marker_token};
 use indexer_queries::{indexer_queries, native_script_wanted, title_query};
@@ -2120,8 +2120,9 @@ impl AutoQueryCtx<'_> {
         // A film or one-episode entry, and a season or a run of episodes,
         // a later film, or a title that names no episode: a series of the
         // same name can claim it as well, or it is the series with its OVA.
-        // Or a title that counts past the entry. An automatic path leaves it;
-        // the interactive batch list keeps it, as the tie it is.
+        // Or a title that counts past the entry, or an OVA of several
+        // episodes and a season of its show. An automatic path leaves it; the
+        // interactive batch list keeps it, as the tie it is.
         let mut identity = identity;
         if let Some(refusal) = self.gate.whole_entry_refusal(&result.title, self.target) {
             if self.require_verbatim {
@@ -3447,20 +3448,27 @@ async fn series_row_for_detail(
     if rows.len() == 1 { rows.pop() } else { None }
 }
 
-/// RSS's rule for a one-episode entry and a title that names no episode
-/// (`rss::WholeEntry`), when `target` is a film or one-episode entry
-/// searched as one release. `None` for an episode target, and for the
-/// `Single` target a batch list or an episode-set sweep runs over a
-/// series with several episodes, whose unnumbered titles are its packs.
+/// Whether RSS has a rule of its own for the entry (`rss::WholeEntry`): a
+/// film or one-episode entry searched as one release, and an OVA or special
+/// of several episodes. Not for one episode of the former, nor for a series,
+/// whose unnumbered titles are its packs (a batch list or an episode-set
+/// sweep runs the `Single` target over one).
+fn asks_the_matcher(detail: &AnimeDetail, target: &SearchTarget) -> bool {
+    if media::EntryShape::of(&detail.format, detail.episodes).is_single() {
+        matches!(target, SearchTarget::Single)
+    } else {
+        !can_be_a_season(&detail.format, detail.episodes)
+    }
+}
+
+/// [`rss::WholeEntry`] for a search it applies to ([`asks_the_matcher`]).
 async fn whole_entry_for(
     db: &SqlitePool,
     detail: &AnimeDetail,
     target: &SearchTarget,
     franchise: &std::sync::Arc<identify::Franchise>,
 ) -> Option<std::sync::Arc<rss::WholeEntry>> {
-    if !matches!(target, SearchTarget::Single)
-        || !media::EntryShape::of(&detail.format, detail.episodes).is_single()
-    {
+    if !asks_the_matcher(detail, target) {
         return None;
     }
     let row = series_row_for_detail(db, detail).await;
@@ -6156,10 +6164,8 @@ mod one_episode_entry_tests {
             library: &[AnimeDetail],
             franchise: Arc<identify::Franchise>,
         ) -> Self {
-            // `whole_entry_for`'s condition, with no database behind it.
-            let whole_entry = (matches!(target, SearchTarget::Single)
-                && media::EntryShape::of(&entry.format, entry.episodes).is_single())
-            .then(|| {
+            // `whole_entry_for`, with no database behind it.
+            let whole_entry = asks_the_matcher(entry, target).then(|| {
                 Arc::new(rss::WholeEntry::for_tests(
                     entry,
                     Some(franchise.clone()),
@@ -6671,6 +6677,121 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// An OVA or special of several episodes right after it was added, with no
+    /// more than AniList's own relations known: the show of its name is not
+    /// among them. A season's pack is the show's in every automatic search,
+    /// and the entry's own releases, named `S01` or not, stay its.
+    #[test]
+    fn an_ova_of_several_episodes_takes_no_season_before_its_show_is_known() {
+        let mut quintuplets = detail(
+            (177191, "Go-toubun no Hanayome *", "SPECIAL", 2, 2024),
+            vec![related(
+                "PREQUEL",
+                (131520, "Go-toubun no Hanayome Movie", "MOVIE", 1, 2022),
+            )],
+        );
+        quintuplets.title_english = "The Quintessential Quintuplets Specials 2".to_string();
+        let mut magus = detail((148584, "Mahoyome Specials", "SPECIAL", 6, 2018), vec![]);
+        magus.title_english = String::new();
+        magus.synonyms = vec!["The Ancient Magus' Bride".to_string()];
+        let hellsing = detail(
+            (777, "Hellsing Ultimate", "OVA", 10, 2006),
+            vec![related("ALTERNATIVE", (270, "Hellsing", "TV", 13, 2001))],
+        );
+        let macross = detail((194, "Macross Zero", "OVA", 5, 2002), vec![]);
+        let mut diebuster = detail(
+            (1002, "Top wo Nerae 2! DIEBUSTER", "OVA", 6, 2004),
+            vec![related(
+                "PREQUEL",
+                (949, "Top wo Nerae! GunBuster", "OVA", 6, 1988),
+            )],
+        );
+        diebuster.title_english = "Gunbuster 2: Diebuster".to_string();
+        let arrest = detail(
+            (1577, "You're Under Arrest!", "OVA", 4, 1994),
+            vec![related(
+                "SEQUEL",
+                (1372, "You're Under Arrest! (TV)", "TV", 47, 1996),
+            )],
+        );
+        for (entry, title, taken) in [
+            (
+                &quintuplets,
+                "[Judas] Go-toubun no Hanayome (The Quintessential Quintuplets) (Season 1) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs]",
+                false,
+            ),
+            (
+                &quintuplets,
+                "[SubsPlease] Go-toubun no Hanayome S2 (01-12) (1080p) [Batch]",
+                false,
+            ),
+            (
+                &quintuplets,
+                "[Group] Go-toubun no Hanayome * [BD 1080p] [Batch]",
+                true,
+            ),
+            (
+                &magus,
+                "The.Ancient.Magus'.Bride.S01.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+                false,
+            ),
+            (
+                &hellsing,
+                "[Anime Time] Hellsing Ultimate (Season 01) [BD] [Dual Audio][1080p][HEVC 10bit x265][Opus][Eng Sub]",
+                true,
+            ),
+            // A season by TVDB's count, and the entry's own title.
+            (
+                &diebuster,
+                "[Okay-Subs] Gunbuster S2 (BD 1080p) | Top wo Nerae 2! Diebuster",
+                true,
+            ),
+            // The show has the same title. The year says which it is.
+            (
+                &arrest,
+                "You're.Under.Arrest.1994.S01.1080p.BluRay.Dual-Audio.Opus.2.0.x265-YURASUKA (Taiho Shichau zo OVA)",
+                true,
+            ),
+            (
+                &arrest,
+                "[Exiled-Destiny] You're Under Arrest Season 2 (Subbed)",
+                false,
+            ),
+            (
+                &macross,
+                "[NOGRP] Macross Zero Season 1 (BD 1080p x264 Hi10P TrueHD)",
+                true,
+            ),
+        ] {
+            // The batch search and an entry with no episode count yet look for
+            // the whole entry, by every name in the fallback pass.
+            let mut search = Search::of(entry, &SearchTarget::Single, &[]);
+            search.aliases.extend(collect_extended_aliases(entry));
+            assert_eq!(search.takes(title), taken, "{title}");
+        }
+
+        // The upgrade search looks for one episode and takes packs too.
+        let refused = |entry: &AnimeDetail, title: &str| {
+            let target = SearchTarget::Episode(1);
+            Search::of(entry, &target, &[])
+                .gate
+                .whole_entry_refusal(title, &target)
+        };
+        assert_eq!(
+            refused(
+                &quintuplets,
+                "[SubsPlease] Go-toubun no Hanayome S1 (01-12) (1080p) [Batch]"
+            ),
+            Some(rss::WholeEntryRefusal::MoreThanOne)
+        );
+        for title in [
+            "[Group] Go-toubun no Hanayome S01E01 [1080p]",
+            "[Group] Go-toubun no Hanayome * - 01 [1080p]",
+        ] {
+            assert_eq!(refused(&quintuplets, title), None, "{title}");
+        }
+    }
+
     /// A series' disc release names no episode, like a film's one
     /// release, and the `Single` target asks for no episode: the
     /// 25-episode series' BD was grabbed for the 2013 film of the same
@@ -6919,6 +7040,12 @@ mod one_episode_entry_tests {
                 .await
                 .is_none()
         );
+        // An OVA of several episodes has the rule for the show's seasons.
+        let ova = detail((21416, "One Punch Man OVA", "OVA", 6, 2016), vec![]);
+        for target in [&single, &episode] {
+            let entry = whole_entry_for(&db, &ova, target, &franchise(&ova)).await;
+            assert!(entry.is_some_and(|e| !e.is_one_episode()), "{target:?}");
+        }
 
         // So the series' own search keeps its packs, the film in its
         // franchise or not.
@@ -6969,6 +7096,27 @@ mod one_episode_entry_tests {
         assert!(search.listed(&single, second).is_some());
         // Without the mappings its name still says so.
         assert!(!Search::of(&film, &single, &[]).takes(second));
+    }
+
+    /// TVDB has the three parts of "Attack on Titan: Lost Girls" at `S00E20`,
+    /// `E22` and `E23`. One of several says nothing against the entry.
+    #[tokio::test]
+    async fn a_later_part_of_an_ova_is_no_other_entrys_special() {
+        use crate::services::anibridge;
+        let _held = anibridge::TEST_CACHE_LOCK.lock().await;
+        let show = related("PARENT", (16498, "Shingeki no Kyojin", "TV", 25, 2013));
+        let girls = (99634, "Shingeki no Kyojin: Lost Girls", "OVA", 3, 2017);
+        let ova = detail(girls, vec![show]);
+        anibridge::clear_cache_for_tests().await;
+        let places = [(267440, 0, 20, 20, 99634, 1), (267440, 0, 22, 23, 99634, 2)];
+        anibridge::add_tvdb_episode_spans_for_tests(&places).await;
+        let db = in_memory_pool().await;
+        let franchise = identify::load_franchise(&db, &ova, 0, &[]).await;
+        anibridge::clear_cache_for_tests().await;
+        let target = SearchTarget::Episode(3);
+        let search = Search::within(&ova, &target, &[], franchise);
+        let last = "[Group] Shingeki no Kyojin S00E23 [BD 1080p]";
+        assert_eq!(search.gate.whole_entry_refusal(last, &target), None);
     }
 
     /// The library row beside the film is read from the database, with

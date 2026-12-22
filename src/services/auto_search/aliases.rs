@@ -121,6 +121,20 @@ pub fn bracketed_words(title: &str) -> Vec<String> {
     inside.split_whitespace().map(str::to_string).collect()
 }
 
+/// Symbols that alone tell an entry's name from its show's: "Go-toubun no
+/// Hanayome *" and "Go-toubun no Hanayome∽" are specials of `Go-toubun no
+/// Hanayome`. [`normalize_title`] drops them like any other.
+const NAME_MARKS: &[char] = &['*', '＊', '∽', '∬', '◎'];
+
+/// The [`NAME_MARKS`] in `title`.
+pub fn name_marks(title: &str) -> Vec<String> {
+    title
+        .chars()
+        .filter(|c| NAME_MARKS.contains(c))
+        .map(String::from)
+        .collect()
+}
+
 pub fn token_set(value: &str) -> HashSet<String> {
     value
         .split_whitespace()
@@ -622,17 +636,19 @@ impl GatePrecompute {
         })
     }
 
-    /// For a film or one-episode entry searched as one release: judge a
-    /// title that names no episode of it by RSS's rule (`rss::WholeEntry`).
-    /// `None` for every other search, including a batch list's `Single`
-    /// target over a series with several episodes.
+    /// For an entry RSS has a rule of its own for (`rss::WholeEntry`): a film
+    /// or one-episode entry searched as one release, and an OVA or special of
+    /// several episodes. `None` for every other search, including a batch
+    /// list's `Single` target over a series.
     pub fn with_whole_entry(mut self, whole_entry: Option<Arc<rss::WholeEntry>>) -> Self {
         self.whole_entry = whole_entry;
         self
     }
 
     /// What keeps `title` from being a film's or one-episode entry's one
-    /// release. `None` with no such entry, and for an episode target.
+    /// release. `None` with no such entry, and for an episode target of a
+    /// one-episode entry. An OVA or special of several episodes is only
+    /// refused a season of the show.
     ///
     /// - It is a season or a run of episodes, or an episode of the show the
     ///   entry shares a name with.
@@ -657,15 +673,18 @@ impl GatePrecompute {
         target: &SearchTarget,
     ) -> Option<rss::WholeEntryRefusal> {
         let whole_entry = self.whole_entry.as_ref()?;
-        if !matches!(target, SearchTarget::Single) {
+        if whole_entry.is_one_episode() && !matches!(target, SearchTarget::Single) {
             return None;
         }
         let parsed = release_title::parse(title);
         let episodes = parsed.for_series(&self.anchors).episodes;
-        if let Some(number) = self.names_anothers_special(title, &parsed, &episodes) {
+        if whole_entry.is_one_episode()
+            && let Some(number) = self.names_anothers_special(title, &parsed, &episodes)
+        {
             return Some(rss::WholeEntryRefusal::PastTheEntry(number));
         }
-        if let (Some(&first), Some(&last)) = (episodes.iter().min(), episodes.iter().max())
+        if whole_entry.is_one_episode()
+            && let (Some(&first), Some(&last)) = (episodes.iter().min(), episodes.iter().max())
             && let Some(franchise) = self.franchise.as_ref()
             && !parsed.is_special_for(&self.anchors)
             && identify::counts_past_the_target(franchise, first, last)
@@ -735,7 +754,7 @@ impl GatePrecompute {
         name: &str,
         target: &SearchTarget,
     ) -> Option<i32> {
-        let whole_entry = self.whole_entry.as_ref()?;
+        let whole_entry = self.whole_entry.as_ref().filter(|e| e.is_one_episode())?;
         if !matches!(target, SearchTarget::Single) || whole_entry.has_several_episodes() {
             return None;
         }
@@ -780,7 +799,10 @@ impl GatePrecompute {
         target: &SearchTarget,
     ) -> bool {
         if !matches!(target, SearchTarget::Single)
-            || !self.whole_entry.as_ref().is_some_and(|e| e.is_unrelated())
+            || !self
+                .whole_entry
+                .as_ref()
+                .is_some_and(|e| e.is_one_episode() && e.is_unrelated())
         {
             return false;
         }

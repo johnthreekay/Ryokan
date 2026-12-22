@@ -948,6 +948,103 @@ fn a_pack_of_one_season_is_not_for_an_ova_beside_it() {
     }
 }
 
+/// Specials whose name is the show's once a mark or a bracket is gone from it,
+/// before the show is cached: AniList relates them to the film alone.
+#[test]
+fn a_season_is_not_for_specials_with_the_shows_name() {
+    let entries = [
+        Entry {
+            id: 131520,
+            romaji: "Go-toubun no Hanayome Movie",
+            english: "The Quintessential Quintuplets Movie",
+            format: "MOVIE",
+            episodes: 1,
+            year: 2022,
+            tvdb: &[],
+            after: None,
+        },
+        Entry {
+            id: 177191,
+            romaji: "Go-toubun no Hanayome *",
+            english: "The Quintessential Quintuplets Specials 2",
+            format: "SPECIAL",
+            episodes: 2,
+            year: 2024,
+            tvdb: &[0],
+            after: Some(131520),
+        },
+        Entry {
+            id: 20740,
+            romaji: "Yamada-kun to 7-nin no Majo (OVA)",
+            english: "Yamada and the Seven Witches (OVA)",
+            format: "OVA",
+            episodes: 2,
+            year: 2014,
+            tvdb: &[0],
+            after: None,
+        },
+        Entry {
+            id: 1372,
+            romaji: "Taiho Shichauzo (TV)",
+            english: "You're Under Arrest! (TV)",
+            format: "TV",
+            episodes: 47,
+            year: 1996,
+            tvdb: &[1],
+            after: None,
+        },
+        Entry {
+            id: 1577,
+            romaji: "Taiho Shichauzo",
+            english: "You're Under Arrest!",
+            format: "OVA",
+            episodes: 4,
+            year: 1994,
+            tvdb: &[0],
+            after: Some(1372),
+        },
+    ];
+    for (id, title, taken) in [
+        (
+            1577,
+            "You're.Under.Arrest.1994.S01.1080p.BluRay.Dual-Audio.Opus.2.0.x265-YURASUKA (Taiho Shichau zo OVA)",
+            true,
+        ),
+        (
+            1577,
+            "You're Under Arrest - Equipières de choc - S01 PART1 VOSTFR [DVD REMUX R2J] -LTPD",
+            false,
+        ),
+        (
+            177191,
+            "[Judas] Go-toubun no Hanayome (The Quintessential Quintuplets) (Season 1) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs]",
+            false,
+        ),
+        (
+            177191,
+            "[Group] Go-toubun no Hanayome S01E01-12 [BD 1080p]",
+            false,
+        ),
+        (177191, "[Group] Go-toubun no Hanayome * [BD 1080p]", true),
+        (
+            20740,
+            "[SCY] Yamada-kun and the Seven Witches (2015) - Season 1 (S01) (BD 1080p x264 10-bit Hi10P FLAC 2.0) [Dual-Audio] | Yamada-kun to 7-nin no Majo",
+            false,
+        ),
+        (
+            20740,
+            "[Group] Yamada-kun to 7-nin no Majo OVA 01-02 [BD 1080p]",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            taken_by(&entries, &[id], title),
+            taken.then_some(id),
+            "{title}"
+        );
+    }
+}
+
 /// `The Final Season` is the fourth by TVDB alone. A pack from the first
 /// season on goes to the first: for the fourth the import finds two files
 /// for one episode and fails.
