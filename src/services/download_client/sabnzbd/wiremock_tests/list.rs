@@ -255,7 +255,7 @@ async fn list_scoped_completed_history_maps_to_paused_complete() {
 
 #[tokio::test]
 async fn list_scoped_failed_history_maps_to_errored() {
-    // `Failed` (SAB's unrar / par2 failures) is the only failed status.
+    // `Failed` is the only failed status.
     let (server, client) = new_fixture().await;
     Mock::given(method("GET"))
         .and(path("/api"))
@@ -276,6 +276,7 @@ async fn list_scoped_failed_history_maps_to_errored() {
                         "name": "failed-show",
                         "category": "ryokan-test",
                         "status": "Failed",
+                        "fail_message": "Unpacking failed, CRC error",
                         "storage": "",
                         "bytes": 0,
                         "url": "",
@@ -675,6 +676,22 @@ async fn list_scoped_a_full_disk_is_a_warning_not_a_failed_download() {
         // The job's own folder could not be made in the completed one.
         "Post-processing was aborted",
         "Failed to move files",
+        // SABnzbd set to German, Russian, Chinese, Hebrew and French, with
+        // what unrar added after its own words.
+        "Entpacken fehlgeschlagen. Fehler beim Schreiben oder volle Festplatte? in the file 18.mkv",
+        "Fehler beim Entpacken: Festplatte voll",
+        "Reparatur fehlgeschlagen. Festplatte voll",
+        "Nachbearbeitung wurde abgebrochen",
+        "Dateien verschieben fehlgeschlagen",
+        "Не удалось распаковать: ошибка записи или на диске нет места?",
+        "Не удалось исправить: Disk full",
+        "解压失败，写入出错或磁盘已满?",
+        "后处理已中止",
+        "移动文件失败",
+        "פריקה נכשלה, שגיאת כתיבה או דיסק מלא?",
+        "Échec de l'extraction, erreur d'écriture ou espace disque insuffisant ?",
+        // German Windows.
+        "Entpacken fehlgeschlagen. [WinError 112] Es steht nicht genug Speicherplatz auf dem Datenträger zur Verfügung",
     ];
     let slots: Vec<serde_json::Value> = messages
         .iter()
@@ -731,29 +748,64 @@ async fn list_scoped_a_job_that_never_got_its_nzb_is_not_a_failed_download() {
     let states = history_states(serde_json::json!([
         slot("future", "URL Fetching failed; Maximum retries"),
         slot("future", "URL Fetching failed; Empty NZB file 18.nzb"),
-        // Another interface language, and a job SABnzbd has yet to file.
+        // Another interface language.
         slot(
             "future",
-            "Abrufen der URL fehlgeschlagen; Maximum an Versuchen"
+            "Abrufen der URL fehlgeschlagen; Maximale Wiederholungen"
         ),
+        slot("future", "URL 装取失败; 最多重试次数"),
+        // SABnzbd has yet to file the job, which takes it a moment.
         slot("", "URL Fetching failed; Maximum retries"),
     ]))
     .await;
-    assert_eq!(states, [DownloadItemState::NotFetched; 4]);
+    assert_eq!(states[..4], [DownloadItemState::NotFetched; 4]);
+    assert_eq!(states[4], DownloadItemState::Warning);
 }
 
-/// Everything else SABnzbd fails is still the release's failure, one with
-/// no message and no failed move included.
+/// What SABnzbd says against the release itself still fails the download, in
+/// whatever language it says it.
 #[tokio::test]
 async fn list_scoped_a_bad_release_is_still_errored() {
+    let messages = [
+        "Download failed - Not on your server(s) - https://sabnzbd.org/not-complete",
+        "Aborted, cannot be completed - https://sabnzbd.org/not-complete",
+        "Repair failed, not enough repair blocks (12 short)",
+        "Unpacking failed, archive requires a password",
+        "Unpacking failed, unable to find 18.part07.rar",
+        "Unpacking failed, CRC error",
+        "Download fehlgeschlagen - Nicht auf deinem/n Server/n vorhanden - https://sabnzbd.org/not-complete",
+        "Reparatur fehlgeschlagen. Nicht genug Reparatur-Blöcke vorhanden (12 zu wenig)",
+        "Entpacken fehlgeschlagen. Archiv benötigt ein Passwort.",
+        "Entpacken fehlgeschlagen. Konnte 18.part07.rar nicht finden.",
+        "Не удалось распаковать: ошибка CRC",
+        "下载失败 - 不在该服务器上 - https://sabnzbd.org/not-complete",
+        "修复失败，修复块不足 (缺 12 块)",
+        "解压失败，压缩文件需要密码",
+        "תיקון נכשל, אין מספיק גושי תיקון (12 קצר)",
+    ];
+    let slots: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| failed_slot(m, serde_json::json!([])))
+        .collect();
+    for (state, message) in history_states(slots.into()).await.iter().zip(messages) {
+        assert_eq!(*state, DownloadItemState::Errored, "{message}");
+    }
+}
+
+/// A failure that doesn't say whose fault it is deletes nothing. A full disk
+/// reads like the first three with an older 7-Zip or par2, or without a
+/// message at all.
+#[tokio::test]
+async fn list_scoped_a_failure_nobody_is_blamed_for_waits() {
     let states = history_states(serde_json::json!([
-        failed_slot("Download failed - Not on your server(s) - https://sabnzbd.org/not-complete", serde_json::json!([])),
-        failed_slot("Repair failed, not enough repair blocks (12 short)", serde_json::json!([])),
-        failed_slot("Unpacking failed, archive requires a password", serde_json::json!([])),
-        failed_slot("Unpacking failed, CRC error", serde_json::json!([])),
+        failed_slot("Unpacking failed, see logfile", serde_json::json!([])),
+        failed_slot("Entpacken fehlgeschlagen. Beachten Sie die Protokolldatei", serde_json::json!([])),
+        failed_slot("Repairing failed, Repair Failed.", serde_json::json!([])),
         failed_slot("", serde_json::json!([{"name": "Unpack", "actions": ["[18] Unpacked 1 files/folders in 2 seconds"]}])),
         failed_slot("", serde_json::Value::Null),
+        // A language or a wording this Ryokan has never seen.
+        failed_slot("Purkaminen epäonnistui, levy on täynnä", serde_json::json!([])),
     ]))
     .await;
-    assert_eq!(states, [DownloadItemState::Errored; 6]);
+    assert_eq!(states, [DownloadItemState::Warning; 6]);
 }

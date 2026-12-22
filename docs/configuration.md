@@ -78,7 +78,7 @@ Ryokan renders names by these rules:
 - **Remove and blocklist detected misgrabs**: on by default. When the files in a download clearly belong to a different series, Ryokan removes the download, blocklists the release and searches again. When it's off, the download stays in the client and isn't imported, and System → Misgrabs lists it.
 - **Search again after a failed download**: on by default. When the download client reports a download as failed, Ryokan blocklists the release, removes the download and searches for another. It stops after three failures for one series in a day.
 
-Ryokan leaves a download alone when the client only flags it with a warning, such as qBittorrent's "missing files" or a SABnzbd job that ran out of disk space. It stays in **Activity → Queue**.
+Ryokan leaves a download alone when the client only flags it with a warning, such as qBittorrent's "missing files", or when SABnzbd fails a job but doesn't blame the release, such as on a full disk. It stays in **Activity → Queue**.
 
 When SABnzbd couldn't get a release's NZB file, for example because you reached the indexer's daily limit, Ryokan searches for another release but doesn't blocklist this one.
 

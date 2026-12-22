@@ -30,8 +30,8 @@
 //!   selector, like the qBit category.
 //! - `storage` (the unpacked output path) exists only on history slots,
 //!   so `content_path` is empty while queued.
-//! - `Failed` covers more than bad releases (`HistorySlot::failure`). SAB
-//!   writes `fail_message` and `stage_log` in its own interface language.
+//! - `Failed` covers more than bad releases (`HistorySlot::failure`), and
+//!   SAB writes the reason in its own interface language (`messages`).
 //! - Retry in SAB runs the job again under a new `nzo_id`
 //!   (`post_processing::retried`).
 
@@ -41,6 +41,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::time::Duration;
 
+mod messages;
 #[cfg(test)]
 mod wiremock_tests;
 
@@ -56,21 +57,8 @@ const HISTORY_PAGE: usize = 200;
 /// Pages read at most: 10,000 jobs of Ryokan's category.
 const HISTORY_MAX_PAGES: usize = 50;
 
-/// Failures that say nothing about the release, as a `fail_message` puts
-/// them, in lower case. The download is whole and Retry finishes it.
-const NOT_THE_RELEASE: [&str; 6] = [
-    // No room on the disk: SAB's two wordings, then the system's own,
-    // which SAB quotes in some messages.
-    "disk is full",
-    "disk full",
-    "no space left on device",
-    "not enough space on the disk",
-    // SAB could not make the job's folder in the completed one (no room,
-    // no permission), hit an error of its own, or was told to stop.
-    "post-processing was aborted",
-    // Its sorter could not move the finished files.
-    "failed to move files",
-];
+/// Ends the message of a job with missing articles, in every language.
+const NOT_COMPLETE: &str = "sabnzbd.org/not-complete";
 
 /// Add a scheme to a bare `host:port`: `http://` for local addresses,
 /// `https://` otherwise. reqwest would read `localhost:8085` as scheme
@@ -1045,53 +1033,42 @@ struct HistorySlot {
     /// `future` on a job that never got past fetching its NZB.
     #[serde(default)]
     report: Option<String>,
-    /// The job's folder in SAB's incomplete dir.
-    #[serde(default)]
-    path: Option<String>,
-    /// `[{"name": "Unpack", "actions": ["..."]}]`, read loosely: a shape
-    /// this doesn't know must not fail the whole listing.
-    #[serde(default)]
-    stage_log: serde_json::Value,
 }
 
 impl HistorySlot {
-    /// What a `Failed` job's failure says. Only a verdict on the release
-    /// itself is `Errored`, which blocklists it and deletes its data.
+    /// What a `Failed` job's failure says. `Errored` blocklists the release
+    /// and deletes its data, so only words that blame the release earn it.
+    /// Any other job waits for a person, whose Retry may be all it needs: a
+    /// full disk, a folder SAB can't write to, a file it could not move or a
+    /// par2 that was killed (both without a message), words not known here.
     fn failure(&self) -> DownloadItemState {
-        let message = self.fail_message.as_deref().unwrap_or_default().trim();
-        // The message covers the moment before SAB files the job, when
-        // `report` is still empty.
-        if self.report.as_deref() == Some("future") || message.starts_with("URL Fetching failed") {
-            return DownloadItemState::NotFetched;
-        }
-        let lower = message.to_lowercase();
-        let not_the_release = NOT_THE_RELEASE.iter().any(|said| lower.contains(said));
-        if not_the_release || (message.is_empty() && self.move_failed()) {
-            DownloadItemState::Warning
-        } else {
+        if self.report.as_deref() == Some("future") {
+            DownloadItemState::NotFetched
+        } else if blames_the_release(self.fail_message.as_deref().unwrap_or_default().trim()) {
             DownloadItemState::Errored
+        } else {
+            DownloadItemState::Warning
         }
     }
+}
 
-    /// SAB could not move the finished files to the completed folder (a
-    /// full disk, a share that went away). It gives no message;
-    /// the unpack stage logs `Failed moving <file> to <file>`, known here
-    /// by the job's own folder since the words are translated.
-    fn move_failed(&self) -> bool {
-        let Some(folder) = self.path.as_deref().filter(|p| !p.is_empty()) else {
-            return false;
-        };
-        let stages = self.stage_log.as_array().map(Vec::as_slice);
-        stages.unwrap_or_default().iter().any(|stage| {
-            let actions = stage["actions"].as_array().map(Vec::as_slice);
-            // SAB splits the log on `;`, which a file name can hold.
-            let log: Vec<&str> = actions
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|a| a.as_str())
-                .collect();
-            stage["name"] == "Unpack" && log.join(";").contains(folder)
-        })
+/// Every language is tried: a job keeps the words it was filed with when
+/// the user changes SAB's language.
+fn blames_the_release(message: &str) -> bool {
+    message.contains(NOT_COMPLETE)
+        || messages::RELEASE_AT_FAULT
+            .iter()
+            .flat_map(|(english, translated)| std::iter::once(english).chain(*translated))
+            .any(|text| is_message(message, text))
+}
+
+/// Whether `message` is `text` with its `%s` filled in.
+fn is_message(message: &str, text: &str) -> bool {
+    match text.split_once("%s") {
+        Some((before, after)) => message
+            .strip_prefix(before)
+            .is_some_and(|rest| rest.ends_with(after)),
+        None => message == text,
     }
 }
 
@@ -1387,6 +1364,26 @@ mod tests {
             SabClient::map_state("Failed", true),
             DownloadItemState::Errored
         );
+    }
+
+    /// Every text of every language SABnzbd ships, as its catalogs have it.
+    #[test]
+    fn only_a_message_that_blames_the_release_reads_as_one() {
+        let texts = |list: &[messages::Message]| -> Vec<String> {
+            list.iter()
+                .flat_map(|(english, translated)| std::iter::once(english).chain(*translated))
+                .map(|text| text.replace("%s", "[Group] Show Title - 05.part07.rar"))
+                .collect()
+        };
+        for message in texts(messages::RELEASE_AT_FAULT) {
+            assert!(blames_the_release(&message), "{message}");
+        }
+        for message in texts(messages::LOCAL_FAILURES) {
+            assert!(!blames_the_release(&message), "{message}");
+            // unrar's own line, which SABnzbd adds to some of them.
+            let quoted = format!("{message} in the file 05.mkv");
+            assert!(!blames_the_release(&quoted), "{quoted}");
+        }
     }
 
     #[test]

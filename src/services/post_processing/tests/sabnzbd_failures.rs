@@ -162,11 +162,9 @@ async fn a_job_sabnzbd_had_no_room_to_finish_is_imported_once_retried() {
     }
 }
 
-/// No room for the job's own folder, or no right to make it: SABnzbd stops
-/// before the move, with the download whole in the incomplete folder.
-#[tokio::test]
-async fn a_job_whose_folder_could_not_be_made_is_not_a_failed_download() {
-    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+/// The grab, the blocklist and SABnzbd after a pass over a job that failed
+/// with `message`: (the grab's state, blocklisted, the jobs deleted).
+async fn after_a_failure(message: &str) -> (String, bool, Vec<String>) {
     let sab = Sab::default();
     let (fx, _server) = grab_in(&sab).await;
     let incomplete = format!("/incomplete/{RELEASE}");
@@ -174,7 +172,7 @@ async fn a_job_whose_folder_could_not_be_made_is_not_a_failed_download() {
         vec![],
         vec![json!({
             "nzo_id": JOB, "name": RELEASE, "category": "anime", "status": "Failed",
-            "report": "", "fail_message": "Post-processing was aborted", "path": incomplete,
+            "report": "", "fail_message": message, "path": incomplete,
             "storage": incomplete, "bytes": 13, "url": "http://indexer/5",
             "stage_log": [{"name": "Download", "actions": ["Downloaded in 8 seconds"]}],
         })],
@@ -182,8 +180,47 @@ async fn a_job_whose_folder_could_not_be_made_is_not_a_failed_download() {
 
     post_processing::run_once(&fx.state).await;
 
-    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
-    assert_eq!(sab.deleted(), Vec::<String>::new());
+    let state = state_and_reason(&fx.db, fx.grab_id).await.0;
+    let blocked = grabbed_torrents::is_blocklisted_release(&fx.db, fx.series_id, "", RELEASE).await;
+    (state, blocked, sab.deleted())
+}
+
+/// No room to unpack, no room for the job's own folder, or no right to make
+/// it: the download is whole in the incomplete folder. SABnzbd says so in
+/// its own language, here English, German and Chinese.
+#[tokio::test]
+async fn a_job_sabnzbd_could_not_finish_is_not_a_failed_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for message in [
+        "Post-processing was aborted",
+        "Entpacken fehlgeschlagen. Fehler beim Schreiben oder volle Festplatte?",
+        "Nachbearbeitung wurde abgebrochen",
+        "解压失败，写入出错或磁盘已满?",
+        "移动文件失败",
+    ] {
+        assert_eq!(
+            after_a_failure(message).await,
+            ("pending".to_string(), false, vec![]),
+            "{message}"
+        );
+    }
+}
+
+/// A release that is missing parts or locked is replaced in every language.
+#[tokio::test]
+async fn a_bad_release_is_blocklisted_whatever_language_sabnzbd_speaks() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for message in [
+        "Download fehlgeschlagen - Nicht auf deinem/n Server/n vorhanden - https://sabnzbd.org/not-complete",
+        "Reparatur fehlgeschlagen. Nicht genug Reparatur-Blöcke vorhanden (12 zu wenig)",
+        "解压失败，压缩文件需要密码",
+    ] {
+        assert_eq!(
+            after_a_failure(message).await,
+            ("failed".to_string(), true, vec![JOB.to_string()]),
+            "{message}"
+        );
+    }
 }
 
 /// The indexer's daily grab limit is reached, so SABnzbd never gets the

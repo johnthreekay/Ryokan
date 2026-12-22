@@ -410,19 +410,21 @@ pub enum DownloadItemState {
     /// qBittorrent's `error` (a full disk) and `missingFiles` (an
     /// unmounted download path), a Transmission local error, Deluge's
     /// `Error`, an rTorrent item stopped with a message, a SABnzbd job
-    /// that found no room to unpack or move. Sonarr's `Warning`.
-    /// Post-processing waits on it, so a dropped mount never becomes a
-    /// blocklisted grab whose data is deleted.
+    /// that failed without a word against the release (no room to unpack
+    /// or move). Sonarr's `Warning`. Post-processing waits on it, so a
+    /// dropped mount never becomes a blocklisted grab whose data is
+    /// deleted.
     Warning,
     /// The client never got the download's file from the indexer (only
     /// SABnzbd, which fetches the NZB itself): a daily grab limit, an
     /// indexer that is down. Ends the grab like [`Self::Errored`], but
     /// says nothing about the release, which stays off the blocklist.
     NotFetched,
-    /// The client's own failed-download verdict (only SABnzbd `Failed`):
-    /// the grab fails, the release is blocklisted, the item is removed
-    /// with its data, and a replacement is searched for. A state Sonarr
-    /// does not fail belongs in [`Self::Warning`].
+    /// The client's own failed-download verdict (only a SABnzbd `Failed`
+    /// that blames the release): the grab fails, the release is
+    /// blocklisted, the item is removed with its data, and a replacement
+    /// is searched for. A state Sonarr does not fail belongs in
+    /// [`Self::Warning`].
     Errored,
 }
 
