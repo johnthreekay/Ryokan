@@ -1234,9 +1234,11 @@ async fn import_over(
     old_title: &str,
     old_automatic: bool,
     specials_folder: bool,
+    page: &str,
 ) -> String {
     let files = ["Show Title - 01.mkv"];
     let fx = seed_import_fixture(hash, new_title, &[1], is_batch, &files).await;
+    crate::models::nyaa_description_cache::upsert(&fx.db, hash, page).await;
     write_sources(&fx, &files);
     if specials_folder {
         std::fs::create_dir_all(fx.media_root.path().join("Show Title/Specials")).unwrap();
@@ -1306,7 +1308,7 @@ async fn an_automatic_import_keeps_to_the_resolution_the_settings_name() {
         ("bdoverours", BD, UHD, true, "video content"),
         ("bdovertheirs", BD, UHD, false, OLD_BODY),
     ] {
-        let body = import_over(hash, new, false, old, old_automatic, false).await;
+        let body = import_over(hash, new, false, old, old_automatic, false, "").await;
         assert_eq!(body, kept, "{hash}");
     }
 }
@@ -2208,19 +2210,139 @@ async fn another_film_of_the_franchise_is_not_the_entrys_film() {
 
 /// An untagged pack reads as BluRay when its show ended years ago, and when
 /// the library folder holds specials. Neither says what the pack is, so it
-/// doesn't replace a 2160p file; one that says BD does.
+/// doesn't replace a 2160p file; one that says BD does, on its page too.
 #[tokio::test]
 async fn a_pack_that_does_not_say_its_source_replaces_no_2160p_file() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     const UHD: &str = "[Old] Show Title - 01 (WEB-DL 2160p)";
     const UNTAGGED: &str = "[New] Show Title - 01-06 [1080p AV1]";
     const BD: &str = "[New] Show Title - 01-06 [BD 1080p AV1]";
-    for (hash, pack, specials_folder, kept) in [
-        ("untagged", UNTAGGED, false, OLD_BODY),
-        ("untaggedspecials", UNTAGGED, true, OLD_BODY),
-        ("bdpack", BD, false, "video content"),
+    const STATES: &str = "Video Source: BDMV";
+    const MENTIONS: &str = "### Main account with blu-ray encodes";
+    for (hash, pack, specials_folder, page, kept) in [
+        ("untagged", UNTAGGED, false, "", OLD_BODY),
+        ("untaggedspecials", UNTAGGED, true, "", OLD_BODY),
+        ("untaggedmention", UNTAGGED, true, MENTIONS, OLD_BODY),
+        ("untaggedpage", UNTAGGED, false, STATES, "video content"),
+        (
+            "untaggedpagespecials",
+            UNTAGGED,
+            true,
+            STATES,
+            "video content",
+        ),
+        ("bdpack", BD, false, "", "video content"),
     ] {
-        let body = import_over(hash, pack, true, UHD, true, specials_folder).await;
+        let body = import_over(hash, pack, true, UHD, true, specials_folder, page).await;
         assert_eq!(body, kept, "{hash}");
     }
+}
+
+/// Episode 1 as WEB-1080p on disk, and a downloaded batch Ryokan chose
+/// itself over it: AAC files, no source in the title, `page` read by the
+/// search. The answer is the grab's state, the file bodies and the tag row.
+async fn import_unnamed_batch_with_page(
+    hash: &str,
+    page: &str,
+) -> (String, Vec<String>, (String, String, String)) {
+    const PROBE: &str = r#"{"streams":[{"codec_type":"video","codec_name":"hevc","width":1920,"height":1080,"pix_fmt":"yuv420p10le"},{"codec_type":"audio","codec_name":"aac"}]}"#;
+    let title = "[New] Show Title (01-12) [1080p][Batch]";
+    let files = ["[New] Show Title - 01 [1080p].mkv"];
+    let fx = seed_import_fixture(hash, title, &[1], true, &files).await;
+    write_sources(&fx, &files);
+    crate::models::nyaa_description_cache::upsert(&fx.db, hash, page).await;
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE series SET status = 'FINISHED', season_year = 2021, end_year = 2021 WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    let library_file = write_library_episode(&fx, 1);
+    let web_title = "[Old] Show Title - 01 [1080p WEB-DL]";
+    let web = crate::services::source::classify_release_sync(web_title, None);
+    crate::models::episode_tags::record_grab(
+        &fx.db,
+        fx.series_id,
+        1,
+        &web,
+        web_title,
+        "Old",
+        13,
+        false,
+    )
+    .await
+    .unwrap();
+    crate::models::episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+    // The cached probe stands in for ffprobe, for the download and for the
+    // file it lands as.
+    let source = fx.source_dir.join(files[0]);
+    let meta = std::fs::metadata(&source).unwrap();
+    let mtime = meta
+        .modified()
+        .unwrap()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    for path in [&source, &library_file] {
+        crate::models::media_probe_cache::upsert(
+            &fx.db,
+            path.to_str().unwrap(),
+            mtime,
+            meta.len() as i64,
+            PROBE,
+        )
+        .await;
+    }
+
+    run_recording_deletes(&fx, hash, &files).await;
+
+    let row = sqlx::query_as(
+        "SELECT release_title, quality_tag, classification_evidence \
+         FROM episode_quality_tags WHERE series_id = ? AND episode_number = 1",
+    )
+    .bind(fx.series_id)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    (grab_state(&fx, fx.grab_id).await, library_bodies(&fx), row)
+}
+
+/// The search took the batch on what its page said. The import has to know
+/// that too, or it refuses and blocklists what was just downloaded; and it
+/// has to record it, or the next batch of the kind replaces this one.
+#[tokio::test]
+async fn an_automatic_batch_whose_page_says_bluray_replaces_a_web_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (state, bodies, (release, quality, evidence)) =
+        import_unnamed_batch_with_page("pagesaysbd", "Video Source: BDMV").await;
+    assert_eq!(state, "imported");
+    assert_eq!(bodies, vec!["video content"]);
+    assert_eq!(release, "[New] Show Title (01-12) [1080p][Batch]");
+    assert_eq!(quality, "BD-1080p", "{evidence}");
+    // The files were probed, so they did look like WEB.
+    assert!(evidence.contains("AAC audio"), "{evidence}");
+}
+
+#[tokio::test]
+async fn an_automatic_batch_whose_page_only_mentions_bluray_is_refused() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (state, bodies, (release, quality, evidence)) =
+        import_unnamed_batch_with_page("pagementionsbd", "### Main account with blu-ray encodes")
+            .await;
+    assert_eq!(state, "failed");
+    assert_eq!(bodies, vec![OLD_BODY]);
+    assert_eq!(release, "[Old] Show Title - 01 [1080p WEB-DL]");
+    assert_eq!(quality, "WEB-1080p", "{evidence}");
 }

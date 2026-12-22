@@ -1002,6 +1002,67 @@ async fn a_bluray_file_whose_name_does_not_say_so_is_not_replaced_by_web() {
 }
 
 #[tokio::test]
+async fn a_feeds_batch_is_a_bluray_over_web_only_when_its_page_says_so() {
+    // Both name no source, and the show ended years ago.
+    no_live_providers();
+    let media_root = tempfile::tempdir().unwrap();
+    let rig = Rig::with_config(config::Config {
+        rss_enabled: false,
+        media_root: media_root.path().to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await;
+    let id = rig.series(9264, "Jujutsu Kaisen", 24, "FINISHED").await;
+    sqlx::query(
+        "UPDATE series SET folder_name = 'Show', season_year = 2020, end_year = 2021 WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&rig.db)
+    .await
+    .unwrap();
+    let folder = media_root.path().join("Show/Season 01");
+    std::fs::create_dir_all(&folder).unwrap();
+    for episode in 1..=24 {
+        std::fs::write(folder.join(format!("Show - S01E{episode:02}.mkv")), b"x").unwrap();
+        sqlx::query(
+            "INSERT INTO episode_quality_tags \
+             (series_id, episode_number, quality_tag, release_title, source, resolution, \
+              classification_confidence, state) \
+             VALUES (?, ?, 'WEB-1080p', '[GroupA] Jujutsu Kaisen (1080p WEB-DL)', 'Web', \
+                     '1080p', 1.0, 'completed')",
+        )
+        .bind(id)
+        .bind(episode)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    }
+    let unsaid = "[Rip Time] Jujutsu kaisen - 1-24 [1080p][Multiple Subtitle]";
+    let said = "[GroupB] Jujutsu Kaisen (1-24) [1080p][Batch]";
+    for (n, page) in [(0xd1, ""), (0xd2, "Video Source: BDMV")] {
+        ryokan::models::nyaa_description_cache::upsert(&rig.db, &hash(n), page).await;
+    }
+
+    rig.serve(&[item(unsaid, &hash(0xd1))]).await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        Vec::<String>::new(),
+        "{:#?}",
+        rig.decisions().await
+    );
+
+    rig.serve(&[item(said, &hash(0xd2))]).await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xd2)],
+        "{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
 async fn a_groups_second_release_does_not_replace_the_one_the_scores_picked() {
     // Erai-raws posts each episode as an HEVC WEBRip and an AVC WEB-DL.
     // The formats prefer the first, so the second is not an upgrade of it.

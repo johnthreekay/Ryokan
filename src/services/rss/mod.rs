@@ -2580,6 +2580,12 @@ impl<'a> Gates<'a> {
         {
             return Err("Not a BluRay release, and finished series take BluRay only".to_string());
         }
+        let classification = if disk_files.is_empty() {
+            classification
+        } else {
+            source::ask_page_of_guessed_bluray(db, classification, &item.info_hash, &item.link)
+                .await
+        };
         // The release's Custom Format total, for the upgrade gate's
         // comparison with the file on disk. No size (a feed gives none)
         // and no SeaDex on either side: the file on disk has no hash to
@@ -2600,6 +2606,7 @@ impl<'a> Gates<'a> {
             policy: &self.policy,
             cfs: &self.cfs,
             now_secs: self.now_secs,
+            incoming_title: &item.title,
             incoming_revision: media::parse_release_revision(&item.title),
             incoming_group: &item.group,
             incoming_cf_score,
@@ -3289,6 +3296,7 @@ pub(crate) struct UpgradeGate<'a> {
     pub cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
     /// Unix seconds "now", for the file-age window.
     pub now_secs: i64,
+    pub incoming_title: &'a str,
     pub incoming_revision: media::ReleaseRevision,
     pub incoming_group: &'a str,
     pub incoming_cf_score: i32,
@@ -3578,6 +3586,7 @@ fn episode_is_upgradeable(
     };
     let candidate = source::UpgradeCandidate {
         classification: incoming,
+        title: gate.incoming_title,
         revision: gate.incoming_revision,
         release_group: gate.incoming_group,
         cf_score: gate.incoming_cf_score,

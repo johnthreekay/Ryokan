@@ -9329,6 +9329,182 @@ async fn a_seerr_request_for_one_season_of_one_piece_searches_that_season() {
     unset_provider_bases();
 }
 
+// ─── The release a file came from ──────────────────────────────────
+
+/// Real batches of Jujutsu Kaisen's first season, none naming its source.
+/// The show ended in 2021, so a search takes each for a BluRay.
+const SSA_BATCH: (&str, u64) = ("[SSA] Jujutsu Kaisen (1-24) [1080p][Batch]", 0x9101);
+const SSA_HEVC_BATCH: (&str, u64) = ("[SSA] Jujutsu Kaisen (1-24) [1080p HEVC] [Batch]", 0x9102);
+const RIP_TIME_BATCH: (&str, u64) = (
+    "[Rip Time] Jujutsu kaisen - 1-24 [1080p][Multiple Subtitle]",
+    0x9103,
+);
+const BD_BATCH: (&str, u64) = ("[GroupB] Jujutsu Kaisen (1-24) [BD 1080p][Batch]", 0x9104);
+
+/// Jujutsu Kaisen with episodes 1 and 2 on disk from [`SSA_BATCH`], as its
+/// import left them: AAC audio, so WEB-1080p. The two groups outrank others.
+async fn ssa_files_on_disk(
+    anilist_id: i64,
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    const EVIDENCE: &str = r#"[{"source":"BluRay","confidence":0.65,"origin":"temporal","detail":"finished 1+ year ago + batch"},{"source":"Web","confidence":0.85,"origin":"ffprobe","detail":"AAC audio without lossless track"}]"#;
+    let title = "Jujutsu Kaisen";
+    let (state, series_id, client, root) = series_on_disk(
+        anilist_id,
+        title,
+        &[(1, "(1080p)"), (2, "(1080p)")],
+        Config {
+            preferred_groups: "SSA, Rip Time".into(),
+            ..default_config()
+        },
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET episodes = 24, season_year = 2020, end_year = 2021 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let detail = AnimeDetail {
+        episodes: Some(24),
+        season_year: Some(2020),
+        end_year: Some(2021),
+        ..detail_for(anilist_id, title)
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    let grab = ryokan::models::grabbed_torrents::record_grab(
+        &state.db,
+        &format!("{:040x}", SSA_BATCH.1),
+        SSA_BATCH.0,
+        series_id,
+        &(1..=24).collect::<Vec<i32>>(),
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ryokan::models::grabbed_torrents::mark_imported(&state.db, grab)
+        .await
+        .unwrap();
+    for episode in [1, 2] {
+        sqlx::query(
+            "INSERT INTO episode_quality_tags \
+             (series_id, episode_number, quality_tag, release_title, release_group, source, \
+              resolution, classification_confidence, classification_evidence, state) \
+             VALUES (?, ?, 'WEB-1080p', ?, 'SSA', 'Web', '1080p', 1.0, ?, 'completed')",
+        )
+        .bind(series_id)
+        .bind(episode)
+        .bind(SSA_BATCH.0)
+        .bind(EVIDENCE)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+    }
+    (state, series_id, client, root)
+}
+
+/// Nyaa listing `rows`, their pages read before with nothing said there, so
+/// no page is asked for.
+async fn nyaa_listing_with_blank_pages(db: &sqlx::SqlitePool, rows: &[(&str, u64)]) -> MockServer {
+    for (_, n) in rows {
+        ryokan::models::nyaa_description_cache::upsert(db, &format!("{n:040x}"), "").await;
+    }
+    nyaa_listing(rows).await
+}
+
+#[tokio::test]
+async fn the_sweep_does_not_grab_a_files_own_release_again() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, _series_id, client, _root) = ssa_files_on_disk(9996).await;
+    let edited = ("[SSA] Jujutsu Kaisen (1-24) [BD 1080p][Batch]", SSA_BATCH.1);
+    // Its own release, two that are no more a BluRay than it, and its own
+    // under the title an edit could give it.
+    for rows in [
+        [SSA_BATCH, SSA_HEVC_BATCH, RIP_TIME_BATCH],
+        [edited, SSA_HEVC_BATCH, RIP_TIME_BATCH],
+    ] {
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &rows).await;
+        let summary = ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        assert_eq!(summary.episodes_checked, 2);
+        assert_eq!(
+            client.add_calls(),
+            Vec::<(String, String)>::new(),
+            "{rows:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+
+    // None of them hides the BluRay ranked behind them.
+    let _nyaa = nyaa_listing_with_blank_pages(
+        &state.db,
+        &[SSA_BATCH, SSA_HEVC_BATCH, RIP_TIME_BATCH, BD_BATCH],
+    )
+    .await;
+    ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+    assert_eq!(
+        added,
+        [format!("{:040x}", BD_BATCH.1)],
+        "{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_series_search_does_not_grab_a_files_own_release_again() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = ssa_files_on_disk(9996).await;
+    for (rows, why) in [
+        (vec![SSA_BATCH], "Existing file is from this release"),
+        (
+            vec![SSA_HEVC_BATCH, RIP_TIME_BATCH],
+            "The release does not say it is a BluRay",
+        ),
+    ] {
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &rows).await;
+        let report = search_series(&state, series_id).await;
+        assert!(
+            report.grabbed.is_empty() && client.add_calls().is_empty(),
+            "{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+        assert_eq!(
+            report.skipped,
+            [format!("Episode 1: {why}"), format!("Episode 2: {why}")]
+        );
+    }
+
+    let _nyaa = nyaa_listing_with_blank_pages(
+        &state.db,
+        &[SSA_BATCH, SSA_HEVC_BATCH, RIP_TIME_BATCH, BD_BATCH],
+    )
+    .await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [BD_BATCH.0],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
 #[tokio::test]
 async fn the_sweep_leaves_a_file_whose_resolution_could_not_be_read() {
     // With no ffprobe, or a file it cannot read, the scan has the show's
@@ -9382,6 +9558,72 @@ async fn the_sweep_leaves_a_file_whose_resolution_could_not_be_read() {
             client.add_calls(),
             Vec::<(String, String)>::new(),
             "{release}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_batch_whose_page_says_it_is_a_bluray_is_an_upgrade() {
+    // The title names no source and the show's age says BluRay. What decides
+    // is the release's own page, which the sweep and the search read.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let batch = (
+        "[GroupB] Jujutsu Kaisen (1-24) [1080p HEVC x265 10Bit][AAC] (Batch)",
+        0x9201,
+    );
+    // The last is what ASW's web batches say.
+    let mention =
+        "| Source | Video |\n| SubsPlease | HEVC |\n### Main account with blu-ray encodes";
+    for (by_sweep, said, taken) in [
+        (true, "Video Source: BDMV", true),
+        (false, "Video Source: BDMV", true),
+        (true, mention, false),
+        (false, mention, false),
+    ] {
+        let (state, series_id, client, _root) = ssa_files_on_disk(9996).await;
+        // A listing whose links lead to the mock, so the page is asked for.
+        let nyaa = MockServer::start().await;
+        let row = nyaa_row(
+            &format!("{:040x}", batch.1),
+            batch.1,
+            batch.0,
+            "2.0 GiB",
+            40,
+        );
+        let listing = nyaa_results_page(&row.replace("https://nyaa.si", &nyaa.uri()));
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(Listing(listing))
+            .mount(&nyaa)
+            .await;
+        set_nyaa_base(&nyaa.uri());
+        Mock::given(method("GET"))
+            .and(path(format!("/view/{}", batch.1)))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                "<html><body><div id=\"torrent-description\">{said}</div></body></html>"
+            )))
+            .expect(1)
+            .mount(&nyaa)
+            .await;
+        if by_sweep {
+            ryokan::services::upgrade::run_once(&state)
+                .await
+                .expect("the sweep runs");
+        } else {
+            search_series(&state, series_id).await;
+        }
+        let added: Vec<String> = client.add_calls().into_iter().map(|(_, h)| h).collect();
+        let wanted: Vec<String> = taken
+            .then(|| format!("{:040x}", batch.1))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            added,
+            wanted,
+            "by_sweep={by_sweep}, {said}\n{}",
             dump_logs(&state.db).await
         );
     }

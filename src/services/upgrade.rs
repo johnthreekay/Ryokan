@@ -112,10 +112,43 @@ pub(crate) fn no_route_reachable(
     !routes.is_empty() && routes.iter().all(|id| unreachable.contains_key(id))
 }
 
+/// The releases grabbed for a series, by info hash and title. The one a
+/// file came from is found under another title too: Nyaa's get edited, and
+/// an indexer can word one its own way.
+#[derive(Debug, Default)]
+pub struct GrabbedReleases(HashSet<(String, String)>);
+
+impl GrabbedReleases {
+    /// Another series' pack that routed files to this one counts. A failed
+    /// read leaves the titles alone to tell.
+    pub(crate) async fn read(db: &sqlx::SqlitePool, series_id: i64) -> Self {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT LOWER(g.hash), g.torrent_name FROM grabbed_torrents g \
+             WHERE g.hash != '' AND (g.series_id = ?1 OR EXISTS ( \
+                 SELECT 1 FROM grabbed_torrent_series r \
+                 WHERE r.grab_id = g.id AND r.series_id = ?1))",
+        )
+        .bind(series_id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+        Self(rows.into_iter().collect())
+    }
+
+    /// Whether the grab titled `title` was the torrent `info_hash`.
+    fn is_torrent_of(&self, title: &str, info_hash: &str) -> bool {
+        !info_hash.is_empty()
+            && self
+                .0
+                .contains(&(info_hash.to_lowercase(), title.to_string()))
+    }
+}
+
 /// The upgrade decision for one on-disk episode against a found release:
 /// `source::judge_upgrade` over the tag row's release title, group and
 /// Custom Format score, or the bare file when there is no row. Shared by
 /// the sweep and the Wanted cutoff search so both judge a file alike.
+#[allow(clippy::too_many_arguments)]
 pub fn judge_release_for_episode(
     policy: &source::UpgradePolicy,
     cfs: &[crate::services::custom_formats::CompiledCustomFormat],
@@ -124,7 +157,11 @@ pub fn judge_release_for_episode(
     disk_file: Option<&media::EpisodeFile>,
     incoming_classification: &source::ClassificationResult,
     result: &crate::services::nyaa::SearchResult,
+    releases: &GrabbedReleases,
 ) -> Result<source::UpgradeKind, source::UpgradeRejection> {
+    if tag.is_some_and(|t| releases.is_torrent_of(&t.release_title, &result.info_hash)) {
+        return Err(source::UpgradeRejection::SameRelease);
+    }
     let no_seadex_hashes: HashSet<String> = HashSet::new();
     // No tag row: no group, no revision, no score (the renamed library file
     // is not a release title). The group is re-read from the stored title
@@ -163,6 +200,7 @@ pub fn judge_release_for_episode(
     };
     let candidate = source::UpgradeCandidate {
         classification: incoming_classification,
+        title: &result.title,
         revision: media::parse_release_revision(&result.title),
         release_group: &result.group,
         cf_score: crate::services::custom_formats::total_cf_score_for_release(
@@ -194,6 +232,7 @@ pub struct CoverageContext<'a> {
     pub cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
     pub quality_tags: &'a HashMap<i32, crate::models::episode_tags::EpisodeQualityTag>,
     pub disk_files: &'a [media::EpisodeFile],
+    pub releases: &'a GrabbedReleases,
     /// The episodes only a file of an unclear season holds
     /// (`own_season::SeriesFiles::unclear_episodes`).
     pub unclear: &'a HashSet<i32>,
@@ -256,6 +295,7 @@ pub fn judge_release_coverage(
             Some(file),
             incoming_classification,
             result,
+            ctx.releases,
         ) {
             return refuse(rejection);
         }
@@ -613,6 +653,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         let quality_tags = episode_tags::get_for_series(&state.db, row.id)
             .await
             .unwrap_or_default();
+        let releases = GrabbedReleases::read(&state.db, row.id).await;
 
         // Every on-disk episode, whatever its monitor state (monitoring
         // governs acquiring, not upgrading), less those a download is under
@@ -757,6 +798,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 cfs: &cfs,
                 quality_tags: &quality_tags,
                 disk_files: &disk_files,
+                releases: &releases,
                 unclear: &unclear,
                 // A series with upgrades off is skipped above, and a
                 // private tracker's release below.
@@ -765,8 +807,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             };
             // The best release that may be grabbed. A release above the
             // resolutions the settings name, one refused over a file above
-            // them, or one that covers an episode it may not replace gives way
-            // to the next, so it does not hide the release ranked behind it.
+            // them, one that covers an episode it may not replace, or one
+            // that is no upgrade for a reason of its own
+            // (`UpgradeRejection::tries_the_next`) gives way to the next, so
+            // it does not hide the release ranked behind it.
             // The other checks end the target.
             let mut picked = None;
             for result in ranked {
@@ -832,6 +876,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     }),
                 )
                 .await;
+                let incoming_classification = source::ask_page_of_guessed_bluray(
+                    &state.db,
+                    incoming_classification,
+                    &result.info_hash,
+                    &result.link,
+                )
+                .await;
 
                 // The shared upgrade gate, as RSS asks it.
                 let mut upgrade = None;
@@ -846,6 +897,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         disk_files.iter().find(|f| f.holds(*ep_num)),
                         &incoming_classification,
                         &result,
+                        &releases,
                     ) {
                         Ok(kind) => upgrade = Some((kind, existing_classification.label())),
                         Err(rejection) => {
@@ -856,11 +908,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                                 &result.title,
                             )
                             .await;
-                            // One past the resolution ceiling says nothing
-                            // about the releases ranked behind it. Over a file
-                            // past it, only a release known to reach the cutoff
+                            // One refused for a reason of its own, or past the
+                            // resolution ceiling, says nothing about the
+                            // releases ranked behind it. Over a file past the
+                            // ceiling, only a release known to reach the cutoff
                             // is taken, wherever that one ranks.
-                            if policy.past_ceiling(&incoming_classification)
+                            if rejection.tries_the_next()
+                                || policy.past_ceiling(&incoming_classification)
                                 || policy.past_ceiling(existing_classification)
                             {
                                 continue;

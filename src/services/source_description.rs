@@ -101,6 +101,14 @@ pub async fn classify_description(
     scan_description_for_signals(&description_text)
 }
 
+/// What a page read before says, with no request; empty when none was.
+pub async fn cached_signals(db: &SqlitePool, info_hash: &str) -> Vec<SourceEvidence> {
+    nyaa_description_cache::get(db, info_hash)
+        .await
+        .map(|text| scan_description_for_signals(&text))
+        .unwrap_or_default()
+}
+
 /// Fetch the listing `page` and cache its description under `info_hash`.
 /// `None`, with nothing cached, when Nyaa is cooling down after a throttle
 /// (`cooling`, [`crate::services::nyaa::cooling_down`]) or the fetch failed,

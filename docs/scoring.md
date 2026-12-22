@@ -81,6 +81,8 @@ An upgrade never goes above your cutoff resolution, or your preferred resolution
 
 Many BluRay files don't say what they are in their names. When Ryokan can't tell a file's source, no release of the same resolution replaces it. A file Ryokan didn't grab that only looks like WEB, because of its audio for example, is replaced only by a release that says it's a BluRay. Either one still takes a higher resolution, or a v2 from its own group. If Ryokan can't read such a file's resolution either, it never replaces the file on its own.
 
+The new release has to be certain too. When the title of an older show's batch doesn't name a source, Ryokan guesses that it's a BluRay, but a guess doesn't replace a WEB or BluRay file of the same resolution. Ryokan reads the batch's Nyaa page first. A line like "Source: BDMV" there makes it a BluRay. A passing mention doesn't, because groups also advertise their BluRay releases on the pages of their WEB ones. The release your file came from is never downloaded again as an upgrade.
+
 The daily upgrade search only looks at files below the quality cutoff. Revision and score upgrades for files that already meet it come through RSS.
 
 **Propers and repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.

@@ -1502,6 +1502,7 @@ async fn automatic_replacement_refusal(
         probe,
     )
     .await;
+    let incoming = source::with_cached_page(&state.db, incoming, &grab.hash).await;
     let mut incoming_group = release_fields(&grab.torrent_name).group;
     if incoming_group.is_empty() {
         incoming_group = release_fields(source_name).group;
@@ -1511,6 +1512,7 @@ async fn automatic_replacement_refusal(
     let file_revision = media::parse_release_revision(source_name);
     let candidate = source::UpgradeCandidate {
         classification: &incoming,
+        title: &grab.torrent_name,
         revision: if file_revision.is_newer_than(title_revision) {
             file_revision
         } else {
@@ -3720,6 +3722,7 @@ async fn import_torrent(
                     source_probes.remove(file_idx),
                 )
                 .await;
+                let post = source::with_cached_page(&state.db, post, &grab.hash).await;
                 // One tag row and one history row per episode the file
                 // holds, all with the file's one verdict.
                 let dest_basename = dest_video

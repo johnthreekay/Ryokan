@@ -100,6 +100,7 @@ fn gate<'a>(policy: &'a source::UpgradePolicy, item: &'a RssItem) -> UpgradeGate
         policy,
         cfs: &[],
         now_secs: 0,
+        incoming_title: &item.title,
         incoming_revision: media::parse_release_revision(&item.title),
         incoming_group: &item.group,
         incoming_cf_score: 0,

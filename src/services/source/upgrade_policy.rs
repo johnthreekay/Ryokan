@@ -143,15 +143,16 @@ impl UpgradePolicy {
     }
 }
 
-/// Whether the release itself says what its source is: its title, group,
-/// description or tracks. An untagged pack reads as BluRay when its show
-/// ended last year, and at import also when the series' library folder has a
-/// `Specials` folder, and is as often a web one.
+/// Whether the release itself says what its source is, by more than a guess
+/// ([`SourceEvidence::is_guess`]): its title, group, page or tracks. An
+/// untagged pack reads as BluRay when its show ended last year, and at import
+/// also when the series' library folder has a `Specials` folder, and is as
+/// often a web one.
 fn names_its_source(release: &ClassificationResult) -> bool {
     let own: Vec<SourceEvidence> = release
         .evidence
         .iter()
-        .filter(|e| !matches!(e.origin, Origin::Temporal | Origin::Dir))
+        .filter(|e| !e.is_guess() && e.origin != Origin::Dir)
         .cloned()
         .collect();
     !release.needs_review && super::aggregate(&own).source == release.source
@@ -212,6 +213,7 @@ fn without_video_extension(name: &str) -> Option<&str> {
 #[derive(Debug, Clone, Copy)]
 pub struct UpgradeCandidate<'a> {
     pub classification: &'a ClassificationResult,
+    pub title: &'a str,
     pub revision: ReleaseRevision,
     pub release_group: &'a str,
     pub cf_score: i32,
@@ -242,6 +244,8 @@ impl UpgradeKind {
 /// reason, written into RSS decisions and upgrade-sweep debug lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpgradeRejection {
+    /// The file came from this very release.
+    SameRelease,
     /// The series' Upgrades switch is off: nothing automatic replaces
     /// a file it already has.
     SeriesUpgradesOff,
@@ -249,6 +253,9 @@ pub enum UpgradeRejection {
     /// Nothing states the file's source, so it may already be as good as
     /// the release or better.
     ExistingSourceUnsure,
+    /// The release is a BluRay by guess alone, and the file is as good if
+    /// it is not one.
+    BluRayNotStated,
     /// The file is pinned (`manual_override`): nothing automatic
     /// replaces it.
     Pinned,
@@ -281,6 +288,7 @@ impl UpgradeRejection {
     /// The user-facing reason.
     pub fn message(self) -> String {
         match self {
+            Self::SameRelease => "Existing file is from this release".to_string(),
             Self::SeriesUpgradesOff => "Upgrades are turned off for this series".to_string(),
             Self::PrivateTracker => {
                 "The release is from a private tracker, which this series does not take upgrades from"
@@ -290,6 +298,7 @@ impl UpgradeRejection {
             Self::ExistingSourceUnsure => {
                 "Existing file's source is not known, so it may already be a BluRay".to_string()
             }
+            Self::BluRayNotStated => "The release does not say it is a BluRay".to_string(),
             Self::Pinned => "Existing file is pinned".to_string(),
             Self::SpanNotCovered => {
                 "Existing file holds episodes this release does not cover".to_string()
@@ -325,6 +334,16 @@ impl UpgradeRejection {
             Self::FormatScoreUnknown => "Existing file has no release record to score".to_string(),
         }
     }
+
+    /// Whether the refusal is about this release alone, so a search asks
+    /// about the one ranked behind it. A search ranks by what the titles
+    /// suggest, so these come out on top and would hide a real upgrade.
+    pub fn tries_the_next(self) -> bool {
+        matches!(
+            self,
+            Self::SameRelease | Self::ExistingSourceUnsure | Self::BluRayNotStated
+        )
+    }
 }
 
 impl std::fmt::Display for UpgradeRejection {
@@ -357,8 +376,11 @@ impl std::fmt::Display for UpgradeRejection {
 ///    the format cutoff on the existing side, and higher by at least
 ///    the configured increment.
 ///
-/// An upgrade by quality or score then has to rest on what is known, not
-/// on a guess ([`source_too_unsure`]).
+/// Before any of it, a release is never an upgrade of the file it produced:
+/// the import reads the file itself and can store less than the title
+/// suggested, and the release would be taken again for good. Afterwards, an
+/// upgrade by quality or score has to rest on what is known, not on a guess
+/// ([`source_too_unsure`], [`bluray_by_guess`]).
 ///
 /// `from_rss` turns on the age window. `existing.age_days` of `None`
 /// never trips it.
@@ -368,6 +390,9 @@ pub fn judge_upgrade(
     candidate: &UpgradeCandidate<'_>,
     from_rss: bool,
 ) -> Result<UpgradeKind, UpgradeRejection> {
+    if is_same_release(existing.release_title, candidate.title) {
+        return Err(UpgradeRejection::SameRelease);
+    }
     let kind = compare(policy, existing, candidate, from_rss)?;
     // A revision is its own group's fix of the same release, and more
     // resolution is an improvement whatever the source. One that could not
@@ -375,8 +400,13 @@ pub fn judge_upgrade(
     let resolution = existing.classification.resolution;
     let not_lower = resolution == Resolution::Unknown
         || resolution.rank() >= candidate.classification.resolution.rank();
-    if kind != UpgradeKind::Revision && not_lower && source_too_unsure(existing, candidate) {
-        return Err(UpgradeRejection::ExistingSourceUnsure);
+    if kind != UpgradeKind::Revision && not_lower {
+        if source_too_unsure(existing, candidate) {
+            return Err(UpgradeRejection::ExistingSourceUnsure);
+        }
+        if bluray_by_guess(existing, candidate) {
+            return Err(UpgradeRejection::BluRayNotStated);
+        }
     }
     Ok(kind)
 }
@@ -487,6 +517,33 @@ fn source_too_unsure(existing: &ExistingFile<'_>, candidate: &UpgradeCandidate<'
     }
 }
 
+/// Whether `candidate` is a BluRay by guess alone, and no improvement if the
+/// guess is wrong, on a file not known to be of a lower resolution.
+/// "Finished a year ago, and a batch" is all that makes
+/// `Show (1-24) [1080p][Batch]` one, and web batches are named like that too.
+/// Over HDTV or DVD a web batch is better as well.
+fn bluray_by_guess(existing: &ExistingFile<'_>, candidate: &UpgradeCandidate<'_>) -> bool {
+    candidate.classification.source == Source::BluRay
+        && candidate.classification.source_is_a_guess()
+        && matches!(
+            existing.classification.source,
+            Source::Unknown | Source::Web | Source::BluRay
+        )
+}
+
+/// Whether a file's record names the release `title`. A single file's
+/// release is listed with its extension or without.
+fn is_same_release(record: &str, title: &str) -> bool {
+    let name = |s: &str| {
+        without_video_extension(s)
+            .unwrap_or(s)
+            .trim()
+            .to_lowercase()
+    };
+    let record = name(record);
+    !record.is_empty() && record == name(title)
+}
+
 /// Same quality, newer revision, no group or age rule. The
 /// manual-import preview's would-replace check, where the user sees
 /// the outcome before anything moves.
@@ -567,6 +624,7 @@ mod tests {
     ) -> UpgradeCandidate<'a> {
         UpgradeCandidate {
             classification: c,
+            title: "",
             revision: rev(version),
             release_group: group,
             cf_score: 0,
@@ -745,6 +803,8 @@ mod tests {
         // The tracks say web, outvoted by the age and the folder.
         let web_tracks = (Source::Web, 0.80, Origin::Ffprobe);
         let web_pack = [age, folder, web_tracks];
+        // A web release's page that links to the group's BluRay ones.
+        let mention = [age, (Source::BluRay, 0.70, Origin::Description)];
         // BluRay in the title, web by its group: flagged for review.
         let disputed = [
             (Source::BluRay, 0.95, Origin::Filename),
@@ -755,6 +815,7 @@ mod tests {
             &opus_pack[1..],
             &opus_pack,
             &web_pack,
+            &mention,
             &disputed,
         ] {
             assert_eq!(
@@ -763,7 +824,7 @@ mod tests {
                 "{unknown:?}"
             );
         }
-        // Over a file within the ceiling the age still counts.
+        // The age still counts where a web release would be better as well.
         let by_age = crate::services::source::aggregate(&[SourceEvidence::new(
             Source::BluRay,
             0.65,
@@ -774,11 +835,18 @@ mod tests {
             resolution: Resolution::R1080p,
             ..by_age
         };
-        let e = web1080();
-        assert_eq!(
-            judge_upgrade(&p, &existing(&e, 1, "A"), &candidate(&by_age, 1, "B"), true),
-            Ok(UpgradeKind::Quality)
-        );
+        for (e, answer) in [
+            (
+                cls(Source::Web, Resolution::R720p, false, false),
+                Ok(UpgradeKind::Quality),
+            ),
+            (web1080(), Err(UpgradeRejection::BluRayNotStated)),
+        ] {
+            assert_eq!(
+                judge_upgrade(&p, &existing(&e, 1, "A"), &candidate(&by_age, 1, "B"), true),
+                answer
+            );
+        }
     }
 
     #[test]
@@ -1127,6 +1195,7 @@ mod tests {
         };
         let release = UpgradeCandidate {
             classification: &offered,
+            title: release,
             revision: crate::services::media::parse_release_revision(release),
             release_group: &crate::services::release_title::release_fields(release).group,
             cf_score: 500,
@@ -1292,6 +1361,121 @@ mod tests {
                 judge_scanned(&p, &file, name, &other),
                 Err(UpgradeRejection::RevisionGroupMismatch),
                 "{name}"
+            );
+        }
+    }
+
+    /// Real batches of a show that ended in 2021, as a search in 2026 reads
+    /// them: no source in the title, so its age makes each a BluRay.
+    const SSA_BATCH: &str = "[SSA] Jujutsu Kaisen (1-24) [1080p][Batch]";
+    const RIP_TIME_WEB_BATCH: &str = "[Rip Time] Jujutsu kaisen - 1-24 [1080p][Multiple Subtitle]";
+
+    fn old_batch(title: &str, streams: &[SourceEvidence]) -> ClassificationResult {
+        let age = crate::services::source_temporal::classify_temporal(
+            "FINISHED",
+            Some(2020),
+            Some(2021),
+            true,
+            2026,
+        );
+        let mut evidence = classify_release_sync(title, None).evidence;
+        evidence.extend(age);
+        evidence.extend_from_slice(streams);
+        let mut read = aggregate(&evidence);
+        read.resolution = Resolution::R1080p;
+        read
+    }
+
+    /// `offered` against a file of the SSA batch, which the import read as
+    /// `on_disk`.
+    fn judge_over_ssa_file(
+        on_disk: &ClassificationResult,
+        offered: &ClassificationResult,
+        title: &str,
+    ) -> Result<UpgradeKind, UpgradeRejection> {
+        let mut p = policy(bd1080());
+        p.format_cutoff_score = 1000;
+        let mut file = existing(on_disk, 1, "SSA");
+        file.release_title = SSA_BATCH;
+        let mut release = candidate(offered, 1, "B");
+        release.title = title;
+        release.cf_score = 500;
+        judge_upgrade(&p, &file, &release, false)
+    }
+
+    #[test]
+    fn a_release_is_no_upgrade_of_the_file_it_produced() {
+        let offered = old_batch(SSA_BATCH, &[]);
+        let on_disk = old_batch(SSA_BATCH, &[aac()]);
+        assert_eq!(
+            (offered.source, on_disk.source),
+            (Source::BluRay, Source::Web)
+        );
+        for listed in [
+            SSA_BATCH.to_string(),
+            format!(" {} ", SSA_BATCH.to_uppercase()),
+            format!("{SSA_BATCH}.mkv"),
+        ] {
+            assert_eq!(
+                judge_over_ssa_file(&on_disk, &offered, &listed),
+                Err(UpgradeRejection::SameRelease),
+                "{listed}"
+            );
+        }
+        // A file with no record is no release's.
+        let web = web1080();
+        assert_eq!(
+            judge_upgrade(
+                &policy(bd1080()),
+                &existing(&web, 1, ""),
+                &candidate(&bd1080(), 1, ""),
+                false
+            ),
+            Ok(UpgradeKind::Quality)
+        );
+    }
+
+    #[test]
+    fn a_bluray_by_guess_does_not_replace_a_file_of_its_resolution() {
+        let guessed = old_batch(RIP_TIME_WEB_BATCH, &[]);
+        assert_eq!(guessed.source, Source::BluRay);
+        // Over WEB as a better quality, over a BluRay for its score.
+        for on_disk in [
+            old_batch(SSA_BATCH, &[aac()]),
+            web1080(),
+            old_batch(SSA_BATCH, &[]),
+            bd1080(),
+        ] {
+            assert_eq!(
+                judge_over_ssa_file(&on_disk, &guessed, RIP_TIME_WEB_BATCH),
+                Err(UpgradeRejection::BluRayNotStated),
+                "{}",
+                on_disk.label()
+            );
+            // Its files decide once they are here.
+            let lossless =
+                SourceEvidence::new(Source::BluRay, 0.90, Origin::Ffprobe, "flac audio codec");
+            assert!(
+                judge_over_ssa_file(
+                    &on_disk,
+                    &old_batch(RIP_TIME_WEB_BATCH, &[lossless]),
+                    RIP_TIME_WEB_BATCH
+                )
+                .is_ok(),
+                "{}",
+                on_disk.label()
+            );
+        }
+        // Better than these even as WEB.
+        for on_disk in [
+            cls(Source::Hdtv, Resolution::R1080p, false, false),
+            cls(Source::Web, Resolution::R720p, false, false),
+        ] {
+            assert_eq!(
+                judge_over_ssa_file(&on_disk, &guessed, RIP_TIME_WEB_BATCH),
+                Ok(UpgradeKind::Quality),
+                "{}",
+                on_disk.label()
             );
         }
     }

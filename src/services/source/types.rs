@@ -242,6 +242,11 @@ pub struct SourceEvidence {
     pub detail: String,
 }
 
+/// From this confidence up a release's page states the source: a `Source:`
+/// line or a disc's name. A word anywhere in the text is less: web releases'
+/// pages link to the group's "blu-ray encodes".
+const PAGE_STATES: f32 = 0.80;
+
 impl SourceEvidence {
     pub fn new(source: Source, confidence: f32, origin: Origin, detail: impl Into<String>) -> Self {
         Self {
@@ -253,9 +258,10 @@ impl SourceEvidence {
     }
 
     /// Whether this only says what a release is likely to be: the show's
-    /// dates, a lossy audio codec (BluRay encodes carry AAC and DDP too), or
-    /// a group whose row says it is not always so. A source token in the
-    /// title, a description, a disc folder and lossless audio say more.
+    /// dates, a lossy audio codec (BluRay encodes carry AAC and DDP too), a
+    /// group whose row says it is not always so, or a word on its page. A
+    /// source token in the title, a `Source:` line on the page, a disc folder
+    /// and lossless audio say more.
     pub fn is_guess(&self) -> bool {
         match self.origin {
             Origin::Temporal => true,
@@ -264,7 +270,8 @@ impl SourceEvidence {
                 self.source == Source::Web && self.detail.starts_with("web audio (")
             }
             Origin::Group => self.confidence < super::STRONG_THRESHOLD,
-            Origin::Description | Origin::Dir => false,
+            Origin::Description => self.confidence < PAGE_STATES,
+            Origin::Dir => false,
         }
     }
 }
@@ -457,13 +464,14 @@ mod tests {
                 Origin::Ffprobe,
                 "E-AC-3 / DD+ audio codec",
             ),
+            ev(Source::Web, 0.70, Origin::Description, "keyword: web-dl"),
         ];
         assert!(read(guesses.to_vec()).source_is_a_guess());
         for stated in [
             ev(Source::Web, 0.85, Origin::Filename, "keyword: web"),
             ev(Source::Web, 0.90, Origin::Filename, "platform tag: cr"),
             ev(Source::Web, 0.95, Origin::Group, "group table: SubsPlease"),
-            ev(Source::Web, 0.70, Origin::Description, "keyword: web-dl"),
+            ev(Source::Web, 0.85, Origin::Description, "source: web-dl"),
         ] {
             let detail = stated.detail.clone();
             let evidence = guesses.iter().cloned().chain([stated]).collect();

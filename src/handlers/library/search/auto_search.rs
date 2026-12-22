@@ -11,7 +11,7 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, monitoring, series};
-use crate::services::upgrade::GrabsSeen;
+use crate::services::upgrade::{GrabbedReleases, GrabsSeen};
 use crate::services::{anilist, auto_search, grab_narrowing, logger, media, nyaa, progress};
 
 use super::super::reconcile::{
@@ -435,6 +435,10 @@ async fn run_auto_search_targets_with_upgrades(
     } else {
         crate::services::indexers::private_tracker_ids(&state.indexers).await
     };
+    let releases = match series_id {
+        Some(sid) if !upgrades.disk_files.is_empty() => GrabbedReleases::read(&state.db, sid).await,
+        _ => GrabbedReleases::default(),
+    };
 
     let (_, _, detail) = resolve_series_context_by(&state.db, request_id, by_anilist)
         .await
@@ -731,14 +735,25 @@ async fn run_auto_search_targets_with_upgrades(
                 }),
             )
             .await;
-            // Past the resolution ceiling it seldom is an upgrade of the
-            // target's file, and says nothing about the releases behind it.
-            // Over a file past it, only a release known to reach the cutoff
-            // is taken, wherever that one ranks.
+            // Only a file on disk is judged against, so only then is the
+            // page worth a request.
+            let incoming_classification = if upgrades.disk_files.is_empty() {
+                incoming_classification
+            } else {
+                crate::services::source::ask_page_of_guessed_bluray(
+                    &state.db,
+                    incoming_classification,
+                    &result.info_hash,
+                    &result.link,
+                )
+                .await
+            };
+            // No upgrade of the target's file for a reason of its own, or
+            // past the resolution ceiling, it says nothing about the releases
+            // behind it. Over a file past the ceiling, only a release known to
+            // reach the cutoff is taken, wherever that one ranks.
             if let Some(ep_num) = judged
                 && let Some(existing) = upgrades.classifications.get(&ep_num)
-                && (upgrade_policy.past_ceiling(&incoming_classification)
-                    || upgrade_policy.past_ceiling(existing))
                 && let Err(rejection) = crate::services::upgrade::judge_release_for_episode(
                     &upgrade_policy,
                     &cfs,
@@ -747,7 +762,11 @@ async fn run_auto_search_targets_with_upgrades(
                     upgrades.disk_files.iter().find(|f| f.holds(ep_num)),
                     &incoming_classification,
                     &result,
+                    &releases,
                 )
+                && (rejection.tries_the_next()
+                    || upgrade_policy.past_ceiling(&incoming_classification)
+                    || upgrade_policy.past_ceiling(existing))
             {
                 logger::debug(
                     &state.db,
@@ -772,6 +791,7 @@ async fn run_auto_search_targets_with_upgrades(
                 cfs: &cfs,
                 quality_tags: &upgrades.quality_tags,
                 disk_files: &upgrades.disk_files,
+                releases: &releases,
                 unclear: &upgrades.unclear,
                 series_allows_upgrades: upgrades.allow_upgrades,
                 private_tracker_blocked: result
@@ -869,6 +889,7 @@ async fn run_auto_search_targets_with_upgrades(
                         upgrades.disk_files.iter().find(|f| f.holds(*ep_num)),
                         &incoming_classification,
                         &result,
+                        &releases,
                     ) {
                         Ok(kind) => {
                             logger::info(
