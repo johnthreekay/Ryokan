@@ -670,6 +670,20 @@ async fn run_auto_search_targets_with_upgrades(
         let mut best_pick = None;
         let mut ranked = ranked.into_iter();
         for result in ranked.by_ref() {
+            if let (auto_search::SearchTarget::Episode(n), Some(grab_series)) =
+                (&search_target, &grab_series)
+                && grab_series.names_other_episodes(&result.title, *n)
+            {
+                logger::debug(
+                    &state.db,
+                    LogCategory::AutoSearch,
+                    &format!("{label}: passed over a release numbered for other episodes"),
+                    &result.title,
+                )
+                .await;
+                passed_over.get_or_insert("the release found is for other episodes".to_string());
+                continue;
+            }
             let release_key = if result.info_hash.is_empty() {
                 result.title.to_lowercase()
             } else {
@@ -887,7 +901,9 @@ async fn run_auto_search_targets_with_upgrades(
                 {
                     ep_nums = grab_episode_list(
                         &result.title,
-                        &GrabSeries::from_row(&added).with_episode_count(detail.episodes),
+                        &GrabSeries::of(&state.db, &added)
+                            .await
+                            .with_episode_count(detail.episodes),
                         grab_for,
                         result.is_batch,
                     );

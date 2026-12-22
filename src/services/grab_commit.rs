@@ -5,6 +5,8 @@
 //! `grabbed_torrents` row, tag the episodes, and start sibling auto-expand
 //! so a pack's other series get their own rows and routes.
 
+use std::collections::HashSet;
+
 use sqlx::SqlitePool;
 
 use crate::AppState;
@@ -88,7 +90,20 @@ pub async fn commit_grab_and_expand(
     // Carries the absolute-numbering offset, so a second season's pack
     // numbered `25..48` records episodes 1..24, as the Wanted page and the
     // import number them.
-    let series = GrabSeries::load(&state.db, series_id).await;
+    //
+    // Read by the whole pack, not the ticked files alone: the pending row
+    // keeps the client's list.
+    let mut series = GrabSeries::load(&state.db, series_id).await;
+    let listed: Vec<crate::handlers::grab::PreviewFile> =
+        serde_json::from_str(&row.file_list_json).unwrap_or_default();
+    series.numbering = series.numbering_of(
+        release_title,
+        listed
+            .iter()
+            .map(|f| f.name.as_str())
+            .chain(filenames.iter().map(String::as_str)),
+    );
+    let numbering = series.numbering;
     let ep_nums = episode_numbers_for_commit(release_title, &filenames, &series);
 
     // Set when the pick joined this series' existing grab of the release.
@@ -251,6 +266,7 @@ pub async fn commit_grab_and_expand(
                 grab_id,
                 title_task,
                 filenames,
+                numbering,
             )
             .await;
         });
@@ -373,6 +389,58 @@ pub(crate) struct GrabSeries {
     anchors: SeriesAnchors,
     numbering: Numbering,
     episode_count: Option<i32>,
+    /// The words of each of the series' own names. One that is no earlier
+    /// entry's (`Shippuden`) names the series itself.
+    own_names: Vec<HashSet<String>>,
+    /// The series' own names as written ([`as_written`]), those that name a
+    /// season or a part left out: punctuation alone tells `K-ON!!` from
+    /// `K-ON!`.
+    own_titles: HashSet<String>,
+    /// Every word of the names the entries before the series go by, which
+    /// releases counting on from them carry (`Ranma 1/2 - 041`). Empty
+    /// until those entries are cached.
+    earlier_words: HashSet<String>,
+    /// Those entries' names as written.
+    earlier_titles: HashSet<String>,
+    /// The season the series' names give (`My Hero Academia Season 2`), or
+    /// the part when they give no season. `None` for a part of a season
+    /// (`Fire Force Season 3 Part 2`), which it shares with the part before.
+    own_season: Option<i32>,
+    /// The part the series' names give (`Stone Ocean Part 2`).
+    own_part: Option<i32>,
+}
+
+/// `1989`, `(1989)`.
+fn is_year(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    word.len() == 4
+        && (word.starts_with("19") || word.starts_with("20"))
+        && word.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `name` without its years ([`is_year`]).
+fn without_years(name: &str) -> String {
+    name.split_whitespace()
+        .filter(|word| !is_year(word))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A name for comparing with its punctuation: lowercase, without years.
+fn as_written(name: &str) -> String {
+    without_years(name).to_lowercase()
+}
+
+/// Whether a word of a series' name can tell the series from the entries
+/// before it: not `the` or `Part`, which any name can hold.
+fn is_name_word(word: &str) -> bool {
+    !auto_search::is_generic_title_token(word) && word != "cour"
+}
+
+/// Whether a word says which season or part a name means (`Chapter`, `II`,
+/// `2nd`, `S3`, `2`), and nothing else of the show.
+fn is_sequence_word(word: &str) -> bool {
+    auto_search::is_season_marker_token(word) || word.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// A library series' own names: its titles and its alternate titles.
@@ -396,12 +464,60 @@ pub(crate) fn series_anchors(row: &Series) -> SeriesAnchors {
 }
 
 impl GrabSeries {
+    /// The row alone, without the names of the entries before it.
     pub(crate) fn from_row(row: &Series) -> Self {
+        let numbering = row.numbering();
+        // Asked for only where a number can be read both ways, which few
+        // rows of a library are.
+        let names = match numbering.reading {
+            Reading::Either => series_names(row),
+            _ => Vec::new(),
+        };
+        let own_names: Vec<HashSet<String>> = names
+            .iter()
+            .map(|name| auto_search::name_words(name).collect())
+            .collect();
+        let seasons: Vec<release_title::Seasons> = names
+            .iter()
+            .map(|name| release_title::parse(name).seasons)
+            .collect();
+        let part = |s: &release_title::Seasons| s.part.filter(|part| *part > 1);
+        let part_of_a_season = seasons
+            .iter()
+            .any(|s| !s.hint_only && !s.numbers.is_empty() && part(s).is_some());
         Self {
             anchors: series_anchors(row),
-            numbering: row.numbering(),
+            numbering,
             episode_count: row.episodes,
+            own_season: names
+                .iter()
+                .filter(|_| !part_of_a_season)
+                .find_map(|name| release_title::season_marker(name)),
+            own_part: seasons.iter().find_map(part),
+            own_titles: names
+                .iter()
+                .zip(&own_names)
+                .filter(|(_, words)| !words.iter().any(|word| is_sequence_word(word)))
+                .map(|(name, _)| as_written(name))
+                .collect(),
+            own_names,
+            earlier_words: HashSet::new(),
+            earlier_titles: HashSet::new(),
         }
+    }
+
+    /// The row and the names of the entries before it.
+    pub(crate) async fn of(db: &SqlitePool, row: &Series) -> Self {
+        Self::from_row(row)
+            .with_earlier_names(&auto_search::franchise_aliases_for_row(db, row).await)
+    }
+
+    pub(crate) fn with_earlier_names(mut self, names: &[String]) -> Self {
+        self.earlier_words
+            .extend(names.iter().flat_map(|name| auto_search::name_words(name)));
+        self.earlier_titles
+            .extend(names.iter().map(|name| as_written(name)));
+        self
     }
 
     /// The AniList detail's episode count, when it has one: the row's
@@ -416,12 +532,205 @@ impl GrabSeries {
     /// The library row's reading, or none of it (no names, no offset,
     /// no count) when the row cannot be read.
     pub(crate) async fn load(db: &SqlitePool, series_id: i64) -> Self {
-        crate::models::series::get_by_id(db, series_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|row| Self::from_row(&row))
-            .unwrap_or_default()
+        match crate::models::series::get_by_id(db, series_id).await {
+            Ok(Some(row)) => Self::of(db, &row).await,
+            _ => Self::default(),
+        }
+    }
+
+    pub(crate) fn anchors(&self) -> &SeriesAnchors {
+        &self.anchors
+    }
+
+    /// How the series reads the release `title`, judged whole. `pack` is
+    /// every file of it the client lists, the ones left out of the
+    /// download too: the first files of a `14-38` pack fit a 25-episode
+    /// sequel both ways, and only the rest say which it is.
+    ///
+    /// The series' own reading, or [`Reading::Relative`] for a release in
+    /// the series' own numbers ([`Self::numbers_are_own`]).
+    pub(crate) fn numbering_of<'a>(
+        &self,
+        title: &str,
+        pack: impl IntoIterator<Item = &'a str>,
+    ) -> Numbering {
+        if self.numbering.reading != Reading::Either {
+            return self.numbering;
+        }
+        let release = release_title::parse(title);
+        let mut numbers: Vec<i32> = match numbering::season_tag(&release) {
+            Some(_) => Vec::new(),
+            None => release
+                .for_series(&self.anchors)
+                .episodes
+                .into_iter()
+                .collect(),
+        };
+        for name in pack {
+            if !auto_search::is_media_filename(name) || media::path_names_extras(name) {
+                continue;
+            }
+            // A tag counts within its season and says nothing of the bare
+            // numbers beside it.
+            if let Some(span) = media::parse_file_path_for(name, &self.anchors)
+                && span.season.is_none()
+                && (!span.special || self.anchors.specials_are_episodes())
+            {
+                numbers.extend(span.episodes());
+            }
+        }
+        if self.numbers_are_own(&release, numbers) {
+            Numbering {
+                reading: Reading::Relative,
+                ..self.numbering
+            }
+        } else {
+            self.numbering
+        }
+    }
+
+    /// Whether a release holding the bare `numbers` counts in the series'
+    /// own episodes, for a series that reads either way.
+    ///
+    /// A number past the offset can be an episode counted on from the
+    /// entries before the series or one of its own: Naruto Shippuden has
+    /// 220 episodes before it and 500 itself, so `311` is its episode 311
+    /// or its 91. The number alone does not say, and the wrong reading
+    /// replaces another episode's file. When the series has every number,
+    /// they are its own, unless the release goes by the earlier entries'
+    /// name alone (`Ranma 1/2 - 041` for the sequel AniList splits off),
+    /// as releases that count on do, or is the next part of a show numbered
+    /// through ([`Self::is_a_part_counted_on`]). With no episode count, or a
+    /// number past it, nothing is decided here.
+    pub(crate) fn numbers_are_own(
+        &self,
+        release: &release_title::ParsedTitle,
+        numbers: impl IntoIterator<Item = i32>,
+    ) -> bool {
+        let numbers: HashSet<i32> = numbers.into_iter().collect();
+        self.numbering.reading == Reading::Either
+            && numbers
+                .iter()
+                .max()
+                .is_some_and(|last| self.episode_count.is_some_and(|count| *last <= count))
+            && !self.goes_by_an_earlier_name(release)
+            && !self.is_a_part_counted_on(release, &numbers)
+    }
+
+    /// Whether a release is a pack that goes on where the entries before
+    /// the series end, and nothing but a part marker says it is the series:
+    /// `Stone Ocean (Part 2)` holding `13` to `24`, after a first part of 12.
+    ///
+    /// Groups number the parts of one show through, and call the pack by its
+    /// part all the same. A pack in the series' own numbers would start
+    /// there by chance only.
+    pub(crate) fn is_a_part_counted_on(
+        &self,
+        release: &release_title::ParsedTitle,
+        numbers: &HashSet<i32>,
+    ) -> bool {
+        self.numbering.reading == Reading::Either
+            && numbers.len() > 1
+            && numbers.iter().min() == Some(&(self.numbering.offset + 1))
+            && !self.is_named_apart(release)
+    }
+
+    /// Whether a release's name tells the series from the entries before it
+    /// by more than a part: its season (`S2 - 14-25`), a word only its names
+    /// have (`Naruto Shippuden 221-250`), or its name as written.
+    fn is_named_apart(&self, release: &release_title::ParsedTitle) -> bool {
+        if self.own_part.is_none()
+            && self.own_season.is_some()
+            && !release.seasons.hint_only
+            && release.season_hint() == self.own_season
+        {
+            return true;
+        }
+        let words: HashSet<String> = release
+            .series_title
+            .as_deref()
+            .map(|name| auto_search::name_words(name).collect())
+            .unwrap_or_default();
+        if self.earlier_words.is_empty() {
+            return self.own_part.is_none()
+                && self.own_season.is_none()
+                && self.holds_an_own_name(&words);
+        }
+        self.goes_by_its_own_title(release)
+            || self
+                .words_of_its_own(&words)
+                .any(|word| word != "s" && !is_sequence_word(word))
+    }
+
+    /// The release's words that the series' names have and the earlier
+    /// entries' lack.
+    fn words_of_its_own<'a>(
+        &'a self,
+        words: &'a HashSet<String>,
+    ) -> impl Iterator<Item = &'a String> {
+        words.iter().filter(|word| {
+            is_name_word(word)
+                && !self.earlier_words.contains(*word)
+                && self.own_names.iter().any(|own| own.contains(*word))
+        })
+    }
+
+    /// Whether one of the series' names is in `words` whole.
+    fn holds_an_own_name(&self, words: &HashSet<String>) -> bool {
+        self.own_names
+            .iter()
+            .any(|own| !own.is_empty() && own.is_subset(words))
+    }
+
+    /// Whether the release is called what the series is, down to the
+    /// punctuation, and not what an earlier entry is.
+    fn goes_by_its_own_title(&self, release: &release_title::ParsedTitle) -> bool {
+        let names: Vec<String> = release
+            .name_zones()
+            .names
+            .iter()
+            .map(|name| as_written(name))
+            .collect();
+        !self.earlier_titles.is_empty()
+            && names.iter().any(|name| self.own_titles.contains(name))
+            && !names.iter().any(|name| self.earlier_titles.contains(name))
+    }
+
+    /// Whether the release's show name is the earlier entries' and says
+    /// nothing of this one: no word of its own names, not its season or
+    /// part.
+    ///
+    /// While the earlier names are not cached, a release goes by one unless
+    /// it holds a name of the series whole. A year is no word of a name
+    /// here: `Ranma 1/2 (1989)` is AniList's title of the sequel and what
+    /// the whole show is called.
+    fn goes_by_an_earlier_name(&self, release: &release_title::ParsedTitle) -> bool {
+        let Some(name) = release.series_title.as_deref() else {
+            return false;
+        };
+        let says_its_season = self.own_season.is_some() && release.season_hint() == self.own_season;
+        let says_its_part = self.own_part.is_some() && release.seasons.part == self.own_part;
+        if says_its_season || says_its_part || self.goes_by_its_own_title(release) {
+            return false;
+        }
+        let name = without_years(name);
+        let words: HashSet<String> = auto_search::name_words(&name).collect();
+        if self.earlier_words.is_empty() {
+            return !self.holds_an_own_name(&words);
+        }
+        self.words_of_its_own(&words).next().is_none()
+            && !auto_search::series_title_names_more(&name, &self.earlier_words)
+    }
+
+    /// Whether `title` numbers the series' own episodes and `episode` is
+    /// none of them. The search gate reads a number both ways, so a
+    /// `311-352` pack turns up for episode 91.
+    pub(crate) fn names_other_episodes(&self, title: &str, episode: i32) -> bool {
+        let release = release_title::parse(title);
+        let numbers = release.for_series(&self.anchors).episodes;
+        numbering::season_tag(&release).is_none()
+            && !numbers.contains(&episode)
+            && self.numbers_are_own(&release, numbers)
     }
 }
 
@@ -464,7 +773,9 @@ pub(crate) fn relative_title_episodes(
 /// episode count (the import's `claimed_ep_offset`). A pack's files are
 /// read with no claim, so for a pack only the tag counts. Otherwise a run
 /// past `cumulative_prior_episodes` is absolute, judged on its first
-/// number (`fallback_ep_offset`), unless `searched` shows the numbering.
+/// number (`fallback_ep_offset`), unless `searched` shows the numbering or
+/// the release counts in the series' own episodes
+/// ([`GrabSeries::numbers_are_own`]).
 ///
 /// That is `Reading::Either`. A series with one reading reads every bare run
 /// that way, tags aside: a split part's `- 07` is its episode 6 whatever was
@@ -501,6 +812,7 @@ fn relative_episodes(
             _ if bound_and_fits => 0,
             Some(ep) if raw.contains(&ep) => 0,
             Some(ep) if cumulative > 0 && raw.contains(&(ep + cumulative)) => cumulative,
+            _ if series.numbers_are_own(parsed, raw.iter().copied()) => 0,
             _ => post_processing::fallback_ep_offset(first, cumulative),
         },
     };
@@ -651,7 +963,8 @@ fn release_group_from_metadata(release_metadata_json: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Resolves the parent's detail and runs `expand_from_files`.
+/// Resolves the parent's detail and runs `expand_from_picked_files`.
+#[allow(clippy::too_many_arguments)]
 async fn run_auto_expand(
     db: SqlitePool,
     info_hash: String,
@@ -660,9 +973,10 @@ async fn run_auto_expand(
     grab_id: i64,
     title: String,
     filenames: Vec<String>,
+    numbering: Numbering,
 ) {
     // A MAL-fallback series (negative id) gets a Jikan-shaped detail;
-    // `expand_from_files` skips it.
+    // `expand_from_picked_files` skips it.
     let anilist_id =
         match sqlx::query_scalar::<_, i64>("SELECT anilist_id FROM series WHERE id = ?")
             .bind(series_id)
@@ -711,8 +1025,8 @@ async fn run_auto_expand(
         release_group: String::new(),
         size_bytes: 0,
     };
-    let newly_added = auto_expand::expand_from_files(
-        &db, &filenames, &detail, series_id, &ep_nums, grab_id, &title, &ctx,
+    let newly_added = auto_expand::expand_from_picked_files(
+        &db, &filenames, &detail, series_id, &ep_nums, grab_id, &title, &ctx, numbering,
     )
     .await;
     if newly_added > 0 {
@@ -746,7 +1060,10 @@ mod tests {
             ..GrabSeries::default()
         }
     }
-    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+    use crate::test_support::{
+        NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, build_test_app_state, in_memory_pool, seed_sequel,
+        seed_series,
+    };
 
     /// The list handed to auto-expand keeps every file in its place, so a
     /// route written from it holds the client's own file indices.
@@ -1115,6 +1432,7 @@ mod tests {
             anchors: SeriesAnchors::new(&[name]),
             numbering: Numbering::either(cumulative_prior_episodes),
             episode_count,
+            ..GrabSeries::default()
         }
     }
 
@@ -1130,6 +1448,7 @@ mod tests {
             )
             .with_tag_season(Some(6)),
             episode_count: Some(11),
+            ..GrabSeries::default()
         }
     }
 
@@ -1198,6 +1517,7 @@ mod tests {
             )
             .with_tag_season(Some(1)),
             episode_count: Some(13),
+            ..GrabSeries::default()
         };
         let list = |title: &str, grab_for, pack| grab_episode_list(title, &cour, grab_for, pack);
         assert_eq!(
@@ -1367,6 +1687,7 @@ mod tests {
                 numbering::NumberingSetting::AniList,
             ),
             episode_count: Some(12),
+            ..GrabSeries::default()
         };
         assert_eq!(
             grab_episode_list(
@@ -1565,6 +1886,7 @@ mod tests {
             anchors: SeriesAnchors::new(&["Hellsing Ultimate"]).with_specials_as_episodes(true),
             numbering: Numbering::relative(),
             episode_count: Some(10),
+            ..GrabSeries::default()
         };
         assert_eq!(
             grab_episode_list(
@@ -1645,6 +1967,451 @@ mod tests {
             grab_episode_list("[Group] Show S2 - 13 (1080p)", &long, GrabFor::Whole, false),
             vec![13]
         );
+    }
+
+    const NETTOU_HEN: Sequel = Sequel {
+        anilist_id: 149939,
+        romaji: "Ranma 1/2: Nettou-hen",
+        english: "Ranma \u{bd} (1989)",
+        episodes: 143,
+        prequel_id: 210,
+        prequel_romaji: "Ranma 1/2",
+        prequel_english: "Ranma \u{bd}",
+        prequel_episodes: 18,
+    };
+
+    const HERO_ACADEMIA_2: Sequel = Sequel {
+        anilist_id: 21856,
+        romaji: "Boku no Hero Academia 2",
+        english: "My Hero Academia Season 2",
+        episodes: 25,
+        prequel_id: 21459,
+        prequel_romaji: "Boku no Hero Academia",
+        prequel_english: "My Hero Academia",
+        prequel_episodes: 13,
+    };
+
+    const MOB_2: Sequel = Sequel {
+        anilist_id: 101338,
+        romaji: "Mob Psycho 100 II",
+        english: "Mob Psycho 100 II",
+        episodes: 13,
+        prequel_id: 21507,
+        prequel_romaji: "Mob Psycho 100",
+        prequel_english: "Mob Psycho 100",
+        prequel_episodes: 12,
+    };
+
+    const K_ON_2: Sequel = Sequel {
+        anilist_id: 7791,
+        romaji: "K-ON!!",
+        english: "K-ON! Season 2",
+        episodes: 26,
+        prequel_id: 5680,
+        prequel_romaji: "K-ON!",
+        prequel_english: "K-ON!",
+        prequel_episodes: 13,
+    };
+
+    const FIRE_FORCE_3_2: Sequel = Sequel {
+        anilist_id: 179062,
+        romaji: "Enen no Shouboutai: San no Shou Part 2",
+        english: "Fire Force Season 3 Part 2",
+        episodes: 13,
+        prequel_id: 149118,
+        prequel_romaji: "Enen no Shouboutai: San no Shou",
+        prequel_english: "Fire Force Season 3",
+        prequel_episodes: 12,
+    };
+
+    async fn load_sequel(sequel: &Sequel) -> GrabSeries {
+        let db = in_memory_pool().await;
+        let id = seed_sequel(&db, sequel).await;
+        GrabSeries::load(&db, id).await
+    }
+
+    /// Every number past the 220 episodes before Shippuden, and every one
+    /// an episode of its own.
+    #[tokio::test]
+    async fn a_pack_in_the_series_own_numbers_records_them_past_the_offset() {
+        let show = load_sequel(&NARUTO_SHIPPUDEN).await;
+        for (title, episodes) in [
+            ("[Taka]_Naruto_Shippuuden_311-352_[720p][BATCH]", 311..=352),
+            (
+                "[HorribleSubs] Naruto Shippuuden (427-500) [1080p] (Unofficial Batch)",
+                427..=500,
+            ),
+        ] {
+            assert_eq!(
+                grab_episode_list(title, &show, GrabFor::Whole, true),
+                episodes.collect::<Vec<i32>>(),
+                "{title}"
+            );
+        }
+        // A title in brackets alone, read by its files.
+        assert_eq!(
+            show.numbering_of(
+                "[DBD-Raws][\u{706b}\u{5f71}\u{5fcd}\u{8005} \u{75be}\u{98ce}\u{4f20}/Naruto Shippuuden][303-330TV][BOX4]",
+                ["Naruto Shippuuden - 303.mkv", "Naruto Shippuuden - 330.mkv"]
+            )
+            .reading,
+            Reading::Relative
+        );
+        // A single linked after the fact, the same.
+        assert_eq!(
+            grab_episode_list(
+                "[HorribleSubs] Naruto Shippuuden - 311 [1080p].mkv",
+                &show,
+                GrabFor::Whole,
+                false
+            ),
+            vec![311]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pack_under_the_earlier_entries_name_still_counts_on() {
+        let nettou = load_sequel(&NETTOU_HEN).await;
+        let hero = load_sequel(&HERO_ACADEMIA_2).await;
+        for (show, title, episodes) in [
+            (&nettou, "[Group] Ranma 1/2 - 041-064 [Batch]", 23..=46),
+            (
+                &hero,
+                "[Group] Boku no Hero Academia - 14-20 [Batch]",
+                1..=7,
+            ),
+            (
+                &hero,
+                "[Group] Boku no Hero Academia - 14-38 [Batch]",
+                1..=25,
+            ),
+            (&hero, "[Group] My Hero Academia - 14-20 [Batch]", 1..=7),
+            (
+                &nettou,
+                "[Group] Ranma 1/2 (1989) - 041-064 [Batch]",
+                23..=46,
+            ),
+            // The sequel's own name: its own episodes.
+            (
+                &nettou,
+                "[Group] Ranma 1/2 Nettou-hen - 041-064 [Batch]",
+                41..=64,
+            ),
+            // And past its count it counts on, whatever it is called.
+            (
+                &nettou,
+                "[Group] Ranma 1/2 Nettou-hen - 101-161 [Batch]",
+                83..=143,
+            ),
+        ] {
+            assert_eq!(
+                grab_episode_list(title, show, GrabFor::Whole, true),
+                episodes.collect::<Vec<i32>>(),
+                "{title}"
+            );
+        }
+    }
+
+    /// The season says it is the sequel, and the sequel has the episodes.
+    /// The import reads the files as the list does.
+    #[tokio::test]
+    async fn a_pack_under_the_series_own_season_holds_its_own_episodes() {
+        let hero = load_sequel(&HERO_ACADEMIA_2).await;
+        let title = "[Group] Boku no Hero Academia S2 - 14-25 [Batch]";
+        assert_eq!(
+            grab_episode_list(title, &hero, GrabFor::Whole, true),
+            (14..=25).collect::<Vec<i32>>()
+        );
+        let files = [
+            "[Group] Boku no Hero Academia S2 - 14.mkv",
+            "[Group] Boku no Hero Academia S2 - 25.mkv",
+        ];
+        assert_eq!(hero.numbering_of(title, files).reading, Reading::Relative);
+    }
+
+    /// A part marker says nothing of the numbering: packs of a second part
+    /// go on from the first part's last episode under it.
+    #[tokio::test]
+    async fn a_pack_going_on_from_the_part_before_it_counts_on() {
+        let stone = load_sequel(&STONE_OCEAN_2).await;
+        let first_twelve: Vec<i32> = (1..=12).collect();
+        for title in [
+            "[DBD-Raws][JOJO的奇妙冒险 石之海/JoJo's Bizarre Adventure Stone Ocean/ジョジョの奇妙な冒険 ストーンオーシャン][Part.2/第2クール][13-24TV][1080P][BDRip][HEVC-10bit][FLAC][MKV]",
+            "JoJo's Bizarre Adventure Stone Ocean Chapter 2 (Episodes 13-24) [Blu-Ray MKV 1080p]",
+            "[Some-Stuffs] Jojo's Bizarre Adventure Stone Ocean 13-24 (1920x1080 Blu-Ray Opus)",
+        ] {
+            assert_eq!(
+                grab_episode_list(title, &stone, GrabFor::Whole, true),
+                first_twelve,
+                "{title}"
+            );
+        }
+        // Read by its files, a title naming no episode.
+        let numbered = |files: std::ops::RangeInclusive<i32>, title: &str| -> Vec<i32> {
+            let names: Vec<String> = files
+                .map(|n| format!("JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n}.mkv"))
+                .collect();
+            let numbering = stone.numbering_of(title, names.iter().map(String::as_str));
+            names
+                .iter()
+                .flat_map(|name| {
+                    let span = media::parse_file_path_for(name, stone.anchors()).unwrap();
+                    file_slot_episodes(span, numbering)
+                })
+                .collect()
+        };
+        assert_eq!(
+            numbered(
+                13..=24,
+                "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 2) [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]"
+            ),
+            first_twelve
+        );
+        assert_eq!(
+            numbered(
+                13..=24,
+                "JoJo no Kimyou na Bouken Part 6: Stone Ocean [Dual Audio][1080p] | JoJo's Bizarre Adventure Part 6: Stone Ocean Part 2"
+            ),
+            first_twelve
+        );
+        // The pack after it, past the count.
+        assert_eq!(
+            numbered(
+                25..=38,
+                "[Group] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 3) [Batch]"
+            ),
+            (13..=26).collect::<Vec<i32>>()
+        );
+        // The whole show is `Part 6`, which is not this entry's part.
+        assert_eq!(
+            grab_episode_list(
+                "[Group] JoJo's Bizarre Adventure Part 6 - Stone Ocean - 19-24 [Batch]",
+                &stone,
+                GrabFor::Whole,
+                true
+            ),
+            (7..=12).collect::<Vec<i32>>()
+        );
+    }
+
+    /// Where the pack starts says nothing against the series' own name or
+    /// season.
+    #[tokio::test]
+    async fn a_pack_starting_past_the_offset_under_the_series_own_name_is_its_own() {
+        let naruto = load_sequel(&NARUTO_SHIPPUDEN).await;
+        for (title, episodes) in [
+            (
+                "[DBD-Raws][火影忍者 疾风传/Naruto Shippuuden/NARUTO -ナルト- 疾風伝][221-250TV][BOX1][西版/SPA.Ver][1080P][BDRip][HEVC-10bit][FLAC][MKV]",
+                221..=250,
+            ),
+            (
+                "[Taka]_Naruto_Shippuuden_221-222_[720p][326E17A5].mp4",
+                221..=222,
+            ),
+        ] {
+            assert_eq!(
+                grab_episode_list(title, &naruto, GrabFor::Whole, true),
+                episodes.collect::<Vec<i32>>(),
+                "{title}"
+            );
+        }
+    }
+
+    /// `K-ON!!` is `K-ON!` but for the punctuation.
+    #[tokio::test]
+    async fn a_name_told_apart_by_punctuation_alone_is_the_series() {
+        let show = load_sequel(&K_ON_2).await;
+        for (title, episodes) in [
+            ("K-ON!!_Ep16-18_[1080p,BluRay,x264]_-_THORA", 16..=18),
+            ("[N LogN EG] K-On!! 17-18 [H264 PS3 1080p AAC]", 17..=18),
+            (
+                "[shincaps] K-ON!! - 17-20 (AT-X 1440x1080 MPEG2 AAC).ts",
+                17..=20,
+            ),
+            // From right after the first series' thirteen.
+            ("[Group] K-ON!! - 14-26 [Batch]", 14..=26),
+            // The first series' name.
+            ("[Group] K-ON! - 14-26 [Batch]", 1..=13),
+        ] {
+            assert_eq!(
+                grab_episode_list(title, &show, GrabFor::Whole, true),
+                episodes.collect::<Vec<i32>>(),
+                "{title}"
+            );
+        }
+        // The first series' bonus episode.
+        assert_eq!(
+            grab_episode_list("[Chihiro]_K-ON!_-_14_", &show, GrabFor::Whole, false),
+            vec![1]
+        );
+    }
+
+    /// `S3` is the season both parts are in. SubsPlease numbers it through.
+    #[tokio::test]
+    async fn a_season_shared_with_the_part_before_does_not_name_the_series() {
+        let part = load_sequel(&FIRE_FORCE_3_2).await;
+        let through = "[SubsPlease] Enen no Shouboutai S3 - 13 (1080p) [6F636AE0].mkv";
+        assert!(!part.names_other_episodes(through, 1));
+        assert_eq!(
+            grab_episode_list(through, &part, GrabFor::Episode(1), false),
+            vec![1]
+        );
+        let own = "[Erai-raws] Enen no Shouboutai: San no Shou Part 2 - 13 [1080p CR WEB-DL AVC AAC][MultiSub][7FF9B816]";
+        assert_eq!(
+            grab_episode_list(own, &part, GrabFor::Whole, false),
+            vec![13]
+        );
+        assert!(part.names_other_episodes(own, 1));
+    }
+
+    /// The offset is stored from the relation, which can come before the
+    /// earlier entry's own details.
+    #[tokio::test]
+    async fn before_the_earlier_names_are_cached_only_a_whole_own_name_is_the_series() {
+        for (sequel, title, episodes) in [
+            (
+                &NARUTO_SHIPPUDEN,
+                "[Taka]_Naruto_Shippuuden_311-352_[720p][BATCH]",
+                311..=352,
+            ),
+            (
+                &NARUTO_SHIPPUDEN,
+                "[Taka]_Naruto_Shippuuden_221-222_[720p][326E17A5].mp4",
+                221..=222,
+            ),
+            (
+                &STONE_OCEAN_2,
+                "[Group] JoJo's Bizarre Adventure Stone Ocean Part 2 - 13-24 [Batch]",
+                1..=12,
+            ),
+            (&NETTOU_HEN, "[Group] Ranma 1/2 - 041-064 [Batch]", 23..=46),
+            (
+                &NETTOU_HEN,
+                "[Group] Ranma 1/2 (1989) - 041-064 [Batch]",
+                23..=46,
+            ),
+            (
+                &HERO_ACADEMIA_2,
+                "[Group] Boku no Hero Academia - 14-20 [Batch]",
+                1..=7,
+            ),
+        ] {
+            let db = in_memory_pool().await;
+            let id = seed_sequel(&db, sequel).await;
+            sqlx::query("DELETE FROM provider_metadata_cache")
+                .execute(&db)
+                .await
+                .unwrap();
+            let show = GrabSeries::load(&db, id).await;
+            assert_eq!(
+                grab_episode_list(title, &show, GrabFor::Whole, true),
+                episodes.collect::<Vec<i32>>(),
+                "{title}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_episode_count_leaves_a_number_past_the_offset_counted_on() {
+        let mut show = load_sequel(&NARUTO_SHIPPUDEN).await;
+        show.episode_count = None;
+        assert_eq!(
+            grab_episode_list(
+                "[Taka]_Naruto_Shippuuden_311-352_[720p][BATCH]",
+                &show,
+                GrabFor::Whole,
+                true
+            ),
+            (91..=132).collect::<Vec<i32>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pack_is_read_by_all_its_files_and_not_by_extras_or_tags() {
+        let mob = load_sequel(&MOB_2).await;
+        let title = "[Group] Mob Psycho 100 II (BD 1080p) [Batch]";
+        let reading = |files: &[&str]| mob.numbering_of(title, files.iter().copied()).reading;
+        // `13` alone is the last episode. Beside `25` it is the first.
+        assert_eq!(
+            reading(&["[Group] Mob Psycho 100 II - 13.mkv"]),
+            Reading::Relative
+        );
+        assert_eq!(
+            reading(&[
+                "[Group] Mob Psycho 100 II - 13.mkv",
+                "[Group] Mob Psycho 100 II - 25.mkv"
+            ]),
+            Reading::Either
+        );
+        // Nothing here numbers an episode bare.
+        assert_eq!(
+            reading(&[
+                "[Group] Mob Psycho 100 II - S02E13.mkv",
+                "Extras/[Group] Mob Psycho 100 II - NCOP1.mkv",
+                "readme 05.txt"
+            ]),
+            Reading::Either
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_in_the_series_own_numbers_names_no_episode_it_does_not_hold() {
+        let show = load_sequel(&NARUTO_SHIPPUDEN).await;
+        let pack = "[Taka]_Naruto_Shippuuden_311-352_[720p][BATCH]";
+        assert!(show.names_other_episodes(pack, 91));
+        assert!(!show.names_other_episodes(pack, 311));
+        // No number, or a season's own: nothing to say.
+        assert!(!show.names_other_episodes("[Group] Naruto Shippuuden [Batch]", 91));
+        assert!(!show.names_other_episodes("[Group] Naruto Shippuuden - S02E05", 91));
+        // Counted on under the earlier name, it does hold the episode.
+        let hero = load_sequel(&HERO_ACADEMIA_2).await;
+        assert!(!hero.names_other_episodes("[Group] Boku no Hero Academia - 14", 1));
+    }
+
+    /// The picker's commit with three files of a 250-file pack ticked.
+    #[tokio::test]
+    async fn commit_records_the_ticked_files_under_the_series_own_numbers() {
+        // The spawned auto-expand asks a dead address.
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        let db = in_memory_pool().await;
+        let series_id = seed_sequel(&db, &NARUTO_SHIPPUDEN).await;
+        let state = build_test_app_state(db.clone(), None);
+        let names: Vec<String> = (251..=500)
+            .map(|n| format!("Naruto Shippuden {n} [1080p BD AV1 Dual Audio].mkv"))
+            .collect();
+        let mut row = pending_grab_for(Some(series_id), "halfpack");
+        row.file_list_json = serde_json::to_string(
+            &names
+                .iter()
+                .map(|name| serde_json::json!({ "name": name, "size": 1 }))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let grab_id = commit_grab_and_expand(
+            &state,
+            &row,
+            selected_file_names(names.iter().map(String::as_str), &[0, 1, 3]),
+            "Naruto Shippuden 251-500 1080p AV1 BD+WEB Dual Audio",
+            true,
+        )
+        .await
+        .expect("a grab row");
+        let recorded: String =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
+                .bind(grab_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(recorded, "[251,252,254]");
+        let tagged: Vec<i32> = sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(tagged, vec![251, 252, 254]);
     }
 
     #[test]

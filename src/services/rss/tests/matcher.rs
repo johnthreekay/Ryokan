@@ -92,6 +92,66 @@ fn an_absolute_number_maps_through_the_series_offset() {
     assert_eq!(found.resolution_mode, "absolute_mapped");
 }
 
+/// Naruto: Shippuden has 220 episodes before it and 500 of its own, so its
+/// releases' numbers past 220 are its own. A sequel released under the
+/// earlier entry's name is counted on.
+#[test]
+fn a_number_past_the_offset_the_series_has_is_its_own_under_its_own_name() {
+    let shippuden = vec![
+        SeriesMeta::from_series(&series(1, "NARUTO: Shippuuden", 500, 220))
+            .with_earlier_names(&["NARUTO".to_string()]),
+    ];
+    for (title, wanted) in [
+        (
+            "[HorribleSubs] Naruto Shippuuden - 311 [1080p].mkv",
+            311..=311,
+        ),
+        ("[Taka]_Naruto_Shippuuden_311-352_[720p][BATCH]", 311..=352),
+    ] {
+        let found = best_series_match(&item(title), &shippuden).expect(title);
+        assert_eq!(resolved(&found), wanted.collect::<Vec<i32>>(), "{title}");
+        assert_eq!(found.resolution_mode, "own_numbers", "{title}");
+    }
+    let hero = vec![
+        SeriesMeta::from_series(&series(1, "Boku no Hero Academia 2", 25, 13))
+            .with_franchise_names(&["Boku no Hero Academia".to_string()])
+            .with_earlier_names(&["Boku no Hero Academia".to_string()]),
+    ];
+    let title = "[Group] Boku no Hero Academia - 20 (1080p) [ABCD1234].mkv";
+    let found = best_series_match(&item(title), &hero).expect(title);
+    assert_eq!(resolved(&found), vec![7]);
+    assert_eq!(found.resolution_mode, "absolute_mapped");
+}
+
+/// A pack of a second part goes on from the first part's twelve, `Part.2`
+/// and all, and K-ON!! is its own show by its punctuation.
+#[test]
+fn a_pack_is_numbered_as_the_grab_and_the_import_read_it() {
+    let sequel = |title: &str, episodes: i32, offset: i32, earlier: &str| {
+        vec![
+            SeriesMeta::from_series(&series(1, title, episodes, offset))
+                .with_franchise_names(&[earlier.to_string()])
+                .with_earlier_names(&[earlier.to_string()]),
+        ]
+    };
+    let stone = sequel(
+        "JoJo's Bizarre Adventure: STONE OCEAN Part 2",
+        26,
+        12,
+        "JoJo's Bizarre Adventure: STONE OCEAN",
+    );
+    let title = "[DBD-Raws][JOJO的奇妙冒险 石之海/JoJo's Bizarre Adventure Stone Ocean/ジョジョの奇妙な冒険 ストーンオーシャン][Part.2/第2クール][13-24TV][1080P][BDRip][HEVC-10bit][FLAC][MKV]";
+    let found = best_series_match(&item(title), &stone).expect(title);
+    assert_eq!(resolved(&found), (1..=12).collect::<Vec<i32>>());
+    assert_eq!(found.resolution_mode, "absolute_mapped");
+
+    let k_on = sequel("K-ON!!", 26, 13, "K-ON!");
+    let title = "K-ON!!_Ep16-18_[1080p,BluRay,x264]_-_THORA";
+    let found = best_series_match(&item(title), &k_on).expect(title);
+    assert_eq!(resolved(&found), vec![16, 17, 18]);
+    assert_eq!(found.resolution_mode, "own_numbers");
+}
+
 #[test]
 fn a_bare_number_after_the_series_name_is_its_episode() {
     // EternalAnimes' dashless weekly.

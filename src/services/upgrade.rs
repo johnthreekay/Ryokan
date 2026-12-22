@@ -702,6 +702,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // The BD probe's answers, shared by this series' targets and
         // dropped when its loop ends.
         let memo = auto_search::SearchMemo::default();
+        let grab_series = GrabSeries::of(&state.db, row)
+            .await
+            .with_episode_count(detail.episodes);
 
         for target in targets {
             if let auto_search::SearchTarget::Episode(ep_num) = &target
@@ -774,6 +777,20 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             // the single-episode release ranked behind it.
             let mut picked = None;
             for result in ranked {
+                if let auto_search::SearchTarget::Episode(n) = &target
+                    && grab_series.names_other_episodes(&result.title, *n)
+                {
+                    logger::debug(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        &format!(
+                            "Upgrade: {title} {label} passed over a release numbered for other episodes"
+                        ),
+                        &result.title,
+                    )
+                    .await;
+                    continue;
+                }
                 let release_key = if result.info_hash.is_empty() {
                     result.title.to_lowercase()
                 } else {
@@ -876,12 +893,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     .await;
                     continue;
                 };
-                let ep_nums = grab_episode_list(
-                    &result.title,
-                    &GrabSeries::from_row(row).with_episode_count(detail.episodes),
-                    grab_for,
-                    result.is_batch,
-                );
+                let ep_nums =
+                    grab_episode_list(&result.title, &grab_series, grab_for, result.is_batch);
                 // Its client could not be reached this pass: counted as
                 // tried, like an add that failed, so the series' other
                 // targets do not search for the same release again.

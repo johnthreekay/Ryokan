@@ -94,6 +94,132 @@ pub async fn seed_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
         .expect("fetch seeded series id")
 }
 
+/// A TV sequel for [`seed_sequel`], with the TV entry before it.
+pub struct Sequel {
+    pub anilist_id: i64,
+    pub romaji: &'static str,
+    pub english: &'static str,
+    pub episodes: i32,
+    pub prequel_id: i64,
+    pub prequel_romaji: &'static str,
+    pub prequel_english: &'static str,
+    pub prequel_episodes: i32,
+}
+
+/// More episodes of its own than the entry before it has: most of its
+/// numbers can be read both ways.
+pub const NARUTO_SHIPPUDEN: Sequel = Sequel {
+    anilist_id: 1735,
+    romaji: "NARUTO: Shippuuden",
+    english: "Naruto: Shippuden",
+    episodes: 500,
+    prequel_id: 20,
+    prequel_romaji: "NARUTO",
+    prequel_english: "Naruto",
+    prequel_episodes: 220,
+};
+
+/// Named apart from the entry before it by a part marker alone, and longer
+/// than it. Releases number the show through, so `13` to `24` are its first
+/// twelve episodes and fit its own count of 26 too.
+pub const STONE_OCEAN_2: Sequel = Sequel {
+    anilist_id: 146722,
+    romaji: "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+    english: "JoJo's Bizarre Adventure: STONE OCEAN Part 2",
+    episodes: 26,
+    prequel_id: 131942,
+    prequel_romaji: "JoJo no Kimyou na Bouken: Stone Ocean",
+    prequel_english: "JoJo's Bizarre Adventure: STONE OCEAN",
+    prequel_episodes: 12,
+};
+
+/// A finished TV entry's AniList detail, with its names and count.
+fn finished_detail(
+    id: i64,
+    romaji: &str,
+    english: &str,
+    episodes: i32,
+) -> crate::services::anilist::AnimeDetail {
+    crate::services::anilist::AnimeDetail {
+        is_adult: false,
+        id,
+        id_mal: None,
+        title_romaji: romaji.to_string(),
+        title_english: english.to_string(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: Some(episodes),
+        duration: Some(23),
+        season: String::new(),
+        season_year: Some(2007),
+        end_year: Some(2017),
+        description: String::new(),
+        genres: Vec::new(),
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: Vec::new(),
+        streaming_episodes: Vec::new(),
+        relations: Vec::new(),
+    }
+}
+
+/// Seed `sequel` as the metadata sync leaves it: its detail cached, the
+/// offset from the PREQUEL walk and the prequel in the provider caches.
+/// Returns its id.
+pub async fn seed_sequel(db: &SqlitePool, sequel: &Sequel) -> i64 {
+    let id = seed_series(db, sequel.anilist_id, sequel.english).await;
+    sqlx::query(
+        "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', episodes = ?, \
+         cumulative_prior_episodes = ?, cumulative_offset_source = 'walk' WHERE id = ?",
+    )
+    .bind(sequel.romaji)
+    .bind(sequel.english)
+    .bind(sequel.episodes)
+    .bind(sequel.prequel_episodes)
+    .bind(id)
+    .execute(db)
+    .await
+    .expect("seed the sequel's row");
+    sqlx::query(
+        "INSERT INTO provider_relations_cache \
+         (provider_id, related_provider_id, episodes, format, relation_type, media_type) \
+         VALUES (?, ?, ?, 'TV', 'PREQUEL', 'ANIME')",
+    )
+    .bind(sequel.anilist_id)
+    .bind(sequel.prequel_id)
+    .bind(sequel.prequel_episodes)
+    .execute(db)
+    .await
+    .expect("seed the prequel relation");
+    let prequel = finished_detail(
+        sequel.prequel_id,
+        sequel.prequel_romaji,
+        sequel.prequel_english,
+        sequel.prequel_episodes,
+    );
+    crate::models::metadata_cache::upsert_provider(db, sequel.prequel_id, None, &prequel)
+        .await
+        .expect("cache the prequel's detail");
+    let detail = finished_detail(
+        sequel.anilist_id,
+        sequel.romaji,
+        sequel.english,
+        sequel.episodes,
+    );
+    crate::models::metadata_cache::upsert(db, id, sequel.anilist_id, None, &detail)
+        .await
+        .expect("cache the sequel's detail");
+    id
+}
+
 /// Seed one `pending` `grabbed_torrents` row and return its id. An empty
 /// `episode_numbers` means `[1]`. Other states are an `UPDATE` after.
 pub async fn seed_grabbed_torrent(

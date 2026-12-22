@@ -2044,6 +2044,13 @@ async fn import_torrent(
         return Ok(ImportOutcome::NotReady);
     }
 
+    // How the grab's series reads this download, judged by the client's
+    // whole list: a file left out of the download still shows which
+    // numbering the pack uses.
+    let pack_numbering = crate::services::grab_commit::GrabSeries::load(&state.db, grab.series_id)
+        .await
+        .numbering_of(&grab.torrent_name, files.iter().map(|f| f.name.as_str()));
+
     // Auto-expand's per-file routes; empty means every file targets
     // `grab.series_id`.
     let mut routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
@@ -2105,6 +2112,7 @@ async fn import_torrent(
                     grab.id,
                     &grab.torrent_name,
                     &ctx,
+                    pack_numbering,
                 )
                 .await;
                 // Reload whatever it returned: routes are written even
@@ -2222,7 +2230,11 @@ async fn import_torrent(
                                 .flatten(),
                         },
                     );
-                    let value = row.numbering();
+                    let value = if target_series_id == grab.series_id {
+                        pack_numbering
+                    } else {
+                        row.numbering()
+                    };
                     numbering_by_series.insert(target_series_id, value);
                     value
                 };

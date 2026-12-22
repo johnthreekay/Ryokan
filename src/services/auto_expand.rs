@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, series};
 use crate::services::anilist::AnimeDetail;
+use crate::services::grab_commit::GrabSeries;
 use crate::services::numbering::{Numbering, Reading};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
@@ -51,11 +52,42 @@ pub async fn expand_from_files(
         torrent_title,
         grab_ctx,
         When::Grabbed,
+        None,
     )
     .await
 }
 
-/// [`expand_from_files`] for the import's retry. `parent_episode_numbers` is
+/// [`expand_from_files`] for a pack some of whose files are left out
+/// (empty names). `parent_numbering` is how the parent reads the whole
+/// pack (`GrabSeries::numbering_of`), which the files kept cannot say.
+#[allow(clippy::too_many_arguments)]
+pub async fn expand_from_picked_files(
+    db: &SqlitePool,
+    filenames: &[String],
+    parent_detail: &AnimeDetail,
+    parent_series_id: i64,
+    parent_episode_numbers: &[i32],
+    grab_id: i64,
+    torrent_title: &str,
+    grab_ctx: &AutoExpandGrabContext,
+    parent_numbering: Numbering,
+) -> usize {
+    expand(
+        db,
+        filenames,
+        parent_detail,
+        parent_series_id,
+        parent_episode_numbers,
+        grab_id,
+        torrent_title,
+        grab_ctx,
+        When::Grabbed,
+        Some(parent_numbering),
+    )
+    .await
+}
+
+/// [`expand_from_picked_files`] for the import's retry. `parent_episode_numbers` is
 /// the grab's own list, never the series' whole range: that is written back as
 /// the grab's coverage, and an upgrade of any covered episode removes the pack
 /// from the client.
@@ -73,6 +105,7 @@ pub async fn expand_from_files_at_import(
     grab_id: i64,
     torrent_title: &str,
     grab_ctx: &AutoExpandGrabContext,
+    parent_numbering: Numbering,
 ) -> usize {
     expand(
         db,
@@ -84,6 +117,7 @@ pub async fn expand_from_files_at_import(
         torrent_title,
         grab_ctx,
         When::Importing,
+        Some(parent_numbering),
     )
     .await
 }
@@ -141,6 +175,7 @@ async fn expand(
     torrent_title: &str,
     grab_ctx: &AutoExpandGrabContext,
     when: When,
+    parent_numbering: Option<Numbering>,
 ) -> usize {
     // Judge the file list before anything is written. A misgrab must not
     // add siblings, write routes or widen the grab's coverage: the
@@ -291,14 +326,19 @@ async fn expand(
     // absolute-numbered file lands in its relative slot. The anchors are the
     // import's own (`series_anchors`), so both read a file alike.
     let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
-    let parent_numbering = parent_row
-        .as_ref()
-        .map(series::Series::numbering)
-        .unwrap_or_default();
-    let parent_anchors = match &parent_row {
-        Some(row) => crate::services::grab_commit::series_anchors(row),
-        None => SeriesAnchors::new(&auto_search::collect_aliases(parent_detail))
-            .with_specials_as_episodes(!media::is_tv_format(&parent_detail.format)),
+    let (parent_numbering, parent_anchors) = match &parent_row {
+        Some(row) => {
+            let parent = GrabSeries::of(db, row).await;
+            let numbering = parent_numbering.unwrap_or_else(|| {
+                parent.numbering_of(torrent_title, filenames.iter().map(String::as_str))
+            });
+            (numbering, parent.anchors().clone())
+        }
+        None => (
+            Numbering::default(),
+            SeriesAnchors::new(&auto_search::collect_aliases(parent_detail))
+                .with_specials_as_episodes(!media::is_tv_format(&parent_detail.format)),
+        ),
     };
     // A one-film part's own film (`S09E02` or `02` of three films numbered
     // 1 to 3, grabbed for Part 2) stays with the parent as its episode 1:
@@ -944,6 +984,7 @@ mod tests {
                 release_group: String::new(),
                 size_bytes: 0,
             },
+            Numbering::either(12).with_tag_season(Some(1)),
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -1007,6 +1048,7 @@ mod tests {
                 release_group: String::new(),
                 size_bytes: 0,
             },
+            Numbering::either(12),
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -1096,6 +1138,7 @@ mod tests {
             grab_id,
             title,
             &unknown_ctx(),
+            Numbering::either(1),
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -1574,6 +1617,7 @@ mod tests {
             grab_id,
             title,
             &ctx,
+            Numbering::relative(),
         )
         .await;
 

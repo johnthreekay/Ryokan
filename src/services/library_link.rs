@@ -309,7 +309,7 @@ pub async fn resolve_or_add_series_for_grab(
         }
         let eps = grab_episode_list(
             title,
-            &GrabSeries::from_row(&existing),
+            &GrabSeries::of(&state.db, &existing).await,
             GrabFor::Whole,
             is_batch,
         );
@@ -335,7 +335,7 @@ pub async fn resolve_or_add_series_for_grab(
                 }
                 let eps = grab_episode_list(
                     title,
-                    &GrabSeries::from_row(&existing),
+                    &GrabSeries::of(&state.db, &existing).await,
                     GrabFor::Whole,
                     is_batch,
                 );
@@ -461,7 +461,9 @@ pub async fn resolve_or_add_series_for_grab(
 
     let eps = grab_episode_list(
         title,
-        &GrabSeries::from_row(&series_row).with_episode_count(detail.episodes),
+        &GrabSeries::of(&state.db, &series_row)
+            .await
+            .with_episode_count(detail.episodes),
         GrabFor::Whole,
         is_batch,
     );

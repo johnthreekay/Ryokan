@@ -763,19 +763,21 @@ pub async fn grab_preview_status(
             .flatten(),
         None => None,
     };
-    let numbering = series_row
-        .as_ref()
-        .map(crate::models::series::Series::numbering)
-        .unwrap_or_default();
-    let anchors = series_row
-        .as_ref()
-        .map(crate::services::grab_commit::series_anchors)
-        .unwrap_or_default();
+    let series = match &series_row {
+        Some(series_row) => {
+            crate::services::grab_commit::GrabSeries::of(&state.db, series_row).await
+        }
+        None => Default::default(),
+    };
+    let release_title = extract_release_title(&row.release_metadata_json).unwrap_or_default();
     // One or two parses per file; a BD pack has hundreds.
     let file_list = tokio::task::spawn_blocking(move || {
+        let numbering =
+            series.numbering_of(&release_title, file_list.iter().map(|f| f.name.as_str()));
+        let anchors = series.anchors();
         for f in &mut file_list {
-            f.episodes = file_episodes_for(&f.name, numbering, &anchors);
-            f.extra = file_extra_tags(&f.name, &anchors)
+            f.episodes = file_episodes_for(&f.name, numbering, anchors);
+            f.extra = file_extra_tags(&f.name, anchors)
                 .into_iter()
                 .map(str::to_string)
                 .collect();
@@ -1245,7 +1247,9 @@ mod tests {
     use crate::services::download_client::{
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
     };
-    use crate::test_support::{build_test_app_state, in_memory_pool};
+    use crate::test_support::{
+        NARUTO_SHIPPUDEN, build_test_app_state, in_memory_pool, seed_sequel,
+    };
     use async_trait::async_trait;
 
     /// A `DownloadClient` that accepts every call.
@@ -1347,6 +1351,48 @@ mod tests {
         assert_eq!(status.status, "ready");
         assert_eq!(status.file_list.len(), 1);
         assert_eq!(status.file_list[0].name, "episode_1.mkv");
+    }
+
+    /// `251` of a sequel with 220 episodes before it and 500 of its own.
+    #[tokio::test]
+    async fn preview_labels_a_long_sequels_files_with_its_own_numbers() {
+        let db = in_memory_pool().await;
+        let series_id = seed_sequel(&db, &NARUTO_SHIPPUDEN).await;
+        pending_grabs::create(
+            &db,
+            "pid-1",
+            "abc",
+            "qbittorrent",
+            None,
+            Some(series_id),
+            "{\"title\":\"Naruto Shippuden 251-500 1080p AV1 BD+WEB Dual Audio\"}",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let files: Vec<PreviewFile> = (251..=500)
+            .map(|n| PreviewFile {
+                name: format!("Naruto Shippuden {n} [1080p BD AV1 Dual Audio].mkv"),
+                size: 8192,
+                episodes: Vec::new(),
+                extra: Vec::new(),
+            })
+            .collect();
+        pending_grabs::set_file_list(&db, "pid-1", &serde_json::to_string(&files).unwrap())
+            .await
+            .unwrap();
+
+        let state = build_test_app_state(db, None);
+        let status = grab_preview_status(State(state), Path("pid-1".to_string()))
+            .await
+            .unwrap();
+        let labels: Vec<Vec<i32>> = status
+            .file_list
+            .iter()
+            .map(|f| f.episodes.clone())
+            .collect();
+        assert_eq!(labels, (251..=500).map(|n| vec![n]).collect::<Vec<_>>());
     }
 
     #[tokio::test]

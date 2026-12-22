@@ -14,7 +14,10 @@ use crate::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
 use crate::services::post_processing;
-use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+use crate::test_support::{
+    NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, build_test_app_state, in_memory_pool, seed_sequel,
+    seed_series,
+};
 use async_trait::async_trait;
 
 use super::POST_PROC_TEST_SERIALIZER;
@@ -2765,6 +2768,333 @@ async fn run_once_batch_refusal_fails_only_the_refused_episodes_and_keeps_pins()
         history,
         vec![(1, "completed".to_string()), (3, "failed".to_string())]
     );
+}
+
+/// A pack picked by hand for a sequel that has episodes in the library
+/// already ([`import_a_picked_pack`]).
+struct PickedPack<'a> {
+    sequel: &'a Sequel,
+    /// The episodes in the library, from an imported grab of `held_title`.
+    held: &'a [i32],
+    held_title: &'a str,
+    title: &'a str,
+    /// Every file the client lists, and the ones ticked in the picker.
+    files: Vec<String>,
+    picked: Vec<usize>,
+}
+
+/// What [`import_a_picked_pack`] leaves.
+struct PickedPackResult {
+    /// Each library file by its episode tag, with what it holds: `the real
+    /// 31`, or the incoming file's own name.
+    library: Vec<(String, String)>,
+    /// The state and the episode list of the two grabs, the older first.
+    grabs: Vec<(String, String)>,
+    completed: Vec<i32>,
+    /// The offset of every route the pack's files got.
+    offsets: Vec<i32>,
+}
+
+/// Commits the picker's choice and runs the import over it.
+async fn import_a_picked_pack(pack: PickedPack<'_>) -> PickedPackResult {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // The commit's spawned auto-expand asks a dead address.
+    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+
+    let media_root = tempfile::TempDir::new().expect("media_root tempdir");
+    let source_dir = tempfile::TempDir::new().expect("source tempdir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let db = in_memory_pool().await;
+    sqlx::query(
+        "INSERT INTO config (id, post_processing_enabled, media_root, post_processing_mode) \
+         VALUES (1, 1, ?, 'hardlink')",
+    )
+    .bind(media_root.path().to_string_lossy().to_string())
+    .execute(&db)
+    .await
+    .expect("seed config row");
+    let series_id = seed_sequel(&db, pack.sequel).await;
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "default",
+            kind: "qbittorrent",
+            url: "http://q",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // The older grab, imported.
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let season_dir = media_root.path().join(folder).join("Season 01");
+    std::fs::create_dir_all(&season_dir).expect("season dir");
+    let held_grab =
+        grabbed_torrents::record_grab(&db, "heldgrab", pack.held_title, series_id, pack.held, true)
+            .await
+            .unwrap()
+            .unwrap();
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'imported', download_client_id = 1 WHERE id = ?",
+    )
+    .bind(held_grab)
+    .execute(&db)
+    .await
+    .unwrap();
+    let class = crate::services::source::classify_release_sync(pack.held_title, None);
+    for ep in pack.held {
+        std::fs::write(
+            season_dir.join(format!("S01E{ep:02}.mkv")),
+            format!("the real {ep}"),
+        )
+        .expect("write existing");
+        crate::models::episode_tags::record_grab(
+            &db,
+            series_id,
+            *ep,
+            &class,
+            pack.held_title,
+            "",
+            11,
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    crate::models::episode_tags::mark_completed(&db, series_id, pack.held)
+        .await
+        .unwrap();
+
+    // The pack, downloaded as far as it was ticked.
+    let base_name = |name: &str| name.rsplit('/').next().unwrap().to_string();
+    let files: Vec<DownloadFile> = pack
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, name)| DownloadFile {
+            name: name.clone(),
+            size: 8,
+            progress: if pack.picked.contains(&index) {
+                1.0
+            } else {
+                0.0
+            },
+            wanted: pack.picked.contains(&index),
+        })
+        .collect();
+    for index in &pack.picked {
+        let path = source_dir.path().join(&files[*index].name);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("pack folder");
+        std::fs::write(path, base_name(&files[*index].name)).expect("write incoming");
+    }
+    let listed: Vec<serde_json::Value> = files
+        .iter()
+        .map(|f| serde_json::json!({ "name": f.name, "size": f.size }))
+        .collect();
+    let pending = crate::models::pending_grabs::PendingGrab {
+        preview_id: "pv-1".to_string(),
+        wanted_indices_json: String::new(),
+        info_hash: "pickedpack".to_string(),
+        client_kind: "qbittorrent".to_string(),
+        indexer_id: None,
+        series_id: Some(series_id),
+        created_at: 0,
+        heartbeat_at: 0,
+        file_list_json: serde_json::to_string(&listed).unwrap(),
+        release_metadata_json: String::new(),
+        error_message: String::new(),
+        we_added_torrent: true,
+        download_client_id: Some(1),
+    };
+    let state = build_test_app_state(db.clone(), None);
+    let names = crate::services::grab_commit::selected_file_names(
+        files.iter().map(|f| f.name.as_str()),
+        &pack.picked,
+    );
+    let picked_grab = crate::services::grab_commit::commit_grab_and_expand(
+        &state, &pending, names, pack.title, true,
+    )
+    .await
+    .expect("a grab row");
+    let torrent = DownloadItem {
+        hash: "pickedpack".into(),
+        name: pack.title.into(),
+        size: 100,
+        progress: 1.0,
+        dlspeed: 0,
+        state: "seeding".into(),
+        category: "anime".into(),
+        eta: 0,
+        save_path: source_path.clone(),
+        content_path: source_path,
+        state_kind: DownloadItemState::Seeding,
+        seeding_done: false,
+    };
+    let client = Arc::new(ImportingClient { torrent, files });
+    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+
+    post_processing::run_once(&state).await;
+
+    let mut library: Vec<(String, String)> = std::fs::read_dir(&season_dir)
+        .expect("read season dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "mkv"))
+        .map(|p| {
+            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let tag = name[name.find("S01E").expect("an episode tag")..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .to_string();
+            (tag, std::fs::read_to_string(&p).unwrap())
+        })
+        .collect();
+    library.sort();
+    PickedPackResult {
+        library,
+        grabs: sqlx::query_as("SELECT state, episode_numbers FROM grabbed_torrents ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap(),
+        completed: sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE series_id = ? AND state = 'completed' ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(&db)
+        .await
+        .unwrap(),
+        offsets: grabbed_torrents::get_series_routes(&db, picked_grab)
+            .await
+            .unwrap()
+            .iter()
+            .map(|route| route.episode_offset)
+            .collect(),
+    }
+}
+
+/// Naruto: Shippuden, 220 episodes after its prequel and 500 long. The
+/// library holds 31 and 32 from the pack's first half, and three files of
+/// the second half are picked: `251`, `252` and `254` are those episodes,
+/// not 31, 32 and 34, whose files and grab stay as they were.
+#[tokio::test]
+async fn run_once_files_a_long_sequels_own_numbers_past_the_offset() {
+    let incoming = |n: i32| format!("Naruto Shippuden {n} [1080p BD AV1 Dual Audio].mkv");
+    let landed = import_a_picked_pack(PickedPack {
+        sequel: &NARUTO_SHIPPUDEN,
+        held: &[31, 32],
+        held_title: "Naruto Shippuden 001-250 1080p AV1 BD+WEB Dual Audio",
+        title: "Naruto Shippuden 251-500 1080p AV1 BD+WEB Dual Audio",
+        files: (251..=500).map(incoming).collect(),
+        picked: vec![0, 1, 3],
+    })
+    .await;
+    assert_eq!(
+        landed.library,
+        vec![
+            ("S01E251".to_string(), incoming(251)),
+            ("S01E252".to_string(), incoming(252)),
+            ("S01E254".to_string(), incoming(254)),
+            ("S01E31".to_string(), "the real 31".to_string()),
+            ("S01E32".to_string(), "the real 32".to_string()),
+        ]
+    );
+    assert_eq!(
+        landed.grabs,
+        vec![
+            ("imported".to_string(), "[31,32]".to_string()),
+            ("imported".to_string(), "[251,252,254]".to_string()),
+        ]
+    );
+    assert_eq!(landed.completed, vec![31, 32, 251, 252, 254]);
+    assert!(
+        landed.offsets.iter().all(|offset| *offset == 0),
+        "{:?}",
+        landed.offsets
+    );
+}
+
+/// Stone Ocean Part 2, whose packs are called Part 2 and numbered on from
+/// the first part: `13` to `24` are its episodes 1 to 12, though it has an
+/// episode 24 of its own. The good 13 and 14 in the library stay.
+async fn stone_ocean_part_2_counts_on(title: &str, files: Vec<String>) {
+    let base_name = |name: &String| name.rsplit('/').next().unwrap().to_string();
+    let mut expected: Vec<(String, String)> = (1..=12)
+        .zip(&files)
+        .map(|(ep, name)| (format!("S01E{ep:02}"), base_name(name)))
+        .collect();
+    expected.push(("S01E13".to_string(), "the real 13".to_string()));
+    expected.push(("S01E14".to_string(), "the real 14".to_string()));
+    let landed = import_a_picked_pack(PickedPack {
+        sequel: &STONE_OCEAN_2,
+        held: &[13, 14],
+        held_title: "[Group] JoJo no Kimyou na Bouken - Stone Ocean Part 3 [720p][Batch]",
+        title,
+        picked: (0..files.len()).collect(),
+        files,
+    })
+    .await;
+    assert_eq!(landed.library, expected, "{title}");
+    assert_eq!(
+        landed.grabs,
+        vec![
+            ("imported".to_string(), "[13,14]".to_string()),
+            (
+                "imported".to_string(),
+                "[1,2,3,4,5,6,7,8,9,10,11,12]".to_string()
+            ),
+        ],
+        "{title}"
+    );
+    assert_eq!(landed.completed, (1..=14).collect::<Vec<i32>>(), "{title}");
+}
+
+#[tokio::test]
+async fn run_once_counts_a_second_part_on_from_the_first() {
+    let folder = "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 2) \
+                  [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub]";
+    stone_ocean_part_2_counts_on(
+        &format!("{folder} [Batch]"),
+        (13..=24)
+            .map(|n| format!("{folder}/JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n}.mkv"))
+            .collect(),
+    )
+    .await;
+}
+
+/// The part in a bracket of its own, and extras numbered `12` to `14`.
+#[tokio::test]
+async fn run_once_counts_a_bracketed_second_part_on_past_its_extras() {
+    let folder = "[DBD-Raws][JOJO的奇妙冒险 石之海][Part.2][13-24TV][1080P][BDRip]\
+                  [HEVC-10bit][FLAC][MKV]";
+    let file = |sub: &str, what: &str| {
+        format!(
+            "{folder}/{sub}[DBD-Raws][JOJO的奇妙冒险 石之海]{what}[1080P][BDRip]\
+             [HEVC-10bit][FLAC].mkv"
+        )
+    };
+    let mut files: Vec<String> = (13..=24).map(|n| file("", &format!("[{n}]"))).collect();
+    files.extend((12..=14).map(|n| file("PV/", &format!("[PV][{n}]"))));
+    files.push(file("NCOP/", "[NCOP3]"));
+    files.push(file("menu/", "[menu][B2][D1]"));
+    stone_ocean_part_2_counts_on(
+        "[DBD-Raws][JOJO的奇妙冒险 石之海/JoJo's Bizarre Adventure Stone Ocean/\
+         ジョジョの奇妙な冒険 ストーンオーシャン][Part.2/第2クール][13-24TV][1080P][BDRip]\
+         [HEVC-10bit][FLAC][MKV]",
+        files,
+    )
+    .await;
 }
 
 #[tokio::test]

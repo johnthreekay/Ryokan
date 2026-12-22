@@ -10,6 +10,7 @@ use crate::{
     AppState,
     models::log::LogCategory,
     models::{config, episode_tags, mal_entry_titles, monitoring, rss, series},
+    services::grab_commit::GrabSeries,
     services::group_filter::GroupFilter,
     services::scoring::{self, DubMarker},
     services::source::{self, ClassificationResult, Resolution, Source},
@@ -285,6 +286,10 @@ struct SeriesMeta {
     /// `series_metas`). They name the series only for a number past its
     /// offset (`named_by_franchise`).
     franchise_names: HashSet<String>,
+    /// The row as every grab reads it, with the names of the entries
+    /// before it: whether a number past the offset is the series' own
+    /// (`GrabSeries::numbers_are_own`).
+    grab_series: GrabSeries,
     /// Every word of the names above and of the alias forms: what a
     /// release's show name may hold without naming more than the series
     /// (`names_more`).
@@ -486,6 +491,7 @@ impl SeriesMeta {
             own_season_words: named_season.iter().map(i32::to_string).collect(),
             aliases,
             anchors,
+            grab_series: GrabSeries::from_row(series),
             entry_names: Vec::new(),
             franchise_words: HashSet::new(),
             franchise_glued: HashSet::new(),
@@ -575,6 +581,12 @@ impl SeriesMeta {
                 self.franchise_names.insert(collapsed);
             }
         }
+        self
+    }
+
+    /// The names of the entries before the row, for `grab_series`.
+    fn with_earlier_names(mut self, names: &[String]) -> Self {
+        self.grab_series = self.grab_series.with_earlier_names(names);
         self
     }
 
@@ -936,11 +948,13 @@ async fn named_metas(
         } else {
             &[]
         };
+        // Empty, and no query, for a row with no franchise offset.
+        let earlier = auto_search::franchise_aliases_for_row(db, row).await;
         metas.push(
             SeriesMeta::from_series_with(row, extra)
                 .with_detail(details.get(&row.id))
-                // Empty, and no query, for a row with no franchise offset.
-                .with_franchise_names(&auto_search::franchise_aliases_for_row(db, row).await),
+                .with_franchise_names(&earlier)
+                .with_earlier_names(&earlier),
         );
     }
     metas
@@ -4043,8 +4057,9 @@ const CLAIMED_BY_ANOTHER: &str = "claimed_by_another";
 
 /// The series-relative episodes `reading` (the title's episodes for
 /// this series) holds. A season-bound claim (`S02E05`) is relative. An
-/// unbound number past the series' absolute offset is absolute: the
-/// offset is `cumulative_prior_episodes` when the PREQUEL walk or a
+/// unbound number past the series' absolute offset is absolute, unless
+/// the release counts in the series' own (`GrabSeries::numbers_are_own`):
+/// the offset is `cumulative_prior_episodes` when the PREQUEL walk or a
 /// curated rule set it, else the episodes of the tracked seasons before
 /// this one. A series named by its season (`2nd Season`) takes no
 /// unbound number at or below that offset: `Show - 05` is the first
@@ -4115,7 +4130,13 @@ fn resolve_episode_numbers(
         if parsed.season_bound {
             return (reading.clone(), "explicit_season");
         }
-        if parsed.season_hint.is_some() {
+        // `[Part.2][13-24TV]` counts on from the first part, as the grab's
+        // list and the import read it.
+        if parsed.season_hint.is_some()
+            && !meta
+                .grab_series
+                .is_a_part_counted_on(&parsed.title, reading)
+        {
             return if fits(reading) {
                 (reading.clone(), "season_hint_relative")
             } else {
@@ -4136,6 +4157,15 @@ fn resolve_episode_numbers(
         (family_offset_for(meta, family), false)
     };
     if offset > 0 && first > offset {
+        // Past the offset and still the series' own, as the grab's list and
+        // the import read it: `Naruto Shippuuden (427-500)`.
+        if !tag_counts_on
+            && meta
+                .grab_series
+                .numbers_are_own(&parsed.title, reading.iter().copied())
+        {
+            return (reading.clone(), "own_numbers");
+        }
         let mapped: HashSet<i32> = reading.iter().map(|n| n - offset).collect();
         return if fits(&mapped) {
             (mapped, "absolute_mapped")
