@@ -422,11 +422,6 @@ struct LeftToTry {
     refusals: usize,
 }
 
-/// How many of one target's releases a client may refuse before the
-/// search goes on to the next target. Past a few it is the client, not
-/// the releases, and each add can take a while to be answered.
-const MAX_REFUSALS_PER_TARGET: usize = 3;
-
 /// `by_anilist` says `request_id` is an AniList id (`?by=anilist`, see
 /// [`AutoSearchQuery::by`]); otherwise it is read internal-first.
 ///
@@ -1339,7 +1334,7 @@ async fn run_auto_search_targets_with_upgrades(
                         }
                         refused_releases.insert(release_key, e.clone());
                         let reason = passed_over.unwrap_or(e);
-                        if refusals + 1 < MAX_REFUSALS_PER_TARGET {
+                        if refusals + 1 < crate::services::upgrade::MAX_REFUSALS_PER_TARGET {
                             let left = LeftToTry {
                                 ranked: ranked.collect(),
                                 fuzzy_only,

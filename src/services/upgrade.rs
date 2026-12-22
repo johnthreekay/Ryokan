@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -52,6 +52,11 @@ pub(crate) fn client_unreachable(err: &str) -> bool {
     ];
     SIGNS.iter().any(|sign| err.contains(sign))
 }
+
+/// How many of one target's releases a client may refuse before a search
+/// goes on to the next target. Past a few it is the client, not the
+/// releases, and each add can take a while to be answered.
+pub(crate) const MAX_REFUSALS_PER_TARGET: usize = 3;
 
 /// How long the check before searching waits for one client.
 const CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -812,12 +817,14 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
         // and re-grabbed once per remaining target, and
         // `episode_tags::record_grab` inserts a history row each time.
         let mut covered_by_batch: HashSet<i32> = HashSet::new();
-        // A release tried earlier in this pass is never tried again,
+        // A release sent earlier in this pass is never sent again,
         // whatever numbering its list was recorded in (an unmarked
-        // second-half pack reads as absolute and covers other targets),
-        // and whether or not its add succeeded: a failed one is found
-        // again by the next target and fails the same way.
+        // second-half pack reads as absolute and covers other targets).
+        // One whose client could not be reached counts as sent.
         let mut tried_this_pass: HashSet<String> = HashSet::new();
+        // The ones refused (`SearchResult::dedupe_key`), for a dead link
+        // say. Every target finds them again and passes them over.
+        let mut refused_this_pass: HashSet<String> = HashSet::new();
         // The answers this series' targets share, dropped when its loop
         // ends.
         let memo = (targets.len() > 1).then(auto_search::SearchMemo::default);
@@ -827,7 +834,13 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
 
         let mut later_part = auto_search::LaterPartPacks::default();
 
-        for target in targets {
+        // A target whose release was refused goes back to the front with
+        // the rest of what its search found and the refusals so far.
+        let mut queue: VecDeque<_> = targets
+            .into_iter()
+            .map(|target| (target, None::<(Vec<_>, usize)>))
+            .collect();
+        while let Some((target, left)) = queue.pop_front() {
             if let auto_search::SearchTarget::Episode(ep_num) = &target
                 && covered_by_batch.contains(ep_num)
             {
@@ -837,7 +850,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             // A throttled Nyaa refuses every search until its cooldown
             // ends, and with no indexer to search instead the rest of
             // the pass would find nothing.
-            if cfg.nyaa_enabled
+            if left.is_none()
+                && cfg.nyaa_enabled
                 && indexer_ids.is_empty()
                 && let Some(why) = crate::services::nyaa::cooling_down()
             {
@@ -861,20 +875,26 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 auto_search::SearchTarget::Single => auto_search::SearchTarget::Single,
             };
             let label = auto_search::target_label(&search_target);
-            // batch_episode_match=true so BD season packs can match episode targets.
-            let (ranked, _) = auto_search::find_ranked_for_target_with_diag(
-                &state.db,
-                &detail,
-                &cfg,
-                &search_target,
-                true,
-                true,
-                &cfs,
-                &state.indexers,
-                memo.as_ref(),
-                crate::services::nyaa::Asked::Automatically,
-            )
-            .await;
+            let (ranked, refusals) = match left {
+                Some(left) => left,
+                None => {
+                    // batch_episode_match=true so BD season packs can match episode targets.
+                    let (ranked, _) = auto_search::find_ranked_for_target_with_diag(
+                        &state.db,
+                        &detail,
+                        &cfg,
+                        &search_target,
+                        true,
+                        true,
+                        &cfs,
+                        &state.indexers,
+                        memo.as_ref(),
+                        crate::services::nyaa::Asked::Automatically,
+                    )
+                    .await;
+                    (ranked, 0)
+                }
+            };
 
             // Record for post-processing and quality tags, series-relative.
             let grab_for = match &search_target {
@@ -901,10 +921,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             // them, one that covers an episode it may not replace or that is
             // downloading, or one that is no upgrade for a reason of its own
             // (`UpgradeRejection::tries_the_next`) gives way to the next, so
-            // it does not hide the release ranked behind it.
-            // The other checks end the target.
+            // it does not hide the release ranked behind it. So does one
+            // already refused. The other checks end the target.
             let mut picked = None;
-            for result in ranked {
+            let mut ranked = ranked.into_iter();
+            for result in ranked.by_ref() {
                 if let auto_search::SearchTarget::Episode(n) = &target
                     && grab_series.names_other_episodes(&result.title, *n)
                 {
@@ -924,6 +945,9 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 } else {
                     result.info_hash.to_lowercase()
                 };
+                if refused_this_pass.contains(&result.dedupe_key()) {
+                    continue;
+                }
                 if tried_this_pass.contains(&release_key) {
                     break;
                 }
@@ -1045,8 +1069,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 let ep_nums =
                     grab_episode_list(&result.title, &grab_series, grab_for, result.is_batch);
                 // Its client could not be reached this pass: counted as
-                // tried, like an add that failed, so the series' other
-                // targets do not search for the same release again.
+                // sent, so the series' other targets do not search for the
+                // same release again.
                 if unreachable_clients.contains(&dispatch_client_id) {
                     tried_this_pass.insert(release_key);
                     if result.is_batch {
@@ -1178,11 +1202,6 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 )
                 .await;
             }
-            tried_this_pass.insert(release_key);
-            if result.is_batch {
-                // Both sides are series-relative.
-                covered_by_batch.extend(&ep_nums);
-            }
 
             // The row first, then the client (`AheadGrab`).
             let ahead = crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
@@ -1213,7 +1232,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 } else {
                     narrow_by
                 };
-            match grab_narrowing::add(
+            let added = grab_narrowing::add(
                 &state.db,
                 &*client,
                 &ahead,
@@ -1222,8 +1241,20 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 &result.title,
                 narrow_by.as_ref(),
             )
-            .await
-            {
+            .await;
+            // A refusal is this release's alone: the episodes of a refused
+            // pack still have their own.
+            let refused = added.as_ref().is_err_and(|err| !client_unreachable(err));
+            if refused {
+                refused_this_pass.insert(result.dedupe_key());
+            } else {
+                tried_this_pass.insert(release_key);
+                if result.is_batch {
+                    // Both sides are series-relative.
+                    covered_by_batch.extend(&ep_nums);
+                }
+            }
+            match added {
                 Ok(added) => {
                     let canonical_id = added.hash.clone();
                     let grab_id = ahead
@@ -1344,7 +1375,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         &err,
                     )
                     .await;
-                    if client_unreachable(&err) {
+                    if refused {
+                        if refusals + 1 < MAX_REFUSALS_PER_TARGET {
+                            queue.push_front((target, Some((ranked.collect(), refusals + 1))));
+                        }
+                    } else {
                         unreachable_clients.insert(dispatch_client_id);
                         if routes.is_subset(&unreachable_clients) {
                             stopped = Some((
@@ -1823,10 +1858,31 @@ mod tests {
 
     /// A client whose every add fails with `error`, counting the adds.
     /// Its test answers `error` too, unless `answers_test`.
+    #[derive(Default)]
     struct FailingClient {
         error: &'static str,
         answers_test: bool,
         adds: std::sync::atomic::AtomicUsize,
+        /// The releases (by hash) whose add fails with an error of their
+        /// own. An empty one is taken.
+        of_their_own: std::sync::Mutex<HashMap<String, &'static str>>,
+        /// The hashes it was sent, in order.
+        sent: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FailingClient {
+        fn answers(&self, view_id: u64, error: &'static str) {
+            let mut own = self.of_their_own.lock().unwrap();
+            own.insert(format!("{view_id:040x}"), error);
+        }
+
+        /// The view ids of the releases it was sent, in order.
+        fn sent(&self) -> Vec<u64> {
+            let sent = self.sent.lock().unwrap();
+            sent.iter()
+                .map(|hash| u64::from_str_radix(hash, 16).unwrap())
+                .collect()
+        }
     }
 
     #[async_trait]
@@ -1837,8 +1893,14 @@ mod tests {
             }
             Err(self.error.into())
         }
-        async fn add_torrent(&self, _u: &str, _h: &str) -> Result<AddOutcome, String> {
+        async fn add_torrent(&self, _u: &str, hash: &str) -> Result<AddOutcome, String> {
             self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.sent.lock().unwrap().push(hash.to_string());
+            match self.of_their_own.lock().unwrap().get(hash) {
+                Some(&"") => return Ok(AddOutcome::Added),
+                Some(&error) => return Err(error.into()),
+                None => {}
+            }
             if self.error.is_empty() {
                 return Ok(AddOutcome::AlreadyPresent);
             }
@@ -2009,7 +2071,7 @@ mod tests {
         let client = Arc::new(FailingClient {
             error,
             answers_test,
-            adds: std::sync::atomic::AtomicUsize::new(0),
+            ..Default::default()
         });
         let mut clients: HashMap<i64, Arc<dyn DownloadClient>> = HashMap::new();
         clients.insert(1, client.clone());
@@ -2272,22 +2334,188 @@ mod tests {
         assert_eq!(adds, 1, "its own upgrade is still taken");
     }
 
+    /// What an add says of a link whose host has no address.
+    const DEAD_LINK: &str = "No torrent from the release's link: no connection to its server, and qBittorrent did \
+         not get it from the link within 35 seconds";
+
+    /// `rows` as all that Nyaa lists, ahead of what the fixture mounted.
+    async fn list_on_nyaa(fixture: &Fixture, rows: &str) {
+        use wiremock::matchers::{method, path, query_param};
+
+        wiremock::Mock::given(method("GET"))
+            .and(path("/"))
+            .and(query_param("page", "rss"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(format!(
+                r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel><title>Nyaa</title>{rows}</channel></rss>"#
+            )))
+            .with_priority(1)
+            .mount(&fixture.server)
+            .await;
+    }
+
+    /// A pass over episode 4 of Nia Liston, on disk at 480p, with `rows`
+    /// (title and view id) on Nyaa and `answers` from the client. What it
+    /// was sent, and the pass.
+    async fn upgrade_nia_liston(
+        rows: &[(&str, u64)],
+        answers: &[(u64, &'static str)],
+    ) -> (Vec<u64>, UpgradeSummary, Fixture) {
+        let fixture = failing_client_fixture(&[], DEAD_LINK, true).await;
+        let posted = "Sat, 24 Oct 2026 03:00:00 -0000";
+        let rows: String = rows
+            .iter()
+            .map(|(title, id)| episode_row(title, *id, posted))
+            .collect();
+        list_on_nyaa(&fixture, &rows).await;
+        for (id, answer) in answers {
+            fixture.client.answers(*id, answer);
+        }
+        let title = "Kyouran Reijou Nia Liston";
+        let series_id = seed_series(&fixture.db, 206949, title).await;
+        let folder = fixture._media_root.path().join(title);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join(format!("{title} - S01E04 [WEB 480p].mkv")),
+            b"x",
+        )
+        .unwrap();
+        let mut detail = finished_detail(206949, title, "TV", 25);
+        detail.season_year = Some(2026);
+        detail.end_year = Some(2026);
+        crate::models::metadata_cache::upsert(&fixture.db, series_id, 206949, None, &detail)
+            .await
+            .unwrap();
+        let (summary, _) = fixture.run().await;
+        (fixture.client.sent(), summary, fixture)
+    }
+
+    const ASW_1080: (&str, u64) = (
+        "[ASW] Kyouran Reijou Nia Liston - 04 [1080p HEVC x265 10Bit][AAC]",
+        7401,
+    );
+    const ERAI_1080: (&str, u64) = (
+        "[Erai-raws] Kyouran Reijou Nia Liston - 04 [1080p HIDIVE WEB-DL AVC AAC][0B9DBAC2]",
+        7402,
+    );
+    const ERAI_720: (&str, u64) = (
+        "[Erai-raws] Kyouran Reijou Nia Liston - 04 [720p HIDIVE WEB-DL AVC AAC][9DA65A04]",
+        7403,
+    );
+    const ERAI_480: (&str, u64) = (
+        "[Erai-raws] Kyouran Reijou Nia Liston - 04 [480p HIDIVE WEB-DL AVC AAC][E7D0CB28]",
+        7404,
+    );
+
     #[tokio::test]
-    async fn a_pack_whose_add_failed_still_covers_its_episodes() {
-        // The client answered and refused the pack. A failed add counts as
-        // tried, so episodes 2 and 3 don't search and fail again.
+    async fn a_dead_link_gives_way_to_the_next_upgrade() {
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
-        let (summary, client, queries, _db) = run_against_failing_client(
+        // Which of two 1080p releases ranks first is the scoring's to say.
+        let both = [ASW_1080, ERAI_1080, ERAI_480];
+        let (first, _, _) = upgrade_nia_liston(&both, &[(7401, ""), (7402, "")]).await;
+        let [first] = first[..] else {
+            panic!("one release is sent when it is taken: {first:?}");
+        };
+        let next = 7401 + 7402 - first;
+
+        let (sent, summary, fixture) = upgrade_nia_liston(&both, &[(next, "")]).await;
+        assert_eq!(sent, [first, next], "{}", summary.detail);
+        assert_eq!(summary.upgrades_grabbed, 1, "{}", summary.detail);
+        assert_eq!(summary.episodes_checked, 1, "{}", summary.detail);
+        assert_eq!(summary.status, "ok", "{}", summary.detail);
+        // The one it took is the only grab on record.
+        let grabs: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT hash, episode_numbers, state FROM grabbed_torrents")
+                .fetch_all(&fixture.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            grabs,
+            [(format!("{next:040x}"), "[4]".into(), "pending".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_dead_link_only_an_upgrade_is_taken() {
+        // Behind the one 1080p release are only those the file on disk
+        // is as good as.
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let (sent, summary, _fixture) =
+            upgrade_nia_liston(&[ASW_1080, ERAI_480], &[(7404, "")]).await;
+        assert_eq!(sent, [7401], "{}", summary.detail);
+        assert_eq!(summary.upgrades_grabbed, 0, "{}", summary.detail);
+    }
+
+    #[tokio::test]
+    async fn a_client_lost_after_a_dead_link_ends_the_pass() {
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let lost = "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)";
+        let (sent, summary, _fixture) =
+            upgrade_nia_liston(&[ASW_1080, ERAI_720, ERAI_480], &[(7403, lost), (7404, "")]).await;
+        assert_eq!(sent, [7401, 7403], "{}", summary.detail);
+        assert_eq!(summary.status, "warn", "{}", summary.detail);
+        assert!(
+            summary
+                .detail
+                .starts_with("Upgrade search stopped: the download client could not be reached."),
+            "{}",
+            summary.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn one_target_asks_for_three_refused_releases_at_most() {
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let titles: Vec<String> = (1..=5)
+            .map(|n| format!("[Group{n}] Kyouran Reijou Nia Liston - 04 [1080p WEB-DL]"))
+            .collect();
+        let rows: Vec<(&str, u64)> = titles.iter().map(String::as_str).zip(7411..).collect();
+        let (mut sent, summary, _fixture) = upgrade_nia_liston(&rows, &[]).await;
+        assert_eq!(sent.len(), MAX_REFUSALS_PER_TARGET, "{}", summary.detail);
+        sent.sort_unstable();
+        sent.dedup();
+        assert_eq!(sent.len(), MAX_REFUSALS_PER_TARGET, "each only once");
+        assert_eq!(summary.status, "ok", "{}", summary.detail);
+    }
+
+    #[tokio::test]
+    async fn episodes_of_a_refused_pack_take_their_own_releases() {
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let fixture = failing_client_fixture(&["Retry Show"], DEAD_LINK, true).await;
+        let posted = "Mon, 01 Apr 2024 12:00:00 -0000";
+        let singles: String = (1..=3)
+            .map(|ep| {
+                fixture.client.answers(7500 + ep, "");
+                let title = format!("[Group] Retry Show - {ep:02} [WEB-DL 1080p]");
+                episode_row(&title, 7500 + ep, posted)
+            })
+            .collect();
+        list_on_nyaa(&fixture, &(pack_row("Retry Show", 7100) + &singles)).await;
+
+        let (summary, _) = fixture.run().await;
+        // The pack is sent once, by the first of its episodes.
+        assert_eq!(
+            fixture.client.sent(),
+            [7100, 7501, 7502, 7503],
+            "{}",
+            summary.detail
+        );
+        assert_eq!(summary.upgrades_grabbed, 3, "{}", summary.detail);
+    }
+
+    #[tokio::test]
+    async fn a_pack_whose_client_was_lost_still_covers_its_episodes() {
+        // Another client answers, so the pass goes on. The pack waits for
+        // its own, and episodes 2 and 3 don't search only to find it again.
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let fixture = failing_client_fixture(
             &["Retry Show"],
-            "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
-            false,
+            "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)",
+            true,
         )
         .await;
-        assert_eq!(
-            client.adds.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "one add attempt"
-        );
+        add_reachable_indexer_route(&fixture.state).await;
+        let (summary, queries) = fixture.run().await;
+        assert_eq!(fixture.client.sent(), [7100], "one add attempt");
         assert!(!queries.is_empty());
         assert!(
             !queries.iter().any(|q| names_a_later_episode(q)),
@@ -2321,7 +2549,7 @@ mod tests {
         // pack must be judged against episode 1 too.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let fixture = failing_client_fixture(
-            &["Pin Show", "Remux Show", "Web Show"],
+            &["Pin Show", "Remux Show", "Plain Show"],
             "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
             true,
         )
@@ -2339,17 +2567,11 @@ mod tests {
         // Only the series whose every episode the pack improves.
         assert_eq!(
             attempts,
-            ["Upgrade grab failed: Web Show Episode 1"],
+            ["Upgrade grab failed: Plain Show Episode 1"],
             "{}",
             summary.detail
         );
-        assert_eq!(
-            fixture
-                .client
-                .adds
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert_eq!(fixture.client.sent(), [7102]);
     }
 
     #[tokio::test]
@@ -2755,8 +2977,7 @@ mod tests {
             1,
             Arc::new(FailingClient {
                 error: "qbit login failed: error sending request for url (http://127.0.0.1:9/)",
-                answers_test: false,
-                adds: std::sync::atomic::AtomicUsize::new(0),
+                ..Default::default()
             }),
         );
         *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
