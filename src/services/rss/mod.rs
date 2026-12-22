@@ -2774,6 +2774,11 @@ impl<'a> Gates<'a> {
                 "Could be a whole series, or another show or film of the same name".to_string(),
             );
         }
+        // The same for a range no numbering of the series explains: with no
+        // episodes resolved, a batch would pass for one that names no range.
+        if found.resolution_mode == PAST_THE_END {
+            return Err("Its episode range runs past the last episode of the season".to_string());
+        }
         let meta = self
             .all_meta
             .iter()
@@ -4569,6 +4574,11 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
 /// that is not its one release (`SeriesMeta::whole_entry_refusal`).
 const CLAIMED_BY_ANOTHER: &str = "claimed_by_another";
 
+/// The same for a range that runs past the last episode of the season the
+/// title names and doesn't fit the count on from the one before either
+/// (`Numbering::for_release`).
+const PAST_THE_END: &str = "past_the_end";
+
 /// The series-relative episodes `reading` (the title's episodes for
 /// this series) holds. A season-bound claim (`S02E05`) is relative. An
 /// unbound number past the series' absolute offset is absolute, unless
@@ -4653,12 +4663,19 @@ fn resolve_episode_numbers(
         {
             return (counted_on, "absolute_mapped");
         }
-        if parsed.season_bound {
+        // `S2 - 12~24` for a season of 13 can't be its own numbers: mapped
+        // below when it counts on from the season before.
+        let Some(whole) = numbering.for_release(&parsed.title, reading) else {
+            return (HashSet::new(), PAST_THE_END);
+        };
+        let counts_on = tag.is_none() && whole.reading == numbering::Reading::Absolute;
+        if parsed.season_bound && !counts_on {
             return (reading.clone(), "explicit_season");
         }
         // `[Part.2][13-24TV]` counts on from the first part, as the grab's
         // list and the import read it.
         if parsed.season_hint.is_some()
+            && !counts_on
             && !meta
                 .grab_series
                 .is_a_part_counted_on(&parsed.title, reading)

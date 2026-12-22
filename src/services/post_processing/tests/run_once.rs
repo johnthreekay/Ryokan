@@ -4509,6 +4509,35 @@ async fn run_once_files_an_ambiguous_sequel_number_where_the_grab_put_it() {
     );
 }
 
+/// New-raws' `S2 - 12~24` is Oshi no Ko's second season from its first
+/// episode. Its `S2 - 13`, the one file kept, is episode 2, whether the grab
+/// recorded the season's numbers or, before it was read that way, the title's.
+#[tokio::test]
+async fn run_once_files_one_kept_file_of_a_range_past_the_seasons_end() {
+    let season: Vec<i32> = (1..=13).collect();
+    let titles_own: Vec<i32> = (12..=24).collect();
+    for claimed in [season, titles_own] {
+        let shape = SequelShape {
+            name: "Oshi no Ko 2nd Season",
+            format: "TV",
+            title_prefix: "",
+            offset_source: "walk",
+            video: Some("[New-raws] Oshi No Ko S2 - 13 [1080p] [AMZN].mkv"),
+            title: Some("[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv"),
+            stray: None,
+        };
+        let (state, names, e01) =
+            import_numbered_file(shape, 11, Some(13), 13, &claimed, true).await;
+        assert_eq!(state, "imported", "{claimed:?}");
+        assert!(
+            names.iter().any(|n| n.contains("S01E02")),
+            "filed as E02: {names:?}"
+        );
+        assert!(!names.iter().any(|n| n.contains("S01E13")), "{names:?}");
+        assert_eq!(e01.as_deref(), Some(&b"the real e01"[..]));
+    }
+}
+
 /// Steel Ball Run 2nd - 3rd STAGE, offset 1 from its split, ONA.
 fn split_part() -> SequelShape {
     SequelShape {

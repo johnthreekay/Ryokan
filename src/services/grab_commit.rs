@@ -617,8 +617,10 @@ impl GrabSeries {
     /// download too: the first files of a `14-38` pack fit a 25-episode
     /// sequel both ways, and only the rest say which it is.
     ///
-    /// The series' own reading, or [`Reading::Relative`] for a release in
-    /// the series' own numbers ([`Self::numbers_are_own`]).
+    /// The series' own reading, [`Reading::Relative`] for a release in the
+    /// series' own numbers ([`Self::numbers_are_own`]), or
+    /// [`Reading::Absolute`] for one that counts on past the series' end
+    /// ([`Self::counts_on_past_the_end`]).
     pub(crate) fn numbering_of<'a>(
         &self,
         title: &str,
@@ -628,13 +630,9 @@ impl GrabSeries {
             return self.numbering;
         }
         let release = release_title::parse(title);
-        let mut numbers: Vec<i32> = match numbering::season_tag(&release) {
-            Some(_) => Vec::new(),
-            None => release
-                .for_series(&self.anchors)
-                .episodes
-                .into_iter()
-                .collect(),
+        let mut numbers: HashSet<i32> = match numbering::season_tag(&release) {
+            Some(_) => HashSet::new(),
+            None => release.for_series(&self.anchors).episodes,
         };
         for name in pack {
             if !auto_search::is_media_filename(name) || media::path_names_extras(name) {
@@ -649,14 +647,25 @@ impl GrabSeries {
                 numbers.extend(span.episodes());
             }
         }
-        if self.numbers_are_own(&release, numbers) {
-            Numbering {
-                reading: Reading::Relative,
-                ..self.numbering
-            }
+        let reading = if self.counts_on_past_the_end(&numbers) {
+            Reading::Absolute
+        } else if self.numbers_are_own(&release, numbers) {
+            Reading::Relative
         } else {
-            self.numbering
+            self.numbering.reading
+        };
+        Numbering {
+            reading,
+            ..self.numbering
         }
+    }
+
+    /// [`Numbering::counts_on_past_the_end`] by the episode count the grab
+    /// knows.
+    fn counts_on_past_the_end(&self, numbers: &HashSet<i32>) -> bool {
+        self.numbering
+            .with_own_count(self.episode_count)
+            .counts_on_past_the_end(numbers)
     }
 
     /// Whether a release holding the bare `numbers` counts in the series'
@@ -845,7 +854,9 @@ pub(crate) fn relative_title_episodes(
 /// past `cumulative_prior_episodes` is absolute, judged on its first
 /// number (`fallback_ep_offset`), unless `searched` shows the numbering or
 /// the release counts in the series' own episodes
-/// ([`GrabSeries::numbers_are_own`]).
+/// ([`GrabSeries::numbers_are_own`]). A range that runs past the series' end
+/// says its numbering itself, whatever was searched
+/// ([`GrabSeries::counts_on_past_the_end`]).
 ///
 /// That is `Reading::Either`. A series with one reading reads every bare run
 /// that way, tags aside: a split part's `- 07` is its episode 6 whatever was
@@ -856,11 +867,8 @@ fn relative_episodes(
     searched: Option<i32>,
     pack: bool,
 ) -> Vec<i32> {
-    let mut raw: Vec<i32> = parsed
-        .for_series(&series.anchors)
-        .episodes
-        .into_iter()
-        .collect();
+    let numbers = parsed.for_series(&series.anchors).episodes;
+    let mut raw: Vec<i32> = numbers.iter().copied().collect();
     raw.sort_unstable();
     let (Some(&first), Some(&last)) = (raw.first(), raw.last()) else {
         return raw;
@@ -877,6 +885,7 @@ fn relative_episodes(
         _ if tag.is_some() => series.numbering.file_offset(tag, first),
         Reading::Relative => 0,
         Reading::Absolute => series.numbering.file_offset(None, first),
+        Reading::Either if series.counts_on_past_the_end(&numbers) => cumulative,
         Reading::Either => match searched {
             _ if bound_and_fits => 0,
             Some(ep) if raw.contains(&ep) => 0,
@@ -2612,5 +2621,45 @@ mod tests {
             &mob,
         );
         assert!(eps.is_empty(), "{eps:?}");
+    }
+
+    /// New-raws' whole second season of Oshi no Ko, 13 episodes after 11.
+    /// The title ends in `.mkv`, so it is no batch by its name.
+    #[test]
+    fn a_range_past_the_seasons_end_is_recorded_from_episode_one() {
+        let title = "[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv";
+        let oshi = series("Oshi no Ko 2nd Season", 11, Some(13));
+        let all: Vec<i32> = (1..=13).collect();
+        for is_batch in [false, true] {
+            assert_eq!(
+                grab_episode_list(title, &oshi, GrabFor::Whole, is_batch),
+                all,
+                "batch: {is_batch}"
+            );
+        }
+        let pack: Vec<String> = (12..=24)
+            .map(|n| format!("[New-raws] Oshi No Ko S2 - {n} [1080p] [AMZN].mkv"))
+            .collect();
+        // By the title alone, and by the files alone.
+        for (title, files) in [
+            (title, &pack[1..2]),
+            ("[New-raws] Oshi No Ko S2 [1080p]", &pack[..]),
+        ] {
+            let read = oshi.numbering_of(title, files.iter().map(String::as_str));
+            assert_eq!(read.reading, Reading::Absolute, "{title}");
+        }
+        // A list recorded with the title's numbers is still told apart.
+        let read = oshi
+            .clone()
+            .with_numbering(oshi.numbering_of(title, std::iter::empty()));
+        let titles_own: Vec<i32> = (12..=24).collect();
+        assert_eq!(
+            grab_list_numbering(title, &titles_own, &read, false),
+            ListNumbering::TitlesOwn
+        );
+        assert_eq!(
+            grab_list_numbering(title, &all, &read, false),
+            ListNumbering::Series
+        );
     }
 }

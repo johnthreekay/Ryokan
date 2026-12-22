@@ -3955,3 +3955,66 @@ async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_ord
     anibridge::clear_cache_for_tests().await;
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Oshi no Ko's second season over, `offset` episodes before it.
+async fn finished_sequel(rig: &Rig, offset: i32) -> i64 {
+    let id = rig
+        .series(166531, "Oshi no Ko 2nd Season", 13, "FINISHED")
+        .await;
+    sqlx::query("UPDATE series SET cumulative_prior_episodes = ? WHERE id = ?")
+        .bind(offset)
+        .bind(id)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    id
+}
+
+/// New-raws posted the whole season as `12~24` after it had ended. It was
+/// taken for episodes 12 and 13, and its `S2 - 13` filed as the finale.
+#[tokio::test]
+async fn a_range_past_the_seasons_end_is_the_season_from_its_first_episode() {
+    const WHOLE_SEASON: &str = "[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv";
+    let rig = Rig::new().await;
+    finished_sequel(&rig, 11).await;
+    rig.serve(&[posted(item(WHOLE_SEASON, &hash(0x24)), 60)])
+        .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x24)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+    let recorded: String = sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+        .fetch_one(&rig.db)
+        .await
+        .unwrap();
+    let mut episodes: Vec<i32> = serde_json::from_str(&recorded).unwrap();
+    episodes.sort_unstable();
+    assert_eq!(episodes, (1..=13).collect::<Vec<i32>>());
+}
+
+/// A range the offset doesn't explain resolves to nothing. That is not a
+/// pack that names no range, which a finished series with an empty folder
+/// takes.
+#[tokio::test]
+async fn a_range_no_numbering_explains_is_refused_as_a_pack_too() {
+    for title in [
+        "[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv",
+        "[Group] Oshi no Ko S2 (12-24) (BD 1080p) [Batch]",
+    ] {
+        let rig = Rig::new().await;
+        finished_sequel(&rig, 12).await;
+        rig.serve(&[item(title, &hash(0x25))]).await;
+        rig.sync().await;
+        let decisions = rig.decisions().await;
+        assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+        assert!(
+            decisions
+                .iter()
+                .any(|d| d.contains("runs past the last episode of the season")),
+            "{decisions:#?}"
+        );
+    }
+}

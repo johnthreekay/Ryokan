@@ -338,15 +338,16 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
             // The number the series' numbering reads as the target: a
             // split part's `- 06` is its episode 5. The detail names the
             // number it was released as.
-            let reading = numbering.for_tag(crate::services::numbering::season_tag(&release));
             // A pack's run may reach back into an earlier part, as the
             // gate reads it (`pack_episode_match`).
-            let matched = if result.is_batch && parsed.len() > 2 {
-                reading.pack_accepts(&parsed, *ep)
-            } else {
-                reading.accepts(&parsed, *ep)
-            };
-            if matched {
+            let matched = numbering.for_release(&release, &parsed).filter(|reading| {
+                if result.is_batch && parsed.len() > 2 {
+                    reading.pack_accepts(&parsed, *ep)
+                } else {
+                    reading.accepts(&parsed, *ep)
+                }
+            });
+            if let Some(reading) = matched {
                 let detail = match reading.reading {
                     crate::services::numbering::Reading::Absolute => {
                         format!(

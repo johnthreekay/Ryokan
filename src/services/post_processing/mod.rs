@@ -2709,6 +2709,15 @@ async fn import_torrent(
         // The series gone or unreadable: said where the row is needed.
         _ => Some(Numbering::relative()),
     };
+    // One file kept of a pack that counts on past the series' end counts on
+    // too, whatever its own number could be read as.
+    let own_numbering = own_numbering.map(|tags| match pack_numbering.reading {
+        crate::services::numbering::Reading::Absolute => Numbering {
+            reading: pack_numbering.reading,
+            ..tags
+        },
+        _ => tags,
+    });
     let numbering_of = |series: &series::Series| match own_numbering {
         Some(numbering) if series.id == grab.series_id => numbering,
         _ => series.numbering(),

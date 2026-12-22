@@ -2800,3 +2800,38 @@ fn a_season_pack_that_lists_extras_is_the_series() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A range that runs past the last episode of the season it names counts on
+/// from the season before, or is nothing the series can place.
+#[test]
+fn a_range_past_the_seasons_end_is_not_the_seasons_own_numbers() {
+    let sequel = |offset: i32| {
+        vec![SeriesMeta::from_series(&series(
+            1,
+            "Oshi no Ko 2nd Season",
+            13,
+            offset,
+        ))]
+    };
+    let whole = "[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv";
+    let hinted = "[Group] Oshi no Ko 2nd Season (12-24) (BD 1080p)";
+    for title in [whole, hinted] {
+        let found = best_series_match(&item(title), &sequel(11)).expect(title);
+        assert_eq!(resolved(&found), (1..=13).collect::<Vec<i32>>(), "{title}");
+        assert_eq!(found.resolution_mode, "absolute_mapped", "{title}");
+        for offset in [0, 12] {
+            let found = best_series_match(&item(title), &sequel(offset)).expect(title);
+            assert!(resolved(&found).is_empty(), "{title} after {offset}");
+            assert_eq!(found.resolution_mode, PAST_THE_END, "{title}");
+        }
+    }
+    // The season's own numbers, and a tag, stay as written.
+    for (title, episodes) in [
+        ("[Group] Oshi no Ko S2 - 11~13 [1080p]", 11..=13),
+        ("[Group] Oshi no Ko - S02E12-S02E24 [1080p]", 12..=24),
+    ] {
+        let found = best_series_match(&item(title), &sequel(11)).expect(title);
+        assert_eq!(resolved(&found), episodes.collect::<Vec<i32>>(), "{title}");
+        assert_eq!(found.resolution_mode, "explicit_season", "{title}");
+    }
+}

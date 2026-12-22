@@ -392,6 +392,61 @@ impl Numbering {
         }
     }
 
+    /// Whether the bare `numbers` of one release are a range the series
+    /// could hold by its length, but one that starts inside the series'
+    /// count and ends past it: New-raws' `S2 - 12~24` for a season of 13.
+    /// The season's own numbers would stop at its last episode, so the low
+    /// ones are not its episodes 12 and 13 either.
+    ///
+    /// Three numbers or more. Two can be one file, and a double-length
+    /// finale is often one episode more to a group than to AniList.
+    fn runs_past_the_end(&self, numbers: &HashSet<i32>) -> bool {
+        let (Some(count), Some(&first), Some(&last)) =
+            (self.own_count, numbers.iter().min(), numbers.iter().max())
+        else {
+            return false;
+        };
+        numbers.len() > 2 && first <= count && last > count && last - first < count
+    }
+
+    /// Whether such a range is the series' episodes counted on from the
+    /// entries before it: past the offset, and inside the count once the
+    /// offset is off (`12~24` after a first season of 11 is 1 to 13).
+    pub fn counts_on_past_the_end(&self, numbers: &HashSet<i32>) -> bool {
+        self.reading == Reading::Either
+            && self.runs_past_the_end(numbers)
+            && numbers
+                .iter()
+                .all(|n| *n > self.offset && self.own_count.is_some_and(|c| n - self.offset <= c))
+    }
+
+    /// The reading for a whole release holding `numbers`: a season tag's
+    /// ([`Numbering::for_tag`]), or absolute for a range that counts on past
+    /// the series' end.
+    ///
+    /// `None` when the title names a later season and its range runs past
+    /// that season's end without fitting the offset. Which episodes it holds
+    /// is anyone's guess then, so no automatic path takes it.
+    pub fn for_release(
+        self,
+        release: &crate::services::release_title::ParsedTitle,
+        numbers: &HashSet<i32>,
+    ) -> Option<Self> {
+        let tag = season_tag(release);
+        if tag.is_some() || self.reading == Reading::Absolute || !self.runs_past_the_end(numbers) {
+            return Some(self.for_tag(tag));
+        }
+        if self.counts_on_past_the_end(numbers) {
+            return Some(Numbering {
+                reading: Reading::Absolute,
+                ..self
+            });
+        }
+        let names_a_later_season =
+            !release.seasons.hint_only && release.season_hint().is_some_and(|season| season > 1);
+        (!names_a_later_season).then_some(self)
+    }
+
     /// True when the release numbers `parsed` hold episode `episode`.
     /// Under [`Reading::Absolute`] every number has to be past the
     /// offset: a run reaching back into an earlier part (`- 01-02` for
@@ -445,7 +500,9 @@ impl Numbering {
         let (Some(&first), Some(&last)) = (numbers.iter().min(), numbers.iter().max()) else {
             return false;
         };
-        if !self.for_tag(season_tag(release)).reads_both_ways()
+        if !self
+            .for_release(release, numbers)
+            .is_some_and(|reading| reading.reads_both_ways())
             || !numbers.contains(&episode)
             || first <= self.offset
         {
@@ -990,5 +1047,82 @@ mod tests {
         // Nothing past the premiere is dated.
         let premiere: AirDates = [(1, day("2024-07-03"))].into_iter().collect();
         assert!(!early(numbering, &premiere));
+    }
+
+    /// The episodes of a season of `count` after `offset` that `title`
+    /// holds, `None` when the release can't be placed.
+    fn held(title: &str, numbering: Numbering) -> Option<Vec<i32>> {
+        let release = crate::services::release_title::parse(title);
+        let numbers = release.release_episodes();
+        let reading = numbering.for_release(&release, &numbers)?;
+        let count = numbering.own_count.unwrap_or(30);
+        Some(
+            (1..=count)
+                .filter(|ep| reading.pack_accepts(&numbers, *ep))
+                .collect(),
+        )
+    }
+
+    fn after(offset: i32, count: i32) -> Numbering {
+        Numbering::resolve(offset, OffsetSource::Walk, NumberingSetting::Automatic)
+            .with_own_count(Some(count))
+    }
+
+    /// Oshi no Ko's second season has 13 episodes after 11, and New-raws
+    /// posted all of them as `12~24`.
+    #[test]
+    fn a_range_past_the_seasons_end_counts_on_from_the_season_before() {
+        let oshi = after(11, 13);
+        let all = Some((1..=13).collect::<Vec<i32>>());
+        for title in [
+            "[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv",
+            "[Group] Oshi no Ko 2nd Season (12-24) (BD 1080p)",
+            "[Group] Oshi no Ko - 12-24 (BD 1080p) [Batch]",
+        ] {
+            assert_eq!(held(title, oshi), all, "{title}");
+        }
+        // Part of it: 12 and 13 are episodes 1 and 2, not the last two.
+        assert_eq!(
+            held("[New-raws] Oshi No Ko S2 - 12~20 [1080p].mkv", oshi),
+            Some((1..=9).collect())
+        );
+    }
+
+    #[rstest]
+    // Counted on from some other number of episodes, or from one that is
+    // not known.
+    #[case::another_offset("[Group] Show S2 - 12~24 [1080p]", after(12, 13))]
+    #[case::no_offset("[Group] Show S2 - 12~24 [1080p]", after(0, 13))]
+    #[case::past_the_count_once_mapped("[Group] Show S2 - 13~25 [1080p]", after(11, 13))]
+    #[case::anilist_numbering_chosen(
+        "[Group] Show S2 - 12~24 [1080p]",
+        Numbering::resolve(11, OffsetSource::Walk, NumberingSetting::AniList)
+            .with_own_count(Some(13))
+    )]
+    fn a_range_past_the_seasons_end_that_fits_no_count_is_not_placed(
+        #[case] title: &str,
+        #[case] numbering: Numbering,
+    ) {
+        assert_eq!(held(title, numbering), None);
+    }
+
+    #[rstest]
+    #[case::its_own_numbers("[Group] Show S2 - 01~13 [1080p]", after(11, 13))]
+    #[case::the_end_of_its_own("[Group] Show S2 - 11~13 [1080p]", after(11, 13))]
+    #[case::all_past_the_count("[Group] Show S2(13-24) [720p]", after(12, 12))]
+    // Longer than the season: two cours, or two seasons.
+    #[case::more_than_the_season("[Group] Show S2 - 01~24 [1080p]", after(11, 13))]
+    // One file, a finale AniList counts once.
+    #[case::two_numbers("[Group] Show S2 - 13-14 [1080p]", after(11, 13))]
+    // A tag counts within its season.
+    #[case::a_season_tag("[Group] Show S02E12-S02E24 [1080p]", after(11, 13))]
+    // The last of one season and the next: no season named, no claim.
+    #[case::no_season_named("[Group] Show - 11-20 [1080p]", after(11, 13))]
+    #[case::unknown_count("[Group] Show S2 - 12~24 [1080p]", Numbering::either(11))]
+    fn any_other_range_keeps_the_series_reading(#[case] title: &str, #[case] numbering: Numbering) {
+        let release = crate::services::release_title::parse(title);
+        let numbers = release.release_episodes();
+        assert!(!numbers.is_empty(), "{title}");
+        assert_eq!(numbering.for_release(&release, &numbers), Some(numbering));
     }
 }

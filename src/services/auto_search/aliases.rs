@@ -1781,7 +1781,9 @@ pub fn classify_match_detailed(
         // A pack's run may reach back into an earlier part, since its files
         // import one at a time (`pack_episode_match`). Two numbers (`- 01-02`)
         // may be one file, which the import refuses.
-        let reading = numbering.for_tag(crate::services::numbering::season_tag(parsed_title));
+        let Some(reading) = numbering.for_release(parsed_title, &parsed) else {
+            return MatchOutcome::NoMatch;
+        };
         let matched = if parsed.len() > 2 && parsed_title.is_batch() {
             pack_episode_match(&parsed, *target_ep, reading)
         } else {
@@ -3777,5 +3779,37 @@ mod tests {
             classify_match_detailed(title, &own, &gate, &SearchTarget::Episode(6), 0, false, 24),
             MatchOutcome::Matched(_, Some(_))
         ));
+    }
+
+    /// Oshi no Ko's second season, 13 episodes after 11. A pack numbered
+    /// `12~20` holds its episodes 1 to 9, so it is no upgrade of 12.
+    #[test]
+    fn a_pack_past_the_seasons_end_holds_the_counted_on_episodes_only() {
+        use crate::services::numbering::Numbering;
+        let own = vec!["Oshi no Ko 2nd Season".to_string()];
+        let gate = GatePrecompute::build(&own);
+        let numbering = Numbering::either(11).with_own_count(Some(13));
+        let held = |title: &str, numbering: Numbering| -> Vec<i32> {
+            (1..=13)
+                .filter(|ep| {
+                    matches_target(
+                        title,
+                        &own,
+                        &gate,
+                        &SearchTarget::Episode(*ep),
+                        2,
+                        true,
+                        numbering,
+                    )
+                })
+                .collect()
+        };
+        let part = "[New-raws] Oshi No Ko S2 - 12~20 [1080p].mkv";
+        assert_eq!(held(part, numbering), (1..=9).collect::<Vec<i32>>());
+        let whole = "[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv";
+        assert_eq!(held(whole, numbering), (1..=13).collect::<Vec<i32>>());
+        // After a first season of 12 the range is one off.
+        let off = Numbering::either(12).with_own_count(Some(13));
+        assert!(held(whole, off).is_empty());
     }
 }
