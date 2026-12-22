@@ -3595,7 +3595,10 @@ async fn import_torrent(
 
         match placed {
             Ok(link_error) => {
-                if MetadataFiles::of(cfg) == MetadataFiles::Nfo {
+                // The NFO beside a file that was there before can be
+                // somebody's own. An upgrade's old one went with its file.
+                let kept_nfo = already_there.is_some() && is_file(&dest_nfo).await;
+                if MetadataFiles::of(cfg) == MetadataFiles::Nfo && !kept_nfo {
                     let _ = nfo::write_multi_episode_nfo(
                         &dest_nfo,
                         &ctx.series_title,
@@ -4128,7 +4131,7 @@ async fn import_torrent(
         let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
 
         // Artwork before the NFOs, whose `<art>` blocks name only the
-        // files that landed: a missing one makes Jellyfin log an error
+        // files that are there: a missing one makes Jellyfin log an error
         // every scan.
         let poster_dest = series_root.join("poster.jpg");
         let season_poster_dest = ctx.season_dir.join("folder.jpg");
@@ -4189,15 +4192,17 @@ async fn import_torrent(
         .await;
 
         let season_nfo = ctx.season_dir.join("season.nfo");
-        let _ = nfo::write_season_nfo(
-            &season_nfo,
-            1,
-            &ctx.series,
-            ctx.cached_detail.as_ref(),
-            &cfg.title_language,
-            has_folder_poster,
-        )
-        .await;
+        if nfo::is_free_or_ryokans(&season_nfo, "season", &ctx.series).await {
+            let _ = nfo::write_season_nfo(
+                &season_nfo,
+                1,
+                &ctx.series,
+                ctx.cached_detail.as_ref(),
+                &cfg.title_language,
+                has_folder_poster,
+            )
+            .await;
+        }
     }
 
     // A row written ahead of a send its process did not survive
@@ -4386,7 +4391,11 @@ async fn write_sidecars(state: &AppState, series_id: i64, refresh: bool) -> Resu
     if refresh && !is_dir(&season_dir).await {
         return Ok(());
     }
-    let season_nfo = Sidecar::at(season_dir.join("season.nfo"), staging.as_ref());
+    let season_nfo = season_dir.join("season.nfo");
+    if !nfo::is_free_or_ryokans(&season_nfo, "season", &series_row).await {
+        return Ok(());
+    }
+    let season_nfo = Sidecar::at(season_nfo, staging.as_ref());
     nfo::write_season_nfo(
         season_nfo.written_at(),
         1,

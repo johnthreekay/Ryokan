@@ -741,7 +741,12 @@ async fn migrate_creates_external_account_tables() {
 #[tokio::test]
 async fn migrate_creates_artwork_cache_tables() {
     let db = fresh_migrated_pool().await;
-    for table in ["artwork_cache", "image_blobs", "image_refs"] {
+    for table in [
+        "artwork_cache",
+        "image_blobs",
+        "image_refs",
+        "library_artwork",
+    ] {
         assert!(
             table_exists(&db, table).await,
             "artwork table `{table}` missing after migrate"

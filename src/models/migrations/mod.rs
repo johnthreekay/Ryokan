@@ -1033,6 +1033,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     // Provider artwork never had a library series as its parent.
     crate::models::artwork_cache::detach_provider_refs(db).await?;
 
+    // The images Ryokan put into each series' folder, by content, so an
+    // import tells its own `poster.jpg` from somebody else's.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS library_artwork (
+            series_id INTEGER NOT NULL,
+            image_kind TEXT NOT NULL,
+            blob_hash TEXT NOT NULL,
+            PRIMARY KEY (series_id, image_kind, blob_hash),
+            FOREIGN KEY (series_id) REFERENCES series(id) ON DELETE CASCADE
+        )
+        "#,
+    )
+    .execute(db)
+    .await?;
+    crate::models::artwork_cache::note_library_artwork_from_refs(db).await?;
+
     // The latest grabbed release for each episode.
     sqlx::query(
         r#"

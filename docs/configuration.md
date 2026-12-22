@@ -141,7 +141,7 @@ The switch for them is on the **Media Server** card, and it's on by default. Tur
 
 Ryokan writes these files after every import. For a show that's already in the library, press **Refresh and scan** on its page, or select shows in the library and press **Refresh selected**.
 
-A `.plexmatch` you wrote yourself is left alone.
+A `tvshow.nfo`, `season.nfo` or `.plexmatch` that you or another program wrote is left alone, and so are pictures such as `poster.jpg`. Ryokan only replaces its own. To get Ryokan's version, delete the file. The next import writes it.
 
 !!! note "Shows numbered differently on TMDB"
     A show whose episodes have other numbers on TMDB, which is most sequels, has no episode descriptions in Jellyfin and Emby. Ryokan tells the server not to look them up, because it would fetch the first season's.
