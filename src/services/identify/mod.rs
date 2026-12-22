@@ -413,7 +413,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let r = if target_exact {
         exact_ties.into_iter().copied().min_by_key(|r| closeness(r))
     } else {
-        ties.into_iter().min_by_key(|r| closeness(r))
+        ties.iter().copied().min_by_key(|r| closeness(r))
     }
     .expect("a tie");
 
@@ -425,6 +425,32 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         || t.names_stated_marker && !r.names_stated_marker
     {
         return Verdict::Target;
+    }
+
+    // Two cours of one name that TVDB files as two seasons: the tag is
+    // the cour's whose season it is. `Kusuriya no Hitorigoto - S03E10` is
+    // the first cour's. The second, `3rd Season Part 2`, is TVDB's season
+    // 4 and has the 3 from its name only.
+    let files = |entry: &EntryCard| structure::tvdb_files(entry, &view.claims);
+    let one_show = |r: &Evidence| {
+        target.frames.tvdb_show.is_some() && target.frames.tvdb_show == r.entry.frames.tvdb_show
+    };
+    match files(target) {
+        Some(true) if one_show(r) && files(r.entry) == Some(false) => return Verdict::Target,
+        Some(false) => {
+            if let Some(r) = ties
+                .iter()
+                .find(|r| one_show(r) && files(r.entry) == Some(true))
+            {
+                return Verdict::Rival(Rival {
+                    entry: Some(r.entry.id),
+                    title: r.entry.title.clone(),
+                    tier: Tier::Structure,
+                    reason: format!("TVDB files the season and episode under {}", r.entry.title),
+                });
+            }
+        }
+        _ => {}
     }
     Verdict::Ambiguous {
         entry: r.entry.id,

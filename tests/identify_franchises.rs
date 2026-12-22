@@ -340,6 +340,44 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 13 [1080p].mkv",
         Rival(Structure, 20792),
     ),
+    // Two cours TVDB files as seasons 3 and 4: `S03` is the first's.
+    (
+        "kusuriya-no-hitorigoto",
+        200927,
+        "[ToonsHub] The Apothecary Diaries S03E09 1080p CR WEB-DL MULTi AAC2.0 H.264 (Kusuriya no Hitorigoto, Multi-Audio, Multi-Subs)",
+        Rival(Structure, 195516),
+    ),
+    (
+        "kusuriya-no-hitorigoto",
+        200927,
+        "The Apothecary Diaries S03E09 Problems Accumulate 1080p NF WEB-DL AAC2.0 H.264-VARYG (Kusuriya no Hitorigoto 3rd Season, Multi-Subs)",
+        Rival(Structure, 195516),
+    ),
+    (
+        "kusuriya-no-hitorigoto",
+        195516,
+        "[DKB] Kusuriya no Hitorigoto - S03E12 [1080p][END][HEVC x265 10bit][Multi-Subs][weekly]",
+        Target,
+    ),
+    (
+        "kusuriya-no-hitorigoto",
+        195516,
+        "[Yameii] The Apothecary Diaries - S03E10 [English Dub] [CR WEB-DL 1080p H264 AAC] [FEFAD6E8] (Kusuriya no Hitorigoto Season 3 | S3)",
+        Target,
+    ),
+    // No TVDB tag: the cour is not said.
+    (
+        "kusuriya-no-hitorigoto",
+        195516,
+        "[Group] Kusuriya no Hitorigoto 3rd Season - 10 (1080p) [ABCD1234].mkv",
+        Target,
+    ),
+    (
+        "kusuriya-no-hitorigoto",
+        200927,
+        "[Group] Kusuriya no Hitorigoto 3rd Season Part 2 - 10 (1080p) [ABCD1234].mkv",
+        Target,
+    ),
     // A year after the first season ended, and no entry named so in full.
     (
         "shingeki-no-kyojin",
@@ -727,6 +765,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("hataraku-maou-sama", &[15809]),
     ("danmachi", &[20920]),
     ("tales-of-zestiria", &[21221]),
+    ("kusuriya-no-hitorigoto", &[161645]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request

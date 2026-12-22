@@ -196,6 +196,8 @@ pub(super) struct Frames {
     /// The TVDB seasons (never season 0, the specials), each with the
     /// offset from the entry's episodes to the season's when known.
     pub tvdb: Vec<(i32, Option<i32>)>,
+    /// The TVDB show those seasons are of, when it is one show.
+    pub tvdb_show: Option<i64>,
     /// The first year of the TVDB show (`JoJo's Bizarre Adventure (2012)`
     /// for every JoJo TV entry).
     pub tvdb_start_year: Option<i32>,
@@ -359,11 +361,13 @@ impl FranchiseGraph {
             }
         }
         for entry in &mut entries {
+            let mut shows = HashSet::new();
             for row in self
                 .tvdb
                 .iter()
                 .filter(|r| r.id == entry.id && r.season > 0)
             {
+                shows.insert(row.tvdb_id);
                 entry.frames.tvdb.push((row.season, row.episode_offset));
                 if !entry.seasons.contains(&row.season) {
                     entry.seasons.push(row.season);
@@ -372,6 +376,9 @@ impl FranchiseGraph {
                     let start = entry.frames.tvdb_start_year.get_or_insert(*year);
                     *start = (*start).min(*year);
                 }
+            }
+            if shows.len() == 1 {
+                entry.frames.tvdb_show = shows.into_iter().next();
             }
         }
         let chain = self.chain_from(target);

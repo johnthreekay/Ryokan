@@ -232,6 +232,29 @@ fn episode_fit(entry: &EntryCard, first: i32, last: i32) -> Fit {
     Fit::No
 }
 
+/// Whether TVDB files the title's `S03E10` under this entry. `None` when
+/// the title gives no such tag, or the mappings don't say where every
+/// episode of the entry sits. `S01` is no such tag: groups write it on
+/// any entry.
+pub(super) fn tvdb_files(entry: &EntryCard, claims: &Claims) -> Option<bool> {
+    let season = claims.season.filter(|s| *s > 1)?;
+    let (first, last) = claims.episodes?;
+    if claims.special || claims.part.is_some() || entry.frames.tvdb.is_empty() {
+        return None;
+    }
+    // Counted with its episode 0, the number is not TVDB's.
+    if claims.finale && entry.counted_with_zero == Some(last) {
+        return None;
+    }
+    let count = entry.episodes?;
+    let mut holds = false;
+    for &(placed, offset) in &entry.frames.tvdb {
+        let before = offset?;
+        holds |= placed == season && before < first && last <= before + count;
+    }
+    Some(holds)
+}
+
 pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
     let named = [
         &entry.names.romaji,

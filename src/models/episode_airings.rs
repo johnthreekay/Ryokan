@@ -90,6 +90,21 @@ pub async fn delete_unlisted(
     Ok(query.execute(db).await?.rows_affected())
 }
 
+/// The last episode with a slot at or before `until`.
+pub async fn last_episode_by(
+    db: &SqlitePool,
+    series_id: i64,
+    until: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT MAX(episode) FROM episode_airings WHERE series_id = ? AND airing_at <= ?",
+    )
+    .bind(series_id)
+    .bind(until)
+    .fetch_one(db)
+    .await
+}
+
 /// Whether a series has a slot inside `from..to` (both exclusive).
 pub async fn has_slot_within(
     db: &SqlitePool,

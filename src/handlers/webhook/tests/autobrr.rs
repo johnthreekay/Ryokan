@@ -1237,3 +1237,75 @@ async fn two_pushes_without_a_hash_at_once_are_one_grab() {
     );
     assert_eq!(adds(&count), 1, "{one:?}\n{two:?}");
 }
+
+/// An announced sequel under its show's name, as Future Seasons adds it
+/// (Future Episodes, every episode monitored), with the season before it
+/// not in the library. The titles are that season's real weeklies, which
+/// each fit the sequel's name and one of its episode numbers.
+#[tokio::test]
+async fn a_push_for_a_series_that_has_not_aired_is_skipped() {
+    let (state, id, count) = pushed_app(
+        "Kusuriya no Hitorigoto 3rd Season Part 2",
+        "The Apothecary Diaries Season 3 Cour 2",
+        12,
+        "NOT_YET_RELEASED",
+    )
+    .await;
+    sqlx::query("UPDATE series SET monitor_mode = 'future' WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let summary = crate::services::monitoring::recompute_series_monitoring(&state.db, id)
+        .await
+        .unwrap();
+    assert_eq!(summary.monitored_count, 12);
+    let answer = async |title: &str, digit: char| {
+        let (status, body) =
+            post_payload(autobrr_webhook_router(state.clone()), &push(title, digit)).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        body
+    };
+    for (title, digit) in [
+        (
+            "[ToonsHub] The Apothecary Diaries S03E09 1080p CR WEB-DL MULTi AAC2.0 H.264 (Kusuriya no Hitorigoto, Multi-Audio, Multi-Subs)",
+            'a',
+        ),
+        (
+            "[DKB] Kusuriya no Hitorigoto - S03E12 [1080p][END][HEVC x265 10bit][Multi-Subs][weekly]",
+            'b',
+        ),
+        (
+            "[Yameii] The Apothecary Diaries - S03E10 [English Dub] [CR WEB-DL 1080p H264 AAC] [FEFAD6E8] (Kusuriya no Hitorigoto Season 3 | S3)",
+            'c',
+        ),
+    ] {
+        let body = answer(title, digit).await;
+        assert!(body.contains("Not aired yet"), "{title}: {body}");
+    }
+    assert_eq!(adds(&count), 0);
+    assert!(grab_rows(&state.db).await.is_empty());
+
+    // The premiere, with the status not refreshed yet.
+    sqlx::query(
+        "INSERT INTO episode_airings (series_id, episode, airing_at) \
+         VALUES (?1, 1, unixepoch() - 60), (?1, 2, unixepoch() + 604740)",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let body = answer(
+        "[Group] Kusuriya no Hitorigoto 3rd Season Part 2 - 02 (1080p) [ABCD1234].mkv",
+        'd',
+    )
+    .await;
+    assert!(body.contains("Not aired yet"), "{body}");
+    let body = answer(
+        "[Group] Kusuriya no Hitorigoto 3rd Season Part 2 - 01 (1080p) [ABCD1234].mkv",
+        'e',
+    )
+    .await;
+    assert!(!body.contains("skipped"), "{body}");
+    assert_eq!(adds(&count), 1);
+}

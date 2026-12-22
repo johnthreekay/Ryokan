@@ -874,6 +874,29 @@ pub async fn aired_episode_count(
     Ok([dated, scheduled, before_next].into_iter().flatten().max())
 }
 
+/// How long before its slot an episode may be released: AniList gives the
+/// television time, and a stream can be hours ahead of it.
+const RELEASED_AHEAD_SECS: i64 = 24 * 60 * 60;
+
+/// The last episode a release can hold of a series that has not started,
+/// 0 when nothing can be out yet. `None` for one that has: a release may
+/// run ahead of its dates (a whole season put online on one day), and a
+/// feed offers it once.
+///
+/// More than 0 for the hours between a premiere and the refresh that
+/// reads the new status.
+pub async fn out_before_start(db: &SqlitePool, series_id: i64, status: &str) -> Option<i64> {
+    if !not_started(status) {
+        return None;
+    }
+    let aired = aired_episode_count(db, series_id).await.unwrap_or(None);
+    let until = crate::services::datetime::now_unix() + RELEASED_AHEAD_SECS;
+    let due = crate::models::episode_airings::last_episode_by(db, series_id, until)
+        .await
+        .unwrap_or(None);
+    Some(aired.max(due).unwrap_or(0))
+}
+
 /// How far one library series has aired: [`aired_state`] over
 /// `aired_episode_count`. `total` is the episode count (0 when unknown);
 /// `next_airing_episode` is the cached detail's, when the caller holds it.
@@ -1281,6 +1304,29 @@ mod tests {
         }
         assert_eq!(scheduled_aired_bound(&db, 3).await.expect("bound"), Some(0));
         assert_eq!(scheduled_aired_bound(&db, 4).await.expect("bound"), None);
+    }
+
+    #[tokio::test]
+    async fn what_can_be_out_of_a_series_that_has_not_started() {
+        let db = test_pool().await;
+        const HOUR: i64 = 3600;
+        // No dates at all; a premiere days away; one in the next hours;
+        // one an hour past, with the status not refreshed yet.
+        seed_airing_series(&db, 1, &[(1, None)], &[]).await;
+        seed_airing_series(&db, 2, &[], &[(1, 72 * HOUR)]).await;
+        seed_airing_series(&db, 3, &[], &[(1, 6 * HOUR), (2, 174 * HOUR)]).await;
+        seed_airing_series(&db, 4, &[], &[(1, -HOUR), (2, 167 * HOUR)]).await;
+        for (id, out) in [(1, 0), (2, 0), (3, 1), (4, 1)] {
+            for status in ["NOT_YET_RELEASED", "Not yet aired"] {
+                assert_eq!(
+                    out_before_start(&db, id, status).await,
+                    Some(out),
+                    "{id} {status}"
+                );
+            }
+            // A started series is never held to its dates here.
+            assert_eq!(out_before_start(&db, id, "RELEASING").await, None);
+        }
     }
 
     /// A series with cached episode dates (days from today) and airing

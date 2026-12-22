@@ -9,7 +9,7 @@ use regex_lite::Regex;
 use crate::{
     AppState,
     models::log::LogCategory,
-    models::{config, episode_tags, mal_entry_titles, monitoring, rss, series},
+    models::{config, episode_tags, local_metadata, mal_entry_titles, monitoring, rss, series},
     services::grab_commit::GrabSeries,
     services::group_filter::GroupFilter,
     services::scoring::{self, DubMarker},
@@ -214,6 +214,9 @@ struct CandidateDecision {
 #[derive(Clone)]
 struct SeriesMeta {
     series: series::Series,
+    /// How far a series that has not started can be out
+    /// (`local_metadata::out_before_start`). `None` for one that has.
+    out_before_start: Option<i64>,
     /// Every alias form (titles, their normalized and core forms, the
     /// season variants), each normalized once with its token set, words
     /// and collapsed form: the sweep matches every feed item and about
@@ -483,6 +486,7 @@ impl SeriesMeta {
             franchise_names,
             known_words,
             series: series.clone(),
+            out_before_start: None,
             alias_forms,
             core_aliases,
             core_tokens,
@@ -998,12 +1002,12 @@ async fn named_metas(
         };
         // Empty, and no query, for a row with no franchise offset.
         let earlier = auto_search::franchise_aliases_for_row(db, row).await;
-        metas.push(
-            SeriesMeta::from_series_with(row, extra)
-                .with_detail(details.get(&row.id))
-                .with_franchise_names(&earlier)
-                .with_earlier_names(&earlier),
-        );
+        let mut meta = SeriesMeta::from_series_with(row, extra)
+            .with_detail(details.get(&row.id))
+            .with_franchise_names(&earlier)
+            .with_earlier_names(&earlier);
+        meta.out_before_start = local_metadata::out_before_start(db, row.id, &row.status).await;
+        metas.push(meta);
     }
     metas
 }
@@ -2378,12 +2382,21 @@ impl<'a> Gates<'a> {
                 "Names no episode and could be another show or film of the same name".to_string(),
             );
         }
-        // A feed and a push carry new releases, so a remake that has begun
-        // can be the one meant.
-        if let Some(later) = self
+        let meta = self
             .all_meta
             .iter()
-            .find(|m| m.series.id == found.series.id)
+            .find(|m| m.series.id == found.series.id);
+        // A sequel announced under its show's name is named by every
+        // release of the season before it. What has not aired has no
+        // release.
+        if let Some(out) = meta.and_then(|m| m.out_before_start)
+            && (out == 0 || found.resolved_eps.iter().any(|ep| i64::from(*ep) > out))
+        {
+            return Err("Not aired yet, so this is another season or show".to_string());
+        }
+        // A feed and a push carry new releases, so a remake that has begun
+        // can be the one meant.
+        if let Some(later) = meta
             .and_then(|m| m.franchise.as_ref())
             .and_then(|f| identify::later_namesake(f, &found.parsed.title, None))
         {
@@ -3783,7 +3796,11 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
     };
     let rival = match identify::identify_parsed(franchise, &winner.parsed.title) {
         identify::Verdict::Rival(rival) => rival,
-        identify::Verdict::Ambiguous { entry, title } if row_for(entry).is_some() => {
+        // A tracked sequel with nothing out is no other reading: every
+        // weekly of the season before it would be refused for it.
+        identify::Verdict::Ambiguous { entry, title }
+            if row_for(entry).is_some_and(|m| m.out_before_start != Some(0)) =>
+        {
             return SeriesMatch::Tied {
                 winner,
                 reason: format!("Fits {title} as well, also in the library"),

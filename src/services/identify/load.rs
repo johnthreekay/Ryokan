@@ -17,7 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use sqlx::{Row, SqlitePool};
 
-use crate::models::local_metadata::same_relation_entry;
+use crate::models::local_metadata::{self, same_relation_entry};
 use crate::services::anilist::{AnimeDetail, RelatedEntry, leave_out_episode_zero};
 use crate::services::{anibridge, anime_relations};
 
@@ -204,21 +204,27 @@ fn store(cache: &mut LoadCache, key: CacheKey, print: &Fingerprint, franchise: A
 /// series: by AniList id, or for a MAL-fallback row (`anilist_id =
 /// -mal_id`) by the entry's MAL id. A tie with one of these is the
 /// ambiguity Sonarr rejects (two library series fitting one release).
+/// Not one that has nothing out yet: no release is its.
 pub async fn tracked_entries(db: &SqlitePool, franchise: &Franchise) -> HashSet<i64> {
-    let rows: HashSet<i64> = sqlx::query_scalar::<_, i64>("SELECT anilist_id FROM series")
-        .fetch_all(db)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let rows: HashMap<i64, (i64, String)> =
+        sqlx::query_as::<_, (i64, i64, String)>("SELECT anilist_id, id, status FROM series")
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(entry, id, status)| (entry, (id, status)))
+            .collect();
     let target = franchise.target().id;
-    franchise
-        .entries()
-        .iter()
-        .filter(|e| e.id != target)
-        .filter(|e| rows.contains(&e.id) || e.mal_id.is_some_and(|m| rows.contains(&-m)))
-        .map(|e| e.id)
-        .collect()
+    let mut tracked = HashSet::new();
+    for entry in franchise.entries().iter().filter(|e| e.id != target) {
+        let row = rows.get(&entry.id).or_else(|| rows.get(&-entry.mal_id?));
+        if let Some((id, status)) = row
+            && local_metadata::out_before_start(db, *id, status).await != Some(0)
+        {
+            tracked.insert(entry.id);
+        }
+    }
+    tracked
 }
 
 /// The walk [`load_graph`] makes, fed one level of relation edges at a
@@ -756,6 +762,47 @@ mod tests {
         metadata_cache::upsert_provider(db, d.id, d.id_mal, d)
             .await
             .unwrap();
+    }
+
+    /// A search for the season before an announced sequel must not lose
+    /// its releases to a tie with it.
+    #[tokio::test]
+    async fn an_entry_with_nothing_out_is_not_a_tracked_tie() {
+        let db = test_pool().await;
+        let graph = FranchiseGraph {
+            nodes: [1, 2, 3, 4]
+                .map(|id| GraphNode {
+                    id,
+                    mal_id: Some(id * 10),
+                    title_romaji: format!("Show {id}"),
+                    format: "TV".to_string(),
+                    ..GraphNode::default()
+                })
+                .to_vec(),
+            ..FranchiseGraph::default()
+        };
+        let franchise = graph.build(1, &[]).unwrap();
+        // 3 is a MAL-fallback row, and 4 is not in the library.
+        for (entry, status) in [(1, "FINISHED"), (2, "NOT_YET_RELEASED"), (-30, "RELEASING")] {
+            sqlx::query(
+                "INSERT INTO series (anilist_id, title, title_romaji, folder_name, status) \
+                 VALUES (?1, 't', 't', 'f' || ?1, ?2)",
+            )
+            .bind(entry)
+            .bind(status)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        assert_eq!(tracked_entries(&db, &franchise).await, HashSet::from([3]));
+        sqlx::query("UPDATE series SET status = 'RELEASING'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            tracked_entries(&db, &franchise).await,
+            HashSet::from([2, 3])
+        );
     }
 
     /// A library that cached AniList's 13 reads `S2 - 13` right before its

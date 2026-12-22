@@ -1973,6 +1973,43 @@ fn a_sequel_named_by_the_word_takes_its_own_releases() {
     assert_eq!(sweep_takes(noted, &only_first), None);
 }
 
+/// Future Seasons adds the next cour while the season before it is still
+/// followed. Its name holds every one of that season's weeklies, and none
+/// of them is refused for it.
+#[test]
+fn an_announced_cour_takes_no_weekly_from_the_season_before_it() {
+    const TITLES: [&str; 3] = [
+        "[ToonsHub] The Apothecary Diaries S03E09 1080p CR WEB-DL MULTi AAC2.0 H.264 (Kusuriya no Hitorigoto, Multi-Audio, Multi-Subs)",
+        "[DKB] Kusuriya no Hitorigoto - S03E12 [1080p][END][HEVC x265 10bit][Multi-Subs][weekly]",
+        "[Yameii] The Apothecary Diaries - S03E10 [English Dub] [CR WEB-DL 1080p H264 AAC] [FEFAD6E8] (Kusuriya no Hitorigoto Season 3 | S3)",
+    ];
+    let mut graph = franchise_graph("kusuriya-no-hitorigoto");
+    let taken = |graph: &FranchiseGraph, rows: [(i64, i64); 2], out: Option<i64>| {
+        let mut metas = fixture_metas(graph, &rows);
+        for meta in metas.iter_mut().filter(|m| m.series.anilist_id == 200927) {
+            meta.out_before_start = out;
+        }
+        TITLES.map(|title| {
+            identified_series_match(&item(title), &metas)
+                .found()
+                .map(|m| (m.series.anilist_id, resolved(&m)))
+        })
+    };
+    let first_cour = [9, 12, 10].map(|ep| Some((195516, vec![ep])));
+    // TVDB files the cours as seasons 3 and 4, which tells them apart
+    // before the premiere and after it.
+    for out in [Some(0), None] {
+        for rows in [[(1, 195516), (2, 200927)], [(1, 200927), (2, 195516)]] {
+            assert_eq!(taken(&graph, rows, out), first_cour, "{rows:?} {out:?}");
+        }
+    }
+    // Often TVDB doesn't list an announced cour yet.
+    graph.tvdb.retain(|row| row.id != 200927);
+    let rows = [(1, 195516), (2, 200927)];
+    assert_eq!(taken(&graph, rows, Some(0)), first_cour);
+    assert_eq!(taken(&graph, rows, None), [None, None, None]);
+}
+
 // ── A recap numbered after the finale ──────────────────────────────────────
 
 /// `13.5` with its dot written as a space is no release of the finale
