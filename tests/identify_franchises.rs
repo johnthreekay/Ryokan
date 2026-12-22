@@ -1026,6 +1026,25 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[LoliHouse] 侦探已经，死了。 第二季 / Tantei wa Mou, Shindeiru. S2 - 02 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
         Target,
     ),
+    // A fraction one entry's name holds is that entry's. (Nyaa.)
+    (
+        "burn-the-witch",
+        169362,
+        "[SubsPlease] Burn the Witch - #0.8 (1080p) [6CE13449].mkv",
+        Target,
+    ),
+    (
+        "burn-the-witch",
+        116673,
+        "[SubsPlease] Burn the Witch - #0.8 (1080p) [6CE13449].mkv",
+        Rival(NamesMore, 169362),
+    ),
+    (
+        "burn-the-witch",
+        169362,
+        "[SubsPlease] Burn the Witch - 02 (1080p) [6CE13449].mkv",
+        Rival(Structure, 116673),
+    ),
     // A padded number is a name's own or a pack's first episode, never a
     // season. (Nyaa, and constructed after it.)
     (
@@ -1372,6 +1391,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("chitose", &[180082]),
     ("zettai-karen-children", &[4038]),
     ("tantei-wa-mou", &[128712]),
+    ("burn-the-witch", &[116673]),
     ("digimon-adventure", &[552]),
     ("naruto", &[20]),
 ];

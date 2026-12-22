@@ -1,0 +1,64 @@
+{
+  "name": "burn-the-witch",
+  "roots": [
+    116673
+  ],
+  "nodes": [
+    {
+      "id": 116673,
+      "mal_id": 41468,
+      "title_romaji": "BURN THE WITCH",
+      "title_english": "BURN THE WITCH",
+      "title_native": "BURN THE WITCH",
+      "synonyms": [],
+      "format": "ONA",
+      "episodes": 3,
+      "season_year": 2020,
+      "end_year": 2020
+    },
+    {
+      "id": 169362,
+      "mal_id": 56671,
+      "title_romaji": "BURN THE WITCH #0.8",
+      "title_english": "BURN THE WITCH #0.8",
+      "title_native": "BURN THE WITCH #0.8",
+      "synonyms": [
+        "BURN THE WITCH ZERO POINT EIGHT",
+        "ปฐมบทแม่มดกับมังกร 0.8 ",
+        "BURN THE WITCH: Don't Judge A Book By Its Cover",
+        "BURN THE WITCH 0.8章"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2023,
+      "end_year": 2023
+    }
+  ],
+  "edges": [
+    {
+      "from": 116673,
+      "to": 169362,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 169362,
+      "to": 116673,
+      "relation": "SEQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 116673,
+      "tvdb_id": 389459,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 169362,
+      "tvdb_id": 389459,
+      "season": 0,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": []
+}

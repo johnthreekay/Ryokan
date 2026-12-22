@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::names::NameForm;
+use super::reading;
 use super::shared::{self, Span};
 use crate::models::local_metadata::aired_later;
 use crate::services::anime_relations;
@@ -268,6 +269,8 @@ pub struct EntryCard {
     pub(super) exact_names: Vec<String>,
     /// The same titles as `names::marked_title` reads them, marks kept.
     pub(super) marked_names: Vec<String>,
+    /// The fractions in any of the entry's names (`BURN THE WITCH #0.8`).
+    pub(super) fractions: Vec<String>,
 }
 
 impl EntryCard {
@@ -783,6 +786,11 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         .collect();
     marked_names.sort();
     marked_names.dedup();
+    let fractions = latin_titles()
+        .chain([&node.title_native])
+        .flat_map(|t| reading::fractions(t))
+        .map(str::to_string)
+        .collect();
     EntryCard {
         id: node.id,
         mal_id: node.mal_id,
@@ -805,6 +813,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         sequels: Vec::new(),
         exact_names,
         marked_names,
+        fractions,
     }
 }
 

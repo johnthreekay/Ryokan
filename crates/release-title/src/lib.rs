@@ -170,6 +170,11 @@ pub struct ParsedTitle {
     /// `Mob Psycho 100 (BD)`). Only series context can say whether it is
     /// an episode or part of the name, so no reading without one uses it.
     pub ambiguous_number: Option<i32>,
+    /// A fraction written where the name ends or an episode goes (`Burn
+    /// the Witch - #0.8`), as written. `series_title` stops before it: a
+    /// recap's number or the entry's own name, which only the names of the
+    /// franchise can say.
+    pub fraction: Option<String>,
     /// The release is a special (`OVA 01`, `- OVA`, `S00E05`, `... OVA`).
     /// What that means is decided by the series' format.
     pub special: bool,
@@ -1500,6 +1505,32 @@ mod tests {
                 .as_deref(),
             Some("Show Title")
         );
+    }
+
+    #[test]
+    fn a_fraction_where_the_name_ends_is_kept_beside_the_title() {
+        let fraction = |title: &str| super::parse(title).fraction;
+        for title in [
+            "[SubsPlease] Burn the Witch - #0.8 (1080p) [6CE13449].mkv",
+            "[ASW] Burn the Witch - #0.8 [1080p HEVC x265 10Bit][AAC]",
+            "[KDS] BURN THE WITCH #0.8 [WEB 1080p] (Sub. Español).mkv",
+            "[Erai-raws] Burn the Witch 0.8 - Special [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            "【喵萌奶茶屋】★01月新番★[BURN THE WITCH][0.8][1080p][繁日雙語][招募翻譯]",
+        ] {
+            assert_eq!(fraction(title).as_deref(), Some("0.8"), "{title}");
+            let name = super::parse(title).series_title.unwrap_or_default();
+            assert!(!name.contains("0.8"), "{title}: {name}");
+        }
+        for title in [
+            // The special and the series in one release.
+            "[NanakoRaws] Burn The Witch - 0.8 + Season 1 (1080p).mkv",
+            // The name's own, and the sound's.
+            "[Beatrice-Raws] Evangelion 1.0 You Are (Not) Alone [BDRip 1080p]",
+            "Naruto Shippuden BDrip Multi Audio DD 2.0 (EP 101 - 143) 1080p 10bit AV1",
+            "[Group] Show Title - 05 [1080p AAC 2.0]",
+        ] {
+            assert_eq!(fraction(title), None, "{title}");
+        }
     }
 
     #[test]

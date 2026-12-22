@@ -3105,7 +3105,8 @@ async fn a_search_takes_its_own_entrys_release_and_no_relatives() {
         "[SubsPlease] Burn the Witch - 01 (1080p) [18781F30].mkv",
     ];
     // (franchise, the entry in the library, episode, on Nyaa, the grab)
-    let cases: &[(&str, i64, i32, &[&'static str], Option<&str>)] = &[
+    type Case<'a> = (&'a str, i64, i32, &'a [&'static str], Option<&'a str>);
+    let cases: &[Case] = &[
         ("jujutsu-kaisen", 113415, 1, &jjk[..1], None),
         ("jujutsu-kaisen", 113415, 1, &jjk, Some(jjk[1])),
         ("hataraku-maou-sama", 130592, 5, &maou[..1], None),

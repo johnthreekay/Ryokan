@@ -1,10 +1,11 @@
 //! What only the franchise's names can explain in a title's name.
 //!
-//! The parser reads a title with no series to ask, and leaves the number
-//! the name ends in (`Sousou no Frieren 2 - 05`) beside it.
-//! [`TitleView::read_in`] settles it once the entries are known: a number
-//! one of their names holds is a word of the name, and any other is the
-//! season.
+//! The parser reads a title with no series to ask, and leaves two kinds of
+//! number beside the name: the one the name ends in (`Sousou no Frieren 2 -
+//! 05`) and a fraction in the episode's place (`Burn the Witch - #0.8`).
+//! [`TitleView::read_in`] settles them once the entries are known: a number
+//! one of their names holds is a word of the name, and any other number
+//! that ends a name is the season.
 //!
 //! A relative's synonym proves nothing: a sequel has "Show 2" there in some
 //! language, and with it the rule never ran. The known miss is `Taimadou
@@ -64,6 +65,13 @@ fn ending_number(name: &str) -> Option<i32> {
     (!before.is_empty() && !counted).then(|| number.parse().ok())?
 }
 
+/// The fractions a name writes (`BURN THE WITCH #0.8`).
+pub(super) fn fractions(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !c.is_ascii_digit() && c != '.')
+        .map(|run| run.trim_matches('.'))
+        .filter(|run| run.bytes().filter(|b| *b == b'.').count() == 1)
+}
+
 /// Whether the name has the number as a word (`Digimon Adventure 02`), not
 /// as a season marker.
 fn holds(form: &NameForm, number: i32) -> bool {
@@ -88,6 +96,21 @@ impl TitleView {
     /// The view with the title's name read by the franchise's names.
     pub(super) fn read_in(&self, franchise: &Franchise) -> Cow<'_, TitleView> {
         let mut view = Cow::Borrowed(self);
+        if let Some(fraction) = &self.fraction
+            && franchise
+                .entries()
+                .iter()
+                .any(|entry| entry.fractions.contains(fraction))
+        {
+            let view = view.to_mut();
+            for part in fraction.split('.').map(str::to_string) {
+                for reading in view.exact.iter_mut().flatten() {
+                    reading.name.push_str(&part);
+                    reading.words.push(part.clone());
+                }
+                view.numbers.insert(part);
+            }
+        }
         // Not a number of the target's own name, nor of a name of another
         // entry the title says in full: there the names tell the two apart
         // (`Otome Game Sekai wa Mob ni Kibishii Sekai desu 2`). A sequel's

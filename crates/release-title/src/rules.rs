@@ -722,6 +722,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         out.carried_on.as_deref(),
     );
     out.series_title = main.map(|zone| zone.text);
+    out.fraction = loose_fraction(&ctx);
     let slot = |k| episode_slot(&ctx, k, out.episodes.as_ref(), out.ambiguous_number);
     let leading = slot(0).and_then(|_| ctx.num(0));
     let words = title_words(
@@ -3454,6 +3455,39 @@ fn series_title(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<TitleZone> {
     latin
         .or((!titles.is_empty()).then_some(0))
         .map(|at| titles.swap_remove(at))
+}
+
+/// A fraction written where a name ends or an episode goes, before the
+/// metadata (`Burn the Witch - #0.8 (1080p)`, `Burn the Witch 0.8 -
+/// Special`, `[BURN THE WITCH][0.8]`). Not an episode, and
+/// [`series_title`] leaves it out: only the names of a franchise can say
+/// whether it is a part of one.
+fn loose_fraction(ctx: &Ctx) -> Option<String> {
+    let mut named = false;
+    for i in (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]) {
+        let tok = &ctx.toks[i];
+        if !named {
+            named = tok.is_word() && !ctx.class[i].is_meta();
+            continue;
+        }
+        if tok.depth == 0 && ctx.class[i].is_meta() {
+            return None;
+        }
+        let alone = tok.depth == 0
+            || ctx
+                .group(tok.group)
+                .is_some_and(|g| ctx.content(g).iter().all(|&c| c == i));
+        let ends = ctx.next(i).is_none_or(|n| {
+            matches!(
+                ctx.toks[n].kind,
+                Kind::Open(_) | Kind::Close(_) | Kind::SegDash
+            )
+        });
+        if matches!(tok.kind, Kind::Decimal { .. }) && alone && ends {
+            return Some(tok.lower.clone());
+        }
+    }
+    None
 }
 
 /// Alternate names the title writes beside its main name, for

@@ -1478,6 +1478,9 @@ struct TitleView {
     /// The number the name ends in, a season unless a name of the
     /// franchise holds it (`reading::after_the_name`).
     after_name: Option<i32>,
+    /// `ParsedTitle::fraction`: a word of the name when an entry's name
+    /// holds it.
+    fraction: Option<String>,
     /// A number the parser can't tell from a part of the name
     /// (`Hataraku Maou-sama!! 22`).
     lone_number: Option<i32>,
@@ -1569,6 +1572,7 @@ impl TitleView {
             carried_on: zones.carried_on,
             claims: Claims::of(parsed, mains.iter().find_map(|f| f.part)),
             after_name: reading::after_the_name(parsed, &zones.names),
+            fraction: parsed.fraction.clone(),
             lone_number: parsed
                 .ambiguous_number
                 .filter(|_| !parsed.extra && !parsed.half_episode),
