@@ -47,7 +47,7 @@ pub use provenance::{
 };
 pub(crate) use release_parse::is_media_filename;
 pub use release_parse::{
-    film_part_number, has_selective_discriminator, infer_season_from_detail,
+    film_part_number, has_selective_discriminator, infer_season_from_detail, part_number_of_titles,
     pick_wanted_file_indices,
 };
 use release_parse::{normalize_subtitle, trailing_subtitle_of, within_episode_slack};

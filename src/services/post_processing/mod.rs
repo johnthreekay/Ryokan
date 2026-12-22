@@ -212,6 +212,31 @@ pub(crate) fn span_from_grab_episodes(episode_numbers: &[i32]) -> Option<media::
     })
 }
 
+/// A film or part word right before a number (`Movie 3`, `Part.2`).
+static FILM_NUMBER: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+    regex_lite::Regex::new(
+        r"(?i)\b(?:movie|film|gekijouban|gekijoban|part|chapter)[\s._-]*(\d{1,2})\b",
+    )
+    .unwrap()
+});
+
+/// Whether a one-episode entry's lone video carries `number` as a film's
+/// or part's: the entry's own part number when its titles name one
+/// (`Part 2`'s `S09E02`), else a number right after a film or part word.
+fn film_number_explained(series: &series::Series, file_name: &str, number: i32) -> bool {
+    let titles = [
+        series.title.as_str(),
+        series.title_romaji.as_str(),
+        series.title_english.as_str(),
+    ];
+    match crate::services::auto_search::part_number_of_titles(&titles) {
+        Some(part) => number == part,
+        None => FILM_NUMBER
+            .captures_iter(file_name)
+            .any(|caps| caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok()) == Some(number)),
+    }
+}
+
 /// Resolved batch plan from [`validate_batch_episode_map`].
 #[derive(Debug, Default)]
 pub(crate) struct BatchPlan {
@@ -2480,7 +2505,28 @@ async fn import_torrent(
         let resolved = if let Some(resolved) = batch_episode_plan.slots.get(file_idx) {
             *resolved
         } else {
-            let parsed = name_span;
+            // A one-episode entry's one video is its film when its number
+            // is a film's: `Made in Abyss Movie 3 - Dawn of the Deep Soul`
+            // is the franchise's third film, not an episode 3 the grab
+            // never claimed. It takes the slot as it stands. Any other
+            // number stays a stranger: a TV single of the same name must
+            // not replace the entry's file.
+            let the_film = video_files.len() == 1
+                && routes_by_file.is_empty()
+                && !grab.is_batch
+                && ctx.series.id == grab.series_id
+                && grab.episode_numbers == [1]
+                && ctx.known_episode_count() == 1
+                && name_span.is_some_and(|span| {
+                    span.first == span.last
+                        && span.first != 1
+                        && film_number_explained(&ctx.series, filename_only, span.first)
+                });
+            let parsed = if the_film {
+                Some(media::EpisodeSpan::single(None, 1))
+            } else {
+                name_span
+            };
             // An extra the client kept alone (the episode unticked) is
             // still no episode.
             let fallback = if video_files.len() == 1
@@ -2496,11 +2542,13 @@ async fn import_torrent(
             // series-relative already, so no offset comes off it again,
             // unless the list predates the split and holds the title's own
             // numbers. Under the either reading the claim rule settles it.
-            let from_grab_list = parsed.is_none()
-                && fallback.is_some()
-                && ctx.series.numbering().reading == crate::services::numbering::Reading::Absolute
-                && grab_list_numbering(&ctx.series)
-                    != crate::services::grab_commit::ListNumbering::TitlesOwn;
+            let from_grab_list = the_film
+                || parsed.is_none()
+                    && fallback.is_some()
+                    && ctx.series.numbering().reading
+                        == crate::services::numbering::Reading::Absolute
+                    && grab_list_numbering(&ctx.series)
+                        != crate::services::grab_commit::ListNumbering::TitlesOwn;
             let Some(span) = parsed.or(fallback) else {
                 // An extra: not the import's to place, so not left behind.
                 settled.insert(*file_idx);

@@ -1801,3 +1801,123 @@ async fn a_narrowed_film_pack_lands_the_film_as_its_parts_episode_one() {
     assert!(landed[0].contains("S01E01"), "{landed:?}");
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 }
+
+// ── A one-episode entry's film ───────────────────────────────────────
+
+/// A film released under its franchise number for a one-episode entry
+/// whose offset counts the earlier entries: the lone video is its film,
+/// not an episode 3 the grab never claimed, which left the grab waiting
+/// until the stall timer failed and blocklisted it.
+#[tokio::test]
+async fn a_films_lone_video_is_its_episode_one_whatever_its_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Show Title Movie 3 - The Film (BD 1080p).mkv"];
+    let fx = seed_import_fixture(
+        "numberedfilm",
+        "[G] Show Title Movie 3 - The Film (BD 1080p)",
+        &[1],
+        false,
+        &files,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, cumulative_prior_episodes = 13, \
+         cumulative_offset_source = 'walk' WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let landed = landed(&fx);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains("S01E01"), "{landed:?}");
+}
+
+/// The same name for an entry of several episodes is still a stranger to
+/// a grab of episode 1.
+#[tokio::test]
+async fn a_lone_video_numbered_off_the_grab_is_still_a_stranger_to_a_series() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Show Title Movie 3 - The Film (BD 1080p).mkv"];
+    let fx = seed_import_fixture(
+        "numberedepisode",
+        "[G] Show Title Movie 3 - The Film (BD 1080p)",
+        &[1],
+        false,
+        &files,
+    )
+    .await;
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 12 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &files);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    assert_eq!(landed(&fx), Vec::<String>::new());
+}
+
+/// A one-episode OVA entry whose grab of `[1]` downloaded a TV single of
+/// the same name: a stranger, never the entry's file.
+#[tokio::test]
+async fn a_tv_single_is_not_a_one_episode_entrys_film() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Show Title - 05 (1080p) [ABCD1234].mkv"];
+    let fx = seed_import_fixture("tvsingle", files[0], &[1], false, &files).await;
+    sqlx::query("UPDATE series SET format = 'OVA', episodes = 1 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &files);
+    write_library_episode(&fx, 1);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(
+        (
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            library_bodies(&fx)
+        ),
+        ("pending".to_string(), vec![OLD_BODY.to_string()]),
+        "the TV single replaced the OVA's file"
+    );
+}
+
+/// Another film of the franchise (`Movie 2`) grabbed for the entry titled
+/// as the third: a stranger, the entry's film untouched.
+#[tokio::test]
+async fn another_film_of_the_franchise_is_not_the_entrys_film() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[G] Show Title Movie 2 - Other Film (BD 1080p).mkv"];
+    let fx = seed_import_fixture("otherfilm", files[0], &[1], false, &files).await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, \
+         title_english = 'Show Title Movie 3: The Film' WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+    write_library_episode(&fx, 1);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(
+        (
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            library_bodies(&fx)
+        ),
+        ("pending".to_string(), vec![OLD_BODY.to_string()]),
+        "another film replaced the entry's"
+    );
+}

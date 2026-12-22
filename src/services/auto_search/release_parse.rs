@@ -49,11 +49,15 @@ static RE_ROMAN_PART: LazyLock<Regex> =
 /// `pick_wanted_file_indices` can pick Kizumonogatari II's file out of a
 /// pack. `None` for most entries.
 pub fn extract_part_number(detail: &AnimeDetail) -> Option<i32> {
-    let titles = [
+    part_number_of_titles(&[
         detail.title_english.as_str(),
         detail.title_romaji.as_str(),
         detail.title_native.as_str(),
-    ];
+    ])
+}
+
+/// [`extract_part_number`] over any of a series' titles.
+pub fn part_number_of_titles(titles: &[&str]) -> Option<i32> {
     for title in titles.iter().filter(|t| !t.is_empty()) {
         if let Some(caps) = RE_PART_N.captures(title)
             && let Some(n) = caps.get(1).and_then(|m| m.as_str().parse::<i32>().ok())
