@@ -1042,9 +1042,9 @@ async fn run_auto_search_targets_with_upgrades(
                     series_id = Some(added.id);
                 }
                 let mut queued_episodes: Vec<i32> = Vec::new();
-                // The client took the release but no grab of this series
-                // stands behind it.
-                let mut unrecorded = false;
+                // Why the client took the release but no grab of this
+                // series stands behind it.
+                let mut unrecorded: Option<String> = None;
                 // The row first, then the client (`AheadGrab`): a
                 // process that dies between the two leaves a grab that
                 // is found again, not a download nobody knows about.
@@ -1175,7 +1175,7 @@ async fn run_auto_search_targets_with_upgrades(
                             // documented on the model. The torrent is in
                             // the client already: skip the stamps and let
                             // the next reconcile pick it up.
-                            let grab_id = ahead
+                            let (grab_id, not_saved) = match ahead
                                 .sent(
                                     &effective_hash,
                                     &result.title,
@@ -1184,8 +1184,10 @@ async fn run_auto_search_targets_with_upgrades(
                                     result.is_batch,
                                 )
                                 .await
-                                .ok()
-                                .flatten();
+                            {
+                                Ok(id) => (id, None),
+                                Err(e) => (None, Some(e)),
+                            };
                             if let Some(seen) = &mut grabs_seen {
                                 seen.add_own(grab_id);
                             }
@@ -1236,8 +1238,8 @@ async fn run_auto_search_targets_with_upgrades(
                             // behind them (this one, or the pending grab
                             // it joined); otherwise they stay grabbed for
                             // good.
-                            let recorded = grab_id.is_some()
-                                || crate::models::grabbed_torrents::join_pending_grab(
+                            if grab_id.is_none() {
+                                let joined = crate::models::grabbed_torrents::join_pending_grab(
                                     &state.db,
                                     &effective_hash,
                                     sid,
@@ -1248,10 +1250,20 @@ async fn run_auto_search_targets_with_upgrades(
                                         ChosenBy::Search
                                     },
                                 )
-                                .await
-                                .is_some();
-                            unrecorded = !recorded;
-                            for ep_num in ep_nums.iter().filter(|_| recorded) {
+                                .await;
+                                unrecorded = match (joined, not_saved) {
+                                    (Ok(Some(_)), _) => None,
+                                    (Ok(None), None) => Some(
+                                        "the release found is already downloading for another series"
+                                            .to_string(),
+                                    ),
+                                    (Err(e), _) | (Ok(None), Some(e)) => Some(format!(
+                                        "the release found is downloading, but Ryokan could not \
+                                         save the grab. Search again. ({e})"
+                                    )),
+                                };
+                            }
+                            for ep_num in ep_nums.iter().filter(|_| unrecorded.is_none()) {
                                 let _ = episode_tags::record_grab_with_match(
                                     &state.db,
                                     sid,
@@ -1344,10 +1356,8 @@ async fn run_auto_search_targets_with_upgrades(
                 }
                 let queued_batch = result.is_batch;
                 queued_releases.insert(release_key);
-                if unrecorded {
-                    skipped.push(format!(
-                        "{label}: the release found is already downloading for another series"
-                    ));
+                if let Some(why) = unrecorded {
+                    skipped.push(format!("{label}: {why}"));
                     continue;
                 }
                 grabbed.push(auto_search::AutoSearchHit {

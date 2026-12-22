@@ -1388,6 +1388,8 @@ struct AutoSearchRecordingClient {
     refused: StdMutex<std::collections::HashMap<String, String>>,
     /// What `list_scoped` answers.
     listed: StdMutex<Vec<DownloadItem>>,
+    /// How long an add takes to be answered.
+    add_takes: std::time::Duration,
 }
 
 impl AutoSearchRecordingClient {
@@ -1396,6 +1398,7 @@ impl AutoSearchRecordingClient {
             add_calls: StdMutex::new(Vec::new()),
             refused: StdMutex::default(),
             listed: StdMutex::default(),
+            add_takes: std::time::Duration::ZERO,
         }
     }
     fn add_calls(&self) -> Vec<(String, String)> {
@@ -1422,6 +1425,7 @@ impl DownloadClient for AutoSearchRecordingClient {
             .lock()
             .unwrap()
             .push((url.to_string(), info_hash.to_string()));
+        tokio::time::sleep(self.add_takes).await;
         Ok(AddOutcome::Added)
     }
     async fn add_torrent_with_file_filter(
@@ -1581,6 +1585,100 @@ async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
     .unwrap();
     assert_eq!(tag_count, 1);
 
+    unset_nyaa_base();
+}
+
+/// The search buttons while another connection holds the database, for the
+/// whole search or only from when the client is asked. With its row written
+/// ahead, the release counts as grabbed. With no row at all, the answer says
+/// that the grab was not saved, blames no other series, and the button
+/// pressed again saves it.
+#[tokio::test]
+async fn a_search_into_a_locked_database_is_saved_or_can_be_run_again() {
+    let _gate = ENV_LOCK.lock().await;
+    let server = MockServer::start().await;
+    let releases = [
+        "[Group] Auto Search Show - 03 (1080p) [WEB].mkv",
+        "[Group] Auto Search Show - 01-12 (1080p) [WEB] [Batch]",
+    ];
+    let items: String = (1..)
+        .zip(releases)
+        .map(|(view, title)| nyaa_row(&format!("{view:040x}"), view, title, "1.4 GiB", 80))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&items)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+    set_provider_bases(&server.uri());
+
+    for (batch, whole_search) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("batch {batch}, locked for the whole search {whole_search}");
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = ryokan::test_support::lockable_pool(dir.path()).await;
+        let client = std::sync::Arc::new(AutoSearchRecordingClient {
+            add_takes: std::time::Duration::from_millis(300),
+            ..AutoSearchRecordingClient::new()
+        });
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let series_id = seed_series_with_cache(&state, 9001, "Auto Search Show").await;
+        // What the button's answer says went wrong, if anything did.
+        let press = || async {
+            let state = axum::extract::State(state.clone());
+            let query = axum::extract::Query(AutoSearchQuery::default());
+            if batch {
+                let id = axum::extract::Path(series_id);
+                ryokan::handlers::library::search::search_batch_releases(state, id, query)
+                    .await
+                    .err()
+                    .map(|(_, message)| message)
+            } else {
+                let episode = axum::extract::Path((9001, 3_i32));
+                let report = auto_search_episode(state, episode, query).await.unwrap().0;
+                assert_eq!(report.grabbed.is_empty(), !report.skipped.is_empty());
+                report.skipped.first().cloned()
+            }
+        };
+        let rows = || async {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT state, episode_numbers FROM grabbed_torrents",
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap()
+        };
+        let pending = |episodes: &str| [("pending".to_string(), episodes.to_string())];
+
+        if !whole_search {
+            let lock = async {
+                while client.add_calls().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                db.begin_with("BEGIN IMMEDIATE").await.unwrap()
+            };
+            let (wrong, writer) = tokio::join!(press(), lock);
+            writer.rollback().await.unwrap();
+            assert_eq!(wrong, None, "{case}");
+            assert_eq!(rows().await, pending("[]"), "{case}");
+            continue;
+        }
+        let writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let wrong = press().await;
+        writer.rollback().await.unwrap();
+        let wrong = wrong.expect("a release with no grab is not a grab");
+        assert!(wrong.contains("could not save the grab"), "{case}: {wrong}");
+        assert_eq!(client.add_calls().len(), 1, "{case}");
+        assert_eq!(rows().await, [], "{case}");
+
+        assert_eq!(press().await, None, "{case}");
+        let episodes = if batch {
+            "[1,2,3,4,5,6,7,8,9,10,11,12]"
+        } else {
+            "[3]"
+        };
+        assert_eq!(rows().await, pending(episodes), "{case}");
+    }
     unset_nyaa_base();
 }
 

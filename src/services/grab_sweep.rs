@@ -277,7 +277,7 @@ mod tests {
     use crate::services::download_client::{
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
     };
-    use crate::test_support::{build_test_app_state, in_memory_pool};
+    use crate::test_support::{build_test_app_state, in_memory_pool, lockable_pool};
     use async_trait::async_trait;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -931,25 +931,6 @@ mod tests {
         assert!(pending_grabs::get(&db, "errored").await.unwrap().is_none());
     }
 
-    /// A database in a file, which one connection can lock for the others. A
-    /// write waits only a moment for the lock.
-    async fn lockable_pool() -> (sqlx::SqlitePool, tempfile::TempDir) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let options = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(dir.path().join("ryokan.db"))
-            .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
-            .synchronous(sqlx::sqlite::SqliteSynchronous::Off)
-            .busy_timeout(Duration::from_millis(50));
-        let db = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(4)
-            .connect_with(options)
-            .await
-            .unwrap();
-        crate::models::migrate(&db).await.unwrap();
-        (db, dir)
-    }
-
     /// A walkaway from a three-file pack with two files ticked. Returns the
     /// series.
     async fn walkaway(db: &sqlx::SqlitePool, preview_id: &str) -> i64 {
@@ -1021,11 +1002,11 @@ mod tests {
     async fn a_grab_a_busy_database_refused_is_recorded_on_the_next_pass() {
         for whole_pass in [false, true] {
             let id = format!("busy-{whole_pass}");
-            let (db, _dir) = if whole_pass {
-                let (db, dir) = lockable_pool().await;
-                (db, Some(dir))
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = if whole_pass {
+                lockable_pool(dir.path()).await
             } else {
-                (in_memory_pool().await, None)
+                in_memory_pool().await
             };
             let series = walkaway(&db, &id).await;
             let client = Arc::new(RecordingClient::default());

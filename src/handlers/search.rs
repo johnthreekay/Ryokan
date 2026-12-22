@@ -882,7 +882,7 @@ pub async fn search_page_api(
     responses(
         (status = 200, description = "Torrent added", body = serde_json::Value),
         (status = 400, description = "qBittorrent not configured"),
-        (status = 500, description = "Failed to add torrent"),
+        (status = 500, description = "Failed to add the torrent, or the database did not take the grab"),
     ),
 )]
 pub async fn grab_release(
@@ -953,6 +953,16 @@ async fn send_release(
     let title = form.title.clone().unwrap_or_default();
     let is_batch = form.is_batch.unwrap_or(false);
     let hash = canonical_id.clone();
+    // Not an OK: the download runs with nothing to import it. Sent again, the
+    // release is found in the client and only recorded.
+    let not_saved = |e: String| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "The download started, but Ryokan could not save the grab. Grab it again. ({e})"
+            ),
+        )
+    };
     let mut link_outcome: Option<crate::services::library_link::LibraryLinkOutcome> = None;
     if !title.is_empty() && !hash.is_empty() {
         let being_added =
@@ -1000,8 +1010,7 @@ async fn send_release(
                     is_batch,
                 )
                 .await
-                .ok()
-                .flatten();
+                .map_err(|e| not_saved(e.to_string()))?;
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =
@@ -1199,6 +1208,9 @@ async fn send_release(
                 )
                 .await;
             }
+            crate::services::library_link::LibraryLinkOutcome::SeriesNotSaved { error } => {
+                return Err(not_saved(error.clone()));
+            }
             // The resolver has logged these with the reason.
             crate::services::library_link::LibraryLinkOutcome::HoldsMore { .. }
             | crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. } => {}
@@ -1264,7 +1276,8 @@ async fn send_release(
             ..
         }) => Some(al_title.clone()),
         Some(
-            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. }
+            crate::services::library_link::LibraryLinkOutcome::SeriesNotSaved { .. }
+            | crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. }
             | crate::services::library_link::LibraryLinkOutcome::NoMatch { .. },
         )
         | None => None,

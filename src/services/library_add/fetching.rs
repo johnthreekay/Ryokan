@@ -236,7 +236,7 @@ async fn read_episodes(db: &SqlitePool, series_id: i64, held: &HeldGrab) {
     let claimed = if held.joined {
         grabbed_torrents::join_pending_grab(db, &grab.hash, series_id, &episodes, ChosenBy::Person)
             .await
-            .is_some()
+            .is_ok_and(|joined| joined.is_some())
     } else {
         grabbed_torrents::fill_episode_numbers(db, grab.id, &episodes)
             .await

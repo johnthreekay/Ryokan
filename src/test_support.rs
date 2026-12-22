@@ -58,6 +58,24 @@ pub async fn in_memory_pool() -> SqlitePool {
     pool
 }
 
+/// A migrated database in a file in `dir`, which one connection can lock for
+/// the others (`BEGIN IMMEDIATE`). A write waits only a moment for the lock.
+pub async fn lockable_pool(dir: &std::path::Path) -> SqlitePool {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.join("ryokan.db"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Off)
+        .busy_timeout(std::time::Duration::from_millis(50));
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .expect("open a SQLite file");
+    crate::models::migrate(&db).await.expect("run migrations");
+    db
+}
+
 /// An `AppState` for handler tests over `db`. `download_client`, when
 /// given, is client 1 and the torrent default. No media server, Custom
 /// Formats or indexers, and `users_exist` is `true` so nothing redirects to

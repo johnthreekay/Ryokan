@@ -9,6 +9,7 @@ use axum::{
 use crate::AppState;
 use crate::handlers::grab::outlive_request;
 use crate::models::episode_tags;
+use crate::models::grabbed_torrents::ChosenBy;
 use crate::models::log::LogCategory;
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::{auto_expand::AutoExpandGrabContext, auto_search, grab_narrowing, logger};
@@ -42,6 +43,39 @@ pub(super) async fn joins_own_download(
         Some(_) => Err((
             axum::http::StatusCode::CONFLICT,
             "This release is already downloading for another series.".to_string(),
+        )),
+    }
+}
+
+/// For a release the client took that got no grab of its own: join the
+/// series' running one, so that an OK has a grab behind it. `not_saved` is
+/// the error of its own grab, when the database refused that.
+///
+/// `Err` is the answer when there is none to join: a 409 when the release
+/// downloads for another series, a 500 to send it again when the database
+/// refused the grab or the join.
+pub(super) async fn join_running_grab(
+    db: &sqlx::SqlitePool,
+    hash: &str,
+    series_id: i64,
+    episodes: &[i32],
+    chosen: ChosenBy,
+    not_saved: Option<sqlx::Error>,
+) -> Result<(), (axum::http::StatusCode, String)> {
+    let joined =
+        crate::models::grabbed_torrents::join_pending_grab(db, hash, series_id, episodes, chosen)
+            .await;
+    match (joined, not_saved) {
+        (Ok(Some(_)), _) => Ok(()),
+        (Ok(None), None) => Err((
+            axum::http::StatusCode::CONFLICT,
+            "This release is already downloading for another series.".to_string(),
+        )),
+        (Err(e), _) | (Ok(None), Some(e)) => Err((
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "This release is downloading, but Ryokan could not save the grab. Grab it again. ({e})"
+            ),
         )),
     }
 }
@@ -236,11 +270,13 @@ async fn send_batch(
             GrabFor::Whole,
             !unnumbered,
         );
-        let grab_id = ahead
+        let (grab_id, not_saved) = match ahead
             .sent(&effective_hash, &title, sid, &ep_nums, true)
             .await
-            .ok()
-            .flatten();
+        {
+            Ok(id) => (id, None),
+            Err(e) => (None, Some(e)),
+        };
         added
             .recorded(&state.db, &qbit, grab_id, &title, &detail)
             .await;
@@ -248,21 +284,15 @@ async fn send_batch(
         // this series its grab takes these episodes on; for another
         // series nothing stands behind an OK, and none is given.
         if grab_id.is_none() {
-            if crate::models::grabbed_torrents::join_pending_grab(
+            join_running_grab(
                 &state.db,
                 &effective_hash,
                 sid,
                 &ep_nums,
-                crate::models::grabbed_torrents::ChosenBy::Person,
+                ChosenBy::Person,
+                not_saved,
             )
-            .await
-            .is_none()
-            {
-                return Err((
-                    axum::http::StatusCode::CONFLICT,
-                    "This release is already downloading for another series.".to_string(),
-                ));
-            }
+            .await?;
             already_in = state.client_name(dispatch_client_id).await;
         }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
@@ -530,31 +560,25 @@ async fn send_episode(
             GrabFor::Episode(episode_number),
             false,
         );
-        let grab_id = ahead
-            .sent(&effective_hash, &title, sid, &held, false)
-            .await
-            .ok()
-            .flatten();
+        let (grab_id, not_saved) =
+            match ahead.sent(&effective_hash, &title, sid, &held, false).await {
+                Ok(id) => (id, None),
+                Err(e) => (None, Some(e)),
+            };
         added
             .recorded(&state.db, &qbit, grab_id, &title, &detail)
             .await;
         // As in `grab_batch_result`: an OK has a grab behind it.
         if grab_id.is_none() {
-            if crate::models::grabbed_torrents::join_pending_grab(
+            join_running_grab(
                 &state.db,
                 &effective_hash,
                 sid,
                 &held,
-                crate::models::grabbed_torrents::ChosenBy::Person,
+                ChosenBy::Person,
+                not_saved,
             )
-            .await
-            .is_none()
-            {
-                return Err((
-                    axum::http::StatusCode::CONFLICT,
-                    "This release is already downloading for another series.".to_string(),
-                ));
-            }
+            .await?;
             already_in = state.client_name(dispatch_client_id).await;
         }
         // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.

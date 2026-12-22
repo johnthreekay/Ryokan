@@ -35,9 +35,9 @@ use crate::services::{media, post_processing};
 /// (no series, empty title, or a live row for the hash that this series
 /// can't join).
 ///
-/// `Err` when the database did not take the row but may later. The torrent
-/// runs, and without a row nothing imports it, so the caller keeps the
-/// pending grab for another try.
+/// `Err` when the database did not take the grab, or the series it is for,
+/// but may later. The torrent runs, and without a row nothing imports it, so
+/// the caller keeps the pending grab for another try.
 ///
 /// `filenames` comes from [`selected_file_names`]: the client's whole list in
 /// its order, an empty name for each file left out. Auto-expand routes only
@@ -71,7 +71,7 @@ pub async fn commit_grab_and_expand(
             return Ok(None);
         }
         None => match link_series(state, row, &filenames, release_title, is_batch)
-            .await
+            .await?
             .0
         {
             Some(id) => id,
@@ -173,15 +173,28 @@ pub async fn commit_grab_and_expand(
             // by itself becomes the person's. The grab's own flow drives auto-expand.
             // For another series nothing is recorded (the callers refuse that before
             // the client is asked).
-            let Some(id) = grabbed_torrents::join_pending_grab(
+            let held = grabbed_torrents::join_pending_grab(
                 &state.db,
                 &row.info_hash,
                 series_id,
                 &ep_nums,
                 grabbed_torrents::ChosenBy::Person,
             )
-            .await
-            else {
+            .await;
+            let held = match held {
+                Ok(held) => held,
+                Err(e) => {
+                    logger::error(
+                        &state.db,
+                        LogCategory::Grab,
+                        "The pick could not be added to the grab that is downloading",
+                        &format!("{} ({})", e, row.info_hash),
+                    )
+                    .await;
+                    return Err(e.to_string());
+                }
+            };
+            let Some(id) = held else {
                 logger::debug(
                     &state.db,
                     LogCategory::Grab,
@@ -300,7 +313,7 @@ pub async fn commit_grab_and_expand(
 /// database was busy or the disk full. A broken constraint stays broken (the
 /// series is gone), and trying forever would hold the release's pending
 /// grab open.
-fn may_pass_later(error: &sqlx::Error) -> bool {
+pub(crate) fn may_pass_later(error: &sqlx::Error) -> bool {
     !matches!(error, sqlx::Error::Database(e) if e.kind() != sqlx::error::ErrorKind::Other)
 }
 
@@ -450,19 +463,24 @@ pub(crate) fn selected_file_names<'a>(
 /// no series Ryokan may link it to, or has no title to go by. `row` is the
 /// preview, whose file list shows what the release holds, and `filenames`
 /// its selection ([`selected_file_names`]).
+///
+/// `Err` when the database did not take the series but may later.
 pub async fn link_series(
     state: &AppState,
     row: &PendingGrab,
     filenames: &[String],
     release_title: &str,
     is_batch: bool,
-) -> (
-    Option<i64>,
-    Option<crate::services::library_link::LibraryLinkOutcome>,
-) {
+) -> Result<
+    (
+        Option<i64>,
+        Option<crate::services::library_link::LibraryLinkOutcome>,
+    ),
+    String,
+> {
     use crate::services::library_link::{LibraryLinkOutcome, ReleaseFiles};
     if release_title.trim().is_empty() {
-        return (None, None);
+        return Ok((None, None));
     }
     crate::services::library_link::wait_for_named_adds(&state.db, release_title).await;
     let files =
@@ -491,8 +509,9 @@ pub async fn link_series(
         | LibraryLinkOutcome::DetailFetchFailed { .. }
         | LibraryLinkOutcome::SearchFailed { .. }
         | LibraryLinkOutcome::NoMatch { .. } => None,
+        LibraryLinkOutcome::SeriesNotSaved { error } => return Err(error.clone()),
     };
-    (series_id, Some(outcome))
+    Ok((series_id, Some(outcome)))
 }
 
 /// [`episode_numbers_for_commit`] for a library series. A pack that holds a

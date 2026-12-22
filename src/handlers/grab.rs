@@ -388,7 +388,9 @@ async fn link_report(
         | LibraryLinkOutcome::HoldsMore { al_title }
         | LibraryLinkOutcome::AutoAddDisabled { al_title, .. }
         | LibraryLinkOutcome::DetailFetchFailed { al_title, .. } => Some(al_title.clone()),
-        LibraryLinkOutcome::SearchFailed { .. } | LibraryLinkOutcome::NoMatch { .. } => None,
+        LibraryLinkOutcome::SeriesNotSaved { .. }
+        | LibraryLinkOutcome::SearchFailed { .. }
+        | LibraryLinkOutcome::NoMatch { .. } => None,
     };
     (outcome.tag().to_string(), title)
 }
@@ -1181,7 +1183,15 @@ pub async fn grab_confirm(
     if held_by.is_some() && row.series_id.is_none() && release_title != row.info_hash {
         let (series_id, outcome) =
             grab_commit::link_series(&state, &row, &selected_filenames, &release_title, is_batch)
-                .await;
+                .await
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!(
+                            "Ryokan could not save the series, so nothing was grabbed. Try Confirm again. ({e})"
+                        ),
+                    )
+                })?;
         row.series_id = series_id;
         link = outcome;
     }
@@ -1260,34 +1270,34 @@ pub async fn grab_confirm(
 
     // Commit before deleting the pending row: a failed commit leaves it for
     // another Confirm, or for the sweep.
+    let not_saved = |e: String| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "The torrent started, but Ryokan could not save the grab. Try Confirm again. ({e})"
+            ),
+        )
+    };
     if row.series_id.is_none() && link.is_none() && release_title != row.info_hash {
         let (series_id, outcome) =
             grab_commit::link_series(&state, &row, &selected_filenames, &release_title, is_batch)
-                .await;
+                .await
+                .map_err(not_saved)?;
         row.series_id = series_id;
         link = outcome;
     }
     let new_grab_id = match (row.series_id, &link) {
         // Looked up just now, and there is no series to record it for.
         (None, Some(_)) => None,
-        _ => {
-            grab_commit::commit_grab_and_expand(
-                &state,
-                &row,
-                selected_filenames,
-                &release_title,
-                is_batch,
-            )
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!(
-                        "The torrent started, but Ryokan could not save the grab. Try Confirm again. ({e})"
-                    ),
-                )
-            })?
-        }
+        _ => grab_commit::commit_grab_and_expand(
+            &state,
+            &row,
+            selected_filenames,
+            &release_title,
+            is_batch,
+        )
+        .await
+        .map_err(not_saved)?,
     };
 
     // The picked files are the grab's own now. Not for an abandoned picker
@@ -2883,6 +2893,79 @@ mod tests {
             ("[1,2]", 1, 2, false, false),
             "(episode list, grab rows, grabbed tag rows, still Ryokan's own pick, preview open)"
         );
+    }
+
+    /// The same, with the database busy as the pick is to join the grab.
+    /// Confirm says so and the preview stays, or the picked episode would be on
+    /// no grab's list. Pressed again, it joins. When the browser is gone
+    /// instead, the walkaway sweep joins it.
+    #[tokio::test]
+    async fn a_pick_the_database_kept_from_joining_is_joined_on_the_next_try() {
+        for browser_dies in [false, true] {
+            let db = in_memory_pool().await;
+            let series_id = seed_pack_preview(&db, "pid-join-busy").await;
+            crate::models::grabbed_torrents::record_grab(
+                &db,
+                VALID_HASH,
+                PACK_TITLE,
+                series_id,
+                &[1],
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER busy BEFORE UPDATE OF episode_numbers ON grabbed_torrents \
+                 BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            let client = std::sync::Arc::new(FlakyClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            let confirm = || {
+                grab_confirm(
+                    State(state.clone()),
+                    Json(GrabConfirmForm {
+                        preview_id: "pid-join-busy".into(),
+                        wanted_indices: vec![1],
+                        unblock: false,
+                    }),
+                )
+            };
+
+            let res = confirm().await;
+            let Err((status, message)) = res else {
+                panic!("the picked episode is on no grab: {res:?}");
+            };
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(message.contains("database is locked"), "{message}");
+            assert_eq!(
+                grabs(&db).await,
+                [("pending".to_string(), "[1]".to_string())]
+            );
+            assert_eq!(commit_footprint(&db, "pid-join-busy").await, (1, 0, true));
+
+            sqlx::query("DROP TRIGGER busy").execute(&db).await.unwrap();
+            if browser_dies {
+                sqlx::query("UPDATE pending_grabs SET heartbeat_at = 0")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(crate::services::grab_sweep::sweep_once(&state).await, Ok(1));
+            } else {
+                assert!(confirm().await.expect("the retry joins").ok);
+            }
+            let case = format!("browser dies: {browser_dies}");
+            assert_eq!(
+                grabs(&db).await,
+                [("pending".to_string(), "[1,2]".to_string())],
+                "{case}"
+            );
+            assert_eq!(grabbed_tags(&db).await, [2], "{case}");
+            assert!(!commit_footprint(&db, "pid-join-busy").await.2, "{case}");
+        }
     }
 
     /// The same, with the pack downloading for another series: refused

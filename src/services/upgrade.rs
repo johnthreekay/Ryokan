@@ -1246,7 +1246,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     // own row, or the pending grab of this series the
                     // release already is.
                     if grab_id.is_none()
-                        && crate::models::grabbed_torrents::join_pending_grab(
+                        && !crate::models::grabbed_torrents::join_pending_grab(
                             &state.db,
                             &canonical_id,
                             row.id,
@@ -1254,7 +1254,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             crate::models::grabbed_torrents::ChosenBy::Ryokan,
                         )
                         .await
-                        .is_none()
+                        .is_ok_and(|joined| joined.is_some())
                     {
                         continue;
                     }

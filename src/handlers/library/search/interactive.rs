@@ -18,7 +18,7 @@ use super::super::reconcile::{
     resolve_error_status, resolve_series_context, resolve_tracked_series,
 };
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
-use super::grab::joins_own_download;
+use super::grab::{join_running_grab, joins_own_download};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::group_filter::GroupFilter;
 
@@ -979,7 +979,7 @@ async fn search_and_send_batch(
             )
             .await;
             if let Some(sid) = series_id_for_grab {
-                let grab_id = ahead
+                let (grab_id, not_saved) = match ahead
                     .sent(
                         &effective_hash,
                         &result.title,
@@ -988,30 +988,30 @@ async fn search_and_send_batch(
                         result.is_batch,
                     )
                     .await
-                    .ok()
-                    .flatten();
+                {
+                    Ok(id) => (id, None),
+                    Err(e) => (None, Some(e)),
+                };
                 added
                     .recorded(&state.db, &qbit, grab_id, &result.title, &detail)
                     .await;
                 // As in `grab::grab_batch_result`: an OK has a grab
                 // behind it.
                 if grab_id.is_none()
-                    && crate::models::grabbed_torrents::join_pending_grab(
+                    && let Err((status, message)) = join_running_grab(
                         &state.db,
                         &effective_hash,
                         sid,
                         &ep_nums,
                         crate::models::grabbed_torrents::ChosenBy::BatchSearch,
+                        not_saved,
                     )
                     .await
-                    .is_none()
                 {
-                    let message =
-                        "This release is already downloading for another series.".to_string();
                     if let Some(h) = &progress_handle {
                         h.emit("done", "warn", &message, None, true).await;
                     }
-                    return Err((axum::http::StatusCode::CONFLICT, message));
+                    return Err((status, message));
                 }
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {

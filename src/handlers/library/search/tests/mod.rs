@@ -2487,6 +2487,126 @@ mod handler_endpoints {
         assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
     }
 
+    /// The database was busy when the second pick was to join. The answer
+    /// blames no other series, and the pick sent again joins.
+    #[tokio::test]
+    async fn a_pick_the_database_kept_from_joining_can_be_sent_again() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let series_id = grab_fixture(&db, 813, "Joined Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        install_grab_pool(&state, Arc::new(GrabRecordingClient::new())).await;
+        let _ = grab_shared_release(&state, 813, 1)
+            .await
+            .expect("first grab");
+        sqlx::query(
+            "CREATE TRIGGER busy BEFORE UPDATE OF episode_numbers ON grabbed_torrents \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let refused = grab_shared_release(&state, 813, 2).await;
+
+        let Err((status, message)) = refused else {
+            panic!("answered OK with the episode on no grab");
+        };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!message.contains("another series"), "{message}");
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1]);
+
+        sqlx::query("DROP TRIGGER busy").execute(&db).await.unwrap();
+        let _ = grab_shared_release(&state, 813, 2)
+            .await
+            .expect("sent again");
+        let claimed: Vec<String> =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(claimed, ["[1,2]"]);
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
+    /// A pick sent while another connection holds the database, for the
+    /// whole grab or only from when the client is asked. With its row written
+    /// ahead, the grab is there and the answer is OK. With no row at all, the
+    /// answer blames no other series, and the pick sent again is saved.
+    #[tokio::test]
+    async fn a_pick_sent_to_a_locked_database_is_saved_or_can_be_sent_again() {
+        use crate::test_support::{build_test_app_state, lockable_pool};
+
+        for (batch, whole_grab) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("batch {batch}, locked for the whole grab {whole_grab}");
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = lockable_pool(dir.path()).await;
+            grab_fixture(&db, 814, "Locked Show").await;
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(GrabRecordingClient {
+                add_takes: std::time::Duration::from_millis(300),
+                ..GrabRecordingClient::new()
+            });
+            install_grab_pool(&state, client.clone()).await;
+            let grab = || async {
+                if !batch {
+                    return grab_shared_release(&state, 814, 1).await;
+                }
+                super::super::grab::grab_batch_result(
+                    axum::extract::State(state.clone()),
+                    axum::extract::Path(814),
+                    axum::extract::Json(serde_json::json!({
+                        "url": format!("magnet:?xt=urn:btih:{SHARED_HASH}"),
+                        "title": "[Group] Locked Show - 01-03 (1080p)",
+                        "group": "Group",
+                        "resolution": "1080p",
+                        "info_hash": SHARED_HASH,
+                    })),
+                )
+                .await
+            };
+            let rows = || async {
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT state, episode_numbers FROM grabbed_torrents",
+                )
+                .fetch_all(&db)
+                .await
+                .unwrap()
+            };
+            let pending = |episodes: &str| [("pending".to_string(), episodes.to_string())];
+
+            if !whole_grab {
+                let lock = async {
+                    while client.add_calls().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    db.begin_with("BEGIN IMMEDIATE").await.unwrap()
+                };
+                let (answer, writer) = tokio::join!(grab(), lock);
+                writer.rollback().await.unwrap();
+                assert!(answer.is_ok(), "{case}: {answer:?}");
+                // An empty list imports every file by its name.
+                assert_eq!(rows().await, pending("[]"), "{case}");
+                continue;
+            }
+            let writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let answer = grab().await;
+            writer.rollback().await.unwrap();
+            let Err((status, message)) = answer else {
+                panic!("{case}: answered OK with no grab");
+            };
+            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(message.contains("Grab it again"), "{case}: {message}");
+            assert_eq!(client.add_calls().len(), 1, "{case}");
+            assert_eq!(rows().await, [], "{case}");
+
+            assert!(grab().await.is_ok(), "{case}: sent again");
+            let episodes = if batch { "[1,2,3]" } else { "[1]" };
+            assert_eq!(rows().await, pending(episodes), "{case}");
+        }
+    }
+
     #[tokio::test]
     async fn a_release_downloading_for_another_series_is_not_answered_with_ok() {
         // The same release grabbed on a second series while it

@@ -46,8 +46,8 @@ use crate::models::log::LogCategory;
 use crate::models::{config, metadata_cache, series};
 use crate::services::download_client::{DownloadClient, wait_for_files};
 use crate::services::grab_commit::{
-    GrabFor, GrabSeries, file_slot_episodes, grab_episode_list, relative_title_episodes,
-    series_names,
+    GrabFor, GrabSeries, file_slot_episodes, grab_episode_list, may_pass_later,
+    relative_title_episodes, series_names,
 };
 use crate::services::identify::{self, Franchise};
 use crate::services::manual_import::mapping::entry_from_detail;
@@ -99,6 +99,10 @@ pub enum LibraryLinkOutcome {
     /// apart from `NoMatch` so the toast doesn't claim the show isn't on
     /// AniList.
     DetailFetchFailed { al_id: i64, al_title: String },
+    /// The database was too busy to add the series, and may take it a moment
+    /// later. A caller answers with the error or tries again, since the
+    /// download runs and nothing would import it.
+    SeriesNotSaved { error: String },
     /// Neither AniList nor MAL answered the search, so whether they have
     /// the show is unknown.
     SearchFailed { parsed_title: String },
@@ -118,6 +122,8 @@ impl LibraryLinkOutcome {
             Self::HoldsMore { .. } => "holds_more",
             Self::AutoAddDisabled { .. } => "auto_add_disabled",
             Self::DetailFetchFailed { .. } => "detail_fetch_failed",
+            // No page is told: every caller answers with the error.
+            Self::SeriesNotSaved { .. } => "series_not_saved",
             Self::SearchFailed { .. } => "search_failed",
             Self::NoMatch { .. } => "no_match",
         }
@@ -1052,6 +1058,11 @@ pub async fn resolve_or_add_series_for_grab(
                 &e.to_string(),
             )
             .await;
+            if may_pass_later(&e) {
+                return LibraryLinkOutcome::SeriesNotSaved {
+                    error: e.to_string(),
+                };
+            }
             return LibraryLinkOutcome::DetailFetchFailed {
                 al_id: top.id,
                 al_title: entry_display_title(&title_pref, &top).to_string(),

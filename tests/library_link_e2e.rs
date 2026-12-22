@@ -23,7 +23,7 @@ use ryokan::services::grab_commit::commit_grab_and_expand;
 use ryokan::services::library_link::{
     LibraryLinkOutcome, ReleaseFiles, resolve_or_add_series_for_grab,
 };
-use ryokan::services::{anibridge, anilist, library_add};
+use ryokan::services::{anibridge, anilist, grab_sweep, library_add};
 use ryokan::test_support::{build_test_app_state, count_series, in_memory_pool, seed_series};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -1874,6 +1874,206 @@ async fn an_abandoned_picker_on_a_film_trilogy_links_nothing() {
     teardown();
     assert_eq!(grab, Ok(None));
     assert_eq!(count_series(&db).await, 0);
+}
+
+// ─── A database too busy to take the series ─────────────────────────
+
+const NEW_PACK: &str = "[Group] Pack Series - 01-03 [1080p]";
+const NEW_PACK_FILES: [&str; 3] = [
+    "[Group] Pack Series - 01 [1080p].mkv",
+    "[Group] Pack Series - 02 [1080p].mkv",
+    "[Group] Pack Series - 03 [1080p].mkv",
+];
+
+/// The database refuses every new row of `table`, and only that.
+async fn refuse_new(db: &sqlx::SqlitePool, table: &str) {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER busy BEFORE INSERT ON {table} \
+         BEGIN SELECT RAISE(ABORT, 'database is locked'); END"
+    )))
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+async fn take_new(db: &sqlx::SqlitePool) {
+    sqlx::query("DROP TRIGGER busy").execute(db).await.unwrap();
+}
+
+/// `(AniList id, episode list)` of every grab.
+async fn grabs_of(db: &sqlx::SqlitePool) -> Vec<(i64, String)> {
+    sqlx::query_as(
+        "SELECT s.anilist_id, g.episode_numbers FROM grabbed_torrents g \
+         JOIN series s ON s.id = g.series_id ORDER BY g.id",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap()
+}
+
+/// A Search page pick of a series not in the library, while the database
+/// can't take the series. The preview is all that says the running torrent
+/// is a grab, so it stays: for Confirm, pressed again, and for the walkaway
+/// sweep's next pass.
+#[tokio::test]
+async fn a_pick_whose_series_the_database_refused_is_recorded_on_the_next_try() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anilist::clear_search_cache_for_tests();
+    mount_show(&mock, "Pack Series", &[(990_415, "Pack Series", 3)]).await;
+
+    for walked_away in [false, true] {
+        let case = format!("walked away: {walked_away}");
+        let db = in_memory_pool().await;
+        let client = FilesClient::listing(&NEW_PACK_FILES);
+        let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+        seed_search_page_preview(&db, NEW_PACK, &NEW_PACK_FILES).await;
+        let confirm = || {
+            grab_confirm(
+                State(state.clone()),
+                Json(GrabConfirmForm {
+                    preview_id: "pid".into(),
+                    wanted_indices: vec![0, 2],
+                    unblock: false,
+                }),
+            )
+        };
+        if walked_away {
+            pending_grabs::set_wanted_indices(&db, "pid", "[0,2]")
+                .await
+                .unwrap();
+            sqlx::query("UPDATE pending_grabs SET heartbeat_at = 0")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+
+        refuse_new(&db, "series").await;
+        if walked_away {
+            assert_eq!(grab_sweep::sweep_once(&state).await, Ok(0), "{case}");
+        } else {
+            let answer = confirm().await;
+            let Err((status, message)) = answer else {
+                panic!("the running torrent is no grab: {answer:?}");
+            };
+            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(message.contains("database is locked"), "{message}");
+        }
+        assert_eq!(count_series(&db).await, 0, "{case}");
+        assert!(
+            pending_grabs::get(&db, "pid").await.unwrap().is_some(),
+            "{case}: nothing else says that the running torrent is a grab"
+        );
+
+        take_new(&db).await;
+        if walked_away {
+            assert_eq!(grab_sweep::sweep_once(&state).await, Ok(1), "{case}");
+        } else {
+            let Json(result) = confirm().await.expect("the retry commits");
+            assert_eq!(result.link_status.as_deref(), Some("added"));
+        }
+        assert_eq!(
+            grabs_of(&db).await,
+            [(990_415, "[1,3]".to_string())],
+            "{case}"
+        );
+        assert_eq!(count_series(&db).await, 1, "{case}");
+        assert!(
+            pending_grabs::get(&db, "pid").await.unwrap().is_none(),
+            "{case}"
+        );
+    }
+    teardown();
+}
+
+/// The same without the picker, for the series and for the grab's own row:
+/// the page is not told that the release was grabbed, and grabbed again it
+/// is recorded.
+#[tokio::test]
+async fn a_direct_grab_the_database_refused_is_not_answered_with_ok() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anilist::clear_search_cache_for_tests();
+    mount_show(&mock, "Pack Series", &[(990_415, "Pack Series", 3)]).await;
+
+    let title = "[Group] Pack Series - 02 [1080p]";
+    for table in ["series", "grabbed_torrents"] {
+        let db = in_memory_pool().await;
+        let client = FilesClient::listing(&["[Group] Pack Series - 02 [1080p].mkv"]);
+        let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+        refuse_new(&db, table).await;
+
+        let answer = grab_release(State(state.clone()), Json(grab_form(title, false))).await;
+
+        let Err((status, message)) = answer else {
+            panic!("{table}: answered OK with no grab: {answer:?}");
+        };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(message.contains("database is locked"), "{table}: {message}");
+        assert_eq!(count_grabs(&db).await, 0, "{table}");
+
+        take_new(&db).await;
+        grab_directly_in(&state, title).await;
+        assert_eq!(
+            grabs_of(&db).await,
+            [(990_415, "[2]".to_string())],
+            "{table}"
+        );
+        assert_eq!(count_series(&db).await, 1, "{table}");
+    }
+    teardown();
+}
+
+/// A write lock held by another connection, as SQLite reports it. A series
+/// refused for good is no such case: waiting for it would hold the preview
+/// open forever.
+#[tokio::test]
+async fn only_a_busy_database_leaves_the_series_for_another_try() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anilist::clear_search_cache_for_tests();
+    mount_show(&mock, "Pack Series", &[(990_415, "Pack Series", 3)]).await;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = ryokan::test_support::lockable_pool(dir.path()).await;
+    let state = build_test_app_state(db.clone(), None);
+    let link =
+        || resolve_or_add_series_for_grab(&state, NEW_PACK, true, ReleaseFiles::Listed(Vec::new()));
+
+    let writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let outcome = link().await;
+    writer.rollback().await.unwrap();
+    assert!(
+        matches!(outcome, LibraryLinkOutcome::SeriesNotSaved { .. }),
+        "{outcome:?}"
+    );
+
+    sqlx::query("CREATE UNIQUE INDEX one_format ON series(format)")
+        .execute(&db)
+        .await
+        .unwrap();
+    let other = seed_series(&db, 1, "Other Show").await;
+    sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+        .bind(other)
+        .execute(&db)
+        .await
+        .unwrap();
+    let outcome = link().await;
+    assert!(
+        matches!(outcome, LibraryLinkOutcome::DetailFetchFailed { .. }),
+        "{outcome:?}"
+    );
+
+    sqlx::query("DROP INDEX one_format")
+        .execute(&db)
+        .await
+        .unwrap();
+    let outcome = link().await;
+    teardown();
+    assert!(
+        matches!(outcome, LibraryLinkOutcome::AutoAdded { .. }),
+        "{outcome:?}"
+    );
 }
 
 /// A trilogy whose title says nothing of being one goes to the client

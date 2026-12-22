@@ -2113,7 +2113,9 @@ async fn a_grab_joined_by_hand_is_no_longer_automatic() {
         .unwrap();
     mark_automatic(&db, id).await.unwrap();
 
-    let joined = join_pending_grab(&db, "joined", series, &[1], ChosenBy::Person).await;
+    let joined = join_pending_grab(&db, "joined", series, &[1], ChosenBy::Person)
+        .await
+        .unwrap();
 
     assert_eq!(joined, Some(id));
     assert!(!is_automatic(&db, id).await);
@@ -2125,21 +2127,31 @@ async fn a_grab_joined_by_hand_is_no_longer_automatic() {
         .unwrap();
     mark_automatic(&db, bare).await.unwrap();
     assert_eq!(
-        join_pending_grab(&db, "bare", series, &[1], ChosenBy::Person).await,
+        join_pending_grab(&db, "bare", series, &[1], ChosenBy::Person)
+            .await
+            .unwrap(),
         Some(bare)
     );
     assert!(!is_automatic(&db, bare).await);
     // One Ryokan joins by itself stays its own.
     mark_automatic(&db, bare).await.unwrap();
-    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Ryokan).await;
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Ryokan)
+        .await
+        .unwrap();
     assert!(is_automatic(&db, bare).await);
     // One that a person's search finds is theirs to land over a file, and
     // still no release they looked at. One they did look at stays that.
-    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Search).await;
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Search)
+        .await
+        .unwrap();
     assert!(!is_automatic(&db, bare).await);
     assert!(!is_picked_by_person(&db, bare).await);
-    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Person).await;
-    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Search).await;
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Person)
+        .await
+        .unwrap();
+    join_pending_grab(&db, "bare", series, &[2], ChosenBy::Search)
+        .await
+        .unwrap();
     assert!(is_picked_by_person(&db, bare).await);
 }
 
@@ -2156,15 +2168,101 @@ async fn a_batch_search_joins_a_grab_without_taking_back_what_was_asked_for() {
         .unwrap();
     mark_automatic(&db, id).await.unwrap();
 
-    join_pending_grab(&db, "pack", series, &[1], ChosenBy::BatchSearch).await;
+    join_pending_grab(&db, "pack", series, &[1], ChosenBy::BatchSearch)
+        .await
+        .unwrap();
     assert!(is_found_by_batch_search(&db, id).await);
 
     for asked in [ChosenBy::Search, ChosenBy::Person] {
-        join_pending_grab(&db, "pack", series, &[1], asked).await;
-        join_pending_grab(&db, "pack", series, &[1], ChosenBy::BatchSearch).await;
+        join_pending_grab(&db, "pack", series, &[1], asked)
+            .await
+            .unwrap();
+        join_pending_grab(&db, "pack", series, &[1], ChosenBy::BatchSearch)
+            .await
+            .unwrap();
         assert!(!is_found_by_batch_search(&db, id).await, "{asked:?}");
         assert!(!is_automatic(&db, id).await, "{asked:?}");
     }
+}
+
+/// A join the busy database refused is no "nothing to join": the pick would
+/// end with its episodes on no grab. Sent again, it is the whole join.
+#[tokio::test]
+async fn a_join_the_database_refused_is_an_error() {
+    for refused in ["automatic", "episode_numbers"] {
+        let db = crate::test_support::in_memory_pool().await;
+        let series = crate::test_support::seed_series(&db, 1, "Show").await;
+        let id = record_grab(&db, "joined", "[N] Show - 01-02 (480p)", series, &[2], true)
+            .await
+            .unwrap()
+            .unwrap();
+        mark_automatic(&db, id).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER busy BEFORE UPDATE OF {refused} ON grabbed_torrents \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END"
+        )))
+        .execute(&db)
+        .await
+        .unwrap();
+        let join = |hash: &'static str| {
+            let db = db.clone();
+            async move { join_pending_grab(&db, hash, series, &[1], ChosenBy::Person).await }
+        };
+
+        let error = join("joined").await.expect_err(refused);
+        assert!(error.to_string().contains("database is locked"), "{error}");
+        assert_eq!(join("other").await.unwrap(), None, "no grab has the hash");
+
+        sqlx::query("DROP TRIGGER busy").execute(&db).await.unwrap();
+        assert_eq!(join("joined").await.unwrap(), Some(id), "{refused}");
+        let grab = get_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!(grab.episode_numbers, [1, 2], "{refused}");
+        assert!(!is_automatic(&db, id).await, "{refused}");
+    }
+}
+
+/// A grab that has it all already is joined without a write, which a locked
+/// database would refuse.
+#[tokio::test]
+async fn a_join_with_nothing_to_write_is_not_refused() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = crate::test_support::lockable_pool(dir.path()).await;
+    let series = crate::test_support::seed_series(&db, 1, "Show").await;
+    for (hash, episodes) in [("picked", &[1, 2][..]), ("ahead", &[]), ("found", &[1, 2])] {
+        record_grab(&db, hash, "[N] Show (480p)", series, episodes, true)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let join = |hash: &'static str, episode: i32, chosen: ChosenBy| {
+        let db = db.clone();
+        async move { join_pending_grab(&db, hash, series, &[episode], chosen).await }
+    };
+    let found = join("found", 1, ChosenBy::Person).await.unwrap().unwrap();
+    mark_automatic(&db, found).await.unwrap();
+    join("found", 1, ChosenBy::Search).await.unwrap();
+
+    let writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    for (hash, episode, chosen, joins) in [
+        ("picked", 2, ChosenBy::Person, true),
+        ("picked", 2, ChosenBy::Search, true),
+        ("ahead", 2, ChosenBy::Person, true),
+        ("found", 2, ChosenBy::Search, true),
+        ("found", 2, ChosenBy::BatchSearch, true),
+        ("found", 2, ChosenBy::Ryokan, true),
+        // The person's pick is news to the grab, and so is the episode.
+        ("found", 2, ChosenBy::Person, false),
+        ("picked", 3, ChosenBy::Person, false),
+    ] {
+        let joined = join(hash, episode, chosen).await;
+        assert_eq!(
+            matches!(joined, Ok(Some(_))),
+            joins,
+            "{hash} {episode} {chosen:?}: {joined:?}"
+        );
+        assert_eq!(joined.is_err(), !joins, "{hash} {episode} {chosen:?}");
+    }
+    writer.rollback().await.unwrap();
 }
 
 /// A release the client never got from the indexer is off the blocklist,

@@ -176,7 +176,10 @@ impl ChosenBy {
 /// The release is already a `pending` grab of this series (picked again
 /// from another episode's list while it downloads): add `episodes` to its
 /// row and return its id, so the caller's tag rows have a grab behind
-/// them. `None` when no pending grab of this series has the hash.
+/// them. `None` when no pending grab of this series has the hash. `Err` is no
+/// such answer: the grab may be there and the database did not take the write.
+/// A grab that has it all already is not written to, so a busy database
+/// can't refuse it.
 ///
 /// For the paths a person waits on, after `sent` / [`record_grab`]
 /// answered `None` ([`record_grab`] itself leaves a pending row alone).
@@ -191,54 +194,55 @@ pub async fn join_pending_grab(
     series_id: i64,
     episodes: &[i32],
     chosen: ChosenBy,
-) -> Option<i64> {
+) -> Result<Option<i64>, sqlx::Error> {
     if hash.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let (id, stored): (i64, String) = sqlx::query_as(
-        "SELECT id, episode_numbers FROM grabbed_torrents \
+    let held: Option<(i64, String, i64)> = sqlx::query_as(
+        "SELECT id, episode_numbers, automatic FROM grabbed_torrents \
          WHERE hash = ? AND series_id = ? AND state = 'pending'",
     )
     .bind(hash)
     .bind(series_id)
     .fetch_optional(db)
-    .await
-    .ok()
-    .flatten()?;
+    .await?;
+    let Some((id, stored, chosen_by)) = held else {
+        return Ok(None);
+    };
     let over = match chosen {
         ChosenBy::Ryokan => None,
-        ChosenBy::BatchSearch => Some("automatic = 1"),
-        ChosenBy::Search | ChosenBy::Person => Some("automatic != 0"),
+        ChosenBy::BatchSearch => (chosen_by == 1).then_some("automatic = 1"),
+        ChosenBy::Search | ChosenBy::Person => {
+            (chosen_by != 0 && chosen_by != chosen.stored()).then_some("automatic != 0")
+        }
     };
     if let Some(over) = over {
-        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE grabbed_torrents SET automatic = ? WHERE id = ? AND {over}"
         )))
         .bind(chosen.stored())
         .bind(id)
         .execute(db)
-        .await;
+        .await?;
     }
     let mut claimed: Vec<i32> = serde_json::from_str(&stored).unwrap_or_default();
     // An empty list (a pack read by its files, a row written ahead)
     // already claims every file.
-    if claimed.is_empty() {
-        return Some(id);
+    if claimed.is_empty() || episodes.iter().all(|e| claimed.contains(e)) {
+        return Ok(Some(id));
     }
     claimed.extend_from_slice(episodes);
     claimed.sort_unstable();
     claimed.dedup();
-    let eps_json = serde_json::to_string(&claimed).ok()?;
-    sqlx::query(
+    let eps_json = serde_json::to_string(&claimed).unwrap_or(stored);
+    let done = sqlx::query(
         "UPDATE grabbed_torrents SET episode_numbers = ? WHERE id = ? AND state = 'pending'",
     )
     .bind(&eps_json)
     .bind(id)
     .execute(db)
-    .await
-    .ok()
-    .filter(|done| done.rows_affected() == 1)
-    .map(|_| id)
+    .await?;
+    Ok((done.rows_affected() == 1).then_some(id))
 }
 
 /// The series of the `pending` grab that holds `hash`, if any. Asked

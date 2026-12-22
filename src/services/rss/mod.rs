@@ -2826,7 +2826,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                         crate::models::grabbed_torrents::ChosenBy::Ryokan,
                     )
                     .await
-                    .is_some();
+                    .is_ok_and(|joined| joined.is_some());
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =
