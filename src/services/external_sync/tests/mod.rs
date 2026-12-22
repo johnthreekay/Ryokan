@@ -119,17 +119,17 @@ fn monitor_mode_for_status_follows_the_owners_mapping() {
 }
 
 #[test]
-fn skip_already_watched_flips_only_watching_to_existing() {
+fn skip_already_watched_flips_only_watching_to_future() {
     // Of a show being watched elsewhere the user wants new episodes, not the
     // back catalog. Nothing of a planned show has been watched, so Planning
     // stays `all`.
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Watching, true),
-        MonitorMode::Existing
+        MonitorMode::Future
     );
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Repeating, true),
-        MonitorMode::Existing
+        MonitorMode::Future
     );
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Planning, true),
@@ -618,7 +618,7 @@ fn merge_pass_keeps_remaining_deferred_when_jikan_partial() {
 }
 
 #[tokio::test]
-async fn merge_skip_already_watched_lands_existing_for_watching_only() {
+async fn merge_skip_already_watched_lands_future_for_watching_only() {
     let db = crate::test_support::in_memory_pool().await;
     let entries = vec![
         entry(
@@ -650,13 +650,81 @@ async fn merge_skip_already_watched_lands_existing_for_watching_only() {
     let planning = series::get_by_anilist_id(&db, 200).await.unwrap().unwrap();
     assert_eq!(
         watching.monitor_mode,
-        MonitorMode::Existing.as_str(),
-        "skip_already_watched flips Watching → existing"
+        MonitorMode::Future.as_str(),
+        "skip_already_watched flips Watching → future"
     );
     assert_eq!(
         planning.monitor_mode,
         MonitorMode::All.as_str(),
         "Planning maps to all whatever the skip flag says"
+    );
+}
+
+/// "Skip already-watched episodes" leaves out what has aired, not what is
+/// still to come: a show followed week to week keeps getting its episodes.
+#[tokio::test]
+async fn a_watching_show_with_the_skip_on_still_gets_its_new_episodes() {
+    use crate::models::config;
+    let db = crate::test_support::in_memory_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    config::save_config(
+        &db,
+        &config::Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let title = "The Detective Is Already Dead Season 2";
+    let id = crate::test_support::seed_series(&db, 152677, title).await;
+    sqlx::query(
+        "UPDATE series SET status = 'RELEASING', format = 'TV', episodes = 13, \
+         monitor_mode = 'existing' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    std::fs::create_dir_all(root.path().join(title)).unwrap();
+    std::fs::write(
+        root.path().join(title).join(format!("{title} - 01.mkv")),
+        b"x",
+    )
+    .unwrap();
+    // Eleven have aired.
+    for episode in 1..=13_i64 {
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at) \
+             VALUES (?, ?, unixepoch() + ?)",
+        )
+        .bind(id)
+        .bind(episode)
+        .bind((episode - 11) * 7 * 86_400 - 86_400)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let watching = [entry(
+        external_accounts::PROVIDER_ANILIST,
+        152677,
+        NormalizedStatus::Watching,
+    )];
+    let outcome = merge_into_library(
+        &db,
+        &watching,
+        &HashMap::new(),
+        &prefs_with_skip_already_watched(),
+        None,
+    )
+    .await;
+    assert_eq!(outcome.monitor_mode_updated, 1);
+    assert_eq!(
+        crate::models::monitoring::get_monitored_episode_numbers(&db, id)
+            .await
+            .unwrap(),
+        [12, 13]
     );
 }
 

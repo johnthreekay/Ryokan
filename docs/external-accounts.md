@@ -38,7 +38,7 @@ A synced series is monitored by its status on your list:
 | Watching, Plan to Watch | All Episodes |
 | Paused, Dropped, Completed | None |
 
-With **Skip already-watched episodes** on, a series you're Watching is set to Existing Episodes instead, so its earlier episodes aren't downloaded.
+With **Skip already-watched episodes** on, a series you're Watching is set to Future Episodes instead. The episodes that have already aired aren't downloaded, and new ones are as they come out.
 
 If you pick a mode yourself under **Episode monitoring**, Ryokan keeps it and the sync leaves that series alone. When that's the case, the menu shows **pinned** beside the episode count. To have the series follow your list again, pick **Sync from AniList** (or **MyAnimeList**) in the same menu, and Ryokan reads your list straight away.
 
