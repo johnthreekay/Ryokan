@@ -18,6 +18,8 @@
 //!     enabled plugin's RPC methods on an existing web session.
 //!   - File priorities are 0 / 1 / 4 / 7 (Skip / Low / Normal / High),
 //!     not qBit's 0 / 1 / 6 / 7. Ryokan writes 0 and 4; `1` would mean Low.
+//!   - Deluge can break on removing an unfinished torrent
+//!     ([`DelugeClient::make_removable`]).
 //!   - Duplicate adds are detected by message text: the error code
 //!     varies across versions (deluge-dev ticket 3507).
 //!   - `core.get_torrent_status` has no `has_metadata` field (Deluge 2.x,
@@ -46,6 +48,11 @@ const DELUGE_PRIO_NORMAL: i32 = 4;
 /// Metadata wait for the selective and paused adds, the same as qBit's:
 /// an interactive grab waits on it.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long [`DelugeClient::make_removable`] waits to see the recheck. A
+/// check with little to read can be over between two polls.
+const RECHECK_WAIT: Duration = Duration::from_secs(1);
+const RECHECK_POLL: Duration = Duration::from_millis(50);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -399,6 +406,49 @@ impl DelugeClient {
         }
     }
 
+    /// Get an unfinished torrent into a state Deluge can remove it from.
+    ///
+    /// Deluge keeps unfinished torrents in an internal set, and a torrent
+    /// with nothing left to download (its wanted files done, or every file
+    /// skipped) leaves it. A file wanted again while the torrent is paused
+    /// or queued makes it unfinished without putting it back. Removing it
+    /// then raises after libtorrent has dropped it, and the entry left
+    /// behind hangs every list and stops Deluge saving its torrent list
+    /// until it restarts, which loses the torrents added since.
+    ///
+    /// The API doesn't show that set, so every unfinished torrent is
+    /// rechecked first: Deluge puts back a torrent it sees checking.
+    /// Pausing comes before that because it takes the torrent out of
+    /// Deluge's queue, whose limits could otherwise hold the check.
+    async fn make_removable(&self, info_hash: &str) -> Result<(), String> {
+        let status = |keys: Value| async move {
+            serde_json::from_value::<DelugeRawTorrent>(
+                self.connected_rpc("core.get_torrent_status", json!([info_hash, keys]))
+                    .await?,
+            )
+            .map_err(|e| format!("Deluge remove status parse failed: {e}"))
+        };
+        let torrent = status(json!(["is_finished", "files"])).await?;
+        // Without metadata it never finished, and there is nothing to check.
+        if torrent.is_finished || torrent.files.is_empty() {
+            return Ok(());
+        }
+        self.connected_rpc("core.pause_torrent", json!([[info_hash]]))
+            .await?;
+        self.connected_rpc("core.force_recheck", json!([[info_hash]]))
+            .await?;
+        let start = Instant::now();
+        loop {
+            let checking = status(json!(["state"])).await?.state == "Checking";
+            // After the read, not before: the state can show a moment
+            // ahead of the set.
+            tokio::time::sleep(RECHECK_POLL).await;
+            if checking || start.elapsed() >= RECHECK_WAIT {
+                return Ok(());
+            }
+        }
+    }
+
     /// The add, duplicate detection and labeling behind `add_torrent` and
     /// `add_torrent_paused`.
     async fn add_torrent_inner(
@@ -504,18 +554,20 @@ impl DownloadClient for DelugeClient {
         super::check_release_url(url)?;
         // As with qBit 5.x, a magnet added paused never fetches its
         // metadata (no peer handshake), so `get_files` stays empty and the
-        // picker hangs. Instead: add running, wait for metadata, mark
-        // every file skipped, then pause. The torrent is active only
-        // during the metadata fetch.
+        // picker hangs. Instead: add running, wait for metadata, then
+        // pause. The torrent is active only during the metadata fetch.
+        //
+        // The files stay wanted, unlike qBit's: Deluge counts a torrent
+        // with every file skipped as finished, and wanting them again on
+        // Confirm leaves one it can't remove (`make_removable`).
         if info_hash.is_empty() {
             // No hash to poll by: a plain paused add.
             return self.add_torrent_inner(url, info_hash, true).await;
         }
 
         let outcome = self.add_torrent_inner(url, info_hash, false).await?;
-        // Leave an existing torrent's priorities and state alone: skipping
-        // every file and pausing would wipe an earlier grab's selection
-        // and stop its download for good.
+        // Leave an existing torrent running: a pause would stop an earlier
+        // grab's download for good.
         if outcome == AddOutcome::AlreadyPresent {
             return Ok(outcome);
         }
@@ -524,14 +576,14 @@ impl DownloadClient for DelugeClient {
         // `files` is empty until metadata arrives.
         let start = Instant::now();
         let mut delay = Duration::from_millis(500);
-        let file_count = loop {
+        loop {
             let status: DelugeRawTorrent = serde_json::from_value(
                 self.connected_rpc("core.get_torrent_status", json!([hash_lc, ["files"]]))
                     .await?,
             )
             .map_err(|e| format!("Deluge metadata-poll parse failed: {e}"))?;
             if !status.files.is_empty() {
-                break status.files.len();
+                break;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
                 // Left running with every file wanted: the picker shows a
@@ -541,16 +593,7 @@ impl DownloadClient for DelugeClient {
             }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(2));
-        };
-
-        // `set_torrent_options` takes a full-length priority array.
-        let skip_all: Vec<i32> = vec![DELUGE_PRIO_SKIP; file_count];
-        let _: Value = self
-            .connected_rpc(
-                "core.set_torrent_options",
-                json!([[hash_lc.clone()], {"file_priorities": skip_all}]),
-            )
-            .await?;
+        }
 
         // Metadata is in, so pausing now is safe.
         let _: Value = self
@@ -705,6 +748,7 @@ impl DownloadClient for DelugeClient {
     }
 
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String> {
+        self.make_removable(info_hash).await?;
         // One hash, not a list (`core.remove_torrents` takes a list).
         self.connected_rpc("core.remove_torrent", json!([info_hash, delete_files]))
             .await?;
@@ -1361,6 +1405,50 @@ mod tests {
         );
         eprintln!("A7 delete(true) verified");
         eprintln!("narrowed-smoke passed");
+    }
+
+    /// Live smoke for removing an unfinished torrent: one straight from
+    /// the picker, and one paused with every file skipped and then wanted
+    /// again, which Deluge 2.2.0 can't remove by itself. A failure leaves
+    /// that Deluge broken until it restarts.
+    ///
+    ///     RYOKAN_DELUGE_E2E=1 cargo test \
+    ///       deluge::tests::live_smoke_remove_unfinished -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore = "requires live Deluge at localhost:8112 + transmission-create"]
+    async fn live_smoke_remove_unfinished() {
+        if std::env::var("RYOKAN_DELUGE_E2E").is_err() {
+            eprintln!("skipping (set RYOKAN_DELUGE_E2E=1 to run against localhost:8112)");
+            return;
+        }
+        let Some((_tmp_guard, torrent_path)) =
+            super::super::test_helpers::build_named_torrent("remove_unfinished")
+        else {
+            return;
+        };
+        let base_url = "http://localhost:8112";
+        let label = "ryokan-e2e-remove";
+        let client = DelugeClient::new(base_url, "deluge", label);
+
+        for skipped_first in [false, true] {
+            let hash = upload_torrent_file_deluge(base_url, "deluge", label, &torrent_path).await;
+            let all: Vec<usize> = (0..client.get_files(&hash).await.unwrap().len()).collect();
+            client
+                .add_torrent_paused(&format!("magnet:?xt=urn:btih:{hash}"), &hash)
+                .await
+                .expect("the preview");
+            if skipped_first {
+                client.set_file_wanted(&hash, &all, false).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            client.set_file_wanted(&hash, &all, true).await.unwrap();
+            client.resume(&hash).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+
+            client.delete(&hash, true).await.expect("the Remove");
+            let after = client.list_scoped().await.expect("the list after it");
+            assert!(!after.iter().any(|t| t.hash.eq_ignore_ascii_case(&hash)));
+        }
     }
 
     /// Live smoke (B2): a torrent under another label stays out of

@@ -219,6 +219,25 @@ pub async fn pending_series_for_hash(db: &SqlitePool, hash: &str) -> Option<i64>
     .flatten()
 }
 
+/// The `pending` grab that holds `hash`, if any ([`pending_series_for_hash`]
+/// with the whole row).
+pub async fn get_pending_by_hash(
+    db: &SqlitePool,
+    hash: &str,
+) -> Result<Option<GrabbedTorrent>, sqlx::Error> {
+    if hash.is_empty() {
+        return Ok(None);
+    }
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {GRAB_COLS} FROM grabbed_torrents \
+         WHERE hash = ? COLLATE NOCASE AND state = 'pending'"
+    )))
+    .bind(hash)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.as_ref().map(row_to_grab))
+}
+
 /// Every hash a live grab holds (lower case), and whether that grab is
 /// `pending`. An imported grab counts until its item leaves the client;
 /// after that, the hash in the client is a download added again.

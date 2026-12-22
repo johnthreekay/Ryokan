@@ -144,9 +144,10 @@ async fn add_torrent_fires_label_set_torrent_with_caller_hash() {
 }
 
 #[tokio::test]
-async fn add_torrent_paused_adds_running_then_skips_all_files_and_pauses() {
+async fn add_torrent_paused_adds_running_then_pauses_with_every_file_wanted() {
     // A magnet added paused never fetches metadata, so the paused add
-    // adds running, waits for metadata, skips every file, then pauses.
+    // adds running, waits for metadata, then pauses. It skips no file:
+    // Deluge would count the torrent as finished.
     let (server, client) = new_fixture().await;
 
     Mock::given(method("POST"))
@@ -179,16 +180,11 @@ async fn add_torrent_paused_adds_running_then_skips_all_files_and_pauses() {
 
     Mock::given(method("POST"))
         .and(path("/json"))
-        .and(body_partial_json(json!({
-            "method": "core.set_torrent_options",
-            "params": [[HASH], {"file_priorities": [0, 0]}],
-        })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "result": null,
-            "error": null,
-            "id": 1,
-        })))
-        .expect(1)
+        .and(body_partial_json(
+            json!({"method": "core.set_torrent_options"}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
         .mount(&server)
         .await;
 

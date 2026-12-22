@@ -107,7 +107,7 @@ pub trait DownloadClient: Send + Sync {
     ///
     /// qBit 5.x and Deluge fetch no metadata for a torrent added paused,
     /// so those impls add it running, wait up to 10 s for metadata, then
-    /// skip every file. The call blocks for that wait.
+    /// stop it (qBit skips every file too). The call blocks for that wait.
     ///
     /// The default is a plain add, which downloads everything.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {

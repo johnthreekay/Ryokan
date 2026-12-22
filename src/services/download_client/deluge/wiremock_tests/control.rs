@@ -6,7 +6,7 @@ use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::new_fixture;
+use super::fixture::{install_rpc, new_fixture};
 use crate::services::download_client::DownloadClient;
 
 const HASH: &str = "aabbcc0011223344";
@@ -54,6 +54,12 @@ async fn resume_sends_list_of_hashes() {
 #[tokio::test]
 async fn delete_sends_single_hash_and_delete_data_true() {
     let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"is_finished": true}),
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path("/json"))
         .and(body_partial_json(json!({
@@ -81,6 +87,12 @@ async fn delete_sends_single_hash_and_delete_data_true() {
 #[tokio::test]
 async fn delete_with_delete_data_false_preserves_data_flag() {
     let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"is_finished": true}),
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path("/json"))
         .and(body_partial_json(json!({

@@ -8,4 +8,5 @@ mod control;
 mod files;
 mod fixture;
 mod list;
+mod remove;
 mod seed_rules;

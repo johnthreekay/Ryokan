@@ -23,10 +23,12 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::models::pending_grabs;
+use crate::models::grabbed_torrents::{self, GrabbedTorrent};
+use crate::models::log::LogCategory;
+use crate::models::{episode_tags, pending_grabs};
 use crate::services::download_client::{self, AddOutcome};
-use crate::services::grab_commit;
 use crate::services::post_processing::single_entry::{self, PackFile};
+use crate::services::{grab_commit, logger};
 
 /// POST body for `/api/grab/preview`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -584,6 +586,7 @@ pub async fn grab_preview(
             )),
         };
     }
+    let lost = grab_without_download(&state.db, &*client, dispatch_client_id, &info_hash).await;
     let outcome = match client.add_torrent_paused(&form.url, &info_hash).await {
         Ok(v) => v,
         Err(e) => {
@@ -592,6 +595,11 @@ pub async fn grab_preview(
         }
     };
     let we_added = matches!(outcome, AddOutcome::Added);
+    // Both have to say so: a list can miss a torrent that has lost its
+    // label, and an add can call a torrent new that is still loading.
+    if we_added && let Some(grab) = lost {
+        end_lost_grab(&state.db, &grab).await;
+    }
     let row_kept = pending_grabs::finish_add(&state.db, &preview_id, we_added)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1130,6 +1138,81 @@ pub async fn grab_confirm(
     }))
 }
 
+/// How old a grab is before a client that doesn't list it has lost it.
+/// qBittorrent and rTorrent fetch a `.torrent` link after answering the
+/// add, so the download shows up moments later.
+const GRAB_ARRIVAL_SECS: i64 = 5;
+
+/// The `pending` grab of this release when `client` no longer has its
+/// download: removed a moment ago, here or in the client, and no reconcile
+/// has ended the row yet. Asked before the preview adds the release again,
+/// which puts the hash back and hides the loss from every reconcile.
+///
+/// `None` when in doubt: a list that failed (a client restarting), or a
+/// grab that went to another client. A held misgrab is the misgrab
+/// sweep's to end.
+async fn grab_without_download(
+    db: &sqlx::SqlitePool,
+    client: &dyn crate::services::download_client::DownloadClient,
+    client_id: i64,
+    info_hash: &str,
+) -> Option<GrabbedTorrent> {
+    let grab = grabbed_torrents::get_pending_by_hash(db, info_hash)
+        .await
+        .ok()
+        .flatten()?;
+    if grab.download_client_id != Some(client_id) || grab.verification.as_deref() == Some("misgrab")
+    {
+        return None;
+    }
+    let gone = || async {
+        client.list_scoped().await.is_ok_and(|items| {
+            !items
+                .iter()
+                .any(|item| item.hash.eq_ignore_ascii_case(info_hash))
+        })
+    };
+    if !gone().await {
+        return None;
+    }
+    let age = crate::services::datetime::sqlite_age_secs(&grab.grabbed_at)?;
+    if age < GRAB_ARRIVAL_SECS {
+        let wait = (GRAB_ARRIVAL_SECS - age.max(0)) as u64;
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+        if !gone().await {
+            return None;
+        }
+    }
+    Some(grab)
+}
+
+/// End a grab [`grab_without_download`] found, as the reconcile would.
+/// Left `pending`, it would pass for the owner of the torrent the preview
+/// added: Confirm would skip no unticked file, and closing the picker
+/// would start the whole release.
+async fn end_lost_grab(db: &sqlx::SqlitePool, grab: &GrabbedTorrent) {
+    let ended =
+        grabbed_torrents::end_unless_filing(db, grab.id, grabbed_torrents::Ending::Removed).await;
+    if !matches!(ended, Ok(grabbed_torrents::Ended::Yes)) {
+        return;
+    }
+    let _ = episode_tags::end_rows_of_grab(
+        db,
+        grab.id,
+        grab.series_id,
+        &grab.torrent_name,
+        episode_tags::GrabEnd::Removed,
+    )
+    .await;
+    logger::info(
+        db,
+        LogCategory::Grab,
+        &format!("Item removed from download client: '{}'", grab.torrent_name),
+        "Marking as removed (not found in client when the release was picked again)",
+    )
+    .await;
+}
+
 /// Take the torrent a preview added out of its client, for a preview that
 /// ends without a grab. Not when it is a recorded grab by now: a preview
 /// row can outlive its own commit, and deleting would leave the episodes
@@ -1138,12 +1221,13 @@ pub async fn grab_confirm(
 /// A grab recorded before the preview opened doesn't count: its torrent
 /// had left the client, and the re-added one is nobody's.
 ///
-/// Never with its files. Every file is skipped before the torrent can
-/// download, so whatever it holds on disk was there before the add (a
-/// release downloaded before Ryokan, a torrent removed with its data
-/// kept), which the client adopts by hash-checking it. A check still
-/// running reads as no progress, so the file list can't prove the folder
-/// empty either. On rTorrent the delete would take the whole folder.
+/// Never with its files. The add stops the torrent before it downloads (on
+/// all but Deluge with every file skipped), so whatever it holds on disk
+/// was there before the add (a release downloaded before Ryokan, a torrent
+/// removed with its data kept), which the client adopts by hash-checking
+/// it. A check still running reads as no progress, so the file list can't
+/// prove the folder empty either. On rTorrent the delete would take the
+/// whole folder.
 pub(crate) async fn take_back_preview(
     db: &sqlx::SqlitePool,
     client: &dyn crate::services::download_client::DownloadClient,
@@ -2893,6 +2977,401 @@ mod tests {
             };
             assert_eq!(*client.calls.lock().unwrap(), expected, "chosen: {chosen}");
         }
+    }
+
+    /// A client that keeps its torrents: a paused add of one it has
+    /// changes nothing and answers `AlreadyPresent`.
+    #[derive(Default)]
+    struct HoldingClient {
+        /// By hash: which of the pack's files are wanted, and whether it
+        /// runs.
+        torrents: std::sync::Mutex<std::collections::HashMap<String, (Vec<bool>, bool)>>,
+        /// The paused add skips every file, as on all but Deluge.
+        add_skips_files: bool,
+        list_fails: bool,
+    }
+
+    impl HoldingClient {
+        fn held(&self) -> Option<(Vec<bool>, bool)> {
+            self.torrents.lock().unwrap().get(VALID_HASH).cloned()
+        }
+
+        fn hold(&self, wanted: bool, running: bool) {
+            self.torrents
+                .lock()
+                .unwrap()
+                .insert(VALID_HASH.into(), (vec![wanted; 3], running));
+        }
+    }
+
+    #[async_trait]
+    impl DownloadClient for HoldingClient {
+        async fn test(&self) -> Result<String, String> {
+            Ok("ok".into())
+        }
+        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+            Err("the picker adds paused".into())
+        }
+        async fn add_torrent_paused(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+            if self.held().is_some() {
+                return Ok(AddOutcome::AlreadyPresent);
+            }
+            self.hold(!self.add_skips_files, false);
+            Ok(AddOutcome::Added)
+        }
+        async fn add_torrent_with_file_filter(
+            &self,
+            _url: &str,
+            _hash: &str,
+            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        ) -> Result<SelectiveOutcome, String> {
+            Err("the picker adds paused".into())
+        }
+        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+            if self.list_fails {
+                return Err("Deluge daemon still starting".into());
+            }
+            Ok(self
+                .held()
+                .map(|(_, running)| DownloadItem {
+                    hash: VALID_HASH.to_uppercase(),
+                    name: PACK_TITLE.into(),
+                    size: 3,
+                    progress: 0.0,
+                    dlspeed: 0,
+                    state: if running { "Downloading" } else { "Paused" }.into(),
+                    category: "ryokan".into(),
+                    eta: 0,
+                    save_path: String::new(),
+                    content_path: String::new(),
+                    state_kind: Default::default(),
+                    seeding_done: false,
+                })
+                .into_iter()
+                .collect())
+        }
+        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+            let (wanted, _) = self.held().unwrap_or_default();
+            Ok(wanted
+                .into_iter()
+                .enumerate()
+                .map(|(i, wanted)| DownloadFile {
+                    name: format!("[Group] Pack Series - {:02} [1080p].mkv", i + 1),
+                    size: 1,
+                    progress: 0.0,
+                    wanted,
+                })
+                .collect())
+        }
+        async fn pause(&self, _hash: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn resume(&self, hash: &str) -> Result<(), String> {
+            let mut torrents = self.torrents.lock().unwrap();
+            torrents.get_mut(hash).ok_or("not found")?.1 = true;
+            Ok(())
+        }
+        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
+            self.torrents.lock().unwrap().remove(hash);
+            Ok(())
+        }
+        async fn set_file_wanted(
+            &self,
+            hash: &str,
+            files: &[usize],
+            wanted: bool,
+        ) -> Result<(), String> {
+            let mut torrents = self.torrents.lock().unwrap();
+            let held = torrents.get_mut(hash).ok_or("not found")?;
+            for &i in files {
+                held.0[i] = wanted;
+            }
+            Ok(())
+        }
+        fn sonarr_impl_name(&self) -> &'static str {
+            "Deluge"
+        }
+    }
+
+    /// Open the picker on the pack for its series and wait for the files.
+    async fn open_pack(state: &AppState, series_id: i64) -> String {
+        // A confirm starts auto-expand, which asks the metadata providers.
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        let Json(created) = grab_preview(
+            State(state.clone()),
+            Json(GrabPreviewForm {
+                url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
+                info_hash: VALID_HASH.into(),
+                series_id: Some(series_id),
+                release_metadata: serde_json::json!({"title": PACK_TITLE, "is_batch": true}),
+                indexer_id: None,
+            }),
+        )
+        .await
+        .expect("preview opens");
+        for _ in 0..200 {
+            let row = pending_grabs::get(&state.db, &created.preview_id)
+                .await
+                .unwrap()
+                .expect("the preview is open");
+            if !row.file_list_json.is_empty() {
+                return created.preview_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the file list never arrived");
+    }
+
+    async fn confirm_files(state: &AppState, preview_id: String, wanted: &[usize]) {
+        let Json(result) = grab_confirm(
+            State(state.clone()),
+            Json(GrabConfirmForm {
+                preview_id,
+                wanted_indices: wanted.to_vec(),
+                unblock: false,
+            }),
+        )
+        .await
+        .expect("confirm");
+        assert!(result.ok);
+    }
+
+    async fn cancel_preview(state: &AppState, preview_id: String) {
+        let _ = grab_cancel(
+            State(state.clone()),
+            Json(GrabCancelForm {
+                preview_id,
+                info_hash: None,
+            }),
+        )
+        .await
+        .expect("cancel");
+    }
+
+    /// The pack grabbed whole through the picker eight seconds ago, then
+    /// removed from the client. Its row is still `pending`: no reconcile
+    /// ends a grab this young.
+    async fn pack_grabbed_and_removed(client: &std::sync::Arc<HoldingClient>) -> (AppState, i64) {
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let preview_id = open_pack(&state, series_id).await;
+        confirm_files(&state, preview_id, &[0, 1, 2]).await;
+        assert_eq!(client.held(), Some((vec![true; 3], true)));
+        age_grabs(&db, 8).await;
+        client.delete(VALID_HASH, true).await.unwrap();
+        assert_eq!(grabs(&db).await, [("pending".into(), "[1,2,3]".into())]);
+        (state, series_id)
+    }
+
+    async fn age_grabs(db: &sqlx::SqlitePool, secs: i64) {
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', ?)")
+            .bind(format!("-{secs} seconds"))
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    /// (state, episodes) of every grab, oldest first.
+    async fn grabs(db: &sqlx::SqlitePool) -> Vec<(String, String)> {
+        sqlx::query_as("SELECT state, episode_numbers FROM grabbed_torrents ORDER BY id")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    /// The episodes that read as downloading.
+    async fn grabbed_tags(db: &sqlx::SqlitePool) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE state = 'grabbed' ORDER BY episode_number",
+        )
+        .fetch_all(db)
+        .await
+        .unwrap()
+    }
+
+    /// A batch removed and picked again seconds later: what is ticked now
+    /// is what downloads, and the grab is for those episodes alone. The
+    /// same when the browser dies and the walkaway sweep commits the ticks.
+    #[tokio::test]
+    async fn a_pack_removed_and_picked_again_downloads_only_the_ticked_files() {
+        for add_skips_files in [false, true] {
+            for walked_away in [false, true] {
+                let client = std::sync::Arc::new(HoldingClient {
+                    add_skips_files,
+                    ..Default::default()
+                });
+                let (state, series_id) = pack_grabbed_and_removed(&client).await;
+
+                let preview_id = open_pack(&state, series_id).await;
+                if walked_away {
+                    pending_grabs::set_wanted_indices(&state.db, &preview_id, "[0,1]")
+                        .await
+                        .unwrap();
+                    sqlx::query("UPDATE pending_grabs SET heartbeat_at = 0")
+                        .execute(&state.db)
+                        .await
+                        .unwrap();
+                    crate::services::grab_sweep::sweep_once(&state)
+                        .await
+                        .unwrap();
+                } else {
+                    confirm_files(&state, preview_id, &[0, 1]).await;
+                }
+
+                let case = format!("skips: {add_skips_files}, walked away: {walked_away}");
+                assert_eq!(
+                    client.held(),
+                    Some((vec![true, true, false], true)),
+                    "{case}"
+                );
+                assert_eq!(
+                    grabs(&state.db).await,
+                    [
+                        ("removed".to_string(), "[1,2,3]".to_string()),
+                        ("pending".to_string(), "[1,2]".to_string()),
+                    ],
+                    "{case}"
+                );
+                assert_eq!(grabbed_tags(&state.db).await, [1, 2], "{case}");
+            }
+        }
+    }
+
+    /// A batch removed, then the picker opened on it again and closed:
+    /// nothing downloads and nothing reads as downloading.
+    #[tokio::test]
+    async fn closing_the_picker_on_a_pack_just_removed_starts_nothing() {
+        for add_skips_files in [false, true] {
+            let client = std::sync::Arc::new(HoldingClient {
+                add_skips_files,
+                ..Default::default()
+            });
+            let (state, series_id) = pack_grabbed_and_removed(&client).await;
+
+            let preview_id = open_pack(&state, series_id).await;
+            cancel_preview(&state, preview_id).await;
+
+            assert_eq!(client.held(), None, "skips: {add_skips_files}");
+            assert_eq!(
+                grabs(&state.db).await,
+                [("removed".to_string(), "[1,2,3]".to_string())]
+            );
+            assert!(grabbed_tags(&state.db).await.is_empty());
+        }
+    }
+
+    /// A pack still downloading is only added to, and closing its picker
+    /// changes nothing.
+    #[tokio::test]
+    async fn a_pack_still_in_the_client_keeps_its_grab() {
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        let client = std::sync::Arc::new(HoldingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let first = open_pack(&state, series_id).await;
+        confirm_files(&state, first, &[0]).await;
+        age_grabs(&db, 8).await;
+
+        let again = open_pack(&state, series_id).await;
+        cancel_preview(&state, again).await;
+        assert_eq!(client.held(), Some((vec![true, false, false], true)));
+        assert_eq!(grabs(&db).await, [("pending".into(), "[1]".into())]);
+
+        let again = open_pack(&state, series_id).await;
+        confirm_files(&state, again, &[1]).await;
+        assert_eq!(client.held(), Some((vec![true, true, false], true)));
+        assert_eq!(grabs(&db).await, [("pending".into(), "[1,2]".into())]);
+    }
+
+    /// The preview ends a grab only when the client that has it answered
+    /// without it: not on a failed list, not for a grab sent to another
+    /// client, and not a misgrab held for the user to judge.
+    #[tokio::test]
+    async fn a_preview_ends_no_grab_it_cannot_tell_is_lost() {
+        let cases = [
+            ("list failed", ""),
+            (
+                "another client",
+                "UPDATE grabbed_torrents SET download_client_id = 2",
+            ),
+            (
+                "held misgrab",
+                "UPDATE grabbed_torrents SET verification = 'misgrab', misgrab_action = 'flagged'",
+            ),
+        ];
+        for (case, change) in cases {
+            let db = in_memory_pool().await;
+            let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+            let grab = grabbed_torrents::record_grab(
+                &db,
+                VALID_HASH,
+                PACK_TITLE,
+                series_id,
+                &[1, 2, 3],
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            grabbed_torrents::set_download_client(&db, grab, Some(1))
+                .await
+                .unwrap();
+            age_grabs(&db, 8).await;
+            if !change.is_empty() {
+                sqlx::query(change).execute(&db).await.unwrap();
+            }
+            let client = std::sync::Arc::new(HoldingClient {
+                list_fails: change.is_empty(),
+                ..Default::default()
+            });
+            let state = build_test_app_state(db.clone(), Some(client));
+
+            let _ = open_pack(&state, series_id).await;
+
+            assert_eq!(
+                grabs(&db).await,
+                [("pending".to_string(), "[1,2,3]".to_string())],
+                "{case}"
+            );
+        }
+    }
+
+    /// A grab made a moment ago whose torrent the client is still
+    /// fetching: the preview waits for it instead of calling it lost.
+    #[tokio::test]
+    async fn a_grab_still_on_its_way_to_the_client_is_not_lost() {
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        let grab =
+            grabbed_torrents::record_grab(&db, VALID_HASH, PACK_TITLE, series_id, &[1, 2, 3], true)
+                .await
+                .unwrap()
+                .unwrap();
+        grabbed_torrents::set_download_client(&db, grab, Some(1))
+            .await
+            .unwrap();
+        age_grabs(&db, 2).await;
+        let client = std::sync::Arc::new(HoldingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let arriving = client.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            arriving.hold(true, true);
+        });
+
+        let preview_id = open_pack(&state, series_id).await;
+        cancel_preview(&state, preview_id).await;
+
+        assert_eq!(client.held(), Some((vec![true; 3], true)));
+        assert_eq!(grabs(&db).await, [("pending".into(), "[1,2,3]".into())]);
     }
 
     /// A preview row that outlived its own commit: the cancel on close
