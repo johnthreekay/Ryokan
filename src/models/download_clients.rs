@@ -250,8 +250,9 @@ pub async fn set_remove_failed(db: &SqlitePool, id: i64, on: bool) -> Result<(),
 /// Delete the row and, in the same transaction, NULL every pin naming
 /// it: `indexers`, `config.nyaa_download_client_id` and
 /// `grabbed_torrents`. A grab stamped with a client that no longer
-/// exists would stay pending forever; with no stamp, post-processing
-/// falls back to the default and can mark it removed.
+/// exists would stay pending forever. With no stamp, post-processing
+/// asks every client that could hold it, and an hour after the delete
+/// it can mark the grab removed.
 ///
 /// A deleted default is replaced by the lowest-id survivor of its
 /// protocol, so grabs don't fail until someone picks a new one.
@@ -280,7 +281,9 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE grabbed_torrents SET download_client_id = NULL WHERE download_client_id = ?",
+        "UPDATE grabbed_torrents
+         SET download_client_id = NULL, client_deleted_at = CURRENT_TIMESTAMP
+         WHERE download_client_id = ?",
     )
     .bind(id)
     .execute(&mut *tx)

@@ -2695,6 +2695,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await
     .ok();
+    // When the grab's client entry was deleted. The user may be adding it
+    // again (`grabbed_torrents::may_get_its_client_back`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN client_deleted_at TEXT")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

@@ -286,6 +286,32 @@ async fn poll(state: &AppState, anilist_id: i64) -> Vec<EpisodeProgress> {
         .0
 }
 
+/// The series page's poll, with SABnzbd the only client that is set up: its
+/// list says nothing about a torrent whose client's entry was deleted.
+#[tokio::test]
+async fn the_poll_ends_no_torrent_grab_on_a_usenet_clients_word() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9050, "Lifecycle Show").await;
+    let grab = pending_grab(&db, series_id, &[2], UPGRADE, HASH_B).await;
+    grabbed_torrents::set_download_client(&db, grab, None)
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
+        clients: [(5, usenet_client() as Arc<dyn DownloadClient>)].into(),
+        default_torrent_id: None,
+        default_usenet_id: Some(5),
+    });
+
+    poll(&state, 9050).await;
+    assert_eq!(grab_state(&db, grab).await, "pending");
+
+    // A torrent client answers that it does not have it.
+    let state = build_test_app_state(db.clone(), Some(Recorder::listing(vec![])));
+    poll(&state, 9050).await;
+    assert_eq!(grab_state(&db, grab).await, "removed");
+}
+
 // ─── Cancel download ────────────────────────────────────────────────
 
 #[tokio::test]

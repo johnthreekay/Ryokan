@@ -4611,26 +4611,11 @@ async fn import_pending(
     // (`download_client_id`), each client listed once. A client that
     // fails to list leaves only its own grabs pending.
     use std::collections::HashSet;
-    // An unstamped grab can be on either protocol's default; it matches
-    // only in the client that has it.
-    let default_ids: Vec<i64> = {
-        let pool = state.download_clients.read().await.clone();
-        let mut v = Vec::new();
-        if let Some(id) = pool.default_torrent_id {
-            v.push(id);
-        }
-        if let Some(id) = pool.default_usenet_id
-            && !v.contains(&id)
-        {
-            v.push(id);
-        }
-        v
-    };
 
     // Clear the client stamp of a pending grab whose client row is gone,
-    // so it falls back to the default. Before the fan-out, so it runs even
-    // when every grab names a gone client. A disabled client keeps its
-    // grabs' stamps: the download is still in it, and the default would
+    // so it is looked for in the others. Before the fan-out, so it runs
+    // even when every grab names a gone client. A disabled client keeps its
+    // grabs' stamps: the download is still in it, and another client would
     // say "not here" and mark the grab removed. Such a grab waits until
     // its client is back in the pool.
     for grab in &pending {
@@ -4646,7 +4631,7 @@ async fn import_pending(
     }
 
     let mut needed_ids: HashSet<i64> = HashSet::new();
-    // Re-read so the cleared stamps fall back to the defaults.
+    // Re-read for the cleared stamps.
     let pending = match grabbed_torrents::get_all_pending(&state.db).await {
         Ok(p) => p,
         Err(e) => {
@@ -4660,14 +4645,16 @@ async fn import_pending(
             return;
         }
     };
+    // An unstamped grab is looked for in every client that could hold it
+    // (`DownloadClientPool::could_hold`), not only the default: a client
+    // that was deleted and added again still has its downloads.
+    let pool = state.download_clients.read().await.clone();
+    let candidates_of = |grab: &grabbed_torrents::GrabbedTorrent| match grab.download_client_id {
+        Some(id) => vec![id],
+        None => pool.could_hold(&grab.hash),
+    };
     for grab in &pending {
-        if let Some(id) = grab.download_client_id {
-            needed_ids.insert(id);
-        } else {
-            for id in &default_ids {
-                needed_ids.insert(*id);
-            }
-        }
+        needed_ids.extend(candidates_of(grab));
     }
     if needed_ids.is_empty() {
         // No client in the pool for any grab.
@@ -4782,16 +4769,17 @@ async fn import_pending(
             }
             _ => continue,
         };
-        // An unstamped grab takes the first default that has its hash;
+        // An unstamped grab takes the first client that has its hash;
         // Ryokan never adds one download to two clients.
-        let candidate_ids: Vec<i64> = match grab.download_client_id {
-            Some(id) => vec![id],
-            None => default_ids.clone(),
-        };
+        let candidate_ids = candidates_of(&grab);
+        // "Not there" is only known once every client it could be in has
+        // answered. One that is down, or not set up again yet, may hold it.
+        let all_listed =
+            !candidate_ids.is_empty() && candidate_ids.iter().all(|cid| clients.contains_key(cid));
         // A grab recorded with no hash is found first (`hashless`); one
         // that cannot be told apart from the listed downloads waits.
         if grab.hash.is_empty() {
-            if !candidate_ids.iter().all(|cid| clients.contains_key(cid)) {
+            if !all_listed {
                 continue;
             }
             let listed: Vec<&crate::services::download_client::DownloadItem> = candidate_ids
@@ -4812,7 +4800,6 @@ async fn import_pending(
                 hashless::Hashless::NotThere => {}
             }
         }
-        let grab = &grab;
         let mut hit: Option<(
             i64,
             std::sync::Arc<dyn DownloadClient>,
@@ -4832,23 +4819,20 @@ async fn import_pending(
                 break;
             }
         }
-        // On a miss, the first reachable candidate stands in; with none
-        // reachable the grab waits.
-        let Some(grab_client_id) = hit.as_ref().map(|(id, _, _)| *id).or_else(|| {
-            candidate_ids
-                .iter()
-                .find(|cid| clients.contains_key(cid))
-                .copied()
-        }) else {
-            continue;
-        };
-        let Some(client) = clients.get(&grab_client_id).cloned() else {
-            continue;
-        };
-        let matched: Option<&crate::services::download_client::DownloadItem> =
-            hit.as_ref().map(|(_, _, t)| t);
+        // Found, so the row can name its client again: from here on only
+        // that one's list and its Settings count for the grab.
+        if let Some((id, _, _)) = &hit
+            && grab.download_client_id.is_none()
+        {
+            let _ = grabbed_torrents::set_download_client(&state.db, grab.id, Some(*id)).await;
+            grab.download_client_id = Some(*id);
+        }
+        let grab = &grab;
 
-        let Some(torrent) = matched else {
+        let Some((grab_client_id, client, torrent)) = hit else {
+            if !all_listed {
+                continue;
+            }
             // Under a new id, the next pass finds it by that.
             let listed = candidate_ids
                 .iter()
@@ -4865,6 +4849,8 @@ async fn import_pending(
             end_if_gone_from_client(state, grab, listed_at).await;
             continue;
         };
+
+        let torrent = &torrent;
 
         retried::remember(&state.db, grab, torrent).await;
 
@@ -5574,7 +5560,8 @@ async fn give_up_if_never_told_apart(
 }
 
 /// End a grab that is not in its client's list: one over a minute old was
-/// removed there, or never arrived.
+/// removed there, or never arrived. Not one whose client's entry was just
+/// deleted (`may_get_its_client_back`).
 ///
 /// The minute counts up to `listed_at`, when the list was taken, not to
 /// now: a slow pass would otherwise mark a fresh grab removed while it
@@ -5589,6 +5576,7 @@ async fn end_if_gone_from_client(
     let stale_when_listed =
         state::sqlite_age_secs(&grab.grabbed_at).is_some_and(|age| age - listing_age_secs > 60);
     if !stale_when_listed
+        || grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
         || !grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
             .await
             .unwrap_or(false)
@@ -5666,9 +5654,9 @@ async fn advance_state_without_import(state: &AppState, cfg: &config::Config) ->
         .collect();
 
     for grab in &pending {
-        // A grab whose client's row is gone can be in any of them, as one
-        // that never had a client can. A client that is only switched off
-        // keeps its grabs.
+        // A grab whose client's row is gone can be in any client of its
+        // kind, as one that never had a client can (`could_hold`). A client
+        // that is only switched off keeps its grabs.
         let its_client = match grab.download_client_id {
             Some(id)
                 if !listed_at.contains_key(&id)
@@ -5682,11 +5670,17 @@ async fn advance_state_without_import(state: &AppState, cfg: &config::Config) ->
             id => id,
         };
         // When the lists it should be in were taken (the oldest). `None`
-        // when one of them did not come, which sorts first: then a download
-        // that is not listed may still be there.
+        // when one of them did not come, which sorts first, or no client
+        // could hold it: then a download that is not listed may still be
+        // there.
         let its_lists = match its_client {
             Some(id) => listed_at.get(&id).copied().flatten(),
-            None => listed_at.values().min().copied().flatten(),
+            None => pool
+                .could_hold(&grab.hash)
+                .iter()
+                .map(|id| listed_at.get(id).copied().flatten())
+                .min()
+                .flatten(),
         };
         let hash = if grab.hash.is_empty() {
             // As in the import pass (`hashless`).

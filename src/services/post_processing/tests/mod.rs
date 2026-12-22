@@ -30,6 +30,7 @@ mod sabnzbd_failures;
 mod script_at_work;
 mod seed_rules;
 mod tvdb_tags;
+mod unstamped;
 mod walk_video_files;
 
 /// Serializes every test that takes the production `POST_PROC_LOCK`,

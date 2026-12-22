@@ -1203,7 +1203,7 @@ pub async fn imports_routed_files_only(db: &SqlitePool, grab_id: i64) -> bool {
 }
 
 /// Stamp the `download_clients.id` that received the grab. NULL means
-/// post-processing asks the current default.
+/// post-processing asks every client that could hold it.
 pub async fn set_download_client(
     db: &SqlitePool,
     grab_id: i64,
@@ -1215,6 +1215,20 @@ pub async fn set_download_client(
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Whether the grab's client entry was deleted within the last hour. The
+/// download may be in a client the user is about to add again, so that no
+/// other one has it does not mean it is gone. True on a failed read.
+pub async fn may_get_its_client_back(db: &SqlitePool, grab_id: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM grabbed_torrents WHERE id = ? AND download_client_id IS NULL
+         AND client_deleted_at > datetime('now', '-1 hour')",
+    )
+    .bind(grab_id)
+    .fetch_optional(db)
+    .await
+    .map_or(true, |row| row.is_some())
 }
 
 /// Whether a `pending` or `imported` grab has `info_hash`.

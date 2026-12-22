@@ -2465,11 +2465,13 @@ async fn a_refused_release_is_replaced_once(grabbed: &str) {
     let job = "8961b021-0358-40cd-b4a7-3ba5fd41d23e";
     let grab_id =
         ryokan::test_support::seed_grabbed_torrent(&state.db, series_id, job, best, &[3]).await;
-    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', ?)")
-        .bind(grabbed)
-        .execute(&state.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', ?), download_client_id = 1",
+    )
+    .bind(grabbed)
+    .execute(&state.db)
+    .await
+    .unwrap();
     let client = install_recording_default_torrent_client(&state).await;
     client.listed.lock().unwrap().push(DownloadItem {
         hash: job.to_string(),
