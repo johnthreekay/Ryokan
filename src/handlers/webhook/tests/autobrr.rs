@@ -1122,8 +1122,10 @@ async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
 
 #[tokio::test]
 async fn a_pushed_season_pack_is_recorded_as_a_batch() {
-    // A pack by title alone, with no episode numbers, is still a batch.
-    let (state, _, count) = pushed_app(
+    // A pack by title alone, with no episode numbers, is still a batch, and
+    // holds the whole season: recorded with none, nothing showed it
+    // downloading and a search fetched every episode again.
+    let (state, id, count) = pushed_app(
         "Sousou no Frieren",
         "Frieren: Beyond Journey's End",
         28,
@@ -1146,7 +1148,22 @@ async fn a_pushed_season_pack_is_recorded_as_a_batch() {
             .fetch_one(&state.db)
             .await
             .unwrap();
-    assert_eq!((is_batch, episodes.as_str()), (1, "[]"));
+    let whole: Vec<i32> = (1..=28).collect();
+    assert_eq!(is_batch, 1);
+    assert_eq!(
+        serde_json::from_str::<Vec<i32>>(&episodes).unwrap(),
+        whole,
+        "{episodes}"
+    );
+    let tagged: Vec<i32> = sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags \
+         WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(tagged, whole);
 }
 
 #[tokio::test]

@@ -876,6 +876,68 @@ async fn a_pack_with_no_range_is_taken_once_for_its_series_and_not_for_another()
     );
 }
 
+#[tokio::test]
+async fn a_pack_with_no_range_shows_its_season_downloading() {
+    // Recorded with no episode, the season read as missing while its pack
+    // downloaded, and a search fetched every episode again.
+    let rig = Rig::new().await;
+    let id = rig
+        .series(140439, "Mob Psycho 100 III", 12, "FINISHED")
+        .await;
+    const PACK: &str = "[EMBER] Mob Psycho 100 (2022) (Season 3) [1080p] [Dual Audio HEVC WEBRip] (Mob Psycho 100 III) (Batch)";
+    rig.serve(&[item(PACK, &hash(0x61))]).await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x61)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+    let whole: std::collections::HashSet<i32> = (1..=12).collect();
+    assert_eq!(
+        ryokan::models::episode_tags::downloading_episodes(&rig.db, id).await,
+        whole
+    );
+    let tags = ryokan::models::episode_tags::get_for_series(&rig.db, id)
+        .await
+        .unwrap();
+    assert_eq!(tags.len(), 12);
+    assert!(tags.values().all(|tag| tag.state == "grabbed"), "{tags:?}");
+}
+
+#[tokio::test]
+async fn a_later_revision_of_a_downloading_pack_with_no_range_is_still_taken() {
+    // The pack's row lists every episode. Its `v2` is the same item at a
+    // later revision, not another release holding some of its episodes.
+    let rig = Rig::new().await;
+    rig.series(9218, "Tengen Toppa Gurren Lagann", 27, "FINISHED")
+        .await;
+    rig.serve(&[item(
+        "[BHA] Tengen Toppa Gurren Lagann (Batch) [BD 1080p]",
+        &hash(0x62),
+    )])
+    .await;
+    assert_eq!(rig.sync().await.grabbed, 1, "{:#?}", rig.decisions().await);
+    rig.serve(&[
+        item(
+            "[BHA] Tengen Toppa Gurren Lagann (Batch) [BD 1080p][v2]",
+            &hash(0x63),
+        ),
+        item(
+            "[BHB] Tengen Toppa Gurren Lagann - 03 [BD 1080p]",
+            &hash(0x64),
+        ),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x62), hash(0x63)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
 // ── The blocklist and the client ─────────────────────────────────────
 
 #[tokio::test]

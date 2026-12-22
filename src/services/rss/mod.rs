@@ -10,7 +10,7 @@ use crate::{
     AppState,
     models::log::LogCategory,
     models::{config, episode_tags, local_metadata, mal_entry_titles, monitoring, rss, series},
-    services::grab_commit::GrabSeries,
+    services::grab_commit::{GrabFor, GrabSeries, grab_episode_list},
     services::group_filter::GroupFilter,
     services::scoring,
     services::source::{self, ClassificationResult, Resolution, Source},
@@ -2422,7 +2422,14 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 .await;
                 // The client's own id (the hash, or SABnzbd's nzo_id), which
                 // post-processing matches on.
-                let ep_list: Vec<i32> = cand.found.resolved_eps.iter().copied().collect();
+                let ep_list = recorded_episodes(
+                    &state.db,
+                    &cand.found.series,
+                    &cand.item.title,
+                    &covered,
+                    cand.item.is_batch,
+                )
+                .await;
                 let grab_id = ahead
                     .sent(
                         &canonical_id,
@@ -3003,6 +3010,28 @@ impl<'a> Gates<'a> {
     }
 }
 
+/// The episodes a grab records on its row and tags as downloading, as the
+/// searches record them: the ones its title `named`, or for a pack that names
+/// no range every episode of the series (`grab_episode_list`). Recorded with
+/// none, nothing shows the season downloading and a search fetches it again.
+pub(crate) async fn recorded_episodes(
+    db: &sqlx::SqlitePool,
+    series: &series::Series,
+    title: &str,
+    named: &[i32],
+    is_batch: bool,
+) -> Vec<i32> {
+    if !named.is_empty() || !is_batch {
+        return named.to_vec();
+    }
+    grab_episode_list(
+        title,
+        &GrabSeries::of(db, series).await,
+        GrabFor::Whole,
+        true,
+    )
+}
+
 /// A pushed release (autobrr) that Ryokan takes.
 pub struct PushedGrab {
     pub series: series::Series,
@@ -3262,16 +3291,26 @@ impl CanonicalHistory {
     /// A grab still pending: its own series and episode list, which say
     /// more than its title does (a pick of three files from a pack, a
     /// release grabbed by hand under a name the matcher would not take).
-    /// A grab with no list (a pack that names no range, or one whose
-    /// client has not answered yet) is read from its title, and holds
-    /// its whole series when that names no episode either.
+    /// A grab with no list (its client has not answered yet), and a pack
+    /// recorded with all its title can mean, is read from its title, and
+    /// holds its whole series when that names no episode: a later revision
+    /// of a pack that names no range is then the same item.
     fn insert_grab(
         &mut self,
         grab: &crate::models::grabbed_torrents::GrabbedTorrent,
         all_meta: &[SeriesMeta],
     ) {
         let mut resolved: HashSet<i32> = grab.episode_numbers.iter().copied().collect();
-        if resolved.is_empty()
+        let whole = || {
+            all_meta
+                .iter()
+                .find(|meta| grab.is_batch && meta.series.id == grab.series_id)
+                .map(|meta| {
+                    grab_episode_list(&grab.torrent_name, &meta.grab_series, GrabFor::Whole, true)
+                })
+                .is_some_and(|all| !all.is_empty() && all.iter().all(|ep| resolved.contains(ep)))
+        };
+        if (resolved.is_empty() || whole())
             && let Some(found) =
                 identified_series_match(&title_item(&grab.torrent_name), all_meta).found()
             && found.series.id == grab.series_id

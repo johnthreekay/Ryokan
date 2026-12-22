@@ -531,6 +531,14 @@ pub async fn webhook_autobrr(
         }
     };
 
+    let recorded = rss::recorded_episodes(
+        &state.db,
+        &series,
+        &payload.torrent_name,
+        &ep_nums,
+        is_batch,
+    )
+    .await;
     // Record the grab under the client's own id (`canonical_id`: the
     // hash for BT, SAB's `nzo_id`). With no row the release is already in
     // the client, so nothing is unwound: the stamps below are skipped.
@@ -539,7 +547,7 @@ pub async fn webhook_autobrr(
             &canonical_id,
             &payload.torrent_name,
             series.id,
-            &ep_nums,
+            &recorded,
             is_batch,
         )
         .await
@@ -550,7 +558,7 @@ pub async fn webhook_autobrr(
     // episode reads as missing while it downloads, and a search grabs it
     // again.
     if grab_id.is_some() {
-        for ep in &ep_nums {
+        for ep in &recorded {
             let _ = crate::models::episode_tags::record_grab(
                 &state.db,
                 series.id,
@@ -583,7 +591,7 @@ pub async fn webhook_autobrr(
         crate::services::notifications::emit_grabbed(
             &state,
             series.id,
-            ep_nums.first().copied().unwrap_or(0),
+            recorded.first().copied().unwrap_or(0),
             &payload.torrent_name,
             indexer,
             None,
