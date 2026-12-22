@@ -402,6 +402,43 @@ pub struct DownloadClientIdForm {
     pub id: i64,
 }
 
+/// The sources set to use client `row` that it could not serve as a
+/// `new_kind`: a torrent source and SABnzbd, or the other way round. Each
+/// source's own form checks its client's protocol, which a change of the
+/// client's Type goes around. A feed whose protocol is not known yet is left
+/// to the check made per release (`AppState::client_for_source`).
+async fn pins_it_would_strand(
+    state: &AppState,
+    row: &DownloadClientRow,
+    new_kind: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    use crate::services::download_client::{protocol_for_client_kind, protocol_for_indexer_kind};
+    let new = protocol_for_client_kind(new_kind);
+    if new == protocol_for_client_kind(&row.kind) {
+        return Ok(Vec::new());
+    }
+    let mut sources = Vec::new();
+    let nyaa_pin = crate::models::config::get_config(&state.db)
+        .await?
+        .and_then(|cfg| cfg.nyaa_download_client_id);
+    if nyaa_pin == Some(row.id) && new != Some("torrent") {
+        sources.push("Nyaa".to_string());
+    }
+    for indexer in crate::models::indexers::list_all(&state.db).await? {
+        let protocol = protocol_for_indexer_kind(&indexer.kind);
+        if indexer.download_client_id == Some(row.id) && protocol.is_some() && protocol != new {
+            sources.push(indexer.name);
+        }
+    }
+    for feed in crate::models::direct_rss_feeds::list_all(&state.db).await? {
+        let protocol = Some(feed.detected_protocol.as_str()).filter(|p| !p.is_empty());
+        if feed.download_client_id == Some(row.id) && protocol.is_some() && protocol != new {
+            sources.push(feed.name);
+        }
+    }
+    Ok(sources)
+}
+
 #[utoipa::path(
     post,
     path = "/settings/download-clients/upsert",
@@ -469,6 +506,29 @@ pub async fn settings_download_clients_upsert(
             is_htmx,
             "/settings?tab=downloads&err=This+client+was+deleted.+Nothing+was+saved.",
         );
+    }
+    if let Some(row) = &stored {
+        match pins_it_would_strand(&state, row, &form.kind).await {
+            Ok(sources) if sources.is_empty() => {}
+            answer => {
+                let msg = match answer {
+                    Ok(sources) => format!(
+                        "{} is the client for {}, whose releases the new type can't download. \
+                         Choose another client there first, or add a new client instead. \
+                         Nothing was saved.",
+                        row.name,
+                        sources.join(", ")
+                    ),
+                    Err(e) => {
+                        format!("Couldn't read what uses this client, so nothing was saved: {e}")
+                    }
+                };
+                return crate::handlers::responses::htmx_aware_redirect(
+                    is_htmx,
+                    &format!("/settings?tab=downloads&err={}", urlencoding::encode(&msg)),
+                );
+            }
+        }
     }
     let password = match crate::handlers::secret_field::resolve(
         &form.password,
@@ -1492,6 +1552,125 @@ mod tests {
             html.contains("Local qBit"),
             "freshly-added row should appear in the response: {html}"
         );
+    }
+
+    /// A torrent client saved as SABnzbd would be sent its torrent sources'
+    /// magnets. The save is refused while a source names it.
+    #[tokio::test]
+    async fn a_type_change_is_refused_while_a_source_needs_the_old_one() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let _ = settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(upsert_form(None, "Seedbox")),
+        )
+        .await;
+        let id: i64 = sqlx::query_scalar("SELECT id FROM download_clients")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        crate::models::config::save_config(&db, &Default::default())
+            .await
+            .unwrap();
+        let sources = [
+            (
+                "Tracker",
+                "INSERT INTO indexers (name, kind, url, download_client_id) \
+                 VALUES ('Tracker', 'torznab', 'http://t', ?)",
+                "DELETE FROM indexers",
+            ),
+            (
+                "Nyaa",
+                "UPDATE config SET nyaa_download_client_id = ?",
+                "UPDATE config SET nyaa_download_client_id = NULL",
+            ),
+            (
+                "Feed",
+                "INSERT INTO direct_rss_feeds (name, url, detected_protocol, download_client_id) \
+                 VALUES ('Feed', 'http://f', 'torrent', ?)",
+                "DELETE FROM direct_rss_feeds",
+            ),
+        ];
+        let save_as = async |kind: &str| {
+            let mut form = upsert_form(Some(id), "Seedbox");
+            form.kind = kind.to_string();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let kind = get_by_id(&db, id).await.unwrap().unwrap().kind;
+            (extract_location(resp), kind)
+        };
+
+        for (source, pin, unpin) in sources {
+            sqlx::query(pin).bind(id).execute(&db).await.unwrap();
+            let (answer, kind) = save_as("sabnzbd").await;
+            assert!(answer.contains("err="), "{source}: {answer}");
+            assert!(answer.contains(source), "{answer}");
+            assert_eq!(kind, "qbittorrent", "{source}: nothing is saved");
+            // Another torrent client in its place serves the source as well.
+            assert_eq!(save_as("deluge").await.1, "deluge");
+            assert_eq!(save_as("qbittorrent").await.1, "qbittorrent");
+            sqlx::query(unpin).execute(&db).await.unwrap();
+        }
+        assert_eq!(save_as("sabnzbd").await.1, "sabnzbd");
+
+        // A row that is mismatched already can be put right.
+        sqlx::query(sources[0].1)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(save_as("qbittorrent").await.1, "qbittorrent");
+    }
+
+    /// What was sent to the torrent client is not in SABnzbd, whose list
+    /// would mark the grab removed.
+    #[tokio::test]
+    async fn a_type_change_takes_the_clients_id_off_its_grabs() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let id = crate::models::download_clients::insert(
+            &db,
+            DownloadClientForm {
+                name: "Seedbox",
+                kind: "qbittorrent",
+                url: "http://localhost:8080",
+                username: "",
+                password: "",
+                label: "",
+                download_path: "",
+                enabled: true,
+                is_default: false,
+            },
+        )
+        .await
+        .unwrap();
+        let series = crate::test_support::seed_series(&db, 77, "Show").await;
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let grab =
+            crate::test_support::seed_grabbed_torrent(&db, series, hash, "Show - 01", &[1]).await;
+        crate::models::grabbed_torrents::set_download_client(&db, grab, Some(id))
+            .await
+            .unwrap();
+        for (kind, stamp) in [("deluge", Some(id)), ("sabnzbd", None)] {
+            let mut form = upsert_form(Some(id), "Seedbox");
+            form.kind = kind.to_string();
+            let _ = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let row = crate::models::grabbed_torrents::get_by_id(&db, grab)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.download_client_id, stamp, "{kind}");
+        }
     }
 
     #[tokio::test]

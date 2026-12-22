@@ -133,6 +133,8 @@ The download keeps the client it was sent to, so changing a default later doesn'
 
 If the client set on an indexer, a feed or the Nyaa card is turned off, Ryokan grabs nothing from that source until you turn the client back on or choose another one. It doesn't use the default client instead. Settings → Indexers marks such a client **(turned off)**, and System → Logs says which source is waiting.
 
+You can't change a client's type from a torrent client to SABnzbd, or back, while an indexer, a feed or the Nyaa card that needs the old type is set to it. Add a new client instead.
+
 ## Troubleshooting
 
 ### Test fails

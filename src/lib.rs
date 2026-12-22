@@ -183,8 +183,9 @@ impl AppState {
     /// torrent where it can't be told.
     ///
     /// A pin is a choice, so one that can't be followed is an error and
-    /// never the default: a client that is turned off is still the one the
-    /// user picked. Only a pin whose client was deleted falls through. The refusal
+    /// never the default. A client that is turned off is still the one the
+    /// user picked, and one of the other protocol can't take the release at
+    /// all. Only a pin whose client was deleted falls through. The refusal
     /// goes to the log too, once every six hours: automatic grabs repeat it
     /// on every pass and show it to nobody.
     pub async fn client_for_source(
@@ -196,7 +197,16 @@ impl AppState {
         let pool = self.download_clients.read().await.clone();
         if let Some(pin) = pin {
             let refusal = match pool.clients.get(&pin) {
-                Some(client) => return Ok((client.clone(), pin)),
+                Some(client) if protocol.is_none_or(|p| p == client.protocol()) => {
+                    return Ok((client.clone(), pin));
+                }
+                Some(client) => Some(format!(
+                    "Download client does not fit: {} takes {} downloads, and {source} has {} \
+                     ones. Choose another client for {source} in Settings.",
+                    self.client_name(pin).await.unwrap_or_default(),
+                    client.protocol(),
+                    protocol.unwrap_or("other"),
+                )),
                 None => self.client_name(pin).await.map(|name| {
                     format!(
                         "Download client turned off: releases from {source} go only to {name}. \
@@ -608,6 +618,27 @@ mod resolve_grab_client_tests {
         assert_eq!(id, 1, "a deleted client's pin is no choice any more");
         let (_, id) = state.client_for_nyaa_with_id(None).await.unwrap();
         assert_eq!(id, 1);
+    }
+
+    /// A row's Type can have changed under its pins: a magnet sent to
+    /// SABnzbd is answered OK and never downloads.
+    #[tokio::test]
+    async fn a_pin_to_a_client_of_the_other_protocol_is_refused() {
+        let state = state_with_clients_turned_off().await;
+        for (pin, protocol) in [(2, "torrent"), (1, "usenet")] {
+            let why = state
+                .client_for_source("Tracker", Some(pin), Some(protocol))
+                .await
+                .err()
+                .unwrap();
+            assert!(why.starts_with("Download client does not fit: "), "{why}");
+        }
+        // A feed that does not say what its items are keeps its pin.
+        let (_, id) = state
+            .client_for_source("Feed", Some(2), None)
+            .await
+            .unwrap();
+        assert_eq!(id, 2);
     }
 
     /// A stamp naming a deleted client falls back to the hash heuristic.

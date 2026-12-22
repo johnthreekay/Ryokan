@@ -188,9 +188,22 @@ pub async fn update(
     form: DownloadClientForm<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    // The row first: one deleted in another tab is `RowNotFound` and
-    // nothing is written. Clearing the other defaults first would leave
-    // the protocol with none.
+    // A client changed from torrents to usenet, or back, is another
+    // program: what was sent to the old one is not in it, and its list
+    // would mark those grabs removed. Their stamps go as in [`delete`].
+    sqlx::query(
+        "UPDATE grabbed_torrents
+         SET download_client_id = NULL, client_deleted_at = CURRENT_TIMESTAMP
+         WHERE download_client_id = ?1 AND EXISTS (
+             SELECT 1 FROM download_clients WHERE id = ?1 AND (kind = 'sabnzbd') != ?2)",
+    )
+    .bind(id)
+    .bind(protocol_for_kind(form.kind) == Some("usenet"))
+    .execute(&mut *tx)
+    .await?;
+    // The row before the defaults: one deleted in another tab is
+    // `RowNotFound` and nothing is written. Clearing the other defaults
+    // first would leave the protocol with none.
     let updated = sqlx::query(
         "UPDATE download_clients
          SET name = ?, kind = ?, url = ?, username = ?, password = ?, label = ?,
