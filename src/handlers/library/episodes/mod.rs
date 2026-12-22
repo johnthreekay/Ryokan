@@ -14,6 +14,7 @@ use serde::Serialize;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents};
+use crate::services::own_season::{self, Doubts};
 use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 use crate::services::{auto_search, logger, media};
@@ -278,6 +279,7 @@ pub(super) use crate::services::post_processing::remove_stamped_source_paths;
     responses(
         (status = 200, description = "File deleted", body = serde_json::Value),
         (status = 400, description = "Series not in library or no file found"),
+        (status = 409, description = "The file's name leaves open which episode it is"),
         (status = 502, description = "Metadata fetch failed"),
     ),
 )]
@@ -344,7 +346,35 @@ async fn delete_file_of(
         media::scan_series_folder(&cfg.media_root, &tracked.folder_name).await,
     )
     .await;
+    let files = own_season::surest_first(&state.db, tracked.id, files).await;
     let target = files.held().find(|f| f.holds(episode_number));
+
+    // `Show - 23 The Origin of Blind Obedience - 2` reads as episode 2 and
+    // is episode 23, and `Show S2 - 05` is season 2's. With no other file
+    // for the episode, or once that one is deleted, a click would take it.
+    if let Some(file) = target
+        && Doubts::load(&state.db, &tracked).await.about(file)
+    {
+        logger::info(
+            &state.db,
+            LogCategory::Library,
+            &format!(
+                "Did not delete '{}' of '{}': its name does not say for sure that it is episode {}",
+                file.filename, tracked.title, episode_number
+            ),
+            "",
+        )
+        .await;
+        return json_err(
+            axum::http::StatusCode::CONFLICT,
+            &format!(
+                "Nothing was deleted: \"{}\" doesn't say for sure that it is episode {}. If it is, \
+                 delete the file yourself, or add the show's name as written there to the \
+                 alternate titles.",
+                file.filename, episode_number
+            ),
+        );
+    }
 
     match target {
         None => json_err(

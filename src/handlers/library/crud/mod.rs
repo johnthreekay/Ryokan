@@ -1786,6 +1786,7 @@ pub(crate) async fn reclassify_on_disk_episode(
         media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await,
     )
     .await;
+    let files = own_season::surest_first(&state.db, series_row.id, files).await;
     let file = files.shown().find(|f| f.holds(episode_number)).ok_or((
         axum::http::StatusCode::NOT_FOUND,
         format!(

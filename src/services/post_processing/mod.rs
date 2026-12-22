@@ -847,6 +847,44 @@ fn numbers_an_extra(path: &str, anchors: &crate::services::release_title::Series
             && media::parse_file_path(path).is_some())
 }
 
+/// Whether a file of the series named `OVA 01` is its episode 1. An unknown
+/// format is not taken for an OVA entry's by what replaces or deletes.
+pub(crate) fn specials_are_episodes(row: &series::Series) -> bool {
+    !row.format.trim().is_empty() && !media::is_tv_format(&row.format)
+}
+
+/// Whether the episode the scan read off a library file's name may not be
+/// the one in the file: another number of the name can be it as well (`Show -
+/// 23 The Origin of Blind Obedience - 2`), or the number is the show's own,
+/// a special's or an extra's. `false` says nothing of the show in the name.
+pub(crate) fn episode_is_in_doubt(
+    rel_path: &str,
+    anchors: &crate::services::release_title::SeriesAnchors,
+    specials_are_episodes: bool,
+) -> bool {
+    use crate::services::release_title::{self, ClaimRule};
+    let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    let lower = base.to_lowercase();
+    let Some(scanned) = media::library_span(&lower, anchors) else {
+        return true;
+    };
+    if (scanned.special && !specials_are_episodes) || name_is_an_extra(rel_path, anchors) {
+        return true;
+    }
+    // A number the series' name holds (`Kaiju No. 8 - Mission Recon`).
+    if media::parse_episode_span_for(&lower, anchors)
+        .is_none_or(|named| (named.first, named.last) != (scanned.first, scanned.last))
+    {
+        return true;
+    }
+    let parsed = release_title::parse(base);
+    let tagged = parsed
+        .episodes
+        .as_ref()
+        .is_some_and(|claim| claim.rule == ClaimRule::Tag);
+    !tagged && parsed.may_be_another_episode(anchors)
+}
+
 /// What the name of a library file the scan put in an episode's slot says
 /// about it, for the list an import retires. The scan reads a name with no
 /// knowledge of the series and decides a special by place only, which the
@@ -864,17 +902,11 @@ fn library_name_reading(
     specials_are_episodes: bool,
 ) -> Option<Option<i32>> {
     use crate::services::release_title::{self, ClaimRule};
+    if episode_is_in_doubt(rel_path, anchors, specials_are_episodes) {
+        return None;
+    }
     let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
-    let lower = base.to_lowercase();
-    let scanned = media::library_span(&lower, anchors)?;
-    if (scanned.special && !specials_are_episodes) || name_is_an_extra(rel_path, anchors) {
-        return None;
-    }
-    // A number the series' name holds (`Kaiju No. 8 - Mission Recon`).
-    let named = media::parse_episode_span_for(&lower, anchors)?;
-    if (named.first, named.last) != (scanned.first, scanned.last) {
-        return None;
-    }
+    let scanned = media::library_span(&base.to_lowercase(), anchors)?;
     // The name as written: a Roman season marker is upper case.
     let parsed = release_title::parse(base);
     match &parsed.episodes {
@@ -888,16 +920,13 @@ fn library_name_reading(
         None => {}
     }
     // Another entry's name around the same number (`Code Geass R2 - 01`
-    // in Code Geass's folder), or a number before it that may be the
-    // episode (`Show - 23 The Origin of Blind Obedience - 2`). `One Piece
-    // 151 - 100 Million Man!` stays beside its upgrade for it: `Digimon
-    // Adventure 02 - 5 Title` is the same shape, and there 02 is another
-    // show's name.
+    // in Code Geass's folder). `One Piece 151 - 100 Million Man!` stays
+    // beside its upgrade for it: `Digimon Adventure 02 - 5 Title` is the
+    // same shape, and there 02 is another show's name.
     if parsed
         .series_title
         .as_deref()
         .is_some_and(|name| !anchors.knows_every_word_of(name))
-        || parsed.may_be_another_episode(anchors)
     {
         return None;
     }
@@ -978,7 +1007,7 @@ pub(crate) async fn franchise_of(
 /// no other season's marker or name, and the rest. A file Ryokan imported
 /// for the series is the series' whatever its name says. `files` carry the
 /// series' own numbers (`own_season::read_files`).
-async fn split_by_own_name(
+pub(crate) async fn split_by_own_name(
     db: &sqlx::SqlitePool,
     row: &series::Series,
     files: Vec<media::EpisodeFile>,
@@ -986,8 +1015,7 @@ async fn split_by_own_name(
     use crate::services::own_season::{OwnSeason, Owner};
     let base_of = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
     let anchors = crate::services::grab_commit::series_anchors(row);
-    // An unknown format is not taken for an OVA entry's here.
-    let specials_are_episodes = !row.format.trim().is_empty() && !media::is_tv_format(&row.format);
+    let specials_are_episodes = specials_are_episodes(row);
     let read: Vec<(media::EpisodeFile, Option<Option<i32>>)> = files
         .into_iter()
         .map(|f| {

@@ -53,6 +53,11 @@
 //! replaced and deleted under that number only), and the episode it may
 //! hold is not downloaded by itself ([`SeriesFiles::maybe`]).
 //!
+//! Several files can read as one episode, and one of them by mistake
+//! (`Show - 23 The Origin of Blind Obedience - 2` is episode 23). The one
+//! whose name or import says it best is shown and deleted for it
+//! ([`surest_first`]), and Delete leaves a file in doubt ([`Doubts`]).
+//!
 //! An unclear season can also be one that is not known yet. A new series'
 //! relations arrive minutes after its row, and until then nothing says it
 //! is a first season ([`SeriesFiles::undecided_episodes`]). What is
@@ -76,12 +81,13 @@ use sqlx::SqlitePool;
 use crate::models::{local_metadata, series};
 use crate::services::anilist::AnimeEntry;
 use crate::services::anime_relations::{self, EpisodeRange};
-use crate::services::grab_commit::series_anchors;
+use crate::services::grab_commit::{series_anchors, series_names};
 use crate::services::identify::{self, Franchise, SeasonName};
 use crate::services::manual_import::parse::folder_season;
 use crate::services::media::{self, EpisodeFile, folder_names_season, is_library_file};
 use crate::services::numbering::Reading;
-use crate::services::post_processing::{ReleaseNames, franchise_of};
+use crate::services::post_processing::{self, ReleaseNames, franchise_of};
+use crate::services::release_title::SeriesAnchors;
 use crate::services::source::UpgradeRejection;
 use crate::services::{anibridge, monitoring, release_title};
 
@@ -438,6 +444,26 @@ impl OwnSeason {
         self.later
     }
 
+    /// Whether the later `season` is, or may be, the series' own.
+    fn may_be_its_own(&self, season: i32) -> bool {
+        [&self.own, &self.unclear, &self.unconfirmed]
+            .iter()
+            .any(|seasons| seasons.contains(&season))
+    }
+
+    /// Whether a file whose name gives `season` outside a tag (`Show S2 -
+    /// 05`) is another season's, or may still turn out to be. A season that
+    /// is unclear for good is not: a split part's own files say it too. And
+    /// `S1` is the first season's, where a tag's `S01` is only how Ryokan
+    /// names every import.
+    fn is_another_ones(&self, season: i32, first: i32, last: i32) -> bool {
+        match self.owner(Some(season), first, last) {
+            Owner::Series { .. } => season == 1 && self.later,
+            Owner::OtherSeason => true,
+            Owner::Unclear => self.undecided && !self.may_be_its_own(season),
+        }
+    }
+
     /// Whether the show's name in the file ends in the series' own later
     /// season: `Mob Psycho 100 II - S01E03.mkv` is under Ryokan's naming,
     /// which tags every series `S01`, and not the first season's. With more
@@ -598,12 +624,7 @@ impl OwnSeason {
             .iter()
             .any(|f| f.episode_last > self.count.saturating_add(1));
         let later = season.filter(|s| *s != 1);
-        let is_own = |season: i32| {
-            [&self.own, &self.unclear, &self.unconfirmed]
-                .iter()
-                .any(|seasons| seasons.contains(&season))
-        };
-        if later.is_some_and(|season| !is_own(season)) {
+        if later.is_some_and(|season| !self.may_be_its_own(season)) {
             return None;
         }
         let holds = |first: i32, last: i32| {
@@ -1128,6 +1149,132 @@ async fn read_for(
         named_otherwise,
         ..season.read(files, known_total)
     }
+}
+
+/// Which files of a series leave open what episode they are, for a delete
+/// and for the choice between two files of one episode.
+pub struct Doubts {
+    names: Vec<String>,
+    anchors: SeriesAnchors,
+    specials_are_episodes: bool,
+    season: OwnSeason,
+    imports: ReleaseNames,
+}
+
+impl Doubts {
+    pub async fn load(db: &SqlitePool, row: &series::Series) -> Self {
+        Self {
+            names: series_names(row),
+            anchors: series_anchors(row),
+            specials_are_episodes: post_processing::specials_are_episodes(row),
+            season: OwnSeason::of(db, row).await,
+            imports: ReleaseNames::load(db, row.id).await,
+        }
+    }
+
+    /// Whether the number `file` is read by may not be its episode's, or
+    /// its name gives another season, and no import of Ryokan's left it
+    /// there for that episode.
+    pub fn about(&self, file: &EpisodeFile) -> bool {
+        (self.is_another_seasons(file) || self.may_be_another_episode(file))
+            && !self.imports.imported_for_sure(file)
+    }
+
+    /// `Show S2 - 05` beside season 1's episodes. A tag is judged with the
+    /// scan ([`OwnSeason::owner`]).
+    fn is_another_seasons(&self, file: &EpisodeFile) -> bool {
+        file.tag_season().is_none()
+            && marked_season(&file.filename)
+                .flatten()
+                .is_some_and(|season| {
+                    let (first, last) = (file.episode_number, file.episode_last);
+                    self.season.is_another_ones(season, first, last)
+                })
+    }
+
+    /// [`post_processing::episode_is_in_doubt`], where the second number is
+    /// not the series' own season.
+    fn may_be_another_episode(&self, file: &EpisodeFile) -> bool {
+        let in_doubt = |anchors: &SeriesAnchors| {
+            post_processing::episode_is_in_doubt(
+                &file.filename,
+                anchors,
+                self.specials_are_episodes,
+            )
+        };
+        in_doubt(&self.anchors)
+            && self
+                .with_the_season_as_written(file)
+                .is_none_or(|anchors| in_doubt(&anchors))
+    }
+
+    /// The series' names and the one `file` goes by, where that is the show
+    /// and the number of the season the series' names give: `Overlord 2 - 01`
+    /// in Overlord II's folder. The number has to end the show's name, so
+    /// the `02` of `Overlord - 02 The Dark Warrior - 1` stays an episode's.
+    fn with_the_season_as_written(&self, file: &EpisodeFile) -> Option<SeriesAnchors> {
+        let written = release_title::parse(base_name(file)).series_title?;
+        let (show, number) = written.rsplit_once(' ')?;
+        let is_its_season = self
+            .names
+            .iter()
+            .filter_map(|name| release_title::named_season(name))
+            .any(|season| season > 1 && season.to_string() == number);
+        if !is_its_season || !self.anchors.knows_every_word_of(show) {
+            return None;
+        }
+        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        Some(
+            SeriesAnchors::new(&[names, vec![&written]].concat())
+                .with_specials_as_episodes(self.anchors.specials_are_episodes()),
+        )
+    }
+}
+
+/// `files` with those that read as one episode in the order they are to be
+/// taken for it: first the ones known to be the series' by their name or
+/// Ryokan's import, last the ones in doubt ([`Doubts`]). The scan's own order
+/// says nothing, and the page, Reclassify and Delete each take the first.
+pub async fn surest_first(db: &SqlitePool, series_id: i64, mut files: SeriesFiles) -> SeriesFiles {
+    let mut copies: HashMap<i32, usize> = HashMap::new();
+    for episode in files.held().flat_map(|f| f.episodes()) {
+        *copies.entry(episode).or_default() += 1;
+    }
+    let shared: Vec<EpisodeFile> = files
+        .held()
+        .filter(|f| f.episodes().any(|episode| copies[&episode] > 1))
+        .cloned()
+        .collect();
+    if shared.is_empty() {
+        return files;
+    }
+    let Ok(Some(row)) = series::get_by_id(db, series_id).await else {
+        return files;
+    };
+    let doubts = Doubts::load(db, &row).await;
+    let (in_doubt, clear): (Vec<_>, Vec<_>) = shared.into_iter().partition(|f| doubts.about(f));
+    let (_, others) = post_processing::split_by_own_name(db, &row, clear).await;
+    let others = others
+        .into_iter()
+        .filter(|f| !doubts.imports.imported_for_sure(f));
+    let rank: HashMap<String, u8> = others
+        .map(|f| (f.filename, 1))
+        .chain(in_doubt.into_iter().map(|f| (f.filename, 2)))
+        .collect();
+    for list in [&mut files.own, &mut files.unclear, &mut files.unconfirmed] {
+        list.sort_by_key(|f| rank.get(&f.filename).copied().unwrap_or(0));
+    }
+    // The page leaves most unclear files out. The ones it shows go first, so
+    // that Delete takes the file the page names.
+    let shown: HashMap<String, usize> = files
+        .shown()
+        .enumerate()
+        .map(|(at, f)| (f.filename.clone(), at))
+        .collect();
+    files
+        .unclear
+        .sort_by_key(|f| shown.get(&f.filename).copied().unwrap_or(usize::MAX));
+    files
 }
 
 /// The season a file is of by its tag or folder, else by the show's name

@@ -192,17 +192,44 @@ impl ReleaseNames {
             .unwrap_or_default()
     }
 
-    /// True when an import of the series left this file: a history row
-    /// names it under a release that is not the file's own name. The
-    /// classify scan files a file it only found under its own name.
-    pub(crate) fn imported(&self, file: &media::EpisodeFile) -> bool {
+    /// The history rows that name this file under a release that is not the
+    /// file's own name. The classify scan files a file it only found under
+    /// its own name, and Reclassify under its path in the series folder.
+    fn under_a_release<'a>(
+        &'a self,
+        file: &'a media::EpisodeFile,
+    ) -> impl Iterator<Item = &'a episode_tags::FileRecord> {
         let base = file.filename.rsplit('/').next().unwrap_or(&file.filename);
         let stem = stem_of(base);
-        self.records(file.episode_number).iter().any(|r| {
+        self.records(file.episode_number).iter().filter(move |r| {
             stem_of(&r.file_name) == stem
                 && !r.release_title.is_empty()
-                && r.release_title != base
-                && r.release_title != stem
+                && ![Some(base), Some(stem)].contains(&r.release_title.rsplit('/').next())
+        })
+    }
+
+    /// True when an import of the series left this file, by the history.
+    pub(crate) fn imported(&self, file: &media::EpisodeFile) -> bool {
+        self.under_a_release(file).next().is_some()
+    }
+
+    /// [`Self::imported`] by a row only an import can have written, for a
+    /// file whose name leaves its episode open. The scan and Reclassify file
+    /// what they find in an episode's place under that episode's release
+    /// ([`Self::release_of`]), which is no word on what the file is. They
+    /// write no group, and a grab's row has its release's. A row with none
+    /// counts where its title is no grab's and no other file's of the
+    /// episode: Library Import's, which keeps the name the file came with.
+    pub(crate) fn imported_for_sure(&self, file: &media::EpisodeFile) -> bool {
+        let stem = stem_of(&file.filename);
+        self.under_a_release(file).any(|row| {
+            let same_release = |title: &str| title == row.release_title;
+            !row.release_group.is_empty()
+                || !self.imported_grabs.iter().any(|(t, _)| same_release(t))
+                    && !self
+                        .records(file.episode_number)
+                        .iter()
+                        .any(|r| same_release(&r.release_title) && stem_of(&r.file_name) != stem)
         })
     }
 

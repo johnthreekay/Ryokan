@@ -8,7 +8,9 @@ use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, writ
 use crate::models::{episode_tags, series};
 use crate::services::anibridge;
 use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode};
-use crate::services::post_processing::{self, library_name_reading, name_is_the_series};
+use crate::services::post_processing::{
+    self, episode_is_in_doubt, library_name_reading, name_is_the_series,
+};
 use crate::services::release_title::SeriesAnchors;
 use crate::test_support::{YOUJO_SENKI_2, make_sequel};
 
@@ -347,6 +349,48 @@ fn names_that_say_they_are_the_episode() {
     }
 }
 
+/// What a person's Delete refuses: the number, never the show's name.
+#[test]
+fn only_a_second_number_leaves_the_episode_open() {
+    let in_doubt = |name: &str, show: &str| {
+        let anchors = SeriesAnchors::new(&[show]).with_specials_as_episodes(false);
+        episode_is_in_doubt(name, &anchors, false)
+    };
+    for (name, show) in [
+        ("05.mkv", "Jujutsu Kaisen"),
+        ("JJK - 05.mkv", "Jujutsu Kaisen"),
+        ("[Old] Jujutsu Kaisen - 02 [720p].mkv", "Jujutsu Kaisen"),
+        (
+            "Jujutsu Kaisen - S01E23 - The Origin of Blind Obedience - 2.mkv",
+            "Jujutsu Kaisen",
+        ),
+        (
+            "Jujutsu Kaisen - 23 - The Origin of Blind Obedience.mkv",
+            "Jujutsu Kaisen",
+        ),
+        ("Mob Psycho 100 - 05 Some Title.mkv", "Mob Psycho 100"),
+        ("Cyborg 009 (1979) - 01.mkv", "Cyborg 009"),
+        ("Marginal#4 - 05.mkv", MARGINAL_4),
+    ] {
+        assert!(!in_doubt(name, show), "{name}");
+    }
+    for (name, show) in [
+        (
+            "Jujutsu Kaisen - 23 The Origin of Blind Obedience - 2.mkv",
+            "Jujutsu Kaisen",
+        ),
+        (
+            "JJK 23 The Origin of Blind Obedience - 2.mkv",
+            "Jujutsu Kaisen",
+        ),
+        ("Marginal#4 - 07 The Road.mkv", MARGINAL_4),
+        ("Kaiju No. 8 - Mission Recon.mkv", "Kaiju No. 8"),
+        ("[Old] Jujutsu Kaisen - OVA 01 [DVD].mkv", "Jujutsu Kaisen"),
+    ] {
+        assert!(in_doubt(name, show), "{name}");
+    }
+}
+
 #[test]
 fn names_that_do_not() {
     for name in [
@@ -679,4 +723,103 @@ fn a_name_without_a_season_is_compared_with_the_franchise() {
     // With no metadata cached, a later season's folder is given nothing.
     assert!(name_is_the_series(None, "Show Title - S01E02.mkv", false));
     assert!(!name_is_the_series(None, "Show Title - S01E02.mkv", true));
+}
+
+/// A pack put episode 2 there, the file was removed outside Ryokan, and the
+/// episode was imported again: two finished rows, and Delete takes only the
+/// newer. The scan then files episode 23's name under the pack's release, as
+/// episode 2. That is the scan's word, so Delete still leaves the file.
+#[tokio::test]
+async fn a_file_the_scan_filed_under_a_release_is_still_in_doubt() {
+    use super::import_guards::{ScriptedClient, cache_detail, seeding};
+    use super::run_once::install_pool;
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    super::pack_corpus::close_providers();
+    let pack = "[Judas] Show Title (Season 1) [BD 1080p]";
+    let files = [
+        "[Judas] Show Title - S01E01.mkv",
+        "[Judas] Show Title - S01E02.mkv",
+    ];
+    let fx = seed_import_fixture("packa", pack, &[1, 2], true, &files).await;
+    cache_detail(&fx, 24).await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', episodes = 24, cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    fx.seed_grab_tags(pack, &[1, 2]).await;
+    write_sources(&fx, &files);
+    let dir = fx.media_root.path().join("Show Title");
+    std::fs::create_dir_all(&dir).unwrap();
+    let theirs = dir.join("Show Title - 23 The Origin of Blind Obedience - 2.mkv");
+    std::fs::write(&theirs, b"episode twenty-three, kept by hand").unwrap();
+    let second = || {
+        let season = std::fs::read_dir(dir.join("Season 01")).ok()?;
+        season
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().contains("E02"))
+    };
+    let delete = || async {
+        crate::handlers::library::episodes::delete_episode_file(
+            State(fx.state.clone()),
+            axum_htmx::HxRequest(false),
+            Path((fx.series_id, 2)),
+        )
+        .await
+        .status()
+    };
+    post_processing::run_once(&fx.state).await;
+    std::fs::remove_file(second().expect("the pack's episode 2 was imported")).unwrap();
+    // The second grab comes days later, so its row is the newer one.
+    for table in ["episode_grab_history", "grabbed_torrents"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET grabbed_at = datetime(grabbed_at, '-2 days')"
+        )))
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    }
+
+    let single = "[SubsPlease] Show Title - 02 (1080p)";
+    let name = "[SubsPlease] Show Title - 02 (1080p) [B0C3D4E5].mkv";
+    let source = fx.source_dir.parent().unwrap().join("second");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join(name), b"another video").unwrap();
+    let id = crate::models::grabbed_torrents::record_grab(
+        &fx.db,
+        "singleb",
+        single,
+        fx.series_id,
+        &[2],
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    crate::models::grabbed_torrents::set_download_client(&fx.db, id, Some(1))
+        .await
+        .unwrap();
+    fx.seed_grab_tags(single, &[2]).await;
+    let client = ScriptedClient::new(vec![
+        seeding("packa", &fx.source_dir),
+        seeding("singleb", &source),
+    ])
+    .with_files("singleb", &[name]);
+    install_pool(&fx.state, vec![(1, std::sync::Arc::new(client) as _, true)]).await;
+    post_processing::run_once(&fx.state).await;
+    assert!(second().is_some(), "episode 2 was imported again");
+
+    assert_eq!(delete().await, StatusCode::OK);
+    assert!(second().is_none());
+    post_processing::scan_library_for_unclassified(&fx.state).await;
+    assert_eq!(delete().await, StatusCode::CONFLICT);
+    assert!(
+        theirs.exists(),
+        "episode 23's file was deleted for episode 2"
+    );
 }

@@ -1797,6 +1797,353 @@ async fn a_delete_never_takes_another_series_file() {
     }
 }
 
+/// JUJUTSU KAISEN 23 is titled "The Origin of Blind Obedience: 2". Kept
+/// under a name with the episode first, its file reads as episode 2.
+const JJK_23: [&str; 2] = [
+    "Jujutsu Kaisen - 23 The Origin of Blind Obedience - 2.mkv",
+    "[EMBER] Jujutsu Kaisen - 23 The Origin of Blind Obedience - 2 [1080p].mkv",
+];
+const JJK_2: &str = "Season 01/JUJUTSU KAISEN - S01E02.mkv";
+
+/// Delete on episode 2, as often as it is clicked, takes episode 2's file
+/// and leaves episode 23's. The page names the file that goes.
+#[tokio::test]
+async fn a_delete_never_takes_a_file_that_may_be_another_episode() {
+    let lib = library(113_415).await;
+    let folder = lib.file.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+    lib.becomes("JUJUTSU KAISEN", 24, &[JJK_23[0], JJK_23[1], JJK_2])
+        .await;
+    let on_page = |episode: i32| {
+        let state = build_test_app_state(lib.db.clone(), None);
+        let id = lib.anilist_id;
+        async move {
+            let Ok(Json(rows)) = series_episodes_json(State(state), Path(id)).await else {
+                panic!("the page's episodes could not be read");
+            };
+            let row = rows.into_iter().find(|row| row.number == episode);
+            row.unwrap().filename
+        }
+    };
+    let named = on_page(2).await;
+
+    let (status, _) = lib.delete(2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!folder.join(JJK_2).exists(), "episode 2 was left");
+    assert_eq!(named, JJK_2);
+
+    // Only episode 23's files are left to read as episode 2.
+    for _ in 0..2 {
+        let state = build_test_app_state(lib.db.clone(), None);
+        let resp =
+            delete_episode_file(State(state), HxRequest(false), Path((lib.anilist_id, 2))).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["ok"], false);
+        let message = body["message"].as_str().unwrap();
+        assert!(
+            JJK_23.iter().any(|name| message.contains(name)),
+            "{message}"
+        );
+    }
+    for name in JJK_23 {
+        assert!(folder.join(name).exists(), "deleted {name}");
+    }
+}
+
+/// The toast's Undo puts episode 2 back beside a file that only may be
+/// episode 2 as well. And the episode 23 an older version took for episode
+/// 2 comes back beside the real one.
+#[tokio::test]
+async fn an_undo_is_not_refused_for_a_file_that_may_be_another_episode() {
+    let lib = library(113_416).await;
+    let folder = lib.file.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+    lib.becomes("JUJUTSU KAISEN", 24, &[JJK_23[0], JJK_23[1], JJK_2])
+        .await;
+    let bin = lib._tmp.path().join("bin").to_string_lossy().into_owned();
+    let mut cfg = config::get_config(&lib.db).await.unwrap().unwrap();
+    cfg.recycle_bin_path = bin.clone();
+    config::save_config(&lib.db, &cfg).await.unwrap();
+    let state = build_test_app_state(lib.db.clone(), None);
+    let undo = |entry: String| {
+        let state = state.clone();
+        async move {
+            crate::handlers::library::recycle::restore(State(state), Path(entry))
+                .await
+                .status()
+        }
+    };
+
+    let resp = delete_episode_file(
+        State(state.clone()),
+        HxRequest(false),
+        Path((lib.anilist_id, 2)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["deleted"], JJK_2);
+    let entry = body["recycle_entry_id"].as_str().unwrap().to_string();
+    assert!(!folder.join(JJK_2).exists());
+    assert_eq!(undo(entry).await, StatusCode::OK);
+    assert!(folder.join(JJK_2).exists());
+
+    let crate::services::recycle::RecycleOutcome::Recycled { entry_id } =
+        crate::services::recycle::recycle(
+            &lib.db,
+            &bin,
+            crate::services::recycle::RecycleKind::Episode,
+            Some(lib.series_id),
+            "JUJUTSU KAISEN",
+            &folder.join(JJK_23[0]),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("not recycled");
+    };
+    assert_eq!(undo(entry_id).await, StatusCode::OK);
+    assert!(folder.join(JJK_23[0]).exists());
+}
+
+/// A file named only by its number, or under a short name, says less than
+/// the show's own name does, and still only one episode. It can be deleted,
+/// after the one that says it best.
+#[tokio::test]
+async fn a_name_with_one_number_is_deleted_as_before() {
+    let lib = library(9051).await;
+    let [best, number, short, open] = [
+        "Lifecycle Show - 05 - 100 Years Later.mkv",
+        "05.mkv",
+        "SL - 05.mkv",
+        "Lifecycle Show - 800 Million - 05.mkv",
+    ];
+    lib.becomes("Lifecycle Show", 12, &[best, number, short, open])
+        .await;
+    let (status, left) = lib.delete(5).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(left, [number, open, short]);
+    assert_eq!(lib.delete(5).await.0, StatusCode::OK);
+    assert_eq!(lib.delete(5).await, (StatusCode::OK, vec![open.into()]));
+    assert_eq!(
+        lib.delete(5).await,
+        (StatusCode::CONFLICT, vec![open.into()])
+    );
+}
+
+/// A naming template can put a number of its own before the episode's. The
+/// record of the import says which episode the file is.
+#[tokio::test]
+async fn a_file_ryokan_imported_is_deleted_whatever_its_name() {
+    let name = "Lifecycle Show - 800 Million - 05.mkv";
+    for (release, group) in [
+        (ON_DISK, "Web"),
+        // Library Import records the name the file came with, and no group.
+        ("[Group] Lifecycle Show - 05 [1080p].mkv", ""),
+    ] {
+        let lib = library(9052).await;
+        lib.becomes("Lifecycle Show", 12, &[name]).await;
+        let unknown = ClassificationResult::unknown();
+        let id = lib.series_id;
+        episode_tags::record_grab(&lib.db, id, 5, &unknown, release, group, 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&lib.db, id, &[5])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&lib.db, id, 5, name, 100)
+            .await
+            .unwrap();
+        assert_eq!(lib.delete(5).await, (StatusCode::OK, vec![]), "{release}");
+    }
+}
+
+/// The library scan and Reclassify write a history row of their own for a
+/// file they find in an episode's place. Such a row is no import.
+#[tokio::test]
+async fn a_row_the_scan_or_reclassify_wrote_does_not_settle_the_episode() {
+    let theirs = format!("Season 01/{}", JJK_23[0]);
+    for (id, by_the_scan) in [(113_420, true), (113_421, false)] {
+        let lib = library(id).await;
+        let folder = lib.file.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+        lib.becomes("JUJUTSU KAISEN", 24, &[&theirs]).await;
+        let state = build_test_app_state(lib.db.clone(), None);
+        // An older version's grab of the episode, which left no history.
+        let pack = "[Judas] Jujutsu Kaisen (Season 1) [1080p]";
+        if by_the_scan {
+            seed_grabbed_torrent(&lib.db, lib.series_id, HASH_A, pack, &[1, 2]).await;
+            sqlx::query("UPDATE grabbed_torrents SET state = 'imported'")
+                .execute(&lib.db)
+                .await
+                .unwrap();
+            crate::services::post_processing::scan_library_for_unclassified(&state).await;
+        } else {
+            crate::handlers::library::crud::reclassify_on_disk_episode(&state, lib.series_id, 2)
+                .await
+                .unwrap();
+        }
+        let release: String = sqlx::query_scalar(
+            "SELECT release_title FROM episode_grab_history WHERE series_id = ?",
+        )
+        .bind(lib.series_id)
+        .fetch_one(&lib.db)
+        .await
+        .unwrap();
+        assert_eq!(release, if by_the_scan { pack } else { &theirs });
+
+        assert_eq!(lib.delete(2).await.0, StatusCode::CONFLICT);
+        assert!(folder.join(&theirs).exists());
+    }
+}
+
+/// While the TVDB mappings are not in, a later season's tag is unclear, and
+/// the page shows only the season the series' names give. Delete takes that
+/// file, not the other season's `S03E05`, however little its name says.
+#[tokio::test]
+async fn a_delete_takes_the_file_the_page_names_before_the_mappings_are_in() {
+    use crate::services::anibridge;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::expect_mappings();
+    for (id, title, files) in [
+        (
+            113_417,
+            "Show Season 2",
+            ["Season 2/05.mkv", "Season 3/Show S03E05.mkv"],
+        ),
+        (
+            113_418,
+            "Show Season 3",
+            ["Season 3/Show S03E05.mkv", "Season 2/Show S02E05.mkv"],
+        ),
+    ] {
+        let lib = library(id).await;
+        let folder = lib.file.parent().unwrap().to_path_buf();
+        for season in ["Season 2", "Season 3"] {
+            std::fs::create_dir_all(folder.join(season)).unwrap();
+        }
+        lib.becomes(title, 12, &files).await;
+        let state = build_test_app_state(lib.db.clone(), None);
+        let Ok(Json(rows)) = series_episodes_json(State(state), Path(id)).await else {
+            panic!("the page's episodes could not be read");
+        };
+        let named = &rows.iter().find(|row| row.number == 5).unwrap().filename;
+        assert_eq!(named, files[0], "{title}");
+        assert_eq!(lib.delete(5).await.0, StatusCode::OK);
+        assert!(
+            !folder.join(files[0]).exists(),
+            "{title}: left the one named"
+        );
+        assert!(
+            folder.join(files[1]).exists(),
+            "{title}: deleted {}",
+            files[1]
+        );
+    }
+    anibridge::clear_cache_for_tests().await;
+}
+
+/// `S2 - 05` is the second season's episode 5 as much as `S02E05` is, and
+/// `S1 - 05` in a second season's folder is the first's.
+#[tokio::test]
+async fn a_delete_never_takes_a_file_marked_with_another_season() {
+    use crate::services::anibridge;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let theirs_and_own = [
+        (
+            "Lifecycle Show",
+            "[Group] Lifecycle Show S2 - 05 [1080p].mkv",
+            "Lifecycle Show - 05.mkv",
+        ),
+        (
+            "Lifecycle Show",
+            "[Group] Lifecycle Show 2nd Season - 05 [1080p].mkv",
+            "Lifecycle Show - 05.mkv",
+        ),
+        (
+            "Lifecycle Show 2nd Season",
+            "[Group] Lifecycle Show S1 - 05 [1080p].mkv",
+            "[Group] Lifecycle Show S2 - 05 [1080p].mkv",
+        ),
+    ];
+    for expected in [false, true] {
+        anibridge::clear_cache_for_tests().await;
+        if expected {
+            anibridge::expect_mappings();
+        }
+        for (title, theirs, own) in theirs_and_own {
+            let lib = library(113_419).await;
+            lib.becomes(title, 12, &[theirs, own]).await;
+            let left = vec![theirs.to_string()];
+            assert_eq!(lib.delete(5).await, (StatusCode::OK, left.clone()));
+            assert_eq!(lib.delete(5).await, (StatusCode::CONFLICT, left));
+        }
+    }
+    anibridge::clear_cache_for_tests().await;
+}
+
+/// A season's number in the show's name is the season, not a second number
+/// that could be the episode, and it may be the series' own.
+#[tokio::test]
+async fn a_file_marked_with_the_series_own_season_is_deleted() {
+    use crate::services::anibridge;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let deleted = async |title: &str, before: i64, file: &str| {
+        let lib = library(113_422).await;
+        lib.becomes(title, 13, &[file]).await;
+        sqlx::query("UPDATE series SET cumulative_prior_episodes = ? WHERE id = ?")
+            .bind(before)
+            .bind(lib.series_id)
+            .execute(&lib.db)
+            .await
+            .unwrap();
+        lib.delete(1).await.0 == StatusCode::OK
+    };
+    for expected in [false, true] {
+        anibridge::clear_cache_for_tests().await;
+        if expected {
+            anibridge::expect_mappings();
+        }
+        for (title, before, file) in [
+            ("Overlord II", 13, "[Group] Overlord S2 - 01 [1080p].mkv"),
+            ("Overlord II", 13, "[Group] Overlord II - 01 [1080p].mkv"),
+            ("Overlord II", 13, "Overlord 2 - 01.mkv"),
+            ("Overlord II", 13, "[Group] Overlord 2 - 01 [1080p].mkv"),
+            ("Haikyuu!! 2nd Season", 25, "Haikyuu!! 2 - 01.mkv"),
+            ("Show 2nd Season Part 2", 24, "Show S2 - 01.mkv"),
+            ("Show 2nd Season Part 2", 24, "Show 2 - 01.mkv"),
+        ] {
+            assert!(deleted(title, before, file).await, "{title}: {file}");
+        }
+        for (title, before, file) in [
+            // Episode 2, by its place in the name or its zero.
+            ("Overlord II", 13, "Overlord - 02 The Dark Warrior - 1.mkv"),
+            ("Overlord II", 13, "Overlord 2 The Dark Warrior - 1.mkv"),
+            ("Overlord II", 13, "Overlord 02 - 01.mkv"),
+            // Season 2 in another season's folder.
+            ("Overlord", 0, "Overlord 2 - 01.mkv"),
+            ("Overlord III", 26, "Overlord 2 - 01.mkv"),
+            // Not a name of the series.
+            ("Overlord II", 13, "OL 2 - 01.mkv"),
+        ] {
+            assert!(!deleted(title, before, file).await, "{title}: {file}");
+        }
+        // A sequel whose names give no season: its files' marker can be its
+        // own, once nothing more is to come that could say otherwise.
+        let file = "Dr. Stone S3 - 01.mkv";
+        let went = deleted("Dr. STONE: NEW WORLD", 35, file).await;
+        assert_eq!(went, !expected);
+    }
+    anibridge::clear_cache_for_tests().await;
+}
+
 // ─── Plex's match file ──────────────────────────────────────────────
 
 /// Plex's `.plexmatch` lists the series' episode files, so a delete

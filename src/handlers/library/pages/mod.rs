@@ -905,9 +905,10 @@ where
     missing > JIKAN_MAL_LAG_TOLERANCE
 }
 
-/// The file shown for each episode `1..=ep_count`: the first file in scan
-/// order that holds it. A multi-episode file fills every row of its span.
-/// Built once so the page doesn't scan every file per episode.
+/// The file shown for each episode `1..=ep_count`: the first of
+/// `disk_files` that holds it (`own_season::surest_first`). A multi-episode
+/// file fills every row of its span. Built once so the page doesn't scan
+/// every file per episode.
 fn disk_files_by_episode(
     disk_files: &[media::EpisodeFile],
     ep_count: i32,
@@ -955,7 +956,9 @@ pub(super) async fn build_episodes(
             Some(id) => FolderPlan::read(db, id, scan).await,
             None => FolderPlan::default(),
         };
-        let read = own_season::read_files(db, db_id.unwrap_or(0), i64::from(ep_count), files).await;
+        let series_id = db_id.unwrap_or(0);
+        let read = own_season::read_files(db, series_id, i64::from(ep_count), files).await;
+        let read = own_season::surest_first(db, series_id, read).await;
         (read.shown().cloned().collect::<Vec<_>>(), removal)
     };
 

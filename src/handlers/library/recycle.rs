@@ -351,6 +351,11 @@ async fn file_holding_its_episode(
     if files.iter().any(|f| f.filename == restored.filename) {
         return Some(restored.filename);
     }
+    // Where a name leaves the episode open, nothing says it has two files.
+    let doubts = crate::services::own_season::Doubts::load(&state.db, &row).await;
+    if doubts.about(&restored) {
+        return None;
+    }
     files.push(restored.clone());
     // Read together, so both go by the series' season: `S02E05` and
     // `S01E05` are one episode of a sequel kept under season 2, but two in
@@ -366,6 +371,7 @@ async fn file_holding_its_episode(
                 f.filename != restored.filename
                     && (!by_season || f.season_number == restored.season_number)
                     && f.episodes().any(|episode| restored.holds(episode))
+                    && !doubts.about(f)
             })
             .map(|f| f.filename.clone())
     };
