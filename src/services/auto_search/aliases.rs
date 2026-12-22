@@ -428,6 +428,21 @@ pub fn sequel_variant_aliases(aliases: &[String]) -> Vec<String> {
     dedupe_strings(out)
 }
 
+/// The variants of [`sequel_variant_aliases`] that name a season: not
+/// `- {NN}`, which beside an episode number is no season.
+pub fn season_variant_aliases(aliases: &[String]) -> Vec<String> {
+    aliases
+        .iter()
+        .flat_map(|alias| {
+            let film = extract_sequel_position(alias)
+                .map(|(base, pos, _)| format!("{} - {:02}", base, pos));
+            sequel_variant_aliases(std::slice::from_ref(alias))
+                .into_iter()
+                .filter(move |variant| Some(variant) != film.as_ref())
+        })
+        .collect()
+}
+
 /// Distinctive titles of this series' relatives (sequels, prequels, side
 /// stories, alternatives, spin-offs, summaries). The misgrab verdict counts
 /// a file naming one as related; the search gate judges relatives through
@@ -2134,6 +2149,23 @@ mod tests {
     }
 
     // Sequel-variant aliases.
+
+    #[test]
+    fn season_variants_leave_out_the_film_form() {
+        let names = [
+            "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV: Shin Shou Meikyuu-hen",
+            "Jujutsu Kaisen",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            season_variant_aliases(&names),
+            [
+                "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4",
+                "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S04",
+                "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV",
+            ]
+        );
+    }
 
     #[test]
     fn sequel_variants_generate_s2_and_s02_from_ordinal_season() {

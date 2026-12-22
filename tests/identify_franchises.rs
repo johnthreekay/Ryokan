@@ -427,6 +427,55 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[SubsPlease] Dr. Stone S4 - 23 (1080p) [CFD1F948].mkv",
         Rival(Structure, 189117),
     ),
+    // The same for the later cour: its own first episode is `S4 - 12`.
+    (
+        "danmachi",
+        155211,
+        "[SubsPlease] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4 - 01 (1080p) [1EFD929B].mkv",
+        Rival(Structure, 129196),
+    ),
+    (
+        "danmachi",
+        129196,
+        "[SubsPlease] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4 - 01 (1080p) [1EFD929B].mkv",
+        Target,
+    ),
+    (
+        "danmachi",
+        155211,
+        "[Z4ST1N] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV (DanMachi S4) - 01 (Web 1080p Hi10P E-AC3)",
+        Rival(Structure, 129196),
+    ),
+    (
+        "danmachi",
+        155211,
+        "[EMBER] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka (DanMachi) S04E05 [1080p] [HEVC WEBRip] (Is It Wrong to Try to Pick Up Girls in a Dungeon? IV)",
+        Rival(Structure, 129196),
+    ),
+    (
+        "danmachi",
+        155211,
+        "[SubsPlease] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4 - 12 (1080p) [8D8395C0].mkv",
+        Target,
+    ),
+    (
+        "danmachi",
+        129196,
+        "[SubsPlease] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4 - 12 (1080p) [8D8395C0].mkv",
+        Rival(Structure, 155211),
+    ),
+    (
+        "danmachi",
+        155211,
+        "[SubsPlease] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4 - 16 (1080p) [000072E6].mkv",
+        Target,
+    ),
+    (
+        "danmachi",
+        155211,
+        "[EMBER] Is It Wrong to Try to Pick Up Girls in a Dungeon? (DanMachi) (2023) (Season 4 | Part 02 [EP: 12-22]) [BDRip] [1080p Dual Audio HEVC 10 bits] (Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV: Fuka Shou - Yakusai-hen) (Batch)",
+        Target,
+    ),
     // A first cour with an episode 0: AniList counts 13 episodes, numbered
     // 0 to 12, and 13 is the second cour's first.
     (
@@ -616,6 +665,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("oshi-no-ko", &[150672]),
     ("durarara", &[6746]),
     ("hataraku-maou-sama", &[15809]),
+    ("danmachi", &[20920]),
     ("tales-of-zestiria", &[21221]),
 ];
 

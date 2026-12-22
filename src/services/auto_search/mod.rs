@@ -32,9 +32,9 @@ pub use aliases::{
     MatchOutcome, classify_match, classify_match_detailed, collect_aliases,
     collect_extended_aliases, collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio,
     entry_name_segments, franchise_names, is_generic_title_token, matches_target, name_words,
-    names_more_than_the_series, normalize_title, sequel_base, sequel_variant_aliases,
-    series_title_names_more, sole_bracket_group, token_overlap_ratio, token_set,
-    with_alternate_titles,
+    names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
+    sequel_variant_aliases, series_title_names_more, sole_bracket_group, token_overlap_ratio,
+    token_set, with_alternate_titles,
 };
 pub use pack_detection::{
     TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack, detect_siblings_by_subtitle,
@@ -552,35 +552,24 @@ async fn find_all_for_target_with_probes(
     // the base title, which the cour's own aliases don't match. `identify`
     // then places the hit by its absolute number.
     let franchise_precompute;
-    let absolute_target;
-    if series_ctx.franchise_offset > 0
-        && !series_ctx.franchise_aliases.is_empty()
-        && let SearchTarget::Episode(ep) = target
-    {
-        absolute_target = SearchTarget::Episode(ep.saturating_add(series_ctx.franchise_offset));
-        franchise_precompute = GatePrecompute::build(&series_ctx.franchise_aliases)
+    let franchise_pass;
+    if let Some(pass) = series_ctx.franchise_pass(target) {
+        franchise_pass = pass;
+        franchise_precompute = GatePrecompute::build(&franchise_pass.aliases)
             .with_series_format(&detail.format)
             .with_franchise(franchise.clone())
             .with_tracked(tracked.clone());
-        let franchise_queries = append_custom_tokens(
-            build_queries_from_aliases(
-                &series_ctx.franchise_aliases,
-                &absolute_target,
-                !series_ctx.restrict_user.is_empty(),
-            ),
-            &series_ctx.custom_tokens,
-        );
         let franchise_ctx = InteractiveQueryCtx {
             phase: MatchPhase::Franchise,
-            aliases: &series_ctx.franchise_aliases,
+            aliases: &franchise_pass.aliases,
             gate: &franchise_precompute,
-            target: &absolute_target,
+            target: &franchise_pass.target,
             // `target` already carries the absolute number.
             numbering: Numbering::relative(),
             ..ctx
         };
         run_queries_interactive(
-            &franchise_queries,
+            &franchise_pass.queries,
             franchise_ctx,
             &mut seen,
             &mut candidates,
@@ -1523,34 +1512,23 @@ async fn collect_scored_for_target(
 
     // Franchise pass: see `find_all_for_target`.
     let franchise_precompute;
-    let absolute_target;
-    if series_ctx.franchise_offset > 0
-        && !series_ctx.franchise_aliases.is_empty()
-        && let SearchTarget::Episode(ep) = target
-    {
-        absolute_target = SearchTarget::Episode(ep.saturating_add(series_ctx.franchise_offset));
-        franchise_precompute = GatePrecompute::build(&series_ctx.franchise_aliases)
+    let franchise_pass;
+    if let Some(pass) = series_ctx.franchise_pass(target) {
+        franchise_pass = pass;
+        franchise_precompute = GatePrecompute::build(&franchise_pass.aliases)
             .with_series_format(&detail.format)
             .with_franchise(franchise.clone())
             .with_tracked(tracked.clone());
-        let franchise_queries = append_custom_tokens(
-            build_queries_from_aliases(
-                &series_ctx.franchise_aliases,
-                &absolute_target,
-                !series_ctx.restrict_user.is_empty(),
-            ),
-            &series_ctx.custom_tokens,
-        );
         let franchise_ctx = AutoQueryCtx {
             phase: MatchPhase::Franchise,
-            aliases: &series_ctx.franchise_aliases,
+            aliases: &franchise_pass.aliases,
             gate: &franchise_precompute,
-            target: &absolute_target,
+            target: &franchise_pass.target,
             numbering: Numbering::relative(),
             ..ctx
         };
         run_queries(
-            &franchise_queries,
+            &franchise_pass.queries,
             franchise_ctx,
             &mut seen,
             &mut candidates,
@@ -2748,6 +2726,48 @@ struct SeriesSearchCtx {
     /// Which release groups the automatic paths may take. The automatic
     /// collectors drop what it refuses; the interactive lists sink it.
     group_filter: GroupFilter,
+}
+
+/// The search for an episode by its absolute number
+/// ([`SeriesSearchCtx::franchise_pass`]).
+struct FranchisePass {
+    /// The absolute episode.
+    target: SearchTarget,
+    /// The names the gate takes with that number.
+    aliases: Vec<String>,
+    queries: Vec<String>,
+}
+
+impl SeriesSearchCtx {
+    /// `None` for a series no other comes before, and for a target that is
+    /// no episode.
+    fn franchise_pass(&self, target: &SearchTarget) -> Option<FranchisePass> {
+        let SearchTarget::Episode(ep) = target else {
+            return None;
+        };
+        if self.franchise_offset <= 0 || self.franchise_aliases.is_empty() {
+            return None;
+        }
+        let target = SearchTarget::Episode(ep.saturating_add(self.franchise_offset));
+        // A cour whose numbers go on from another cour of its season is
+        // released under the season's tag: `S4 - 12` is the first episode
+        // of the entry after the 11 of "Danmachi IV".
+        let seasons = season_variant_aliases(&self.franchise_aliases);
+        let queries = append_custom_tokens(
+            build_queries_mixed(
+                &self.franchise_aliases,
+                &seasons,
+                &target,
+                !self.restrict_user.is_empty(),
+            ),
+            &self.custom_tokens,
+        );
+        Some(FranchisePass {
+            target,
+            aliases: dedupe_strings([self.franchise_aliases.clone(), seasons].concat()),
+            queries,
+        })
+    }
 }
 
 /// Resolve the per-series search context. Non-empty series overrides win

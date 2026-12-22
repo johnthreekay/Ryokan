@@ -2522,6 +2522,317 @@ async fn alternate_title_drives_the_queries_and_counts_as_exact() {
     unset_nyaa_base();
 }
 
+// ─── A second cour numbered on from the first ────────────────────
+
+/// Answers a search as Nyaa does: the releases whose titles hold every word
+/// of the query.
+struct Index(Vec<(&'static str, &'static str, u64, i32)>);
+
+impl wiremock::Respond for Index {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let words = |text: &str| -> Vec<String> {
+            text.to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let asked = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "q")
+            .map(|(_, v)| words(&v))
+            .unwrap_or_default();
+        let rows: String = self
+            .0
+            .iter()
+            .filter(|(_, title, ..)| {
+                let title = words(title);
+                asked.iter().all(|w| title.contains(w))
+            })
+            .map(|(hash, title, view_id, seeders)| {
+                nyaa_row(hash, *view_id, title, "1.4 GiB", *seeders)
+            })
+            .collect();
+        ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows))
+    }
+}
+
+fn franchise_graph(name: &str) -> ryokan::services::identify::FranchiseGraph {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/franchises")
+        .join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The entries of a franchise of `tests/fixtures/franchises`, as AniList
+/// gives them.
+fn franchise_details(graph: &ryokan::services::identify::FranchiseGraph) -> Vec<AnimeDetail> {
+    let related = |from: i64| {
+        graph
+            .edges
+            .iter()
+            .filter(move |edge| edge.from == from)
+            .filter_map(|edge| {
+                let node = graph.nodes.iter().find(|n| n.id == edge.to)?;
+                Some(ryokan::services::anilist::RelatedEntry {
+                    id: node.id,
+                    id_mal: node.mal_id,
+                    title_romaji: node.title_romaji.clone(),
+                    title_english: node.title_english.clone(),
+                    title_native: node.title_native.clone(),
+                    cover_url: String::new(),
+                    format: node.format.clone(),
+                    status: "FINISHED".into(),
+                    status_display: "Finished".into(),
+                    episodes: node.episodes,
+                    relation_type: edge.relation.clone(),
+                    season_year: node.season_year,
+                    media_type: "ANIME".into(),
+                })
+            })
+            .collect()
+    };
+    graph
+        .nodes
+        .iter()
+        .map(|node| AnimeDetail {
+            id_mal: node.mal_id,
+            title_romaji: node.title_romaji.clone(),
+            title_english: node.title_english.clone(),
+            title_native: node.title_native.clone(),
+            synonyms: node.synonyms.clone(),
+            format: node.format.clone(),
+            episodes: node.episodes,
+            season_year: node.season_year,
+            end_year: node.end_year,
+            relations: related(node.id),
+            ..detail_for(node.id, "")
+        })
+        .collect()
+}
+
+/// The automatic search for `episode` with `anilist_id` alone of its
+/// franchise in the library and `titles` on Nyaa: the grabbed titles, each
+/// with its episode list, and the queries sent. `related` caches the
+/// entries' relations and TVDB seasons, as the metadata fetch after an add
+/// does.
+async fn search_one_cour(
+    related: bool,
+    franchise: &str,
+    anilist_id: i64,
+    offset: (i32, &str),
+    episode: i32,
+    titles: &[&'static str],
+) -> (Vec<(String, String)>, Vec<String>) {
+    let hashes: Vec<&'static str> = (1..=titles.len())
+        .map(|n| &*format!("{n:040x}").leak())
+        .collect();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(Index(
+            titles
+                .iter()
+                .zip(&hashes)
+                .zip(1_000_000..)
+                .map(|((title, hash), view_id)| (*hash, *title, view_id, 50))
+                .collect(),
+        ))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let state = build_state().await;
+    let graph = franchise_graph(franchise);
+    let details = franchise_details(&graph);
+    let placements: Vec<(i64, i64, i32, Option<i32>)> = graph
+        .tvdb
+        .iter()
+        .filter(|_| related)
+        .map(|row| (row.id, row.tvdb_id, row.season, row.episode_offset))
+        .collect();
+    ryokan::services::anibridge::seed_tvdb_placements_for_tests(&placements).await;
+    let entry = details.iter().find(|d| d.id == anilist_id).unwrap();
+    let series_id =
+        ryokan::test_support::seed_series(&state.db, anilist_id, &entry.title_english).await;
+    sqlx::query(
+        "UPDATE series SET status = 'FINISHED', cumulative_prior_episodes = ?, \
+         cumulative_offset_source = ? WHERE id = ?",
+    )
+    .bind(offset.0)
+    .bind(offset.1)
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, entry.id_mal, entry)
+        .await
+        .unwrap();
+    for detail in &details {
+        ryokan::models::metadata_cache::upsert_provider(
+            &state.db,
+            detail.id,
+            detail.id_mal,
+            detail,
+        )
+        .await
+        .unwrap();
+        if related {
+            ryokan::models::local_metadata::replace_relations_for_provider(
+                &state.db, detail.id, detail,
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let _client = install_recording_default_torrent_client(&state).await;
+
+    let result = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((anilist_id, episode)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    assert!(result.is_ok(), "auto-search must succeed");
+    let grabs: Vec<(String, String)> =
+        sqlx::query_as("SELECT hash, episode_numbers FROM grabbed_torrents WHERE series_id = ?")
+            .bind(series_id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    let asked = received_queries(&server).await;
+    unset_nyaa_base();
+    let grabs = grabs
+        .into_iter()
+        .map(|(hash, episodes)| {
+            let at = hashes.iter().position(|h| *h == hash).unwrap();
+            (titles[at].to_string(), episodes)
+        })
+        .collect();
+    (grabs, asked)
+}
+
+#[tokio::test]
+async fn a_second_cours_episode_is_searched_for_and_taken_by_its_number_in_the_season() {
+    // DanMachi IV Part 2 alone in the library. Groups number the season
+    // through (`S4 - 16` is Part 2's episode 5), and `S4 - 05` is Part 1's.
+    let _gate = ENV_LOCK.lock().await;
+    let part_1 = "[SubsPlease] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4 - 05 (1080p) [074A7C5D].mkv";
+    let part_2 = "[SubsPlease] Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka S4 - 16 (1080p) [000072E6].mkv";
+    for related in [true, false] {
+        let (grabs, asked) = search_one_cour(
+            related,
+            "danmachi",
+            155211,
+            (11, "rule"),
+            5,
+            &[part_1, part_2],
+        )
+        .await;
+        assert_eq!(
+            grabs,
+            [(part_2.to_string(), "[5]".to_string())],
+            "{related}"
+        );
+        // Part 1's episode was on the list as well: Part 2's own number
+        // under the season's tag finds it.
+        assert!(
+            asked
+                .iter()
+                .any(|q| q.to_lowercase().ends_with("darou ka s4 05")),
+            "{asked:?}"
+        );
+    }
+}
+
+/// A first cour with an episode 0: AniList counts 13 episodes, the groups
+/// number them 0 to 12, and `- 13` is the second cour's first.
+#[tokio::test]
+async fn a_cour_with_an_episode_0_ends_where_the_next_one_starts() {
+    let _gate = ENV_LOCK.lock().await;
+    let mushoku = [
+        "[Anime Time] Mushoku Tensei - Jobless Reincarnation II - 04 [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] (Mushoku Tensei: Isekai Ittara Honki Dasu Season 2)",
+        "[EMBER] Mushoku Tensei: Jobless Reincarnation S02E05 [1080p] [HEVC WEBRip] (Mushoku Tensei II: Isekai Ittara Honki Dasu)",
+        "[SubsPlease] Mushoku Tensei S2 - 05 (1080p) [E691CDB3].mkv",
+        "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+        "[Anime Time] Mushoku Tensei - Jobless Reincarnation II - 13 [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] (Mushoku Tensei: Isekai Ittara Honki Dasu Season 2)",
+        "[SubsPlease] Mushoku Tensei S2 - 16 (1080p) [5D280A0C].mkv",
+        "[SubsPlease] Mushoku Tensei S2 - 24 (1080p) [73010A7A].mkv",
+    ];
+    let fate = [
+        "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 05 [1080p].mkv",
+        "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 13 [1080p].mkv",
+    ];
+    let zestiria = ["[HorribleSubs] Tales of Zestiria the X - 13 [1080p].mkv"];
+    // (franchise, the entry in the library, its offset, episode, on Nyaa,
+    // the grab)
+    type Case<'a> = (
+        &'a str,
+        i64,
+        (i32, &'a str),
+        i32,
+        &'a [&'static str],
+        Option<&'a str>,
+    );
+    let cases: &[Case] = &[
+        ("mushoku-tensei", 146065, (23, "walk"), 13, &mushoku, None),
+        ("fate-zero", 19603, (25, "walk"), 13, &fate, None),
+        ("fate-zero", 19603, (25, "walk"), 5, &fate, Some(fate[0])),
+        ("tales-of-zestiria", 21221, (0, ""), 13, &zestiria, None),
+        // The second cour alone: the first cour's 4 and 5 are not its own.
+        (
+            "mushoku-tensei",
+            166873,
+            (12, "rule"),
+            4,
+            &mushoku,
+            Some(mushoku[5]),
+        ),
+        ("mushoku-tensei", 166873, (12, "rule"), 5, &mushoku, None),
+        (
+            "mushoku-tensei",
+            166873,
+            (12, "rule"),
+            12,
+            &mushoku,
+            Some(mushoku[6]),
+        ),
+        ("fate-zero", 20792, (12, "rule"), 1, &fate, Some(fate[1])),
+        // Both second cours have 13 episodes of their own as well.
+        ("fate-zero", 20792, (12, "rule"), 13, &fate, None),
+        (
+            "tales-of-zestiria",
+            97645,
+            (12, "rule"),
+            1,
+            &zestiria,
+            Some(zestiria[0]),
+        ),
+        (
+            "tales-of-zestiria",
+            97645,
+            (12, "rule"),
+            13,
+            &zestiria,
+            None,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for &(franchise, id, offset, episode, titles, expected) in cases {
+        let (grabs, _) = search_one_cour(true, franchise, id, offset, episode, titles).await;
+        let expected: Vec<(String, String)> = expected
+            .map(|title| (title.to_string(), format!("[{episode}]")))
+            .into_iter()
+            .collect();
+        if grabs != expected {
+            failures.push(format!("{id} episode {episode}: {grabs:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 // ─── Ids that collide across numberings ──────────────────────────
 //
 // The search entry points read an id as a library (internal) id

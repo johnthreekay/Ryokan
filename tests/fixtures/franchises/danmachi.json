@@ -1,0 +1,408 @@
+{
+  "name": "danmachi",
+  "roots": [
+    20920
+  ],
+  "nodes": [
+    {
+      "id": 20920,
+      "mal_id": 28121,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon?",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうか",
+      "synonyms": [
+        "Danmachi",
+        "Dungeon ni Deai o Motomeru no wa Machigatte Iru Darouka: Familia Myth",
+        "DanMachi: É Errado Tentar Pegar Garotas numa Masmorra?",
+        "DanMachi: Família Myth",
+        "Danmachi: ¿Qué Tiene de Malo Intentar Ligar en una Mazmorra?",
+        "在地下城寻求邂逅是否搞错了什么",
+        "فارسة أحلامي",
+        "มันผิดรึไงถ้าใจอยากจะพบรักในดันเจี้ยน",
+        "DanMachi - È sbagliato cercare di incontrare ragazze in un Dungeon?",
+        "ダンまち"
+      ],
+      "format": "TV",
+      "episodes": 13,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 21660,
+      "mal_id": 32801,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka: Dungeon ni Onsen wo Motomeru no wa Machigatteiru Darou ka",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon?: Is It Wrong to Expect a Hot Spring in a Dungeon?",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうか ダンジョンに温泉を求めるのは 間違っているだろうか",
+      "synonyms": [
+        "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka OVA",
+        "Is It Wrong to Try to Pick Up Girls in a Dungeon? OVA",
+        "ダンまち OVA"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 21676,
+      "mal_id": 32887,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka Gaiden: Sword Oratoria",
+      "title_english": "Sword Oratoria: Is it Wrong to Try to Pick Up Girls in a Dungeon? On the Side",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうか外伝 ソード・オラトリア",
+      "synonyms": [
+        "Is It Wrong to Hope to Meet a Girl in a Dungeon? On the Side: Sword Oratoria",
+        "Danmachi Sword Oratoria",
+        "¿Qué tiene de malo ligar en una mazmorra? Sword Oratoria"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2017,
+      "end_year": 2017
+    },
+    {
+      "id": 101166,
+      "mal_id": 37348,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka: Orion no Ya",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon?: Arrow of the Orion",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうか ─ オリオンの矢 ─",
+      "synonyms": [
+        "DanMachi: Arrow of the Orion"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2019,
+      "end_year": 2019
+    },
+    {
+      "id": 101167,
+      "mal_id": 37347,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka II",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon? II",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅡ",
+      "synonyms": [
+        "Danmachi II",
+        "ダンジョンに出会いを求めるのは間違っているだろうか2",
+        "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka 2",
+        "Dungeon ni Deai o Motomeru no wa Machigatte Iru Darouka: Familia Myth II",
+        "มันผิดรึไงถ้าใจอยากจะพบรักในดันเจี้ยน ภาค 2",
+        "ダンまちⅡ"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2019,
+      "end_year": 2019
+    },
+    {
+      "id": 112124,
+      "mal_id": 40454,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka III",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon? III",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅢ",
+      "synonyms": [
+        "ダンジョンに出会いを求めるのは間違っているだろうか FAMILIA MYTH III",
+        "Dungeon ni Deai o Motomeru no wa Machigatte Iru Darouka: Familia Myth III",
+        "Danmachi III",
+        "มันผิดรึไงถ้าใจอยากจะพบรักในดันเจี้ยน ภาค 3",
+        "ダンまちⅢ"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2020,
+      "end_year": 2020
+    },
+    {
+      "id": 112125,
+      "mal_id": 40453,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka II: Mujintou ni Yakusou wo Motomeru no wa Machigatteiru Darou ka",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon? II: Is It Wrong to Go Searching for Herbs on a Deserted Island?",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅡ 無人島に薬草を求めるのは間違っているだろうか",
+      "synonyms": [
+        "Is It Wrong to Try to Pick Up Girls in a Dungeon? II OVA",
+        "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka II OVA",
+        "ダンまちⅡ OVA"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2020,
+      "end_year": 2020
+    },
+    {
+      "id": 127368,
+      "mal_id": 44983,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka III OVA",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon? III: Is It Wrong to Try to Find a Hot Spring in Orario? -Bath God Forever-",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅢ OVA",
+      "synonyms": [
+        "ダンまちⅢ OVA",
+        "มันผิดรึไงถ้าใจอยากจะพบรักในดันเจี้ยน ภาค 3 OVA"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2021,
+      "end_year": 2021
+    },
+    {
+      "id": 129196,
+      "mal_id": 47164,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV: Shin Shou Meikyuu-hen",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon? IV",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅣ 新章 迷宮篇",
+      "synonyms": [
+        "มันผิดรึไงถ้าใจอยากจะพบรักในดันเจี้ยน ภาค 4",
+        "Danmachi IV",
+        "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka 4th Season",
+        "Is It Wrong to Try to Pick Up Girls in a Dungeon? Season 4",
+        "Liệu Có Sai Lầm Khi Tìm Kiếm Cuộc Gặp Gỡ Định Mệnh Trong Hầm Ngục? IV: Chương Mới Phần Mê Cung",
+        "ダンまちⅣ"
+      ],
+      "format": "TV",
+      "episodes": 11,
+      "season_year": 2022,
+      "end_year": 2022
+    },
+    {
+      "id": 155211,
+      "mal_id": 53111,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV: Shin Shou Yakusai-hen",
+      "title_english": "Is It Wrong to Try to Pick Up Girls in a Dungeon? IV Part 2",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅣ 深章 厄災篇",
+      "synonyms": [
+        "มันผิดรึไงถ้าใจอยากจะพบรักในดันเจี้ยน ภาค 4 Part 2",
+        "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka 4th Season Part 2",
+        "Is It Wrong to Try to Pick Up Girls in a Dungeon? Season 4 Part 2",
+        "Danmachi IV Part 2",
+        "ダンまちⅣ"
+      ],
+      "format": "TV",
+      "episodes": 11,
+      "season_year": 2023,
+      "end_year": 2023
+    },
+    {
+      "id": 170732,
+      "mal_id": 57066,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka V: Houjou no Megami-hen",
+      "title_english": "Is It Wrong To Try To Pick Up Girls in a Dungeon? V",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅤ 豊穣の女神篇",
+      "synonyms": [
+        "DanMachi V",
+        "Familia Myth V",
+        "ダンまちⅤ",
+        "Is It Wrong to Try to Pick Up Girls in a Dungeon? Season 5",
+        "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka 5th Season",
+        "Is It Wrong to Try to Pick Up Girls in a Dungeon? V: Goddess of Fertility Arc",
+        "Is It Wrong to Try to Pick Up Girls in a Dungeon? V: Goddess of the Harvest Arc"
+      ],
+      "format": "ONA",
+      "episodes": 15,
+      "season_year": 2024,
+      "end_year": 2025
+    },
+    {
+      "id": 207385,
+      "mal_id": 63442,
+      "title_romaji": "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka VI",
+      "title_english": "",
+      "title_native": "ダンジョンに出会いを求めるのは間違っているだろうかⅤI",
+      "synonyms": [
+        "It Wrong To Try To Pick Up Girls in a Dungeon? VI",
+        "DanMachi 6",
+        "ダンまちⅥ"
+      ],
+      "format": "TV",
+      "episodes": null,
+      "season_year": null,
+      "end_year": null
+    }
+  ],
+  "edges": [
+    {
+      "from": 20920,
+      "to": 21660,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20920,
+      "to": 21676,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20920,
+      "to": 101166,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20920,
+      "to": 101167,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 21660,
+      "to": 20920,
+      "relation": "PARENT"
+    },
+    {
+      "from": 21676,
+      "to": 20920,
+      "relation": "PARENT"
+    },
+    {
+      "from": 101166,
+      "to": 20920,
+      "relation": "PARENT"
+    },
+    {
+      "from": 101167,
+      "to": 20920,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 101167,
+      "to": 112124,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 101167,
+      "to": 112125,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 112124,
+      "to": 101167,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 112124,
+      "to": 127368,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 112124,
+      "to": 129196,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 112125,
+      "to": 101167,
+      "relation": "PARENT"
+    },
+    {
+      "from": 127368,
+      "to": 112124,
+      "relation": "PARENT"
+    },
+    {
+      "from": 129196,
+      "to": 112124,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 129196,
+      "to": 155211,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 155211,
+      "to": 129196,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 155211,
+      "to": 170732,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 170732,
+      "to": 155211,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 170732,
+      "to": 207385,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 207385,
+      "to": 170732,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 20920,
+      "tvdb_id": 289882,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 21660,
+      "tvdb_id": 289882,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 21676,
+      "tvdb_id": 321670,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 101166,
+      "tvdb_id": 289882,
+      "season": 0,
+      "episode_offset": 1
+    },
+    {
+      "id": 101167,
+      "tvdb_id": 289882,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 112124,
+      "tvdb_id": 289882,
+      "season": 3,
+      "episode_offset": 0
+    },
+    {
+      "id": 112125,
+      "tvdb_id": 289882,
+      "season": 0,
+      "episode_offset": 3
+    },
+    {
+      "id": 127368,
+      "tvdb_id": 289882,
+      "season": 0,
+      "episode_offset": 4
+    },
+    {
+      "id": 129196,
+      "tvdb_id": 289882,
+      "season": 4,
+      "episode_offset": 0
+    },
+    {
+      "id": 155211,
+      "tvdb_id": 289882,
+      "season": 4,
+      "episode_offset": 11
+    },
+    {
+      "id": 170732,
+      "tvdb_id": 289882,
+      "season": 5,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": [
+    {
+      "id": 21660,
+      "episodes": 13
+    },
+    {
+      "id": 155211,
+      "episodes": 11
+    }
+  ]
+}
