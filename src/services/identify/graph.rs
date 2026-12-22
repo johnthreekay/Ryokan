@@ -187,24 +187,46 @@ impl NameFields {
     ];
 }
 
+/// A season of a TVDB show that holds an entry. The number alone says which
+/// only within one show: an OVA can be season 2 of a show of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TvdbPlace {
+    pub show: i64,
+    pub season: i32,
+    /// The offset from the entry's episodes to the season's, when known.
+    pub before: Option<i32>,
+}
+
+impl TvdbPlace {
+    /// Whether an episode of the season is one of the entry's `count`.
+    pub fn holds(&self, count: Option<i32>, episode: i32) -> Option<bool> {
+        let (before, count) = self.before.zip(count)?;
+        Some((before + 1..=before + count).contains(&episode))
+    }
+}
+
 /// Where one entry's episodes sit in each numbering a release may use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Frames {
     /// Episodes before this entry along its TV PREQUEL chain (a curated
     /// offset when there is one).
     pub absolute: i32,
-    /// The TVDB seasons (never season 0, the specials), each with the
-    /// offset from the entry's episodes to the season's when known.
-    pub tvdb: Vec<(i32, Option<i32>)>,
+    /// The TVDB seasons, never season 0, the specials.
+    pub tvdb: Vec<TvdbPlace>,
     /// The TVDB show those seasons are of, when it is one show.
     pub tvdb_show: Option<i64>,
-    /// The TVDB shows whose season 1 holds the entry.
-    pub tvdb_first_of: Vec<i64>,
     /// The first year of the TVDB show (`JoJo's Bizarre Adventure (2012)`
     /// for every JoJo TV entry).
     pub tvdb_start_year: Option<i32>,
     /// The numberings the entry shares with others, and its numbers there.
     pub spans: Vec<Span>,
+}
+
+impl Frames {
+    /// The TVDB shows whose season 1 holds the entry.
+    pub fn first_season_of(&self) -> impl Iterator<Item = i64> + '_ {
+        self.tvdb.iter().filter(|p| p.season == 1).map(|p| p.show)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -262,7 +284,7 @@ impl EntryCard {
     /// beside the seasons.
     pub fn seasons_in_a_pack(&self) -> Vec<i32> {
         if matches!(self.format.as_str(), "OVA" | "SPECIAL") {
-            self.frames.tvdb.iter().map(|&(season, _)| season).collect()
+            self.frames.tvdb.iter().map(|place| place.season).collect()
         } else {
             self.seasons.clone()
         }
@@ -335,7 +357,7 @@ impl Franchise {
         self.entries.iter().enumerate().any(|(i, entry)| {
             i != self.target
                 && entry.on_chain
-                && entry.frames.tvdb.iter().any(|(s, _)| *s == season)
+                && entry.frames.tvdb.iter().any(|place| place.season == season)
         })
     }
 }
@@ -410,10 +432,11 @@ impl FranchiseGraph {
                 .filter(|r| r.id == entry.id && r.season > 0)
             {
                 shows.insert(row.tvdb_id);
-                entry.frames.tvdb.push((row.season, row.episode_offset));
-                if row.season == 1 {
-                    entry.frames.tvdb_first_of.push(row.tvdb_id);
-                }
+                entry.frames.tvdb.push(TvdbPlace {
+                    show: row.tvdb_id,
+                    season: row.season,
+                    before: row.episode_offset,
+                });
                 if !entry.seasons.contains(&row.season) {
                     entry.seasons.push(row.season);
                 }
@@ -940,7 +963,12 @@ mod tests {
         };
         let f = graph.build(3, &[]).unwrap();
         let egypt = f.entry(3).unwrap();
-        assert_eq!(egypt.frames.tvdb, [(2, Some(24))]);
+        let place = TvdbPlace {
+            show: 262954,
+            season: 2,
+            before: Some(24),
+        };
+        assert_eq!(egypt.frames.tvdb, [place]);
         assert_eq!(egypt.frames.tvdb_start_year, Some(2012));
         assert_eq!(egypt.seasons, [2]);
         let rohan = f.entry(4).unwrap();

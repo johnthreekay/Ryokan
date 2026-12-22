@@ -19,6 +19,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::grab_commit::GrabSeries;
+use crate::services::identify::{self, FileOwner, OwnerEntry};
 use crate::services::numbering::{Numbering, Reading};
 use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::release_title::SeriesAnchors;
@@ -49,6 +50,7 @@ pub async fn expand_from_files(
     expand(
         db,
         filenames,
+        filenames,
         parent_detail,
         parent_series_id,
         parent_episode_numbers,
@@ -62,12 +64,14 @@ pub async fn expand_from_files(
 }
 
 /// [`expand_from_files`] for a pack some of whose files are left out
-/// (empty names). `parent_numbering` is how the parent reads the whole
-/// pack (`GrabSeries::numbering_of`), which the files kept cannot say.
+/// (empty names). `whole_list` is the client's list with those files, and
+/// `parent_numbering` how the parent reads it (`GrabSeries::numbering_of`):
+/// one season's files ticked alone don't say that they are another's.
 #[allow(clippy::too_many_arguments)]
 pub async fn expand_from_picked_files(
     db: &SqlitePool,
     filenames: &[String],
+    whole_list: &[String],
     parent_detail: &AnimeDetail,
     parent_series_id: i64,
     parent_episode_numbers: &[i32],
@@ -79,6 +83,7 @@ pub async fn expand_from_picked_files(
     expand(
         db,
         filenames,
+        whole_list,
         parent_detail,
         parent_series_id,
         parent_episode_numbers,
@@ -103,6 +108,7 @@ pub async fn expand_from_picked_files(
 pub async fn expand_from_files_at_import(
     db: &SqlitePool,
     filenames: &[String],
+    whole_list: &[String],
     parent_detail: &AnimeDetail,
     parent_series_id: i64,
     parent_episode_numbers: &[i32],
@@ -114,6 +120,7 @@ pub async fn expand_from_files_at_import(
     expand(
         db,
         filenames,
+        whole_list,
         parent_detail,
         parent_series_id,
         parent_episode_numbers,
@@ -124,6 +131,232 @@ pub async fn expand_from_files_at_import(
         Some(parent_numbering),
     )
     .await
+}
+
+/// For each file of a download, the franchise entry its name gives it to when
+/// that is not the series the download was grabbed for
+/// (`identify::files_of_other_entries`). `names` is the client's whole list.
+pub async fn files_of_other_entries(
+    db: &SqlitePool,
+    row: Option<&series::Series>,
+    detail: &AnimeDetail,
+    names: &[String],
+) -> Vec<Option<FileOwner>> {
+    // Which file is a film's or a one-episode entry's is `single_entry`'s to
+    // say, and a series packed with one is not added by it.
+    if row.is_some_and(single_entry::has_one_slot) {
+        return vec![None; names.len()];
+    }
+    // Two files share a name before it counts, and one more differs.
+    let videos = names.iter().filter(|n| auto_search::is_media_filename(n));
+    if videos.count() < 3 {
+        return vec![None; names.len()];
+    }
+    let alternates = row.map(|r| r.alternate_title_list()).unwrap_or_default();
+    let offset = row.map_or(0, |r| r.cumulative_prior_episodes);
+    let franchise = identify::load_listed_franchise(db, detail, offset, &alternates).await;
+    let counts_on = row
+        .map(series::Series::numbering)
+        .filter(|numbering| numbering.reading == Reading::Either)
+        .map_or(0, |numbering| numbering.offset);
+    let names = names.to_vec();
+    let count = names.len();
+    let read = move || identify::files_of_other_entries(&franchise, &names, counts_on);
+    tokio::task::spawn_blocking(read)
+        .await
+        .unwrap_or_else(|_| vec![None; count])
+}
+
+/// The offset an entry's own episode numbers are read from in these files:
+/// the first of its numberings that puts every file on one of its episodes
+/// and no two on the same one. `None` when no numbering does.
+fn own_numbering(
+    spans: &[media::EpisodeSpan],
+    episodes: Option<i32>,
+    offsets: &[i32],
+) -> Option<i32> {
+    let mut held = std::collections::HashSet::new();
+    if !spans
+        .iter()
+        .flat_map(|s| s.episodes())
+        .all(|n| held.insert(n))
+    {
+        return None;
+    }
+    let first = held.iter().min().copied()?;
+    let last = held.iter().max().copied()?;
+    offsets.iter().copied().find(|offset| {
+        let past = match episodes.filter(|n| *n > 0) {
+            // A disc can split an episode AniList counts as one.
+            Some(count) => last - offset > count + i32::from(*offset == 0),
+            // An airing entry with no count yet: its numbers start at 1.
+            None => first - offset != 1,
+        };
+        first > *offset && !past
+    })
+}
+
+/// An entry that files of the pack are named as.
+struct NamedEntry {
+    id: i64,
+    files: Vec<usize>,
+    /// The entry with those files and the offset their numbers are read with.
+    /// `None` when no one offset reads them, or nothing can take them.
+    sibling: Option<auto_search::SiblingMatch>,
+    /// The files' season tags count from two places in the entry.
+    two_offsets: bool,
+}
+
+/// The entries the pack's files are named as.
+async fn siblings_by_name(
+    db: &SqlitePool,
+    parent: &AnimeDetail,
+    filenames: &[String],
+    owners: &[Option<FileOwner>],
+) -> Vec<NamedEntry> {
+    let mut by_entry: std::collections::BTreeMap<i64, Vec<(usize, &OwnerEntry)>> =
+        std::collections::BTreeMap::new();
+    for (index, owner) in owners.iter().enumerate() {
+        if let Some(FileOwner::Entry(entry)) = owner
+            && filenames.get(index).is_some_and(|name| !name.is_empty())
+        {
+            by_entry.entry(entry.id).or_default().push((index, entry));
+        }
+    }
+    let mut out = Vec::new();
+    for (id, files) in by_entry {
+        // A season tag says where the numbers count from. Files of two seasons
+        // that both hold the entry have no one offset, and stay behind.
+        let tagged: std::collections::BTreeSet<i32> =
+            files.iter().filter_map(|(_, entry)| entry.tagged).collect();
+        let mut named = NamedEntry {
+            id,
+            files: files.iter().map(|(index, _)| *index).collect(),
+            sibling: None,
+            two_offsets: tagged.len() > 1,
+        };
+        if !named.two_offsets {
+            let tagged: Vec<i32> = tagged.into_iter().collect();
+            named.sibling = sibling_named(db, parent, filenames, &named, files[0].1, &tagged).await;
+        }
+        out.push(named);
+    }
+    out
+}
+
+async fn sibling_named(
+    db: &SqlitePool,
+    parent: &AnimeDetail,
+    filenames: &[String],
+    named: &NamedEntry,
+    entry: &OwnerEntry,
+    tagged: &[i32],
+) -> Option<auto_search::SiblingMatch> {
+    let related = parent.relations.iter().find(|rel| {
+        rel.id == named.id
+            && rel.media_type.eq_ignore_ascii_case("ANIME")
+            && auto_search::is_pack_candidate_relation(&rel.relation_type)
+    });
+    let mut sibling = match related {
+        Some(rel) => auto_search::SiblingMatch::of(rel),
+        // Further along the franchise than the relations reach: only a
+        // series the library has.
+        None => {
+            let row = series::get_by_anilist_id(db, named.id)
+                .await
+                .ok()
+                .flatten()?;
+            auto_search::SiblingMatch {
+                anilist_id: row.anilist_id,
+                mal_id: row.mal_id,
+                title_romaji: row.title_romaji,
+                title_english: row.title_english,
+                title_native: row.title_native,
+                cover_url: row.cover_url,
+                format: row.format,
+                status: row.status,
+                episodes: row.episodes,
+                season_year: row.season_year,
+                matched_subtitle: String::new(),
+                file_indices: Vec::new(),
+                episode_offset: 0,
+                by_number: false,
+            }
+        }
+    };
+    let anchors = sibling_anchors(&sibling);
+    let spans: Vec<media::EpisodeSpan> = named
+        .files
+        .iter()
+        .map(|i| media::parse_file_path_for(&filenames[*i], &anchors))
+        .collect::<Option<_>>()?;
+    let offsets = if tagged.is_empty() {
+        &entry.offsets
+    } else {
+        tagged
+    };
+    sibling.episode_offset = own_numbering(&spans, sibling.episodes, offsets)?;
+    sibling.matched_subtitle = entry.title.clone();
+    sibling.file_indices = named.files.clone();
+    Some(sibling)
+}
+
+/// Put what the names say in place of what a subtitle or a range of numbers
+/// said of the same entry. The two can disagree on where its numbers count
+/// from: a range takes `Mob Psycho 100 II - 13` alone, past the first season's
+/// twelve, for the second season's first episode.
+fn prefer_names(
+    siblings: &mut Vec<auto_search::SiblingMatch>,
+    named: Vec<NamedEntry>,
+    owners: &[Option<FileOwner>],
+) {
+    for entry in named {
+        let NamedEntry {
+            id,
+            files,
+            sibling,
+            two_offsets,
+        } = entry;
+        let known = siblings.iter_mut().find(|s| s.anilist_id == id);
+        // What the entry has beside the named files. Where the two disagree,
+        // only a file whose name says nothing against it stays the entry's,
+        // and only by its subtitle.
+        let others = |known: &auto_search::SiblingMatch, agreed: bool| -> Vec<usize> {
+            let stays = |i: usize| agreed || !known.by_number && owners[i].is_none();
+            let indices = known.file_indices.iter().copied();
+            indices
+                .filter(|i| !files.contains(i) && stays(*i))
+                .collect()
+        };
+        match (sibling, known) {
+            (Some(mut sibling), Some(known)) => {
+                let agreed = known.episode_offset == sibling.episode_offset;
+                sibling.file_indices.extend(others(known, agreed));
+                sibling.file_indices.sort_unstable();
+                *known = sibling;
+            }
+            (Some(sibling), None) => siblings.push(sibling),
+            // The names leave the offset open. A range that took a part of the
+            // files knows it no better.
+            (None, Some(known)) => {
+                let a_part = !files.iter().all(|i| known.file_indices.contains(i));
+                if two_offsets || known.by_number && a_part {
+                    known.file_indices = others(known, false);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    siblings.retain(|s| !s.file_indices.is_empty());
+}
+
+fn sibling_anchors(sibling: &auto_search::SiblingMatch) -> SeriesAnchors {
+    SeriesAnchors::new(&[
+        sibling.title_romaji.as_str(),
+        sibling.title_english.as_str(),
+        sibling.title_native.as_str(),
+    ])
+    .with_specials_as_episodes(!media::is_tv_format(&sibling.format))
 }
 
 /// How many earlier episodes a pack's files count the parent's own on from:
@@ -246,6 +479,7 @@ enum When {
 async fn expand(
     db: &SqlitePool,
     filenames: &[String],
+    whole_list: &[String],
     parent_detail: &AnimeDetail,
     parent_series_id: i64,
     parent_episode_numbers: &[i32],
@@ -404,11 +638,23 @@ async fn expand(
     // absolute-numbered file lands in its relative slot. The anchors are the
     // import's own (`series_anchors`), so both read a file alike.
     let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
+    let owners =
+        files_of_other_entries(db, parent_row.as_ref(), &expanded_parent, whole_list).await;
+    let named_elsewhere = |i: usize| owners.get(i).is_some_and(Option::is_some);
+    // Another entry's files say nothing of how the parent's are numbered.
+    let parents_names: Vec<String> = filenames
+        .iter()
+        .enumerate()
+        .map(|(i, name)| match named_elsewhere(i) {
+            true => String::new(),
+            false => name.clone(),
+        })
+        .collect();
     let (parent_numbering, parent_anchors) = match &parent_row {
         Some(row) => {
             let release = cour_tags::Release {
                 title: torrent_title,
-                files: filenames,
+                files: &parents_names,
                 claimed: parent_episode_numbers,
                 is_batch: filenames
                     .iter()
@@ -458,6 +704,7 @@ async fn expand(
             let files = (0..filenames.len())
                 .filter(|&i| {
                     auto_search::is_media_filename(&filenames[i])
+                        && !named_elsewhere(i)
                         && media::parse_file_path_for(&filenames[i], &parent_anchors).is_some_and(
                             |span| !span.special && span.first == part && span.last == part,
                         )
@@ -480,29 +727,54 @@ async fn expand(
             .collect(),
         None => filenames.to_vec(),
     };
-    let detect_offset = match &own_film {
+    let offset = match &own_film {
         Some((part, _)) => part - 1,
-        None => counts_on_from(filenames, parent_numbering, &parent_anchors),
+        None => counts_on_from(&parents_names, parent_numbering, &parent_anchors),
     };
     let facts = pack_facts(db, &expanded_parent, &neighbor_details, torrent_title).await;
-    // A film part whose own number is not in the pack as an episode
-    // (TVDB's `S00E19`): the numbers do not say where the parts begin, so
-    // only a subtitle can name a sibling.
-    let siblings = if film_part.is_some() && own_film.is_none() {
-        auto_search::detect_siblings_by_subtitle(
-            &detect_names,
-            &expanded_parent,
-            detect_offset,
-            &facts,
-        )
-    } else {
-        auto_search::detect_siblings_numbered_from(
-            &detect_names,
-            &expanded_parent,
-            detect_offset,
-            &facts,
-        )
+    let detect = |names: &[String]| {
+        // A film part whose own number is not in the pack as an episode
+        // (TVDB's `S00E19`): the numbers do not say where the parts begin, so
+        // only a subtitle can name a sibling.
+        if film_part.is_some() && own_film.is_none() {
+            auto_search::detect_siblings_by_subtitle(names, &expanded_parent, offset, &facts)
+        } else {
+            auto_search::detect_siblings_numbered_from(names, &expanded_parent, offset, &facts)
+        }
     };
+    let mut siblings = detect(&detect_names);
+    if owners.iter().any(Option::is_some) {
+        // A file's own name outranks a sibling's subtitle or a range of
+        // numbers that would hold it. A name that fits several entries still
+        // says its number does not run on from the parent's.
+        let contradicted = siblings.iter().any(|s| {
+            s.file_indices.iter().any(|i| match owners.get(*i) {
+                Some(Some(FileOwner::Entry(e))) => e.id != s.anilist_id,
+                Some(Some(FileOwner::Unclear)) => s.by_number,
+                _ => false,
+            })
+        });
+        if contradicted {
+            let by_subtitle: std::collections::HashSet<usize> = siblings
+                .iter()
+                .filter(|s| !s.by_number)
+                .flat_map(|s| s.file_indices.iter().copied())
+                .collect();
+            let unnamed: Vec<String> = detect_names
+                .iter()
+                .zip(&owners)
+                .enumerate()
+                .map(|(i, (name, owner))| match owner {
+                    None => name.clone(),
+                    Some(FileOwner::Unclear) if by_subtitle.contains(&i) => name.clone(),
+                    Some(_) => String::new(),
+                })
+                .collect();
+            siblings = detect(&unnamed);
+        }
+        let named = siblings_by_name(db, &expanded_parent, filenames, &owners).await;
+        prefer_names(&mut siblings, named, &owners);
+    }
 
     // No early return without siblings: the parent-file walk below still
     // corrects the grab's `episode_numbers` / `is_batch` from the files. A
@@ -613,12 +885,7 @@ async fn expand(
         // The sibling's episodes, relative (offset removed), so
         // `find_imported_for_episode` finds this route for a later upgrade.
         let mut ep_nums: Vec<i32> = Vec::new();
-        let sibling_anchors = SeriesAnchors::new(&[
-            sibling.title_romaji.as_str(),
-            sibling.title_english.as_str(),
-            sibling.title_native.as_str(),
-        ])
-        .with_specials_as_episodes(!media::is_tv_format(&sibling.format));
+        let sibling_anchors = sibling_anchors(&sibling);
         for &file_idx in &sibling.file_indices {
             if let Some(name) = filenames.get(file_idx)
                 && let Some(span) = media::parse_file_path_for(name, &sibling_anchors)
@@ -678,7 +945,28 @@ async fn expand(
         });
     }
 
-    // Every media file no sibling claimed goes to the parent.
+    // A file whose name gives it to an entry nothing above could take it
+    // for is no episode of the parent. The import leaves it in the download.
+    let left_out: Vec<&str> = (0..filenames.len())
+        .filter(|i| named_elsewhere(*i) && !claimed.contains(i) && !filenames[*i].is_empty())
+        .map(|i| filenames[i].as_str())
+        .collect();
+    if !left_out.is_empty() {
+        logger::warn(
+            db,
+            LogCategory::Library,
+            &format!(
+                "Auto-expand: {} file(s) in batch '{}' name another entry than '{}' and stay in the download",
+                left_out.len(),
+                torrent_title,
+                parent_title,
+            ),
+            &format!("parent_id={}, files={:?}", parent_series_id, left_out),
+        )
+        .await;
+    }
+
+    // Every other media file no sibling claimed goes to the parent.
     let parent_file_indices: Vec<usize> = (0..filenames.len())
         .filter(|i| {
             filenames
@@ -686,6 +974,7 @@ async fn expand(
                 .map(|n| auto_search::is_media_filename(n))
                 .unwrap_or(false)
                 && !claimed.contains(i)
+                && !named_elsewhere(*i)
         })
         .collect();
 
@@ -701,6 +990,31 @@ async fn expand(
     // BD can split a double-length episode, giving 13 files for AniList's
     // 12), so they show as downloading at once. Also collect every episode
     // present, to correct the grab's coverage below.
+    //
+    // The grab's list was read off the ticked files as if all were the
+    // parent's. An episode only another entry's file has is not on it.
+    let numbers_of = |named: bool| -> std::collections::HashSet<i32> {
+        (0..filenames.len())
+            .filter(|i| named_elsewhere(*i) == named)
+            .filter_map(|i| media::parse_file_path_for(&filenames[i], &parent_anchors))
+            .flat_map(|span| {
+                crate::services::grab_commit::file_slot_episodes(span, parent_numbering)
+            })
+            .collect()
+    };
+    let (elsewhere, here) = (numbers_of(true), numbers_of(false));
+    let (not_held, parent_episode_numbers): (Vec<i32>, Vec<i32>) = parent_episode_numbers
+        .iter()
+        .partition(|n| elsewhere.contains(n) && !here.contains(n));
+    if !not_held.is_empty() {
+        let _ = episode_tags::mark_grab_failed_for_episodes(
+            db,
+            parent_series_id,
+            torrent_title,
+            &not_held,
+        )
+        .await;
+    }
     let parent_eps_covered: std::collections::HashSet<i32> =
         parent_episode_numbers.iter().copied().collect();
     let mut all_parent_eps: std::collections::BTreeSet<i32> =
@@ -778,7 +1092,7 @@ async fn expand(
     // `grab_claims_episode` reads, for a title that names no batch or
     // range. Only above one episode, so a single grab never becomes a batch.
     let parent_ep_vec: Vec<i32> = all_parent_eps.iter().copied().collect();
-    if parent_ep_vec.len() > 1
+    if (parent_ep_vec.len() > 1 || !not_held.is_empty())
         && let Err(e) =
             grabbed_torrents::update_episode_coverage(db, grab_id, &parent_ep_vec, true).await
     {
@@ -1178,6 +1492,7 @@ mod tests {
         let added = expand_from_files_at_import(
             &db,
             &files,
+            &files,
             &detail,
             cour,
             &[],
@@ -1245,6 +1560,7 @@ mod tests {
 
             let added = expand_from_files_at_import(
                 &db,
+                &files,
                 &files,
                 &detail(SEPARATION),
                 cour,
@@ -1315,6 +1631,7 @@ mod tests {
         let added = expand_from_files_at_import(
             &db,
             &files,
+            &files,
             &detail,
             second,
             &[],
@@ -1345,6 +1662,78 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(grab.episode_numbers, (1..=13).collect::<Vec<_>>());
+    }
+
+    /// TVDB has the 40-episode first series in two seasons. Its `S02E01` is
+    /// its episode 21, and files of both seasons have no one offset.
+    #[tokio::test]
+    async fn a_season_tag_places_a_long_series_files_among_its_own_episodes() {
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        let db = crate::test_support::in_memory_pool().await;
+        let next = crate::test_support::seed_series(&db, 9202, "Show Next").await;
+        let long = crate::test_support::seed_series(&db, 9201, "Show").await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12 WHERE id = ?")
+            .bind(next)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::services::anibridge::seed_tvdb_placements_for_tests(&[
+            (9201, 7, 1, Some(0)),
+            (9201, 7, 2, Some(-20)),
+            (9202, 7, 3, Some(0)),
+        ])
+        .await;
+        let mut detail = empty_anime_detail(9202, "Show Next", Some(12));
+        let mut prequel = related_entry(9201, "Show", Some(40));
+        prequel.relation_type = "PREQUEL".to_string();
+        detail.relations.push(prequel);
+        crate::models::local_metadata::replace_relations_for_provider(&db, 9202, &detail)
+            .await
+            .unwrap();
+        let tagged =
+            |season: i32| (1..=20).map(move |n| format!("[Group] Show - S{season:02}E{n:02}.mkv"));
+        let own: Vec<String> = (1..=12)
+            .map(|n| format!("[Group] Show Next - {n:02}.mkv"))
+            .collect();
+        let both: Vec<String> = tagged(1).chain(tagged(2)).collect();
+        for (hash, others, expected) in [
+            ("longone", tagged(2).collect(), Some(-20)),
+            ("longboth", both, None),
+        ] {
+            let title = "[Group] Show Next + Show [BD 1080p]";
+            let grab_id = grabbed_torrents::record_grab(&db, hash, title, next, &[], true)
+                .await
+                .unwrap()
+                .unwrap();
+            let files: Vec<String> = own.iter().cloned().chain(others).collect();
+            expand_from_files_at_import(
+                &db,
+                &files,
+                &files,
+                &detail,
+                next,
+                &[],
+                grab_id,
+                title,
+                &unknown_ctx(),
+                Numbering::default(),
+            )
+            .await;
+            let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+                .await
+                .unwrap();
+            let route = routes.iter().find(|r| r.series_id == long);
+            assert_eq!(route.map(|r| r.episode_offset), expected, "{routes:?}");
+            if let Some(route) = route {
+                assert_eq!(route.episode_numbers, (21..=40).collect::<Vec<_>>());
+            }
+        }
     }
 
     /// Two one-film parts of a trilogy in the library, the second with the
@@ -1389,6 +1778,56 @@ mod tests {
         }
     }
 
+    /// A pack of a film and two seasons is read by the film's own rule when
+    /// it was grabbed for the film: the seasons are not added by it. Grabbed
+    /// for the first season, the second's files are the second's.
+    #[tokio::test]
+    async fn a_films_pack_gives_its_seasons_to_nobody() {
+        let db = crate::test_support::in_memory_pool().await;
+        let film = crate::test_support::seed_series(&db, 9101, "Show Title Zero").await;
+        let first = crate::test_support::seed_series(&db, 9102, "Show Title").await;
+        for (id, format, episodes) in [(film, "MOVIE", 1), (first, "TV", 12)] {
+            sqlx::query("UPDATE series SET format = ?, episodes = ? WHERE id = ?")
+                .bind(format)
+                .bind(episodes)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let of = |relation: &str, mut entry: RelatedEntry| {
+            entry.relation_type = relation.to_string();
+            entry
+        };
+        let second = || related_entry(9103, "Show Title Season 2", Some(12));
+        let mut of_film = empty_anime_detail(9101, "Show Title Zero", Some(1));
+        of_film.format = "MOVIE".to_string();
+        let season = related_entry(9102, "Show Title", Some(12));
+        of_film.relations = vec![of("SEQUEL", season), of("SEQUEL", second())];
+        let mut of_first = empty_anime_detail(9102, "Show Title", Some(12));
+        of_first.relations = vec![of("SEQUEL", second())];
+
+        let mut files = vec!["[Group] Show Title Zero.mkv".to_string()];
+        files.extend((1..=12).map(|n| format!("[Group] Show Title - {n:02}.mkv")));
+        files.extend((1..=12).map(|n| format!("[Group] Show Title Season 2 - {n:02}.mkv")));
+        let row = |id| {
+            let db = &db;
+            async move { series::get_by_id(db, id).await.unwrap() }
+        };
+
+        let owners = files_of_other_entries(&db, row(film).await.as_ref(), &of_film, &files).await;
+        assert!(owners.iter().all(Option::is_none), "{owners:?}");
+        let owners =
+            files_of_other_entries(&db, row(first).await.as_ref(), &of_first, &files).await;
+        assert!(owners[..13].iter().all(Option::is_none), "{owners:?}");
+        assert!(
+            owners[13..]
+                .iter()
+                .all(|o| matches!(o, Some(FileOwner::Entry(e)) if e.id == 9103)),
+            "{owners:?}"
+        );
+    }
+
     /// A pack of three films numbered 1 to 3, narrowed for Part 2 to its
     /// `S09E02`: the import's retry sees that one file. It is Part 2's
     /// episode 1, never Part 3's, whose film it would replace.
@@ -1409,6 +1848,7 @@ mod tests {
         expand_from_files_at_import(
             &db,
             &files,
+            &pack,
             &detail,
             second,
             &[1],
@@ -1887,6 +2327,7 @@ mod tests {
 
         expand_from_files_at_import(
             &db,
+            &filenames,
             &filenames,
             &parent_detail,
             parent_id,

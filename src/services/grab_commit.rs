@@ -117,15 +117,20 @@ pub async fn commit_grab_and_expand(
         }
         None => (GrabSeries::default(), true),
     };
-    let listed: Vec<crate::handlers::grab::PreviewFile> =
-        serde_json::from_str(&row.file_list_json).unwrap_or_default();
+    let mut whole_list: Vec<String> =
+        serde_json::from_str::<Vec<crate::handlers::grab::PreviewFile>>(&row.file_list_json)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
     series.numbering = series.numbering_of(
         release_title,
-        listed
-            .iter()
-            .map(|f| f.name.as_str())
-            .chain(filenames.iter().map(String::as_str)),
+        whole_list.iter().chain(&filenames).map(String::as_str),
     );
+    // Read beside the ticked files by position.
+    if whole_list.len() != filenames.len() {
+        whole_list = filenames.clone();
+    }
     let numbering = series.numbering;
     let ep_nums = if tags_are_read {
         committed_episodes(&state.db, series_id, release_title, &filenames, &series).await
@@ -294,6 +299,7 @@ pub async fn commit_grab_and_expand(
                 grab_id,
                 title_task,
                 filenames,
+                whole_list,
                 numbering,
             )
             .await;
@@ -1031,6 +1037,7 @@ async fn run_auto_expand(
     grab_id: i64,
     title: String,
     filenames: Vec<String>,
+    whole_list: Vec<String>,
     numbering: Numbering,
 ) {
     // A MAL-fallback series (negative id) gets a Jikan-shaped detail;
@@ -1084,7 +1091,16 @@ async fn run_auto_expand(
         size_bytes: 0,
     };
     let newly_added = auto_expand::expand_from_picked_files(
-        &db, &filenames, &detail, series_id, &ep_nums, grab_id, &title, &ctx, numbering,
+        &db,
+        &filenames,
+        &whole_list,
+        &detail,
+        series_id,
+        &ep_nums,
+        grab_id,
+        &title,
+        &ctx,
+        numbering,
     )
     .await;
     if newly_added > 0 {

@@ -2329,6 +2329,26 @@ async fn import_torrent(
         .await
         .unwrap_or_default();
 
+    let grab_detail = metadata_cache::get_by_series_id(&state.db, grab.series_id).await;
+    // The files whose names give them to another entry of the franchise.
+    let whole_list: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    let named_elsewhere = match &grab_detail {
+        Ok(Some(cached)) => {
+            let row = series::get_by_id(&state.db, grab.series_id)
+                .await
+                .ok()
+                .flatten();
+            crate::services::auto_expand::files_of_other_entries(
+                &state.db,
+                row.as_ref(),
+                &cached.detail,
+                &whole_list,
+            )
+            .await
+        }
+        _ => vec![None; files.len()],
+    };
+
     // Grab-time auto-expand gives up when the client's metadata wait
     // times out; a batch with no routes retries sibling detection here.
     // After the readiness, misgrab and visibility checks, so a pack that
@@ -2340,7 +2360,10 @@ async fn import_torrent(
     // whose route is missing left the library, and this would add it back.
     let routed_only = grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await;
     if routes.is_empty()
-        && grab.is_batch
+        && (grab.is_batch
+            || video_files
+                .iter()
+                .any(|(file_idx, _)| named_elsewhere[*file_idx].is_some()))
         && grab.series_id > 0
         && !routed_only
         && logger::first_in_window(
@@ -2351,7 +2374,7 @@ async fn import_torrent(
             std::time::Duration::from_secs(3600),
         )
     {
-        match metadata_cache::get_by_series_id(&state.db, grab.series_id).await {
+        match &grab_detail {
             Ok(Some(cached)) => {
                 // A file the client skips never lands, so it must not
                 // widen coverage or add a sibling. An empty name keeps
@@ -2378,6 +2401,7 @@ async fn import_torrent(
                 let _ = crate::services::auto_expand::expand_from_files_at_import(
                     &state.db,
                     &filenames,
+                    &whole_list,
                     &cached.detail,
                     grab.series_id,
                     &grab.episode_numbers,
@@ -2457,12 +2481,56 @@ async fn import_torrent(
         }
     }
 
+    // A file of another entry that no route takes there is no episode of the
+    // grab's series, whatever its number: filed here it would replace one. It
+    // is left behind.
+    let mut left_elsewhere: Vec<&str> = Vec::new();
+    video_files.retain(|(file_idx, file)| {
+        let routed_away = routes_by_file
+            .get(file_idx)
+            .is_some_and(|(series_id, _)| *series_id != grab.series_id);
+        if routed_away || named_elsewhere[*file_idx].is_none() {
+            return true;
+        }
+        left_elsewhere.push(&file.name);
+        false
+    });
+    if !left_elsewhere.is_empty()
+        && logger::first_in_window(
+            &format!(
+                "import-elsewhere:{}:{}:{}",
+                grab.id, grab.hash, grab.grabbed_at
+            ),
+            std::time::Duration::from_secs(6 * 3600),
+        )
+    {
+        logger::warn(
+            &state.db,
+            LogCategory::PostProcess,
+            &format!(
+                "Left {} file(s) of '{}' in the download: their names give another entry than the series it was grabbed for",
+                left_elsewhere.len(),
+                grab.torrent_name
+            ),
+            &format!("series_id={} left={:?}", grab.series_id, left_elsewhere),
+        )
+        .await;
+    }
+    if video_files.is_empty() {
+        return Ok(ImportOutcome::NotReady);
+    }
+
     // How this download's files are numbered for the grab's own series: as
     // the series is, unless the release numbers a later cour's season its
-    // own way. `None` when a pack's tags can't be read for it.
+    // own way. `None` when a pack's tags can't be read for it. Another
+    // entry's files say nothing of that.
     let own_numbering = match series::get_by_id(&state.db, grab.series_id).await {
         Ok(Some(row)) => {
-            let names: Vec<String> = video_files.iter().map(|(_, f)| f.name.clone()).collect();
+            let names: Vec<String> = video_files
+                .iter()
+                .filter(|(file_idx, _)| named_elsewhere[*file_idx].is_none())
+                .map(|(_, f)| f.name.clone())
+                .collect();
             let release = crate::services::cour_tags::Release {
                 title: &grab.torrent_name,
                 files: &names,
@@ -3476,9 +3544,13 @@ async fn import_torrent(
             let this_one = vec![(*file_idx, src.clone())];
             source_probes.extend(probe_sources(&source_base, this_one).await);
         }
-        // The film packed with a series, and the series packed with a film.
-        let nobody_picked = target_series_id != grab.series_id
-            && (picked_for_one_entry || batch_episode_plan.named_entries.contains(file_idx));
+        // A sibling's file came along with a pack picked for this series, and
+        // so did a series packed with a film, or the film.
+        let came_along = target_series_id != grab.series_id;
+        let nobody_picked = came_along
+            && (!automatic
+                || picked_for_one_entry
+                || batch_episode_plan.named_entries.contains(file_idx));
         // What is in the file, before what its release is worth.
         if already_there.is_none()
             && let Some(probe) = source_probes.get(file_idx)
@@ -3516,10 +3588,10 @@ async fn import_torrent(
             continue;
         }
         // An automatic grab replaces a file only as an upgrade (never a
-        // pinned one); a person's pick lands whatever it is, except the
-        // film packed with the series they picked it for, and the other way
-        // round. Judged before anything is placed.
-        if (automatic || nobody_picked)
+        // pinned one). A person's pick lands whatever it is, in the series
+        // they picked it for: a sibling's files came along with the pack.
+        // Judged before anything is placed.
+        if (automatic || came_along)
             && is_upgrade
             && let Some(rejection) = automatic_replacement_refusal(
                 state,

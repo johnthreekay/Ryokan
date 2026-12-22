@@ -56,6 +56,100 @@ fn vendored() -> Vendored {
     serde_json::from_str(&text).expect("franchises JSON")
 }
 
+/// (how the pack's title starts, the entry it is read for, its other files).
+type Pack = (&'static str, i64, &'static [(i64, usize)]);
+
+const PACKS: &[Pack] = &[
+    // The 2000 OVA (665) is season 2 of a TVDB show of its own.
+    (
+        "[Sergio00166] JoJo's Bizarre Adventure 001-190 (BD",
+        14719,
+        &[
+            (20474, 24),
+            (20799, 24),
+            (21450, 39),
+            (102883, 39),
+            (131942, 12),
+            (146722, 26),
+        ],
+    ),
+    (
+        "[Sergio00166] JoJo's Bizarre Adventure 001-190 (BD",
+        20474,
+        &[
+            (14719, 26),
+            (21450, 39),
+            (102883, 39),
+            (131942, 12),
+            (146722, 26),
+        ],
+    ),
+    // `S01E11 OVA` is past the first season's ten, and the spin-off (150075)
+    // has twelve.
+    (
+        "[Cerberus] Kono Subarashii Sekai ni Shukufuku wo! (KonoSuba)",
+        21699,
+        &[(0, 1), (21202, 10)],
+    ),
+    // Shows of their own TVDB number, told by name.
+    (
+        "[neoHEVC] Show By Rock!!",
+        20843,
+        &[(21476, 12), (113470, 12), (113476, 12)],
+    ),
+    (
+        "[neoHEVC] Show By Rock!!",
+        113470,
+        &[(20843, 12), (21476, 12), (113476, 12)],
+    ),
+    (
+        "[Cryon] Mobile Suit Gundam - Iron-Blooded Orphans",
+        21749,
+        &[(21268, 25)],
+    ),
+    (
+        "[Cryon] Mobile Suit Gundam - Iron-Blooded Orphans",
+        10937,
+        &[(21268, 25), (21749, 25)],
+    ),
+    (
+        "[BlackRabbit] Dragon Ball Kai (2009) - S01",
+        170083,
+        &[(6033, 97), (11359, 1)],
+    ),
+    (
+        "[Trix] Steins;Gate (Complete Series)",
+        21127,
+        &[(0, 4), (9253, 24)],
+    ),
+    (
+        "[Trix] Fruits Basket (2019-2022)",
+        120,
+        &[(105334, 25), (111762, 25), (124194, 13)],
+    ),
+    // Nothing in it is Kai's, its first season and its specials included.
+    ("Dragon Ball Z Complete", 6033, &[(0, 156), (813, 144)]),
+    // Its `Overlord S00E45` files are the series' specials.
+    (
+        "[Krazzen] Ple Ple Pleiades Season 4 (1-13)",
+        20832,
+        &[(0, 13), (151898, 13)],
+    ),
+    // One name throughout, which is all another entry's.
+    ("[Okay-Subs] Higurashi no Naku Koro ni S2", 114446, &[]),
+    // The series the pack is read for has no English title.
+    (
+        "[neoHEVC] That Time I Got Reincarnated as a Slime [Season 2",
+        217331,
+        &[],
+    ),
+    (
+        "[neoHEVC] Re Zero - Starting Life in Another World [Season 2]",
+        120700,
+        &[(108632, 13), (119661, 12)],
+    ),
+];
+
 /// Every corpus title that carries an AniDB anime, with that anime.
 fn labeled_titles() -> Vec<(String, i64)> {
     let path = corpus_dir().join("titles.jsonl.gz");
@@ -426,6 +520,51 @@ fn identify_over_the_corpus_holds_its_numbers() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The files of real packs that are not the series the pack was taken for,
+/// counted by the entry their names give them to (0 where that is not known).
+#[test]
+fn a_packs_files_go_to_the_entries_their_names_say() {
+    let vendored = vendored();
+    let index = vendored.graph.index();
+    let mut packs: HashMap<String, Vec<String>> = HashMap::new();
+    let lists = std::fs::File::open(corpus_dir().join("file-lists.jsonl.gz")).unwrap();
+    for line in std::io::BufReader::new(flate2::read::GzDecoder::new(lists)).lines() {
+        let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let files = row["files"].as_array().unwrap();
+        packs.insert(
+            row["title"].as_str().unwrap().to_string(),
+            files
+                .iter()
+                .map(|f| f[0].as_str().unwrap().to_string())
+                .collect(),
+        );
+    }
+    let mut wrong = Vec::new();
+    for (starts, target, expected) in PACKS {
+        let named: Vec<&Vec<String>> = packs
+            .iter()
+            .filter(|(title, _)| title.starts_with(starts))
+            .map(|(_, files)| files)
+            .collect();
+        let [files] = named[..] else {
+            panic!("{} packs are {starts}", named.len());
+        };
+        let franchise = index.franchise(*target).unwrap();
+        let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+        for owner in identify::files_of_other_entries(&franchise, files, 0) {
+            match owner {
+                Some(identify::FileOwner::Entry(e)) => *counts.entry(e.id).or_default() += 1,
+                Some(identify::FileOwner::Unclear) => *counts.entry(0).or_default() += 1,
+                None => {}
+            }
+        }
+        if counts != expected.iter().copied().collect() {
+            wrong.push(format!("{starts} for {target}: {counts:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The 1997 Pocket Monsters series as AniList has it: the 2023 one is in

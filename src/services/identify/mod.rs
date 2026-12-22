@@ -62,6 +62,7 @@ mod folder;
 mod graph;
 mod load;
 mod names;
+mod pack;
 mod shared;
 mod structure;
 
@@ -73,10 +74,11 @@ pub use graph::{
 };
 pub use load::{
     GraphIndex, MAX_CHAIN, cached_series_details, load_franchise, load_franchises_for_details,
-    load_franchises_for_series, load_graph, tracked_entries,
+    load_franchises_for_series, load_graph, load_listed_franchise, tracked_entries,
 };
 
 pub use names::SeasonName;
+pub use pack::{FileOwner, OwnerEntry, files_of_other_entries};
 
 use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};
@@ -707,12 +709,11 @@ fn first_season_as_much(other: &EntryCard, named: &EntryCard) -> bool {
         (_, Fit::No | Fit::Unknown) => true,
         (Fit::Unknown, Fit::Yes) => false,
         (Fit::Yes, Fit::Yes) => {
-            let shows = &other.frames.tvdb_first_of;
+            let of = |entry: &EntryCard| entry.frames.first_season_of().collect::<Vec<_>>();
+            let (shows, own) = (of(other), of(named));
             other.is_tv() && !named.is_tv()
                 || shows.is_empty()
-                || shows
-                    .iter()
-                    .any(|show| !named.frames.tvdb_first_of.contains(show))
+                || shows.iter().any(|show| !own.contains(show))
         }
     }
 }

@@ -5,6 +5,17 @@
 //! start of that name, says nothing against the series: `Hunter x Hunter`
 //! is the 2011 series' in the 2011 series' folder, whatever the 1999 one is
 //! titled. [`identify`] is asked past that.
+//!
+//! So the series' own name, or the start of it, is asked about first and
+//! settles it (`Steins;Gate (Complete Series)` in Steins;Gate 0's folder),
+//! unless the folder claims a part or a year that is not the series'
+//! (`Cyborg 009 (1979)` in the 1968 series'). A last number the parser
+//! leaves out of a name (`Steins;Gate 0`, `Chihayafuru 2+OVA`) belongs to
+//! it when another entry is titled that way, and a box's or a disc's never
+//! does.
+//!
+//! `tests/identify_corpora.rs` holds that no series title of the corpus
+//! (4,976) reads as another entry's in its own series' folder.
 
 use std::sync::LazyLock;
 

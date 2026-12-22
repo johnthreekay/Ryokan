@@ -213,8 +213,8 @@ pub(super) fn episode_frames(entry: &EntryCard) -> Vec<(i32, Option<i32>)> {
     if entry.frames.absolute > 0 {
         frames.push(span(entry.frames.absolute));
     }
-    for &(_, offset) in &entry.frames.tvdb {
-        match offset {
+    for place in &entry.frames.tvdb {
+        match place.before {
             // An entry TVDB splits across seasons starts mid-entry there
             // (`62-77` is a season's `1-16`).
             Some(before) if before != 0 => {
@@ -269,9 +269,9 @@ pub(super) fn tvdb_files(entry: &EntryCard, claims: &Claims) -> Option<bool> {
     }
     let count = entry.episodes?;
     let mut holds = false;
-    for &(placed, offset) in &entry.frames.tvdb {
-        let before = offset?;
-        holds |= placed == season && before < first && last <= before + count;
+    for place in &entry.frames.tvdb {
+        let before = place.before?;
+        holds |= place.season == season && before < first && last <= before + count;
     }
     Some(holds)
 }

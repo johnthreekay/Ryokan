@@ -64,11 +64,12 @@ impl ScriptedClient {
         }
     }
 
-    pub(super) fn with_files(mut self, hash: &str, names: &[&str]) -> Self {
-        self.files.insert(
-            hash.to_string(),
-            names.iter().map(|name| done_file(name)).collect(),
-        );
+    pub(super) fn with_files(self, hash: &str, names: &[&str]) -> Self {
+        self.with_file_list(hash, names.iter().map(|name| done_file(name)).collect())
+    }
+
+    pub(super) fn with_file_list(mut self, hash: &str, files: Vec<DownloadFile>) -> Self {
+        self.files.insert(hash.to_string(), files);
         self
     }
 

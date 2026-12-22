@@ -16,6 +16,20 @@
 //! (`BatchPlan::named_entries`). A film refused there is no failure of the
 //! series' import, and it is left behind only where a whole import deletes
 //! the download at once (move mode, usenet).
+//!
+//! One file ticked alone is a person's answer unless its name is a series'
+//! episode, one that leaves the show out included (`S01E01 - Title`,
+//! `Season 1/01 - Title`). A film word, the film's own title or a count no
+//! higher than the franchise's films makes it a film's.
+//!
+//! A run of films (`01` to `08`, each its own entry) keeps its numbers, one
+//! tagged as a TVDB season under another name included
+//! (`may_count_its_parts`: `Monogatari - S09E02 - Kizumonogatari` of
+//! three), and a film AniList gives several episodes is not read this way
+//! at all. Over the corpus's 761 multi-file packs and every one-episode
+//! entry of their franchises, a file numbered 1 was some such entry's in
+//! 3,344 pairs and is in 232; the 59 files found by name were all the right
+//! ones.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};

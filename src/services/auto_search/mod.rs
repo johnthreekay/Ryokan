@@ -42,6 +42,7 @@ pub use pack_detection::{
     detect_siblings_by_subtitle, detect_siblings_numbered_from,
     expand_parent_with_transitive_relations, is_transitive_walk_source,
 };
+pub(crate) use pack_detection::{SiblingMatch, is_pack_candidate_relation};
 pub use provenance::{
     AliasMatch, IdentityNote, IdentityVerdict, MatchKind, MatchPhase, MatchProvenance,
     history_summary,
