@@ -622,6 +622,11 @@ fn cached_reading(lower: &str, read: impl FnOnce(&str) -> FileNameReading) -> Fi
     reading
 }
 
+/// What a scanned file's own name reads as, its folders aside.
+pub(crate) fn file_name_span(filename: &str) -> Option<EpisodeSpan> {
+    cached_reading(&base_name(filename), read_file_name).map(|(span, ..)| span)
+}
+
 /// One file of the folder `at`, named `name`. `stat` gives its metadata
 /// (or `None`, for a names-only scan) and runs only for a file that
 /// reads as an episode.

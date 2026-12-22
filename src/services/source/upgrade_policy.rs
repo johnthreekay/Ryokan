@@ -261,9 +261,10 @@ pub enum UpgradeRejection {
     Pinned,
     /// The file holds episodes the release does not cover.
     SpanNotCovered,
-    /// The file may be another season's, going by its tag, its number or
-    /// its folder (`services::own_season`), and the import leaves it where
-    /// it is.
+    /// The file has the episode's number and may not be the episode
+    /// (`services::own_season`): its tag, its number or its folder may be
+    /// another season's, or its name says it is a special. The import
+    /// leaves it where it is.
     SeasonUnclear,
     /// The episode is on record, and its file could not be looked at
     /// (`services::library_root`).
@@ -308,7 +309,7 @@ impl UpgradeRejection {
                 "Existing file holds episodes this release does not cover".to_string()
             }
             Self::SeasonUnclear => {
-                "Existing file may be another season's".to_string()
+                "Existing file may not be this series' episode".to_string()
             }
             Self::FileNotSeen => {
                 "Episode is already downloaded, but its file can't be seen now".to_string()

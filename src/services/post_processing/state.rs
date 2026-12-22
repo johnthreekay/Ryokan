@@ -342,7 +342,8 @@ async fn scan_for_unclassified(
             let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
             let series_root = Path::new(&cfg.media_root).join(&row.folder_name);
             // The series' own files and those whose season is unclear,
-            // never another season's (`own_season`).
+            // never another season's nor a special numbered like an episode
+            // (`own_season`).
             let files = crate::services::own_season::read_files(
                 &state.db,
                 row.id,
@@ -395,9 +396,9 @@ async fn scan_for_unclassified(
                 super::split_by_own_name(&state.db, row, shared).await
             };
 
-            // Another season's file is not in `held`. One that may yet
-            // turn out to be keeps a row that is there and writes none: a
-            // tag row says the episode is here.
+            // Another season's file and a special's are not in `held`. One
+            // that may yet turn out to be keeps a row that is there and
+            // writes none: a tag row says the episode is here.
             let own_files = files.own.len();
             for (at, file) in files.held().enumerate() {
                 if files.is_undecided(file) {

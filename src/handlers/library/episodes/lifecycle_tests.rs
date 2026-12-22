@@ -1569,6 +1569,71 @@ async fn a_file_delete_whose_request_is_cut_is_still_carried_out() {
     assert!(!lib.file.exists());
 }
 
+// ─── A file numbered like the episode ───────────────────────────────
+
+impl Library {
+    /// The library's row under another series' name and `files` in its
+    /// folder in place of its own.
+    async fn becomes(&self, title: &str, episodes: i32, files: &[&str]) {
+        sqlx::query(
+            "UPDATE series SET title = ?1, title_romaji = ?1, title_english = ?1, \
+             format = 'TV', episodes = ?2, cumulative_offset_known = 1 WHERE id = ?3",
+        )
+        .bind(title)
+        .bind(episodes)
+        .bind(self.series_id)
+        .execute(&self.db)
+        .await
+        .unwrap();
+        std::fs::remove_file(&self.file).unwrap();
+        for name in files {
+            std::fs::write(self.file.with_file_name(name), name).unwrap();
+        }
+    }
+
+    /// Delete on `episode`: the answer, and the names still in the folder.
+    async fn delete(&self, episode: i32) -> (StatusCode, Vec<String>) {
+        let state = build_test_app_state(self.db.clone(), None);
+        let status = delete_episode_file(
+            State(state),
+            HxRequest(false),
+            Path((self.anilist_id, episode)),
+        )
+        .await
+        .status();
+        let mut left: Vec<String> = std::fs::read_dir(self.file.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        (status, left)
+    }
+}
+
+/// A BD batch kept flat, its specials beside the episodes. Delete on
+/// episode 1 takes episode 1, and a second click takes nothing.
+#[tokio::test]
+async fn a_delete_never_takes_a_special_numbered_like_the_episode() {
+    let lib = library(9050).await;
+    let episode = "[BlurayDesuYo] Amagi Brilliant Park - 01 (BD 1920x1080 10bit FLAC).mkv";
+    let mut others = vec![
+        "[BlurayDesuYo] Amagi Brilliant Park - 02 (BD 1920x1080 10bit FLAC).mkv",
+        "[BlurayDesuYo] Amagi Brilliant Park - OVA 01 (BD 1920x1080 10bit FLAC).mkv",
+        "[BlurayDesuYo] Amagi Brilliant Park - Picture Drama 01 (BD 1920x1080 10bit FLAC).mkv",
+        "[BlurayDesuYo] Amagi Brilliant Park - Special 1 (BD 1920x1080 10bit FLAC).mkv",
+    ];
+    others.sort_unstable();
+    let files: Vec<&str> = others.iter().copied().chain([episode]).collect();
+    lib.becomes("Amagi Brilliant Park", 13, &files).await;
+
+    let (status, left) = lib.delete(1).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(left, others);
+    let (status, left) = lib.delete(1).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(left, others);
+}
+
 // ─── Plex's match file ──────────────────────────────────────────────
 
 /// Plex's `.plexmatch` lists the series' episode files, so a delete

@@ -28,11 +28,16 @@
 //! (`K-On!!` in K-ON!'s folder) is taken for that entry's
 //! ([`SeriesFiles::another_entrys`]).
 //!
+//! Before all that, a file with no tag is read by its own name ([`names`]): in
+//! a flat folder `Special 01` and `Picture Drama 01` carry episode 1's
+//! number too ([`SeriesFiles::named_otherwise`]).
+//!
 //! The pages show the own files ([`SeriesFiles::shown_episodes`]). What
-//! Ryokan does by itself counts an unclear file, and one in another
-//! entry's folder, as on disk ([`SeriesFiles::present_episodes`]): not
-//! knowing whose it is must not download the episode again. And neither is
-//! ever replaced: an import only takes the place of an own file.
+//! Ryokan does by itself counts an unclear file, one in another entry's
+//! folder and one named otherwise as on disk
+//! ([`SeriesFiles::present_episodes`]): not knowing whose it is must not
+//! download the episode again. And none of them is ever replaced: an
+//! import only takes the place of an own file.
 //!
 //! A sequel's files can also count on from the entries before it, as its
 //! releases do: `Kusuriya no Hitorigoto - 55` is season 3's episode 7,
@@ -60,6 +65,8 @@
 //! download its episode again). A season the series' names or stored ids
 //! give is still shown meanwhile ([`OwnSeason::unconfirmed`]), so a
 //! library kept under season folders keeps its files on the pages.
+
+mod names;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -822,6 +829,11 @@ pub struct SeriesFiles {
     /// count as on disk: read wrongly, it must not download the series'
     /// episodes again. Never deleted and never replaced.
     pub another_entrys: Vec<EpisodeFile>,
+    /// Files whose own name says they are something else: a special or an
+    /// extra numbered beside the episodes. Never shown as the episode,
+    /// deleted for it or replaced. They count as on disk: a name read
+    /// wrongly must not download the episode again.
+    pub named_otherwise: Vec<EpisodeFile>,
     /// The unclear files that are the series' own by its names or stored
     /// ids, read while the mappings were not loaded: shown as before.
     unconfirmed: Vec<EpisodeFile>,
@@ -841,7 +853,12 @@ impl SeriesFiles {
     pub fn shown(&self) -> impl Iterator<Item = &EpisodeFile> {
         self.own
             .iter()
-            .chain(self.not_own().filter(|_| self.shows_all))
+            .chain(
+                self.unclear
+                    .iter()
+                    .chain(&self.another_entrys)
+                    .filter(|_| self.shows_all),
+            )
             .chain(self.unconfirmed.iter().filter(|_| !self.shows_all))
     }
 
@@ -866,7 +883,10 @@ impl SeriesFiles {
 
     /// The files that are not, or may not be, the series' own.
     fn not_own(&self) -> impl Iterator<Item = &EpisodeFile> {
-        self.unclear.iter().chain(&self.another_entrys)
+        self.unclear
+            .iter()
+            .chain(&self.another_entrys)
+            .chain(&self.named_otherwise)
     }
 
     /// Every file that keeps an episode from being downloaded by itself,
@@ -964,12 +984,15 @@ fn episodes<'a>(files: impl Iterator<Item = &'a EpisodeFile>) -> HashSet<i32> {
         .collect()
 }
 
+/// Whether the series' own row is needed to read the file's name.
+fn asks_the_row(file: &EpisodeFile) -> bool {
+    names::asks(file) || media::names_settle(file)
+}
+
 /// The files whose episode the series' names settle, read again with them.
-async fn read_by_names(db: &SqlitePool, series_id: i64, files: &mut [EpisodeFile]) {
-    if files.iter().any(media::names_settle)
-        && let Ok(Some(row)) = series::get_by_id(db, series_id).await
-    {
-        media::read_by_names(files, &series_anchors(&row));
+fn read_by_names(row: &series::Series, files: &mut [EpisodeFile]) {
+    if files.iter().any(media::names_settle) {
+        media::read_by_names(files, &series_anchors(row));
     }
 }
 
@@ -988,7 +1011,7 @@ fn in_another_entrys_folder(franchise: &Franchise, filename: &str) -> bool {
 /// other entry to know of.
 async fn split_by_folder_name(
     db: &SqlitePool,
-    series_id: i64,
+    row: &series::Series,
     files: Vec<EpisodeFile>,
 ) -> (Vec<EpisodeFile>, Vec<EpisodeFile>) {
     let folder = |file: &EpisodeFile| {
@@ -1003,10 +1026,7 @@ async fn split_by_folder_name(
     if asked.is_empty() {
         return (files, Vec::new());
     }
-    let Ok(Some(row)) = series::get_by_id(db, series_id).await else {
-        return (files, Vec::new());
-    };
-    let Some(franchise) = franchise_of(db, &row).await else {
+    let Some(franchise) = franchise_of(db, row).await else {
         return (files, Vec::new());
     };
     let others: HashSet<String> = asked
@@ -1019,18 +1039,38 @@ async fn split_by_folder_name(
         .partition(|file| !folder(file).is_some_and(|dirs| others.contains(&dirs)))
 }
 
-/// A series' folder scan, read by its season. What the season is only
-/// matters, and is only looked up, when a file is tagged with a later one
-/// or numbered past the series' last episode, and so are the series' names
-/// for a file whose episode they settle (`media::read_by_names`).
+/// A series' folder scan, read by its files' names, their folders' and its
+/// season. The series' row is only looked up for a file with no tag or one
+/// whose episode its names settle (`media::read_by_names`), and what its
+/// season is for a file tagged with a later one or numbered past the
+/// series' last episode.
 pub async fn read_files(
     db: &SqlitePool,
     series_id: i64,
     known_total: i64,
+    files: Vec<EpisodeFile>,
+) -> SeriesFiles {
+    let row = if files.iter().any(asks_the_row) {
+        series::get_by_id(db, series_id).await.ok().flatten()
+    } else {
+        None
+    };
+    read_for(db, series_id, row.as_ref(), known_total, files).await
+}
+
+async fn read_for(
+    db: &SqlitePool,
+    series_id: i64,
+    row: Option<&series::Series>,
+    known_total: i64,
     mut files: Vec<EpisodeFile>,
 ) -> SeriesFiles {
-    read_by_names(db, series_id, &mut files).await;
-    let (files, another_entrys) = split_by_folder_name(db, series_id, files).await;
+    let (mut named_otherwise, mut another_entrys) = (Vec::new(), Vec::new());
+    if let Some(row) = row {
+        read_by_names(row, &mut files);
+        (files, named_otherwise) = names::split(row, files);
+        (files, another_entrys) = split_by_folder_name(db, row, files).await;
+    }
     let needs_season = files
         .iter()
         .any(|f| f.season_number.is_some_and(|s| s > 1) || i64::from(f.episode_last) > known_total);
@@ -1041,6 +1081,7 @@ pub async fn read_files(
     };
     SeriesFiles {
         another_entrys,
+        named_otherwise,
         ..season.read(files, known_total)
     }
 }
@@ -1084,14 +1125,19 @@ pub struct ToDelete {
 pub async fn files_to_delete(
     db: &SqlitePool,
     series_id: i64,
-    files: Vec<EpisodeFile>,
+    mut files: Vec<EpisodeFile>,
     others: &[EpisodeFile],
 ) -> ToDelete {
-    let (mut files, another_entrys) = split_by_folder_name(db, series_id, files).await;
+    let row = series::get_by_id(db, series_id).await.ok().flatten();
+    let mut others = others.to_vec();
+    let (mut another_entrys, mut theirs) = (Vec::new(), Vec::new());
+    if let Some(row) = &row {
+        (files, another_entrys) = split_by_folder_name(db, row, files).await;
+        (others, theirs) = split_by_folder_name(db, row, others).await;
+    }
     let mut stay = another_entrys.len();
-    let (listed_nowhere, theirs) = split_by_folder_name(db, series_id, others.to_vec()).await;
     let mut foreign_others = !theirs.is_empty();
-    let others = seasons_of_others(&listed_nowhere);
+    let others = seasons_of_others(&others);
     let named_later = files
         .iter()
         .filter_map(season_of_name)
@@ -1104,7 +1150,9 @@ pub async fn files_to_delete(
             foreign_others,
         };
     }
-    read_by_names(db, series_id, &mut files).await;
+    if let Some(row) = &row {
+        read_by_names(row, &mut files);
+    }
     let season = OwnSeason::load(db, series_id).await;
     let names = ReleaseNames::load(db, series_id).await;
     let whose = season.whose(&files);
@@ -1213,9 +1261,16 @@ pub async fn read_batch(
     scans: HashMap<i64, Vec<EpisodeFile>>,
     known_total: impl Fn(i64) -> i64,
 ) -> HashMap<i64, SeriesFiles> {
+    let rows: HashMap<i64, series::Series> = if scans.values().flatten().any(asks_the_row) {
+        let rows = series::get_all(db).await.unwrap_or_default();
+        rows.into_iter().map(|row| (row.id, row)).collect()
+    } else {
+        HashMap::new()
+    };
     let mut read = HashMap::with_capacity(scans.len());
     for (id, files) in scans {
-        read.insert(id, read_files(db, id, known_total(id), files).await);
+        let files = read_for(db, id, rows.get(&id), known_total(id), files).await;
+        read.insert(id, files);
     }
     read
 }
@@ -2455,5 +2510,76 @@ mod tests {
         };
         let second = graph.build(20513, &[]).unwrap();
         assert!(!another_entrys(&second, "PSYCHO-PASS 2"));
+    }
+
+    /// The files of a scan, by the list they are in.
+    async fn split(db: &SqlitePool, id: i64, names: &[&str]) -> [Vec<String>; 3] {
+        let read = read_files(db, id, 13, named(names)).await;
+        [read.own, read.unclear, read.named_otherwise]
+            .map(|files| files.into_iter().map(|f| f.filename).collect())
+    }
+
+    #[tokio::test]
+    async fn a_special_is_not_the_episode_it_is_numbered_as() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_100_091, "Amagi Brilliant Park").await;
+        let episode = "[BlurayDesuYo] Amagi Brilliant Park - 01 (BD 1920x1080 10bit FLAC).mkv";
+        let special =
+            "[BlurayDesuYo] Amagi Brilliant Park - Special 1 (BD 1920x1080 10bit FLAC).mkv";
+        let others = [
+            "Amagi Brilliant Park - OVA 01.mkv",
+            "Amagi Brilliant Park - SP01.mkv",
+            "Amagi Brilliant Park - Picture Drama 01.mkv",
+            "Season 1/Amagi Brilliant Park Picture Drama - 01.mkv",
+        ];
+        let files: Vec<&str> = [special, episode].into_iter().chain(others).collect();
+
+        // With no format they may be an OVA entry's own episodes.
+        assert_eq!(split(&db, id, &files).await[0].len(), files.len());
+
+        set(&db, id, "format = 'TV', episodes = 13").await;
+        let [own, unclear, otherwise] = split(&db, id, &files).await;
+        assert_eq!(own, [episode]);
+        assert!(unclear.is_empty());
+        assert_eq!(otherwise.len(), files.len() - 1);
+
+        // A tag is not read again, and neither is what the first Yu-Gi-Oh!
+        // series goes by.
+        for own in [
+            "Amagi Brilliant Park - S01E01 - Special 1.mkv",
+            "Amagi Brilliant Park [Season 0] [01].mkv",
+        ] {
+            assert_eq!(split(&db, id, &[own]).await[0], [own]);
+        }
+
+        // With only the special there the page shows no episode 1, whatever
+        // the count, and nothing downloads it by itself.
+        for total in [0, 13] {
+            let read = read_files(&db, id, total, named(&[special])).await;
+            assert!(read.shown_episodes().is_empty(), "{total}");
+            assert!(read.held().next().is_none(), "{total}");
+            assert_eq!(read.present_episodes(), HashSet::from([1]), "{total}");
+            assert_eq!(read.unclear_episodes(), HashSet::from([1]), "{total}");
+        }
+
+        // The batch readers answer the same.
+        let scans = HashMap::from([(id, named(&[special, episode]))]);
+        let read = read_batch(&db, scans, |_| 13).await;
+        assert_eq!(read[&id].own.len(), 1);
+        assert_eq!(read[&id].own[0].filename, episode);
+    }
+
+    #[tokio::test]
+    async fn an_ova_s_own_files_are_its_episodes() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_100_092, "High School Fleet OVA").await;
+        let files = [
+            "High School Fleet OVA - 01.mkv",
+            "[Nep_Blanc] High School Fleet OVA 02.mkv",
+        ];
+        for format in ["OVA", "ONA", "SPECIAL"] {
+            set(&db, id, &format!("format = '{format}'")).await;
+            assert_eq!(split(&db, id, &files).await[0].len(), 2, "{format}");
+        }
     }
 }
