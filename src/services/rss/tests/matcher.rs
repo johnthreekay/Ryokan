@@ -1835,6 +1835,90 @@ fn a_franchise_name_with_a_number_an_earlier_entry_holds_is_not_the_sequels() {
     assert_eq!(sweep_takes(title, &metas), Some((1, vec![5])), "{title}");
 }
 
+/// Season 2 and its Part 2 both read as season 2 and both count from 1:
+/// what is downloading for the one is not queued for the other, whichever
+/// came first.
+#[test]
+fn two_parts_of_a_season_queue_the_same_number_apart() {
+    let graph = franchise_graph("mushoku-tensei");
+    let mut metas = fixture_metas(&graph, &[(1, 146065), (2, 166873)]);
+    metas[0].series.cumulative_prior_episodes = 23;
+    let part = &mut metas[1].series;
+    part.cumulative_prior_episodes = 12;
+    part.cumulative_offset_source = "rule".to_string();
+    part.cumulative_offset_season = Some(2);
+    part.cumulative_offset_season_prior = Some(12);
+    let found = |title: &str| {
+        identified_series_match(&item(title), &metas)
+            .found()
+            .unwrap_or_else(|| panic!("{title}"))
+    };
+
+    // The same episode of each, and another release of it.
+    for (episode, season, part) in [
+        (
+            7,
+            [
+                "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu - 07 [1080p][Multiple Subtitle]",
+                "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu - 07 [1080p][HEVC][Multiple Subtitle]",
+            ],
+            [
+                "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu Part 2 - 07 [1080p][Multiple Subtitle]",
+                "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu Part 2 - 07 [1080p][HEVC][Multiple Subtitle]",
+            ],
+        ),
+        (
+            8,
+            [
+                "Mushoku Tensei Jobless Reincarnation S02E08 The Fiance of Despair 1080p AMZN WEB-DL DDP2.0 H 264-VARYG",
+                "Mushoku Tensei Jobless Reincarnation S02E08 The Fiance of Despair 1080p NF WEB-DL AAC2.0 H 264-VARYG",
+            ],
+            [
+                "Mushoku Tensei Jobless Reincarnation S02E20 Into the Labyrinth 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+                "Mushoku Tensei Jobless Reincarnation S02E20 Entering the Labyrinth 1080p AMZN WEB-DL DDP2.0 H 264-VARYG",
+            ],
+        ),
+    ] {
+        for ((id, [queued, again]), (other_id, [other, _])) in
+            [((1, season), (2, part)), ((2, part), (1, season))]
+        {
+            let (held, same, other) = (found(queued), found(again), found(other));
+            assert_eq!(
+                (held.series.id, resolved(&held)),
+                (id, vec![episode]),
+                "{queued}"
+            );
+            assert_eq!(
+                (same.series.id, resolved(&same)),
+                (id, vec![episode]),
+                "{again}"
+            );
+            assert_eq!(
+                (other.series.id, resolved(&other)),
+                (other_id, vec![episode])
+            );
+            let mut history = CanonicalHistory::default();
+            history.insert(&held, queued);
+            assert!(history.contains(&same, 1), "{again}");
+            assert!(!history.contains(&other, 1), "{queued}");
+            assert!(!history.overlaps(&other), "{queued}");
+            assert_ne!(logical_episode_key(&held), logical_episode_key(&other));
+        }
+    }
+
+    // A pack of the first part holds that part's episodes only.
+    let pack = "[Group] Mushoku Tensei II: Isekai Ittara Honki Dasu - 01-12 (1080p) [Batch]";
+    let mut history = CanonicalHistory::default();
+    history.insert(&found(pack), pack);
+    let single = |part: &str| {
+        found(&format!(
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu{part} - 07 [1080p][Multiple Subtitle]"
+        ))
+    };
+    assert!(history.overlaps(&single("")));
+    assert!(!history.overlaps(&single(" Part 2")));
+}
+
 // ── A release titled in two languages ──────────────────────────────────────
 
 /// Chinese groups write the Chinese title before the romaji one: the

@@ -1465,6 +1465,106 @@ async fn two_pushes_without_a_hash_at_once_are_one_grab() {
     assert_eq!(adds(&count), 1, "{one:?}\n{two:?}");
 }
 
+/// A season and its Part 2, both in the library: an episode downloading
+/// for the one keeps neither the same number of the other out nor a
+/// second release of itself in.
+#[tokio::test]
+async fn a_push_for_one_part_of_a_season_is_not_queued_by_the_other_part() {
+    use crate::models::series::{SeriesCore, upsert};
+    let (state, season, count) = pushed_app(
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+        12,
+        "FINISHED",
+    )
+    .await;
+    let (part, _) = upsert(
+        &state.db,
+        SeriesCore {
+            anilist_id: 166873,
+            mal_id: None,
+            title: "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+            title_romaji: "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+            title_english: "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "FINISHED",
+            episodes: Some(12),
+            season_year: Some(2024),
+            end_year: Some(2024),
+        },
+    )
+    .await
+    .unwrap();
+    // TVDB counts Part 2 on in season 2.
+    sqlx::query(
+        "UPDATE series SET monitor_mode = 'all', monitor_mode_manual_override = 1, \
+         cumulative_prior_episodes = 12, cumulative_offset_source = 'rule', \
+         cumulative_offset_season = 2, cumulative_offset_season_prior = 12 WHERE id = ?",
+    )
+    .bind(part)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    // Part 2's episode 7 first, then the season's. Episode 8 the other
+    // way round, by the TVDB tags.
+    let pushes = [
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu Part 2 - 07 [1080p][HEVC][Multiple Subtitle]",
+            Some((part, "[7]")),
+        ),
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu - 07 [1080p][HEVC][Multiple Subtitle]",
+            Some((season, "[7]")),
+        ),
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu Part 2 - 07 [1080p][Multiple Subtitle]",
+            None,
+        ),
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu - 07 [1080p][Multiple Subtitle]",
+            None,
+        ),
+        (
+            "Mushoku Tensei Jobless Reincarnation S02E08 The Fiance of Despair 1080p NF WEB-DL AAC2.0 H 264-VARYG",
+            Some((season, "[8]")),
+        ),
+        (
+            "Mushoku Tensei Jobless Reincarnation S02E20 Into the Labyrinth 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+            Some((part, "[8]")),
+        ),
+        (
+            "Mushoku Tensei Jobless Reincarnation S02E20 Entering the Labyrinth 1080p AMZN WEB-DL DDP2.0 H 264-VARYG",
+            None,
+        ),
+    ];
+    let mut taken = 0;
+    for ((title, wanted), digit) in pushes.into_iter().zip("1234567".chars()) {
+        let (status, body) =
+            post_payload(autobrr_webhook_router(state.clone()), &push(title, digit)).await;
+        assert_eq!(status, StatusCode::OK, "{title}: {body}");
+        let Some((series_id, episodes)) = wanted else {
+            assert!(
+                body.contains("Logical episode is already queued"),
+                "{title}: {body}"
+            );
+            continue;
+        };
+        assert!(body.contains("grabbed for series"), "{title}: {body}");
+        taken += 1;
+        let row: (i64, String) = sqlx::query_as(
+            "SELECT series_id, episode_numbers FROM grabbed_torrents ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!((row.0, row.1.as_str()), (series_id, episodes), "{title}");
+    }
+    assert_eq!(adds(&count), taken);
+}
+
 /// An announced sequel under its show's name, as Future Seasons adds it
 /// (Future Episodes, every episode monitored), with the season before it
 /// not in the library. The titles are that season's real weeklies, which

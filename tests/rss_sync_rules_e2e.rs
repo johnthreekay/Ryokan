@@ -627,6 +627,81 @@ async fn singles_are_not_taken_while_the_file_holding_them_is_queued() {
 }
 
 #[tokio::test]
+async fn one_feed_gives_each_part_of_a_season_its_own_episode() {
+    // A season and its Part 2 both have an episode 7: one item each, not
+    // two releases of one, and neither is queued by the other later on.
+    use ryokan::models::grabbed_torrents as gt;
+    const SEASON: &str = "Mushoku Tensei II: Isekai Ittara Honki Dasu";
+    const PART: &str = "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2";
+    let weekly = |part: &str, episode: u8, codec: &str| {
+        format!(
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu{part} - {episode:02} [1080p]{codec}[Multiple Subtitle]"
+        )
+    };
+    let rig = Rig::new().await;
+    let season = rig.series(146065, SEASON, 12, "FINISHED").await;
+    let part = rig.series(166873, PART, 12, "FINISHED").await;
+    for (id, english) in [
+        (season, "Mushoku Tensei: Jobless Reincarnation Season 2"),
+        (
+            part,
+            "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+        ),
+    ] {
+        sqlx::query("UPDATE series SET title_english = ? WHERE id = ?")
+            .bind(english)
+            .bind(id)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+    }
+    rig.serve(&[
+        item(&weekly(" Part 2", 7, ""), &hash(0x27)),
+        item(&weekly("", 7, ""), &hash(0x17)),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    let mut added = rig.client.added();
+    added.sort();
+    assert_eq!(
+        added,
+        vec![hash(0x17), hash(0x27)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+
+    // Both still downloading: no second release of either, and episode 6
+    // of each is its own.
+    rig.serve(&[
+        item(&weekly(" Part 2", 7, "[HEVC]"), &hash(0x28)),
+        item(&weekly("", 7, "[HEVC]"), &hash(0x18)),
+        item(&weekly(" Part 2", 6, ""), &hash(0x26)),
+    ])
+    .await;
+    rig.sync().await;
+    rig.serve(&[item(&weekly("", 6, ""), &hash(0x16))]).await;
+    let summary = rig.sync().await;
+    let mut pending: Vec<_> = gt::get_all_pending(&rig.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|grab| (grab.hash, grab.series_id, grab.episode_numbers))
+        .collect();
+    pending.sort();
+    assert_eq!(
+        pending,
+        [
+            (hash(0x16), season, vec![6]),
+            (hash(0x17), season, vec![7]),
+            (hash(0x26), part, vec![6]),
+            (hash(0x27), part, vec![7]),
+        ],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
 async fn a_pack_with_no_range_is_taken_once_for_its_series_and_not_for_another() {
     // A second group's `(Batch)` is not taken while the first
     // downloads, and two series' packs don't share one slot.
