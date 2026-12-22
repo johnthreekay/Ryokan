@@ -249,7 +249,7 @@ pub fn score_result_with_breakdown(
 
     // Batch bonus.
     if r.is_batch {
-        add("Batch release", 15, None);
+        add(BATCH_LABEL, 15, None);
     }
 
     // Trusted bonus.
@@ -299,10 +299,32 @@ pub fn score_result_with_breakdown(
 
     // Compact batch bonus (under 25 GiB).
     if r.is_batch && r.size_bytes > 0 && r.size_bytes < 25 * 1024 * 1024 * 1024 {
-        add("Compact batch", 10, Some("under 25 GiB".to_string()));
+        add(COMPACT_BATCH_LABEL, 10, Some("under 25 GiB".to_string()));
     }
 
     (total, parts)
+}
+
+const BATCH_LABEL: &str = "Batch release";
+const COMPACT_BATCH_LABEL: &str = "Compact batch";
+
+/// Turns a result scored as a batch into a single release: the flag, and
+/// the points it earned as a batch. For a title that only the series'
+/// names show to be one episode.
+pub fn unmark_batch(result: &mut SearchResult) {
+    result.is_batch = false;
+    let SearchResult {
+        score,
+        score_breakdown,
+        ..
+    } = result;
+    score_breakdown.retain(|part| {
+        let batch_only = [BATCH_LABEL, COMPACT_BATCH_LABEL].contains(&part.label.as_str());
+        if batch_only {
+            *score -= part.delta;
+        }
+        !batch_only
+    });
 }
 
 /// [`score_result_with_breakdown`] for a torznab / newznab result, subs

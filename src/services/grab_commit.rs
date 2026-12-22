@@ -926,6 +926,8 @@ pub(crate) fn grab_episode_list(
     is_batch: bool,
 ) -> Vec<i32> {
     let parsed = release_title::parse(title);
+    // The flag may come from a reader that knew no series.
+    let is_batch = is_batch && !parsed.is_one_episode_of(&series.anchors);
     let searched = match target {
         GrabFor::Episode(ep) if !is_batch => Some(ep),
         _ => None,
@@ -2020,6 +2022,34 @@ mod tests {
                 false
             ),
             vec![1]
+        );
+    }
+
+    /// The batch flag comes from a reader that knew no series.
+    #[test]
+    fn a_padded_number_of_the_name_opens_no_pack() {
+        let digimon = series("Digimon Adventure 02", 0, Some(50));
+        let title = "[Group] Digimon Adventure 02 - 25 [1080p]";
+        for grab_for in [GrabFor::Episode(25), GrabFor::Whole] {
+            assert_eq!(grab_episode_list(title, &digimon, grab_for, true), [25]);
+        }
+        // As for any single, the episode searched for says which numbering
+        // the release used.
+        let sequel = series("Show Title 02", 13, Some(50));
+        let title = "[Group] Show Title 02 - 25 [1080p]";
+        assert_eq!(
+            grab_episode_list(title, &sequel, GrabFor::Episode(25), true),
+            [25]
+        );
+        let naruto = series("Naruto", 0, Some(220));
+        assert_eq!(
+            grab_episode_list(
+                "[Shippuden.co.il] Naruto 051 - 100",
+                &naruto,
+                GrabFor::Episode(100),
+                true
+            ),
+            (51..=100).collect::<Vec<i32>>()
         );
     }
 

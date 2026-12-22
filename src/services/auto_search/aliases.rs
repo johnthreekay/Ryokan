@@ -2165,6 +2165,29 @@ mod tests {
         );
     }
 
+    /// A name that ends in a padded number (`Digimon Adventure 02`) and the
+    /// episode after the dash are no range.
+    #[test]
+    fn a_release_of_a_name_with_a_padded_number_is_its_one_episode() {
+        let takes = |name: &str, title: &str, episode, allow_batch| {
+            let aliases = vec![name.to_string()];
+            let gate = GatePrecompute::build(&aliases);
+            let target = SearchTarget::Episode(episode);
+            matches_target(title, &aliases, &gate, &target, 0, allow_batch, 0)
+        };
+        let digimon = "Digimon Adventure 02";
+        let third = "[Group] Digimon Adventure 02 - 03 [1080p]";
+        assert!(takes(digimon, third, 3, false));
+        assert!(!takes(digimon, third, 2, false));
+        let late = "[Rodododgy] Digimon Adventure 02 - 28 (BD 720p) [Dual Audio] FIX";
+        assert!(takes(digimon, late, 28, false));
+        // An upgrade search takes packs as well.
+        assert!(!takes(digimon, late, 7, true));
+        let birdy = "[Group] Tetsuwan Birdy Decode 02 - 09 [BD 720p]";
+        assert!(takes("Tetsuwan Birdy Decode:02", birdy, 9, false));
+        assert!(!takes("Tetsuwan Birdy Decode:02", birdy, 5, true));
+    }
+
     #[test]
     fn matches_target_rejects_unrelated_show_sharing_short_alias_token() {
         // A one-token alias tolerates one surplus content token

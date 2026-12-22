@@ -1478,6 +1478,8 @@ fn dash_claim(ctx: &Ctx, glued: bool) -> Option<(EpisodeClaim, usize)> {
         if ctx.boundary_after(k) || marked_slot {
             // `Show 01 - 119 [Batch]`: a zero-padded number before the
             // dash opens a range (a title's own `2` or `100` never does).
+            // `Digimon Adventure 02 - 25` reads as one too, until the
+            // series' names are asked (`ParsedTitle::is_one_episode_of`).
             if let Some(p) = ctx.prev(d)
                 && let Some((left, digits, _)) = ctx.num(p)
                 && digits >= 2

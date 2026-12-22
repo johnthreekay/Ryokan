@@ -36,6 +36,9 @@ pub(super) struct Word {
 #[derive(Debug, Clone, Default)]
 pub struct SeriesAnchors {
     seqs: Vec<Vec<String>>,
+    /// The names that end in a zero-padded number (`Digimon Adventure
+    /// 02`), each with that number's digits ([`padded_ending`]).
+    padded: Vec<(Vec<String>, u8)>,
     /// The series is not a TV entry (OVA, ONA, special, movie): a special
     /// marker is part of its name, so `OVA 01` is its episode 1.
     specials_are_episodes: bool,
@@ -58,10 +61,14 @@ pub enum ExtraNumber {
 impl SeriesAnchors {
     pub fn new<S: AsRef<str>>(aliases: &[S]) -> Self {
         let mut seqs: Vec<Vec<String>> = Vec::new();
+        let mut padded = Vec::new();
         for alias in aliases {
             let words: Vec<String> = alias_words(alias.as_ref());
             if words.is_empty() {
                 continue;
+            }
+            if let Some(digits) = padded_ending(alias.as_ref()) {
+                padded.push((words.clone(), digits));
             }
             // `... 4th Season`: EternalAnimes drops the word Season.
             if words.len() > 2
@@ -79,6 +86,7 @@ impl SeriesAnchors {
         seqs.dedup();
         Self {
             seqs,
+            padded,
             specials_are_episodes: false,
             says_sequel: aliases.iter().any(|a| name_says_sequel(a.as_ref())),
         }
@@ -140,6 +148,23 @@ impl SeriesAnchors {
                 .map(|(i, _)| inside[i])
                 .peekable();
             at.peek().is_some() && at.all(|held| held)
+        })
+    }
+
+    /// Whether a name that ends in a padded number is written in the title
+    /// right before the number `episode`, with its `number` padded the same
+    /// (`Digimon Adventure 02 - 25`).
+    pub(super) fn padded_name_before(&self, words: &[Word], number: i32, episode: i32) -> bool {
+        let is = |word: &Word, n: i32| word.num.is_some_and(|(v, _)| i64::from(v) == i64::from(n));
+        self.padded.iter().any(|(name, digits)| {
+            words.windows(name.len() + 1).any(|win| {
+                let (episode_word, title) = win.split_last().expect("one word or more");
+                let last = title.last().expect("a name has words");
+                is(episode_word, episode)
+                    && is(last, number)
+                    && last.num.is_some_and(|(_, d)| d == *digits)
+                    && title.iter().zip(name).all(|(a, b)| &a.text == b)
+            })
         })
     }
 
@@ -454,6 +479,24 @@ fn alias_words(alias: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The digits of the zero-padded number a name ends in (`Digimon Adventure
+/// 02`, `Tetsuwan Birdy DECODE:02`). Not one after a dash, which is how the
+/// searches write a sequel's place (`Show - 03`), nor one a film, a volume
+/// or a part is counted by (`One Piece Movie 02`).
+fn padded_ending(alias: &str) -> Option<u8> {
+    let norm = normalize(alias);
+    let lexed = lex(&norm.text);
+    let mut toks = lexed.toks.iter().rev().filter(|t| t.kind != Kind::Colon);
+    let last = toks.next()?;
+    let before = toks.next()?;
+    let (_, digits, _) = last.num()?;
+    (digits >= 2
+        && last.text.starts_with('0')
+        && before.is_word()
+        && classify(before) == Class::Plain)
+        .then_some(digits)
 }
 
 /// Builds the title words from depth-0 tokens (skipping the leading group).

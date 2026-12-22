@@ -3083,6 +3083,121 @@ async fn an_ova_posted_after_a_spin_off_began_is_still_the_ovas() {
     assert_eq!(grabs, [(bluray.to_string(), "[1]".to_string())]);
 }
 
+/// Which entry a release is, by what only the franchise's names can say:
+/// the number its name ends in, a part, a fraction, a season tag beside a
+/// name one season alone has.
+#[tokio::test]
+async fn a_search_takes_its_own_entrys_release_and_no_relatives() {
+    let _gate = ENV_LOCK.lock().await;
+    let jjk = [
+        "[Group] Jujutsu Kaisen 2 - 01 [1080p].mkv",
+        "[Group] Jujutsu Kaisen - 01 [1080p].mkv",
+    ];
+    let maou = [
+        "[Erai-raws] Hataraku Maou-sama!! Part 2 - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][ITA][RUS]",
+        "[Erai-raws] Hataraku Maou-sama!! - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][RUS]",
+    ];
+    let detective = [
+        "[LoliHouse] 侦探已经，死了。 第二季 / Tantei wa Mou, Shindeiru. S2 - 02 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
+    ];
+    let witch = [
+        "[SubsPlease] Burn the Witch - #0.8 (1080p) [6CE13449].mkv",
+        "[SubsPlease] Burn the Witch - 01 (1080p) [18781F30].mkv",
+    ];
+    // (franchise, the entry in the library, episode, on Nyaa, the grab)
+    let cases: &[(&str, i64, i32, &[&'static str], Option<&str>)] = &[
+        ("jujutsu-kaisen", 113415, 1, &jjk[..1], None),
+        ("jujutsu-kaisen", 113415, 1, &jjk, Some(jjk[1])),
+        ("hataraku-maou-sama", 130592, 5, &maou[..1], None),
+        ("hataraku-maou-sama", 130592, 5, &maou, Some(maou[1])),
+        ("tantei-wa-mou", 152677, 2, &detective, Some(detective[0])),
+        ("tantei-wa-mou", 128712, 2, &detective, None),
+        ("burn-the-witch", 169362, 1, &witch, Some(witch[0])),
+        ("burn-the-witch", 116673, 1, &witch[..1], None),
+        ("burn-the-witch", 116673, 1, &witch, Some(witch[1])),
+    ];
+    let mut failures = Vec::new();
+    for &(franchise, id, episode, titles, expected) in cases {
+        let (grabs, _) = search_one_cour(true, franchise, id, (0, ""), episode, titles).await;
+        let grabbed: Vec<&str> = grabs.iter().map(|(title, _)| title.as_str()).collect();
+        if grabbed != expected.into_iter().collect::<Vec<_>>() {
+            failures.push(format!("{id} episode {episode}: {grabs:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The number before the dash is the name's own (`Digimon Adventure 02`)
+/// or the first episode of a pack, and a search for one episode takes no
+/// pack.
+#[tokio::test]
+async fn a_padded_number_before_the_dash_is_the_names_or_a_packs_first() {
+    let _gate = ENV_LOCK.lock().await;
+    let fix = "[Rodododgy] Digimon Adventure 02 - 28 (BD 720p) [Dual Audio] FIX";
+    let digimon = "[Group] Digimon Adventure 02 - 25 [1080p]";
+    let season = "[Group] Digimon Adventure 02 - 50 [1080p] [Batch]";
+    let naruto = "[Shippuden.co.il] Naruto 051 - 100";
+    let jjk = "[Group] Jujutsu Kaisen 013 - 024 [BD 1080p]";
+    let jjk_3 = "[Group] Jujutsu Kaisen 03 - 04 [BD 1080p]";
+    let oshi = "[Group] Oshi no Ko 03 - 04 [BD 1080p]";
+    // (franchise, the entry in the library, episode, on Nyaa, grabbed)
+    let cases: &[(&str, i64, i32, &'static str, bool)] = &[
+        ("digimon-adventure", 1313, 25, digimon, true),
+        ("digimon-adventure", 1313, 28, fix, true),
+        ("digimon-adventure", 1313, 2, digimon, false),
+        ("digimon-adventure", 1313, 10, digimon, false),
+        ("digimon-adventure", 1313, 50, season, false),
+        ("digimon-adventure", 552, 25, digimon, false),
+        ("digimon-adventure", 552, 2, digimon, false),
+        ("naruto", 20, 100, naruto, false),
+        ("naruto", 20, 51, naruto, false),
+        ("jujutsu-kaisen", 113415, 24, jjk, false),
+        ("jujutsu-kaisen", 172463, 4, jjk_3, false),
+        ("oshi-no-ko", 182587, 4, oshi, false),
+    ];
+    let mut failures = Vec::new();
+    for &(franchise, id, episode, title, taken) in cases {
+        let expected: Vec<(String, String)> = taken
+            .then(|| (title.to_string(), format!("[{episode}]")))
+            .into_iter()
+            .collect();
+        // Right after an add no relations are cached, so no relative
+        // claims the title.
+        for related in [true, false] {
+            let (grabs, _) =
+                search_one_cour(related, franchise, id, (0, ""), episode, &[title]).await;
+            if grabs != expected {
+                failures.push(format!(
+                    "{id} episode {episode}, related {related}, {title}: {grabs:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// AniList has "Aoashi 2nd Season", and "Ao Ashi - Playmaker" among the
+/// first season's names. Nyaa answers whole words only, and every group
+/// writes two.
+#[tokio::test]
+async fn a_release_spelled_as_a_relatives_name_is_searched_for() {
+    let _gate = ENV_LOCK.lock().await;
+    let titles = [
+        "[Group] Ao Ashi - 12 [1080p].mkv",
+        "[SubsPlease] Ao Ashi S2 - 12 (480p) [166B9FF3].mkv",
+    ];
+    for (id, expected) in [(134732, titles[0]), (191788, titles[1])] {
+        let (grabs, asked) = search_one_cour(true, "aoashi", id, (0, ""), 12, &titles).await;
+        assert_eq!(
+            grabs,
+            [(expected.to_string(), "[12]".to_string())],
+            "{id}: {asked:?}"
+        );
+    }
+    let (grabs, _) = search_one_cour(true, "aoashi", 191788, (0, ""), 12, &titles[..1]).await;
+    assert!(grabs.is_empty(), "{grabs:?}");
+}
+
 // ─── Ids that collide across numberings ──────────────────────────
 //
 // The search entry points read an id as a library (internal) id

@@ -76,7 +76,9 @@ pub struct EpisodeClaim {
     /// not spaced (`05 - 06`). Always true for a single episode.
     pub glued: bool,
     /// The range opened on a zero-padded title number before its dash
-    /// (`Show 01 - 119`): a file name's own episode is the dash's.
+    /// (`Show 01 - 119`): a file name's own episode is the dash's, and so
+    /// is a title's when the number is the series' name's
+    /// ([`ParsedTitle::is_one_episode_of`]).
     pub opens_before_dash: bool,
 }
 
@@ -741,8 +743,26 @@ impl ParsedTitle {
             && self.for_series(anchors).episodes.is_empty()
     }
 
+    /// Whether the pack the title seems to be is one episode of the series
+    /// `anchors` name: `Digimon Adventure 02 - 25` is a range (`Naruto 051 -
+    /// 100`) until the series' name is known to end in that `02`. A range
+    /// from 1, or one its title calls a batch, stays one: a name can end in
+    /// `01` (AniList has "Digimon Adventure 01"), and `01 - 54` is a pack.
+    ///
+    /// [`ParsedTitle::is_batch`] knows no series, so a reader that does
+    /// asks this beside it.
+    pub fn is_one_episode_of(&self, anchors: &SeriesAnchors) -> bool {
+        !self.batch_keyword
+            && self.episodes.as_ref().is_some_and(|claim| {
+                claim.opens_before_dash
+                    && claim.first > 1
+                    && anchors.padded_name_before(&self.anchor_words, claim.first, claim.last)
+            })
+    }
+
     /// The episodes for a known series: the title's own claim (unless a
-    /// bare range, marker number or episode mark belongs to the name), else a bare
+    /// bare range, marker number or episode mark belongs to the name, or
+    /// the range opens on the name's own number), else a bare
     /// number right after the longest alias found word for word. A
     /// special names no episode of a TV series; for any other format
     /// its number is the episode.
@@ -761,7 +781,11 @@ impl ParsedTitle {
                 && anchors.name_holds_numbers(&self.anchor_words, &[claim.first, claim.last]))
         {
             return SeriesReading {
-                episodes: claim.episodes(),
+                episodes: if self.is_one_episode_of(anchors) {
+                    HashSet::from([claim.last])
+                } else {
+                    claim.episodes()
+                },
                 via: ReadingSource::Structural,
             };
         }
@@ -1355,6 +1379,101 @@ mod tests {
                 .is_batch()
         );
         assert!(!p("[Group] Show 5-6 Day Trip [1080p]").is_batch());
+    }
+
+    /// The number before a dash opens a range, except for a series whose
+    /// name ends in it.
+    #[test]
+    fn a_padded_number_opens_a_range_unless_the_series_name_ends_in_it() {
+        use super::{SeriesAnchors, parse};
+        let sorted = |eps: std::collections::HashSet<i32>| {
+            let mut eps: Vec<i32> = eps.into_iter().collect();
+            eps.sort_unstable();
+            eps
+        };
+        let digimon = &["Digimon Adventure 02", "Digimon: Digital Monsters 02"][..];
+        let birdy = &["Tetsuwan Birdy DECODE:02", "Birdy the Mighty: Decode 02"][..];
+        for (title, names, episode) in [
+            ("[Group] Digimon Adventure 02 - 03 [1080p]", digimon, 3),
+            ("[Group] Digimon Digital Monsters 02 - 25", digimon, 25),
+            (
+                "[Rodododgy] Digimon Adventure 02 - 28 (BD 720p) [Dual Audio] FIX",
+                digimon,
+                28,
+            ),
+            ("[Group] Tetsuwan Birdy Decode 02 - 09 [BD 720p]", birdy, 9),
+        ] {
+            let parsed = parse(title);
+            let anchors = SeriesAnchors::new(names);
+            assert_eq!(sorted(parsed.for_series(&anchors).episodes), [episode]);
+            assert!(parsed.is_one_episode_of(&anchors), "{title}");
+            assert!(parsed.is_batch(), "{title}");
+        }
+
+        let packs: &[(&str, &[&str], i32, i32)] = &[
+            // Another series' names, and none.
+            (
+                "[Group] Digimon Adventure 02 - 25",
+                &["Digimon Adventure"],
+                2,
+                25,
+            ),
+            ("[Shippuden.co.il] Naruto 051 - 100", &["Naruto"], 51, 100),
+            ("Dragon Ball 014 - 020 BD REMUX", &[], 14, 20),
+            // The number as the searches write a sequel's place, a season
+            // and a film: none is the name's own.
+            (
+                "[Group] Show Title 03 - 04 [BD]",
+                &["Show Title - 03"],
+                3,
+                4,
+            ),
+            ("[Group] Show Title 03 - 04 [BD]", &["Show Title 3"], 3, 4),
+            ("[Group] Show Title 03 - 04 [BD]", &["Show Title 003"], 3, 4),
+            (
+                "[Group] Show Title Movie 02 - 05 [BD]",
+                &["Show Title Movie 02"],
+                2,
+                5,
+            ),
+            // A name in another script is not its number alone.
+            (
+                "[Group] Show Title 02 - 04 [BD]",
+                &["超時空世紀オーガス02"],
+                2,
+                4,
+            ),
+            // From 1, and said to be a batch.
+            (
+                "[Group] Digimon Adventure 01 - 54",
+                &["Digimon Adventure 01"],
+                1,
+                54,
+            ),
+            (
+                "[Group] Digimon Adventure 02 - 50 [Batch]",
+                &["Digimon Adventure 02"],
+                2,
+                50,
+            ),
+            (
+                "[HorribleSubs] Black Clover 01 - 119 [1080p] [Batch]",
+                &["Black Clover"],
+                1,
+                119,
+            ),
+        ];
+        for &(title, names, first, last) in packs {
+            let parsed = parse(title);
+            let anchors = SeriesAnchors::new(names);
+            assert_eq!(
+                sorted(parsed.for_series(&anchors).episodes),
+                (first..=last).collect::<Vec<_>>(),
+                "{title} for {names:?}"
+            );
+            assert!(!parsed.is_one_episode_of(&anchors), "{title}");
+            assert!(parsed.is_batch(), "{title}");
+        }
     }
 
     #[test]

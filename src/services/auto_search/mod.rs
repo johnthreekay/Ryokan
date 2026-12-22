@@ -676,6 +676,7 @@ async fn find_all_for_target_with_probes(
     // Seed with SeaDex picks: Nyaa's text search can miss them entirely
     // (megapacks titled by season rather than entry).
     for mut result in seadex_payload.candidates {
+        unmark_one_episode(&mut result, gate.anchors());
         let dedupe_key = if !result.info_hash.is_empty() {
             result.info_hash.clone()
         } else {
@@ -883,6 +884,15 @@ async fn find_all_for_target_with_probes(
     // Releases the filter refuses stay listed, below the rest.
     group_filter::sink_refused(&mut scored, &series_ctx.group_filter);
     scored
+}
+
+/// A result's batch flag is read off its title with no series in hand.
+/// `Digimon Adventure 02 - 25` looks like a pack there, and is one episode
+/// of the series whose name ends in that number.
+fn unmark_one_episode(result: &mut SearchResult, anchors: &SeriesAnchors) {
+    if result.is_batch && release_title::parse(&result.title).is_one_episode_of(anchors) {
+        crate::services::scoring::unmark_batch(result);
+    }
 }
 
 fn mark_unnumbered_packs(candidates: &mut [SearchResult], anchors: &release_title::SeriesAnchors) {
@@ -1295,6 +1305,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
     // Seed with SeaDex picks: the text queries can't find batches whose
     // titles don't carry the target's aliases.
     for mut result in seadex_payload.candidates {
+        unmark_one_episode(&mut result, gate.anchors());
         let dedupe_key = if !result.info_hash.is_empty() {
             result.info_hash.clone()
         } else {
@@ -1629,6 +1640,7 @@ async fn collect_scored_for_target(
     // (`[smol] Monogatari (Season 9)` for Kizumonogatari Part 2). SeaDex
     // overrides the title gate, not `allow_batch = false`.
     for mut result in seadex_payload.candidates {
+        unmark_one_episode(&mut result, gate.anchors());
         if !allow_batch && result.is_batch {
             continue;
         }
@@ -2678,6 +2690,7 @@ async fn run_queries(
             if seen.contains(&dedupe_key) || rejected_here.contains(&dedupe_key) {
                 continue;
             }
+            unmark_one_episode(&mut result, ctx.gate.anchors());
             // Applies to SeaDex picks too: SeaDex skips the title gate,
             // not the user's batch setting.
             if !ctx.allow_batch && result.is_batch {
@@ -2719,6 +2732,7 @@ async fn run_queries(
         if seen.contains(&dedupe_key) || rejected_here.contains(&dedupe_key) {
             continue;
         }
+        unmark_one_episode(&mut result, ctx.gate.anchors());
         if !ctx.allow_batch && result.is_batch {
             continue;
         }
@@ -3004,6 +3018,7 @@ fn apply_interactive_filter_and_push(
     if !seen.insert(format!("{source_tag}:{}", result.dedupe_key())) {
         return;
     }
+    unmark_one_episode(&mut result, ctx.gate.anchors());
     // A SeaDex pick skips every check below (see
     // `InteractiveQueryCtx::seadex_hashes`).
     if is_seadex_match(&result.info_hash, ctx.seadex_hashes) {
@@ -5632,6 +5647,30 @@ mod episode_set_tests {
         // A bare offset still reads both ways.
         let either = select_episode_set_hits(releases(), &wanted, 1, &anchors);
         assert_eq!(either[1].episodes, vec![6, 7]);
+    }
+
+    /// The scraper's flag and its points go together, and only for the
+    /// series the number is the name of.
+    #[test]
+    fn a_batch_flag_the_series_name_disproves_goes_with_its_points() {
+        let opts = SearchOptions::default();
+        let scored = |title: &str, is_batch| {
+            let mut found = hit(title, 0, is_batch);
+            found.size_bytes = 1 << 30;
+            (found.score, found.score_breakdown) =
+                crate::services::scoring::score_result_with_breakdown(&found, &opts, true);
+            found
+        };
+        let title = "[Group] Digimon Adventure 02 - 25 [1080p]";
+        let single = scored(title, false);
+        let mut found = scored(title, true);
+        assert!(found.score > single.score);
+        unmark_one_episode(&mut found, &SeriesAnchors::new(&["Digimon Adventure"]));
+        assert!(found.is_batch);
+        unmark_one_episode(&mut found, &SeriesAnchors::new(&["Digimon Adventure 02"]));
+        assert!(!found.is_batch);
+        assert_eq!(found.score, single.score);
+        assert_eq!(found.score_breakdown.len(), single.score_breakdown.len());
     }
 
     /// Titles that name the show and nothing of what they hold, from the

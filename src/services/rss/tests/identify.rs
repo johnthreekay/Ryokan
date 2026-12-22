@@ -1439,3 +1439,32 @@ fn a_season_numbered_on_through_its_parts_reaches_the_later_one() {
         assert_eq!(taken(title, &unread), None, "{title}");
     }
 }
+
+/// A name that ends in a padded number is read to its episode, not as a
+/// range from the number up.
+#[test]
+fn a_name_with_a_padded_number_matches_its_one_episode() {
+    let graph = FranchiseGraph {
+        nodes: vec![
+            node(552, "Digimon Adventure", "TV", 54, 1999),
+            node(1313, "Digimon Adventure 02", "TV", 50, 2000),
+        ],
+        edges: vec![GraphEdge {
+            from: 1313,
+            to: 552,
+            relation: "PREQUEL".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    let first = series(1, 552, "Digimon Adventure", 54, 1999);
+    let second = series(2, 1313, "Digimon Adventure 02", 50, 2000);
+    let release = item("[Rodododgy] Digimon Adventure 02 - 28 (BD 720p) [Dual Audio] FIX");
+    let both = vec![meta(&first, &graph), meta(&second, &graph)];
+    let found = identified_series_match(&release, &both)
+        .found()
+        .expect("its own series");
+    assert_eq!(found.series.id, 2);
+    assert_eq!(found.resolved_eps.iter().copied().collect::<Vec<_>>(), [28]);
+    let alone = vec![meta(&first, &graph)];
+    assert!(identified_series_match(&release, &alone).found().is_none());
+}

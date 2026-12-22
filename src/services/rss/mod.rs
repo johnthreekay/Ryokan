@@ -1823,7 +1823,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         .filter(|key| key.starts_with("hash:"))
         .collect();
 
-    for item in items {
+    for mut item in items {
         items_seen += 1;
         let item_key = build_item_key(&item);
         let (src_str, src_id) = source_dedup_key(&item.source);
@@ -1917,6 +1917,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             .await;
             continue;
         };
+        item.is_batch = gates.is_pack(&item, &found);
 
         // Automatic paths take a release only when its title names the
         // series (a title or alias contained verbatim, or the same words);
@@ -2785,6 +2786,18 @@ impl<'a> Gates<'a> {
             .is_some_and(|m| found.parsed.title.is_special_for(&m.anchors))
     }
 
+    /// Whether `item` is still a pack now that its series is known. The
+    /// feed's flag knows none, and takes `Digimon Adventure 02 - 25` for
+    /// episodes 2 to 25.
+    fn is_pack(&self, item: &RssItem, found: &MatchResult) -> bool {
+        item.is_batch
+            && !self
+                .all_meta
+                .iter()
+                .find(|m| m.series.id == found.series.id)
+                .is_some_and(|m| found.parsed.title.is_one_episode_of(&m.anchors))
+    }
+
     /// The episode `found` was read as, when `item` was posted weeks before
     /// it aired and the number can be an earlier one counted on
     /// (`Numbering::posted_too_early`). The item's own day decides: a feed
@@ -3176,6 +3189,7 @@ pub async fn judge_push(
         SeriesMatch::Tied { reason, .. } => return Err(reason),
         SeriesMatch::None => return Err(NO_SERIES.to_string()),
     };
+    item.is_batch = gates.is_pack(&item, &found);
     // As for a feed item: an automatic grab takes a release only when
     // its title names the series, not when it merely shares words.
     if found.alias_score < 1.0 {

@@ -504,6 +504,56 @@ async fn record_in_library(db: &sqlx::SqlitePool, series_id: i64, episode: i32, 
         .unwrap();
 }
 
+/// `Digimon Adventure 02 - 25` is one episode to the series named so, for
+/// a feed and for a push. The same shape is a pack to any other series.
+#[tokio::test]
+async fn an_episode_of_a_name_ending_in_a_padded_number_is_no_pack() {
+    let rig = Rig::new().await;
+    let digimon = rig
+        .series(1313, "Digimon Adventure 02", 50, "FINISHED")
+        .await;
+    let naruto = rig.series(20, "Naruto", 220, "FINISHED").await;
+    let single = "[Group] Digimon Adventure 02 - 25 (1080p)";
+    let pack = "[Shippuden.co.il] Naruto 051 - 100";
+
+    let cfg = config::get_config(&rig.db).await.unwrap().unwrap();
+    let push = async |title: &str| {
+        let taken = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", None)
+            .await
+            .expect(title);
+        (taken.series.id, taken.is_batch, taken.episodes)
+    };
+    assert_eq!(push(single).await, (digimon, false, vec![25]));
+    assert_eq!(push(pack).await, (naruto, true, (51..=100).collect()));
+
+    rig.serve(&[item(single, &hash(0x01)), item(pack, &hash(0x02))])
+        .await;
+    rig.sync().await;
+    let grabs: Vec<(i64, String, bool)> = sqlx::query_as(
+        "SELECT series_id, episode_numbers, is_batch FROM grabbed_torrents ORDER BY hash",
+    )
+    .fetch_all(&rig.db)
+    .await
+    .unwrap();
+    let grabs: Vec<(i64, Vec<i32>, bool)> = grabs
+        .into_iter()
+        .map(|(series, episodes, is_batch)| {
+            let mut episodes: Vec<i32> = serde_json::from_str(&episodes).unwrap();
+            episodes.sort_unstable();
+            (series, episodes, is_batch)
+        })
+        .collect();
+    assert_eq!(
+        grabs,
+        [
+            (digimon, vec![25], false),
+            (naruto, (51..=100).collect(), true)
+        ],
+        "{:#?}",
+        rig.decisions().await
+    );
+}
+
 // ── What is already downloading ──────────────────────────────────────
 
 /// One episode's grab, set to `state` after the sync that made it (and
