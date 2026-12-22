@@ -24,6 +24,10 @@ static SYNC_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const WEEKLY: &str = "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]";
 const BATCH: &str = "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-Batch]";
 const OWN: &str = "[Group] Pocket Monsters - 160 [480p]";
+/// The 2026 Keroro remake's episode 11 as groups title it, with its year
+/// and without.
+const REMAKE_DATED: &str = "[SubsPlease] Keroro Gunsou (2026) - 11 (1080p) [C54BEC78].mkv";
+const REMAKE_BARE: &str = "[Doomdos] - Keroro Gunsou - S01E11 [1080p IQ WEB-DL] [Keroro]";
 
 struct RecordingClient {
     hashes: Mutex<Vec<String>>,
@@ -251,4 +255,47 @@ async fn the_later_show_in_the_library_takes_its_own_releases() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].series_id, horizons);
     assert_eq!(pending[0].episode_numbers, [161]);
+}
+
+/// The cached relation of a series to its remake.
+async fn relate_remake(db: &sqlx::SqlitePool, original: i64, remake: i64, title: &str, year: i32) {
+    sqlx::query(
+        "INSERT INTO provider_relations_cache (provider_id, related_provider_id, relation_type, \
+         title_romaji, format, status, season_year, media_type) \
+         VALUES (?, ?, 'ALTERNATIVE', ?, 'TV', 'RELEASING', ?, 'ANIME')",
+    )
+    .bind(original)
+    .bind(remake)
+    .bind(title)
+    .bind(year)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ended_series_takes_nothing_of_a_remake_on_the_air() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    seed_cached(&db, 516, ("Keroro Gunsou", "Sgt. Frog"), 358, (2004, 2011)).await;
+    relate_remake(&db, 516, 216557, "Keroro Gunsou☆", 2026).await;
+
+    let own = "[Group] Keroro Gunsou (2004) - 12 [480p]";
+    let (summary, hashes, decisions) = sync(&db, &[REMAKE_DATED, REMAKE_BARE, own]).await;
+
+    assert_eq!(hashes, [hash(3)], "{summary:?}\n{decisions:#?}");
+    for (title, reason) in [
+        (REMAKE_DATED, "Looks like Keroro Gunsou☆ (structure: "),
+        (
+            REMAKE_BARE,
+            "Could be Keroro Gunsou☆ (2026), a later show of the same name",
+        ),
+    ] {
+        let decision = decisions
+            .iter()
+            .find(|d| d.title == title)
+            .unwrap_or_else(|| panic!("no decision for {title}"));
+        assert_eq!(decision.decision, "rejected");
+        assert!(decision.reason.starts_with(reason), "{}", decision.reason);
+    }
 }

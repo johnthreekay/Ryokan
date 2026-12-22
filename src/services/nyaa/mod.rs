@@ -172,6 +172,11 @@ impl SearchResult {
         }
     }
 
+    /// The year of `upload_date`.
+    pub fn upload_year(&self) -> Option<i32> {
+        self.upload_date.split_once('-')?.0.parse().ok()
+    }
+
     /// The source as a short tag for a results row: "BD", "WEB", "DVD",
     /// "TV", with a remux or a disc image said so. Empty when the name
     /// does not give the source away.

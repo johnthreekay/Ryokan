@@ -2300,6 +2300,20 @@ impl<'a> Gates<'a> {
                 "Names no episode and could be another show or film of the same name".to_string(),
             );
         }
+        // A feed and a push carry new releases, so a remake that has begun
+        // can be the one meant.
+        if let Some(later) = self
+            .all_meta
+            .iter()
+            .find(|m| m.series.id == found.series.id)
+            .and_then(|m| m.franchise.as_ref())
+            .and_then(|f| identify::later_namesake(f, &found.parsed.title, None))
+        {
+            return Err(format!(
+                "Could be {}, a later show of the same name",
+                later.title
+            ));
+        }
         if let Err(refusal) =
             GroupFilter::new(self.cfg, &found.series.only_groups).check(&item.group)
         {

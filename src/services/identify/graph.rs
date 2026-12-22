@@ -230,6 +230,12 @@ impl EntryCard {
         matches!(self.format.as_str(), "TV" | "TV_SHORT")
     }
 
+    /// A show of several episodes, on TV or the web: no film, OVA or
+    /// special.
+    pub(super) fn is_series(&self) -> bool {
+        (self.is_tv() || self.format == "ONA") && !self.is_single_entry()
+    }
+
     /// One release is the whole entry (`media::EntryShape`).
     pub(super) fn is_single_entry(&self) -> bool {
         crate::services::media::EntryShape::of(&self.format, self.episodes).is_single()

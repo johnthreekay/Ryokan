@@ -543,6 +543,11 @@ impl GatePrecompute {
         self.tracked.contains(&entry)
     }
 
+    /// `identify::later_namesake` for a release posted in `year`.
+    pub fn later_namesake(&self, title: &str, year: Option<i32>) -> Option<identify::Tie> {
+        identify::later_namesake(self.franchise.as_ref()?, &release_title::parse(title), year)
+    }
+
     /// For a film or one-episode entry searched as one release: judge a
     /// title that names no episode by RSS's rule (`rss::WholeEntry`). `None`
     /// for every other search, including a batch list's `Single` target over

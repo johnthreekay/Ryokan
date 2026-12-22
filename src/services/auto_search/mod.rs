@@ -101,6 +101,9 @@ pub struct GateDiagnostics {
     pub looked_like: Vec<(String, String)>,
     /// `(release title, the other library series it fits as well)`.
     pub shared: Vec<(String, String)>,
+    /// `(release title, the later show of the series' name it may be)`
+    /// (`identify::later_namesake`).
+    pub later_show: Vec<(String, String)>,
     /// `(release title, why)`: titles that name no episode, turned away
     /// from a film or one-episode entry because something else can claim
     /// them as well (`rss::WholeEntryRefusal::reason`).
@@ -120,6 +123,7 @@ impl GateDiagnostics {
         self.inexact.is_empty()
             && self.looked_like.is_empty()
             && self.shared.is_empty()
+            && self.later_show.is_empty()
             && self.unnumbered.is_empty()
             && self.outside_group_filter.is_empty()
     }
@@ -151,6 +155,16 @@ impl GateDiagnostics {
             .any(|(t, _)| t.eq_ignore_ascii_case(title))
         {
             self.shared.push((title.to_string(), entry.to_string()));
+        }
+    }
+
+    fn note_later_show(&mut self, title: &str, entry: &str) {
+        if !self
+            .later_show
+            .iter()
+            .any(|(t, _)| t.eq_ignore_ascii_case(title))
+        {
+            self.later_show.push((title.to_string(), entry.to_string()));
         }
     }
 
@@ -218,6 +232,20 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.later_show.is_empty() {
+            let sample = self
+                .later_show
+                .iter()
+                .take(2)
+                .map(|(t, entry)| format!("\"{t}\" (or {entry})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) could be a later show of the same name, for example {}. Interactive search still lists them.",
+                self.later_show.len(),
+                sample
+            ));
+        }
         if !self.unnumbered.is_empty() {
             let sample = self
                 .unnumbered
@@ -271,6 +299,11 @@ impl GateDiagnostics {
                     .map(|(t, entry)| format!("{t} (also {entry})")),
             )
             .chain(
+                self.later_show
+                    .iter()
+                    .map(|(t, entry)| format!("{t} (or {entry})")),
+            )
+            .chain(
                 self.unnumbered
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
@@ -288,6 +321,7 @@ impl GateDiagnostics {
         self.inexact.len()
             + self.looked_like.len()
             + self.shared.len()
+            + self.later_show.len()
             + self.unnumbered.len()
             + self.outside_group_filter.len()
     }
@@ -1717,6 +1751,25 @@ impl AutoQueryCtx<'_> {
                 return None;
             }
             note_claim(&mut identity, refusal);
+        }
+        // Posted since a remake of the same name began, and the title
+        // doesn't say which of the two it is.
+        if self.require_verbatim
+            && let Some(later) = self
+                .gate
+                .later_namesake(&result.title, result.upload_year())
+        {
+            tracing::debug!(
+                "identify: {:?} (posted {:?}) may be {}",
+                result.title,
+                result.upload_date,
+                later.title
+            );
+            self.fuzzy_rejected
+                .lock()
+                .unwrap()
+                .note_later_show(&result.title, &later.title);
+            return None;
         }
         let mut provenance = alias_match.into_provenance(self.phase);
         provenance.identity = identity;
@@ -5142,6 +5195,43 @@ mod one_episode_entry_tests {
             report,
             "1 release(s) named no episode and could be another show or film of the same name, for example \"BD Watashi ni Tenshi ga Maiorita! + OVA\" (a series with its specials). Interactive search still lists them."
         );
+    }
+
+    /// A remake on the air under the name of a series that has ended: the
+    /// upload date says whose a release with no year can be.
+    #[test]
+    fn an_automatic_search_leaves_a_release_a_later_show_can_claim() {
+        let mut original = detail(
+            (516, "Keroro Gunsou", "TV", 358, 2004),
+            vec![related(
+                "ALTERNATIVE",
+                (216557, "Keroro Gunsou☆", "TV", 0, 2026),
+            )],
+        );
+        original.end_year = Some(2011);
+        original.relations[0].episodes = None;
+        let target = SearchTarget::Episode(11);
+        let search = Search::of(&original, &target, &[]);
+        let gate = |automatic, title: &str, posted: &str| {
+            let mut release = hit(title, "");
+            release.upload_date = posted.to_string();
+            search.gate(&target, automatic, &release)
+        };
+        let title = "[Doomdos] - Keroro Gunsou - S01E11 [1080p IQ WEB-DL] [Keroro]";
+        // An indexer need not say when it was posted.
+        for posted in ["2026-12-12 03:12", ""] {
+            let (kept, diag) = gate(true, title, posted);
+            assert!(kept.is_none(), "{posted:?}");
+            assert_eq!(
+                diag.describe("release").expect("a report line"),
+                "1 release(s) could be a later show of the same name, for example \"[Doomdos] - Keroro Gunsou - S01E11 [1080p IQ WEB-DL] [Keroro]\" (or Keroro Gunsou☆ (2026)). Interactive search still lists them."
+            );
+        }
+        // A person choosing from the list still sees it.
+        assert!(gate(false, title, "2026-12-12 03:12").0.is_some());
+        // Before the remake there was one show of the name.
+        let own = "Keroro Gunsou - 011 (DVD 640x480 wmv9).avi";
+        assert!(gate(true, own, "2010-04-08 12:00").0.is_some());
     }
 
     /// What says which of the two it is still goes to the film, and a

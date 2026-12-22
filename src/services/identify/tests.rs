@@ -1232,3 +1232,190 @@ fn a_pack_dated_after_every_entry_does_not_span_them() {
     let second = "[Group] Spice and Wolf (2009) 01-25 [1080p]";
     assert_eq!(verdict(&g, 2966, second), Verdict::Spans);
 }
+
+/// A 2004 series that ended in 2011 and its 2026 remake, on the air with no
+/// episode count, as AniList has them: the remake is an `ALTERNATIVE`, and
+/// so is a 2014 short whose name is one word of the series'.
+fn keroro() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(516, "Keroro Gunsou", "Sgt. Frog", 358, 2004),
+            tv(20543, "Keroro", "", 23, 2014),
+            tv(216557, "Keroro Gunsou☆", "KERORO☆", 0, 2026),
+        ],
+        &[],
+    );
+    g.nodes[0].end_year = Some(2011);
+    g.nodes[0].title_native = "ケロロ軍曹".to_string();
+    g.nodes[0].synonyms = vec!["Sergeant Frog".to_string()];
+    g.nodes[1].format = "TV_SHORT".to_string();
+    g.nodes[1].end_year = Some(2014);
+    g.nodes[2].episodes = None;
+    g.nodes[2].title_native = "ケロロ軍曹☆".to_string();
+    g.nodes[2].synonyms = vec!["Sgt. Frog☆".to_string()];
+    g.edges = [20543, 216557]
+        .map(|to| GraphEdge {
+            from: 516,
+            to,
+            relation: "ALTERNATIVE".to_string(),
+        })
+        .to_vec();
+    g
+}
+
+/// A 1994 series and its 2026 remake, which AniList titles with the year.
+fn rayearth() -> FranchiseGraph {
+    let remake = "Magic Knight Rayearth (2026)";
+    let original = "Magic Knight Rayearth";
+    let mut g = graph(
+        &[
+            tv(435, original, original, 20, 1994),
+            tv(1563, "Magic Knight Rayearth II", "", 29, 1995),
+            tv(178868, remake, remake, 0, 2026),
+        ],
+        &[(1563, 435)],
+    );
+    g.nodes[0].end_year = Some(1995);
+    g.nodes[0].synonyms = vec!["Mahou Kishi Rayearth".to_string()];
+    g.nodes[1].end_year = Some(1995);
+    g.nodes[2].episodes = None;
+    g.edges.push(GraphEdge {
+        from: 435,
+        to: 178868,
+        relation: "ALTERNATIVE".to_string(),
+    });
+    g
+}
+
+fn later(
+    graph: &FranchiseGraph,
+    target: i64,
+    title: &str,
+    posted: impl Into<Option<i32>>,
+) -> Option<String> {
+    let franchise = graph.build(target, &[]).expect("target is a node");
+    later_namesake(&franchise, &release_title::parse(title), posted.into()).map(|tie| tie.title)
+}
+
+#[test]
+fn a_remakes_release_that_says_so_is_not_the_originals() {
+    let g = keroro();
+    for title in [
+        "[SubsPlease] Keroro Gunsou (2026) - 11 (1080p) [C54BEC78].mkv",
+        "[Erai-raws] Keroro Gunsou (2026) - 11 [1080p CR WEB-DL AVC AAC][MultiSub][2FA0AF8C]",
+    ] {
+        assert_rival(verdict(&g, 516, title), 216557, Tier::Structure);
+    }
+    // Named by a synonym, or by the one word that is the 2014 short's name.
+    for title in [
+        "[ToonsHub] Sgt Frog 2026 S01E11 1080p CR WEB-DL AAC2.0 H.264 (Keroro Gunsou☆, Multi-Subs)",
+        "[Gecko] KERORO☆ - S01E11 (ケロロ軍曹☆; Keroro Gunsou☆) [IQ.WEB-DL 1080P AVC, AAC, M-SUB][DD503E5A]",
+    ] {
+        assert!(verdict(&g, 516, title).is_veto(), "{title}");
+    }
+    let g = rayearth();
+    for title in [
+        "[SubsPlease] Magic Knight Rayearth (2026) - 05 (1080p) [D91F3830].mkv",
+        "[ToonsHub] Magic Knight Rayearth 2026 S01E05 1080p CR WEB-DL AAC2.0 H.264 (Multi-Subs)",
+        "[Judas] Mahou Kishi Rayearth (2026) (Magic Knight Rayearth) - S01E05 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)",
+        "[Ironclad] Magic Knight Rayearth - S01E05 [WEB.1080p.AV1] | Magic Knight Rayearth (2026) (Multi-Subs) (Weekly)",
+    ] {
+        assert!(verdict(&g, 435, title).is_veto(), "{title}");
+    }
+}
+
+#[test]
+fn a_release_posted_since_a_remake_began_may_be_the_remakes() {
+    let g = keroro();
+    for title in [
+        "[Doomdos] - Keroro Gunsou - S01E11 [1080p IQ WEB-DL] [Keroro]",
+        "[Doomdos] - Keroro Gunsou☆ - S01E01 [1080p IQIYI WEB-DL] [Keroro☆]",
+        "[ANi] Sgt Frog /  KERORO 軍曹☆ - 11 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]",
+    ] {
+        // Nothing in the title says which of the two it is.
+        assert!(!verdict(&g, 516, title).is_veto(), "{title}");
+        for posted in [Some(2026), Some(2027), None] {
+            assert_eq!(
+                later(&g, 516, title, posted).as_deref(),
+                Some("Keroro Gunsou☆ (2026)"),
+                "{title}"
+            );
+        }
+        // The remake itself takes them.
+        assert_eq!(later(&g, 216557, title, 2026), None, "{title}");
+    }
+    let g = rayearth();
+    for title in [
+        "[Shiniori-Raws] Magic Knight Rayearth - 08 (AMZN WEB-DL 1920x1080 x265 10bit EAC3)",
+        "[ANi] Magic Knight Rayearth /  魔法騎士雷阿斯 - 07 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]",
+    ] {
+        assert_eq!(verdict(&g, 435, title), Verdict::Target, "{title}");
+        assert_eq!(
+            later(&g, 435, title, 2026).as_deref(),
+            Some("Magic Knight Rayearth (2026)"),
+            "{title}"
+        );
+    }
+}
+
+#[test]
+fn a_release_the_remake_cannot_be_stays_the_originals() {
+    let g = keroro();
+    // Posted before the remake began. The 2014 short began earlier, but
+    // the title says more than its name.
+    for (title, posted) in [
+        ("Keroro Gunsou - 011 (DVD 640x480 wmv9).avi", 2010),
+        ("[Doremi-KERORO] Keroro Gunsou 104-129", 2013),
+        ("[3mperorNero] Sgt. Frog Funimation Dub H265 10 bit", 2020),
+        (
+            "[Erai-raws] Keroro Gunsou - 001 ~ 358 [480p][BATCH] [ENG]",
+            2024,
+        ),
+        // Whatever it is called, in 2025 there was no remake.
+        ("[Group] Keroro Gunsou - S01E11 [1080p]", 2025),
+    ] {
+        assert_eq!(later(&g, 516, title, posted), None, "{title}");
+    }
+    // Posted after, and the title says it is the original.
+    for title in [
+        "[Group] Keroro Gunsou (2004) - 11 [480p]",
+        "[Group] Keroro Gunsou S02E11 [480p]",
+    ] {
+        assert_eq!(later(&g, 516, title, 2026), None, "{title}");
+    }
+    let g = rayearth();
+    for title in [
+        "[Khaoklong] Magic Knight Rayearth (1994) S01-S02 [BD Remux 1080p AVC] [Dual Audio]",
+        "[Group] Magic Knight Rayearth II - 05 [1080p]",
+    ] {
+        for target in [435, 1563] {
+            assert_eq!(later(&g, target, title, 2026), None, "{title}");
+        }
+    }
+    // An episode past the remake's count, once it has one.
+    let mut g = keroro();
+    g.nodes[2].episodes = Some(26);
+    g.nodes[2].end_year = Some(2027);
+    let title = "[Group] Keroro Gunsou - 150 [480p]";
+    assert_eq!(later(&g, 516, title, 2028), None);
+}
+
+#[test]
+fn only_a_later_series_off_the_main_chain_is_a_namesake() {
+    let title = "[Group] Keroro Gunsou - 01 [1080p]";
+    let with = |change: fn(&mut FranchiseGraph)| {
+        let mut g = keroro();
+        change(&mut g);
+        later(&g, 516, title, 2026)
+    };
+    assert!(with(|_| {}).is_some());
+    // The series' own next season under the same name (`K-ON!!`).
+    assert_eq!(with(|g| g.edges[1].relation = "SEQUEL".to_string()), None);
+    assert_eq!(with(|g| g.nodes[2].format = "MOVIE".to_string()), None);
+    assert_eq!(with(|g| g.nodes[2].format = "OVA".to_string()), None);
+    // Not known to have ended, or to have begun.
+    assert_eq!(with(|g| g.nodes[0].end_year = None), None);
+    assert_eq!(with(|g| g.nodes[2].season_year = None), None);
+    // Both on the air at once.
+    assert_eq!(with(|g| g.nodes[2].season_year = Some(2011)), None);
+}

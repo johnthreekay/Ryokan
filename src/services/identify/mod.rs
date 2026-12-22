@@ -427,17 +427,22 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
 /// Whether a rival that fits every claim names the title at least as
 /// well as the target and fits as well.
 fn ties_with(t: &Evidence, r: &Evidence) -> bool {
-    let names_as_well = r.said.is_superset(&t.said)
-        && match (r.unsaid_marked, t.unsaid_marked) {
-            (Some(ru), Some(tu)) => ru <= tu,
-            (Some(_), None) => true,
-            _ => false,
-        };
     // A rival fits as well only if it shows every claim the target
     // shows: one whose data can't say (an unannounced entry) is no
     // tie for a target that fits.
     let fits_as_well = !(t.fits.confirmed() && !r.fits.confirmed());
-    names_as_well && fits_as_well || t.fits.incompatible() && r.said.is_superset(&t.said)
+    names_as_well(t, r) && fits_as_well || t.fits.incompatible() && r.said.is_superset(&t.said)
+}
+
+/// The rival's names hold every franchise word the target's do, and the
+/// title leaves no more of them unsaid.
+fn names_as_well(t: &Evidence, r: &Evidence) -> bool {
+    r.said.is_superset(&t.said)
+        && match (r.unsaid_marked, t.unsaid_marked) {
+            (Some(ru), Some(tu)) => ru <= tu,
+            (Some(_), None) => true,
+            _ => false,
+        }
 }
 
 /// The Latin words of the title's main name that the rival's names hold
@@ -512,6 +517,63 @@ pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
             entry: r.entry.id,
             title: r.entry.title.clone(),
         })
+}
+
+/// A later show of the target's name that a release posted in the year
+/// `posted` may be instead: a series off the main chain (a remake) that
+/// began after the target ended and by that year, that the title names at
+/// least as well and that no claim of the title rules out.
+///
+/// [`identify`] takes such a title for the target. `Keroro Gunsou -
+/// S01E11` says nothing the 2004 series fails, the 2026 remake has no
+/// episode count to fit while it airs, and one AniList titles `Magic
+/// Knight Rayearth (2026)` leaves the bare name to the original. Groups
+/// that write no year post the remake under that name all the same, so a
+/// release posted since the remake began may be either's, and an automatic
+/// path leaves it. One posted earlier can only be the original's.
+///
+/// `posted` is `None` when the caller doesn't know it, which counts as
+/// now: a feed item or a push is a new release.
+pub fn later_namesake(
+    franchise: &Franchise,
+    parsed: &ParsedTitle,
+    posted: Option<i32>,
+) -> Option<Tie> {
+    let target = franchise.target();
+    let ended = target.end_year?;
+    let later: Vec<(&EntryCard, i32)> = franchise
+        .entries()
+        .iter()
+        .filter(|e| !e.on_chain && e.is_series())
+        .filter_map(|e| Some((e, e.season_year?)))
+        .filter(|&(_, began)| began > ended && posted.is_none_or(|year| year >= began))
+        .collect();
+    if later.is_empty() {
+        return None;
+    }
+    let view = TitleView::of(parsed);
+    let t = Evidence::own(target, &view);
+    if t.said.is_empty() {
+        return None;
+    }
+    later
+        .into_iter()
+        .map(|(e, began)| (Evidence::against(e, target, &view), began))
+        .filter(|(r, _)| !r.fits.incompatible() && names_as_well(&t, r))
+        .min_by_key(|(r, began)| (r.unsaid_marked, *began))
+        .map(|(r, began)| Tie {
+            entry: r.entry.id,
+            title: with_year(&r.entry.title, began),
+        })
+}
+
+/// `name` with the year beside it, unless it is already there.
+fn with_year(name: &str, year: i32) -> String {
+    if name.contains(&year.to_string()) {
+        name.to_string()
+    } else {
+        format!("{name} ({year})")
+    }
 }
 
 /// Whether the title is the target's (or a pack across its entries) and
@@ -720,11 +782,7 @@ impl TitleView {
     /// The title's name with the year it writes beside it, for a show the
     /// franchise has no entry of.
     fn dated_name(&self, year: i32) -> String {
-        if self.name.contains(&year.to_string()) {
-            self.name.clone()
-        } else {
-            format!("{} ({year})", self.name)
-        }
+        with_year(&self.name, year)
     }
 
     fn says_latin(&self, token: &str) -> bool {

@@ -1848,6 +1848,94 @@ mod tests {
             .any(|w| matches!(w.trim_start_matches(['E', 'e']), "02" | "03" | "2" | "3"))
     }
 
+    /// One item of a Nyaa search's RSS form, posted at `posted`.
+    fn episode_row(title: &str, view_id: u64, posted: &str) -> String {
+        pack_row("", view_id)
+            .replace("[Group]  - 01-03 [BD 1080p]", title)
+            .replace("Mon, 01 Apr 2024 12:00:00 -0000", posted)
+    }
+
+    /// Episode 11 of the 2004 series on disk at 480p, its 2026 remake on
+    /// the air, and `rows` on Nyaa: how many releases the sweep tried.
+    async fn adds_for_the_original_of_a_remake(rows: &str) -> (usize, sqlx::SqlitePool) {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let fixture = failing_client_fixture(&[], "qBit returned 'Fails.'", true).await;
+        fixture.server.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .and(query_param("page", "rss"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel><title>Nyaa</title>{rows}</channel></rss>"#
+            )))
+            .mount(&fixture.server)
+            .await;
+
+        let series_id = seed_series(&fixture.db, 516, "Keroro Gunsou").await;
+        let folder = fixture._media_root.path().join("Keroro Gunsou");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("[Erai-raws] Keroro Gunsou - 011 [480p][3C00E4C8].mkv"),
+            b"x",
+        )
+        .unwrap();
+        let mut detail = finished_detail(516, "Keroro Gunsou", "TV", 358);
+        detail.title_english = "Sgt. Frog".into();
+        detail.season_year = Some(2004);
+        detail.end_year = Some(2011);
+        detail.relations = vec![crate::services::anilist::RelatedEntry {
+            id: 216557,
+            id_mal: None,
+            title_romaji: "Keroro Gunsou☆".into(),
+            title_english: "KERORO☆".into(),
+            title_native: "ケロロ軍曹☆".into(),
+            cover_url: String::new(),
+            format: "TV".into(),
+            status: "RELEASING".into(),
+            status_display: "Releasing".into(),
+            episodes: None,
+            relation_type: "ALTERNATIVE".into(),
+            season_year: Some(2026),
+            media_type: "ANIME".into(),
+        }];
+        crate::models::metadata_cache::upsert(&fixture.db, series_id, 516, None, &detail)
+            .await
+            .unwrap();
+        fixture.run().await;
+        let adds = fixture
+            .client
+            .adds
+            .load(std::sync::atomic::Ordering::SeqCst);
+        (adds, fixture.db)
+    }
+
+    #[tokio::test]
+    async fn a_remakes_weekly_is_no_upgrade_for_the_original() {
+        let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
+        let weekly = "Sat, 12 Dec 2026 03:00:00 -0000";
+        let remake = [
+            "[SubsPlease] Keroro Gunsou (2026) - 11 (1080p) [C54BEC78].mkv",
+            "[ToonsHub] Sgt Frog 2026 S01E11 1080p CR WEB-DL AAC2.0 H.264 (Keroro Gunsou☆, Multi-Subs)",
+            "[Doomdos] - Keroro Gunsou - S01E11 [1080p IQ WEB-DL] [Keroro]",
+        ]
+        .iter()
+        .zip(7300..)
+        .map(|(title, id)| episode_row(title, id, weekly))
+        .collect::<String>();
+        let (adds, _db) = adds_for_the_original_of_a_remake(&remake).await;
+        assert_eq!(adds, 0, "the user's 2004 episode stays");
+
+        // A better release of the 2004 series, from before the remake.
+        let own = episode_row(
+            "[Group] Keroro Gunsou - S01E11 [1080p WEB-DL]",
+            7310,
+            "Wed, 03 Jul 2024 12:00:00 -0000",
+        );
+        let (adds, _db) = adds_for_the_original_of_a_remake(&(remake + &own)).await;
+        assert_eq!(adds, 1, "its own upgrade is still taken");
+    }
+
     #[tokio::test]
     async fn a_pack_whose_add_failed_still_covers_its_episodes() {
         // The client answered and refused the pack. A failed add counts as

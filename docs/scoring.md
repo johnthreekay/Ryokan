@@ -103,6 +103,8 @@ Ryokan then searches for that name and treats it as an exact match everywhere.
 
 For a film or another one-episode entry, automatic search, RSS and autobrr leave a release with no episode number alone when it could just as well be a series of the same name, whether or not that series is in your library. The series' disc release has no episode number either, so Ryokan can't tell the two apart. The toast lists these releases too. Grab the film from interactive search, or wait for a release that names its year.
 
+The same goes for a series that has ended and been remade under the same name. "Keroro Gunsou - S01E11" could be the 2004 series or the 2026 one, because some groups leave the year out. Once the remake has started, automatic search, the daily upgrade search, RSS and autobrr leave such a release alone for the original, so the new show doesn't replace your old episodes. The toast lists these releases as well. If one of them is a new release of the original, grab it from interactive search.
+
 Interactive search shows near matches too.
 
 ### Only grabbing from certain groups
