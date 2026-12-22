@@ -1667,12 +1667,21 @@ async fn a_pack_of_a_series_specials_is_not_sent_for_its_season() {
         let id = rig.series(anilist_id, title, episodes, "FINISHED").await;
         set_format(&rig, id, "TV").await;
     }
+    sqlx::query("UPDATE series SET title_english = 'Attack on Titan' WHERE anilist_id = 16498")
+        .execute(&rig.db)
+        .await
+        .unwrap();
     let specials = [
         "[Erai-raws] Shingeki no Kyojin OAD S01  - 01 ~ 08 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
         "[Erai-raws] Shingeki no Kyojin OAD S01  - 08 END [1080p][Multiple Subtitle].mkv",
         "[Erai-raws] Shingeki no Kyojin OAD - 01 ~ 08 [1080p][BATCH][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
         "[SubsPlease] Kamisama Kiss Specials S01 (01-05) (1080p) [Batch]",
         "[SubsPlease] Kamisama Kiss Specials (01-05) (1080p) [Batch]",
+        "[Baws] Attack on Titan OVA | Shingeki no Kyojin OAD 01-08 v3 (WEB 1080p HEVC FLAC)",
+        "[LostYears] Attack on Titan OAD (01-08) (WEB 1080p x265 10-bit AAC FLAC) [Dual-Audio] | Shingeki no Kyojin OAD (Batch)",
+        "[EMBER] Attack on Titan OAD (2013-2018) [BDRip] [1080p Dual Audio HEVC 10 bits] (Shingeki no Kyojin OAD) (Batch)",
+        "[NoobSubs] Shingeki no Kyojin~Attack on Titan OVA 1-5 (480p DVD 8bit AAC MP4)",
+        "Attack on Titan S00 OAD OVA Bluray REMUX AVC AAC 2.0 Dual Audio",
     ];
     let mut items: Vec<String> = specials
         .iter()

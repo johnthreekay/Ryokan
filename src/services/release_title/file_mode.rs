@@ -159,10 +159,15 @@ pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
 /// [`parse_episode_span`] for a file whose series is known: a number its
 /// own name holds is never the episode (`Mob Psycho 100 (BD).mkv`), and a
 /// bare reading is the number right after the name. The extras rule and
-/// the special markers decide first.
+/// the special markers decide first. For a TV series a marker that ends
+/// the show's name in the file (`Shingeki no Kyojin OAD - 08`) and not the
+/// series' own is a special's, which the name alone can't say.
 pub fn parse_episode_span_for(lower: &str, anchors: &super::SeriesAnchors) -> Option<EpisodeSpan> {
-    let span = parse_episode_span(lower)?;
-    match super::parse(lower).name_reading(anchors, span.first) {
+    let mut span = parse_episode_span(lower)?;
+    let title = super::parse(lower);
+    span.special |=
+        !anchors.is_empty() && !anchors.specials_are_episodes() && title.is_special_for(anchors);
+    match title.name_reading(anchors, span.first) {
         None => Some(span),
         Some(None) => None,
         Some(Some(n)) => Some(EpisodeSpan {
@@ -288,6 +293,14 @@ pub fn is_special_release(title: &str) -> bool {
         Some(span) => span.special,
         None => has_special_marker(&lower),
     }
+}
+
+/// [`is_special_release`] for a release of a known series. For a TV
+/// series that includes a marker the name alone reads as the end of the
+/// show's name: a pack of specials (`OAD - 01 ~ 08`, `Specials (01-05)`).
+pub fn is_special_release_for(title: &str, anchors: &super::SeriesAnchors) -> bool {
+    is_special_release(title)
+        || (!anchors.specials_are_episodes() && super::parse(title).is_special_for(anchors))
 }
 
 /// A dash episode with no range after it (`- 39 Fanart Corner`), for
@@ -760,6 +773,68 @@ mod tests {
             ("Show.Title.10.Bit.by.Bit.1080p.mkv", 10),
         ] {
             assert_eq!(plain(name), Some(episode), "{name}");
+        }
+    }
+
+    /// `Shingeki no Kyojin OAD - 08` is the eighth OAD, not the TV series'
+    /// episode 8. Only the series' names tell that marker from the end of
+    /// a show's own name.
+    #[test]
+    fn a_marker_ending_the_shows_name_is_a_tv_series_special() {
+        let special = |name: &str, anchors: &SeriesAnchors| {
+            parse_episode_span_for(&name.to_lowercase(), anchors).map(|s| (s.first, s.special))
+        };
+        for (name, alias, ep) in [
+            (
+                "[Erai-raws] Shingeki no Kyojin OAD - 01 [1080p][Multiple Subtitle][25D23AE2].mkv",
+                "Shingeki no Kyojin",
+                1,
+            ),
+            (
+                "[Erai-raws] Shingeki no Kyojin OAD - 08 END [1080p][Multiple Subtitle].mkv",
+                "Shingeki no Kyojin",
+                8,
+            ),
+            (
+                "[Erai-raws] Watashi no Shiawase na Kekkon Special - 03 [1080p NF WEB-DL AVC AAC][MultiSub][76A2716B].mkv",
+                "Watashi no Shiawase na Kekkon",
+                3,
+            ),
+            (
+                "High School Fleet OVA - 02 (BD 1080p) [Anarchy].mkv",
+                "High School Fleet",
+                2,
+            ),
+            ("[Group] Show Title OAD - 01 The Title.mkv", "Show Title", 1),
+        ] {
+            let lower = name.to_lowercase();
+            assert_eq!(
+                parse_episode_span(&lower).map(|s| (s.first, s.special)),
+                Some((ep, false)),
+                "{name}"
+            );
+            let tv = SeriesAnchors::new(&[alias]);
+            assert_eq!(special(name, &tv), Some((ep, true)), "{name}");
+            // For an OVA entry it is the entry's own episode.
+            let ova = SeriesAnchors::new(&[alias]).with_specials_as_episodes(true);
+            assert_eq!(special(name, &ova), Some((ep, false)), "{name}");
+        }
+        for (name, alias, ep) in [
+            (
+                "[Group] A Returner's Magic Should Be Special - 05 [1080p].mkv",
+                "A Returner's Magic Should Be Special",
+                5,
+            ),
+            ("[Group] Show Title - 08 [1080p].mkv", "Show Title", 8),
+            // The release's own word on its season.
+            (
+                "[Group] Show Title Special - S01E05 [1080p].mkv",
+                "Show Title",
+                5,
+            ),
+        ] {
+            let tv = SeriesAnchors::new(&[alias]);
+            assert_eq!(special(name, &tv), Some((ep, false)), "{name}");
         }
     }
 

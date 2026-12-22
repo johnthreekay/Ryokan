@@ -112,6 +112,7 @@ impl LibraryClassifyReport {
 /// another grab's release.
 pub(crate) struct ReleaseNames {
     records: HashMap<i32, Vec<episode_tags::FileRecord>>,
+    /// Newest first, a release of specials that lists no episode left out.
     imported_grabs: Vec<(String, Vec<i32>)>,
 }
 
@@ -125,13 +126,24 @@ fn stem_of(name: &str) -> &str {
 
 impl ReleaseNames {
     pub(crate) async fn load(db: &sqlx::SqlitePool, series_id: i64) -> Self {
+        let mut imported_grabs = grabbed_torrents::imported_grabs_for_series(db, series_id)
+            .await
+            .unwrap_or_default();
+        // A release of specials lists no episode and holds none.
+        if imported_grabs.iter().any(|(_, eps)| eps.is_empty()) {
+            let anchors = match series::get_by_id(db, series_id).await {
+                Ok(Some(row)) => crate::services::grab_commit::series_anchors(&row),
+                _ => Default::default(),
+            };
+            imported_grabs.retain(|(name, eps)| {
+                !eps.is_empty() || !media::is_special_release_for(name, &anchors)
+            });
+        }
         ReleaseNames {
             records: episode_tags::file_records_for_series(db, series_id)
                 .await
                 .unwrap_or_default(),
-            imported_grabs: grabbed_torrents::imported_grabs_for_series(db, series_id)
-                .await
-                .unwrap_or_default(),
+            imported_grabs,
         }
     }
 
@@ -219,11 +231,7 @@ impl ReleaseNames {
         self.imported_grabs
             .iter()
             .find(|(_, eps)| eps.contains(&episode))
-            .or_else(|| {
-                self.imported_grabs
-                    .iter()
-                    .find(|(name, eps)| eps.is_empty() && !media::is_special_release(name))
-            })
+            .or_else(|| self.imported_grabs.iter().find(|(_, eps)| eps.is_empty()))
             .map(|(name, _)| name.as_str())
     }
 }

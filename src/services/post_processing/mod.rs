@@ -2786,7 +2786,7 @@ async fn import_torrent(
             let claimed = grab.is_batch
                 || routes_by_file.contains_key(file_idx)
                 || grab.episode_numbers.is_empty()
-                || media::is_special_release(&grab.torrent_name);
+                || media::is_special_release_for(&grab.torrent_name, &series_anchors);
             if !claimed {
                 logger::debug(
                     &state.db,

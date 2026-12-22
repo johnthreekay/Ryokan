@@ -1314,6 +1314,20 @@ mod tests {
             episode_numbers_for_commit(title, &mixed, &offset(0)),
             vec![4]
         );
+        // A pack of specials whose marker ends the show's name.
+        let show = GrabSeries {
+            anchors: SeriesAnchors::new(&["Show Title"]),
+            ..GrabSeries::default()
+        };
+        let oads = vec!["[Group] Show Title OAD - 08 [1080p].mkv".to_string()];
+        assert!(
+            episode_numbers_for_commit(
+                "[Group] Show Title OAD - 01 ~ 08 [1080p][BATCH]",
+                &oads,
+                &show
+            )
+            .is_empty()
+        );
     }
 
     #[test]

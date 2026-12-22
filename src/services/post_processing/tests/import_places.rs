@@ -1636,6 +1636,80 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
     assert!(of_episode_3.is_empty(), "{of_episode_3:?}");
 }
 
+/// The `.mkv` names in the Specials folder, sorted.
+fn specials_in(fx: &ImportFixture) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(series_dir(fx).join("Specials"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".mkv"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Erai-raws name the OADs of a show `<Show> OAD - 08`. A batch of them
+/// picked by hand for the TV series landed as episodes 1 to 8, over the
+/// episode 8 on disk.
+#[tokio::test]
+async fn a_pack_of_oads_named_after_the_show_replaces_no_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[Group] Show Title OAD - 01 ~ 08 [1080p][BATCH]";
+    let files = [
+        "[Group] Show Title OAD - 07 [1080p].mkv",
+        "[Group] Show Title OAD - 08 [1080p].mkv",
+    ];
+    // The list a grab made before the pack read as specials holds.
+    let list: Vec<i32> = (1..=8).collect();
+    let fx = seed_import_fixture("oadbatch", title, &list, true, &files).await;
+    write_sources(&fx, &files);
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 25 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 8);
+    fx.seed_grab_tags(title, &list).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+    let specials = specials_in(&fx);
+    assert!(
+        specials.len() == 2 && specials[0].contains("S00E07") && specials[1].contains("S00E08"),
+        "{specials:?}"
+    );
+    // No episode reads as downloading or downloaded by the pack.
+    assert!(fx.tag_states().await.is_empty());
+}
+
+/// One of those OADs, picked from episode 8's own list.
+#[tokio::test]
+async fn an_oad_picked_from_an_episodes_row_is_filed_as_a_special() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let oad = "[Group] Show Title OAD - 08 END [1080p].mkv";
+    let fx = seed_import_fixture("oadfromrow", oad, &[8], false, &[oad]).await;
+    write_sources(&fx, &[oad]);
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 25 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 8);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+    let specials = specials_in(&fx);
+    assert!(
+        specials.len() == 1 && specials[0].contains("S00E08"),
+        "{specials:?}"
+    );
+}
+
 /// A special's grab lists no episode. A file with no history is
 /// classified under the newest grab that lists none, which is meant for
 /// old batches: the special is not the release it came from.
@@ -1651,6 +1725,18 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
     grabbed_torrents::mark_imported(&fx.db, fx.grab_id)
         .await
         .unwrap();
+    sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    // A pack of specials whose marker ends the show's name.
+    let oads = "[B] Show Title OAD - 01 ~ 08 [1080p][BATCH]";
+    let id = grabbed_torrents::record_grab(&fx.db, "oadnolist", oads, fx.series_id, &[], true)
+        .await
+        .unwrap()
+        .unwrap();
+    grabbed_torrents::mark_imported(&fx.db, id).await.unwrap();
     write_library_episode(&fx, 4);
     let root = fx.media_root.path().to_string_lossy().to_string();
     let files = media::scan_series_folder(&root, "Show Title").await;
