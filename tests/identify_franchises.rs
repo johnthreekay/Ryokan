@@ -263,6 +263,63 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[GJM-Kaleido] Spy x Family - 05 (WEB 1080p) [EFCDA5AA].mkv",
         Rival(Structure, 140960),
     ),
+    // A note names the pack's cour behind its season: the second cour's
+    // pack is not the first's, whose name says no part. (Nyaa.)
+    (
+        "spy-x-family",
+        140960,
+        "[Judas] Spy x Family (Season 1 Part 2) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+        Rival(Structure, 142838),
+    ),
+    (
+        "spy-x-family",
+        142838,
+        "[Judas] Spy x Family (Season 1 Part 2) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+        Target,
+    ),
+    (
+        "spy-x-family",
+        140960,
+        "[Judas] Spy x Family (Season 1 Part 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+        Target,
+    ),
+    (
+        "spy-x-family",
+        142838,
+        "[Judas] Spy x Family (Season 1 Part 1) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+        Rival(Marker, 140960),
+    ),
+    (
+        "mushoku-tensei",
+        108465,
+        "[Anime Time] Mushoku Tensei - Jobless Reincarnation (Season 1 Part 2) [1080p][HEVC 10bit x265][AAC][Multi Sub] [Batch]",
+        Rival(Structure, 127720),
+    ),
+    (
+        "mushoku-tensei",
+        108465,
+        "[neoHEVC] Mushoku Tensei: Jobless Reincarnation [Season 1 Part 2 + Special] [BD 1080p x265 HEVC AAC] [Dual Audio] Mushoku Tensei: Isekai Ittara Honki Dasu",
+        Rival(Structure, 127720),
+    ),
+    (
+        "mushoku-tensei",
+        108465,
+        "[EMBER] Mushoku Tensei: Jobless Reincarnation (2021) (Season 1 | Part 02) [1080p] [Dual Audio HEVC WEBRip] (Batch)",
+        Rival(Structure, 127720),
+    ),
+    // Both cours, and the season's own first cour. (Constructed.)
+    (
+        "mushoku-tensei",
+        108465,
+        "[neoHEVC] Mushoku Tensei: Jobless Reincarnation [Season 1 Part 1 + 2] [BD 1080p x265 HEVC AAC] [Dual Audio]",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[Group] Mushoku Tensei: Jobless Reincarnation (Season 2 Part 2) [1080p] (Batch)",
+        Rival(Structure, 166873),
+    ),
     // Another show sharing a word.
     (
         "mushoku-tensei",

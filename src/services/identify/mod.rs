@@ -382,6 +382,20 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     if holders[franchise.target].is_some() {
         t.fits.episode = Some(Fit::No);
     }
+    // `(Season 1 Part 2)` is the second cour's pack. The first cour's name
+    // says no part, so alone it can't be judged by one: it fails when an
+    // entry of its chain is that part and fits all else the title says.
+    if view.claims.part_noted
+        && target.parts.is_empty()
+        && all.iter().enumerate().any(|(i, e)| {
+            i != franchise.target
+                && e.entry.on_chain
+                && e.fits.part == Some(Fit::Yes)
+                && e.fits.confirmed()
+        })
+    {
+        t.fits.part = Some(Fit::No);
+    }
     let rival = |r: &EntryCard, tier: Tier, reason: String| {
         shared::rival(franchise, &holders, r, tier, reason)
     };

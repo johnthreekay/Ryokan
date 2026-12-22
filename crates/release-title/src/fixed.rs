@@ -1172,3 +1172,50 @@ fn a_stray_second_number_is_no_list() {
     let file = crate::file_mode::parse_episode_span("show title s01e05 s01e06.mkv");
     assert_eq!(file.map(|s| (s.first, s.last)), Some((5, 5)));
 }
+
+/// A part written right behind its season in a bracket is the pack's.
+#[test]
+fn a_note_names_the_part_of_its_season() {
+    for (title, part) in [
+        (
+            "[Judas] Spy x Family (Season 1 Part 2) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)",
+            Some(2),
+        ),
+        (
+            "[EMBER] 86 - Eighty Six (2021) (Season 1 Part 02) [1080p] [Dual Audio HEVC WEBRip DDP] (86 Part 2) (Batch)",
+            Some(2),
+        ),
+        (
+            "[EMBER] Sakamoto Days (2025) (Season 1 | Part 02) [1080p] [Dual Audio HEVC WEBRip DDP] (Sakamoto Days Part 2) (Batch)",
+            Some(2),
+        ),
+        (
+            "[neoHEVC] Mushoku Tensei - Jobless Reincarnation [Season 1 Part 2 + Special] [BD 1080p x265 HEVC AAC] [Dual Audio]",
+            Some(2),
+        ),
+        // Both parts.
+        (
+            "[neoHEVC] 86 Eighty Six [Season 1 Part 1 + 2 + Specials] [BD 1080p x265 HEVC AAC] [Dual Audio]",
+            None,
+        ),
+        (
+            "[EMBER] Shingeki no Kyojin (2023) (Season 4 Part 03+04) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Attack on Titan Season 4 Part 4 | Shingeki no Kyojin: The Final Season - Kanketsu-hen Kouhen) (Batch)",
+            None,
+        ),
+        (
+            "[Golumpa] Re:ZERO -Starting Life in Another World- S02 [English Dub] [CR WEB-DL 720p] - (The Complete Season 2 - Part 1 & Part 2) - Unofficial Batch",
+            None,
+        ),
+        // The episode's own title, and a part of no season.
+        (
+            "JUJUTSU KAISEN S03E08 Tokyo Colony No 1-Part 2 1080p CR WEB-DL AAC2.0 H 264-VARYG (Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen, Multi-Subs)",
+            None,
+        ),
+        (
+            "[ToonsHub] Grotesqqque (2026) (Part 2: YOROSHIKU Girl) 1080p NF WEB-DL AAC2.0 H.264 (Japanese Sub)",
+            None,
+        ),
+    ] {
+        assert_eq!(parse(title).seasons.noted_part, part, "{title}");
+    }
+}

@@ -106,6 +106,11 @@ pub struct Seasons {
     pub numbers: Vec<i32>,
     /// `Part N` / `P2` / `Vol N` of a season.
     pub part: Option<i32>,
+    /// The part a bracket writes right behind its season (`(Season 1 Part
+    /// 2)`, `(Season 1 | Part 02)`), where the brackets say one: an uploader's
+    /// name for the pack, which an episode's own `Part 2` is not. `None` for
+    /// a pack of several (`[Season 1 Part 1 + 2]`).
+    pub noted_part: Option<i32>,
     /// `part` is a disc volume's number (`S03 Vol.02`), not a part the
     /// season was split in.
     pub part_is_volume: bool,

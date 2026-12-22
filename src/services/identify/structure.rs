@@ -24,10 +24,13 @@ pub(super) struct Claims {
     /// The title is a pack's (`ParsedTitle::is_batch`).
     pub pack: bool,
     pub part: Option<i32>,
-    /// The part is not in the main name but in brackets beside it.
+    /// The part is not in the main name but right after `The Final
+    /// Season`, in brackets or not.
     pub part_beside: bool,
     /// `The Final Season`, a season with no number.
     pub final_season: bool,
+    /// `part` comes from a note, not from the name (`(Season 1 Part 2)`).
+    pub part_noted: bool,
     /// First and last episode the title names.
     pub episodes: Option<(i32, i32)>,
     /// The number is marked as the last one (`13 END`).
@@ -48,8 +51,11 @@ pub(super) struct Claims {
 impl Claims {
     /// The claims of a parsed title. The part is `main_part`, read from
     /// the main name, else the one right after `The Final Season`, which
-    /// is often in brackets. No other: a `Part 2` in an episode's own
-    /// title (`Tokyo Colony No 1-Part 2`) is no claim about the show.
+    /// is often in brackets, else a later part a note binds to its season
+    /// (`(Season 1 Part 2)`). No other: a `Part 2` in an episode's own
+    /// title (`Tokyo Colony No 1-Part 2`) is no claim about the show. A
+    /// noted `Part 1` is none either: no entry's name says it, so nothing
+    /// could fit it.
     pub fn of(parsed: &ParsedTitle, main_part: Option<i32>) -> Self {
         let positive: Vec<i32> = parsed
             .seasons
@@ -63,7 +69,12 @@ impl Claims {
             [one] if !hint_only => Some(*one),
             _ => None,
         };
-        let part = main_part.or(parsed.final_season_part).filter(|p| *p > 0);
+        let named = main_part.or(parsed.final_season_part).filter(|p| *p > 0);
+        let noted = parsed
+            .seasons
+            .noted_part
+            .filter(|p| *p > 1 && named.is_none() && season.is_some());
+        let part = named.or(noted);
         let episodes = if parsed.extra || parsed.half_episode {
             None
         } else {
@@ -79,8 +90,9 @@ impl Claims {
             seasons: positive,
             pack: parsed.is_batch(),
             part,
-            part_beside: main_part.is_none(),
+            part_beside: main_part.is_none() && noted.is_none(),
             final_season: parsed.final_season,
+            part_noted: noted.is_some(),
             episodes,
             finale: parsed.end_marker,
             special: parsed.special || parsed.is_season_zero(),

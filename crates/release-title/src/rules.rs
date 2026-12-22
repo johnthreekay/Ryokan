@@ -2338,6 +2338,7 @@ fn seasons(ctx: &Ctx) -> Seasons {
     Seasons {
         numbers,
         part: part.map(|p| p as i32),
+        noted_part: noted_part(ctx).map(|p| p as i32),
         part_is_volume,
         hint_only,
         part_pack,
@@ -2474,6 +2475,47 @@ fn part_after(ctx: &Ctx, i: usize) -> Option<i32> {
         _ => ctx.num(n)?.0,
     };
     i32::try_from(part).ok()
+}
+
+/// [`Seasons::noted_part`].
+fn noted_part(ctx: &Ctx) -> Option<u32> {
+    let mut noted: Option<u32> = None;
+    for i in 0..ctx.toks.len() {
+        if ctx.skip[i] || ctx.toks[i].depth == 0 || ctx.class[i] != Class::PartWord {
+            continue;
+        }
+        let Some(k) = ctx.next(i) else { continue };
+        let part = match (ctx.num(k), ctx.class[k]) {
+            (Some((n, _, _)), _) | (None, Class::Roman(n)) => n,
+            _ => continue,
+        };
+        // `Season 1 | Part 02`, `Season 2 - Part 1`.
+        let joint = ctx
+            .prev(i)
+            .filter(|&p| matches!(ctx.toks[p].kind, Kind::Alt | Kind::Comma | Kind::SegDash))
+            .unwrap_or(i);
+        let of_a_season = ctx.season_marker_before(joint).is_some()
+            && ctx
+                .prev(joint)
+                .is_some_and(|m| ctx.toks[m].group == ctx.toks[i].group);
+        if !of_a_season {
+            continue;
+        }
+        // `Part 1 + 2`, `Part 03+04`, `Part 1 & Part 2`, `Part 1-2`.
+        let one_of_several = ctx.next(k).is_some_and(|j| {
+            matches!(
+                ctx.toks[j].kind,
+                Kind::Plus | Kind::Amp | Kind::Comma | Kind::RangeOp
+            ) && ctx
+                .next(j)
+                .is_some_and(|m| ctx.num(m).is_some() || ctx.class[m] == Class::PartWord)
+        });
+        if one_of_several || noted.is_some_and(|n| n != part) {
+            return None;
+        }
+        noted = Some(part);
+    }
+    noted
 }
 
 /// The end of a season range starting at `S01` (token `i`): `S01-04`,
