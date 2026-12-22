@@ -230,18 +230,45 @@ impl RtorrentClient {
         Ok(pack_save_path(directory, name, true).map(|_| name.to_string()))
     }
 
+    /// The torrent rtorrent holds under this hash, if any.
+    async fn find(&self, info_hash: &str) -> Result<Option<Held>, String> {
+        let rows = self
+            .main_view(&[
+                "d.hash=",
+                "d.complete=",
+                "d.is_active=",
+                "d.is_partially_done=",
+                "d.wanted_chunks=",
+                "d.completed_chunks=",
+            ])
+            .await?;
+        Ok(rows
+            .iter()
+            .find(|cols| {
+                cols.first()
+                    .and_then(|v| v.as_string())
+                    .is_some_and(|h| h.eq_ignore_ascii_case(info_hash))
+            })
+            .map(|cols| Held::from_row(cols)))
+    }
+
     /// `add_torrent`, with the hash the torrent has in rtorrent.
-    async fn add(&self, url: &str, info_hash: &str) -> Result<(AddOutcome, String), String> {
+    async fn add(
+        &self,
+        url: &str,
+        info_hash: &str,
+        purpose: Purpose,
+    ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
 
         // rtorrent accepts duplicate adds silently, so check first. This
         // lists every torrent in the daemon; a seedbox with thousands pays
         // that per add.
-        let already = if info_hash.is_empty() {
-            false
+        let held = if info_hash.is_empty() {
+            None
         } else {
-            match self.hash_exists(info_hash).await {
-                Ok(b) => b,
+            match self.find(info_hash).await {
+                Ok(held) => held,
                 Err(e) => {
                     // Fall through: a duplicate add is harmless, and a
                     // lasting network or auth problem fails the load below
@@ -249,28 +276,38 @@ impl RtorrentClient {
                     tracing::debug!(
                         target: "ryokan::download_client::rtorrent",
                         error = %e,
-                        "hash_exists pre-check failed; falling through to the load"
+                        "duplicate pre-check failed; falling through to the load"
                     );
-                    false
+                    None
                 }
             }
         };
-        if already {
-            self.adopt(info_hash).await;
+        if let Some(held) = held {
+            self.adopt(info_hash, &held, purpose).await?;
             return Ok((AddOutcome::AlreadyPresent, info_hash.to_string()));
         }
         match self.load(url, info_hash).await? {
             Loaded::Fresh { hash } => Ok((AddOutcome::Added, hash)),
-            Loaded::Held { hash } => {
-                self.adopt(&hash).await;
+            Loaded::Held { hash, held } => {
+                self.adopt(&hash, &held, purpose).await?;
                 Ok((AddOutcome::AlreadyPresent, hash))
             }
         }
     }
 
     /// Adopt an existing torrent: stamp the label so list_scoped sees it, as
-    /// Deluge and Transmission do.
-    async fn adopt(&self, info_hash: &str) {
+    /// Deluge and Transmission do. One that stopped short of its files is
+    /// started, or the grab would wait on it for good.
+    async fn adopt(&self, info_hash: &str, held: &Held, purpose: Purpose) -> Result<(), String> {
+        let start = held.halted
+            && match purpose {
+                Purpose::Grab => !held.wanted_done,
+                Purpose::Narrow => true,
+                Purpose::Preview => false,
+            };
+        if start {
+            self.resume(info_hash).await?;
+        }
         let _ = self
             .call_on_torrent(
                 "d.custom1.set",
@@ -278,6 +315,7 @@ impl RtorrentClient {
                 &[XmlValue::String(self.label.clone())],
             )
             .await;
+        Ok(())
     }
 
     /// Load a release the pre-check did not find, and see it listed.
@@ -297,8 +335,10 @@ impl RtorrentClient {
                 .unwrap_or_else(|| info_hash.to_ascii_lowercase()),
         };
         // An indexer can list a release under no hash or a wrong one.
-        if !hash.eq_ignore_ascii_case(info_hash) && self.hash_exists(&hash).await? {
-            return Ok(Loaded::Held { hash });
+        if !hash.eq_ignore_ascii_case(info_hash)
+            && let Some(held) = self.find(&hash).await?
+        {
+            return Ok(Loaded::Held { hash, held });
         }
         match release {
             FetchedRelease::Magnet(uri) => {
@@ -394,6 +434,45 @@ impl RtorrentClient {
     }
 }
 
+/// What an add is for, which decides what it does with a torrent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Download it.
+    Grab,
+    /// The caller turns files on and off right after.
+    Narrow,
+    /// The file picker: nothing starts before Confirm.
+    Preview,
+}
+
+/// A torrent that was in rtorrent before the add.
+struct Held {
+    /// Neither running nor complete. Also false when rtorrent did not say:
+    /// nothing is started on a guess.
+    halted: bool,
+    /// Every file it was left with is there; others are skipped.
+    wanted_done: bool,
+}
+
+impl Held {
+    /// From the columns [`RtorrentClient::find`] asks for.
+    fn from_row(cols: &[XmlValue]) -> Self {
+        let int_at = |i: usize| cols.get(i).and_then(|v| v.as_int());
+        Self {
+            halted: int_at(1) == Some(0) && int_at(2) == Some(0),
+            wanted_done: wanted_done(int_at(3), int_at(4), int_at(5)),
+        }
+    }
+}
+
+/// Whether every wanted chunk is there, from `d.is_partially_done`,
+/// `d.wanted_chunks` and `d.completed_chunks`. Completed chunks rule out the
+/// picker's preview, where every file is skipped and nothing is downloaded.
+/// Measured on 0.16.29, the three hold when stopped, closed and reloaded.
+fn wanted_done(partially: Option<i64>, wanted: Option<i64>, completed: Option<i64>) -> bool {
+    partially.is_some_and(|v| v != 0) && wanted == Some(0) && completed.is_some_and(|v| v > 0)
+}
+
 /// What came of [`RtorrentClient::load`], with the torrent's own hash.
 enum Loaded {
     Fresh {
@@ -403,6 +482,7 @@ enum Loaded {
     /// the caller knew.
     Held {
         hash: String,
+        held: Held,
     },
 }
 
@@ -425,7 +505,7 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
-        Ok(self.add(url, info_hash).await?.0)
+        Ok(self.add(url, info_hash, Purpose::Grab).await?.0)
     }
 
     /// The torrent's own hash when the caller knew none, or another.
@@ -434,7 +514,7 @@ impl DownloadClient for RtorrentClient {
         url: &str,
         info_hash: &str,
     ) -> Result<(AddOutcome, String), String> {
-        let (outcome, hash) = self.add(url, info_hash).await?;
+        let (outcome, hash) = self.add(url, info_hash, Purpose::Grab).await?;
         if hash.eq_ignore_ascii_case(info_hash) {
             return Ok((outcome, info_hash.to_string()));
         }
@@ -447,7 +527,7 @@ impl DownloadClient for RtorrentClient {
     /// arrives, and only then paused. Priority 0 is what stops the data.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         super::check_release_url(url)?;
-        let outcome = self.add_torrent(url, info_hash).await?;
+        let (outcome, _) = self.add(url, info_hash, Purpose::Preview).await?;
 
         if info_hash.is_empty() {
             // Nothing to address the torrent by; it may be left running.
@@ -544,7 +624,7 @@ impl DownloadClient for RtorrentClient {
             return Err("rtorrent selective download requires a known info hash".into());
         }
 
-        self.add_torrent(url, info_hash).await?;
+        self.add(url, info_hash, Purpose::Narrow).await?;
 
         // Metadata is ready once base_path stops ending in `.meta`.
         // size_bytes / size_files are at least 1 before that (the
@@ -689,13 +769,7 @@ impl DownloadClient for RtorrentClient {
             let directory = cols[12].as_string().unwrap_or_default().to_string();
             let ignore_commands = cols.get(13).and_then(|v| v.as_int()).unwrap_or(0) != 0;
             let int_at = |i: usize| cols.get(i).and_then(|v| v.as_int());
-            // Completed chunks rule out the picker's preview, where every
-            // file is skipped and nothing is downloaded. Measured on
-            // 0.16.29, the three hold when stopped, closed and reloaded.
-            let wanted_done = int_at(14).is_some_and(|v| v != 0)
-                && int_at(15) == Some(0)
-                && int_at(16).is_some_and(|v| v > 0);
-            let done = complete || wanted_done;
+            let done = complete || wanted_done(int_at(14), int_at(15), int_at(16));
 
             let state_kind = map_state(done, is_active, hashing, is_open, &message);
             let state_str = state_label(state_kind);
@@ -776,7 +850,13 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn resume(&self, info_hash: &str) -> Result<(), String> {
-        self.call_on_torrent("d.resume", info_hash, &[]).await?;
+        // `d.resume` undoes only a pause. A stopped item (ruTorrent's Stop
+        // and its Pause) takes `d.start`, and one rtorrent closed for low
+        // disk space takes all three. Each does nothing to an item that is
+        // already past it.
+        for method in ["d.open", "d.start", "d.resume"] {
+            self.call_on_torrent(method, info_hash, &[]).await?;
+        }
         Ok(())
     }
 

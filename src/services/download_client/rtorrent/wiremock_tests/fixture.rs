@@ -162,3 +162,18 @@ pub(super) async fn calls(server: &MockServer, method_name: &str) -> Vec<String>
         .filter(|body| body.contains(&tag))
         .collect()
 }
+
+/// The names of the XML-RPC methods `server` was called with, in order.
+pub(super) async fn methods(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|r| {
+            let body = String::from_utf8_lossy(&r.body).into_owned();
+            let (_, rest) = body.split_once("<methodName>")?;
+            Some(rest.split_once("</methodName>")?.0.to_string())
+        })
+        .collect()
+}

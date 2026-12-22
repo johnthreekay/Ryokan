@@ -4,7 +4,7 @@
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::{install_xmlrpc, int_response, new_fixture};
+use super::fixture::{calls, install_xmlrpc, int_response, methods, new_fixture};
 use crate::services::download_client::DownloadClient;
 
 const HASH_LC: &str = "aabbccddeeff00112233445566778899aabbccdd";
@@ -24,18 +24,19 @@ async fn pause_calls_d_pause_with_uppercase_hash() {
     client.pause(HASH_LC).await.expect("pause");
 }
 
+/// `d.resume` alone does nothing to a download stopped in ruTorrent, and
+/// answers 0 all the same.
 #[tokio::test]
-async fn resume_calls_d_resume_with_uppercase_hash() {
+async fn resume_starts_a_stopped_download_too() {
     let (server, client) = new_fixture().await;
-    Mock::given(method("POST"))
-        .and(path("/RPC2"))
-        .and(body_string_contains("<methodName>d.resume</methodName>"))
-        .and(body_string_contains(HASH_UC))
-        .respond_with(ResponseTemplate::new(200).set_body_string(int_response(0)))
-        .expect(1)
-        .mount(&server)
-        .await;
+    for step in ["d.open", "d.start", "d.resume"] {
+        install_xmlrpc(&server, step, int_response(0)).await;
+    }
     client.resume(HASH_LC).await.expect("resume");
+    assert_eq!(methods(&server).await, ["d.open", "d.start", "d.resume"]);
+    for step in ["d.open", "d.start", "d.resume"] {
+        assert!(calls(&server, step).await[0].contains(HASH_UC), "{step}");
+    }
 }
 
 #[tokio::test]

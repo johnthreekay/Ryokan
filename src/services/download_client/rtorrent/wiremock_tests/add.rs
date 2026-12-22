@@ -8,7 +8,7 @@ use wiremock::{Mock, ResponseTemplate};
 
 use super::fixture::{
     array_response, calls, hash_row, install_file_loads, install_load, install_xmlrpc,
-    int_response, link_server, new_fixture, torrent_file,
+    int_response, link_server, methods, new_fixture, torrent_file,
 };
 use crate::services::download_client::AddOutcome;
 use crate::services::download_client::DownloadClient;
@@ -409,4 +409,134 @@ async fn an_rtorrent_that_is_down_reads_as_unreachable() {
     let client = RtorrentClient::new("http://127.0.0.1:9", "", "", "ryokan-test");
     let err = client.add_torrent(&link.uri(), &hash).await.unwrap_err();
     assert!(client_unreachable(&err), "{err}");
+}
+
+/// The pre-check's row for a torrent rtorrent holds, not running.
+fn held_row(complete: bool, wanted_chunks: i64, completed_chunks: i64) -> String {
+    let partially_done = !complete && wanted_chunks == 0 && completed_chunks > 0;
+    format!(
+        "<array><data>\
+            <value><string>{HASH_UC}</string></value>\
+            <value><i8>{}</i8></value>\
+            <value><i8>0</i8></value>\
+            <value><i8>{}</i8></value>\
+            <value><i8>{wanted_chunks}</i8></value>\
+            <value><i8>{completed_chunks}</i8></value>\
+        </data></array>",
+        i64::from(complete),
+        i64::from(partially_done),
+    )
+}
+
+/// A client whose rtorrent holds `row`'s torrent and answers what adopting
+/// it takes.
+async fn holding(row: String) -> (wiremock::MockServer, impl DownloadClient) {
+    let (server, client) = new_fixture().await;
+    install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
+    for method in ["d.custom1.set", "d.open", "d.start", "d.resume"] {
+        install_xmlrpc(&server, method, int_response(0)).await;
+    }
+    (server, client)
+}
+
+/// A release the user once started by hand and stopped part-way: recorded
+/// as a grab, it has to download.
+#[tokio::test]
+async fn grabbing_a_release_that_sits_stopped_starts_it() {
+    let (server, client) = holding(held_row(false, 90, 10)).await;
+    let outcome = client.add_torrent(MAGNET, HASH_LC).await.expect("add");
+    assert_eq!(outcome, AddOutcome::AlreadyPresent);
+    let methods = methods(&server).await;
+    for step in ["d.open", "d.start", "d.resume", "d.custom1.set"] {
+        assert!(methods.iter().any(|m| m == step), "{step}: {methods:?}");
+    }
+}
+
+/// A finished torrent the user stopped seeding stays stopped: the import
+/// takes it as it is.
+#[tokio::test]
+async fn grabbing_a_finished_release_does_not_seed_it_again() {
+    for row in [held_row(true, 0, 100), held_row(false, 0, 40)] {
+        let (server, client) = holding(row).await;
+        let outcome = client.add_torrent(MAGNET, HASH_LC).await.expect("add");
+        assert_eq!(outcome, AddOutcome::AlreadyPresent);
+        assert!(!methods(&server).await.iter().any(|m| m == "d.start"));
+    }
+}
+
+/// A torrent rtorrent can't start is no grab: it would never download.
+#[tokio::test]
+async fn a_stopped_release_that_will_not_start_is_an_error() {
+    let (server, client) = new_fixture().await;
+    let row = held_row(false, 90, 10);
+    install_xmlrpc(&server, "d.multicall2", array_response(&[row])).await;
+    client.add_torrent(MAGNET, HASH_LC).await.unwrap_err();
+    assert!(calls(&server, "d.custom1.set").await.is_empty());
+}
+
+/// A pack left with one film's file, finished and stopped, grabbed again for
+/// another of its files: the newly wanted file needs it running.
+#[tokio::test]
+async fn narrowing_a_finished_part_of_a_stopped_pack_starts_it() {
+    let (server, client) = new_fixture().await;
+    // The pre-check's row, then the readiness poll's (hash, base path).
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .and(body_string_contains("d.is_partially_done="))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(array_response(&[held_row(false, 0, 40)])),
+        )
+        .mount(&server)
+        .await;
+    let ready = format!(
+        "<array><data><value><string>{HASH_UC}</string></value>\
+         <value><string>/downloads/Pack</string></value></data></array>"
+    );
+    install_xmlrpc(&server, "d.multicall2", array_response(&[ready])).await;
+    let files: Vec<String> = [("Film 2.mkv", 1), ("Film 3.mkv", 0)]
+        .iter()
+        .map(|(name, priority)| {
+            format!(
+                "<array><data>\
+                    <value><string>{name}</string></value>\
+                    <value><i8>1000</i8></value>\
+                    <value><i8>{priority}</i8></value>\
+                    <value><i8>0</i8></value>\
+                    <value><i8>10</i8></value>\
+                </data></array>"
+            )
+        })
+        .collect();
+    install_xmlrpc(&server, "f.multicall", array_response(&files)).await;
+    for step in [
+        "d.custom1.set",
+        "d.open",
+        "d.start",
+        "d.resume",
+        "f.priority.set",
+        "d.update_priorities",
+        // Asked where a pack is listed under its own folder.
+        "d.is_multi_file",
+    ] {
+        install_xmlrpc(&server, step, int_response(0)).await;
+    }
+
+    client
+        .add_torrent_with_file_filter(MAGNET, HASH_LC, &mut |_| Some(vec![1]))
+        .await
+        .expect("narrow");
+    assert_eq!(calls(&server, "d.start").await.len(), 1);
+    assert_eq!(calls(&server, "f.priority.set").await.len(), 1);
+}
+
+/// The picker shows a stopped torrent as it is.
+#[tokio::test]
+async fn opening_the_picker_does_not_start_a_stopped_release() {
+    let (server, client) = holding(held_row(false, 90, 10)).await;
+    let outcome = client
+        .add_torrent_paused(MAGNET, HASH_LC)
+        .await
+        .expect("add paused");
+    assert_eq!(outcome, AddOutcome::AlreadyPresent);
+    assert!(!methods(&server).await.iter().any(|m| m == "d.start"));
 }
