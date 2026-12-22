@@ -375,6 +375,38 @@ test('a_delete_that_left_its_download_in_the_client_says_so', async ({ app, page
   await expect(toasts).toContainText(left);
 });
 
+// A restore from a bin on another disk takes longer than the toast that
+// offers it stays. How it went is said all the same.
+for (const [name, status, says] of [
+  ['a_late_failed_undo_says_so', 409, 'Restore failed'],
+  ['a_late_undo_says_so', 200, 'Episode 2 restored'],
+]) {
+  test(name, async ({ app, page }) => {
+    const seriesId = await app.seed('episode_series', { anilist_id: 7318, title: 'Slow Undo', episodes: 3 });
+    await deletesFile(page, { message: 'File moved.', recycle_entry_id: 'e1' });
+    const held = gate();
+    await page.route('**/api/library/recycle/e1/restore', async (route) => {
+      await held.opened;
+      await route.fulfill({ status, json: { ok: status === 200, message: 'What the server said.' } });
+    });
+    await page.clock.install();
+    await page.goto(`/series/${seriesId}`);
+    await deleteEpisodeTwo(page);
+    const toasts = page.locator('#ryokan-toast-stack');
+    const asked = page.waitForRequest('**/api/library/recycle/e1/restore');
+    await toasts.getByRole('button', { name: 'Undo' }).click();
+    await asked;
+    // A toast under the mouse stays.
+    await page.mouse.move(5, 5);
+    await page.clock.fastForward(12_000);
+    await expect(toasts).not.toContainText('moved to the recycle bin');
+
+    held.open();
+    await expect(toasts).toContainText(says);
+    await expect(toasts).toContainText('What the server said.');
+  });
+}
+
 // The pack file picker over an interactive search. Confirm can be
 // answered after the picker closed (closing is not a cancel), when the
 // search under it may show another episode.

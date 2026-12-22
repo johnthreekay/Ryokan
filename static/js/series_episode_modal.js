@@ -396,6 +396,12 @@ if (!window.__ryokanSeriesListeners) {
             action: entryId ? {
                 label: 'Undo',
                 onClick: function (handle) {
+                    // The answer gets a toast of its own: this one can have
+                    // closed long before it comes.
+                    const answered = function (toast) {
+                        handle.dismiss();
+                        window.ryokanToast(Object.assign({ category: 'library' }, toast));
+                    };
                     fetch('/api/library/recycle/' + encodeURIComponent(entryId) + '/restore', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -406,23 +412,21 @@ if (!window.__ryokanSeriesListeners) {
                         })
                         .then(function (res) {
                             if (res && res.timedOut) {
-                                // A toast of its own: this one closes long
-                                // before a proxy gives up.
                                 handle.dismiss();
                                 stillAtIt('Still restoring', 'restore');
                             } else if (res && res.ok) {
-                                handle.update({
+                                answered({
                                     kind: 'success',
                                     title: label ? `${label} restored` : 'Restored',
                                     body: res.message || 'The file is back where it was.',
                                 });
                                 if (epNum) refreshEpisodeRows({ force: true });
                             } else {
-                                handle.update({ kind: 'error', title: 'Restore failed', body: (res && res.message) || 'Unknown error' });
+                                answered({ kind: 'error', title: 'Restore failed', body: (res && res.message) || 'Unknown error' });
                             }
                         })
                         .catch(function (e) {
-                            handle.update({ kind: 'error', title: 'Restore failed', body: (e && e.message) || 'Network error' });
+                            answered({ kind: 'error', title: 'Restore failed', body: (e && e.message) || 'Network error' });
                         });
                 },
             } : undefined,
