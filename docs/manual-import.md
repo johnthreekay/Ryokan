@@ -20,7 +20,7 @@ Folders you've scanned are listed under **Scanned before**. Click one to scan it
 
 You choose how the files reach your media root later, on the preview.
 
-Only video files are imported (`.mkv`, `.mp4`, `.avi`, `.wmv`, `.webm`, `.m4v`, `.ts`), along with `.strm` files (see the [FAQ](faq.md#can-a-strm-file-stand-in-for-an-episode)).
+Only video files are imported (`.mkv`, `.mp4`, `.avi`, `.wmv`, `.webm`, `.m4v`, `.ts`), along with `.strm` files (see the [FAQ](faq.md#can-a-strm-file-stand-in-for-an-episode)). Sample clips, the short previews some releases carry, are left out. The top of the preview says how many.
 
 A library with hundreds of shows takes a few minutes to scan. You can leave the page meanwhile. **Library → Library Import** lists your scans under **Scans still open**, and Ryokan keeps a finished preview for two hours after you last use it.
 
@@ -56,6 +56,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | No episode number | Ryokan couldn't read an episode number, so the file isn't imported. |
 | Excluded | You unticked it. |
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
+| Duplicate episode | Another file in this import holds the same episode. The better copy is written, or the larger one if they are the same quality. |
 | Duplicate name | Another file in this import has the same destination name. Only the first is written. |
 | Special | An OVA or special belonging to a TV series. It goes into the series' `Specials` folder and isn't counted as an episode. |
 

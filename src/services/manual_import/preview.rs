@@ -73,7 +73,7 @@ pub enum FileStatus {
     /// Another file in this group lands on the same destination name.
     DuplicateName,
     /// Another file in this group holds the same episode and is the
-    /// one the import takes (the better copy, else the first).
+    /// one the import takes ([`episode_losers`]).
     DuplicateEpisode,
 }
 
@@ -344,8 +344,9 @@ fn dest_for(media_root: &str, folder: &str, season_folder: &str, file_name: &str
 /// The files of a group that hold an episode another of its files is
 /// taken for, so two copies of one episode (720p and 1080p, `05` and
 /// `05v2`) don't both import. The better copy wins (quality, then
-/// revision), else the first; a file loses when any episode it holds is
-/// taken by one it does not beat.
+/// revision, then the larger file, since a cut-down clip carries the
+/// episode's name and quality), else the first; a file loses when any
+/// episode it holds is taken by one it does not beat.
 fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
     let mut holder: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
     let mut losers: HashSet<usize> = HashSet::new();
@@ -365,7 +366,19 @@ fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
         let beats_all = rivals.iter().all(|rival| {
             let held = &group.files[*rival];
             let held_class = source::classify_release_sync(&held.file_name, None);
-            source::is_valid_upgrade(&held_class, &incoming)
+            // Only between two copies of the same episodes: a file of two is
+            // larger than either alone.
+            let larger_copy = held.episodes() == f.episodes()
+                && held_class.rank() == incoming.rank()
+                && f.size_bytes > held.size_bytes
+                && !source::upgrade_policy::is_revision_upgrade(
+                    &incoming,
+                    &f.file_name,
+                    &held_class,
+                    &held.file_name,
+                );
+            larger_copy
+                || source::is_valid_upgrade(&held_class, &incoming)
                 || source::upgrade_policy::is_revision_upgrade(
                     &held_class,
                     &held.file_name,
@@ -501,10 +514,12 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                     status = FileStatus::AlreadyOnDisk;
                 }
             }
-            if status.writes() && !names_taken.insert((dest_sub, dest_name.clone())) {
-                status = FileStatus::DuplicateName;
-            } else if status.writes() && status != FileStatus::Special && losers.contains(&idx) {
+            // The losing copy is settled first: it can carry the winner's
+            // name, and must not take it.
+            if status.writes() && status != FileStatus::Special && losers.contains(&idx) {
                 status = FileStatus::DuplicateEpisode;
+            } else if status.writes() && !names_taken.insert((dest_sub, dest_name.clone())) {
+                status = FileStatus::DuplicateName;
             }
             match status {
                 FileStatus::Import => counts.import += 1,
@@ -958,7 +973,7 @@ mod tests {
                 FileStatus::AlreadyOnDisk,
                 FileStatus::Import,
                 FileStatus::Import,
-                FileStatus::DuplicateName,
+                FileStatus::DuplicateEpisode,
             ]
         );
         assert_eq!(v.counts.on_disk, 1);
@@ -1011,6 +1026,53 @@ mod tests {
         );
         assert_eq!(v.counts.duplicate, 3);
         assert_eq!(v.counts.writes(), 2);
+    }
+
+    #[test]
+    fn of_two_like_copies_the_larger_one_imports() {
+        let none: HashSet<String> = HashSet::new();
+        let ctx = ctx(&none, &none);
+        let statuses = |files: Vec<(&str, u64)>| -> Vec<FileStatus> {
+            let files = files
+                .into_iter()
+                .map(|(name, size)| {
+                    let mut f = file(name, Some(3));
+                    f.size_bytes = size;
+                    f
+                })
+                .collect();
+            let g = group(files, vec![entry(1, "Show", "Show")], Some(0));
+            project_group(&g, &ctx)
+                .files
+                .iter()
+                .map(|f| f.status)
+                .collect()
+        };
+        use FileStatus::{DuplicateEpisode, Import};
+        // A renumbered pair gets one name from the template; the clip must
+        // not take it from the episode.
+        assert_eq!(
+            statuses(vec![
+                ("Show.S02E03.1080p.WEB.H264.clip.mkv", 7),
+                ("Show.S02E03.1080p.WEB.H264.mkv", 376),
+            ]),
+            [DuplicateEpisode, Import]
+        );
+        // Size never outweighs quality or a newer revision.
+        assert_eq!(
+            statuses(vec![
+                ("Show - 03 [BD 1080p].mkv", 7),
+                ("Show - 03 [WEB 720p].mkv", 376),
+            ]),
+            [Import, DuplicateEpisode]
+        );
+        assert_eq!(
+            statuses(vec![
+                ("Show - 03v2 [BD 1080p].mkv", 7),
+                ("Show - 03 [BD 1080p].mkv", 376),
+            ]),
+            [Import, DuplicateEpisode]
+        );
     }
 
     #[test]

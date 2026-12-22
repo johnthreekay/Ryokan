@@ -5,7 +5,8 @@
 //! (*arr libraries often link media-side files to download-side originals,
 //! and following both imports the same bytes twice). Ryokan's media root
 //! and recycle bin are always excluded, so a walk over a folder holding
-//! them doesn't re-import tracked files.
+//! them doesn't re-import tracked files. A release's sample clip is left
+//! out too: it reads as the episode it was cut from.
 //!
 //! IO and permission errors are counted per entry and skipped. Only a
 //! root that doesn't exist or isn't a directory fails the walk.
@@ -78,6 +79,8 @@ pub struct WalkStats {
     pub skipped_excluded: usize,
     /// Symlinks skipped because `follow_symlinks` is off.
     pub skipped_symlinks: usize,
+    /// Sample clips (`post_processing::is_sample_file`).
+    pub skipped_samples: usize,
     /// Regular files with a non-video extension.
     pub skipped_non_video: usize,
     /// Per-entry IO / permission errors.
@@ -219,6 +222,16 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
             stats.skipped_non_video += 1;
             continue;
         }
+        let rel_path = entry
+            .path()
+            .strip_prefix(&root)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| PathBuf::from(entry.file_name()));
+        // Relative, so a folder of that name above the root says nothing.
+        if crate::services::post_processing::is_sample_file(&rel_path.to_string_lossy()) {
+            stats.skipped_samples += 1;
+            continue;
+        }
         if files.len() >= MAX_FILES {
             stats.truncated = true;
             break;
@@ -230,14 +243,9 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
                 continue;
             }
         };
-        let path = entry.path().to_path_buf();
-        let rel_path = path
-            .strip_prefix(&root)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|_| PathBuf::from(entry.file_name()));
         stats.total_bytes += size_bytes;
         files.push(RawFile {
-            path,
+            path: entry.path().to_path_buf(),
             rel_path,
             size_bytes,
         });
@@ -321,6 +329,31 @@ mod tests {
         assert_eq!(out.stats.skipped_non_video, 2);
         assert_eq!(out.stats.total_bytes, 2);
         assert!(out.stats.dirs >= 3);
+    }
+
+    #[test]
+    fn sample_clips_are_skipped_and_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The folder walked is the user's choice, whatever it is called.
+        let root = &tmp.path().join("samples");
+        let release = "KAGUYA-SAMA.LOVE.IS.WAR.S02E03.1080p.WEB.H264-SKYANiME";
+        let name = "kaguya-sama.love.is.war.s02e03.1080p.web.h264-skyanime";
+        touch(&root.join(format!("{release}/{name}.mkv")));
+        touch(&root.join(format!("{release}/Sample/{name}.sample.mkv")));
+        touch(&root.join(format!("{release}/{name}-sample.mkv")));
+        touch(&root.join("Show/Samples/Show - 01.mkv"));
+        touch(&root.join("Show/A Sample of Things - 03.mkv"));
+
+        let out = walk_blocking(&WalkOptions::new(root)).unwrap();
+        assert_eq!(
+            rel_names(&out),
+            vec![
+                format!("{release}/{name}.mkv"),
+                "Show/A Sample of Things - 03.mkv".to_string(),
+            ]
+        );
+        assert_eq!(out.stats.skipped_samples, 3);
+        assert_eq!(out.stats.total_bytes, 2);
     }
 
     #[test]

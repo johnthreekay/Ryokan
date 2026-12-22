@@ -134,6 +134,16 @@ pub struct CandidateFile {
     pub source_episode: Option<i32>,
 }
 
+impl CandidateFile {
+    /// Every episode number the file holds.
+    pub fn episodes(&self) -> std::ops::Range<i32> {
+        match self.episode {
+            Some(first) => first..first + self.episode_count.max(1),
+            None => 0..0,
+        }
+    }
+}
+
 /// What Ryokan already holds for one episode of a matched series.
 #[derive(Clone, Debug)]
 pub struct ExistingTag {

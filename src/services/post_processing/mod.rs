@@ -638,7 +638,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
 /// Whether a download's file is a sample: it sits in a `Sample` folder,
 /// or its name says so the way the picker reads it (the word at either
 /// end, or after the episode number: `handlers::grab::file_extra_tags`).
-fn is_sample_file(path: &str) -> bool {
+pub(crate) fn is_sample_file(path: &str) -> bool {
     let in_sample_folder = Path::new(path).parent().is_some_and(|parent| {
         parent.components().any(|part| {
             part.as_os_str().to_str().is_some_and(|s| {

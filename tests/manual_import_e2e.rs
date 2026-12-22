@@ -492,6 +492,15 @@ const MEDIA: &[Media] = &[
         2002,
         None,
     ),
+    (
+        112641,
+        "Kaguya-sama wa Kokurasetai? Tensai-tachi no Renai Zunousen",
+        "Kaguya-sama: Love is War?",
+        "TV",
+        12,
+        2020,
+        None,
+    ),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -525,6 +534,7 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ),
     ("SPY x FAMILY Cour 2", &[142838]),
     ("Case Closed", &[235, 2512]),
+    ("kaguya-sama love is war season 2", &[112641]),
 ];
 
 fn media_json(m: &Media) -> serde_json::Value {
@@ -795,4 +805,109 @@ async fn a_tmdb_season_one_is_still_mapped_by_its_numbers() {
     .await;
     assert!(got[0].2, "{got:?}");
     stop_franchises().await;
+}
+
+mod imports {
+    use super::*;
+    use ryokan::AppState;
+    use ryokan::models::config::{Config, save_config};
+    use ryokan::services::manual_import::{
+        ImportMode, ImportOptions, ImportReport, ImportSession, SessionStatus, import, session,
+    };
+    use ryokan::test_support::{build_test_app_state, in_memory_pool};
+    use std::path::Path;
+    use std::time::Duration;
+
+    struct Library {
+        _tmp: tempfile::TempDir,
+        media: PathBuf,
+        src: PathBuf,
+        state: AppState,
+    }
+
+    /// A media root, a folder to import, and no recycle bin (the default).
+    async fn library() -> Library {
+        let tmp = tempfile::tempdir().unwrap();
+        let (media, src) = (tmp.path().join("media"), tmp.path().join("src"));
+        std::fs::create_dir_all(&media).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        let db = in_memory_pool().await;
+        let cfg = Config {
+            media_root: media.to_string_lossy().into_owned(),
+            recycle_bin_path: String::new(),
+            ..Config::default()
+        };
+        save_config(&db, &cfg).await.unwrap();
+        Library {
+            _tmp: tmp,
+            media,
+            src,
+            state: build_test_app_state(db, None),
+        }
+    }
+
+    /// A video whose content is its own name, so a copy can be told by it.
+    fn put(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::write(path, name).unwrap();
+    }
+
+    /// The names the videos under `dir` were released under, sorted.
+    fn videos(dir: &Path) -> Vec<String> {
+        let mut found: Vec<String> = walkdir::WalkDir::new(dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "mkv"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// Scan `l.src`, as the wizard does, up to the review.
+    async fn scan(l: &Library, mode: ImportMode) -> String {
+        let s = ImportSession::new(session::mint_id(), l.src.clone(), mode, false, false);
+        let id = s.id.clone();
+        manual_import::start_preview(&l.state, s).await;
+        for _ in 0..600 {
+            match session::get(&l.state.import_sessions, &id).unwrap().status {
+                SessionStatus::Ready => return id,
+                SessionStatus::Scanning => tokio::time::sleep(Duration::from_millis(50)).await,
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("the scan did not finish");
+    }
+
+    async fn confirm(l: &Library, id: String) -> ImportReport {
+        let opts = ImportOptions {
+            hydrate_metadata: false,
+        };
+        import::run_import(l.state.clone(), id, opts).await.unwrap()
+    }
+
+    /// A release's sample clip carries the episode's own name and quality.
+    #[tokio::test]
+    async fn a_release_imports_its_episode_and_not_its_sample() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let name = "kaguya-sama.love.is.war.s02e03.1080p.web.h264-skyanime";
+        let release = l
+            .src
+            .join("KAGUYA-SAMA.LOVE.IS.WAR.S02E03.1080p.WEB.H264-SKYANiME");
+        put(&release.join(format!("{name}.mkv")));
+        put(&release.join(format!("Sample/{name}.sample.mkv")));
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        assert_eq!(s.stats.skipped_samples, 1);
+        let report = confirm(&l, id).await;
+
+        assert_eq!(report.files_written, 1, "{:?}", report.groups);
+        assert_eq!(videos(&l.media), [format!("{name}.mkv")]);
+        stop_franchises().await;
+    }
 }
