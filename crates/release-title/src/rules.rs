@@ -22,7 +22,7 @@
 //! place is recorded as ambiguous for series-aware readers.
 
 use super::anchors::title_words;
-use super::lexer::{Group, Kind, Sep, Tok, lex};
+use super::lexer::{Group, Kind, Lexed, Sep, Tok, lex};
 use super::normalize::normalize;
 use super::vocab::{Class, classify, is_cjk_final_season, is_crc, word_ordinal};
 use super::{ClaimRule, EpisodeClaim, ParsedTitle, Seasons};
@@ -369,10 +369,112 @@ impl Ctx<'_> {
     }
 }
 
+/// The token after the season or part marker opening at token `i`:
+/// `Season 2`, `2nd Season`, `The Final Season`, `S2`, `Part 2`, `第2期`.
+fn after_season_marker(toks: &[Tok], i: usize) -> Option<usize> {
+    let class = |k: usize| toks.get(k).map(classify);
+    let lower = |k: usize| toks.get(k).map_or("", |t| t.lower.as_str());
+    let season_word = |k: usize| matches!(class(k), Some(Class::SeasonWord | Class::PartWord));
+    let i = if lower(i) == "the" { i + 1 } else { i };
+    match class(i)? {
+        Class::SeasonShort(_) | Class::TvSeason(_) | Class::CjkSeason(_) => Some(i + 1),
+        Class::SeasonWord | Class::PartWord => {
+            let numbered = toks.get(i + 1)?.num().is_some()
+                || matches!(class(i + 1)?, Class::WordNumber(_) | Class::Roman(_));
+            numbered.then_some(i + 2)
+        }
+        Class::CjkOrdinal => (toks.get(i + 1)?.num().is_some()
+            && matches!(lower(i + 2), "期" | "季"))
+        .then_some(i + 3),
+        first => {
+            let ordinal = matches!(first, Class::Ordinal(_))
+                || lower(i) == "final"
+                || word_ordinal(lower(i)).is_some();
+            (ordinal && season_word(i + 1)).then_some(i + 2)
+        }
+    }
+}
+
+/// Whether `text` is season or part markers and nothing else (`Season 2`,
+/// `Final Season Part 2`): it says which season, never which show.
+pub(super) fn is_season_words(text: &str) -> bool {
+    let toks = lex(&normalize(text).text).toks;
+    let mut i = 0;
+    while i < toks.len() {
+        let Some(next) = after_season_marker(&toks, i) else {
+            return false;
+        };
+        i = next;
+    }
+    i > 0
+}
+
+/// `[Oshi No Ko] Season 2 - S01E01`: the bracket's text, and the whole
+/// with the bracket's two marks taken out, when the bracket is the show's
+/// own name and not a group. It is the name when only season words or a
+/// bracketed year stand between it and an `SxxEyy` tag, so nothing else can
+/// be. One of those words or a ` - ` before the tag is needed (`[Group]
+/// S01E05` stays a group), and so is the tag (`[Group] S2 - 05`, `[Group] -
+/// 05`).
+fn name_out_of_brackets(text: &str, lexed: &Lexed) -> Option<(String, String)> {
+    let toks = &lexed.toks;
+    let open = toks.first().filter(|t| t.kind == Kind::Open('['))?;
+    let g = lexed.groups.iter().find(|g| g.id == open.group)?;
+    let close = toks.get(g.close)?;
+    if !toks[1..g.close]
+        .iter()
+        .any(|t| t.is_word() && classify(t) == Class::Plain && !is_crc(&t.text))
+    {
+        return None;
+    }
+    let mut i = g.close + 1;
+    let mut season_words = false;
+    let mut dash = false;
+    while !matches!(classify(toks.get(i)?), Class::Tag { .. }) {
+        if dash {
+            return None;
+        }
+        if let Some(next) = after_season_marker(toks, i) {
+            season_words = true;
+            i = next;
+        } else if toks[i].kind == Kind::SegDash {
+            dash = true;
+            i += 1;
+        } else if matches!(toks[i].kind, Kind::Open(_))
+            && matches!(toks.get(i + 2)?.kind, Kind::Close(_))
+            && toks[i + 1].num().is_some_and(|(v, d, _)| is_year(v, d))
+        {
+            i += 3;
+        } else {
+            return None;
+        }
+    }
+    if !season_words && !dash {
+        return None;
+    }
+    let inner: String = text.chars().take(close.start).skip(open.end).collect();
+    let rest: String = text.chars().skip(close.end).collect();
+    // `【推しの子】第2期`: glued to the name, the marker would not read.
+    let gap = if toks[g.close + 1].sep == Sep::None {
+        " "
+    } else {
+        ""
+    };
+    let name = inner.trim().to_string();
+    let whole = format!("{name}{gap}{rest}");
+    Some((name, whole))
+}
+
 pub(super) fn parse(title: &str) -> ParsedTitle {
-    let norm = normalize(title);
+    let mut norm = normalize(title);
+    let mut lexed = lex(&norm.text);
+    let mut bracketed_name = None;
+    if let Some((name, text)) = name_out_of_brackets(&norm.text, &lexed) {
+        lexed = lex(&text);
+        norm.text = text;
+        bracketed_name = Some(name);
+    }
     let text: Vec<char> = norm.text.chars().collect();
-    let lexed = lex(&norm.text);
     let mut class: Vec<Class> = lexed.toks.iter().map(classify).collect();
     // `3x3 Eyes`: a one-digit `NxN` that runs on into title words is the
     // name, not a tag (`Series Title 1x1`, `- 2x4 -` stay tags).
@@ -447,6 +549,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
 
     let mut out = ParsedTitle {
         single_file: norm.single_file,
+        bracketed_name,
         ..ParsedTitle::default()
     };
     out.group = leading_group(&mut ctx);

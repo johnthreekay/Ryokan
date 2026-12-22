@@ -131,6 +131,10 @@ pub struct ParsedTitle {
     /// subtitles and alternates kept, up to the episode or the metadata
     /// (`Kimetsu no Yaiba - Yuukaku-hen`).
     pub series_title: Option<String>,
+    /// The opening bracket's text, when it was read as the show's name for
+    /// want of any other (`[Oshi No Ko] Season 2 - S01E01`). A reader that
+    /// knows more, such as the folder, may take it for a group after all.
+    pub bracketed_name: Option<String>,
     pub year: Option<i32>,
     /// The year written beside the show's name (`Show (2023) - 05`, `Show
     /// 2016 01-12`, `[Show][2026][05]`, `Show S01 [2024-2025]`): when that
@@ -254,6 +258,12 @@ pub enum ReadingSource {
 
 pub fn parse(title: &str) -> ParsedTitle {
     rules::parse(title)
+}
+
+/// Whether `text` is season or part markers and nothing else (`Season 2`,
+/// `Final Season Part 2`): it says which season, never which show.
+pub fn is_season_words(text: &str) -> bool {
+    rules::is_season_words(text)
 }
 
 /// What a release source stores beside a title, from one parse: the

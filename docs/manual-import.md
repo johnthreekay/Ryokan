@@ -39,7 +39,7 @@ Under the title, **From "..."** is the name Ryokan read from your files.
 
 Two badges are worth checking:
 
-- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, or the files could belong to another show or season. Files that would take the place of an episode you already have start unticked here. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
+- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
 - **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
 ### The file table
@@ -64,7 +64,7 @@ Files keep their original names. They are placed in `<media root>/<series folder
 
 ### How Ryokan reads names
 
-**Series name.** Ryokan takes it from the file name: `[SubsPlease] Sousou no Frieren - 05 (1080p).mkv` is *Sousou no Frieren*. If the file name has no title, as in `01.mkv` or `S01E05.mkv`, Ryokan uses the folder above it, skipping folders like `Season 01` and `Specials`. Punctuation counts, because some seasons differ by nothing else: `New Game!` and `New Game!!` are two series, and so are `Saenai Heroine no Sodatekata` and `Saenai Heroine no Sodatekata ♭`.
+**Series name.** Ryokan takes it from the file name: `[SubsPlease] Sousou no Frieren - 05 (1080p).mkv` is *Sousou no Frieren*. Brackets at the start are the release group, unless they are the only name there is: `[Oshi No Ko] Season 2 - S01E01.mkv` is *Oshi No Ko Season 2*. If the folder is named after another show, the brackets are a group after all. If the file name has no title, as in `01.mkv` or `S01E05.mkv`, Ryokan uses the folder above it, skipping folders like `Season 01` and `Specials`. A folder that only says where shows are kept, like `Anime` or `Downloads`, is not used as a name. Punctuation counts, because some seasons differ by nothing else: `New Game!` and `New Game!!` are two series, and so are `Saenai Heroine no Sodatekata` and `Saenai Heroine no Sodatekata ♭`.
 
 Files with no series name in the file name or in any folder above them are listed at the bottom of the preview under **Files with no series hint**. Rename them, or move them into a folder named after the show, and scan again.
 

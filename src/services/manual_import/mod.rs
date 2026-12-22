@@ -873,7 +873,7 @@ pub async fn match_groups(
             // After the resolvers, which vouch for what they map: a
             // resolved season says nothing about a subtitle no name holds.
             for g in &mut resolved {
-                g.low_confidence |= names_do_not_fit(g);
+                g.low_confidence |= names_do_not_fit(g) || is_named_over_a_bracket(g);
             }
             (i, size, resolved)
         })
@@ -916,6 +916,16 @@ fn names_do_not_fit(g: &SeriesGroup) -> bool {
                 !f.is_special_of(entry)
                     && release_title::parse(&f.file_name).extra_number(&anchors) != ExtraNumber::No
             })
+}
+
+/// Whether a group's files have no more for a name than a folder above a
+/// bracket that could be the name ([`parse::ParsedFile::over_bracket`]).
+fn is_named_over_a_bracket(g: &SeriesGroup) -> bool {
+    g.pick.is_some()
+        && !g.files.is_empty()
+        && g.files
+            .iter()
+            .all(|f| parse::parse_file(Path::new(&f.rel_path)).over_bracket)
 }
 
 fn entry_anchors(entry: &AnimeEntry) -> SeriesAnchors {
