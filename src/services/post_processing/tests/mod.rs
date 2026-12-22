@@ -17,6 +17,7 @@ mod grab_claims_episode;
 mod hashless;
 mod import_guards;
 mod import_places;
+mod library_import_at_once;
 mod library_names;
 #[cfg(unix)]
 mod library_use;

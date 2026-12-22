@@ -162,9 +162,9 @@ impl SeriesCleanupReport {
     }
 }
 
-/// What the cleanup answers, with nothing touched, while a download is
-/// being imported into the series, or while an earlier delete of its files
-/// still runs (its request may have timed out).
+/// What the cleanup answers, with nothing touched, while a download or
+/// Library Import is filing into the series, or while an earlier delete of
+/// its files still runs (its request may have timed out).
 pub const IMPORT_RUNNING: &str = "An import or another delete of this series is running right now. Try again when it has finished.";
 
 /// Delete a series' downloads and folder, for a removal with

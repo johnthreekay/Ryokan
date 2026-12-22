@@ -9,7 +9,9 @@
 //!
 //! The cancel flag is checked between files, never inside a copy (which
 //! would leave a partial file). One import runs at a time ([`IMPORT_LOCK`]):
-//! two would race on folder names and the post-processing lock.
+//! two would race on folder names and the post-processing lock. A series'
+//! files are placed under its folder gate (`library_import_into`), so no
+//! download is imported into it meanwhile.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -318,6 +320,40 @@ async fn resolve_series_row(
     Ok((row, created))
 }
 
+/// Claim the series' folder for this import. Waits for a download being
+/// imported into it, which can take minutes, and says so. `None` when the
+/// import is stopped first.
+async fn claim_folder(
+    series_id: i64,
+    title: &str,
+    stopped: impl Fn() -> bool,
+) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    let claim = post_processing::library_import_into(series_id);
+    tokio::pin!(claim);
+    let mut said = false;
+    loop {
+        tokio::select! {
+            biased;
+            claimed = &mut claim => return Some(claimed),
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+        if stopped() {
+            return None;
+        }
+        if !said {
+            said = true;
+            progress::emit(
+                "import",
+                "info",
+                format!("Waiting for a download of {title} to be imported"),
+                None,
+                false,
+            )
+            .await;
+        }
+    }
+}
+
 /// A series phase 1 placed files in, carried to phase 2.
 struct Touched {
     row: series::Series,
@@ -421,6 +457,18 @@ pub async fn run_import(
         // be stale, and projecting from it would re-import what is there.
         let mut group = stored.clone();
         super::resolve_existing(&state.db, &mut group).await;
+        // The claim on the series' folder, held until this group is done.
+        let mut filing = None;
+        let existing = group.existing.as_ref().filter(|_| !group.skipped);
+        if let Some((id, title)) = existing.map(|e| (e.id, e.title.clone())) {
+            filing = claim_folder(id, &title, stopped).await;
+            if filing.is_none() {
+                report.cancelled = true;
+                break;
+            }
+            // Again, for what a download it waited for brought.
+            super::resolve_existing(&state.db, &mut group).await;
+        }
         let group = &group;
         let ctx = ProjectionContext {
             media_root: &media_root,
@@ -468,6 +516,13 @@ pub async fn run_import(
                     continue;
                 }
             };
+        if filing.is_none() {
+            filing = claim_folder(row.id, &row.title, stopped).await;
+            if filing.is_none() {
+                report.cancelled = true;
+                break;
+            }
+        }
         gr.series_id = Some(row.id);
         // User-facing text follows the title language, not `series.title`.
         let series_title = nfo::title_for_preference(&row, &cfg.title_language);

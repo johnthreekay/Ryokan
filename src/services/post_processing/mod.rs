@@ -62,11 +62,14 @@ pub const IMPORT_STALL_BOOT_GRACE_SECS: i64 = 15 * 60;
 pub(crate) static POST_PROC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// One gate per series, by library id: held open by each import into the
-/// series' folder, shut by a deletion of that folder. Neither waits for
-/// the other ([`files_into`], [`deletes_files_of`]). An import works from
-/// the folder it found when it began, and would make a deleted folder
-/// again for its sidecars.
+/// One gate per series, by library id: held open by each download imported
+/// into the series' folder, shut by a deletion of that folder and by
+/// Library Import while it places files there. The download and the
+/// deletion never wait for it ([`files_into`], [`deletes_files_of`]):
+/// an import works from the folder it found when it began, and would make
+/// a deleted folder again for its sidecars. Library Import does
+/// ([`library_import_into`]): each importer looks for the episode's file
+/// and then places its own, so two at once would put one over the other.
 static SERIES_FOLDER_GATES: LazyLock<
     std::sync::Mutex<HashMap<i64, std::sync::Arc<tokio::sync::RwLock<()>>>>,
 > = LazyLock::new(Default::default);
@@ -81,15 +84,23 @@ fn series_folder_gate(series_id: i64) -> std::sync::Arc<tokio::sync::RwLock<()>>
 }
 
 /// Claim the series' folder for an import, until the guard drops.
-/// `None` while its files are being deleted: the import does not begin.
+/// `None` while its files are being deleted or Library Import is placing
+/// files there: the import does not begin.
 fn files_into(series_id: i64) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
     series_folder_gate(series_id).try_read_owned().ok()
 }
 
 /// Claim the series' folder for deleting it, until the guard drops.
-/// `None` while a download is being imported into it.
+/// `None` while a download or Library Import is filing into it.
 pub(crate) fn deletes_files_of(series_id: i64) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
     series_folder_gate(series_id).try_write_owned().ok()
+}
+
+/// Claim the series' folder for Library Import, until the guard drops. Waits
+/// for a download being imported into it, and keeps the next one out from
+/// the moment it is asked for: that download is imported by a later pass.
+pub(crate) async fn library_import_into(series_id: i64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    series_folder_gate(series_id).write_owned().await
 }
 
 /// Serializes `scan_library_for_unclassified`: the supervised sweep awaits
@@ -1259,10 +1270,22 @@ fn temp_sibling(dst: &Path) -> PathBuf {
 /// `temp_sweep` removes.
 ///
 /// The rename replaces the name, not the bytes, so another hard link to
-/// an old file at `dst` keeps its content. Blocking.
+/// an old file at `dst` keeps its content. A file that was not at `dst`
+/// when the copy began is not replaced (`AlreadyExists`): a copy takes
+/// minutes, and the caller weighed the library before it. Blocking.
 fn copy_staged(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let taken = || std::fs::symlink_metadata(dst).is_ok();
+    let was_taken = taken();
     let tmp = temp_sibling(dst);
-    let placed = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, dst));
+    let placed = std::fs::copy(src, &tmp).and_then(|_| {
+        if !was_taken && taken() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "another file took this name while the copy was made",
+            ));
+        }
+        std::fs::rename(&tmp, dst)
+    });
     if placed.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -4104,6 +4127,28 @@ async fn import_torrent(
                 )
                 .await;
             }
+            // The episode had no file when this one was weighed and has one
+            // now. The next pass weighs it again, as an upgrade.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && !is_upgrade
+                    && dest_video.exists() =>
+            {
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Not importing '{}' over a file that turned up in the library meanwhile",
+                        filename_only
+                    ),
+                    &format!("existing={} grab_id={}", dest_video.display(), grab.id),
+                )
+                .await;
+                if imported_count + specials_imported == 0 {
+                    return Ok(ImportOutcome::NotReady);
+                }
+                settled.remove(file_idx);
+            }
             Err(e) => {
                 logger::error(
                     &state.db,
@@ -5213,7 +5258,8 @@ async fn import_pending(
         let local_save_path = path_map.apply(&torrent.save_path);
         let _ = grabbed_torrents::stamp_client_content_path(&state.db, grab.id, &client_path).await;
 
-        // The series is being removed with its files: the row goes with it.
+        // The series is being removed with its files, and the row goes with
+        // it, or Library Import is placing files there: next pass.
         let Some(_filing) = files_into(grab.series_id) else {
             continue;
         };
