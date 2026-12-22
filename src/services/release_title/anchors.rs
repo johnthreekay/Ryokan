@@ -116,6 +116,33 @@ impl SeriesAnchors {
         })
     }
 
+    /// Whether every word of a show name read off a title
+    /// (`ParsedTitle::series_title`) is a word of one of the series' names.
+    /// Season markers (`S2`, `2nd`, `II`, `Season 2`, `Part 2`) are left
+    /// to the caller: they are a season, not a name; so is a special
+    /// marker for a series whose specials are its episodes. `Code Geass
+    /// R2` is not Code Geass's; `Kaguya-sama wa Kokurasetai` is the longer
+    /// name's.
+    pub fn knows_every_word_of(&self, show_name: &str) -> bool {
+        let known: std::collections::HashSet<&str> =
+            self.seqs.iter().flatten().map(String::as_str).collect();
+        let mut after_marker_word = false;
+        alias_words(show_name)
+            .iter()
+            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .all(|w| {
+                let class = classify_text(w);
+                let numbered = after_marker_word && w.bytes().all(|b| b.is_ascii_digit());
+                after_marker_word = matches!(class, Class::SeasonWord | Class::PartWord);
+                let marker = numbered
+                    || after_marker_word
+                    || matches!(class, Class::SeasonShort(_) | Class::Ordinal(1..))
+                    || (self.specials_are_episodes && matches!(class, Class::Special))
+                    || super::roman_value(w).is_some_and(|n| (2..=9).contains(&n));
+                marker || known.contains(w.as_str())
+            })
+    }
+
     /// The episode right after the longest alias found in `words`.
     pub(super) fn episode_after_name(&self, words: &[Word]) -> Option<i32> {
         let mut best: Option<(usize, usize)> = None; // (alias length, index after it)
@@ -322,6 +349,24 @@ mod tests {
             ),
             [154]
         );
+    }
+
+    #[test]
+    fn a_show_name_with_a_word_of_no_alias_is_another_entry_s() {
+        let anchors = SeriesAnchors::new(&[
+            "Code Geass: Hangyaku no Lelouch",
+            "Code Geass: Lelouch of the Rebellion",
+        ]);
+        assert!(anchors.knows_every_word_of("Code Geass"));
+        assert!(anchors.knows_every_word_of("Code Geass - Hangyaku no Lelouch"));
+        assert!(anchors.knows_every_word_of("Code Geass_ Hangyaku no Lelouch"));
+        // Season markers are the caller's.
+        assert!(anchors.knows_every_word_of("Code Geass S2"));
+        assert!(anchors.knows_every_word_of("Code Geass 2nd Season"));
+        assert!(anchors.knows_every_word_of("Code Geass Season 2"));
+        assert!(anchors.knows_every_word_of("Code Geass II"));
+        assert!(!anchors.knows_every_word_of("Code Geass R2"));
+        assert!(!anchors.knows_every_word_of("Code Geass - Recap"));
     }
 
     #[test]

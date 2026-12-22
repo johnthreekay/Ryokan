@@ -559,6 +559,60 @@ fn name_is_an_extra(path: &str, anchors: &crate::services::release_title::Series
         .any(|tag| matches!(*tag, "credits" | "promo"))
 }
 
+/// What the name of a library file the scan put in an episode's slot says
+/// about it, for the list an import retires. The scan reads a name with no
+/// knowledge of the series and decides a special by place only, which the
+/// have-sets need (not knowing must not download again) and this list must
+/// not take: beside a flat batch's `- 01`, `OVA 01`, `SP1`, `Picture Drama
+/// 01`, `Recap 01` and `Show S2 - 01` all read as episode 1, and all of it
+/// is deleted. `None` when the name does not say it is the episode;
+/// `Some(Some(season))` when it does under a season marker other than 1
+/// outside a tag, for the caller to judge by the series' own season.
+fn library_name_reading(
+    rel_path: &str,
+    anchors: &crate::services::release_title::SeriesAnchors,
+    specials_are_episodes: bool,
+) -> Option<Option<i32>> {
+    use crate::services::release_title::{self, ClaimRule};
+    let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
+    let lower = base.to_lowercase();
+    let plain = media::parse_episode_span(&lower)?;
+    if (plain.special && !specials_are_episodes) || name_is_an_extra(rel_path, anchors) {
+        return None;
+    }
+    // A number the series' name holds (`Kaiju No. 8 - Mission Recon`).
+    let named = media::parse_episode_span_for(&lower, anchors)?;
+    if (named.first, named.last) != (plain.first, plain.last) {
+        return None;
+    }
+    // The name as written: a Roman season marker is upper case.
+    let parsed = release_title::parse(base);
+    match &parsed.episodes {
+        // A tag's season is `own_season`'s to judge.
+        Some(claim) if claim.rule == ClaimRule::Tag => return Some(None),
+        Some(_) => {}
+        // An unmarked number counts only right after the series' name.
+        None if parsed.name_reading(anchors, plain.first) != Some(Some(plain.first)) => {
+            return None;
+        }
+        None => {}
+    }
+    // Another entry's name around the same number (`Code Geass R2 - 01`
+    // in Code Geass's folder).
+    if parsed
+        .series_title
+        .as_deref()
+        .is_some_and(|name| !anchors.knows_every_word_of(name))
+    {
+        return None;
+    }
+    match parsed.seasons.numbers.as_slice() {
+        [] | [1] => Some(None),
+        [season] => Some(Some(*season)),
+        _ => None,
+    }
+}
+
 pub(crate) fn requires_episode_map_preflight(is_batch: bool, video_file_count: usize) -> bool {
     is_batch || video_file_count > 1
 }
@@ -2662,11 +2716,14 @@ async fn import_torrent(
         // names now (a flat library, `Season 1`, an edited template). Any
         // overlapping span counts: `S01E05-E06` and a lone `S01E06` retire
         // each other. Specials, extras and other seasons' files are not
-        // this episode's (the scan and `own_season`); a file whose season
-        // is unclear is not replaced. NFOs and subtitles go with their file
-        // through the recycle bin's companion sweep. A `.strm` stub counts
-        // as the episode's file.
+        // this episode's (the scan and `own_season`, then each name read
+        // again with the series' names, `library_name_reading`); a file
+        // whose season is unclear is not replaced, and neither is one whose
+        // name does not say it is the episode: it stays beside the new one.
+        // NFOs and subtitles go with their file through the recycle bin's
+        // companion sweep. A `.strm` stub counts as the episode's file.
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
+            use crate::services::own_season::{self, OwnSeason, Owner};
             let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
             let files = media::scan_series_folders_batch(
                 &cfg.media_root,
@@ -2676,13 +2733,58 @@ async fn import_torrent(
             .remove(&ctx.series.id)
             .unwrap_or_default();
             let total = i64::from(ctx.series.episodes.unwrap_or(0));
-            crate::services::own_season::read_files(&state.db, ctx.series.id, total, files)
-                .await
-                .own
-                .into_iter()
-                .filter(|f| f.episode_number <= ep_last && f.episode_last >= ep_num)
-                .map(|f| (series_root.join(&f.filename), f.span()))
-                .collect()
+            // An unknown format is not taken for an OVA entry's here.
+            let specials_are_episodes =
+                !ctx.series.format.trim().is_empty() && !media::is_tv_format(&ctx.series.format);
+            let read: Vec<(media::EpisodeFile, Option<Option<i32>>)> =
+                own_season::read_files(&state.db, ctx.series.id, total, files)
+                    .await
+                    .own
+                    .into_iter()
+                    .filter(|f| f.episode_number <= ep_last && f.episode_last >= ep_num)
+                    .map(|f| {
+                        let reading = library_name_reading(
+                            &f.filename,
+                            &series_anchors,
+                            specials_are_episodes,
+                        );
+                        (f, reading)
+                    })
+                    .collect();
+            let season = if read.iter().any(|(_, r)| matches!(r, Some(Some(_)))) {
+                OwnSeason::load(&state.db, ctx.series.id).await
+            } else {
+                OwnSeason::default()
+            };
+            let mut existing = Vec::new();
+            for (f, reading) in read {
+                let as_read = Owner::Series {
+                    first: f.episode_number,
+                    last: f.episode_last,
+                };
+                let is_the_episode = match reading {
+                    Some(None) => true,
+                    Some(Some(marked)) => {
+                        season.owner(Some(marked), f.episode_number, f.episode_last) == as_read
+                    }
+                    None => false,
+                };
+                if is_the_episode {
+                    existing.push((series_root.join(&f.filename), f.span()));
+                } else {
+                    logger::info(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Left '{}' in the folder of '{}': its name does not say it is {}",
+                            f.filename, ctx.series.title, slot
+                        ),
+                        "",
+                    )
+                    .await;
+                }
+            }
+            existing
         };
 
         // The file is in the library already (same inode or same bytes: a
