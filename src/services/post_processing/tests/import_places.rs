@@ -1710,3 +1710,67 @@ async fn an_upgrade_of_one_episode_keeps_the_other_files_of_a_show_named_with_a_
         state_and_reason(&fx.db, fx.grab_id).await
     );
 }
+
+/// A disc volume's pack titled `21-24` that carries the disc's
+/// mini-anime `09` and `10` in a folder of its own: the shorts are not
+/// filed as the series' episodes 9 and 10 over the real ones, and the
+/// download stays for them.
+#[tokio::test]
+async fn a_volume_packs_mini_anime_folder_never_replaces_earlier_episodes() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "～●●的魔法/[Group][Show Title][～●●的魔法][09][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "～●●的魔法/[Group][Show Title][～●●的魔法][10][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][21][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][22][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][23][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][24][1080P][BDRip][HEVC-10bit][FLACx2].mkv",
+    ];
+    let title = "[Group][Show Title][21-24TV][BOX6][1080P][BDRip][HEVC-10bit][FLAC][MKV]";
+    let fx = seed_import_fixture("box6", title, &[21, 22, 23, 24], true, &files).await;
+    sqlx::query("UPDATE series SET episodes = 28 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    for ep in [9, 10, 21, 22, 23, 24] {
+        write_library_episode(&fx, ep);
+    }
+    for name in files {
+        let path = fx.source_dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"video content").unwrap();
+    }
+
+    let deleted = run_recording_deletes(&fx, "box6", &files).await;
+    assert!(
+        deleted.is_empty(),
+        "the shorts' only copy left: {deleted:?}"
+    );
+    let import_mode: String =
+        sqlx::query_scalar("SELECT import_mode FROM grabbed_torrents WHERE hash = 'box6'")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(import_mode, "partial", "the download stays for the shorts");
+
+    let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
+    let body_of = |ep: i32| -> String {
+        let name = landed(&fx)
+            .into_iter()
+            .find(|n| n.contains(&format!("S01E{ep:02}")))
+            .unwrap_or_else(|| panic!("episode {ep} has no file: {:?}", landed(&fx)));
+        std::fs::read_to_string(season_dir.join(name)).unwrap()
+    };
+    assert_eq!(
+        body_of(21),
+        "video content",
+        "the volume's own episodes land"
+    );
+    assert_eq!(
+        (body_of(9), body_of(10)),
+        (OLD_BODY.to_string(), OLD_BODY.to_string()),
+        "the mini-anime shorts replaced the real episodes 9 and 10: {:?}",
+        landed(&fx)
+    );
+}

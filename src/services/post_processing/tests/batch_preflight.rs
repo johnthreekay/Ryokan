@@ -831,6 +831,7 @@ fn count(episode_count: i32) -> PackSeries {
     PackSeries {
         episode_count,
         first_season_only: false,
+        release_span: None,
     }
 }
 
@@ -915,6 +916,7 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
     let first_season = PackSeries {
         episode_count: 24,
         first_season_only: true,
+        release_span: None,
     };
     let files = vec![
         tagged(0, "[Judas] Kaiji - S02E01.mkv"),
@@ -997,4 +999,83 @@ fn an_extra_with_a_glued_number_is_no_special_either() {
         .collect();
     let plan = plan_with(&files, count(28)).unwrap();
     assert_eq!(plan.specials, HashSet::from([0, 1, 2, 3]));
+}
+
+fn in_folder(idx: usize, folder: &str, n: i32) -> PackFile {
+    let name = format!("[Group][Show Title][{n:02}][1080P].mkv");
+    let path = if folder.is_empty() {
+        format!("Pack/{name}")
+    } else {
+        format!("Pack/{folder}/{name}")
+    };
+    (idx, MOB, None, Numbering::relative(), path)
+}
+
+fn volume(lo: i32, hi: i32) -> PackSeries {
+    PackSeries {
+        episode_count: 28,
+        first_season_only: false,
+        release_span: Some((lo, hi)),
+    }
+}
+
+/// A volume pack titled `21-24` with the disc's mini-anime `09` and `10`
+/// in a folder of their own: the shorts take no slot of the series.
+#[test]
+fn a_volume_packs_other_work_in_its_own_folder_takes_no_slot() {
+    let files = vec![
+        in_folder(0, "Mini", 9),
+        in_folder(1, "Mini", 10),
+        in_folder(2, "", 21),
+        in_folder(3, "", 22),
+        in_folder(4, "", 23),
+        in_folder(5, "", 24),
+    ];
+    let plan = plan_with(&files, volume(21, 24)).unwrap();
+    for (file, ep) in [(2, 21), (3, 22), (4, 23), (5, 24)] {
+        assert_eq!(episode_of(&plan, file), Some(ep), "file {file}");
+    }
+    for file in [0, 1] {
+        assert_eq!(episode_of(&plan, file), None, "file {file}");
+        assert!(plan.skipped.contains_key(&file), "file {file}");
+    }
+
+    // The same pack's episodes split over disc folders: still apart.
+    let files = vec![
+        in_folder(0, "Mini", 9),
+        in_folder(1, "Disc 1", 21),
+        in_folder(2, "Disc 2", 23),
+    ];
+    let plan = plan_with(&files, volume(21, 24)).unwrap();
+    assert_eq!(episode_of(&plan, 0), None);
+    assert_eq!(episode_of(&plan, 1), Some(21));
+    assert_eq!(episode_of(&plan, 2), Some(23));
+}
+
+/// A file numbered past the title's run beside its episodes (a disc's
+/// unaired `13` after `01-12`) is the pack's own and still lands, as does
+/// every file of a pack whose title names no episode.
+#[test]
+fn a_file_outside_the_titles_run_beside_its_episodes_still_lands() {
+    let files = vec![
+        in_folder(0, "", 11),
+        in_folder(1, "", 12),
+        in_folder(2, "", 13),
+    ];
+    let plan = plan_with(&files, volume(1, 12)).unwrap();
+    assert_eq!(episode_of(&plan, 2), Some(13));
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+
+    let files = vec![in_folder(0, "Mini", 9), in_folder(1, "", 21)];
+    let mut untitled = volume(0, 0);
+    untitled.release_span = None;
+    let plan = plan_with(&files, untitled).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(9));
+    assert_eq!(episode_of(&plan, 1), Some(21));
+
+    // No file inside the run at all: nothing to set the others apart from.
+    let files = vec![in_folder(0, "Season 2", 1), in_folder(1, "Season 2", 2)];
+    let plan = plan_with(&files, volume(13, 24)).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(1));
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
 }

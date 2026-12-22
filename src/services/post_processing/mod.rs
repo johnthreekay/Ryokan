@@ -266,6 +266,11 @@ pub(crate) struct PackSeries {
     pub(crate) episode_count: i32,
     /// [`first_season_only`].
     pub(crate) first_season_only: bool,
+    /// The lowest and highest episode a pack's title names for its own
+    /// series, in the title's numbers and the series' together
+    /// ([`release_title_span`]). `None` for a sibling, or a title that
+    /// names no episode.
+    pub(crate) release_span: Option<(i32, i32)>,
 }
 
 /// How many files past a series' last episode a pack may hold before
@@ -277,6 +282,23 @@ const OVERFLOW_ALLOWANCE: usize = 3;
 const SKIP_OTHER_SEASON: &str = "its name gives a later season, and this series is a first season";
 const SKIP_PAST_THE_END: &str =
     "it is one of a run numbered past the series' last episode, another entry's";
+const SKIP_APART_FROM_RELEASE: &str =
+    "it sits in a folder apart from the release's episodes and is numbered outside them";
+
+/// [`PackSeries::release_span`] for a pack grabbed for `row`: what its
+/// title names, read in the title's own numbers and in the series', so
+/// that a file read either way counts as inside.
+pub(crate) fn release_title_span(title: &str, row: &series::Series) -> Option<(i32, i32)> {
+    use crate::services::grab_commit::{GrabSeries, relative_title_episodes, series_anchors};
+    let own: Vec<i32> = crate::services::release_title::parse(title)
+        .for_series(&series_anchors(row))
+        .episodes
+        .into_iter()
+        .collect();
+    let relative = relative_title_episodes(title, &GrabSeries::from_row(row), None);
+    let all = own.iter().chain(relative.iter()).filter(|n| **n > 0);
+    Some((*all.clone().min()?, *all.max()?))
+}
 
 /// Whether the series can only be a first season: an offset worked out as
 /// 0, no season in any of its names, no later TVDB season on record, and
@@ -360,6 +382,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         single: bool,
         resolved: ResolvedEpisode,
         name: &'a str,
+        folder: &'a Path,
     }
     /// A file whose name reads as an episode, before its number is
     /// resolved: the pack is read as a whole first.
@@ -370,6 +393,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         numbering: Numbering,
         span: media::EpisodeSpan,
         name: &'a str,
+        folder: &'a Path,
         lower: String,
     }
     let mut named: Vec<Named<'_>> = Vec::new();
@@ -425,6 +449,9 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             numbering: (*numbering).into(),
             span,
             name: filename,
+            folder: Path::new(name.as_str())
+                .parent()
+                .unwrap_or_else(|| Path::new("")),
             lower,
         });
     }
@@ -479,8 +506,39 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             single: !resolved.is_multi(),
             resolved,
             name: n.name,
+            folder: n.folder,
         });
     }
+
+    // A volume pack can carry another work in a folder of its own (a
+    // disc's mini-anime `[09]`, `[10]` beside episodes `21-24`). Its
+    // numbers would land on earlier episodes of this series and replace
+    // them, so a file numbered outside what the title names, in a folder
+    // that holds none of the episodes it does name, is left where it is.
+    let inside = |e: &Entry<'_>| {
+        facts
+            .get(&e.series_id)
+            .and_then(|f| f.release_span)
+            .is_none_or(|(lo, hi)| {
+                let run = lo..=hi;
+                e.resolved.episodes().any(|ep| run.contains(&ep))
+                    || e.resolved.raw_episodes().any(|ep| run.contains(&ep))
+            })
+    };
+    let release_folders: HashSet<(i64, &Path)> = entries
+        .iter()
+        .filter(|e| inside(e))
+        .map(|e| (e.series_id, e.folder))
+        .collect();
+    entries.retain(|e| {
+        let apart = !inside(e)
+            && release_folders.iter().any(|(id, _)| *id == e.series_id)
+            && !release_folders.contains(&(e.series_id, e.folder));
+        if apart {
+            skipped.insert(e.file_idx, SKIP_APART_FROM_RELEASE);
+        }
+        !apart
+    });
 
     // More than a few files past the series' last episode are another
     // entry's run (the next season, numbered on), not this series'
@@ -2159,6 +2217,9 @@ async fn import_torrent(
                                 })
                                 .unwrap_or(0),
                             first_season_only: first_season_only(&state.db, &row).await,
+                            release_span: (grab.is_batch && target_series_id == grab.series_id)
+                                .then(|| release_title_span(&grab.torrent_name, &row))
+                                .flatten(),
                         },
                     );
                     let value = row.numbering();
