@@ -2062,6 +2062,9 @@ impl TitleView {
         if let Some(n) = parsed.ambiguous_number {
             numbers.insert(n.to_string());
         }
+        // Padded as written, so it says `Digimon Adventure 02` and never the
+        // `2` of a sequel.
+        numbers.extend(parsed.number_before_tag.clone());
         let notes: Vec<NameForm> = zones.notes.iter().map(|n| NameForm::of(n)).collect();
         let continued = notes
             .iter()
@@ -2094,7 +2097,13 @@ impl TitleView {
                 .names
                 .iter()
                 .map(|n| names::text_before_volume(n))
-                .flat_map(|n| [Some(n), names::text_before_idle_tag(n)])
+                .flat_map(|n| {
+                    [
+                        Some(n),
+                        names::text_before_idle_tag(n),
+                        names::text_before_tagged_number(n),
+                    ]
+                })
                 .flatten()
                 .map(|n| (names::clean_title(n), names::marked_title(n)))
                 .filter(|(clean, marked)| !clean.is_empty() && marked.len() > clean.len())

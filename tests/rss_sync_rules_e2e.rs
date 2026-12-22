@@ -4437,6 +4437,7 @@ async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_ord
     let s = "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]";
     let first = "[Exiled-Destiny] A Certain Scientific Railgun S01 [Dual Audio]";
     let two = "[HorribleSubs] New Game!! S01 [Unoffical Batch] [480p]";
+    let weekly = "[Nii-sama] New Game!! 12 S01 [720p]";
     let mut wrong: Vec<String> = Vec::new();
     // The library oldest row first.
     for (seasons, title, library, expected) in [
@@ -4448,6 +4449,9 @@ async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_ord
         (&railguns, first, &[2, 1, 0], &[6213]),
         (&new_games, two, &[1, 0], &[98292]),
         (&new_games, two, &[0, 1], &[98292]),
+        (&new_games, weekly, &[0], &[]),
+        (&new_games, weekly, &[1, 0], &[98292]),
+        (&new_games, weekly, &[0, 1], &[98292]),
     ] {
         let rig = Rig::new().await;
         let rows: Vec<&AnimeDetail> = library.iter().map(|&i| &seasons[i]).collect();

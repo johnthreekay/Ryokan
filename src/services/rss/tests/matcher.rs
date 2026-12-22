@@ -1940,7 +1940,20 @@ fn a_sequels_pack_tagged_as_a_first_season_is_not_passed_on_to_the_first() {
     let t = "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]";
     let s = "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]";
     let s_romaji = "[UQW] Toaru Kagaku no Railgun S S01 [BDRip 1080p AVC-YUV420P10 FLAC]";
+    let digimon = small_graph(
+        &[
+            (552, "Digimon Adventure", "", "TV", 54, 1999),
+            (1313, "Digimon Adventure 02", "", "TV", 50, 2000),
+        ],
+        &[(552, 1313, "SEQUEL"), (1313, 552, "PREQUEL")],
+    );
     let two = "[HorribleSubs] New Game!! S01 [Unoffical Batch] [480p]";
+    // An episode before the tag: padded, and not.
+    let [two_09, two_10, two_12] =
+        ["09", "10", "12"].map(|n| format!("[Nii-sama] New Game!! {n} S01 [720p]"));
+    let one_12 = "[Group] New Game! 12 S01 [720p]";
+    // A number of the show's own name there.
+    let o2 = "[Group] Digimon Adventure 02 S01 [BD 1080p]";
     let x = "[Golumpa] My Next Life as a Villainess S01  - All Routes Lead to Doom! X - 12 END (Otome Game no Hametsu Flag shika Nai Akuyaku Reijou ni Tensei shiteshimatta... X) [English Dub] [CR-Dub 1080p x264 AAC] [MKV] [9359AE33]";
     // To the final season the tag says its spin-off, whose name this isn't.
     let last = "[ToonsHub] My Hero Academia FINAL SEASON S01E12 1080p BILI WEB-DL AAC2.0 H.265 (Boku no Hero Academia FINAL SEASON, Multi-Subs)";
@@ -1955,6 +1968,18 @@ fn a_sequels_pack_tagged_as_a_first_season_is_not_passed_on_to_the_first() {
         (&railgun, s_romaji, &[104462, 16049, 6213], Some(16049)),
         (&new_game, two, &[98292, 21455], Some(98292)),
         (&new_game, two, &[21455, 98292], Some(98292)),
+        (&new_game, &two_09, &[21455], None),
+        (&new_game, &two_10, &[21455], None),
+        (&new_game, &two_12, &[21455], None),
+        (&new_game, &two_09, &[98292, 21455], Some(98292)),
+        (&new_game, &two_10, &[98292, 21455], Some(98292)),
+        (&new_game, &two_12, &[98292, 21455], Some(98292)),
+        (&new_game, &two_12, &[21455, 98292], Some(98292)),
+        (&new_game, one_12, &[98292, 21455], Some(21455)),
+        (&new_game, one_12, &[21455, 98292], Some(21455)),
+        (&digimon, o2, &[552], None),
+        (&digimon, o2, &[552, 1313], Some(1313)),
+        (&digimon, o2, &[1313, 552], Some(1313)),
         (&villainess, x, &[104647], None),
         (&villainess, x, &[104647, 120209], Some(120209)),
         (&my_hero, last, &[21459, 182896], Some(182896)),

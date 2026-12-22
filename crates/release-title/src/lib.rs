@@ -179,6 +179,10 @@ pub struct ParsedTitle {
     /// recap's number or the entry's own name, which only the names of the
     /// franchise can say.
     pub fraction: Option<String>,
+    /// The padded number `series_title` stops at right before a lone `S01`
+    /// (`Digimon Adventure 02 S01`), as written: an episode, or the last
+    /// word of the show's name. Only the show's names can say which.
+    pub number_before_tag: Option<String>,
     /// The release is a special (`OVA 01`, `- OVA`, `S00E05`, `... OVA`).
     /// What that means is decided by the series' format.
     pub special: bool,
@@ -1604,6 +1608,46 @@ mod tests {
             "[Group] Show Title - 05 [1080p AAC 2.0]",
         ] {
             assert_eq!(fraction(title), None, "{title}");
+        }
+    }
+
+    /// Without the series' names the number may be the episode or the end of
+    /// the name, so neither reading loses it.
+    #[test]
+    fn a_padded_number_before_an_added_season_is_kept_beside_the_title() {
+        let read = |title: &str| {
+            let parsed = super::parse(title);
+            (
+                parsed.series_title.unwrap_or_default(),
+                parsed.number_before_tag,
+            )
+        };
+        for (title, name) in [
+            (
+                "[Exiled-Destiny] Super Dimension Century Orguss 02 S01 [Dual Audio]",
+                "Super Dimension Century Orguss",
+            ),
+            ("[Nii-sama] New Game!! 02 S01 [720p]", "New Game!!"),
+        ] {
+            let number = Some("02".to_string());
+            assert_eq!(read(title), (name.to_string(), number), "{title}");
+        }
+        // Still in the name.
+        for (title, name) in [
+            ("[Nii-sama] New Game!! 12 S01 [720p]", "New Game!! 12 S01"),
+            ("[Group] Mob Psycho 100 S01 [1080p]", "Mob Psycho 100 S01"),
+            ("[Group] Cyborg 009 S01 [1080p]", "Cyborg 009 S01"),
+        ] {
+            assert_eq!(read(title), (name.to_string(), None), "{title}");
+        }
+        for title in [
+            "[Group] Show Title 02 [1080p]",
+            "[Group] Show Title 02 S02 [1080p]",
+            "[Group] Show Title 02 S01E02 [1080p]",
+            "[Group] Show Title - 02 S01 [1080p]",
+            "[Group] Show Title 01-02 S01 [1080p]",
+        ] {
+            assert_eq!(read(title).1, None, "{title}");
         }
     }
 

@@ -746,6 +746,15 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         main.as_ref().map(|zone| zone.text.as_str()),
         out.carried_on.as_deref(),
     );
+    out.number_before_tag = main
+        .as_ref()
+        .and_then(|zone| zone.stopped_at)
+        .filter(|&i| ctx.num(i).is_some())
+        .filter(|&i| {
+            ctx.next(i)
+                .is_some_and(|n| lone_first_season_tag(&ctx) == Some(n))
+        })
+        .map(|i| ctx.toks[i].text.clone());
     out.series_title = main.map(|zone| zone.text);
     out.fraction = loose_fraction(&ctx);
     let slot = |k| episode_slot(&ctx, k, out.episodes.as_ref(), out.ambiguous_number);

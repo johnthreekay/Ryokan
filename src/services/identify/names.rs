@@ -386,6 +386,17 @@ pub(super) fn text_before_idle_tag(text: &str) -> Option<&str> {
         .filter(|cut| clean_words(cut) == before)
 }
 
+/// [`text_before_idle_tag`] without the number it ends in, which a weekly
+/// writes there for its episode and which hides the marks before it as the
+/// tag does (`New Game!! 12 S01`). The number may be the name's own, so
+/// this is one more reading of the name and never the only one.
+pub(super) fn text_before_tagged_number(text: &str) -> Option<&str> {
+    let name = text_before_idle_tag(text)?;
+    let before = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    (is_plain_number(&name[before.len()..]) && !before.ends_with(char::is_alphanumeric))
+        .then(|| before.trim_end())
+}
+
 /// A word that says what kind of thing a name is and not which one: a
 /// format word (`OVA`, `Specials`, `Movie`) or a generic one (`series`).
 pub(super) fn says_no_entry(word: &str) -> bool {
@@ -847,6 +858,14 @@ mod tests {
         assert_eq!(before("K-On!!"), None);
         assert_eq!(before("K-On!! S02"), None);
         assert_eq!(before("S01 K-On!!"), None);
+
+        let before = super::text_before_tagged_number;
+        assert_eq!(before("New Game!! 12 S01"), Some("New Game!!"));
+        assert_eq!(before("New Game!!12 S01"), Some("New Game!!"));
+        assert_eq!(before("New Game!! S01"), None);
+        assert_eq!(before("New Game!! 12"), None);
+        assert_eq!(before("Show Title! 2017 S01"), None);
+        assert_eq!(before("Area88 S01"), None);
     }
 
     #[test]

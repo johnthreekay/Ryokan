@@ -1087,6 +1087,64 @@ fn a_sequels_pack_tagged_as_a_first_season_stays_the_sequels() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A number between the name and an added `S01` hides neither the marks
+/// before it nor, where it ends a show's own name, the show.
+#[test]
+fn a_number_before_a_first_season_tag_hides_no_name() {
+    let vendored = vendored();
+    let index = vendored.graph.index();
+    let mut wrong = Vec::new();
+    let mut check = |target: i64, title: &str, named: Option<i64>| {
+        let verdict = identify::identify(&index.franchise(target).expect("vendored"), title);
+        let right = match named {
+            Some(_) => matches!(&verdict, Verdict::Rival(r) if r.entry == named),
+            None => !verdict.is_veto(),
+        };
+        if !right {
+            wrong.push(format!("for {target}: {title}\n    {verdict:?}"));
+        }
+    };
+    // An earlier entry, the title, and the entry it names.
+    for (target, title, named) in [
+        (21455, "[Nii-sama] New Game!! 09 S01 [720p]", 98292),
+        (21455, "[Nii-sama] New Game!! 10 S01 [720p]", 98292),
+        (21455, "[Nii-sama] New Game!! 11 S01 [720p]", 98292),
+        (21455, "[Nii-sama] New Game!! 12 S01 [720p]", 98292),
+        (5680, "[Group] K-ON!! 12 S01 [720p]", 7791),
+        (6956, "[Group] WORKING!!! 12 S01 [720p]", 20819),
+        (100977, "[Group] Cells at Work!! 12 S01 [720p]", 108631),
+        (552, "[Group] Digimon Adventure 02 S01 [720p]", 1313),
+        (3974, "[Group] Tetsuwan Birdy DECODE:02 S01 [720p]", 5074),
+        (
+            2089,
+            "[Exiled-Destiny] Super Dimension Century Orguss 02 S01 [Dual Audio]",
+            2090,
+        ),
+    ] {
+        check(target, title, Some(named));
+    }
+    for (target, title) in [
+        (21455, "[Group] New Game! 12 S01 [720p]"),
+        (5680, "[Group] K-ON! 12 S01 [720p]"),
+        (1313, "[Group] Digimon Adventure 02 S01 [720p]"),
+        (5074, "[Group] Tetsuwan Birdy DECODE:02 S01 [720p]"),
+        (
+            2090,
+            "[Exiled-Destiny] Super Dimension Century Orguss 02 S01 [Dual Audio]",
+        ),
+        // Of the first series, or the first season.
+        (552, "[Group] Digimon Adventure S01 [720p]"),
+        (552, "[Group] Digimon Adventure 05 S01 [720p]"),
+        (21507, "[Group] Mob Psycho 100 S01 [720p]"),
+        (116589, "[Enhc] 86 S01  - Eighty Six [1080p] [60fps]"),
+        (10611, "[Group] R-15 S01 [720p]"),
+        (4690, "[Group] Cyborg 009 S01 [720p]"),
+    ] {
+        check(target, title, None);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// A first-season tag says nothing between a series and a namesake with a
 /// first season of its own, and a film the title lists beside the season
 /// does not make the pack the film's.
@@ -1229,7 +1287,7 @@ fn tagged_as_a_first_season(title: &str) -> Option<String> {
 /// whose part is a season to no parser rule.
 #[test]
 fn a_first_season_tag_hands_the_corpus_to_no_other_entry() {
-    const HANDED_OVER_MAX: usize = 9;
+    const HANDED_OVER_MAX: usize = 8;
     // Tagged, `Doraemon S01 (2005) 041` is this one's by its year. Plain, it
     // is read as the 1979 series', "Doraemon" in English.
     const DORAEMON_2005: i64 = 8687;
