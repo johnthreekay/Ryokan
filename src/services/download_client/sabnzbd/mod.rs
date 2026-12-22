@@ -1036,7 +1036,11 @@ struct GetFilesEntry {
 
 /// SAB's `storage` narrowed to the job's own folder. It comes as:
 ///
-/// 1. The job folder (`/complete/<title>`): kept.
+/// 1. The job folder (`/complete/<title>`): kept. SAB names it
+///    `<title>.1`, `<title>.2`, ... when the name is taken (a second
+///    download of a release whose first folder is still there); that is
+///    the job's folder too, and appending the title to it named a path
+///    that does not exist, so the job was never imported.
 /// 2. A file inside it (`/complete/<title>/file.mkv`, single-file extracts
 ///    on some versions): the title-named ancestor.
 /// 3. The complete dir alone (`/complete`, when SAB lost track of the
@@ -1056,7 +1060,7 @@ fn canonical_job_path(storage: &str, title: &str) -> String {
     if let Some(name) = std::path::Path::new(storage)
         .file_name()
         .and_then(|n| n.to_str())
-        && name == title
+        && names_job_folder(name, title)
     {
         return storage.to_string();
     }
@@ -1071,9 +1075,19 @@ fn canonical_job_path(storage: &str, title: &str) -> String {
         .to_string()
 }
 
-/// The outermost ancestor of `path` named `title`, as Sonarr's
-/// `Sabnzbd.cs::GetHistory` finds it: for `/complete/<title>/<title>/f.mkv`
-/// the upper folder wins.
+/// `name` is the folder SAB gives a job titled `title`: the title, or
+/// the title with the `.N` SAB adds when that name is taken.
+fn names_job_folder(name: &str, title: &str) -> bool {
+    name == title
+        || name
+            .strip_prefix(title)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The outermost ancestor of `path` named `title` ([`names_job_folder`]),
+/// as Sonarr's `Sabnzbd.cs::GetHistory` finds it: for
+/// `/complete/<title>/<title>/f.mkv` the upper folder wins.
 fn title_matching_ancestor(path: &str, title: &str) -> Option<String> {
     if title.is_empty() || path.is_empty() {
         return None;
@@ -1082,7 +1096,7 @@ fn title_matching_ancestor(path: &str, title: &str) -> Option<String> {
     let mut current = std::path::Path::new(path).parent();
     while let Some(dir) = current {
         if let Some(name) = dir.file_name().and_then(|n| n.to_str())
-            && name == title
+            && names_job_folder(name, title)
         {
             found = Some(dir.to_path_buf());
         }
@@ -1205,6 +1219,28 @@ mod tests {
         assert_eq!(
             canonical_job_path("/downloads/complete", "MyJob.S01E01"),
             "/downloads/complete/MyJob.S01E01"
+        );
+    }
+
+    /// SABnzbd adds `.1` to a job folder whose name is taken (a second
+    /// download of a release whose first folder is still in `complete/`).
+    /// `storage` is then the file inside `<title>.1` (SABnzbd 5.2.0 for a
+    /// one-file job) or the `.1` folder itself (several files).
+    #[test]
+    fn canonical_job_path_of_a_job_in_a_suffixed_folder_is_that_folder() {
+        let title = "[Group] Show Title - 11 (1080p) [A0B0C00B]";
+        let folder = format!("/downloads/complete/ryokan/{title}.1");
+        assert_eq!(
+            canonical_job_path(&format!("{folder}/{title}.mkv"), title),
+            folder
+        );
+        assert_eq!(canonical_job_path(&folder, title), folder);
+        let second = format!("/downloads/complete/ryokan/{title}.12");
+        assert_eq!(canonical_job_path(&second, title), second);
+        // Not a suffix SAB writes: the bare complete-dir rule stands.
+        assert_eq!(
+            canonical_job_path("/downloads/complete/ryokan/Other.1", title),
+            format!("/downloads/complete/ryokan/Other.1/{title}")
         );
     }
 
