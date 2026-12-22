@@ -1184,9 +1184,6 @@ async fn an_automatic_grab_does_not_replace_a_pinned_episode() {
     .execute(&fx.db)
     .await
     .unwrap();
-    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
-        .await
-        .unwrap();
     write_library_episode(&fx, 1);
     crate::models::episode_tags::set_manual_override(
         &fx.db,
@@ -1200,6 +1197,9 @@ async fn an_automatic_grab_does_not_replace_a_pinned_episode() {
     )
     .await
     .unwrap();
+    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
 
     post_processing::run_once(&fx.state).await;
 
@@ -1266,6 +1266,236 @@ async fn an_automatic_upgrade_still_replaces_the_file() {
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
     assert_eq!(deleted, vec!["oldweb".to_string()]);
     assert_eq!(grab_state(&fx, old).await, "replaced");
+}
+
+const OLD_WEB_TITLE: &str = "[Old] Show Title - 01 (1080p WEB-DL)";
+const NEW_WEB_TITLE: &str = "[New] Show Title - 01 (1080p WEB-DL)";
+const NEW_BD_TITLE: &str = "[New] Show Title - 01 (BD 1080p)";
+const FAVORS_NEW: &str = r#"{"name":"New","specifications":[{"name":"group","implementation":"ReleaseGroupSpecification","fields":{"value":"^New$"}}]}"#;
+
+/// Grab `title` for episode 1 as RSS does: a row written ahead, then the
+/// client's answer, then the episode's tag.
+async fn grab_unattended(fx: &ImportFixture, hash: &str, title: &str) -> i64 {
+    let ahead = grabbed_torrents::AheadGrab::write(
+        &fx.db,
+        grabbed_torrents::GrabAhead {
+            hash,
+            torrent_name: title,
+            series_id: fx.series_id,
+            is_batch: false,
+            download_client_id: Some(1),
+            source_url: "",
+            automatic: true,
+            indexer_id: None,
+            usenet_post: None,
+        },
+    )
+    .await;
+    let id = ahead
+        .sent(hash, title, fx.series_id, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    fx.seed_grab_tags(title, &[1]).await;
+    id
+}
+
+/// Episode 1 is on disk as `[Old]`'s 1080p web release, and Ryokan has
+/// grabbed `title` as an upgrade over it: by quality (the cutoff is BluRay
+/// 1080p) or by a Custom Format that favors `[New]`. The download is
+/// complete and waits for its import. Returns the grab's id.
+async fn an_upgrade_waiting_for_its_import(hash: &str, title: &str) -> (ImportFixture, i64) {
+    let file = format!("{title}.mkv");
+    let fx = seed_import_fixture(hash, title, &[1], false, &[&file]).await;
+    write_sources(&fx, &[&file]);
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080', \
+         custom_format_cutoff_score = 1000 WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    let origin = crate::models::custom_formats::ORIGIN_MANUAL;
+    crate::models::custom_formats::insert(&fx.db, "New", None, FAVORS_NEW, 1000, origin)
+        .await
+        .unwrap();
+    rebuild_custom_formats(&fx).await;
+
+    seed_imported_grab(&fx, "oldweb", OLD_WEB_TITLE, &[1], "hardlink").await;
+    write_library_episode(&fx, 1);
+    fx.seed_grab_tags(OLD_WEB_TITLE, &[1]).await;
+    crate::models::episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+    crate::models::episode_tags::mark_grab_history_completed(
+        &fx.db,
+        fx.series_id,
+        1,
+        "Show Title - S01E01.mkv",
+        13,
+    )
+    .await
+    .unwrap();
+    let id = grab_unattended(&fx, hash, title).await;
+    (fx, id)
+}
+
+async fn rebuild_custom_formats(fx: &ImportFixture) {
+    crate::services::custom_formats::rebuild_cf_cache(&fx.state.custom_formats, &fx.db).await;
+}
+
+async fn blocklisted(fx: &ImportFixture, hash: &str, title: &str) -> bool {
+    grabbed_torrents::is_blocklisted_release(&fx.db, fx.series_id, hash, title, None).await
+}
+
+/// The Custom Format an upgrade was grabbed for is deleted while it waits
+/// (for a script, a slow disk). Under the settings of now it is refused,
+/// but the release did nothing wrong: with the format back it is wanted
+/// again, so it does not go on the blocklist.
+#[tokio::test]
+async fn a_custom_format_deleted_while_an_upgrade_waits_does_not_blocklist_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let file = format!("{NEW_WEB_TITLE}.mkv");
+    let (fx, grab) = an_upgrade_waiting_for_its_import("formatgone", NEW_WEB_TITLE).await;
+    sqlx::query("DELETE FROM custom_formats")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    rebuild_custom_formats(&fx).await;
+
+    let deleted = run_recording_deletes(&fx, "formatgone", &[&file]).await;
+
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY], "still refused");
+    assert_eq!(deleted, Vec::<String>::new());
+    assert!(fx.source_dir.join(&file).exists());
+    let (state, reason, _) = state_and_reason(&fx.db, grab).await;
+    assert_eq!((state.as_str(), reason.as_str()), ("removed", "given_up"));
+    assert!(!blocklisted(&fx, "formatgone", NEW_WEB_TITLE).await);
+    let (tag_state, _, release) = tag_of_episode_1(&fx).await;
+    assert_eq!(
+        (tag_state.as_str(), release.as_str()),
+        ("completed", OLD_WEB_TITLE),
+        "the row describes the file on disk again"
+    );
+    let detail: String =
+        sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Import refused for%'")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert!(detail.contains("not on the blocklist"), "{detail}");
+
+    // Pushed again while the format is still gone, by a path that judges
+    // nothing (autobrr): refused under the settings it was taken under,
+    // so this time it is blocklisted and can't go round.
+    let again = grab_unattended(&fx, "formatgone", NEW_WEB_TITLE).await;
+    run_recording_deletes(&fx, "formatgone", &[&file]).await;
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY]);
+    let (state, reason, _) = state_and_reason(&fx.db, again).await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("failed", post_processing::NOT_AN_UPGRADE_REASON)
+    );
+    assert!(blocklisted(&fx, "formatgone", NEW_WEB_TITLE).await);
+}
+
+/// With the deleted Custom Format back, the release refused in between
+/// is taken and imported.
+#[tokio::test]
+async fn an_upgrade_refused_after_a_settings_change_lands_once_it_is_changed_back() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let file = format!("{NEW_WEB_TITLE}.mkv");
+    let (fx, _) = an_upgrade_waiting_for_its_import("formatback", NEW_WEB_TITLE).await;
+    for score in [0, 1000] {
+        sqlx::query("UPDATE custom_format_scores SET score = ?")
+            .bind(score)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        rebuild_custom_formats(&fx).await;
+        if score == 1000 {
+            assert!(!blocklisted(&fx, "formatback", NEW_WEB_TITLE).await);
+            grab_unattended(&fx, "formatback", NEW_WEB_TITLE).await;
+        }
+        run_recording_deletes(&fx, "formatback", &[&file]).await;
+        let expected = if score == 0 {
+            OLD_BODY
+        } else {
+            "video content"
+        };
+        assert_eq!(library_bodies(&fx), vec![expected], "score {score}");
+    }
+}
+
+/// The other things a user can change under a waiting upgrade, each
+/// refused at import and none held against the release.
+#[tokio::test]
+async fn no_setting_changed_while_an_upgrade_waits_blocklists_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let file = format!("{NEW_BD_TITLE}.mkv");
+    for (what, change) in [
+        (
+            "the quality cutoff",
+            "UPDATE config SET cutoff_source = 'web'",
+        ),
+        (
+            "the Upgrades switch",
+            "UPDATE series SET allow_upgrades = 0",
+        ),
+        (
+            "the pin",
+            "UPDATE episode_quality_tags SET manual_override = 1",
+        ),
+    ] {
+        let (fx, grab) = an_upgrade_waiting_for_its_import("changed", NEW_BD_TITLE).await;
+        sqlx::query(change).execute(&fx.db).await.unwrap();
+
+        run_recording_deletes(&fx, "changed", &[&file]).await;
+
+        assert_eq!(library_bodies(&fx), vec![OLD_BODY], "{what}");
+        assert_eq!(grab_state(&fx, grab).await, "removed", "{what}");
+        assert!(!blocklisted(&fx, "changed", NEW_BD_TITLE).await, "{what}");
+    }
+}
+
+/// Nothing changed, or nothing that decides an upgrade did: it lands.
+#[tokio::test]
+async fn an_upgrade_lands_under_the_settings_it_was_grabbed_under() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for title in [NEW_WEB_TITLE, NEW_BD_TITLE] {
+        let file = format!("{title}.mkv");
+        let (fx, grab) = an_upgrade_waiting_for_its_import("unchanged", title).await;
+
+        run_recording_deletes(&fx, "unchanged", &[&file]).await;
+
+        assert_eq!(library_bodies(&fx), vec!["video content"], "{title}");
+        assert_eq!(grab_state(&fx, grab).await, "imported", "{title}");
+    }
+}
+
+/// A release that turns out worse than the file is blocklisted whatever
+/// the user changed meanwhile: no setting makes it an upgrade.
+#[tokio::test]
+async fn a_worse_release_is_blocklisted_though_the_settings_changed() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Show Title - 01 (480p WEB-DL).mkv"];
+    let (fx, _) = worse_release_over_a_better_file("worsechanged", true).await;
+    sqlx::query("UPDATE config SET cutoff_source = 'web', custom_format_cutoff_score = 5")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+
+    run_recording_deletes(&fx, "worsechanged", &files).await;
+
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY]);
+    let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("failed", post_processing::NOT_AN_UPGRADE_REASON)
+    );
 }
 
 /// The files of an automatic pack that are no upgrade are left out, the

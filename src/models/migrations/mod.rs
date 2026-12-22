@@ -2686,6 +2686,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The upgrade settings an automatic grab was chosen under
+    // (`source::upgrade_settings_fingerprint`). NULL is not known: an
+    // older row, or a person's pick.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN upgrade_settings TEXT")
+        .execute(db)
+        .await
+        .ok();
     // Set when a pack's grab passes to a sibling because its series is
     // being removed (`grabbed_torrents::hand_shared_grabs_to_siblings`).
     // Only routed files import: the rest belonged to the removed series and

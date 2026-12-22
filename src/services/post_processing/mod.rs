@@ -46,6 +46,8 @@ const FAILED_DOWNLOAD: &str = "a failed download";
 /// `grabbed_torrents.failure_reason` for a grab Ryokan chose itself
 /// whose files were all refused at import because none was an upgrade
 /// over the file already on disk (see `automatic_replacement_refusal`).
+/// Not when the user's settings changed in between
+/// (`ImportOutcome::NotAnUpgrade`).
 pub const NOT_AN_UPGRADE_REASON: &str = "not_an_upgrade";
 
 /// How long after boot (`AppState.start_time`) the stall timer stays
@@ -1963,9 +1965,12 @@ pub(crate) enum ImportOutcome {
         failed_specials: Vec<String>,
     },
     /// Nothing landed: every file was an automatic grab's and no upgrade
-    /// over the one on disk.
+    /// over the one on disk. `settings_changed`: a refusal rests on
+    /// settings the user changed after the release was chosen, so it says
+    /// nothing against the release.
     NotAnUpgrade {
         refused_episodes: Vec<i32>,
+        settings_changed: bool,
     },
     /// The grab was ended (Cancel download, Mark failed) before filing
     /// began. Nothing was placed and the row is left as it is.
@@ -2726,6 +2731,7 @@ async fn import_torrent(
             .flatten()
             .is_some_and(|row| single_entry::has_one_slot(&row));
     let mut not_upgrades: Vec<i32> = Vec::new();
+    let mut refused_by_settings = false;
 
     // Imported grabs a file of this pass replaced an episode of, by id.
     // Whether each leaves the client is decided once after the loop
@@ -3541,6 +3547,7 @@ async fn import_torrent(
                     .await;
                 }
             }
+            refused_by_settings |= rejection.rests_on_settings();
             not_upgrades.extend(refused.iter().copied());
             failed_episodes.extend(refused);
             continue;
@@ -4074,6 +4081,8 @@ async fn import_torrent(
             {
                 return Ok(ImportOutcome::NotAnUpgrade {
                     refused_episodes: not_upgrades,
+                    settings_changed: refused_by_settings
+                        && grabbed_torrents::upgrade_settings_changed(&state.db, grab.id).await,
                 });
             }
             return Ok(ImportOutcome::AllFailed {
@@ -5168,10 +5177,21 @@ async fn import_pending(
                     fail_grab_tags(state, grab).await;
                 }
             }
-            Ok(ImportOutcome::NotAnUpgrade { refused_episodes }) => {
+            Ok(ImportOutcome::NotAnUpgrade {
+                refused_episodes,
+                settings_changed,
+            }) => {
                 // Failed with its own reason: the row is the blocklist
                 // entry that keeps the automatic paths off the release.
-                // The download stays in the client.
+                // Not after a change of settings: the entry would outlast
+                // the user changing them back. A release taken again and
+                // refused under the same settings does get one, so this
+                // can't go round. The download stays in the client.
+                let blocklist = if settings_changed {
+                    "the upgrade settings changed after it was grabbed, so the release is not on the blocklist"
+                } else {
+                    "the release is on the blocklist"
+                };
                 logger::warn(
                     &state.db,
                     LogCategory::PostProcess,
@@ -5180,19 +5200,22 @@ async fn import_pending(
                         grab.torrent_name
                     ),
                     &format!(
-                        "series_id={} episodes={:?}; the files on disk were kept, the download stays in the client, and the release is on the blocklist",
+                        "series_id={} episodes={:?}; the files on disk were kept, the download stays in the client, and {blocklist}",
                         grab.series_id, refused_episodes
                     ),
                 )
                 .await;
-                if grabbed_torrents::mark_failed_if_pending(
-                    &state.db,
-                    grab.id,
-                    NOT_AN_UPGRADE_REASON,
-                )
-                .await
-                .unwrap_or(false)
-                {
+                let ended = if settings_changed {
+                    grabbed_torrents::give_up_if_pending(&state.db, grab.id).await
+                } else {
+                    grabbed_torrents::mark_failed_if_pending(
+                        &state.db,
+                        grab.id,
+                        NOT_AN_UPGRADE_REASON,
+                    )
+                    .await
+                };
+                if ended.unwrap_or(false) {
                     fail_grab_tags(state, grab).await;
                 }
             }

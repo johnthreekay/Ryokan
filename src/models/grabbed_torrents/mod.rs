@@ -434,12 +434,17 @@ impl AheadGrab {
                 crate::services::download_client::indexer_seed_rules(db, grab.indexer_id)
                     .await
                     .is_ok_and(|rules| rules.is_some());
+            let upgrade_settings = if grab.automatic {
+                crate::services::source::upgrade_settings_fingerprint(db, grab.series_id).await
+            } else {
+                None
+            };
             sqlx::query_scalar(
                 "INSERT OR IGNORE INTO grabbed_torrents
                      (hash, torrent_name, series_id, episode_numbers, state, is_batch,
                       download_client_id, source_url, automatic, indexer_id,
-                      respect_seed_rules, seed_rules_owed)
-                 VALUES (?1, ?2, ?3, '[]', 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                      respect_seed_rules, seed_rules_owed, upgrade_settings)
+                 VALUES (?1, ?2, ?3, '[]', 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)
                  RETURNING id",
             )
             .bind(grab.hash)
@@ -451,6 +456,7 @@ impl AheadGrab {
             .bind(i64::from(grab.automatic))
             .bind(grab.indexer_id)
             .bind(i64::from(has_seed_rules))
+            .bind(upgrade_settings)
             .fetch_optional(db)
             .await
             // A failed write is not a failed grab: `sent` then records
@@ -1184,13 +1190,43 @@ pub async fn update_episode_coverage(
 /// searched for); grab paths otherwise say so via
 /// [`GrabAhead::automatic`]. Such a grab replaces a file only as an
 /// upgrade (`source::judge_upgrade`); a person's pick is never marked
-/// and lands whatever its quality.
+/// and lands whatever its quality. The upgrade settings in force go onto
+/// the row with the mark ([`upgrade_settings_changed`]).
 pub async fn mark_automatic(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE grabbed_torrents SET automatic = 1 WHERE id = ?")
+    let series_id: Option<i64> =
+        sqlx::query_scalar("SELECT series_id FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_optional(db)
+            .await?;
+    let upgrade_settings = match series_id {
+        Some(id) => crate::services::source::upgrade_settings_fingerprint(db, id).await,
+        None => None,
+    };
+    sqlx::query("UPDATE grabbed_torrents SET automatic = 1, upgrade_settings = ? WHERE id = ?")
+        .bind(upgrade_settings)
         .bind(grab_id)
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Whether the user has changed what decides an upgrade of this series
+/// (`source::upgrade_settings_fingerprint`) since Ryokan chose the grab.
+/// False when either side is not known.
+pub async fn upgrade_settings_changed(db: &SqlitePool, grab_id: i64) -> bool {
+    let row: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT series_id, upgrade_settings FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    let Some((series_id, Some(chosen_under))) = row else {
+        return false;
+    };
+    crate::services::source::upgrade_settings_fingerprint(db, series_id)
+        .await
+        .is_some_and(|now| now != chosen_under)
 }
 
 /// Whether the grab is automatic. False for old rows and on a failed
@@ -1668,8 +1704,23 @@ pub async fn release_failed_to_removed(db: &SqlitePool, id: i64) -> Result<(), s
     Ok(())
 }
 
+/// End a pending grab the same way without it ever being on the
+/// blocklist, for the import pass; `true` when it did.
+pub async fn give_up_if_pending(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed', failure_reason = ? \
+         WHERE id = ? AND state = 'pending'",
+    )
+    .bind(GIVEN_UP)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// `grabbed_torrents.failure_reason` of a `removed` grab whose download
-/// was left in the client ([`release_failed_to_removed`]).
+/// was left in the client ([`release_failed_to_removed`],
+/// [`give_up_if_pending`]).
 const GIVEN_UP: &str = "given_up";
 
 /// `grabbed_torrents.failure_reason` of a grab whose file the client

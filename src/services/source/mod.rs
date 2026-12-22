@@ -28,7 +28,7 @@ pub use types::*;
 pub mod upgrade_policy;
 pub use upgrade_policy::{
     ExistingFile, ProperPolicy, UpgradeCandidate, UpgradeKind, UpgradePolicy, UpgradeRejection,
-    judge_upgrade,
+    judge_upgrade, upgrade_settings_fingerprint,
 };
 
 // ───────────────────────────────────────────────────────────────────────────

@@ -15,8 +15,10 @@
 //! disk can change before the download finishes. A release a person picked
 //! is not judged.
 
+use sqlx::SqlitePool;
+
 use super::{ClassificationResult, Resolution, Source};
-use crate::models::config::Config;
+use crate::models::config::{self, Config};
 use crate::services::media::ReleaseRevision;
 
 /// Sonarr's "Propers and Repacks" setting, `config.proper_policy`.
@@ -99,6 +101,57 @@ impl UpgradePolicy {
     pub fn has_quality_cutoff(&self) -> bool {
         self.cutoff.source != Source::Unknown || self.cutoff.resolution != Resolution::Unknown
     }
+}
+
+/// A fingerprint of everything the user sets that decides whether a
+/// release may replace a file of the series: the upgrade settings, the
+/// Custom Formats with their scores, the series' Upgrades switch and its
+/// pinned episodes. An automatic grab's row keeps the one it was chosen
+/// under (`grabbed_torrents::upgrade_settings_changed`). `None` when a
+/// read fails.
+pub async fn upgrade_settings_fingerprint(db: &SqlitePool, series_id: i64) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    // Taken apart by name, so a new setting can't be left out.
+    let UpgradePolicy {
+        cutoff,
+        propers,
+        format_cutoff_score,
+        format_increment,
+    } = UpgradePolicy::from_config(&config::get_config(db).await.ok()??);
+    let allow_upgrades: i64 = sqlx::query_scalar("SELECT allow_upgrades FROM series WHERE id = ?")
+        .bind(series_id)
+        .fetch_optional(db)
+        .await
+        .ok()??;
+    let pinned: Vec<i64> = sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags \
+         WHERE series_id = ? AND manual_override = 1 ORDER BY episode_number",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await
+    .ok()?;
+    let mut formats = crate::models::custom_formats::list_with_scores(db)
+        .await
+        .ok()?;
+    formats.sort_by_key(|format| format.id);
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!(
+        "{:?} {} {format_cutoff_score} {format_increment} {allow_upgrades} {pinned:?}\n",
+        cutoff.rank(),
+        propers.as_str(),
+    ));
+    for format in &formats {
+        hasher.update(format!(
+            "{} {}\n{}\n",
+            format.score,
+            format.json.len(),
+            format.json
+        ));
+    }
+    Some(hex::encode(hasher.finalize()))
 }
 
 /// What is on disk for the episode, as far as the tag row and the
@@ -223,6 +276,32 @@ impl UpgradeRejection {
                 "Custom Format score gain is below the minimum increment".to_string()
             }
             Self::FormatScoreUnknown => "Existing file has no release record to score".to_string(),
+        }
+    }
+
+    /// Whether other settings ([`upgrade_settings_fingerprint`]) could
+    /// have let the same release replace the same file. `false` is a
+    /// refusal the release and the file settle between them.
+    pub fn rests_on_settings(self) -> bool {
+        match self {
+            Self::ExistingUnclassified
+            | Self::SpanNotCovered
+            | Self::SeasonUnclear
+            | Self::BdmvCrossing
+            | Self::LowerQuality
+            | Self::FormatScoreUnknown => false,
+            Self::SeriesUpgradesOff
+            | Self::Pinned
+            | Self::CutoffMet
+            | Self::RevisionUpgradesDisabled
+            | Self::RevisionGroupUnknown
+            | Self::RevisionGroupMismatch
+            | Self::RevisionForOldFile
+            | Self::LowerRevision
+            | Self::FormatScoreNotHigher
+            | Self::FormatCutoffMet
+            | Self::FormatIncrementNotMet
+            | Self::PrivateTracker => true,
         }
     }
 }
@@ -723,5 +802,73 @@ mod tests {
             ProperPolicy::from_str("garbage"),
             ProperPolicy::PreferAndUpgrade
         );
+    }
+
+    /// A refusal that does not rest on settings is one under any settings,
+    /// Custom Format scores included. The import blocklists such a release
+    /// whatever the user changed.
+    #[test]
+    fn a_refusal_no_setting_decides_stands_under_every_setting() {
+        let mut qualities = vec![cls(Source::Unknown, Resolution::Unknown, false, false)];
+        for source in [Source::Web, Source::BluRay] {
+            for resolution in [Resolution::R720p, Resolution::R1080p] {
+                qualities.push(cls(source, resolution, false, false));
+            }
+        }
+        qualities.push(cls(Source::BluRay, Resolution::R1080p, true, false));
+        qualities.push(cls(Source::BluRay, Resolution::R1080p, false, true));
+
+        let mut settings = Vec::new();
+        for cutoff in &qualities {
+            for propers in [
+                ProperPolicy::PreferAndUpgrade,
+                ProperPolicy::DoNotUpgrade,
+                ProperPolicy::DoNotPrefer,
+            ] {
+                for format_cutoff_score in [0, 1000] {
+                    for scores in [(0, 0), (0, 500), (500, 0)] {
+                        let policy = UpgradePolicy {
+                            cutoff: cutoff.clone(),
+                            propers,
+                            format_cutoff_score,
+                            format_increment: 1,
+                        };
+                        settings.push((policy, scores));
+                    }
+                }
+            }
+        }
+        let mut stood = 0;
+        for on_disk in &qualities {
+            for incoming in &qualities {
+                for (old, new) in [(1, 1), (1, 2), (2, 1)] {
+                    // A file from outside Ryokan has no group and no score.
+                    for old_group in ["A", "B", ""] {
+                        let verdicts: Vec<_> = settings
+                            .iter()
+                            .map(|(policy, (old_score, new_score))| {
+                                let file = ExistingFile {
+                                    cf_score: (!old_group.is_empty()).then_some(*old_score),
+                                    ..existing(on_disk, old, old_group)
+                                };
+                                let release = UpgradeCandidate {
+                                    cf_score: *new_score,
+                                    ..candidate(incoming, new, "A")
+                                };
+                                judge_upgrade(policy, &file, &release, false)
+                            })
+                            .collect();
+                        if verdicts
+                            .iter()
+                            .any(|v| v.is_err_and(|r| !r.rests_on_settings()))
+                        {
+                            stood += 1;
+                            assert!(verdicts.iter().all(Result::is_err), "{verdicts:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(stood > 0);
     }
 }

@@ -1459,6 +1459,68 @@ async fn an_automatic_grabs_row_says_so_however_it_is_written() {
     by_hand.refused().await;
 }
 
+/// An automatic grab's row keeps the upgrade settings it was chosen
+/// under, however it is written, and a re-grab takes the ones in force
+/// then. A row without them (a person's pick, an older row) reads as
+/// unchanged.
+#[tokio::test]
+async fn an_automatic_grab_remembers_the_upgrade_settings_it_was_chosen_under() {
+    let (db, series_id) = ahead_fixture().await;
+    sqlx::query("INSERT OR IGNORE INTO config (id) VALUES (1)")
+        .execute(&db)
+        .await
+        .unwrap();
+    let automatic = |hash: &'static str| GrabAhead {
+        automatic: true,
+        ..ahead_spec(hash, series_id)
+    };
+    let set = async |sql: &'static str| {
+        sqlx::query(sql).execute(&db).await.unwrap();
+    };
+    let ahead = AheadGrab::write(&db, automatic("abc")).await;
+    let id = ahead.id().unwrap();
+    let sent = ahead.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    let ahead = AheadGrab::write(&db, automatic("")).await;
+    let sent = ahead.sent("SABnzbd_nzo_1", "Show.E04", series_id, &[4], false);
+    let usenet = sent.await.unwrap().unwrap();
+    let ahead = AheadGrab::write(&db, ahead_spec("def", series_id)).await;
+    let by_hand = ahead.id().unwrap();
+    assert!(!upgrade_settings_changed(&db, id).await);
+    assert!(!upgrade_settings_changed(&db, usenet).await);
+
+    // Settings that decide no upgrade don't count.
+    set("UPDATE config SET title_language = 'native', preferred_resolution = '720'").await;
+    assert!(!upgrade_settings_changed(&db, id).await);
+
+    // Changed and changed back is not changed.
+    set("UPDATE config SET custom_format_upgrade_increment = 50").await;
+    assert!(upgrade_settings_changed(&db, id).await);
+    assert!(upgrade_settings_changed(&db, usenet).await);
+    assert!(!upgrade_settings_changed(&db, by_hand).await);
+    set("UPDATE config SET custom_format_upgrade_increment = 1").await;
+    assert!(!upgrade_settings_changed(&db, id).await);
+
+    let origin = crate::models::custom_formats::ORIGIN_MANUAL;
+    let format = crate::models::custom_formats::insert(&db, "F", None, "{}", 10, origin)
+        .await
+        .unwrap();
+    assert!(upgrade_settings_changed(&db, id).await, "a new format");
+
+    // Grabbed again: judged by the settings of that moment.
+    mark_imported(&db, id).await.unwrap();
+    let ahead = AheadGrab::write(&db, automatic("abc")).await;
+    let sent = ahead.sent("abc", "[G] Show - 03", series_id, &[3], false);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert!(!upgrade_settings_changed(&db, id).await);
+    sqlx::query("UPDATE custom_format_scores SET score = 20 WHERE custom_format_id = ?")
+        .bind(format)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(upgrade_settings_changed(&db, id).await, "its new score");
+}
+
 // ── State writes made from an old read ────────────────────────────────
 
 async fn state_of(db: &SqlitePool, id: i64) -> (String, String) {
