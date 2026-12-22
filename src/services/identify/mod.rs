@@ -166,9 +166,11 @@ pub fn identify_parsed(franchise: &Franchise, parsed: &ParsedTitle) -> Verdict {
     identify_prepared(franchise, &PreparedTitle::of(parsed))
 }
 
-/// Whether `name`, the show's name off a numbered file kept in the target's
-/// own folder, is another series' of the franchise: `JoJo no Kimyou na
-/// Bouken - Diamond wa Kudakenai` in Stardust Crusaders' folder.
+/// The other series of the franchise that `name`, the show's name off a
+/// numbered file kept in the target's own folder, says it is of: `JoJo no
+/// Kimyou na Bouken - Diamond wa Kudakenai` in Stardust Crusaders' folder.
+/// Whether the file is theirs is for its number to say
+/// ([`OtherSeries::has`]).
 ///
 /// Where the file is kept says it is the target's, so [`identify`]'s answer
 /// is not enough: a season's files often go by the franchise's bare name,
@@ -177,12 +179,13 @@ pub fn identify_parsed(franchise: &Franchise, parsed: &ParsedTitle) -> Verdict {
 /// target's words and, past them, one of the other's own titles that no
 /// name of the target holds. No number does, however it is written (`Ranma
 /// ½` for `Ranma 1/2 (2024)`, `Lupin the 3rd` for `Lupin III: PART 6`), and
-/// what a name leaves out ([`Tier::Marker`]) proves nothing. A film's or a special's files go by too many short
-/// names, so only a series asks and only a series answers.
-pub fn is_another_series_name(franchise: &Franchise, name: &str) -> bool {
+/// what a name leaves out ([`Tier::Marker`]) proves nothing. A film's or a
+/// special's files go by too many short names, so only a series asks and
+/// only a series answers.
+pub fn another_series_by_name(franchise: &Franchise, name: &str) -> Option<OtherSeries> {
     let target = franchise.target();
     if !target.is_series() {
-        return false;
+        return None;
     }
     let title = PreparedTitle::of(&release_title::parse(name));
     let Verdict::Rival(Rival {
@@ -191,7 +194,7 @@ pub fn is_another_series_name(franchise: &Franchise, name: &str) -> bool {
         ..
     }) = identify_prepared(franchise, &title)
     else {
-        return false;
+        return None;
     };
     let view = &*title.view.spelled_in(franchise);
     let words = |entry: &EntryCard, fields: &[Field]| -> HashSet<String> {
@@ -204,15 +207,58 @@ pub fn is_another_series_name(franchise: &Franchise, name: &str) -> bool {
             .collect()
     };
     let ours = words(target, &NameFields::ALL);
-    !ours.is_empty()
-        && franchise.entry(rival).is_some_and(|rival| {
-            !rival.is_single_entry()
-                && words(rival, &NameFields::CANONICAL).iter().any(|word| {
-                    !ours.contains(word)
-                        && !names::says_no_entry(word)
-                        && word.chars().all(char::is_alphabetic)
-                })
+    let rival = franchise.entry(rival).filter(|r| !r.is_single_entry())?;
+    let theirs: HashSet<String> = words(rival, &NameFields::CANONICAL)
+        .into_iter()
+        .filter(|word| {
+            !ours.contains(word)
+                && !names::says_no_entry(word)
+                && word.chars().all(char::is_alphabetic)
         })
+        .collect();
+    if ours.is_empty() || theirs.is_empty() {
+        return None;
+    }
+    // The rival, and whoever else goes by its words: a later part's
+    // episodes often count on under the first part's name.
+    let named: Vec<&EntryCard> = franchise
+        .entries()
+        .iter()
+        .filter(|entry| entry.id != target.id)
+        .filter(|entry| !words(entry, &NameFields::ALL).is_disjoint(&theirs))
+        .collect();
+    let together: Option<i32> = named.iter().map(|entry| entry.episodes).sum();
+    Some(OtherSeries {
+        theirs: named
+            .iter()
+            .flat_map(|entry| structure::episode_frames(entry))
+            .chain([(1, together)])
+            .collect(),
+        ours: structure::episode_frames(target),
+    })
+}
+
+/// What [`another_series_by_name`] found: the numbers its episodes and the
+/// target's can have, as [`structure::episode_frames`].
+#[derive(Debug, Clone)]
+pub struct OtherSeries {
+    theirs: Vec<(i32, Option<i32>)>,
+    ours: Vec<(i32, Option<i32>)>,
+}
+
+impl OtherSeries {
+    /// Whether the file numbered `episode` is the other series'. Not when
+    /// only the target counts that far: then the words are an arc's
+    /// (`One Piece - Fish-Man Island - 523`, beside a recut of that arc in
+    /// 21 episodes).
+    pub fn has(&self, episode: i32) -> bool {
+        let within = |frames: &[(i32, Option<i32>)]| {
+            frames
+                .iter()
+                .any(|&(first, last)| first <= episode && last.is_none_or(|last| episode <= last))
+        };
+        within(&self.theirs) || !within(&self.ours)
+    }
 }
 
 /// A title read once for judging against many franchises (reading its

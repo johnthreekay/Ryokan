@@ -3152,6 +3152,32 @@ mod tests {
         }
     }
 
+    /// An arc's name on a long series' own file, where another entry retells
+    /// the arc in 21 episodes: the page shows it and a delete takes it.
+    #[tokio::test]
+    async fn a_file_named_after_an_arc_is_the_series_own_by_its_number() {
+        let db = in_memory_pool().await;
+        let row = seed_counted(&db, 21, "ONE PIECE", 1155).await;
+        set(&db, row, "format = 'TV', title_english = 'ONE PIECE'").await;
+        let recut = (
+            183423,
+            "ONE PIECE: Gyojin Tou-hen",
+            "One Piece Log: Fish-Man Island Saga",
+            21,
+        );
+        crate::test_support::cache_sequel(&db, row, recut).await;
+        let ours = "One Piece - Fish-Man Island - 523.mkv";
+        let theirs = "One Piece - Fish-Man Island - 05.mkv";
+        let read = read_files(&db, row, 1155, named(&[ours, theirs])).await;
+        let of = |files: &[EpisodeFile]| -> Vec<String> {
+            files.iter().map(|file| file.filename.clone()).collect()
+        };
+        assert_eq!(of(&read.own), [ours]);
+        assert_eq!(of(&read.named_otherwise), [theirs]);
+        let left = files_to_delete(&db, row, named(&[ours, theirs]), &[]).await;
+        assert_eq!(of(&left.files), [ours]);
+    }
+
     /// Fate/Zero 2nd Season's and Egypt Arc's folders with the next show's
     /// files in them. The names are the ones their releases carry.
     #[tokio::test]

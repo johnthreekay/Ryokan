@@ -569,21 +569,30 @@ fn a_packs_files_go_to_the_entries_their_names_say() {
 
 /// The names the corpus' own files and titles go by, asked about as files
 /// in the folder of each entry they are labeled with
-/// (`identify::is_another_series_name`, behind `own_season`). A hit takes
+/// (`identify::another_series_by_name`, behind `own_season`). A hit takes
 /// the file off that entry's page. The snapshot lists every one: each is
 /// the other entry's name, where AniDB's grain (one anime for several
-/// AniList entries) or a wrong label put it with this one.
+/// AniList entries) or a wrong label put it with this one. It names the
+/// numbers that stay this entry's all the same (`OtherSeries::has`), were
+/// there any.
 #[test]
 fn a_file_s_own_name_is_not_another_series_name() {
     let vendored = vendored();
-    let mut by_aid: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    // Each name with the numbers it came with.
+    type Names = BTreeMap<String, BTreeSet<i32>>;
+    let mut by_aid: BTreeMap<i64, Names> = BTreeMap::new();
     let mut add = |aid: i64, file: &str| {
         let parsed = release_title::parse(file);
         if let Some(name) = parsed.name_zones().names.first()
             && parsed.seasons.numbers.iter().all(|season| *season == 1)
             && vendored.labels.contains_key(&aid)
         {
-            by_aid.entry(aid).or_default().insert(name.clone());
+            let numbers = by_aid
+                .entry(aid)
+                .or_default()
+                .entry(name.clone())
+                .or_default();
+            numbers.extend(parsed.episodes.as_ref().map(|claim| claim.first));
         }
     };
     for (title, aid) in labeled_titles() {
@@ -603,25 +612,31 @@ fn a_file_s_own_name_is_not_another_series_name() {
             }
         }
     }
-    let asked: usize = by_aid.values().map(BTreeSet::len).sum();
+    let asked: usize = by_aid.values().map(BTreeMap::len).sum();
     assert!(asked >= 7_600, "{asked} names");
 
     let mut hits: Vec<String> = in_parallel(
         &vendored.graph,
         by_aid.into_iter().collect(),
-        |index, _: &mut (), (aid, names): (i64, BTreeSet<String>)| {
+        |index, _: &mut (), (aid, names): (i64, Names)| {
             let mut hits = Vec::new();
             for id in &vendored.labels[&aid] {
                 let Some(franchise) = index.franchise(*id) else {
                     continue;
                 };
-                for name in &names {
-                    if identify::is_another_series_name(&franchise, name) {
+                for (name, numbers) in &names {
+                    if let Some(other) = identify::another_series_by_name(&franchise, name) {
                         let Verdict::Rival(rival) = identify::identify(&franchise, name) else {
                             unreachable!("only a rival's name is another's");
                         };
                         let own = &franchise.target().title;
-                        hits.push(format!("{id} {own}\n    {name}\n    {}", rival.title));
+                        let mut hit = format!("{id} {own}\n    {name}\n    {}", rival.title);
+                        let kept: Vec<i32> =
+                            numbers.iter().copied().filter(|n| !other.has(*n)).collect();
+                        if !kept.is_empty() {
+                            hit.push_str(&format!("\n    not {kept:?}"));
+                        }
+                        hits.push(hit);
                     }
                 }
             }
@@ -633,6 +648,38 @@ fn a_file_s_own_name_is_not_another_series_name() {
     .collect();
     hits.sort();
     insta::assert_snapshot!("another_series_names", hits.join("\n"));
+}
+
+/// A long series' files named after an arc that another entry retells: the
+/// number says whose they are. Bleach's sequel is in several parts, and a
+/// number past the first part's count is still the sequel's.
+#[test]
+fn a_number_only_the_series_reaches_is_no_retelling_s() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    for (target, name, number, theirs) in [
+        (21, "One Piece - Fish-Man Island", 523, false),
+        (21, "One Piece - Fish-Man Island", 5, true),
+        (11061, "Hunter x Hunter - Greed Island", 60, false),
+        (11061, "Hunter x Hunter - Greed Island", 5, true),
+        (11061, "Hunter x Hunter - Yorknew City", 45, false),
+        (11061, "Hunter x Hunter - Yorknew City", 5, true),
+        (269, "Bleach - Sennen Kessen-hen", 5, true),
+        (269, "Bleach - Sennen Kessen-hen", 20, true),
+        (269, "Bleach - Sennen Kessen-hen", 30, true),
+        // No entry of them reaches it, and the series doesn't either.
+        (
+            20799,
+            "JoJo no Kimyou na Bouken - Diamond wa Kudakenai",
+            500,
+            true,
+        ),
+    ] {
+        let franchise = index.franchise(target).expect("a franchise");
+        let other = identify::another_series_by_name(&franchise, name)
+            .unwrap_or_else(|| panic!("{name} says no other series"));
+        assert_eq!(other.has(number), theirs, "{name} - {number}: {other:?}");
+    }
 }
 
 /// The 1997 Pocket Monsters series as AniList has it: the 2023 one is in

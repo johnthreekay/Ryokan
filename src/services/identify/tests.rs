@@ -4114,8 +4114,8 @@ fn a_relatives_file_is_told_by_a_name_written_apart() {
     for synonym in [None, Some("Kuro Shitsuji".to_string())] {
         g.nodes[1].synonyms = synonym.into_iter().collect();
         let first = g.build(4898, &[]).unwrap();
-        assert!(is_another_series_name(&first, &arc[4]));
-        assert!(!is_another_series_name(&first, &own[4]));
+        assert!(another_series_by_name(&first, &arc[4]).is_some());
+        assert!(another_series_by_name(&first, &own[4]).is_none());
         let owners = files_of_other_entries(&first, &[&own[..], &arc[..]].concat(), 0);
         assert!(owners[..13].iter().all(Option::is_none), "{owners:?}");
         assert!(

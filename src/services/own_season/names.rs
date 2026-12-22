@@ -103,10 +103,14 @@ fn read(row: &Series, files: &[EpisodeFile]) -> Vec<Says> {
         .collect()
 }
 
-/// The names in `read` that are another series' of the franchise. With no
-/// cached metadata there is no other to know of.
-async fn others(db: &SqlitePool, row: &Series, read: &[Says]) -> HashSet<Arc<str>> {
-    let mut names: HashSet<Arc<str>> = read
+/// The names in `read` that are another series' of the franchise, with that
+/// series. With no cached metadata there is no other to know of.
+async fn others(
+    db: &SqlitePool,
+    row: &Series,
+    read: &[Says],
+) -> HashMap<Arc<str>, identify::OtherSeries> {
+    let names: HashSet<Arc<str>> = read
         .iter()
         .filter_map(|says| match says {
             Says::GoesBy(name) => Some(name.clone()),
@@ -114,13 +118,18 @@ async fn others(db: &SqlitePool, row: &Series, read: &[Says]) -> HashSet<Arc<str
         })
         .collect();
     if names.is_empty() {
-        return names;
+        return HashMap::new();
     }
     let Some(franchise) = franchise_of(db, row).await else {
-        return HashSet::new();
+        return HashMap::new();
     };
-    names.retain(|name| identify::is_another_series_name(&franchise, name));
     names
+        .into_iter()
+        .filter_map(|name| {
+            let other = identify::another_series_by_name(&franchise, &name)?;
+            Some((name, other))
+        })
+        .collect()
 }
 
 /// A scan by what the files' own names say.
@@ -141,7 +150,13 @@ pub(super) async fn split(db: &SqlitePool, row: &Series, files: Vec<EpisodeFile>
     for (file, says) in files.into_iter().zip(read) {
         match says {
             Says::Extra => by_name.extras.push(file),
-            Says::GoesBy(name) if others.contains(&name) => by_name.others.push(file),
+            Says::GoesBy(name)
+                if others
+                    .get(&name)
+                    .is_some_and(|other| other.has(file.episode_number)) =>
+            {
+                by_name.others.push(file)
+            }
             Says::Episode | Says::GoesBy(_) => by_name.episodes.push(file),
         }
     }
