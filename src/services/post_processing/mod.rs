@@ -4370,6 +4370,15 @@ async fn import_pending(
                 clients.insert(id, client);
                 listed_at.insert(id, std::time::Instant::now());
             }
+            Err(e) if crate::services::download_client::still_starting(&e) => {
+                logger::info(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!("Waiting for download client id={id} to finish starting"),
+                    &e,
+                )
+                .await;
+            }
             Err(e) => {
                 logger::error(
                     &state.db,

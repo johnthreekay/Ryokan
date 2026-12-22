@@ -40,8 +40,9 @@ pub(super) async fn install_rpc_error(server: &MockServer, method_name: &str, er
         .await;
 }
 
-/// Mounts the connect handshake (Label already enabled) and
-/// `daemon.get_version`, which `test()` calls.
+/// Mounts the connect handshake (Label already enabled),
+/// `daemon.get_version`, which `test()` calls, and the tick counter of a
+/// daemon that has run for hours, which `list_scoped` asks for.
 ///
 /// Deliberately no `label.set_torrent` mock: wiremock answers with the
 /// first matching mock, so a catch-all here would shadow a test's
@@ -68,6 +69,12 @@ pub(super) async fn install_handshake(server: &MockServer) {
     install_rpc(server, "web.connect", json!(null)).await;
     install_rpc(server, "label.add", json!(null)).await;
     install_rpc(server, "daemon.get_version", json!("2.2.0")).await;
+    install_rpc(
+        server,
+        "core.get_session_status",
+        json!({"net.on_tick_counter": 50_000}),
+    )
+    .await;
 }
 
 /// A mock server with the handshake mounted and a client bound to it.

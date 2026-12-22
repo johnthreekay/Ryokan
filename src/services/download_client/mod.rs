@@ -49,6 +49,12 @@ pub(crate) fn check_info_hash(hash: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a failed list only means the client started moments ago. It
+/// answers, and lists again within the minute, so it isn't unreachable.
+pub(crate) fn still_starting(err: &str) -> bool {
+    err.starts_with(deluge::DAEMON_STARTING)
+}
+
 /// Refuse a release URL that isn't `magnet:`, `http://` or `https://`
 /// (case-insensitive). Every add method calls this before any request.
 /// The URLs come from feeds, indexers and autobrr; Transmission's

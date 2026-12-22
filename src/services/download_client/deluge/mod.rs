@@ -6,6 +6,12 @@
 //!     that isn't connected to any daemon. Every `core.*` call answers
 //!     `"Unknown method"` (the methods aren't registered on the web
 //!     process) until `web.connect(host_id)` runs.
+//!   - A daemon that restarts alone leaves the web process unconnected,
+//!     and nothing there reconnects it. The `core.*` methods stay
+//!     registered and are never answered, so the only signs are the
+//!     timeout and `web.connected`, which the web process answers itself.
+//!   - A daemon that has just started lists torrents it is still loading
+//!     as absent ([`DelugeClient::check_settled`]).
 //!   - Scoping needs the Label plugin, bundled but disabled by default.
 //!     The connect enables it when it is available but not enabled, then
 //!     calls `web.connect` again: Deluge doesn't register a newly
@@ -41,14 +47,36 @@ const DELUGE_PRIO_NORMAL: i32 = 4;
 /// an interactive grab waits on it.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `web.connected` never waits on the daemon, so it needs far less than
+/// [`REQUEST_TIMEOUT`].
+const WEB_CONNECTED_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long one answer vouches for the daemon connection. Past it, the
+/// next call asks `web.connected` first.
+const CONNECTION_FRESH_FOR: Duration = Duration::from_secs(5);
+
+/// libtorrent's count of its own ticks, two a second from the moment the
+/// daemon starts.
+const TICK_COUNTER: &str = "net.on_tick_counter";
+
+/// The [`TICK_COUNTER`] a list needs, about 30 seconds of daemon uptime. A
+/// daemon held to a fifth of a core still listed short at 4.
+const SETTLED_TICKS: i64 = 60;
+
 pub struct DelugeClient {
     base_url: String,
     password: String,
     label: String,
     http: Client,
-    /// Set after `auth.login` + `web.connect` succeed. A disconnect-shaped
-    /// RPC error clears it so the next call runs the handshake again.
+    /// [`REQUEST_TIMEOUT`], shorter in tests.
+    request_timeout: Duration,
+    /// Set after the handshake succeeds. A lost session or daemon clears
+    /// it so the next call runs the handshake again.
     connected: Arc<AtomicBool>,
+    /// When the daemon last answered a call.
+    last_answer: std::sync::Mutex<Option<Instant>>,
     /// One handshake at a time, so a burst of first callers doesn't all
     /// log in and set up the Label plugin.
     connect_lock: Arc<Mutex<()>>,
@@ -129,7 +157,6 @@ impl DelugeClient {
     pub fn new(base_url: &str, password: &str, label: &str) -> Self {
         let http = Client::builder()
             .cookie_store(true)
-            .timeout(Duration::from_secs(15))
             .build()
             .expect("Failed to build HTTP client");
 
@@ -142,13 +169,24 @@ impl DelugeClient {
                 label.to_string()
             },
             http,
+            request_timeout: REQUEST_TIMEOUT,
             connected: Arc::new(AtomicBool::new(false)),
+            last_answer: std::sync::Mutex::new(None),
             connect_lock: Arc::new(Mutex::new(())),
         }
     }
 
     /// One JSON-RPC round-trip, returning the raw `result`.
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.rpc_within(self.request_timeout, method, params).await
+    }
+
+    async fn rpc_within(
+        &self,
+        timeout: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         let req = RpcRequest {
             method,
             params,
@@ -157,10 +195,11 @@ impl DelugeClient {
         let resp = self
             .http
             .post(format!("{}/json", self.base_url))
+            .timeout(timeout)
             .json(&req)
             .send()
             .await
-            .map_err(|e| format!("Deluge request failed: {e}"))?;
+            .map_err(|e| format!("{REQUEST_FAILED}: {e}"))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -179,10 +218,52 @@ impl DelugeClient {
         Ok(parsed.result.unwrap_or(Value::Null))
     }
 
-    /// Handshake: `auth.login`, `web.get_hosts`, `web.connect`, then the
-    /// Label plugin and our label. Concurrent callers collapse to one run
-    /// under `connect_lock`.
-    async fn connect(&self) -> Result<(), String> {
+    /// Whether the web process holds a daemon connection.
+    async fn web_connected(&self) -> Result<bool, String> {
+        let raw = self
+            .rpc_within(WEB_CONNECTED_TIMEOUT, "web.connected", json!([]))
+            .await?;
+        serde_json::from_value(raw)
+            .map_err(|e| format!("Deluge web.connected unexpected response: {e}"))
+    }
+
+    /// Whether the handshake has to run again. Only a clear answer counts:
+    /// a web process that doesn't answer at all has nothing to reconnect.
+    async fn connection_lost(&self) -> bool {
+        match self.web_connected().await {
+            Ok(connected) => !connected,
+            Err(msg) => is_disconnect_error(&msg),
+        }
+    }
+
+    fn connection_is_fresh(&self) -> bool {
+        self.last_answer
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < CONNECTION_FRESH_FOR)
+    }
+
+    /// The first daemon in the web process's Connection Manager.
+    async fn first_host(&self) -> Result<String, String> {
+        let hosts_raw = self.rpc("web.get_hosts", json!([])).await?;
+        let hosts: Vec<Value> = serde_json::from_value(hosts_raw)
+            .map_err(|e| format!("Deluge web.get_hosts parse failed: {e}"))?;
+        Ok(hosts
+            .first()
+            .and_then(|h| h.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .ok_or("Deluge web.get_hosts returned no hosts")?
+            .to_string())
+    }
+
+    /// Handshake: `auth.login`, `web.connect` when the web process has no
+    /// daemon, then the Label plugin and our label. Concurrent callers
+    /// collapse to one run under `connect_lock`.
+    ///
+    /// `reload_methods` runs `web.connect` over a live connection too: it
+    /// is what makes the web process read the daemon's method list again.
+    async fn connect(&self, reload_methods: bool) -> Result<(), String> {
         let _guard = self.connect_lock.lock().await;
         // Another task may have connected while we waited for the lock.
         if self.connected.load(Ordering::SeqCst) {
@@ -196,25 +277,26 @@ impl DelugeClient {
             return Err("Deluge auth failed: invalid password".into());
         }
 
-        let hosts_raw = self.rpc("web.get_hosts", json!([])).await?;
-        let hosts: Vec<Value> = serde_json::from_value(hosts_raw)
-            .map_err(|e| format!("Deluge web.get_hosts parse failed: {e}"))?;
-        let host_id = hosts
-            .first()
-            .and_then(|h| h.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .ok_or("Deluge web.get_hosts returned no hosts")?
-            .to_string();
-
-        // Answers with the daemon's method list; only an error matters.
-        self.rpc("web.connect", json!([host_id])).await?;
+        // The daemon connection belongs to the web process and everyone
+        // using it, and `web.connect` over a live one never closes it, so
+        // a new login alone is no reason for another.
+        if reload_methods || self.web_connected().await != Ok(true) {
+            let host_id = self.first_host().await?;
+            self.rpc("web.connect", json!([host_id])).await?;
+            // A daemon that is down is not an error to `web.connect`.
+            if self.web_connected().await == Ok(false) {
+                return Err(format!(
+                    "{DAEMON_NOT_CONNECTED}. The web UI can't reach it, so check that deluged is running."
+                ));
+            }
+        }
 
         // `list_scoped`'s label filter and the add's labeling need it.
-        self.ensure_label_plugin(&host_id).await?;
+        self.ensure_label_plugin().await?;
 
         let _ = self.ensure_label_exists().await;
 
+        *self.last_answer.lock().unwrap() = Some(Instant::now());
         self.connected.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -222,7 +304,7 @@ impl DelugeClient {
     /// Enables the Label plugin when it is available but off, then runs
     /// `web.connect` again: Deluge 2.x doesn't register a newly enabled
     /// plugin's RPC methods on an existing web session until a reconnect.
-    async fn ensure_label_plugin(&self, host_id: &str) -> Result<(), String> {
+    async fn ensure_label_plugin(&self) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Plugins {
             enabled_plugins: Vec<String>,
@@ -244,6 +326,7 @@ impl DelugeClient {
         }
 
         let _ = self.rpc("core.enable_plugin", json!(["Label"])).await?;
+        let host_id = self.first_host().await?;
         self.rpc("web.connect", json!([host_id])).await?;
         Ok(())
     }
@@ -258,22 +341,61 @@ impl DelugeClient {
     }
 
     /// An RPC call that needs the daemon. Connects first if needed, and
-    /// logs in again and retries once on a disconnect-shaped error
-    /// ([`is_disconnect_error`]). Deluge answers a refused call with an
-    /// RPC error, never a 401, and checks the session before dispatching,
-    /// so the retried call has not run.
+    /// runs the handshake again when the session or the daemon was lost.
+    /// Deluge checks the session before dispatching, so a refused call has
+    /// not run and is safe to send again.
+    ///
+    /// The check comes before a call as well as after a timeout: several
+    /// callers stop waiting before [`REQUEST_TIMEOUT`] does, and would
+    /// never get as far as reconnecting.
     async fn connected_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
-        if !self.connected.load(Ordering::SeqCst) {
-            self.connect().await?;
+        if self.connected.load(Ordering::SeqCst)
+            && !self.connection_is_fresh()
+            && self.connection_lost().await
+        {
+            self.connected.store(false, Ordering::SeqCst);
         }
-        match self.rpc(method, params.clone()).await {
-            Ok(v) => Ok(v),
-            Err(msg) if is_disconnect_error(&msg) => {
-                self.connected.store(false, Ordering::SeqCst);
-                self.connect().await?;
-                self.rpc(method, params).await
-            }
-            Err(msg) => Err(msg),
+        if !self.connected.load(Ordering::SeqCst) {
+            self.connect(false).await?;
+        }
+        let mut result = self.rpc(method, params.clone()).await;
+        let lost = match &result {
+            Ok(_) => false,
+            Err(msg) if is_disconnect_error(msg) => true,
+            Err(msg) => msg.starts_with(REQUEST_FAILED) && self.connection_lost().await,
+        };
+        if lost {
+            let reload_methods = matches!(&result, Err(msg) if msg.contains("Unknown method"));
+            self.connected.store(false, Ordering::SeqCst);
+            self.connect(reload_methods).await?;
+            result = self.rpc(method, params).await;
+        }
+        if result.is_ok() {
+            *self.last_answer.lock().unwrap() = Some(Instant::now());
+        }
+        result
+    }
+
+    /// An error while the daemon has started too recently for its list to
+    /// be believed.
+    ///
+    /// Deluge takes calls before it has loaded its torrents, and a list is
+    /// then short or empty without an error, which reads as every missing
+    /// torrent removed. No call says the loading is over. The daemon's age
+    /// does, whoever connected the web UI to it. It is safe on a slow
+    /// load too: Deluge learns the tick count from the same queue of
+    /// libtorrent alerts as the loaded torrents, so a count from after the
+    /// load comes behind all of them.
+    async fn check_settled(&self) -> Result<(), String> {
+        let status = self
+            .connected_rpc("core.get_session_status", json!([[TICK_COUNTER]]))
+            .await?;
+        match status.get(TICK_COUNTER).and_then(Value::as_i64) {
+            Some(ticks) if ticks < SETTLED_TICKS => Err(format!(
+                "{DAEMON_STARTING}. Its list may still be missing torrents."
+            )),
+            // Deluge leaves out a counter its libtorrent doesn't have.
+            _ => Ok(()),
         }
     }
 
@@ -340,12 +462,21 @@ impl DelugeClient {
     }
 }
 
+/// What [`DelugeClient::rpc`] puts before a transport error.
+const REQUEST_FAILED: &str = "Deluge request failed";
+
+/// Read by `upgrade::client_unreachable`: no search can grab anything.
+const DAEMON_NOT_CONNECTED: &str = "Deluge daemon not connected";
+
+/// Read by `download_client::still_starting`.
+pub(super) const DAEMON_STARTING: &str = "Deluge daemon still starting";
+
 fn is_disconnect_error(msg: &str) -> bool {
-    // The web process drops the `core.*` methods when it loses the
-    // daemon, so a call answers "Unknown method". A session it no longer
-    // knows (`session_timeout`, an hour with no call by default) answers
-    // "Not authenticated" while it still holds the daemon connection,
-    // which belongs to the web process, not to the session.
+    // A web process that has had no daemon since it started has no
+    // `core.*` methods, so a call answers "Unknown method". A session it
+    // no longer knows (`session_timeout`, an hour with no call by
+    // default) answers "Not authenticated" while the daemon connection,
+    // which is the web process's own, is still up.
     msg.contains("Unknown method")
         || msg.contains("Not connected to a daemon")
         || msg.contains("Not authenticated")
@@ -354,7 +485,7 @@ fn is_disconnect_error(msg: &str) -> bool {
 #[async_trait]
 impl DownloadClient for DelugeClient {
     async fn test(&self) -> Result<String, String> {
-        self.connect().await?;
+        self.connect(false).await?;
         // Not `daemon.info`: the web proxy's `/json` doesn't expose it
         // (only the daemon's own RPC on port 58846 does), so it answers
         // "Unknown method" after a good handshake.
@@ -524,11 +655,15 @@ impl DownloadClient for DelugeClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        self.check_settled().await?;
         // Filtered by label on the server. The empty key list asks for
         // every field (`seeding_done` reads the ratio ones).
+        //
+        // Not `connected_rpc`: should the daemon restart right here, that
+        // would connect to the new one and list it unchecked.
         let filter = json!({"label": self.label});
         let raw: Value = self
-            .connected_rpc("core.get_torrents_status", json!([filter, []]))
+            .rpc("core.get_torrents_status", json!([filter, []]))
             .await?;
         let map: std::collections::HashMap<String, DelugeRawTorrent> = serde_json::from_value(raw)
             .map_err(|e| format!("Deluge list_scoped parse failed: {e}"))?;

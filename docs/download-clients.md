@@ -32,7 +32,7 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
     - **Password**: the web UI password
     - **Label**: `ryokan-anime`
 
-    Ryokan turns on Deluge's Label plugin the first time it connects. If Test fails with "Unknown method", click it again. If the error comes back later, the daemon has probably restarted, so click Test again.
+    Ryokan turns on Deluge's Label plugin the first time it connects. If Test fails with "Unknown method", click it again. If Test says the daemon isn't connected, Deluge's web UI is up but `deluged` isn't. Ryokan reconnects by itself once it's back. When Deluge has just started, the Downloads page can say for up to 30 seconds that Ryokan can't reach it, because Deluge is still loading its torrents.
 
 === "Transmission"
 
@@ -149,4 +149,4 @@ docker compose logs qbittorrent | tail -50
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-22.*

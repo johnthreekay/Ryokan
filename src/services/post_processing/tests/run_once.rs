@@ -4702,3 +4702,132 @@ async fn a_regenerated_series_folder_is_never_another_series_folder() {
         .unwrap();
     assert_eq!(stored, "Show Title (2)", "persisted");
 }
+
+/// Deluge's daemon restarted alone, and accepts calls before it has loaded
+/// its torrents: a list in that moment is empty and not an error.
+#[tokio::test]
+async fn a_deluge_daemon_still_loading_its_torrents_ends_no_grab() {
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
+    struct Web {
+        connected: bool,
+        /// Its torrents are in 400 ms later.
+        daemon_started: Instant,
+    }
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let web = Arc::new(Mutex::new(Web {
+        connected: true,
+        daemon_started: Instant::now() - Duration::from_secs(3600),
+    }));
+    let server = MockServer::start().await;
+    let fake = web.clone();
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .respond_with(move |req: &Request| {
+            let body: Value = req.body_json().unwrap();
+            let mut web = fake.lock().unwrap();
+            let loaded = web.daemon_started.elapsed() >= Duration::from_millis(400);
+            let ok = |v: Value| {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"result": v, "error": null, "id": 1}))
+            };
+            match body["method"].as_str().unwrap() {
+                "auth.login" => ok(json!(true)),
+                "web.connected" => ok(json!(web.connected)),
+                "web.get_hosts" => ok(json!([["host", "127.0.0.1", 58846, "localclient"]])),
+                "web.connect" => {
+                    // Over a live connection the daemon is not a new one.
+                    if !std::mem::replace(&mut web.connected, true) {
+                        web.daemon_started = Instant::now();
+                    }
+                    ok(json!([]))
+                }
+                "web.get_plugins" => {
+                    ok(json!({"enabled_plugins": ["Label"], "available_plugins": ["Label"]}))
+                }
+                _ if !web.connected => ok(Value::Null).set_delay(Duration::from_secs(60)),
+                "core.get_session_status" => {
+                    let ticks = web.daemon_started.elapsed().as_millis() / 500;
+                    ok(json!({"net.on_tick_counter": ticks as i64}))
+                }
+                "core.get_torrents_status" if loaded => {
+                    ok(json!({HASH: {"name": "rel", "state": "Downloading", "progress": 40.0}}))
+                }
+                "core.get_torrents_status" => ok(json!({})),
+                "core.get_session_state" if loaded => ok(json!([HASH])),
+                "core.get_session_state" => ok(json!([])),
+                _ => ok(Value::Null),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Show").await;
+    let g = grabbed_torrents::record_grab(&db, HASH, "rel", series_id, &[3], false)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes') WHERE id = ?",
+    )
+    .bind(g)
+    .execute(&db)
+    .await
+    .unwrap();
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "default",
+            kind: "deluge",
+            url: &server.uri(),
+            username: "",
+            password: "x",
+            label: "ryokan",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let client = Arc::new(crate::services::download_client::deluge::DelugeClient::new(
+        &server.uri(),
+        "x",
+        "ryokan",
+    ));
+    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+
+    post_processing::run_once(&state).await;
+    // Restarted alone: the web process has no daemon until `web.connect`.
+    web.lock().unwrap().connected = false;
+    // Past the five seconds one answer vouches for the connection.
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    post_processing::run_once(&state).await;
+
+    let final_state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+        .bind(g)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        final_state, "pending",
+        "the torrent is in Deluge a moment later"
+    );
+    let logged: Vec<String> =
+        sqlx::query_scalar("SELECT message FROM logs WHERE category = 'post_process'")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        logged,
+        ["Waiting for download client id=1 to finish starting"],
+        "a client that answers is not reported as failed"
+    );
+}
