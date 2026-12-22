@@ -44,6 +44,8 @@ AniList counts the episode 0 of some entries: Mushoku Tensei II is 13 episodes, 
 - `anibridge::CacheBuilder::leave_out_episode_zero` renumbers the entry's TVDB and TMDB ranges from its episode 1 when the mappings load, and keeps the count that includes the 0 (`counted_with_zero`).
 - `own_counts` takes the 0 out of that count, and only that one, in every detail and relation AniList sends (the search results likewise). A count AniList corrects later matches nothing and stays.
 
+Tables not loaded yet correct nothing, so a metadata sweep due at startup waits for them (`anibridge::wait_if_expected`). A page or an add does not wait: it can store the higher count until the next refresh.
+
 Only an entry another one follows right behind in the same TVDB season (four in the mappings of December 2026). There the last number is the next entry's first release, which filled an episode that does not exist. Elsewhere nothing takes the number, and nothing says it is not the entry's. An existing row gets its count at its next metadata refresh.
 
 ## `DETAIL_CACHE`

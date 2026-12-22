@@ -4244,3 +4244,105 @@ async fn an_outage_keeps_the_parts_of_a_split_mal_entry_apart() {
         ("MAL Title", "CURRENTLY_AIRING")
     );
 }
+
+/// A sweep due at startup runs beside the load of the id mappings, which say
+/// that AniList counts the episode 0 of Fate UBW. The first series it
+/// refreshes is corrected too.
+#[tokio::test]
+async fn a_sweep_at_startup_waits_for_the_id_mappings() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+
+    let titles = [
+        "Fate/stay night: Unlimited Blade Works",
+        "Fate/stay night [Unlimited Blade Works]",
+    ];
+    let season = tv_entry(19603, 22297, titles, 13, 2014);
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            let data = if body["variables"]["ids"].is_array() {
+                json!({ "Page": { "media": [season] } })
+            } else {
+                json!({ "Media": season })
+            };
+            ResponseTemplate::new(200).set_body_json(json!({ "data": data }))
+        })
+        .mount(&mock)
+        .await;
+    // Slower than AniList.
+    let mappings = json!({
+        "anilist:19603": {
+            "mal:22297": {"2-13": "1-12"},
+            "tvdb_show:1:s0": {"1": "2"},
+            "tvdb_show:1:s1": {"2-13": "1-12"}
+        },
+        "anilist:20792": {
+            "mal:28701": {"1-13": "1-13"},
+            "tvdb_show:1:s1": {"1-13": "13-25"}
+        }
+    });
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path("/mappings.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(mappings)
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .mount(&mock)
+        .await;
+    let cache = tempfile::tempdir().unwrap();
+    // SAFETY: serialized via ENV_LOCK.
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+        std::env::set_var("RYOKAN_KITSU_API_BASE", mock.uri());
+        std::env::set_var(
+            "RYOKAN_ANIBRIDGE_MAPPINGS_URL",
+            format!("{}/mappings.json", mock.uri()),
+        );
+        std::env::set_var("RYOKAN_ANIBRIDGE_CACHE_DIR", cache.path());
+    }
+
+    let db = in_memory_pool().await;
+    let (id, _) = series::upsert(
+        &db,
+        series::SeriesCore {
+            anilist_id: 19603,
+            mal_id: Some(22297),
+            title: titles[1],
+            title_romaji: titles[0],
+            title_english: titles[1],
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "FINISHED",
+            episodes: Some(12),
+            season_year: Some(2014),
+            end_year: Some(2014),
+        },
+    )
+    .await
+    .unwrap();
+
+    // As `main` does.
+    anibridge::expect_mappings();
+    let load = tokio::spawn(anibridge::ensure_loaded());
+    let swept = metadata_sync::refresh_all_series_metadata(&db).await;
+    assert_eq!(swept, Ok((1, 0)));
+    assert!(load.await.unwrap());
+
+    let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+    assert_eq!(row.episodes, Some(12));
+    // Nor does the 13 wait in memory for the next refresh.
+    let kept = anilist::cached_anime_detail(19603).await.unwrap();
+    assert_eq!(kept.episodes, Some(12));
+
+    // The addresses stay set: what the sweep left running must not reach
+    // the real providers.
+    anibridge::clear_cache_for_tests().await;
+    anilist::reset_state_for_tests();
+}

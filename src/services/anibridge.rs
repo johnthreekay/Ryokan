@@ -371,6 +371,16 @@ pub async fn ensure_loaded() -> bool {
     false
 }
 
+/// Wait for the mappings in a process that loads them ([`expect_mappings`]).
+/// For work that starts with the process and stores what it reads through
+/// them: tables not in yet correct nothing, and look the same as tables with
+/// nothing to correct. A load that fails is not waited for again.
+pub async fn wait_if_expected() {
+    if EXPECTED.load(std::sync::atomic::Ordering::Relaxed) {
+        ensure_loaded().await;
+    }
+}
+
 /// Parse on a blocking thread: about 0.3 s of CPU on the real file.
 async fn parse_off_runtime(bytes: Vec<u8>) -> Result<MappingCache, String> {
     tokio::task::spawn_blocking(move || parse_bytes(&bytes))
@@ -821,12 +831,13 @@ pub async fn seed_mappings_for_tests(json: &str) {
     *CACHE.write().await = Some(CacheState { data });
 }
 
-/// Test-only: drop the cache, and forget a failed download so the next
-/// `ensure_loaded` tries again.
+/// Test-only: drop the cache, expect no load, and forget a failed download
+/// so the next `ensure_loaded` tries again.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn clear_cache_for_tests() {
     let mut w = CACHE.write().await;
     *w = None;
+    EXPECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     note_download(true);
 }
 

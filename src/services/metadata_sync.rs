@@ -9,7 +9,7 @@ use crate::models::{
     artwork_cache, config, local_metadata, mal_entry_titles, metadata_cache, series,
 };
 use crate::services::{
-    anilist, anime_relations, artwork, datetime, jikan, kitsu, logger, numbering,
+    anibridge, anilist, anime_relations, artwork, datetime, jikan, kitsu, logger, numbering,
 };
 
 const MAX_RELATION_TREE_NODES: usize = 64;
@@ -1816,6 +1816,10 @@ async fn run_metadata_sweep(
     let _sweep_guard = METADATA_SWEEP_LOCK
         .try_lock()
         .map_err(|_| format!("{} is already running", sweep_label))?;
+
+    // Without them a sweep due at startup stores AniList's own count for
+    // the first series, its episode 0 included.
+    anibridge::wait_if_expected().await;
 
     let tracked = match series::get_all(db).await {
         Ok(items) => items,
