@@ -350,9 +350,10 @@ pub async fn ensure_series_monitoring_rows_with_detail(
 ///
 /// - Missing Episodes: unaired episodes lose their row until they air.
 /// - Future Episodes: episodes that have aired by now were the backlog and
-///   are turned off.
-/// - A series that has ended keeps its rows: MyAnimeList calls a series
-///   finished the day its last episode airs, before any release exists.
+///   are turned off. In a series that has ended that is all of them.
+/// - Missing Episodes of a series that has ended keeps its rows:
+///   MyAnimeList calls a series finished the day its last episode airs,
+///   before any release exists.
 ///
 /// Whose season a file is of: the row is what the mode says now that the
 /// episode is known to be on disk or not, for an ended series as well.
@@ -367,7 +368,7 @@ async fn settle(db: &SqlitePool, series_id: i64, facts: &Facts) -> Result<(), St
                     MonitorMode::Missing if !facts.ended && i64::from(ep) > aired => {
                         Settled::Dropped
                     }
-                    MonitorMode::Future if !facts.ended => {
+                    MonitorMode::Future => {
                         Settled::Monitored(facts.decide(ep, false) == Some(true))
                     }
                     _ => Settled::Stands,
@@ -1777,12 +1778,26 @@ mod row_tests {
         assert_eq!(grabbable(&db, id).await, monitored(&db, id).await);
 
         // MyAnimeList calls a series finished on the day its last
-        // episode airs. What was taken stands: which of it was still
-        // ahead is not something an ending tells.
-        choose(&db, id, MonitorMode::Future).await;
+        // episode airs. Missing Episodes keeps what it took.
         set_status(&db, id, "FINISHED_AIRING").await;
         ensure(&db, id).await;
-        assert_eq!(monitored(&db, id).await, (4..=13).collect::<Vec<_>>());
+        assert_eq!(
+            monitored(&db, id).await,
+            [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        );
+        assert!(provisional(&db, id).await.is_empty());
+
+        // Future Episodes guessed at what was still ahead, and an ended
+        // series has nothing ahead. A row set by hand stays.
+        set_status(&db, id, "CURRENTLY_AIRING").await;
+        choose(&db, id, MonitorMode::Future).await;
+        monitoring::set_episode_monitored(&db, id, 13, true)
+            .await
+            .unwrap();
+        set_status(&db, id, "FINISHED_AIRING").await;
+        ensure(&db, id).await;
+        assert_eq!(monitored(&db, id).await, [13]);
+        assert_eq!(grabbable(&db, id).await, [13]);
         assert!(provisional(&db, id).await.is_empty());
     }
 
