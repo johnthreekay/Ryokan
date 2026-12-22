@@ -1426,10 +1426,11 @@ impl DownloadClient for AutoSearchRecordingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _url: &str,
-        _hash: &str,
+        url: &str,
+        info_hash: &str,
         _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
+        self.add_torrent(url, info_hash).await?;
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
@@ -9069,7 +9070,168 @@ async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
         .await;
     let (best, _) = best_episode(&state, &detail, 1, true).await;
     assert_eq!(best.as_deref(), Some(COUNTED_ON_PACK));
+    unset_nyaa_base();
+}
 
+// ─── Search batch on one film of a franchise pack ──────────────────
+
+/// A client whose torrent holds `files`, or has no file list yet when that
+/// is empty. An add records its link and the files it was narrowed to,
+/// `None` for all of them.
+struct PackClient {
+    files: Vec<String>,
+    adds: StdMutex<Vec<(String, Option<Vec<String>>)>>,
+}
+
+#[async_trait]
+impl DownloadClient for PackClient {
+    async fn test(&self) -> Result<String, String> {
+        Ok("mock".into())
+    }
+    async fn add_torrent(&self, url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
+        self.adds.lock().unwrap().push((url.to_string(), None));
+        Ok(AddOutcome::Added)
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        url: &str,
+        _hash: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        if self.files.is_empty() {
+            self.adds.lock().unwrap().push((url.to_string(), None));
+            return Ok(SelectiveOutcome::AwaitingFiles);
+        }
+        let Some(kept) = pick(&self.files) else {
+            self.adds.lock().unwrap().push((url.to_string(), None));
+            return Ok(SelectiveOutcome::FullDownload);
+        };
+        let names = kept.iter().map(|&i| self.files[i].clone()).collect();
+        self.adds
+            .lock()
+            .unwrap()
+            .push((url.to_string(), Some(names)));
+        Ok(SelectiveOutcome::Filtered(kept))
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(vec![])
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(vec![])
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+}
+
+async fn search_batch(
+    state: &AppState,
+    series_id: i64,
+) -> Result<ryokan::services::auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
+    ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .map(|report| report.0)
+}
+
+const TRILOGY_PACK: &str = "[DB] Kizumonogatari (Complete Movie Pack) [10bit BD1080p][HEVC-x265]";
+
+/// Parts 2 and 3 in the library, both with the alternate title the pack is
+/// found by, and a client that holds `files` of it.
+async fn films_and_client(files: Vec<String>) -> (AppState, Vec<i64>, std::sync::Arc<PackClient>) {
+    let state = build_state().await;
+    ryokan::models::config::save_config(&state.db, &default_config())
+        .await
+        .unwrap();
+    let mut films = Vec::new();
+    for (anilist_id, title) in [
+        (21399, "Kizumonogatari Part 2: Nekketsu"),
+        (21400, "Kizumonogatari Part 3: Reiketsu"),
+    ] {
+        let series_id = seed_series_with_cache(&state, anilist_id, title).await;
+        make_film(&state, series_id, anilist_id, title).await;
+        sqlx::query("UPDATE series SET alternate_titles = 'Kizumonogatari' WHERE id = ?")
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        films.push(series_id);
+    }
+    let client = std::sync::Arc::new(PackClient {
+        files,
+        adds: StdMutex::default(),
+    });
+    *state.download_clients.write().await = std::sync::Arc::new(DownloadClientPool {
+        clients: [(1, client.clone() as std::sync::Arc<dyn DownloadClient>)].into(),
+        default_torrent_id: Some(1),
+        default_usenet_id: None,
+    });
+    (state, films, client)
+}
+
+/// The client has no file list when the pack is sent: the grab still owes
+/// the narrowing, so no import takes it whole.
+#[tokio::test]
+async fn a_batch_search_owes_the_narrowing_while_the_file_list_is_late() {
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let _nyaa = nyaa_listing(&[(TRILOGY_PACK, 0x9201)]).await;
+    let (state, films, client) = films_and_client(Vec::new()).await;
+
+    let report = search_batch(&state, films[0]).await;
+    assert!(report.is_ok(), "{report:?}\n{}", dump_logs(&state.db).await);
+    assert_eq!(client.adds.lock().unwrap().len(), 1);
+    let owed: Vec<i64> = ryokan::models::grabbed_torrents::list_narrowing_owed(&state.db)
+        .await
+        .unwrap()
+        .iter()
+        .map(|grab| grab.series_id)
+        .collect();
+    assert_eq!(owed, [films[0]]);
+    unset_nyaa_base();
+}
+
+#[tokio::test]
+async fn a_batch_search_takes_only_its_own_film_out_of_a_trilogy_pack() {
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let _nyaa = nyaa_listing(&[(TRILOGY_PACK, 0x9201)]).await;
+    let file = |part: i32| format!("[DB]Kizumonogatari_-_{part:02}_(10bit_BD1080p_x265).mkv");
+    let (state, films, client) = films_and_client(vec![file(1), file(2), file(3)]).await;
+
+    let report = search_batch(&state, films[0]).await;
+    assert!(report.is_ok(), "{report:?}\n{}", dump_logs(&state.db).await);
+    let expected = [(
+        format!("https://nyaa.si/download/{}.torrent", 0x9201),
+        Some(vec![file(2)]),
+    )];
+    assert_eq!(*client.adds.lock().unwrap(), expected);
+
+    // The pack is downloading for Part 2. For Part 3 it is refused, and the
+    // files Part 2 left out stay as they are.
+    let (status, message) = search_batch(&state, films[1]).await.expect_err("refused");
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{message}");
+    assert_eq!(*client.adds.lock().unwrap(), expected);
     unset_nyaa_base();
 }
 

@@ -12,12 +12,13 @@ use axum_htmx::HxRequest;
 use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags};
-use crate::services::{auto_search, logger, progress};
+use crate::services::{auto_search, grab_narrowing, logger, progress};
 
 use super::super::reconcile::{
     resolve_error_status, resolve_series_context, resolve_tracked_series,
 };
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
+use super::grab::{joins_own_download, narrows_to_series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
 use crate::services::group_filter::GroupFilter;
 
@@ -784,7 +785,13 @@ pub async fn search_batch_releases(
                     ));
                 }
             };
-            let url = if !result.magnet.is_empty() {
+            // A pack of a franchise's films or seasons is narrowed to this
+            // entry's files, as on the other grab paths. The `.torrent`
+            // link then goes first: it carries the file list.
+            let wants_selective = narrows_to_series(&*qbit, &result.info_hash, &detail);
+            let url = if wants_selective && !result.torrent.is_empty() {
+                result.torrent.clone()
+            } else if !result.magnet.is_empty() {
                 result.magnet.clone()
             } else {
                 result.torrent.clone()
@@ -843,31 +850,56 @@ pub async fn search_batch_releases(
                 }
                 return Err((axum::http::StatusCode::NOT_FOUND, message));
             }
-            // The id the client knows the download by: the info hash, or
-            // SABnzbd's `nzo_id` for an NZB. `add_torrent` would drop it.
-            let added = qbit.add_torrent_returning_id(&url, &result.info_hash).await;
-            let effective_hash = match &added {
-                Ok((_, id)) => id.clone(),
-                Err(_) => String::new(),
-            };
-            if let Err(e) = added {
-                ahead.refused().await;
-                if let Some(h) = &progress_handle {
-                    let h = h.clone();
-                    let err = e.clone();
-                    tokio::spawn(async move {
-                        h.emit(
-                            "error",
-                            "error",
-                            "qBittorrent rejected the torrent",
-                            Some(err),
-                            true,
-                        )
-                        .await;
-                    });
+            let joins_own = wants_selective
+                && match joins_own_download(
+                    &state.db,
+                    &ahead,
+                    &result.info_hash,
+                    series_id_for_grab,
+                )
+                .await
+                {
+                    Ok(joins_own) => joins_own,
+                    Err((status, message)) => {
+                        if let Some(h) = &progress_handle {
+                            h.emit("done", "warn", &message, None, true).await;
+                        }
+                        return Err((status, message));
+                    }
+                };
+            let wants_selective = wants_selective && !joins_own;
+            let added = match grab_narrowing::add(
+                &state.db,
+                &*qbit,
+                &ahead,
+                &url,
+                &result.info_hash,
+                &result.title,
+                wants_selective.then_some(&detail),
+            )
+            .await
+            {
+                Ok(added) => added,
+                Err(e) => {
+                    ahead.refused().await;
+                    if let Some(h) = &progress_handle {
+                        let h = h.clone();
+                        let err = e.clone();
+                        tokio::spawn(async move {
+                            h.emit(
+                                "error",
+                                "error",
+                                "qBittorrent rejected the torrent",
+                                Some(err),
+                                true,
+                            )
+                            .await;
+                        });
+                    }
+                    return Err((axum::http::StatusCode::BAD_GATEWAY, e));
                 }
-                return Err((axum::http::StatusCode::BAD_GATEWAY, e));
-            }
+            };
+            let effective_hash = added.hash.clone();
             let classification = crate::services::source::classify_release(
                 &state.db,
                 &result.title,
@@ -890,10 +922,11 @@ pub async fn search_batch_releases(
                 LogCategory::Grab,
                 &format!("Grabbed batch: {}", result.title),
                 &format!(
-                    "group={}, score={}, tier={}{}",
+                    "group={}, score={}, tier={}{}{}",
                     result.group,
                     result.score,
                     tier_label,
+                    added.log_suffix(),
                     crate::services::auto_search::MatchProvenance::log_suffix(
                         result.match_provenance.as_ref()
                     )
@@ -923,6 +956,9 @@ pub async fn search_batch_releases(
                     .await
                     .ok()
                     .flatten();
+                added
+                    .recorded(&state.db, &qbit, grab_id, &result.title, &detail)
+                    .await;
                 // As in `grab::grab_batch_result`: an OK has a grab
                 // behind it.
                 if grab_id.is_none()
@@ -996,6 +1032,10 @@ pub async fn search_batch_releases(
                     )
                     .await;
                 }
+            } else {
+                added
+                    .recorded(&state.db, &qbit, None, &result.title, &detail)
+                    .await;
             }
             if let Some(h) = &progress_handle {
                 h.emit(
