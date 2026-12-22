@@ -8204,7 +8204,9 @@ async fn press_search_batch(chain: &[Part], at: usize, packs: &[Pack]) -> Presse
     press_search_batch_for(&state, series_id, packs).await
 }
 
-async fn press_search_batch_for(state: &AppState, series_id: i64, packs: &[Pack]) -> Pressed {
+/// Nyaa listing `packs`, each link answering with its file list. The packs'
+/// info hashes count up from the number returned.
+async fn nyaa_with_packs(packs: &[Pack]) -> (MockServer, u64) {
     // File lists are kept by hash for the whole process: no two packs share one.
     static PACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0xf363_0000);
     let first = PACKS.fetch_add(packs.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -8245,7 +8247,36 @@ async fn press_search_batch_for(state: &AppState, series_id: i64, packs: &[Pack]
         .await;
     set_nyaa_base(&server.uri());
     set_provider_bases(&server.uri());
+    (server, first)
+}
 
+/// What a search did with the packs of [`nyaa_with_packs`], which this ends.
+async fn pressed(
+    state: &AppState,
+    (server, first): (MockServer, u64),
+    packs: &[Pack],
+    refused: Option<String>,
+) -> Pressed {
+    let hashes: Vec<String> = sqlx::query_scalar("SELECT hash FROM grabbed_torrents")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    let asked = server.received_requests().await.unwrap();
+    let places = |found: &dyn Fn(usize) -> bool| (0..packs.len()).filter(|n| found(*n)).collect();
+    unset_nyaa_base();
+    unset_provider_bases();
+    Pressed {
+        refused,
+        grabbed: places(&|n| hashes.contains(&format!("{:040x}", first + n as u64))),
+        read: places(&|n| {
+            let route = format!("/download/{}.torrent", first + n as u64);
+            asked.iter().any(|request| request.url.path() == route)
+        }),
+    }
+}
+
+async fn press_search_batch_for(state: &AppState, series_id: i64, packs: &[Pack]) -> Pressed {
+    let nyaa = nyaa_with_packs(packs).await;
     ryokan::models::config::save_config(&state.db, &default_config())
         .await
         .unwrap();
@@ -8264,22 +8295,53 @@ async fn press_search_batch_for(state: &AppState, series_id: i64, packs: &[Pack]
     .await
     .err()
     .map(|(_, message)| message);
+    pressed(state, nyaa, packs, refused).await
+}
 
-    let hashes: Vec<String> = sqlx::query_scalar("SELECT hash FROM grabbed_torrents")
-        .fetch_all(&state.db)
-        .await
-        .unwrap();
-    let asked = server.received_requests().await.unwrap();
-    let places = |found: &dyn Fn(usize) -> bool| (0..packs.len()).filter(|n| found(*n)).collect();
-    unset_nyaa_base();
-    unset_provider_bases();
-    Pressed {
-        refused,
-        grabbed: places(&|n| hashes.contains(&format!("{:040x}", first + n as u64))),
-        read: places(&|n| {
-            let route = format!("/download/{}.torrent", first + n as u64);
-            asked.iter().any(|request| request.url.path() == route)
-        }),
+/// The two searches that look for better files than the ones on disk.
+#[derive(Clone, Copy, Debug)]
+enum OverFiles {
+    /// The daily upgrade search.
+    Sweep,
+    /// The series page's search.
+    Series,
+}
+
+impl OverFiles {
+    /// Run it with `episode` alone on disk and monitored, in a 720p WEB file.
+    async fn run(self, state: &AppState, series_id: i64, episode: i32, cfg: Config) {
+        let root = tempfile::tempdir().unwrap();
+        let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+            .bind(series_id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        let dir = root.path().join(&folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = format!("{folder} - {episode:02} (720p) [WEB].mkv");
+        std::fs::write(dir.join(name), b"x").unwrap();
+        ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
+            .await
+            .unwrap();
+        let cfg = Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            cutoff_source: "bluray".into(),
+            cutoff_resolution: "1080".into(),
+            ..cfg
+        };
+        ryokan::models::config::save_config(&state.db, &cfg)
+            .await
+            .unwrap();
+        match self {
+            Self::Sweep => {
+                ryokan::services::upgrade::run_once(state)
+                    .await
+                    .expect("the sweep runs");
+            }
+            Self::Series => {
+                search_series(state, series_id).await;
+            }
+        }
     }
 }
 
@@ -8439,6 +8501,81 @@ async fn the_batch_button_does_not_ask_what_a_films_pack_holds() {
     let pressed = press_search_batch_for(&state, series_id, &packs).await;
     assert_eq!(pressed.refused, None);
     assert_eq!(pressed.grabbed, [0]);
+}
+
+/// Groups count a first part's twelve as `00-12` or `01-13` with a prologue
+/// or a recap. No entry has thirteen, so the button took one unread.
+#[tokio::test]
+async fn the_batch_button_reads_a_first_parts_range_that_is_one_off() {
+    let _gate = ENV_LOCK.lock().await;
+    let show = "Tensei Shitara Slime Datta Ken";
+    for (title, numbers) in [
+        (
+            "[Group] Tensei Shitara Slime Datta Ken S2 (00-12) [BD 1080p]",
+            0..=12,
+        ),
+        (
+            "[Group] Tensei Shitara Slime Datta Ken S2 (01-13) [BD 1080p]",
+            1..=13,
+        ),
+    ] {
+        let packs = [Pack {
+            title,
+            seeders: 40,
+            files: Some(numbered(&format!("{show} S02E"), numbers, ".mkv")),
+        }];
+        let pressed = press_search_batch(&SLIME, 2, &packs).await;
+        assert_eq!(pressed.grabbed, Vec::<usize>::new(), "{title}");
+        assert_eq!(pressed.read, [0], "{title}");
+    }
+    // It names the second part.
+    let packs = [Pack {
+        title: "[Group] Tensei Shitara Slime Datta Ken S2 Part 2 (00-12) [BD 1080p]",
+        seeders: 40,
+        files: None,
+    }];
+    let pressed = press_search_batch(&SLIME, 2, &packs).await;
+    assert_eq!(pressed.grabbed, [0], "{:?}", pressed.refused);
+    assert_eq!(pressed.read, Vec::<usize>::new());
+}
+
+/// Both searches took the first part's pack over the second part's files.
+#[tokio::test]
+async fn a_search_over_files_leaves_a_first_parts_pack_for_the_second_part() {
+    let _gate = ENV_LOCK.lock().await;
+    let first_part = |title| Pack {
+        title,
+        seeders: 900,
+        files: Some(numbered(
+            "Tensei Shitara Slime Datta Ken S02E",
+            1..=12,
+            ".mkv",
+        )),
+    };
+    let second_part = Pack {
+        title: "[Group] Tensei Shitara Slime Datta Ken S2 Part 2 (01-12) [BD 1080p]",
+        seeders: 3,
+        files: None,
+    };
+    let packs = [
+        first_part("[Group] Tensei Shitara Slime Datta Ken S2 Part 1 (01-12) [BD 1080p]"),
+        // Only its files tell this one apart.
+        first_part("[Group] Tensei Shitara Slime Datta Ken S2 (00-12) [BD 1080p]"),
+        second_part,
+    ];
+    for search in [OverFiles::Sweep, OverFiles::Series] {
+        for (packs, grabbed) in [(&packs[..2], vec![]), (&packs[..], vec![2])] {
+            let state = build_state().await;
+            let series_id = part_in_library(&state, &SLIME, 2).await;
+            install_recording_default_torrent_client(&state).await;
+            let nyaa = nyaa_with_packs(packs).await;
+            search.run(&state, series_id, 1, default_config()).await;
+            let logs = dump_logs(&state.db).await;
+            let pressed = pressed(&state, nyaa, packs, None).await;
+            assert_eq!(pressed.grabbed, grabbed, "{search:?}\n{logs}");
+            assert!(pressed.read.contains(&1), "{search:?}\n{logs}");
+        }
+    }
 }
 
 /// A newznab answer holding one NZB.

@@ -914,7 +914,8 @@ impl SeriesMeta {
     /// about whatever else it says. One that names no part is when it gives
     /// the shared season, alone or among others (`Season 2 + Season 1
     /// Recap`), or no season, and fits another entry of the franchise as
-    /// well. With no franchise to compare with, nothing says so.
+    /// well, its range aside where that is one the earlier parts could have.
+    /// With no franchise to compare with, nothing says so.
     fn named_by_a_shared_season(&self, parsed: &ParsedRelease) -> bool {
         if !self.is_later_part() {
             return false;
@@ -937,9 +938,35 @@ impl SeriesMeta {
             return false;
         }
         self.franchise.as_ref().is_none_or(|franchise| {
+            let tied = |title: &release_title::ParsedTitle| {
+                identify::tied_entry(franchise, title).is_some()
+            };
             franchise.entries().len() < 2
-                || identify::tied_entry(franchise, &parsed.title).is_some()
+                || tied(&parsed.title)
+                || (self.stops_short_of_the_part(parsed) && {
+                    let mut title = parsed.title.clone();
+                    title.episodes = None;
+                    tied(&title)
+                })
         })
+    }
+
+    /// Whether the title's range starts among the episodes before the row
+    /// and ends before the row's last. The groups count a first part's 12 as
+    /// `00-12` or `01-13` with a prologue or a recap, a range no entry has
+    /// the count for.
+    fn stops_short_of_the_part(&self, parsed: &ParsedRelease) -> bool {
+        let named = parsed.title.for_series(&self.anchors).episodes;
+        let end = self
+            .series
+            .episodes
+            .map(|count| pack_files::before_the_part(&self.series).saturating_add(count));
+        pack_files::starts_before_the_part(&self.series, &named)
+            && named
+                .iter()
+                .max()
+                .zip(end)
+                .is_some_and(|(last, end)| *last < end)
     }
 
     /// How much of the release's title the row's aliases account for:
@@ -1458,8 +1485,8 @@ impl WholeEntry {
     }
 }
 
-/// A library series that is a later part of its season, for the batch
-/// search: the rule a feed item's pack is held to, for a caller outside the
+/// A library series that is a later part of its season, for the automatic
+/// searches: the rule a feed item's pack is held to, for a caller outside the
 /// matcher.
 pub struct LaterPart {
     meta: SeriesMeta,

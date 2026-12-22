@@ -92,13 +92,18 @@ pub(super) async fn check(
     }
 }
 
+/// The episodes before `row`, in its season where earlier parts share it.
+pub(super) fn before_the_part(row: &Series) -> i32 {
+    let numbering = row.numbering();
+    numbering
+        .tag_season
+        .map_or(numbering.absolute_offset(), |tag| tag.prior)
+}
+
 /// Whether the range a title gives starts among the episodes before `row`,
 /// and so can be an earlier part's.
 pub(super) fn starts_before_the_part(row: &Series, named: &HashSet<i32>) -> bool {
-    let numbering = row.numbering();
-    let before = numbering
-        .tag_season
-        .map_or(numbering.absolute_offset(), |tag| tag.prior);
+    let before = before_the_part(row);
     named.iter().any(|n| *n <= before)
 }
 

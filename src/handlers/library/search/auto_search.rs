@@ -573,6 +573,7 @@ async fn run_auto_search_targets_with_upgrades(
     let mut queued_releases: std::collections::HashSet<String> = std::collections::HashSet::new();
     // The answers this request's targets (one series) share.
     let memo = (total_targets > 1).then(auto_search::SearchMemo::default);
+    let mut later_part = auto_search::LaterPartPacks::default();
     // The releases a client refused, with its answer. Not sent again by
     // this search.
     let mut refused_releases: std::collections::HashMap<String, String> =
@@ -866,6 +867,29 @@ async fn run_auto_search_targets_with_upgrades(
                 &result,
             ) {
                 Ok(()) => {
+                    // Last: it may have to read the release's link.
+                    if let Err(refusal) = later_part
+                        .check(&state.db, &detail, &result, &state.indexers)
+                        .await
+                    {
+                        logger::debug(
+                            &state.db,
+                            LogCategory::AutoSearch,
+                            &format!(
+                                "{label}: passed over a pack that may be an earlier part of the season"
+                            ),
+                            &format!(
+                                "{} ({})",
+                                result.title,
+                                refusal.map_or("too many packs to read", |why| why.reason())
+                            ),
+                        )
+                        .await;
+                        passed_over.get_or_insert(
+                            "the pack found may be an earlier part of the season".to_string(),
+                        );
+                        continue;
+                    }
                     best_pick = Some((
                         result,
                         incoming_classification,

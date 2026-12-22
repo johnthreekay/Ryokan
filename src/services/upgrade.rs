@@ -792,6 +792,8 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
             .await
             .with_episode_count(detail.episodes);
 
+        let mut later_part = auto_search::LaterPartPacks::default();
+
         for target in targets {
             if let auto_search::SearchTarget::Episode(ep_num) = &target
                 && covered_by_batch.contains(ep_num)
@@ -1047,6 +1049,26 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             "Upgrade: {title} {label} passed over a release that is downloading for another series"
                         ),
                         &result.title,
+                    )
+                    .await;
+                    continue;
+                }
+                // Last: it may have to read the release's link.
+                if let Err(refusal) = later_part
+                    .check(&state.db, &detail, &result, &state.indexers)
+                    .await
+                {
+                    logger::debug(
+                        &state.db,
+                        LogCategory::AutoSearch,
+                        &format!(
+                            "Upgrade: {title} {label} passed over a pack that may be an earlier part of the season"
+                        ),
+                        &format!(
+                            "{} ({})",
+                            result.title,
+                            refusal.map_or("too many packs to read", |why| why.reason())
+                        ),
                     )
                     .await;
                     continue;

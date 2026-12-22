@@ -3459,6 +3459,18 @@ async fn a_pack_of_more_than_the_season_or_of_another_part_is_not_taken() {
     }
 }
 
+/// The first part and an episode more, a count no entry has.
+#[tokio::test]
+async fn a_first_part_counted_from_zero_is_not_the_second_parts_pack() {
+    let title = "[Group] Tensei Shitara Slime Datta Ken S2 (00-12) [BD 1080p]";
+    let files = numbered("Tensei Shitara Slime Datta Ken - S02E", 0..=12, ".mkv");
+    let rig = Rig::new().await;
+    later_part(&rig, &SLIME_2, &SLIME_2_PART_2, (2, 24), true).await;
+    sync_pack(&rig, title, &hash(0xd9), &files).await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+}
+
 #[tokio::test]
 async fn a_range_that_runs_past_the_first_part_is_taken_unread() {
     for (n, title) in [

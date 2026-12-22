@@ -1152,15 +1152,77 @@ pub async fn find_best_batch_for_target(
         .0
 }
 
-/// Packs whose file lists one batch search looks into, best first. A season
-/// has a handful of packs worth grabbing, and each list is a request.
+/// Packs whose file lists the search for one series looks into, best first.
+/// A season has a handful of packs worth grabbing, and each list is a
+/// request.
 const FILE_LISTS_READ: usize = 15;
 
-/// `find_best_batch_for_target` plus what the gate turned away.
-///
-/// For a later part of a season, a pack that may be an earlier part by its
-/// name is passed over unless its files are the series'. A SeaDex pick is
-/// curated for the series and not asked.
+/// Whether the packs an automatic search ranks are the series' own part of
+/// its season (`rss::LaterPart`). One for all of a series' targets, which
+/// rank the same packs: nothing is loaded before the first pack is asked
+/// about, and each is judged once.
+#[derive(Default)]
+pub struct LaterPartPacks {
+    /// `None` until loaded, then `None` inside for a series that is no
+    /// later part.
+    later_part: Option<Option<rss::LaterPart>>,
+    /// By info hash, or by title where the result has none.
+    judged: HashMap<String, Result<(), rss::PackRefusal>>,
+}
+
+impl LaterPartPacks {
+    /// Why `pack` is not taken: by its name it may be an earlier part, and
+    /// its files don't make it the series'. `Err(None)` when enough file
+    /// lists were read already. A SeaDex pick is curated for the series and
+    /// not asked.
+    pub async fn check(
+        &mut self,
+        db: &SqlitePool,
+        detail: &AnimeDetail,
+        pack: &SearchResult,
+        indexers_cache: &crate::IndexerCache,
+    ) -> Result<(), Option<rss::PackRefusal>> {
+        let curated = pack
+            .match_provenance
+            .as_ref()
+            .is_some_and(|p| p.kind == MatchKind::SeadexCurated);
+        if curated || !pack.is_batch {
+            return Ok(());
+        }
+        if self.later_part.is_none() {
+            self.later_part = Some(later_part_for(db, detail).await);
+        }
+        let Some(Some(later_part)) = &self.later_part else {
+            return Ok(());
+        };
+        if !later_part.is_asked_about(&pack.title) {
+            return Ok(());
+        }
+        let key = if pack.info_hash.is_empty() {
+            pack.title.to_lowercase()
+        } else {
+            pack.info_hash.to_lowercase()
+        };
+        if let Some(judged) = self.judged.get(&key) {
+            return judged.map_err(Some);
+        }
+        if self.judged.len() == FILE_LISTS_READ {
+            return Err(None);
+        }
+        let indexers = indexers_cache.read().await.clone();
+        let indexer_kind = pack
+            .indexer_id
+            .and_then(|id| indexers.iter().find(|i| i.id() == id))
+            .map(|i| i.kind());
+        let judged = later_part.check(db, pack, indexer_kind).await;
+        self.judged.insert(key, judged);
+        judged.map_err(Some)
+    }
+}
+
+/// `find_best_batch_for_target` plus what the gate turned away. For a later
+/// part of a season, an earlier part's pack is passed over
+/// ([`LaterPartPacks`]).
 pub async fn find_best_batch_for_target_with_diag(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -1179,33 +1241,12 @@ pub async fn find_best_batch_for_target_with_diag(
         BatchList::AutoGrab,
     )
     .await;
-    if scored.is_empty() {
-        return (None, rejected);
-    }
-    let Some(later_part) = later_part_for(db, detail).await else {
-        return (scored.into_iter().next(), rejected);
-    };
-    let indexers = indexers_cache.read().await.clone();
-    let mut asked = 0;
+    let mut later_part = LaterPartPacks::default();
     for pack in scored {
-        let curated = pack
-            .match_provenance
-            .as_ref()
-            .is_some_and(|p| p.kind == MatchKind::SeadexCurated);
-        if curated || !later_part.is_asked_about(&pack.title) {
-            return (Some(pack), rejected);
-        }
-        if asked == FILE_LISTS_READ {
-            continue;
-        }
-        asked += 1;
-        let indexer_kind = pack
-            .indexer_id
-            .and_then(|id| indexers.iter().find(|i| i.id() == id))
-            .map(|i| i.kind());
-        match later_part.check(db, &pack, indexer_kind).await {
+        match later_part.check(db, detail, &pack, indexers_cache).await {
             Ok(()) => return (Some(pack), rejected),
-            Err(refusal) => {
+            Err(None) => {}
+            Err(Some(refusal)) => {
                 tracing::debug!("auto-search: {:?}: {refusal}", pack.title);
                 rejected.note_earlier_part(&pack.title, refusal);
             }
