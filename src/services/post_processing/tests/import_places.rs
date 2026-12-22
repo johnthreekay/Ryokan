@@ -2362,3 +2362,40 @@ async fn a_special_does_not_replace_a_link_whose_target_is_offline() {
         assert!(fx.source_dir.join(file).exists(), "{mode}");
     }
 }
+
+/// Under templates the settings page accepts, an episode whose title no
+/// provider has yet is still found in the library after its import.
+#[tokio::test]
+async fn an_import_without_an_episode_title_is_read_back_as_its_episode() {
+    use crate::services::naming::{TemplateKind, validate};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, template, want) in [
+        (
+            "untitlednumber",
+            "{episode.number:00} - {episode.title} [{quality.full}]{ext}",
+            "Season 01/05 - [1080p BluRay].mkv",
+        ),
+        (
+            "untitledseries",
+            "{series.title} {episode.number:00} - {episode.title} [{quality.full}]{ext}",
+            "Season 01/Show Title - S01E05.mkv",
+        ),
+    ] {
+        validate(TemplateKind::EpisodeFile, template).expect("the template is accepted");
+        let title = "[Group] Show Title - 05 (BD 1080p)";
+        let file = format!("{title}.mkv");
+        let fx = seed_import_fixture(hash, title, &[5], false, &[&file]).await;
+        sqlx::query("UPDATE config SET episode_file_format = ? WHERE id = 1")
+            .bind(template)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        write_sources(&fx, &[&file]);
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(episodes_on_disk(&fx).await, [(5, want.to_string())]);
+    }
+}

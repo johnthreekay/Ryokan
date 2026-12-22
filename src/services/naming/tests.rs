@@ -846,3 +846,44 @@ fn a_template_is_warned_about_only_when_it_misreads_a_numbered_title() {
         assert!(misread_title(template).is_some(), "{template}");
     }
 }
+
+/// An episode with no title yet leaves its ` - ` before the brackets. The
+/// scan takes the number before that for the episode only where it opens
+/// the name. `validate` never tries this: its sparse sample has no quality
+/// or group either.
+#[test]
+fn an_episode_without_a_title_gets_a_name_that_reads_back() {
+    let name = |template: &str, first: i32, last: i32| {
+        validate(TemplateKind::EpisodeFile, template)
+            .unwrap_or_else(|e| panic!("{template} is not accepted: {e}"));
+        let ctx = NameContext {
+            episode_number: first,
+            episode_last: last,
+            episode_title: String::new(),
+            quality_source: "BluRay".to_string(),
+            ..sample_context()
+        };
+        episode_file(template, &ctx).file_name
+    };
+    let number_first = "{episode.number:00} - {episode.title} [{quality.full}]{ext}";
+    let title_first = "{series.title} {episode.number:00} - {episode.title} [{quality.full}]{ext}";
+    for template in [
+        number_first,
+        title_first,
+        "[{group}] {episode.number:00} - {episode.title} ({quality.full}){ext}",
+        "{series.title} {episode.number:00} - {episode.title} - {quality.full}{ext}",
+        "{series.title} {episode.number:00} - {episode.title} [{group}]{ext}",
+    ] {
+        for (first, last) in [(1, 1), (12, 12), (112, 112), (7, 8)] {
+            let name = name(template, first, last);
+            assert_eq!(
+                parse_episode_span(&name.to_lowercase()).map(|s| (s.first, s.last)),
+                Some((first, last)),
+                "{template}: {name}"
+            );
+        }
+    }
+    // The template's own name stays where the scan can read it.
+    assert_eq!(name(number_first, 1, 1), "01 - [1080p BluRay].mkv");
+    assert_eq!(name(title_first, 1, 1), "Sousou no Frieren - S01E01.mkv");
+}
