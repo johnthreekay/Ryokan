@@ -572,6 +572,24 @@ async fn mock_anilist_detail_by_id() -> MockServer {
     mock
 }
 
+/// Any MAL id is a special of one episode.
+async fn mount_mal_shorts(mock: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/anime/\d+/full$"))
+        .respond_with(|req: &wiremock::Request| {
+            let id = req.url.path().split('/').nth(2).unwrap_or_default();
+            ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "mal_id": id.parse::<i64>().unwrap_or(0),
+                "title": format!("Fan Short {id}"),
+                "type": "Special",
+                "status": "Finished Airing",
+                "episodes": 1,
+            }}))
+        })
+        .mount(mock)
+        .await;
+}
+
 async fn tracked_anilist_ids(db: &SqlitePool) -> Vec<i64> {
     sqlx::query_scalar("SELECT anilist_id FROM series ORDER BY anilist_id")
         .fetch_all(db)
@@ -649,20 +667,7 @@ async fn a_specials_only_request_adds_the_specials_only_mal_lists() {
     anibridge::clear_cache_for_tests().await;
     anibridge::seed_mappings_for_tests(include_str!("fixtures/anibridge_records.json")).await;
     let mock = mock_anilist_detail_by_id().await;
-    Mock::given(method("GET"))
-        .and(path_regex(r"^/anime/\d+/full$"))
-        .respond_with(|req: &wiremock::Request| {
-            let id = req.url.path().split('/').nth(2).unwrap_or_default();
-            ResponseTemplate::new(200).set_body_json(json!({"data": {
-                "mal_id": id.parse::<i64>().unwrap_or(0),
-                "title": format!("Fan Short {id}"),
-                "type": "Special",
-                "status": "Finished Airing",
-                "episodes": 1,
-            }}))
-        })
-        .mount(&mock)
-        .await;
+    mount_mal_shorts(&mock).await;
     point_providers_at(&mock);
 
     let db = in_memory_pool().await;
@@ -1863,6 +1868,75 @@ async fn a_specials_request_takes_only_the_specials_of_a_long_series() {
     request_seasons(&db, ONE_PIECE, &[0]).await;
     assert_eq!(monitored_episodes(&db, 21).await, [542]);
     assert_eq!(monitored_episodes(&db, 466).await.len(), 13);
+    anibridge::clear_cache_for_tests().await;
+}
+
+/// Every record of twelve shows with an episode 0 that AniList counts, as
+/// the mappings have them.
+const EPISODE_ZERO: &str = include_str!("fixtures/anibridge_episode_zero.json");
+const MUSHOKU_TENSEI: i64 = 371310;
+
+#[tokio::test]
+async fn a_specials_request_takes_an_episode_zero_and_not_its_season() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(EPISODE_ZERO).await;
+    let mock = mock_anilist_series().await;
+    mount_mal_shorts(&mock).await;
+    point_providers_at(&mock);
+    let whole: Vec<i32> = (1..=13).collect();
+
+    for (tvdb_id, expected) in [
+        // The episode 0 is an entry on MAL alone.
+        (
+            MUSHOKU_TENSEI,
+            vec![(-55818, vec![1]), (141534, whole.clone())],
+        ),
+        // Fate/stay night: Unlimited Blade Works.
+        (278626, vec![(-27821, vec![1]), (21318, whole)]),
+        // Dusk Beyond the End of the World, where it is the entry's first.
+        (465214, vec![(195153, vec![1])]),
+    ] {
+        let db = in_memory_pool().await;
+        seed_sonarr_state(&db).await;
+        request_seasons(&db, tvdb_id, &[0]).await;
+        let ids: Vec<i64> = expected.iter().map(|(id, _)| *id).collect();
+        assert_eq!(tracked_anilist_ids(&db).await, ids, "TVDB {tvdb_id}");
+        for (id, episodes) in expected {
+            assert_eq!(monitored_episodes(&db, id).await, episodes, "{id}");
+        }
+    }
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_specials_request_leaves_the_season_after_an_episode_zero_off() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::seed_mappings_for_tests(EPISODE_ZERO).await;
+    let mock = mock_anilist_series().await;
+    mount_mal_shorts(&mock).await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+
+    request_seasons(&db, MUSHOKU_TENSEI, &[2]).await;
+    assert_eq!(tracked_anilist_ids(&db).await, [146065, 166873]);
+    let twelve: Vec<i32> = (1..=12).collect();
+    assert_eq!(monitored_episodes(&db, 146065).await, twelve);
+
+    let season = series::get_by_anilist_id(&db, 146065).await.unwrap();
+    ryokan::services::monitoring::apply_monitor_mode(
+        &db,
+        season.unwrap().id,
+        ryokan::models::monitoring::MonitorMode::None,
+    )
+    .await
+    .unwrap();
+    request_seasons(&db, MUSHOKU_TENSEI, &[0]).await;
+    let with_specials = [-55818, 141534, 146065, 166873];
+    assert_eq!(tracked_anilist_ids(&db).await, with_specials);
+    assert!(monitored_episodes(&db, 146065).await.is_empty());
     anibridge::clear_cache_for_tests().await;
 }
 

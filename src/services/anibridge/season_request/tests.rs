@@ -327,13 +327,88 @@ fn an_episode_zero_left_out_of_the_entry_is_not_its_first_episode() {
             found(&data, 371310, &[2], numbers),
             whole(&[146065, 166873], 2)
         );
-        assert_eq!(
-            found(&data, 371310, &[0], numbers),
-            [
-                (141534, 0, AskedEpisodes::All),
-                (146065, 0, AskedEpisodes::Unknown)
-            ]
-        );
+        assert_eq!(found(&data, 371310, &[0], numbers), whole(&[141534], 0));
+    }
+
+    // A special of the entry's own is still asked for, one number lower.
+    let data = records(serde_json::json!({
+        "anilist:71001": {"tvdb_show:72:s0": {"1": "1", "14": "5"}, "tvdb_show:72:s1": {"2-13": "1-12"}},
+        "anilist:71002": {"tvdb_show:72:s1": {"1-12": "13-24"}},
+    }));
+    assert_eq!(
+        found(&data, 72, &[0], SeasonNumbers::Tvdb),
+        [(71001, 0, part(&[(13, Some(13))]))]
+    );
+}
+
+/// Twelve shows with an entry whose episode 0 AniList counts and MAL lists
+/// by itself. Against `tests/fixtures/anibridge_episode_zero.json`, every
+/// record of them.
+#[test]
+fn a_request_for_the_specials_takes_an_episode_zero_and_never_its_season() {
+    use AskedEpisodes::{All, Unknown};
+    let data = parse_bytes(include_bytes!(
+        "../../../../tests/fixtures/anibridge_episode_zero.json"
+    ))
+    .unwrap();
+    for numbers in SeasonNumbers::ALL {
+        // A MAL-only entry as `-mal_id`. No record numbers its episodes.
+        let specials = |tvdb| {
+            let mut found: Vec<(i64, AskedEpisodes)> = resolve(&data, tvdb, &[0], numbers)
+                .entries
+                .into_iter()
+                .map(|e| {
+                    let id = e.ids.anilist_id.or(e.ids.mal_id.map(|mal| -mal));
+                    (id.unwrap(), e.episodes)
+                })
+                .collect();
+            found.sort_by_key(|(id, _)| *id);
+            found
+        };
+        // Another entry follows in the season, so the episode 0 is left out
+        // of this one and is MAL's alone.
+        for (tvdb, season, entry, expected) in [
+            // Mushoku Tensei II.
+            (371310, 2, 146065, vec![(-55818, Unknown), (141534, All)]),
+            // Fate/stay night: Unlimited Blade Works.
+            (278626, 1, 19603, vec![(-27821, Unknown), (21318, All)]),
+            // Tales of Zestiria the X.
+            (311014, 1, 21221, vec![(-33558, Unknown), (20730, All)]),
+            // Dies irae.
+            (
+                321690,
+                1,
+                21555,
+                vec![(-37148, Unknown), (-36524, Unknown), (101084, All)],
+            ),
+        ] {
+            assert_eq!(specials(tvdb), expected, "TVDB {tvdb}");
+            let in_season = resolve(&data, tvdb, &[season], numbers).entries;
+            assert!(in_season.iter().all(|e| e.ids.anilist_id.is_some()));
+            let asked = in_season
+                .iter()
+                .find(|e| e.ids.anilist_id == Some(entry))
+                .map(|e| &e.episodes);
+            assert_eq!(asked, Some(&All), "TVDB {tvdb} season {season}");
+        }
+        // Elsewhere it is the entry's episode 1, asked for alone.
+        let first = || part(&[(1, Some(1))]);
+        for (tvdb, entry, mal, episodes) in [
+            // TMDB has episode 9 under the Specials, not the episode 0.
+            (79459, 1167, 22031, part(&[(1, Some(1)), (9, Some(9))])),
+            (117801, 9656, 10152, first()),
+            (254653, 97767, 37719, first()),
+            (71863, 134623, 50094, first()),
+            (428539, 157693, 53934, first()),
+            (432505, 162796, 59162, first()),
+            (418123, 177697, 58920, first()),
+            (465214, 195153, 62359, first()),
+        ] {
+            let found = specials(tvdb);
+            assert!(found.contains(&(entry, episodes)), "TVDB {tvdb}: {found:?}");
+            let twice = found.iter().any(|(id, _)| *id == -mal);
+            assert!(!twice, "TVDB {tvdb} lists MAL {mal} beside {entry}");
+        }
     }
 }
 

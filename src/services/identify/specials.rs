@@ -256,4 +256,27 @@ mod tests {
         let bare = ["Show - S00E17.mkv".to_string()];
         assert_eq!(whose_specials(&unread, &bare, 17..=17), Specials::Unknown);
     }
+
+    /// Mushoku Tensei II's episode 0 is TVDB's second special, an entry on
+    /// MAL and no number of the season it opens.
+    #[tokio::test]
+    async fn an_episode_zero_mal_lists_is_no_part_of_its_season() {
+        let _held = anibridge::TEST_CACHE_LOCK.lock().await;
+        let mappings = include_str!("../../../tests/fixtures/anibridge_episode_zero.json");
+        anibridge::seed_mappings_for_tests(mappings).await;
+        let db = crate::test_support::in_memory_pool().await;
+        let season = show(146065, "Show Title II");
+        let special = entry(-55818, "Show Title II Episode 0", "SPECIAL", 1, season);
+        let franchise = load_franchise(&db, &special, 0, &[]).await;
+        let names = ["Show Title.mkv".to_string()];
+        assert_eq!(
+            whose_specials(&franchise, &names, 2..=2),
+            Specials::Unclaimed
+        );
+        assert_eq!(
+            whose_specials(&franchise, &names, 1..=1),
+            Specials::Anothers
+        );
+        anibridge::clear_cache_for_tests().await;
+    }
 }

@@ -302,6 +302,12 @@ impl SeasonIndex {
         }
     }
 
+    /// Whether the entry's own record puts any of it under Specials.
+    pub(super) fn has_specials(&self, anilist_id: i64) -> bool {
+        let entry = self.entries.get(&anilist_id);
+        entry.is_some_and(|e| e.runs.iter().any(|r| r.season == 0))
+    }
+
     /// Pair the shows, once every record is in.
     pub(super) fn finish(mut self) -> Self {
         for entries in self.shows.values_mut() {
