@@ -306,6 +306,24 @@
       },
       "verified": "hand",
       "note": "a promo video with its number glued on, like NCOP1; the automatic search grabbed this one as the film (bug hunt 2026-12)"
+    },
+    {
+      "title": "Toradora Episode 6 Bonus Clip (Ami's Impressions) [BD Remux]",
+      "url": "https://nyaa.si/view/2088594",
+      "category": "1_2",
+      "expect": {
+        "extra": true,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Toradora!",
+          "Toradora"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a bonus clip after the episode number is the disc's extra, not the episode"
     }
   ]
 }

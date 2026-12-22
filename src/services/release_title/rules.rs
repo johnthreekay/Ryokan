@@ -105,6 +105,20 @@ impl Ctx<'_> {
                     .is_some_and(|p| self.class[p] == Class::EpisodeWord)
     }
 
+    /// The number an episode mark starting at token `i` writes: `Episode
+    /// 02`, `Ep 8`, `E01`, `#01`.
+    fn number_after_mark(&self, i: usize) -> Option<u32> {
+        if let Class::EpPrefix(first, _) = self.class[i] {
+            return Some(first);
+        }
+        let k = self.next(i)?;
+        let glued_hash = self.toks[i].kind == Kind::Hash && self.toks[k].sep == Sep::None;
+        if self.class[i] != Class::EpisodeWord && !glued_hash {
+            return None;
+        }
+        self.episode_num(k)
+    }
+
     /// Whether what follows token `i` ends an episode number: the end,
     /// a bracket, a dash, a separator, or a non-title word (metadata, end
     /// / special / extra / batch markers). A plain word is title text.
@@ -1380,6 +1394,15 @@ fn extra(ctx: &Ctx) -> bool {
         if ctx.marks_episode(i) {
             structure_before = true;
         }
+        // `Episode 6 Bonus Clip`: a disc's bonus footage.
+        if tok.lower == "bonus"
+            && !after_plus(ctx, i)
+            && ctx
+                .next(i)
+                .is_some_and(|n| matches!(ctx.toks[n].lower.as_str(), "clip" | "clips"))
+        {
+            return true;
+        }
         if class == Class::Extra {
             if after_plus(ctx, i) {
                 continue;
@@ -1841,11 +1864,24 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
         if ctx.class[i].is_meta() {
             metadata_seen = true;
         }
-        if ctx.class[i] != Class::Special || after_plus(ctx, i) {
+        if !matches!(ctx.class[i], Class::Special | Class::Sp) || after_plus(ctx, i) {
             continue;
         }
         let prev = ctx.prev(i);
         let next = ctx.next(i);
+        // `OVA Episode 02`, `OAD Ep 8`, `SP/OVA Episode 02`, `Special #01`,
+        // `OVA E01`: the episode mark right after the marker numbers the
+        // special. Also for a name that ends in the marker: the safe side.
+        if !real_season
+            && let Some(c) = claim
+            && let Some(n) = next.filter(|&n| ctx.toks[n].depth == tok.depth)
+            && ctx.number_after_mark(n) == Some(c.first as u32)
+        {
+            return (true, false);
+        }
+        if ctx.class[i] != Class::Special {
+            continue;
+        }
         let next_kind = next.map(|n| &ctx.toks[n].kind);
         // `(OVA)`, `[Special]`: a bracket holding only the marker.
         if tok.depth > 0
@@ -1854,7 +1890,7 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
         {
             return (true, false);
         }
-        // ` - OVA`, `- 01 - Special`, `13.5 OVA`, `05 Special`.
+        // ` - OVA`, `- 01 - Special`, `13.5 OVA`, `05 Special`, `E02 OVA`.
         let ends = next.is_none_or(|_| {
             matches!(
                 next_kind,
@@ -1864,6 +1900,7 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
         if prev.is_some_and(|p| {
             ctx.toks[p].kind == Kind::SegDash
                 || matches!(ctx.toks[p].kind, Kind::Num { .. } | Kind::Decimal { .. })
+                || matches!(ctx.class[p], Class::EpPrefix(..))
         }) && ends
         {
             return (true, false);

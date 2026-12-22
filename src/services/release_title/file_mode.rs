@@ -710,4 +710,89 @@ mod tests {
             assert_eq!(span(name), Some(ep), "{name}");
         }
     }
+
+    /// A special marker right before the episode mark numbers the special
+    /// (`OVA Episode 02`), and a bonus clip is no episode: neither is the
+    /// TV series' episode. The first three are real Nyaa titles (1224818,
+    /// 1546657, 2088594).
+    #[test]
+    fn a_special_word_beside_the_episode_word_names_no_tv_episode() {
+        use crate::services::release_title::parse;
+        use std::collections::HashSet;
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "[Mushin] Arifureta Shokugyou de Sekai Saikyou OVA Episode 02 Hot Love Springs Eternal (Web720p x264 AAC).mkv",
+                &[
+                    "Arifureta Shokugyou de Sekai Saikyou",
+                    "Arifureta: From Commonplace to World's Strongest",
+                ],
+            ),
+            (
+                "Attack on Titan OAD Episode 8 (Lost Girls Episode 3) English Dub 1080p",
+                &["Shingeki no Kyojin", "Attack on Titan"],
+            ),
+            (
+                "Toradora Episode 6 Bonus Clip (Ami's Impressions) [BD Remux]",
+                &["Toradora!"],
+            ),
+            (
+                "[Group] Show Title - OVA Episode 01 [1080p]",
+                &["Show Title"],
+            ),
+            (
+                "[Group] Show Title Special Episode 01 [1080p]",
+                &["Show Title"],
+            ),
+            (
+                "[Group] Show Title SP/OVA Episode 02 [1080p]",
+                &["Show Title"],
+            ),
+            ("[Group] Show Title OVA Ep 01 [1080p]", &["Show Title"]),
+            ("[Group] Show Title OVA E01 [1080p]", &["Show Title"]),
+            (
+                "[Group] Show Title OVAs Episode 1-2 [1080p]",
+                &["Show Title"],
+            ),
+            ("[Group] Show Title Special #01 [1080p]", &["Show Title"]),
+            ("[Group] Show Title E02 OVA [1080p]", &["Show Title"]),
+        ];
+        let mut wrong = Vec::new();
+        for (title, aliases) in cases {
+            let anchors = SeriesAnchors::new(aliases);
+            let eps = parse(title).for_series(&anchors).episodes;
+            if !eps.is_empty() {
+                wrong.push(format!("title {title:?} -> TV episodes {eps:?}"));
+            }
+            let file = parse_episode_span_for(&title.to_lowercase(), &anchors);
+            if file.is_some_and(|s| !s.special) {
+                wrong.push(format!("file {title:?} -> {file:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+        // An OVA entry's own release keeps its number.
+        let ova = SeriesAnchors::new(&["Show Title OVA"]).with_specials_as_episodes(true);
+        assert_eq!(
+            parse("[Group] Show Title OVA Episode 02 [1080p]")
+                .for_series(&ova)
+                .episodes,
+            HashSet::from([2])
+        );
+        // A tag naming a real season keeps its episode; the marker there
+        // starts the episode's own title.
+        let tagged =
+            "Shadowverse S02E86 Special Episode 4 1080p CR WEB-DL AAC2.0 H 264-VARYG (Multi-Subs)";
+        assert_eq!(
+            parse(tagged)
+                .for_series(&SeriesAnchors::new(&["Shadowverse"]))
+                .episodes,
+            HashSet::from([86])
+        );
+        assert_eq!(
+            parse("[Group] Show Title - 06 [1080p]")
+                .for_series(&SeriesAnchors::new(&["Show Title"]))
+                .episodes,
+            HashSet::from([6])
+        );
+    }
 }
