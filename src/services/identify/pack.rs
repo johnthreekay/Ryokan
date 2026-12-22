@@ -82,6 +82,9 @@
 //!   `Unclear`. A run that names the target is left alone, since its numbers
 //!   can go on into the next entry, and a pack with one name throughout is
 //!   not judged here either.
+//! - **A special goes with the episodes written like it**
+//!   (`give_specials_to_their_season`): `Show S2 [SP01]` beside `Show S2
+//!   [01]` is the second season's, whichever the pack was taken for.
 //! - **The names' reading replaces the older one**
 //!   (`auto_expand::prefer_names`), offset included. A range of numbers takes
 //!   `Mob Psycho 100 II - 13` alone, past the first season's twelve, as
@@ -98,6 +101,9 @@
 //!   their files go to.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use regex_lite::Regex;
 
 use super::graph::{EntryCard, Franchise, NameFields, TvdbPlace};
 use super::names::{clean_title, marked_title};
@@ -126,6 +132,33 @@ pub struct OwnerEntry {
     /// The one of them this file's season tag gives, when TVDB has the entry
     /// there and the number is one of its episodes.
     pub tagged: Option<i32>,
+    /// Whether the file is a special of this TV series: it goes to its
+    /// `Specials`, and its number is no episode's.
+    pub special: bool,
+}
+
+impl OwnerEntry {
+    fn of(entry: &EntryCard, tagged: Option<i32>, special: bool) -> Self {
+        let places = entry.frames.tvdb.iter();
+        Self {
+            id: entry.id,
+            title: entry.title.clone(),
+            offsets: [0, entry.frames.absolute]
+                .into_iter()
+                .chain(places.filter_map(|place| tvdb_place(entry, place.season)?.before))
+                .collect(),
+            tagged,
+            special,
+        }
+    }
+}
+
+impl FileOwner {
+    /// Whether the name gives the file, an episode, to one entry. A subtitle
+    /// can still say more of any other (`Show S2 - OVA 1 - Lost Harbor`).
+    pub fn is_sure(&self) -> bool {
+        matches!(self, Self::Entry(entry) if !entry.special)
+    }
 }
 
 /// How a name says it is not the target's.
@@ -174,7 +207,8 @@ struct File {
 /// franchise's target. `names` is the client's whole file list, a file the
 /// client skips included: what a skipped file is called still says what the
 /// names of the others mean. Only numbered episode files are judged by name,
-/// and an episode the target's numbering merely can't hold stays the target's.
+/// and a special by theirs. An episode the target's numbering merely can't
+/// hold stays the target's.
 ///
 /// `counts_on` is how many earlier episodes a file of the target may count on
 /// from, where its numbers are read either way; 0 where they are not.
@@ -285,26 +319,16 @@ pub fn files_of_other_entries(
             continue;
         };
         out[file.index] = Some(match entry.and_then(|id| franchise.entry(id)) {
-            Some(entry) => FileOwner::Entry(OwnerEntry {
-                id: entry.id,
-                title: entry.title.clone(),
-                offsets: [0, entry.frames.absolute]
-                    .into_iter()
-                    .chain(
-                        entry
-                            .frames
-                            .tvdb
-                            .iter()
-                            .filter_map(|place| tvdb_place(entry, place.season)?.before),
-                    )
-                    .collect(),
-                tagged: tagged_season(&file.title.view)
+            Some(entry) => {
+                let tagged = tagged_season(&file.title.view)
                     .filter(|season| holds(entry, *season, file.episodes.0) == Some(true))
-                    .and_then(|season| tvdb_place(entry, season)?.before),
-            }),
+                    .and_then(|season| tvdb_place(entry, season)?.before);
+                FileOwner::Entry(OwnerEntry::of(entry, tagged, false))
+            }
             None => FileOwner::Unclear,
         });
     }
+    give_specials_to_their_season(franchise, names, &files, &mut out);
     // A pack with no episode of the series has no special of it either, but
     // for one with its exact title.
     let target = franchise.target();
@@ -318,12 +342,158 @@ pub fn files_of_other_entries(
             .zip(&out)
             .all(|(special, owner)| *special != Some(false) || owner.is_some());
         for ((owner, name), special) in out.iter_mut().zip(names).zip(special) {
-            if has_none && special == Some(true) && !Written::on(name, target) {
+            if has_none && owner.is_none() && special == Some(true) && !Written::on(name, target) {
                 *owner = Some(FileOwner::Unclear);
             }
         }
     }
     out
+}
+
+/// `Show S2 [SP01]` is a special of the season whose episodes are `Show S2
+/// [01]`. Every season numbers its own from 1, so filed with the target it
+/// would pass for the target's.
+///
+/// The names have to be written alike to the letter. The parser reads them by
+/// what follows (`Show 2 [SP01]` without the `2`), which gave a second
+/// season's special to the first. A folder that holds other seasons' episodes
+/// alone speaks against the name, and then the file stays where it is.
+///
+/// Only a TV season has specials. In any other entry's files the marker is
+/// part of the name and `[SP01]` its first episode, so nothing can take one.
+/// `S00E05` counts the whole show's specials and names no season.
+fn give_specials_to_their_season(
+    franchise: &Franchise,
+    names: &[String],
+    files: &[File],
+    out: &mut [Option<FileOwner>],
+) {
+    if !franchise.target().is_tv() {
+        return;
+    }
+    let owner_of = |f: &File, out: &[Option<FileOwner>]| match &out[f.index] {
+        Some(FileOwner::Entry(entry)) => Some(Some(entry.id)),
+        Some(FileOwner::Unclear) => Some(None),
+        None => None,
+    };
+    for (index, path) in names.iter().enumerate() {
+        let Some(written) = name_of_special(path) else {
+            continue;
+        };
+        let alike: Vec<&File> = files
+            .iter()
+            .filter(|f| is_numbered_after(&written, &names[f.index], f.episodes.0))
+            .collect();
+        let mut written_so: HashMap<&Name, usize> = HashMap::new();
+        for f in &alike {
+            *written_so.entry(&f.name).or_default() += 1;
+        }
+        // `Show 2 [02]` is written like `Show [02]`, but `Show 2 [03]` is not.
+        let mut owners = alike
+            .iter()
+            .filter(|f| written_so[&f.name] > 1)
+            .map(|f| owner_of(f, out));
+        let Some(Some(owner)) = owners.next() else {
+            continue;
+        };
+        if !owners.all(|other| other == Some(owner))
+            || !episodes_beside(path, names, files).any(|f| owner_of(f, out) == Some(owner))
+        {
+            continue;
+        }
+        let season = owner
+            .and_then(|id| franchise.entry(id))
+            .filter(|entry| entry.is_tv());
+        out[index] = Some(match season {
+            Some(entry) => FileOwner::Entry(OwnerEntry::of(entry, None, true)),
+            None => FileOwner::Unclear,
+        });
+    }
+}
+
+/// What a file name puts between the show's name and a number.
+const BEFORE_A_NUMBER: &[char] = &[' ', '.', '_', '-', '[', '(', '#'];
+
+/// The marker of a special, and the number after it.
+static RE_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[^a-z])((?:ova|oad|sp|specials?)[ ._\-]*(\d{1,3})?)(?:v\d)?(?:[^a-z0-9]|$)")
+        .expect("RE_MARKER compiles")
+});
+
+fn file_name(path: &str) -> String {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    base.to_lowercase()
+}
+
+/// All that a special's file name has before the marker: `[g] show 2` of
+/// `[G] Show 2 - OVA 1` and `[G] Show 2 - 13 (OVA)`. `None` for any other file.
+fn name_of_special(path: &str) -> Option<String> {
+    let base = file_name(path);
+    let span = span_of(path);
+    let is_special = match span {
+        Some(span) => span.special && span.season != Some(0),
+        None => auto_search::is_media_filename(path) && media::has_special_marker(&base),
+    };
+    let marker = RE_MARKER.captures(&base).filter(|_| is_special)?;
+    let mut name = base[..marker.get(1)?.start()].trim_end_matches(BEFORE_A_NUMBER);
+    // The number can come first. After the bare name it can be the season's
+    // (`Show 2 OVA`), unless a season tag holds it (`Show - S02E13 (OVA)`).
+    if marker.get(2).is_none()
+        && let Some(span) = span
+    {
+        let before = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let season_tag = before
+            .strip_suffix('e')
+            .filter(|tag| span.season.is_some() && tag.ends_with(|c: char| c.is_ascii_digit()));
+        if name[before.len()..].parse() == Ok(span.first) {
+            if let Some(tag) = season_tag {
+                name = tag;
+            } else if before.trim_end().ends_with(['-', '[', '(']) {
+                name = before.trim_end_matches(BEFORE_A_NUMBER);
+            }
+        }
+    }
+    name.contains(char::is_alphabetic).then(|| name.to_string())
+}
+
+/// Whether a file's name is `name` and then the number: `Show 2 - 05`, and
+/// `Show S02E05` for `show s02`.
+fn is_numbered_after(name: &str, path: &str, number: i32) -> bool {
+    let base = file_name(path);
+    let Some(rest) = base.strip_prefix(name) else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(BEFORE_A_NUMBER);
+    let rest = ["episode", "ep", "e"]
+        .iter()
+        .find_map(|word| rest.strip_prefix(word))
+        .unwrap_or(rest)
+        .trim_start_matches(BEFORE_A_NUMBER);
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    rest[..digits].parse() == Ok(number)
+}
+
+/// The episodes in the nearest folder around a file that has any.
+fn episodes_beside<'a>(
+    path: &'a str,
+    names: &'a [String],
+    files: &'a [File],
+) -> impl Iterator<Item = &'a File> {
+    let is_in = |folder: &str, f: &File| {
+        names[f.index]
+            .strip_prefix(folder)
+            .is_some_and(|rest| folder.is_empty() || rest.starts_with(['/', '\\']))
+    };
+    let mut folder = path;
+    loop {
+        folder = folder
+            .rsplit_once(['/', '\\'])
+            .map_or("", |(outer, _)| outer);
+        if folder.is_empty() || files.iter().any(|f| is_in(folder, f)) {
+            break;
+        }
+    }
+    files.iter().filter(move |f| is_in(folder, f))
 }
 
 /// `Fate/Zero - 01` to `- 25` in a pack of the second season: twelve episodes
@@ -1367,5 +1537,123 @@ mod tests {
         // The target's own name can run on into the next entry.
         let named = pack("Fate Zero 2nd Season - {}.mkv", 25);
         assert_eq!(owners(&named, 13), [None, None, Some(3)]);
+    }
+
+    /// Every season of a disc set numbers its specials from 1.
+    #[test]
+    fn a_special_goes_to_the_season_whose_episodes_are_named_alike() {
+        let kage = [
+            (130_298, "Kage no Jitsuryokusha ni Naritakute!", "TV", 20),
+            (
+                161_964,
+                "Kage no Jitsuryokusha ni Naritakute! 2nd season",
+                "TV",
+                12,
+            ),
+        ];
+        let named = |season: &str, folder: &str, number: &str| {
+            let show = "[Nekomoe kissaten&VCB-Studio] Kage no Jitsuryokusha ni Naritakute!";
+            format!(
+                "{show}{season} [Ma10p_1080p]/{folder}{show}{season} [{number}][Ma10p_1080p][x265_flac].mkv"
+            )
+        };
+        let files = [
+            run(&named("", "", "{}"), 1..=20),
+            run(&named("", "SPs/", "SP{}"), 1..=1),
+            run(&named(" S2", "", "{}"), 1..=12),
+            run(&named(" S2", "SPs/", "SP{}"), 1..=1),
+        ];
+        let (first, second) = (Some(130_298), Some(161_964));
+        assert_eq!(
+            owners(&franchise(130_298, &kage), &files),
+            [None, None, second, second]
+        );
+        assert_eq!(
+            owners(&franchise(161_964, &kage), &files),
+            [first, first, None, None]
+        );
+
+        // The parser leaves out a number with no episode after it, so to it
+        // `Chihayafuru 2 - OVA` is no season's and `[SP01]` the first's.
+        let chihaya = [
+            (10_800, "Chihayafuru", "TV", 25),
+            (14_397, "Chihayafuru 2", "TV", 25),
+            (101_215, "Chihayafuru 3", "TV", 24),
+        ];
+        for special in ["- OVA", "- OVA {}", "[SP{}]", "SP{}", "OVA", "- 26 (OVA)"] {
+            let files = [
+                run("[Group] Chihayafuru - {} [BD 540p x264 AAC].mkv", 1..=25),
+                run("[Group] Chihayafuru 2 - {} [BD 540p x264 AAC].mkv", 1..=25),
+                run("[Group] Chihayafuru 3 - {} [BD 540p x264 AAC].mkv", 1..=24),
+                run(
+                    &format!("[Group] Chihayafuru 2 {special} [BD 540p x264 AAC].mkv"),
+                    1..=1,
+                ),
+            ];
+            for (target, owner) in [
+                (10_800, Some(14_397)),
+                (14_397, None),
+                (101_215, Some(14_397)),
+            ] {
+                assert_eq!(
+                    owners(&franchise(target, &chihaya), &files)[3],
+                    owner,
+                    "{special} for {target}"
+                );
+            }
+        }
+    }
+
+    /// Numbered on from its season's episodes, under the season's tag.
+    #[test]
+    fn a_special_under_a_season_tag_goes_to_that_season() {
+        let entries = [(1, "Show", "TV", 12), (2, "Show 2nd Season", "TV", 12)];
+        let files = [
+            run("[Group] Show - S01E{} [1080p].mkv", 1..=12),
+            run("[Group] Show - S02E{} [1080p].mkv", 1..=12),
+            run("[Group] Show - S01E{} (OVA) [1080p].mkv", 13..=13),
+            run("[Group] Show - S02E{} (OVA) [1080p].mkv", 13..=13),
+        ];
+        assert_eq!(
+            owners(&franchise(1, &entries), &files),
+            [None, Some(2), None, Some(2)]
+        );
+        assert_eq!(
+            owners(&franchise(2, &entries), &files),
+            [Some(1), None, Some(1), None]
+        );
+    }
+
+    /// Where a special's name says no season, or its folder says another, it
+    /// stays with the target.
+    #[test]
+    fn a_special_of_no_known_season_stays_with_the_target() {
+        let entries = [(1, "Show", "TV", 12), (2, "Show 2nd Season", "TV", 12)];
+        let owner = |special: &str, entries: &[(i64, &str, &str, i32)], target| {
+            let files = [
+                run("Season 1/Show - {}.mkv", 1..=12),
+                run("Season 2/Show S2 - {}.mkv", 1..=12),
+                vec![special.to_string()],
+            ];
+            owners(&franchise(target, entries), &files)[2]
+        };
+        assert_eq!(owner("Specials/Show - OVA.mkv", &entries, 2), Some(1));
+        assert_eq!(owner("Season 2/Show - OVA.mkv", &entries, 2), None);
+        // The whole show's specials, as TVDB counts them.
+        assert_eq!(owner("Specials/Show - S00E01.mkv", &entries, 2), None);
+        // Written like neither season.
+        assert_eq!(owner("Show Extra - OVA 1.mkv", &entries, 2), None);
+        assert_eq!(owner("OVA 1.mkv", &entries, 2), None);
+
+        // A web series has no specials, so nothing can take one of its.
+        let web = [(1, "Show", "TV", 12), (2, "Show 2nd Season", "ONA", 12)];
+        assert_eq!(owner("Show S2 - SP1.mkv", &web, 1), Some(0));
+        // To an OVA the marker is its own name.
+        let ova = [
+            (1, "Show", "TV", 12),
+            (2, "Show 2nd Season", "TV", 12),
+            (3, "Show OVA", "OVA", 2),
+        ];
+        assert_eq!(owner("Show - OVA 1.mkv", &ova, 3), None);
     }
 }

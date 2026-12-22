@@ -121,8 +121,11 @@ const PACKS: &[Pack] = &[
     (
         "[Trix] Steins;Gate (Complete Series)",
         21127,
-        &[(0, 4), (9253, 24)],
+        &[(0, 4), (9253, 25)],
     ),
+    // `Chihayafuru 2 - OVA` with the second season's.
+    ("[FAV] Chihayafuru 1-3", 10800, &[(14397, 26), (101215, 24)]),
+    ("[FAV] Chihayafuru 1-3", 14397, &[(10800, 25), (101215, 24)]),
     (
         "[Trix] Fruits Basket (2019-2022)",
         120,

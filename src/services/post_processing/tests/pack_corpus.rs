@@ -222,9 +222,20 @@ async fn import_ticked(
     ticked: impl Fn(&str) -> bool,
 ) -> (BTreeMap<i64, Vec<String>>, BTreeMap<i32, String>) {
     let pack = grabbed(hash, target, library, starts).await;
+    confirm_and_import(&pack, target, ticked).await
+}
+
+async fn confirm_and_import(
+    pack: &GrabbedPack,
+    target: i64,
+    ticked: impl Fn(&str) -> bool,
+) -> (BTreeMap<i64, Vec<String>>, BTreeMap<i32, String>) {
     let GrabbedPack {
-        fx, title, files, ..
-    } = &pack;
+        fx,
+        title,
+        files,
+        hash,
+    } = pack;
     // The commit writes the grab's row.
     sqlx::query("DELETE FROM grabbed_torrents")
         .execute(&fx.db)
@@ -270,7 +281,7 @@ async fn import_ticked(
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let landed = import_downloaded(&pack, ticked).await;
+    let landed = import_downloaded(pack, ticked).await;
     (landed, targets_episodes(fx).await)
 }
 
@@ -317,13 +328,17 @@ async fn import_downloaded(
 
 /// Each library file is a copy that holds its old name. Specials are left out.
 async fn landed_by_series(fx: &ImportFixture) -> BTreeMap<i64, Vec<String>> {
+    landed_in(fx, "Season 01").await
+}
+
+async fn landed_in(fx: &ImportFixture, subfolder: &str) -> BTreeMap<i64, Vec<String>> {
     let rows: Vec<(i64, String)> = sqlx::query_as("SELECT anilist_id, folder_name FROM series")
         .fetch_all(&fx.db)
         .await
         .unwrap();
     let mut out = BTreeMap::new();
     for (id, folder) in rows {
-        let season = fx.media_root.path().join(folder).join("Season 01");
+        let season = fx.media_root.path().join(folder).join(subfolder);
         let mut paths: Vec<_> = std::fs::read_dir(season)
             .into_iter()
             .flatten()
@@ -578,4 +593,64 @@ async fn a_film_of_a_numbered_pack_misses_none_of_the_others() {
             .await
             .unwrap();
     assert_eq!(warnings, Vec::<String>::new());
+}
+
+/// `[Nekomoe kissaten&VCB-Studio] Kage no Jitsuryokusha ni Naritakute!`, both
+/// seasons, each with an OVA numbered from 1.
+fn eminence_in_shadow() -> (String, Vec<String>) {
+    let title = "[喵萌奶茶屋&VCB-Studio] 想要成为影之实力者！ / Kage no Jitsuryokusha ni Naritakute! / 陰の実力者になりたくて! 10-bit 1080p HEVC BDRip [S1-S2 Reseed Fin]";
+    let mut files = Vec::new();
+    for (season, episodes) in [("", 20), (" S2", 12)] {
+        let show =
+            format!("[Nekomoe kissaten&VCB-Studio] Kage no Jitsuryokusha ni Naritakute!{season}");
+        let folder = format!("[VCB-Studio] Kagejitsu/{show} [Ma10p_1080p]");
+        let file = |number: &str| format!("{show} [{number}][Ma10p_1080p][x265_flac].mkv");
+        files.extend((1..=episodes).map(|n| format!("{folder}/{}", file(&format!("{n:02}")))));
+        files.push(format!("{folder}/SPs/{}", file("SP01")));
+    }
+    (title.to_string(), files)
+}
+
+/// The pack's title fits both seasons, and the Search page takes the first.
+/// The second season's OVA is the second season's all the same.
+#[tokio::test]
+async fn a_seasons_ova_lands_in_that_seasons_specials() {
+    const FIRST: i64 = 130298;
+    const SECOND: i64 = 161964;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let ova = |season: &str| {
+        vec![format!(
+            "[Nekomoe kissaten&VCB-Studio] Kage no Jitsuryokusha ni Naritakute!{season} [SP01][Ma10p_1080p][x265_flac].mkv"
+        )]
+    };
+
+    let firsts: Vec<i32> = (1..=20).collect();
+    let seconds: Vec<i32> = (1..=12).collect();
+    let release = eminence_in_shadow();
+    let pack = grabbed_as("onlytheova", FIRST, &[SECOND], release, &firsts).await;
+    let (landed, _) = confirm_and_import(&pack, FIRST, |name| name.contains("S2 [SP01]")).await;
+    assert!(landed.values().all(Vec::is_empty), "{landed:?}");
+    let specials = landed_in(&pack.fx, "Specials").await;
+    assert_eq!(specials[&SECOND], ova(" S2"));
+    assert_eq!(specials[&FIRST], Vec::<String>::new());
+    let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags")
+        .fetch_one(&pack.fx.db)
+        .await
+        .unwrap();
+    assert_eq!(tags, 0, "an OVA is no episode");
+
+    for (hash, target, other, episodes) in [
+        ("wholefirst", FIRST, SECOND, &firsts),
+        ("wholesecond", SECOND, FIRST, &seconds),
+    ] {
+        let release = eminence_in_shadow();
+        let pack = grabbed_as(hash, target, &[other], release, episodes).await;
+        let landed = import_downloaded(&pack, |_| true).await;
+        assert_eq!((landed[&FIRST].len(), landed[&SECOND].len()), (20, 12));
+        let specials = landed_in(&pack.fx, "Specials").await;
+        assert_eq!(specials[&FIRST], ova(""), "{hash}");
+        assert_eq!(specials[&SECOND], ova(" S2"), "{hash}");
+        let state = state_and_reason(&pack.fx.db, pack.fx.grab_id).await.0;
+        assert_eq!(state, "imported", "{hash}");
+    }
 }

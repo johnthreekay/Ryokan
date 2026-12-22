@@ -220,6 +220,7 @@ async fn siblings_by_name(
         std::collections::BTreeMap::new();
     for (index, owner) in owners.iter().enumerate() {
         if let Some(FileOwner::Entry(entry)) = owner
+            && !entry.special
             && filenames.get(index).is_some_and(|name| !name.is_empty())
         {
             by_entry.entry(entry.id).or_default().push((index, entry));
@@ -246,6 +247,42 @@ async fn siblings_by_name(
     out
 }
 
+/// An entry of the parent's franchise as a sibling with no files yet.
+async fn sibling_card(
+    db: &SqlitePool,
+    parent: &AnimeDetail,
+    id: i64,
+) -> Option<auto_search::SiblingMatch> {
+    let related = parent.relations.iter().find(|rel| {
+        rel.id == id
+            && rel.media_type.eq_ignore_ascii_case("ANIME")
+            && auto_search::is_pack_candidate_relation(&rel.relation_type)
+    });
+    if let Some(rel) = related {
+        return Some(auto_search::SiblingMatch::of(rel));
+    }
+    // Further along the franchise than the relations reach: only a
+    // series the library has.
+    let row = series::get_by_anilist_id(db, id).await.ok().flatten()?;
+    Some(auto_search::SiblingMatch {
+        anilist_id: row.anilist_id,
+        mal_id: row.mal_id,
+        title_romaji: row.title_romaji,
+        title_english: row.title_english,
+        title_native: row.title_native,
+        cover_url: row.cover_url,
+        format: row.format,
+        status: row.status,
+        episodes: row.episodes,
+        season_year: row.season_year,
+        matched_subtitle: String::new(),
+        file_indices: Vec::new(),
+        specials: Vec::new(),
+        episode_offset: 0,
+        by_number: false,
+    })
+}
+
 async fn sibling_named(
     db: &SqlitePool,
     parent: &AnimeDetail,
@@ -254,39 +291,7 @@ async fn sibling_named(
     entry: &OwnerEntry,
     tagged: &[i32],
 ) -> Option<auto_search::SiblingMatch> {
-    let related = parent.relations.iter().find(|rel| {
-        rel.id == named.id
-            && rel.media_type.eq_ignore_ascii_case("ANIME")
-            && auto_search::is_pack_candidate_relation(&rel.relation_type)
-    });
-    let mut sibling = match related {
-        Some(rel) => auto_search::SiblingMatch::of(rel),
-        // Further along the franchise than the relations reach: only a
-        // series the library has.
-        None => {
-            let row = series::get_by_anilist_id(db, named.id)
-                .await
-                .ok()
-                .flatten()?;
-            auto_search::SiblingMatch {
-                anilist_id: row.anilist_id,
-                mal_id: row.mal_id,
-                title_romaji: row.title_romaji,
-                title_english: row.title_english,
-                title_native: row.title_native,
-                cover_url: row.cover_url,
-                format: row.format,
-                status: row.status,
-                episodes: row.episodes,
-                season_year: row.season_year,
-                matched_subtitle: String::new(),
-                file_indices: Vec::new(),
-                specials: Vec::new(),
-                episode_offset: 0,
-                by_number: false,
-            }
-        }
-    };
+    let mut sibling = sibling_card(db, parent, named.id).await?;
     let anchors = sibling_anchors(&sibling);
     let spans: Vec<media::EpisodeSpan> = named
         .files
@@ -352,6 +357,50 @@ fn prefer_names(
         }
     }
     siblings.retain(|s| !s.file_indices.is_empty() || !s.specials.is_empty());
+}
+
+/// Give each season the specials that are named as its episodes are, unless a
+/// subtitle gave one to an entry of its own. Their numbers are in no run of
+/// episodes, so they say nothing of the offset. Ticked alone, a special brings
+/// its season along as an episode would.
+async fn add_specials_by_name(
+    db: &SqlitePool,
+    parent: &AnimeDetail,
+    filenames: &[String],
+    owners: &[Option<FileOwner>],
+    siblings: &mut Vec<auto_search::SiblingMatch>,
+) {
+    for (index, owner) in owners.iter().enumerate() {
+        let Some(FileOwner::Entry(entry)) = owner else {
+            continue;
+        };
+        if !entry.special
+            || filenames.get(index).is_none_or(String::is_empty)
+            || siblings.iter().any(|s| s.file_indices.contains(&index))
+        {
+            continue;
+        }
+        // The import would read it as an episode of any other entry.
+        let is_season = |s: &auto_search::SiblingMatch| media::is_tv_format(&s.format);
+        match siblings.iter_mut().find(|s| s.anilist_id == entry.id) {
+            Some(known) if is_season(known) => {
+                known.file_indices.push(index);
+                known.file_indices.sort_unstable();
+            }
+            Some(_) => {}
+            None => {
+                let card = sibling_card(db, parent, entry.id).await;
+                siblings.extend(
+                    card.filter(is_season)
+                        .map(|card| auto_search::SiblingMatch {
+                            matched_subtitle: entry.title.clone(),
+                            file_indices: vec![index],
+                            ..card
+                        }),
+                );
+            }
+        }
+    }
 }
 
 fn sibling_anchors(sibling: &auto_search::SiblingMatch) -> SeriesAnchors {
@@ -674,8 +723,8 @@ async fn siblings_of(
         // says its number does not run on from the parent's.
         let contradicted = siblings.iter().any(|s| {
             s.file_indices.iter().any(|i| match owners.get(*i) {
-                Some(Some(FileOwner::Entry(e))) => e.id != s.anilist_id,
-                Some(Some(FileOwner::Unclear)) => s.by_number,
+                Some(Some(FileOwner::Entry(e))) if !e.special => e.id != s.anilist_id,
+                Some(Some(_)) => s.by_number,
                 _ => false,
             })
         });
@@ -691,7 +740,7 @@ async fn siblings_of(
                 .enumerate()
                 .map(|(i, (name, owner))| match owner {
                     None => name.clone(),
-                    Some(FileOwner::Unclear) if by_subtitle.contains(&i) => name.clone(),
+                    Some(owner) if !owner.is_sure() && by_subtitle.contains(&i) => name.clone(),
                     Some(_) => String::new(),
                 })
                 .collect();
@@ -699,6 +748,7 @@ async fn siblings_of(
         }
         let named = siblings_by_name(db, parent, filenames, owners).await;
         prefer_names(&mut siblings, named, owners);
+        add_specials_by_name(db, parent, filenames, owners, &mut siblings).await;
     }
     PackSiblings {
         siblings,
@@ -2507,6 +2557,85 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(grabbed, [1]);
+    }
+
+    /// Season 2's special ticked alone in a pack grabbed for season 1, whose
+    /// other names say whose it is. It is season 2's, no episode of either.
+    #[tokio::test]
+    async fn a_special_ticked_alone_goes_to_the_season_it_is_named_as() {
+        // The added series are refreshed in the background.
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 9102, "Show Title").await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12")
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut detail = empty_anime_detail(9102, "Show Title", Some(12));
+        let mut second = related_entry(9103, "Show Title Season 2", Some(12));
+        second.relation_type = "SEQUEL".to_string();
+        let mut own_entry = related_entry(9104, "Show Title Season 2: Lost Harbor", Some(1));
+        own_entry.format = "OVA".to_string();
+        detail.relations = vec![second, own_entry];
+        let mut pack: Vec<String> = (1..=12)
+            .map(|n| format!("[Group] Show Title [{n:02}].mkv"))
+            .chain((1..=12).map(|n| format!("[Group] Show Title S2 [{n:02}].mkv")))
+            .collect();
+        pack.push("[Group] Show Title S2 [SP01].mkv".to_string());
+        pack.push("[Group] Show Title S2 - OVA 1 - Lost Harbor.mkv".to_string());
+
+        for (hash, special, owner) in [("sp", 24, 9103), ("ova", 25, 9104)] {
+            let title = "[Group] Show Title [S1-S2 Fin]";
+            let grab_id = grabbed_torrents::record_grab(&db, hash, title, first, &[], true)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut ticked = vec![String::new(); pack.len()];
+            ticked[special].clone_from(&pack[special]);
+
+            let added = expand_from_picked_files(
+                &db,
+                &ticked,
+                &pack,
+                &detail,
+                first,
+                &[],
+                grab_id,
+                title,
+                &unknown_ctx(),
+                Numbering::default(),
+            )
+            .await;
+
+            assert_eq!(added, 1, "{hash}");
+            let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+                .await
+                .unwrap();
+            let [route] = routes.as_slice() else {
+                panic!("{hash}: {routes:?}");
+            };
+            let row = series::get_by_anilist_id(&db, owner)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(route.series_id, row.id, "{hash}");
+            assert_eq!(route.file_indices, [special], "{hash}");
+        }
+        // The OVA is an entry of its own with one episode. The special is none.
+        let tagged: Vec<(i64, i32)> = sqlx::query_as(
+            "SELECT s.anilist_id, t.episode_number FROM episode_quality_tags t \
+             JOIN series s ON s.id = t.series_id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(tagged, [(9104, 1)]);
     }
 
     /// A parent file past `parent_episode_numbers` (the BD's E13 of
