@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
+use crate::services::media::is_apple_double;
+
 /// `Anime/<Show>/<Season>/<file>` is depth 3; 8 allows extra grouping
 /// levels without letting a mounted `/` walk the whole disk.
 pub const DEFAULT_MAX_DEPTH: usize = 8;
@@ -128,13 +130,6 @@ pub fn is_library_file(name: &str) -> bool {
 
 fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
-}
-
-/// The Finder metadata macOS writes beside each file on a share or an exFAT
-/// disk: `._Show - 01.mkv`, a few KB under the video's name and extension.
-/// Not what "include hidden files" asks for.
-fn is_apple_double(name: &std::ffi::OsStr) -> bool {
-    name.as_encoded_bytes().starts_with(b"._")
 }
 
 fn is_junk_dir(name: &std::ffi::OsStr) -> bool {

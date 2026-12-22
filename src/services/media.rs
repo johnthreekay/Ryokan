@@ -364,12 +364,16 @@ struct Found {
 
 impl Found {
     /// The video `name` of the folder `at`. `stat` runs at most once.
+    /// Finder metadata ([`is_apple_double`]) is no video.
     fn video(
         &mut self,
         name: &std::ffi::OsStr,
         at: &ScanDir,
         stat: impl Fn() -> Option<std::fs::Metadata>,
     ) {
+        if is_apple_double(name) {
+            return;
+        }
         match parse_episode_file(name, at, &stat) {
             Some(ep) if is_library_file(Path::new(name)) => self.files.push(ep),
             Some(ep) => self.others.push(ep),
@@ -510,6 +514,12 @@ fn scan_dir_recursive(
             }
         }
     }
+}
+
+/// The Finder metadata macOS writes beside each file on a share or an exFAT
+/// disk: `._Show - 01.mkv`, a few KB under the video's name and extension.
+pub(crate) fn is_apple_double(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
 }
 
 /// A file the scan counts as an episode: a video, or a `.strm` stub
@@ -993,6 +1003,31 @@ mod scan_tests {
         put(&show.join("Extras\\Show - 20.mkv"), 10);
         put(&show.join("Season 02").join("x\\Show - 21.mkv"), 2121);
         (tmp, root.to_str().unwrap().to_string())
+    }
+
+    /// A Mac writes `._<name>` beside each file it copies to a share, and
+    /// deleting the video from another machine leaves it behind.
+    #[tokio::test]
+    async fn finder_metadata_is_no_file_of_the_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let show = tmp.path().join("Show");
+        put(&show.join("Season 01/Show - S01E01.mkv"), 1000);
+        for name in [
+            "._Show - 03.mkv",
+            "Season 01/._Show - S01E01.mkv",
+            "Season 01/._Show - S01E02.mkv",
+            "Specials/._Show - S00E01.mkv",
+            "._Show - Movie.mkv",
+        ] {
+            put(&show.join(name), 4096);
+        }
+        let scan = scan_series_videos(tmp.path().to_str().unwrap(), "Show").await;
+        let names = |files: &[EpisodeFile]| -> Vec<String> {
+            files.iter().map(|f| f.filename.clone()).collect()
+        };
+        assert_eq!(names(&scan.episodes), ["Season 01/Show - S01E01.mkv"]);
+        assert_eq!(names(&scan.specials), Vec::<String>::new());
+        assert_eq!(names(&scan.others), Vec::<String>::new());
     }
 
     #[tokio::test]
