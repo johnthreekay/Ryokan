@@ -1203,32 +1203,97 @@ async fn a_picked_special_that_cant_be_read_is_not_deleted_with_the_pack() {
     assert_eq!(mode.as_deref(), Some("partial"));
 }
 
-/// With the picked special landed, a creditless opening is an extra again:
-/// the pack is imported whole and leaves the client.
+/// The picked special landed, and one more file has no number. It may be
+/// another special, so the client keeps the pack unless the file's name or
+/// folder calls it an extra.
 #[tokio::test]
-async fn an_extra_beside_the_picked_special_does_not_keep_the_pack() {
+async fn another_file_that_cant_be_read_keeps_the_pack_unless_it_is_an_extra() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _mappings = ippo_is_a_first_season().await;
-    let mut files = numbered_through();
-    files[75] = "[Group] Hajime no Ippo - The Fighting! - NCOP [1080p].mkv".to_string();
-    let files = names(&files);
-    let release = "[Group] Hajime no Ippo - The Fighting! + Champion Road [1080p]";
-    let fx = special_grab(
-        "ippowhole",
-        release,
-        (264, CHAMPION_ROAD),
-        "PREQUEL",
-        &files,
+    for (hash, beside, is_kept) in [
+        (
+            "ipposecond",
+            "[Group] Hajime no Ippo - Kimura vs Mashiba [1080p].mkv",
+            true,
+        ),
+        (
+            "ippolabel",
+            "[Group] Hajime no Ippo - The Fighting! - NCOP [1080p].mkv",
+            false,
+        ),
+        (
+            "ippofolder",
+            "Extras/[Group] Hajime no Ippo - Staff Talk [1080p].mkv",
+            false,
+        ),
+    ] {
+        let mut files = numbered_through();
+        files[75] = beside.to_string();
+        let files = names(&files);
+        let release = "[Group] Hajime no Ippo - The Fighting! + Champion Road [1080p]";
+        let fx = special_grab(hash, release, (264, CHAMPION_ROAD), "PREQUEL", &files).await;
+        removes_what_it_imports(&fx).await;
+
+        let deleted = import(&fx, hash, &files).await;
+
+        assert_eq!(videos_in(&fx, IPPO_DIR).len(), 75, "{hash}");
+        let own = CHAMPION_ROAD.1.replace(':', "");
+        assert_eq!(videos_in(&fx, &own), [files[76]], "{hash}");
+        assert!(fx.source_dir.join(beside).is_file(), "{hash}");
+        let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+        let expected = if is_kept { "partial" } else { "move" };
+        assert_eq!(mode.as_deref(), Some(expected), "{hash}");
+        assert_eq!(deleted.is_empty(), is_kept, "{hash}: {deleted:?}");
+    }
+}
+
+/// Picked for the second season, the pack fills only the first: the
+/// season's own file has no number. It is no extra then, and the download
+/// that holds it stays, also for a series with numbered episodes.
+#[tokio::test]
+async fn a_pack_that_fills_only_the_series_it_brings_along_is_kept() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const SEQUEL: (&str, &str) = (
+        "Hajime no Ippo: New Challenger",
+        "Hajime no Ippo: New Challenger",
+    );
+    let files = [
+        "[Group] Hajime no Ippo - The Fighting! - 01 [1080p].mkv",
+        "[Group] Hajime no Ippo - The Fighting! - 02 [1080p].mkv",
+        "[Group] Hajime no Ippo - New Challenger [1080p].mkv",
+    ];
+    let release = "[Group] Hajime no Ippo - The Fighting! + New Challenger [1080p]";
+    let fx = seed_import_fixture("ipposequel", release, &[1], true, &files).await;
+    let first = relation(263, IPPO.0, IPPO.1, "TV", "PREQUEL");
+    become_entry(&fx, fx.series_id, 5258, SEQUEL, "TV", 26, 2009, vec![first]).await;
+    let first = crate::test_support::seed_series(&fx.db, 263, IPPO.1).await;
+    sqlx::query("UPDATE series SET folder_name = ?, format = 'TV', episodes = 75 WHERE id = ?")
+        .bind(IPPO_DIR)
+        .bind(first)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    grabbed_torrents::record_grab_series_routes(
+        &fx.db,
+        &[grabbed_torrents::GrabSeriesRoute {
+            grab_id: fx.grab_id,
+            series_id: first,
+            file_indices: vec![0, 1],
+            episode_numbers: vec![1, 2],
+            matched_subtitle: String::new(),
+            episode_offset: 0,
+        }],
     )
-    .await;
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
     removes_what_it_imports(&fx).await;
 
-    let deleted = import(&fx, "ippowhole", &files).await;
+    let deleted = import(&fx, "ipposequel", &files).await;
 
-    assert_eq!(videos_in(&fx, IPPO_DIR).len(), 75);
-    let own = CHAMPION_ROAD.1.replace(':', "");
-    assert_eq!(videos_in(&fx, &own), [files[76]]);
+    assert_eq!(videos_in(&fx, IPPO_DIR).len(), 2);
+    assert!(fx.source_dir.join(files[2]).is_file());
     let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
-    assert_eq!(mode.as_deref(), Some("move"));
-    assert_eq!(deleted, ["ippowhole"]);
+    assert_eq!(mode.as_deref(), Some("partial"));
+    assert_eq!(deleted, Vec::<String>::new());
 }

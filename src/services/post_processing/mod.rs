@@ -2875,14 +2875,14 @@ async fn import_torrent(
     // An automatic grab replaces a file on disk only as an upgrade. The
     // episodes it is refused are in `failed_episodes` too.
     let automatic = grabbed_torrents::is_automatic(&state.db, grab.id).await;
+    let for_one_entry = series::get_by_id(&state.db, grab.series_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|row| single_entry::has_one_slot(&row));
     // Picked for a film or special, a pack was not picked for the series it
     // brings along.
-    let picked_for_one_entry = !routes_by_file.is_empty()
-        && series::get_by_id(&state.db, grab.series_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|row| single_entry::has_one_slot(&row));
+    let picked_for_one_entry = for_one_entry && !routes_by_file.is_empty();
     let mut not_upgrades: Vec<i32> = Vec::new();
     // The ones whose file `playable` refused, in `failed_episodes` too.
     let mut unusable: Vec<i32> = Vec::new();
@@ -3205,10 +3205,15 @@ async fn import_torrent(
                         != crate::services::grab_commit::ListNumbering::TitlesOwn;
             let Some(span) = parsed.or(fallback) else {
                 // An extra: not the import's to place, so not left behind
-                // (but see `own_unread` after the loop).
-                settled.insert(*file_idx);
-                if target_series_id == grab.series_id {
-                    own_unread.push(*file_idx);
+                // (but see `own_unread` after the loop). Beside a film or
+                // special something has to call it one: the next film's
+                // file has no number either.
+                let a_stranger = files_from_walk && !claims_by_name(*file_idx, None);
+                if !for_one_entry || a_stranger || film::is_an_extra(file, &series_anchors) {
+                    settled.insert(*file_idx);
+                    if target_series_id == grab.series_id {
+                        own_unread.push(*file_idx);
+                    }
                 }
                 if first_said(*file_idx) {
                     logger::warn(

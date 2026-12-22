@@ -29,7 +29,7 @@ pub(super) struct ScriptedClient {
     /// Each delete it was asked for, and whether the files go too.
     deletes: Mutex<Vec<(String, bool)>>,
     lists: Mutex<u32>,
-    protocol: &'static str,
+    pub(super) protocol: &'static str,
     db: Option<sqlx::SqlitePool>,
     /// Run after the first `list_scoped` has its answer.
     after_first_list: Option<String>,

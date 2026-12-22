@@ -518,3 +518,50 @@ async fn a_numbered_file_is_still_the_one_episode() {
         assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     }
 }
+
+/// With no details cached the entry's file is told by its number alone, and
+/// nothing calls the video beside it an extra: a torrent keeps it. In a usenet folder every
+/// job shares it is another job's, which this one does not wait for.
+#[tokio::test]
+async fn a_video_beside_the_one_numbered_episode_is_kept_unless_it_is_another_jobs() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["Show Title - 01.mkv", "Staff Talk.mkv"];
+    for (hash, protocol) in [
+        ("numberedmove", "torrent"),
+        ("SABnzbd_nzo_numbered", "usenet"),
+    ] {
+        let names = ["Show Title", "", ""];
+        let fx = film_grab(hash, "Show Title [BD]", names, false, &files, files[0]).await;
+        sqlx::query("DELETE FROM series_metadata_cache")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        // A usenet folder is walked, so the sizes are the files' own.
+        std::fs::write(fx.source_dir.join(files[1]), "talk").unwrap();
+        sqlx::query("UPDATE config SET post_processing_mode = 'move' WHERE id = 1")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let mut client = ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]);
+        if protocol == "usenet" {
+            client.protocol = "usenet";
+        } else {
+            client = client.with_sized_files(hash, &files.map(|name| (name, 100)));
+        }
+        let client = Arc::new(client);
+        install_pool(
+            &fx.state,
+            vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+        )
+        .await;
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(library_bodies(&fx), [FILM], "{protocol}");
+        assert!(fx.source_dir.join(files[1]).exists(), "{protocol}");
+        let removed = protocol == "usenet";
+        let expected = if removed { "move" } else { "partial" };
+        assert_eq!(import_mode(&fx).await, expected, "{protocol}");
+        assert_eq!(!client.deleted().is_empty(), removed, "{protocol}");
+    }
+}

@@ -60,7 +60,7 @@ fn numbered_as_the_film(base: &str, span: media::EpisodeSpan, names: &[String]) 
 }
 
 /// Whether a folder or a label (`NCOP`, `Trailer`) calls the file an extra.
-fn is_an_extra(file: &DownloadFile, anchors: &SeriesAnchors) -> bool {
+pub(super) fn is_an_extra(file: &DownloadFile, anchors: &SeriesAnchors) -> bool {
     media::path_names_extras(&file.name) || super::name_is_an_extra(&file.name, anchors)
 }
 
