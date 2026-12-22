@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 
 use regex_lite::Regex;
 
+use super::matching::{is_quoted, name_mark, normalize_title, title_marks};
 use crate::services::post_processing::SPECIALS_FOLDER;
 use crate::services::{library_link, media};
 
@@ -89,10 +90,10 @@ static RE_FOLDER_SEASON: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:season|series|s)\s*(\d{1,3})$").expect("RE_FOLDER_SEASON compiles")
 });
 
-/// A four-digit year in the 1900s/2000s with a non-digit on both sides
-/// (so `1080p` and `S2024E01`-style runs don't match).
+/// A four-digit year in the 1900s/2000s standing by itself, so none of
+/// `1080p`, `1920x1080`, `S2024E01` or a CRC's `D8F2048F` is one.
 static RE_YEAR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:^|[^0-9])((?:19|20)\d{2})(?:[^0-9]|$)").expect("RE_YEAR compiles")
+    Regex::new(r"(?:^|[^0-9A-Za-z])((?:19|20)\d{2})(?:[^0-9A-Za-z×]|$)").expect("RE_YEAR compiles")
 });
 
 /// Parsed "titles" that are really episode markers (`Episode 07.mkv`
@@ -309,7 +310,7 @@ fn title_from_folder(name: &str) -> Option<String> {
     if let Some(t) = library_link::extract_anime_title(&cleaned)
         && looks_like_title(&t)
     {
-        return Some(t);
+        return Some(with_closing_marks(&cleaned, &t));
     }
     looks_like_title(&cleaned).then_some(cleaned)
 }
@@ -331,6 +332,151 @@ fn parent_title(rel_path: &Path) -> Option<(String, String)> {
         cur = dir.parent();
     }
     None
+}
+
+/// The folder above a file that names the show `title`, climbing past
+/// season-style folders, with the title as the folder has it.
+pub fn series_folder<'a>(rel_path: &'a Path, title: &str) -> Option<(&'a Path, String)> {
+    let mut cur = rel_path.parent();
+    while let Some(dir) = cur {
+        let name = dir.file_name().and_then(|n| n.to_str())?;
+        if !is_season_folder(name) {
+            let (folder, _) = split_season_marker(&title_from_folder(name)?);
+            return (normalize_title(&folder) == normalize_title(title)).then_some((dir, folder));
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// The folder one library keeps the show `title` in: its series folder, or
+/// the scanned folder itself when that holds the `Season N` folders. `None`
+/// for a file loose among others.
+pub fn library_folder<'a>(rel_path: &'a Path, title: &str) -> Option<&'a Path> {
+    if let Some((dir, _)) = series_folder(rel_path, title) {
+        return Some(dir);
+    }
+    let mut dirs = rel_path.ancestors().skip(1).peekable();
+    let in_season_folder = dirs.peek().is_some_and(|d| !d.as_os_str().is_empty());
+    let above = dirs.find(|d| {
+        d.file_name()
+            .and_then(|n| n.to_str())
+            .is_none_or(|n| !is_season_folder(n))
+    })?;
+    (in_season_folder && above.as_os_str().is_empty()).then_some(above)
+}
+
+/// The absolute number Sonarr's anime format puts after the episode tag
+/// (`Show - S02E14 - 034 - Title.mkv`).
+pub fn absolute_after_tag(file_name: &str) -> Option<i32> {
+    RE_ABSOLUTE_AFTER_TAG
+        .captures(file_name)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse().ok())
+}
+
+static RE_ABSOLUTE_AFTER_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bS\d{1,2}E\d{1,4}\s+-\s+(\d{3,4})(?:\s+-\s|\s*[\[(.]|$)")
+        .expect("RE_ABSOLUTE_AFTER_TAG compiles")
+});
+
+/// True when the file name itself carries an `S02E05` tag.
+pub fn has_episode_tag(file_name: &str) -> bool {
+    RE_EPISODE_TAG.is_match(file_name)
+}
+
+static RE_EPISODE_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[^a-z0-9])S\d{1,2}[\s._-]?E\d").expect("RE_EPISODE_TAG compiles")
+});
+
+/// `title`, or the series folder's spelling of it when the folder has
+/// punctuation the file leaves out (`New Game!!/New Game - 01.mkv`).
+///
+/// `Show!!/Show! - 01.mkv` may hold another season, so there the file's own
+/// spelling stands.
+pub fn spelled_as_folder(rel_path: &Path, title: &str) -> String {
+    let marks = title_marks(title).concat();
+    if let Some((_, folder)) = series_folder(rel_path, title)
+        && let Some(more) = title_marks(&folder).concat().strip_prefix(&marks)
+        && !more.is_empty()
+        && (marks.is_empty() || !more.starts_with(['!', '?']))
+    {
+        return folder;
+    }
+    title.to_string()
+}
+
+/// `title` with the symbols that close it in `name` (`Show ♭ - 01`), which
+/// the release-title reading takes for separators. One after a season marker
+/// is not the name's.
+fn with_closing_marks(name: &str, title: &str) -> String {
+    let is_symbol = |c: char| name_mark(c).is_some_and(|m| !matches!(m, '!' | '?'));
+    if !name.contains(is_symbol) || split_season_marker(title).1.is_some() {
+        return title.to_string();
+    }
+    let wanted = normalize_title(title);
+    let mut in_word = false;
+    let title_end = name.char_indices().find_map(|(i, c)| {
+        let word_ends = in_word && !c.is_alphanumeric();
+        in_word = c.is_alphanumeric();
+        (word_ends && normalize_title(&clean_folder_name(&name[..i])) == wanted).then_some(i)
+    });
+    let Some(title_end) = title_end else {
+        return title.to_string();
+    };
+
+    let (named, after) = name.split_at(title_end);
+    let quoted = is_quoted(named);
+    let mut end = 0;
+    let mut spaced = false;
+    for (i, c) in after.char_indices() {
+        match name_mark(c) {
+            // `Show #5`, `Show + OVA`.
+            Some('#' | '+') if spaced => break,
+            Some('\'') if quoted => break,
+            Some(_) => {
+                end = i + c.len_utf8();
+                spaced = false;
+            }
+            None if matches!(c, ' ' | '_' | '.') => spaced = true,
+            // The symbol opens the next word (`Show ☆Special☆`).
+            None if c.is_alphanumeric() && end > 0 && end == i => return title.to_string(),
+            None => break,
+        }
+    }
+    if end == 0 {
+        return title.to_string();
+    }
+    let bare = title.trim_end_matches(|c: char| !c.is_alphanumeric());
+    format!("{bare}{}", after[..end].replace(['_', '.'], " "))
+}
+
+/// The year `name` puts right after `title` (`Hunter x Hunter (2011) - 01`,
+/// `Hunter.x.Hunter.2011.S01E01`), which says which of the shows called that
+/// it is. A year further on belongs to the episode or the release.
+fn year_after_title(name: &str, title: &str) -> Option<i32> {
+    let title = normalize_title(title);
+    let mut from = 0;
+    while let Some(year) = RE_YEAR.captures(&name[from..]).and_then(|c| c.get(1)) {
+        let (head, _) = split_season_marker(&clean_folder_name(&name[..from + year.start()]));
+        if normalize_title(&head) == title {
+            return year.as_str().parse().ok();
+        }
+        from += year.end();
+    }
+    None
+}
+
+/// The year that tells the file's show from another of the same title: its
+/// series folder's, else the one after the title in its own name.
+pub fn show_year(rel_path: &Path, title: &str) -> Option<i32> {
+    let named = |p: &Path| {
+        let name = p.file_name().and_then(|n| n.to_str())?;
+        year_after_title(name, title)
+    };
+    series_folder(rel_path, title)
+        .and_then(|(dir, _)| named(dir))
+        .or_else(|| named(rel_path))
 }
 
 /// Parse one candidate file. `rel_path` is relative to the walk root
@@ -359,7 +505,7 @@ pub fn parse_file_under(root: &Path, rel_path: &Path) -> ParsedFile {
     let names_a_show = !parsed.names_only_an_extra();
     let mut title = parsed
         .series_title
-        .map(|s| s.trim().to_string())
+        .map(|s| with_closing_marks(&stem, s.trim()))
         .filter(|s| names_a_show && looks_like_title(s));
     let mut year = parsed.year.or_else(|| year_hint(&stem));
     let group = parsed
@@ -451,6 +597,95 @@ mod tests {
 
     fn p(s: &str) -> ParsedFile {
         parse_file(Path::new(s))
+    }
+
+    #[test]
+    fn the_symbols_that_close_a_title_stay_with_it() {
+        for (name, title) in [
+            (
+                "Saenai Heroine no Sodatekata ♭ - S01E01 - Episode 1.mkv",
+                "Saenai Heroine no Sodatekata ♭",
+            ),
+            ("[G] Gintama° - 05 [1080p].mkv", "Gintama°"),
+            ("[G] Dog Days' - 05 [1080p].mkv", "Dog Days'"),
+            (
+                "Kamisama.Hajimemashita◎.S01E01.1080p.WEB-DL.mkv",
+                "Kamisama Hajimemashita◎",
+            ),
+            ("[G]_Yuru_Yuri♪♪_-_05.mkv", "Yuru Yuri♪♪"),
+            ("SHOW BY ROCK!!# S01E01.mkv", "SHOW BY ROCK!!#"),
+            ("Working'!! - 05.mkv", "Working'!!"),
+            ("Show♭ S2 - 05.mkv", "Show♭"),
+            (
+                "Go-toubun no Hanayome ∬ 1080p BD/01.mkv",
+                "Go-toubun no Hanayome ∬",
+            ),
+            // A symbol of what follows, in brackets, or that ends a quote.
+            ("[G] 'Show' Episode 31 'Title' (1080p).mkv", "Show"),
+            ("[G] 'Show Season 2' Episode 09 Title (1080p).mkv", "Show"),
+            ("Show #5 [1080p].mkv", "Show"),
+            ("Show - ♪ Song ♪ - 05.mkv", "Show - ♪ Song ♪"),
+            ("Show (BD 1920×1080) - 05.mkv", "Show"),
+            ("Show - 05 ★.mkv", "Show"),
+        ] {
+            assert_eq!(p(name).title.as_deref(), Some(title), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_folder_with_more_of_the_name_spells_it() {
+        let spelled = |rel: &str, title: &str| spelled_as_folder(Path::new(rel), title);
+        assert_eq!(spelled("Show ♭/Show - 01.mkv", "Show"), "Show ♭");
+        assert_eq!(spelled("Show!!#/Show!! - 01.mkv", "Show!!"), "Show!!#");
+        assert_eq!(
+            spelled("Show! Sub!!/Show! Sub - 01.mkv", "Show! Sub"),
+            "Show! Sub!!"
+        );
+        // Two seasons are called so.
+        assert_eq!(spelled("Show!!/Show! - 01.mkv", "Show!"), "Show!");
+        assert_eq!(spelled("Show/Show!! - 01.mkv", "Show!!"), "Show!!");
+        assert_eq!(spelled("Other ♭/Show - 01.mkv", "Show"), "Show");
+        // Nothing more in it.
+        assert_eq!(
+            spelled("Show_ Sub/Show Sub - 01.mkv", "Show Sub"),
+            "Show Sub"
+        );
+    }
+
+    #[test]
+    fn a_show_is_kept_in_its_own_folder_or_the_scanned_one() {
+        let folder = |rel: &'static str| {
+            library_folder(Path::new(rel), "Show").map(|d| d.to_str().unwrap().to_string())
+        };
+        assert_eq!(
+            folder("a/Show/Season 2/Show - S02E01.mkv").as_deref(),
+            Some("a/Show")
+        );
+        assert_eq!(
+            folder("Show (2004)/Show - S02E01.mkv").as_deref(),
+            Some("Show (2004)")
+        );
+        assert_eq!(folder("Season 2/Show - S02E01.mkv").as_deref(), Some(""));
+        assert_eq!(folder("Show - S02E01.mkv"), None);
+        assert_eq!(folder("downloads/Show - S02E01.mkv"), None);
+        assert_eq!(folder("downloads/Season 2/Show - S02E01.mkv"), None);
+    }
+
+    #[test]
+    fn the_number_after_the_tag_is_the_absolute_one() {
+        for (name, want) in [
+            ("Bleach (2004) - S02E14 - 034 - Title [BD].mkv", Some(34)),
+            ("Show - S02E01 - 009.mkv", Some(9)),
+            ("Show - S02E01 - 1071 (1080p).mkv", Some(1071)),
+            // The start of an episode's title.
+            ("Show - S02E01 - 100 Years Later.mkv", None),
+            ("Show - S02E01 - Title.mkv", None),
+            ("Show - 034.mkv", None),
+        ] {
+            assert_eq!(absolute_after_tag(name), want, "{name}");
+        }
+        assert!(has_episode_tag("Bleach.S17E02.MULTi.1080p.mkv"));
+        assert!(!has_episode_tag("[G] Fairy Tail S2 - 05 [1080p].mkv"));
     }
 
     #[test]
@@ -603,6 +838,11 @@ mod tests {
         assert_eq!(year_hint("Show - 01 [1080p x264]"), None);
         assert_eq!(year_hint("Show 2160p"), None);
         assert_eq!(year_hint("Show (2016) 1080p"), Some(2016));
+        let name =
+            "[BlurayDesuYo] Noragami Aragoto - NCED02 (BD 1920x1080 10bit FLAC) [D8F2048F].mkv";
+        assert_eq!(year_hint(name), None);
+        let file = "[BlurayDesuYo] Noragami Aragoto - 01 (BD 1920x1080 10bit FLAC) [304EC063].mkv";
+        assert_eq!(show_year(Path::new(file), "Noragami Aragoto"), None);
     }
 
     #[test]

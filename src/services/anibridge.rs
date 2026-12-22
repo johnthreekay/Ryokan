@@ -204,6 +204,9 @@ struct MappingCache {
     /// Episode-level TMDB season ↔ AniList spans, composed at load time
     /// from the entries' range maps.
     tmdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
+    /// The same for TVDB's seasons, which is how Sonarr numbers a library.
+    /// The spans' `tmdb_*` fields hold TVDB's numbers.
+    tvdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
     /// AniList ID → (TVDB show ID, TVDB season): what the Sonarr shim
     /// reports as a series' `tvdbId`. Seerr resolves every series the
     /// shim lists by TVDB id, so a TMDB id there named another show.
@@ -512,6 +515,15 @@ pub async fn tmdb_episode_spans(tmdb_id: i64, season: i32) -> Vec<EpisodeSpan> {
         .tmdb_episode_spans
         .get(&(tmdb_id, season))
         .cloned()
+        .unwrap_or_default()
+}
+
+/// [`tmdb_episode_spans`] for one TVDB season.
+pub async fn tvdb_episode_spans(tvdb_id: i64, season: i32) -> Vec<EpisodeSpan> {
+    let cache = CACHE.read().await;
+    cache
+        .as_ref()
+        .and_then(|c| c.data.tvdb_episode_spans.get(&(tvdb_id, season)).cloned())
         .unwrap_or_default()
 }
 
@@ -982,6 +994,39 @@ pub async fn seed_mal_ids_for_tests(pairs: &[(i64, i64)]) {
     }
 }
 
+/// Test-only: add TVDB episode spans, each `(tvdb_id, season, tvdb_start,
+/// tvdb_end, anilist_id, anilist_start)`, to what is seeded already.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn add_tvdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64, i32)]) {
+    let mut w = CACHE.write().await;
+    let data = &mut w
+        .get_or_insert_with(|| CacheState {
+            data: MappingCache::default(),
+        })
+        .data;
+    for &(tvdb_id, season, start, end, anilist_id, anilist_start) in spans {
+        note_tvdb(&mut data.anilist_to_tvdb, anilist_id, (tvdb_id, season));
+        let placements = data.anilist_tvdb_placements.entry(anilist_id).or_default();
+        placements.push(TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: Some(start - anilist_start),
+            last: Some(end),
+        });
+        let of_season = data
+            .tvdb_episode_spans
+            .entry((tvdb_id, season))
+            .or_default();
+        of_season.push(EpisodeSpan {
+            tmdb_start: start,
+            tmdb_end: end,
+            anilist_id,
+            anilist_start,
+        });
+        of_season.sort_by_key(|s| s.tmdb_start);
+    }
+}
+
 /// Serializes tests that replace the process-wide cache under plain
 /// `cargo test` (threads, not nextest's processes). Hold it from the seed
 /// to the last read.
@@ -1359,6 +1404,7 @@ struct CacheBuilder {
     // (TVDB show, MAL id): see `mal_ids_on_own_episodes`.
     mal_specials: HashSet<(i64, i64)>,
     tmdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
+    tvdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
     anilist_to_tvdb: HashMap<i64, (i64, i32)>,
     mal_to_tvdb: HashMap<i64, (i64, i32)>,
     anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>>,
@@ -1606,6 +1652,7 @@ impl CacheBuilder {
             lone_pairs,
             mal_specials,
             tmdb_episode_spans,
+            tvdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
             anilist_tvdb_placements,
@@ -1649,6 +1696,10 @@ impl CacheBuilder {
             if season > 0 && span.tmdb_start == 1 && span.anilist_start == 2 {
                 anilist_from_second.push((span.anilist_id, tvdb_id, season, span.tmdb_end));
             }
+            tvdb_episode_spans
+                .entry((tvdb_id, season))
+                .or_default()
+                .push(span);
         }
 
         let all_keys: Vec<&str> = std::iter::once(source_key)
@@ -1855,6 +1906,7 @@ impl CacheBuilder {
             lone_pairs,
             mal_specials,
             mut tmdb_episode_spans,
+            mut tvdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
             mut anilist_tvdb_placements,
@@ -1878,7 +1930,10 @@ impl CacheBuilder {
             .map(|(movie, listed)| (movie, pairs.entries(listed)))
             .collect();
 
-        for v in tmdb_episode_spans.values_mut() {
+        for v in tmdb_episode_spans
+            .values_mut()
+            .chain(tvdb_episode_spans.values_mut())
+        {
             v.sort_by_key(|s| (s.tmdb_start, s.anilist_id));
             v.dedup();
         }
@@ -1922,6 +1977,7 @@ impl CacheBuilder {
             mal_to_tmdb,
             mal_to_anilist: pairs.mal_to_anilist,
             tmdb_episode_spans,
+            tvdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
             anilist_tvdb_placements,
@@ -3442,6 +3498,15 @@ mod episode_span_tests {
         };
         assert_eq!(placements(113415), [placed(1, 24)]);
         assert_eq!(placements(145064), [placed(2, 23)]);
+
+        // The ranges themselves, by TVDB season.
+        let on_tvdb =
+            |show, season, ep| map_tmdb_episode(cache.tvdb_episode_spans.get(&(show, season))?, ep);
+        assert_eq!(on_tvdb(262954, 6, 2), Some((210482, 1)));
+        assert_eq!(on_tvdb(81797, 2, 1), Some((69, 62)));
+        assert_eq!(on_tvdb(377543, 2, 23), Some((145064, 23)));
+        assert_eq!(on_tvdb(377543, 2, 24), None);
+        assert_eq!(on_tvdb(267440, 0, 7), None);
     }
 
     /// An entry whose last episode the mappings don't know yet has open

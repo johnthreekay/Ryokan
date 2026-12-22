@@ -46,6 +46,158 @@ pub fn group_key(title: &str, season: Option<i32>) -> String {
     }
 }
 
+/// A symbol of a name in one spelling. `None` for a letter, and for what
+/// separates or encloses words.
+///
+/// An unknown symbol counts: AniList closes a title with any (`Go-toubun no
+/// Hanayome ∬`), and dropping one merges two seasons.
+pub fn name_mark(c: char) -> Option<char> {
+    let c = match c {
+        '’' | '′' => '\'',
+        // The full-width forms of ASCII.
+        '！'..='～' => char::from_u32(c as u32 - 0xfee0)?,
+        _ => c,
+    };
+    let is_text = c.is_alphanumeric()
+        || c.is_whitespace()
+        || c.is_control()
+        // Combining accents, variation selectors.
+        || matches!(c, '\u{300}'..='\u{36f}' | '\u{3099}'..='\u{309a}' | '\u{fe00}'..='\u{fe0f}');
+    let separates = matches!(
+        c,
+        '-' | '_' | '.' | ',' | ':' | ';' | '/' | '\\' | '|' | '~' | '&' | '@' | '=' | '·' | '・'
+            | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '`' | '´' | '«' | '»'
+            | '\u{ad}' | '\u{feff}'
+            // Dashes, quotes, dots and invisible characters, then the
+            // Japanese comma, brackets and dashes.
+            | '\u{2000}'..='\u{201f}' | '\u{2024}'..='\u{202f}' | '‹' | '›'
+            | '\u{2060}'..='\u{206f}' | '\u{3000}'..='\u{303f}'
+    );
+    (!is_text && !separates).then_some(c)
+}
+
+/// Whether an apostrophe opens a quotation (`'Show Season 2' Episode 9`), so
+/// that one at the end closes it and is not the name's.
+pub fn is_quoted(text: &str) -> bool {
+    let mut before = ' ';
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '\'' | '‘' | '’')
+            && !before.is_alphanumeric()
+            && chars.peek().is_some_and(|next| next.is_alphanumeric())
+        {
+            return true;
+        }
+        before = c;
+    }
+    false
+}
+
+/// The punctuation that belongs to a title's name, each run after the number
+/// of words before it: `2:!!` for `New Game!!`. AniList tells some seasons
+/// apart by nothing else (`WORKING!!`, `WORKING'!!`, `WORKING!!!`), and
+/// [`normalize_title`] drops it.
+///
+/// `!` and `?` count anywhere, any other [`name_mark`] only at the end,
+/// where spellings of one title rarely differ by it.
+pub fn title_marks(title: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let quoted = is_quoted(title);
+    let mut words = 0;
+    let mut in_word = false;
+    let mut run = String::new();
+    let mut end_run = |words: usize, run: &mut String| {
+        if !run.is_empty() {
+            out.push(format!("{words}:{run}"));
+            run.clear();
+        }
+    };
+    for c in title.chars() {
+        if c.is_alphanumeric() {
+            if !in_word {
+                run.retain(|m| matches!(m, '!' | '?'));
+                end_run(words, &mut run);
+                words += 1;
+            }
+            in_word = true;
+        } else {
+            in_word = false;
+            run.extend(name_mark(c).filter(|m| *m != '\'' || !quoted));
+        }
+    }
+    end_run(words, &mut run);
+    out
+}
+
+/// Whether `title` has punctuation that no name of the entry has. A spelling
+/// that leaves some out (`BanG Dream! It's MyGO`) has none.
+pub fn marked_unlike(title: &str, entry: &AnimeEntry) -> bool {
+    let marks = title_marks(title);
+    let name = normalize_title(title);
+    !marks.is_empty()
+        && !title_slots(entry).any(|slot| {
+            let its = title_marks(slot);
+            normalize_title(slot) == name && marks.iter().all(|m| its.contains(m))
+        })
+}
+
+/// True when one of the entry's names is `title`, punctuation included.
+pub fn named_exactly(title: &str, entry: &AnimeEntry) -> bool {
+    title_slots(entry).any(|slot| same_marked_name(title, slot))
+}
+
+/// [`same_name`], punctuation included.
+fn same_marked_name(a: &str, b: &str) -> bool {
+    normalize_title(a) == normalize_title(b) && title_marks(a) == title_marks(b)
+}
+
+/// Whether two years can be one show's. Sites put a show that runs over
+/// New Year in either.
+pub fn same_year(a: i32, b: i32) -> bool {
+    (a - b).abs() <= 1
+}
+
+/// True when another of `candidates` has the name `title` and other years
+/// (`Hunter x Hunter` and `Hunter x Hunter (2011)`).
+pub fn has_namesake(title: &str, entry: &AnimeEntry, candidates: &[AnimeEntry]) -> bool {
+    candidates.iter().any(|c| {
+        let years_apart = match (c.season_year, entry.season_year) {
+            (Some(a), Some(b)) => !same_year(a, b),
+            _ => true,
+        };
+        let named = title_slots(c).any(|slot| {
+            let bare = RE_TRAILING_YEAR.replace(slot, "");
+            same_marked_name(&bare, title)
+        });
+        c.id != entry.id && years_apart && named
+    })
+}
+
+/// True when one of the entry's names is `title`, whatever AniList put in
+/// parentheses after it (`(TV)`, `(2011)`).
+pub fn goes_by(title: &str, entry: &AnimeEntry) -> bool {
+    let name = normalize_title(title);
+    title_slots(entry).any(|slot| {
+        normalize_title(slot) == name
+            || normalize_title(&RE_TRAILING_NOTE.replace(slot, "")) == name
+    })
+}
+
+/// True when one of the entry's names is `title` with season `n` after it
+/// (`Jujutsu Kaisen 2nd Season`).
+pub fn goes_by_season(title: &str, n: i32, entry: &AnimeEntry) -> bool {
+    title_slots(entry).any(|slot| {
+        let (bare, season) = split_season_marker(slot);
+        season == Some(n) && normalize_title(&bare) == normalize_title(title)
+    })
+}
+
+static RE_TRAILING_NOTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*\([^()]*\)\s*$").expect("RE_TRAILING_NOTE compiles"));
+
+static RE_TRAILING_YEAR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*\((?:19|20)\d{2}\)\s*$").expect("RE_TRAILING_YEAR compiles"));
+
 /// The AniList search string for a group: season 2 and later append
 /// "season N", which AniList's search matches against "2nd Season",
 /// "Season 2" and "II" titles.
@@ -194,7 +346,6 @@ fn entry_season_marker(entry: &AnimeEntry) -> Option<i32> {
 /// signals nudge, and `position` (AniList's order) only breaks ties.
 pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -> f32 {
     let mut score = best_slot_similarity(input.title, entry);
-
     let is_movie = entry.format.eq_ignore_ascii_case("MOVIE");
     let is_series = matches!(
         entry.format.to_ascii_uppercase().as_str(),
@@ -208,39 +359,71 @@ pub fn score_entry(input: &RankInput<'_>, entry: &AnimeEntry, position: usize) -
         score += 0.05;
     }
 
-    if let (Some(y), Some(sy)) = (input.year, entry.season_year) {
-        match (y - sy).abs() {
-            0 => score += 0.15,
-            1 => score += 0.05,
-            2 => {}
-            _ => score -= 0.10,
-        }
-    }
-
     let later = |n: &i32| *n > 1;
     let want = input
         .season
         .filter(later)
         .or_else(|| season_marker(input.title).filter(later));
+
+    // `Hunter x Hunter (2011)` is the files' own name for the show.
+    if let Some(y) = input.year.filter(|_| want.is_none()) {
+        let dated = normalize_title(&format!("{} {y}", input.title));
+        if title_slots(entry).any(|slot| normalize_title(slot) == dated) {
+            score += 1.0 - best_slot_similarity(input.title, entry);
+        }
+    }
+    if let (Some(y), Some(sy)) = (input.year, entry.season_year) {
+        match (y - sy).abs() {
+            0 => score += 0.15,
+            1 => score += 0.05,
+            2 => {}
+            // A show goes by its first season's year, and a later season
+            // came out later.
+            _ if want.is_some() && sy > y => {}
+            _ => score -= 0.10,
+        }
+    }
+
     match (want, entry_season_marker(entry)) {
         (Some(want), Some(have)) if want == have => score += 0.15,
         (Some(_), Some(_)) => score -= 0.10,
         (Some(_), None) => score -= 0.05,
         // Files say season 1 (or nothing); an entry advertising a
         // later season is probably the wrong one.
-        (None, Some(_)) => score -= 0.10,
-        (None, None) => {}
+        (None, Some(have)) if have > 1 => score -= 0.10,
+        (None, _) => {}
     }
 
     score - 0.02 * position as f32
 }
 
 /// Reorder results by [`score_entry`], best first (stable).
+///
+/// When two results are the title but for its punctuation, the one spelled
+/// like the files is raised above the other. It is also spared the strike
+/// for a later season, since `K-ON!!` is `K-ON! Season 2` in English. A
+/// season the files state decides instead.
 pub fn rank_entries(input: &RankInput<'_>, entries: Vec<AnimeEntry>) -> Vec<AnimeEntry> {
+    let name = normalize_title(input.title);
+    let states_season = input.season.is_some_and(|n| n > 1);
+    let told_apart = !states_season
+        && entries.iter().any(|e| named_exactly(input.title, e))
+        && entries.iter().any(|e| {
+            !named_exactly(input.title, e) && title_slots(e).any(|s| normalize_title(s) == name)
+        });
+    let raised = |e: &AnimeEntry| {
+        if !told_apart || !named_exactly(input.title, e) {
+            0.0
+        } else if entry_season_marker(e).is_some_and(|n| n > 1) {
+            0.30
+        } else {
+            0.20
+        }
+    };
     let mut scored: Vec<(f32, usize, AnimeEntry)> = entries
         .into_iter()
         .enumerate()
-        .map(|(i, e)| (score_entry(input, &e, i), i, e))
+        .map(|(i, e)| (score_entry(input, &e, i) + raised(&e), i, e))
         .collect();
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     scored.into_iter().map(|(_, _, e)| e).collect()
@@ -274,7 +457,12 @@ pub(super) fn title_slots(entry: &AnimeEntry) -> impl Iterator<Item = &str> {
 pub fn lacks_stated_season(title: &str, entry: &AnimeEntry) -> bool {
     split_season_marker(title)
         .1
-        .is_some_and(|n| n > 1 && title_slots(entry).all(|slot| season_marker(slot) != Some(n)))
+        .is_some_and(|n| n > 1 && !states_season(entry, n))
+}
+
+/// True when one of the entry's names says season `n`.
+pub fn states_season(entry: &AnimeEntry, n: i32) -> bool {
+    title_slots(entry).any(|slot| season_marker(slot) == Some(n))
 }
 
 /// True for an entry that is a show's specials by name (`Guimi Zhi Zhu
@@ -316,12 +504,19 @@ fn name_gap<'a>(said: &HashSet<String>, names: impl Iterator<Item = &'a str>) ->
 
 /// True when `title` names `pick` and not the franchise's first entry: it
 /// says a word the first entry is not called by, and is nearer to `pick`'s
-/// name overall.
+/// name overall. Or it is `pick`'s name with punctuation the first entry's
+/// lack (`NEW GAME!!`).
 ///
 /// `first_names` holds the first entry's synonyms as well as its titles. A
 /// show's name on TMDB is often only a synonym (`Case Closed` for Detective
 /// Conan), and it must not pass for the special with that in its title.
 pub fn names_over(title: &str, pick: &AnimeEntry, first_names: &[&str]) -> bool {
+    if !title_marks(title).is_empty()
+        && named_exactly(title, pick)
+        && !first_names.iter().any(|name| same_marked_name(title, name))
+    {
+        return true;
+    }
     let said = name_words(title);
     let (pick_missing, pick_apart) = name_gap(&said, title_slots(pick));
     let (first_missing, first_apart) = name_gap(&said, first_names.iter().copied());
@@ -573,6 +768,55 @@ mod tests {
             3,
             "movie sinks under a 24-file group"
         );
+    }
+
+    #[test]
+    fn a_first_season_marker_is_no_strike_against_the_remake() {
+        // AniList's order for the bare name.
+        let entries = vec![
+            entry(120, "Fruits Basket", "Fruits Basket", "TV", Some(2001)),
+            entry(
+                105334,
+                "Fruits Basket: 1st Season",
+                "Fruits Basket (2019)",
+                "TV",
+                Some(2019),
+            ),
+            entry(
+                124194,
+                "Fruits Basket: The Final",
+                "Fruits Basket The Final Season",
+                "TV",
+                Some(2021),
+            ),
+            entry(
+                111762,
+                "Fruits Basket: 2nd Season",
+                "Fruits Basket Season 2",
+                "TV",
+                Some(2020),
+            ),
+        ];
+        for (season, year, want) in [
+            (None, Some(2019), 105334),
+            (None, Some(2001), 120),
+            (None, None, 120),
+            // The show's year beside a later season.
+            (Some(2), Some(2019), 111762),
+        ] {
+            let input = RankInput {
+                title: "Fruits Basket",
+                season,
+                year,
+                file_count: 25,
+            };
+            let ranked = rank_entries(&input, entries.clone());
+            assert_eq!(ranked[0].id, want, "{season:?} {year:?}");
+        }
+        let (first, remake) = (&entries[0], &entries[1]);
+        assert!(has_namesake("Fruits Basket", first, &entries));
+        assert!(has_namesake("Fruits Basket", remake, &entries));
+        assert!(!has_namesake("Fruits Basket", first, &entries[2..]));
     }
 
     #[test]
@@ -869,6 +1113,83 @@ mod tests {
         ] {
             assert!(!is_called(title, [name]), "{title} / {name}");
         }
+    }
+
+    #[test]
+    fn title_marks_keep_what_normalizing_drops() {
+        for (title, marks) in [
+            ("New Game!!", "2:!!"),
+            ("Working'!!", "1:'!!"),
+            ("K-ON！！", "2:!!"),
+            ("Kakegurui ××", "1:××"),
+            ("Gintama°", "1:°"),
+            ("Love Live! Sunshine!!", "2:!3:!!"),
+            // Inside a title these are separators or spelling.
+            ("JoJo's Bizarre Adventure: Part 2", ""),
+            ("Lucky☆Star", ""),
+            ("Working!! (2010)", "1:!!"),
+            // Any symbol at the end, in one spelling.
+            ("Go-toubun no Hanayome ∬", "4:∬"),
+            ("Saenai Heroine no Sodatekata ♭", "4:♭"),
+            ("Seitokai Yakuindomo＊", "2:*"),
+            ("SHOW BY ROCK!!#", "3:!!#"),
+            ("Yuru Yuri Nachuyachumi!+", "3:!+"),
+            ("Kaguya-sama: Love is War？", "5:?"),
+            // Not what separates or encloses, and no accent.
+            ("'Show'", ""),
+            ("Nisekoi:", ""),
+            ("Gintama.", ""),
+            ("Tsukimichi -Moonlit Fantasy-", ""),
+            ("Show ~Sub~ (TV)", ""),
+            ("Show “Sub”…", ""),
+            ("Show「Sub」", ""),
+            ("Cafe\u{301}", ""),
+        ] {
+            assert_eq!(title_marks(title).concat(), marks, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_name_with_some_of_the_marks_is_no_other_series() {
+        let mygo = entry(1, "BanG Dream! It's MyGO!!!!!", "", "TV", None);
+        assert!(!marked_unlike("BanG Dream! It's MyGO!!!!!", &mygo));
+        assert!(!marked_unlike("BanG Dream! It's MyGO", &mygo));
+        assert!(!marked_unlike("BanG Dream It's MyGO", &mygo));
+        assert!(marked_unlike("BanG Dream! It's MyGO!!", &mygo));
+        let first = entry(2, "SHOW BY ROCK!!", "Show By Rock!!", "TV", None);
+        assert!(marked_unlike("SHOW BY ROCK!!#", &first));
+    }
+
+    #[test]
+    fn names_apart_by_punctuation_rank_their_own_entry_first() {
+        // AniList's order for each query.
+        let k_on = entry(5680, "K-ON!", "K-ON!", "TV", Some(2009));
+        let k_on_2 = entry(7791, "K-ON!!", "K-ON! Season 2", "TV", Some(2010));
+        let gintama = entry(918, "Gintama", "Gintama", "TV", Some(2006));
+        let gintama_2 = entry(9969, "Gintama'", "Gintama Season 2", "TV", Some(2011));
+        for (title, season, results, want) in [
+            ("K-On!!", None, [&k_on_2, &k_on], 7791),
+            ("K-On!!", None, [&k_on, &k_on_2], 7791),
+            ("K-On!", None, [&k_on_2, &k_on], 5680),
+            // The season the files state is the better word.
+            ("K-On!", Some(2), [&k_on, &k_on_2], 7791),
+            ("Gintama'", None, [&gintama, &gintama_2], 9969),
+            // Without the punctuation there is nothing to tell them by.
+            ("K-On", None, [&k_on, &k_on_2], 5680),
+        ] {
+            let input = RankInput {
+                title,
+                season,
+                year: None,
+                file_count: 13,
+            };
+            let ranked = rank_entries(&input, results.into_iter().cloned().collect());
+            assert_eq!(ranked[0].id, want, "{title} {season:?}");
+        }
+        assert!(names_over("K-ON!!", &k_on_2, &["K-ON!", "けいおん!"]));
+        assert!(!names_over("K-ON", &k_on_2, &["K-ON!", "けいおん!"]));
+        // The first entry may be called that too.
+        assert!(!names_over("K-ON!!", &k_on_2, &["K-ON!", "K-ON!!"]));
     }
 
     #[test]
