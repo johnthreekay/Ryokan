@@ -880,3 +880,24 @@ fn a_length_in_the_name_is_no_commercial() {
         assert_eq!(file(name), None, "{name}");
     }
 }
+
+/// A half episode in two parts (`16.5A`, `16.5B`) is not episode 16. A
+/// decimal in the show's name leaves the episode after it alone.
+#[test]
+fn a_half_episode_with_a_letter_is_no_whole_episode() {
+    let title =
+        "[Cat66] Shingeki no Kyojin S01  - 16.5A OAD6 - Wall Sina, Goodbye (Part 1) (BD 1080p)";
+    assert!(parse(title).half_episode);
+    assert!(episodes(title).is_empty());
+    assert_eq!(
+        super::file_mode::parse_episode_span(&title.to_lowercase()),
+        None
+    );
+    for (title, episode) in [
+        ("[Group] Series 2.5A - 05 [1080p].mkv", 5),
+        ("[Group] Series Title - 05 - 12.5a Title [1080p].mkv", 5),
+    ] {
+        assert!(!parse(title).half_episode, "{title}");
+        assert_eq!(episodes(title), [episode], "{title}");
+    }
+}

@@ -346,6 +346,29 @@
       },
       "verified": "hand",
       "note": "the 13.5 recap with its dot written as a space (the file inside is S01E13.5.Recap), not the finale, episode 13"
+    },
+    {
+      "title": "[Cat66] Shingeki no Kyojin S01  - 16.5A OAD6 - Wall Sina, Goodbye (Part 1) (BD 1080p)",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Cat66",
+        "seasons": [
+          1
+        ],
+        "half_episode": true,
+        "episodes": null,
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Shingeki no Kyojin"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a file name: a bonus episode in two parts, 16.5A and 16.5B, not episode 16"
     }
   ]
 }

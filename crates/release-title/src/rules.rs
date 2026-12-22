@@ -1745,6 +1745,18 @@ fn half_episode(ctx: &Ctx) -> bool {
             {
                 return true;
             }
+            // `- 16.5A OAD6`: a half episode in two parts. The lexer reads
+            // no decimal before a letter.
+            if ctx.num(i).is_some_and(|(_, d, _)| d >= 2)
+                && ctx.episode_num(i).is_some()
+                && let Some(n) = ctx.next(i)
+                && ctx.toks[n].sep == Sep::Dot
+                && matches!(ctx.toks[n].lower.as_bytes(), [b'5', b'a'..=b'd'])
+                && in_slot(ctx.prev(i))
+                && !claimed_before_slot(ctx.prev(i))
+            {
+                return true;
+            }
             // `- 24.9v2`, `- 13.25`: a fraction the lexer split off, since
             // a version or a second digit follows it.
             if ctx.num(i).is_some_and(|(_, _, v)| v.is_none())
