@@ -397,7 +397,11 @@ pub async fn run_import(
         .filter(|f| !f.is_empty())
         .collect();
 
-    let total_writes: usize = {
+    // What the review said. A copy of an episode another card's file is
+    // taken for stays out here too, and a Replace it did not show is not
+    // done.
+    let losers = preview::episode_losers(&sess.groups);
+    let reviewed: Vec<preview::GroupView> = {
         let disk: HashSet<String> = media::list_media_folders(&media_root).into_iter().collect();
         let ctx = ProjectionContext {
             media_root: &media_root,
@@ -408,11 +412,9 @@ pub async fn run_import(
             season_folder_format: &cfg.season_folder_format,
             episode_file_format: &cfg.episode_file_format,
         };
-        sess.groups
-            .iter()
-            .map(|g| preview::project_group(g, &ctx).counts.writes())
-            .sum()
+        preview::project_groups(&sess.groups, &ctx)
     };
+    let total_writes: usize = reviewed.iter().map(|v| v.counts.writes()).sum();
 
     let mut report = ImportReport::default();
     let mut done_files = 0usize;
@@ -423,7 +425,7 @@ pub async fn run_import(
     let mut disk: HashSet<String> = media::list_media_folders(&media_root).into_iter().collect();
 
     // ── Phase 1: land files ─────────────────────────────────────────
-    for stored in &sess.groups {
+    for ((stored, losers), reviewed) in sess.groups.iter().zip(&losers).zip(&reviewed) {
         if stopped() {
             report.cancelled = true;
             break;
@@ -442,7 +444,7 @@ pub async fn run_import(
             season_folder_format: &cfg.season_folder_format,
             episode_file_format: &cfg.episode_file_format,
         };
-        let view = preview::project_group(group, &ctx);
+        let view = preview::project_group_among(group, losers, &ctx);
         let mut gr = GroupReport {
             parsed_title: group.parsed_title.clone(),
             anilist_id: group.picked().map(|e| e.id).unwrap_or(0),
@@ -577,7 +579,7 @@ pub async fn run_import(
             ));
         let mut landed: Vec<(i32, i32, PathBuf)> = Vec::new();
 
-        for (file, fv) in group.files.iter().zip(view.files.iter()) {
+        for ((file, fv), said) in group.files.iter().zip(&view.files).zip(&reviewed.files) {
             if stopped() {
                 report.cancelled = true;
                 break;
@@ -686,6 +688,17 @@ pub async fn run_import(
                 {
                     gr.skipped += 1;
                     report.files_skipped += 1;
+                    done_files += 1;
+                    continue;
+                }
+                // The library got the episode after the review: from another
+                // card of this import, or from a download.
+                if said.status != FileStatus::WouldReplace {
+                    gr.errors.push(format!(
+                        "{}: the library already has a file for this episode, left alone",
+                        file.rel_path
+                    ));
+                    report.files_failed += 1;
                     done_files += 1;
                     continue;
                 }
@@ -1014,10 +1027,9 @@ pub async fn run_import(
 
 /// Recompute a Ready session's outcome counts for the confirm step.
 pub fn writes_for(session: &ImportSession, ctx: &ProjectionContext<'_>) -> usize {
-    session
-        .groups
+    preview::project_groups(&session.groups, ctx)
         .iter()
-        .map(|g| preview::project_group(g, ctx).counts.writes())
+        .map(|v| v.counts.writes())
         .sum()
 }
 
@@ -1405,6 +1417,39 @@ mod tests {
         episodes.sort_unstable();
         assert_eq!(episodes, vec![1, 2], "{on_disk:?}");
         assert_eq!(report.files_written, 2, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn an_episode_that_arrived_after_the_review_is_not_replaced() {
+        // The review said Import. A download lands the episode, at a lower
+        // quality, before the confirm.
+        let f = fixture("move", false).await;
+        let sid = seed_series(&f.state.db, 100, "Show").await;
+        let incoming = candidate(&f.src, "Show/[G] Show - 01 [BD 1080p].mkv", Some(1));
+        let source = incoming.path.clone();
+        let mut g = group(vec![incoming], entry(100, "Show"));
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        let id = ready_session(&f.state, &f.src, ImportMode::Move, vec![g]);
+
+        let name = "Show - 01 [WEB 720p].mkv";
+        let arrived = f.media.join("Show/Season 01").join(name);
+        touch(&arrived);
+        let class = source::classify_release_sync(name, None);
+        episode_tags::record_grab(&f.state.db, sid, 1, &class, name, "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[1])
+            .await
+            .unwrap();
+
+        let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(
+            (report.files_replaced, report.files_failed),
+            (0, 1),
+            "{report:?}"
+        );
+        assert!(arrived.exists());
+        assert!(source.exists());
     }
 
     #[tokio::test]

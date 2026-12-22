@@ -868,6 +868,47 @@ mod router_tests {
     }
 
     #[tokio::test]
+    async fn a_choice_on_one_card_redraws_the_others_of_its_series() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        // The same show under another name, with a copy of episode 1, and a
+        // show of its own.
+        session::update(&state.import_sessions, &id, |s| {
+            let mut other_name = s.groups[0].clone();
+            other_name.parsed_title = "Shou".into();
+            other_name.files = vec![file("Shou - 01.mkv", Some(1))];
+            let mut other_show = other_name.clone();
+            other_show.candidates = vec![entry(200, "Another")];
+            s.groups.extend([other_name, other_show]);
+        });
+        let app = router(state.clone());
+        let uri = format!("/library/import/{id}/group/0");
+        let duplicate = "import-status-duplicate";
+        let beside = "id=\"import-group-1\" hx-swap-oob=\"true\"";
+
+        let (_, page) = get_page(&app, &format!("/library/import?session={id}")).await;
+        assert_eq!(page.matches(duplicate).count(), 1, "{page}");
+        assert!(page.contains("to import, 1 duplicate."), "{page}");
+        assert!(!page.contains(beside), "{page}");
+
+        // The first card's episode 1 is unticked: the second's imports.
+        let answer = body_text(post_form(&app, &uri, "action=toggle_file&file=0", true).await);
+        let answer = answer.await;
+        assert!(answer.contains(beside), "{answer}");
+        assert!(!answer.contains(duplicate), "{answer}");
+        assert!(!answer.contains("id=\"import-group-2\""), "{answer}");
+
+        // The first card changes to another series: the second follows once
+        // more, for the series it was.
+        body_text(post_form(&app, &uri, "action=toggle_file&file=0", true).await).await;
+        let answer = body_text(post_form(&app, &uri, "action=pick&candidate=1", true).await).await;
+        assert!(answer.contains(beside), "{answer}");
+        assert!(!answer.contains(duplicate), "{answer}");
+    }
+
+    #[tokio::test]
     async fn group_actions_swap_card_via_htmx_and_redirect_otherwise() {
         let db = in_memory_pool().await;
         seed_media_root(&db, "/media").await;

@@ -5,7 +5,7 @@
 //! controls change the group and project again. The only disk access is
 //! the destination-collision check on existing folders.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{CandidateFile, ImportSession, SeriesGroup};
 use crate::services::library_link::pick_title;
@@ -72,8 +72,9 @@ pub enum FileStatus {
     Special,
     /// Another file in this group lands on the same destination name.
     DuplicateName,
-    /// Another file in this group holds the same episode and is the
-    /// one the import takes ([`episode_losers`]).
+    /// Another file, of this group or of another for the same series, holds
+    /// the same episode and is the one the import takes
+    /// ([`episode_losers`]).
     DuplicateEpisode,
 }
 
@@ -155,7 +156,8 @@ pub struct GroupCounts {
     pub special: usize,
     /// Untagged file already at the destination, left alone.
     pub on_disk: usize,
-    /// Second file in the group with the same destination name.
+    /// Files left out for another copy of their episode or another file
+    /// with the same destination name.
     pub duplicate: usize,
     /// Bytes across the files that would be written.
     pub write_bytes: u64,
@@ -341,34 +343,55 @@ fn dest_for(media_root: &str, folder: &str, season_folder: &str, file_name: &str
     format!("{folder}/{season_folder}/{file_name}")
 }
 
-/// The files of a group that hold an episode another of its files is
-/// taken for, so two copies of one episode (720p and 1080p, `05` and
-/// `05v2`) don't both import. The better copy wins (quality, then
-/// revision, then the larger file, since a cut-down clip carries the
-/// episode's name and quality), else the first; a file loses when any
+/// The series a group's files go to, by AniList id: the library row's, else
+/// the match's. Two folders of one show (its English name and its Japanese
+/// one) are two groups of one series. `None` for a group that imports
+/// nothing.
+pub fn series_of(group: &SeriesGroup) -> Option<i64> {
+    let picked = group.picked().filter(|_| !group.skipped)?;
+    Some(group.existing.as_ref().map_or(picked.id, |e| e.anilist_id))
+}
+
+/// Per group, the files that hold an episode another file is taken for, so
+/// two copies of one episode (720p and 1080p, `05` and `05v2`) don't both
+/// import, in one group or in two for the same series. The better copy wins
+/// (quality, then revision), then one whose own name gives the number over
+/// one renumbered to it, then the larger file, since a cut-down clip carries
+/// the episode's name and quality, else the first; a file loses when any
 /// episode it holds is taken by one it does not beat.
-fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
-    let mut holder: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
-    let mut losers: HashSet<usize> = HashSet::new();
-    for (idx, f) in group.files.iter().enumerate() {
-        let Some(first) = f.episode else {
+pub fn episode_losers(groups: &[SeriesGroup]) -> Vec<HashSet<usize>> {
+    let mut candidates: Vec<(i64, usize, usize)> = Vec::new();
+    for (g, group) in groups.iter().enumerate() {
+        let (Some(series), Some(entry)) = (series_of(group), group.picked()) else {
             continue;
         };
-        if !f.selected || (f.special && tv) {
-            continue;
-        }
-        let span = first..first + f.episode_count.max(1);
-        let rivals: HashSet<usize> = span
-            .clone()
-            .filter_map(|n| holder.get(&n).copied())
+        candidates.extend(
+            group
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.selected && !f.is_special_of(entry))
+                .map(|(idx, _)| (series, g, idx)),
+        );
+    }
+    candidates.sort_by_key(|(_, g, idx)| groups[*g].files[*idx].source_episode.is_some());
+
+    let mut holder: HashMap<(i64, i32), (usize, usize)> = HashMap::new();
+    let mut losers: Vec<HashSet<usize>> = vec![HashSet::new(); groups.len()];
+    for (series, g, idx) in candidates {
+        let f = &groups[g].files[idx];
+        let rivals: HashSet<(usize, usize)> = f
+            .episodes()
+            .filter_map(|n| holder.get(&(series, n)).copied())
             .collect();
-        let incoming = source::classify_release_sync(&f.file_name, None);
-        let beats_all = rivals.iter().all(|rival| {
-            let held = &group.files[*rival];
+        let beats_all = rivals.iter().all(|(rival_group, rival)| {
+            let held = &groups[*rival_group].files[*rival];
             let held_class = source::classify_release_sync(&held.file_name, None);
+            let incoming = source::classify_release_sync(&f.file_name, None);
             // Only between two copies of the same episodes: a file of two is
             // larger than either alone.
             let larger_copy = held.episodes() == f.episodes()
+                && held.source_episode.is_some() == f.source_episode.is_some()
                 && held_class.rank() == incoming.rank()
                 && f.size_bytes > held.size_bytes
                 && !source::upgrade_policy::is_revision_upgrade(
@@ -387,19 +410,44 @@ fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
                 )
         });
         if !beats_all {
-            losers.insert(idx);
+            losers[g].insert(idx);
             continue;
         }
-        holder.retain(|_, held| !rivals.contains(held));
-        losers.extend(rivals);
-        for n in span {
-            holder.insert(n, idx);
+        if !rivals.is_empty() {
+            holder.retain(|_, held| !rivals.contains(held));
+        }
+        for (rival_group, rival) in rivals {
+            losers[rival_group].insert(rival);
+        }
+        for n in f.episodes() {
+            holder.insert((series, n), (g, idx));
         }
     }
     losers
 }
 
+/// Every group's projection, for a whole review.
+pub fn project_groups(groups: &[SeriesGroup], ctx: &ProjectionContext<'_>) -> Vec<GroupView> {
+    groups
+        .iter()
+        .zip(&episode_losers(groups))
+        .map(|(g, losers)| project_group_among(g, losers, ctx))
+        .collect()
+}
+
+/// One group's projection when it is the only one.
+#[cfg(test)]
 pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupView {
+    project_groups(std::slice::from_ref(group), ctx).remove(0)
+}
+
+/// One group's projection. `losers` is its entry of [`episode_losers`] over
+/// the whole session.
+pub fn project_group_among(
+    group: &SeriesGroup,
+    losers: &HashSet<usize>,
+    ctx: &ProjectionContext<'_>,
+) -> GroupView {
     let picked = group.picked();
     let kind = if group.skipped {
         GroupKind::Skipped
@@ -424,10 +472,6 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
     // Destination-keyed: a special goes to the Specials folder and an
     // episode to the season folder, and one name is free in each.
     let mut names_taken: HashSet<(&str, String)> = HashSet::new();
-    let losers = episode_losers(
-        group,
-        picked.is_some_and(|e| media::is_tv_format(&e.format)),
-    );
     let series_names = group_names(group);
     let mut counts = GroupCounts::default();
     let files = group
@@ -1072,6 +1116,48 @@ mod tests {
                 ("Show - 03 [BD 1080p].mkv", 376),
             ]),
             [Import, DuplicateEpisode]
+        );
+    }
+
+    #[test]
+    fn two_groups_of_one_series_import_an_episode_once() {
+        let none: HashSet<String> = HashSet::new();
+        let ctx = ctx(&none, &none);
+        let one = |name: &str, series: i64| {
+            let files = vec![file(name, Some(3))];
+            group(files, vec![entry(series, "Show", "Show")], Some(0))
+        };
+        let statuses = |groups: &[SeriesGroup]| -> Vec<FileStatus> {
+            project_groups(groups, &ctx)
+                .iter()
+                .flat_map(|v| v.files.iter().map(|f| f.status))
+                .collect()
+        };
+        use FileStatus::{Deselected, DuplicateEpisode, Import, Skipped};
+
+        // The better copy, whichever card comes first.
+        let (bd, web) = ("Show - 03 [BD 1080p].mkv", "Sho - 03 [WEB 720p].mkv");
+        let mut groups = [one(bd, 1), one(web, 1)];
+        assert_eq!(statuses(&groups), [Import, DuplicateEpisode]);
+        assert_eq!(
+            statuses(&[one(web, 1), one(bd, 1)]),
+            [DuplicateEpisode, Import]
+        );
+        // Left out, its file or its card, it makes room for the other.
+        groups[0].files[0].selected = false;
+        assert_eq!(statuses(&groups), [Deselected, Import]);
+        groups[0].files[0].selected = true;
+        groups[0].skipped = true;
+        assert_eq!(statuses(&groups), [Skipped, Import]);
+        // Another series' episode 3 is another episode.
+        assert_eq!(statuses(&[one(bd, 1), one(web, 2)]), [Import, Import]);
+
+        // Of two like copies, the one whose own name says 3.
+        let mut renumbered = one("Show - 15 [WEB 720p].mkv", 1);
+        renumbered.files[0].source_episode = Some(15);
+        assert_eq!(
+            statuses(&[renumbered, one(web, 1)]),
+            [DuplicateEpisode, Import]
         );
     }
 

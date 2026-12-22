@@ -1,5 +1,6 @@
 {# One series on the import review, returned whole by the group-action handler
-   for an outerHTML swap. Every control is a real form so the page works without
+   for an outerHTML swap, with the other rows of the same series beside it
+   (`g.oob`). Every control is a real form so the page works without
    script.
 
    A compact row, not a card with its file table open (a table per series is too
@@ -8,7 +9,7 @@
    line under it (`details.import-files-panel`; import.js keeps it open across
    its own swaps). With no match, the search is open in place and the box can't
    be ticked. #}
-<section class="import-group import-group-{{ g.kind }}" id="import-group-{{ g.idx }}">
+<section class="import-group import-group-{{ g.kind }}" id="import-group-{{ g.idx }}"{% if g.oob %} hx-swap-oob="true"{% endif %}>
     <div class="import-row">
         {# Include this series or leave it out; the button is for a browser
            without script. #}
@@ -107,7 +108,7 @@
         <summary class="import-files-summary">
             <span class="import-files-count">{{ g.file_count }} file{% if g.file_count != 1 %}s{% endif %} ({{ g.size }}){% if g.kind == "new" || g.kind == "merge" %}:{% endif %}</span>
             {% if g.kind == "new" || g.kind == "merge" %}
-            <span class="import-group-counts"><strong>{{ g.counts.import }}</strong> to import{% if g.counts.replace > 0 %}, <strong>{{ g.counts.replace }}</strong> to replace{% endif %}{% if g.counts.present > 0 %}, {{ g.counts.present }} already have{% endif %}{% if g.counts.downloading > 0 %}, {{ g.counts.downloading }} downloading{% endif %}{% if g.counts.pinned > 0 %}, {{ g.counts.pinned }} pinned{% endif %}{% if g.counts.no_episode > 0 %}, {{ g.counts.no_episode }} without an episode number{% endif %}{% if g.counts.deselected > 0 %}, {{ g.counts.deselected }} excluded{% endif %}{% if g.counts.special > 0 %}, {{ g.counts.special }} to the Specials folder{% endif %}.</span>
+            <span class="import-group-counts"><strong>{{ g.counts.import }}</strong> to import{% if g.counts.replace > 0 %}, <strong>{{ g.counts.replace }}</strong> to replace{% endif %}{% if g.counts.present > 0 %}, {{ g.counts.present }} already have{% endif %}{% if g.counts.downloading > 0 %}, {{ g.counts.downloading }} downloading{% endif %}{% if g.counts.pinned > 0 %}, {{ g.counts.pinned }} pinned{% endif %}{% if g.counts.no_episode > 0 %}, {{ g.counts.no_episode }} without an episode number{% endif %}{% if g.counts.deselected > 0 %}, {{ g.counts.deselected }} excluded{% endif %}{% if g.counts.duplicate > 0 %}, {{ g.counts.duplicate }} duplicate{% if g.counts.duplicate != 1 %}s{% endif %}{% endif %}{% if g.counts.special > 0 %}, {{ g.counts.special }} to the Specials folder{% endif %}.</span>
             {% endif %}
         </summary>
         <div class="rss-table-wrap">

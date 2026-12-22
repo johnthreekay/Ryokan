@@ -40,7 +40,7 @@ Under the title, **From "..."** is the name Ryokan read from your files.
 Two badges are worth checking:
 
 - **Check this match**: the AniList title looks different from the name Ryokan read.
-- **Also matched by ...**: two folders matched the same series. Both are imported into it.
+- **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
 ### The file table
 
@@ -56,7 +56,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | No episode number | Ryokan couldn't read an episode number, so the file isn't imported. |
 | Excluded | You unticked it. |
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
-| Duplicate episode | Another file in this import holds the same episode. The better copy is written, or the larger one if they are the same quality. |
+| Duplicate episode | Another file in this import is the same episode, maybe under the show's other name. The better copy is imported, or the larger one if they are the same quality. Untick that one to import this one instead. |
 | Duplicate name | Another file in this import has the same destination name. Only the first is written. |
 | Special | An OVA or special belonging to a TV series. It goes into the series' `Specials` folder and isn't counted as an episode. |
 

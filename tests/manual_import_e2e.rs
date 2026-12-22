@@ -501,6 +501,15 @@ const MEDIA: &[Media] = &[
         2020,
         None,
     ),
+    (
+        159042,
+        "Tensei Shitara Ken Deshita 2nd Season",
+        "Reincarnated as a Sword Season 2",
+        "ONA",
+        12,
+        2026,
+        None,
+    ),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -535,6 +544,8 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("SPY x FAMILY Cour 2", &[142838]),
     ("Case Closed", &[235, 2512]),
     ("kaguya-sama love is war season 2", &[112641]),
+    ("Reincarnated as a Sword season 2", &[159042]),
+    ("Tensei Shitara Ken Deshita season 2", &[159042]),
 ];
 
 fn media_json(m: &Media) -> serde_json::Value {
@@ -811,6 +822,7 @@ mod imports {
     use super::*;
     use ryokan::AppState;
     use ryokan::models::config::{Config, save_config};
+    use ryokan::models::{episode_tags, series};
     use ryokan::services::manual_import::{
         ImportMode, ImportOptions, ImportReport, ImportSession, SessionStatus, import, session,
     };
@@ -908,6 +920,42 @@ mod imports {
 
         assert_eq!(report.files_written, 1, "{:?}", report.groups);
         assert_eq!(videos(&l.media), [format!("{name}.mkv")]);
+        stop_franchises().await;
+    }
+
+    /// One episode twice, under the show's English and Japanese names, moved
+    /// in: the better copy is imported and the other stays where it was.
+    #[tokio::test]
+    async fn of_two_cards_for_one_episode_the_better_copy_is_imported() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let better = "[SubsPlus+] Reincarnated as a Sword - S02E12 (ADN WEB-DL 1080p AVC AAC) [D4FB94C9].mkv";
+        let worse = "[SubsPlease] Tensei Shitara Ken Deshita S2 - 12 (480p) [92810F8E].mkv";
+        put(&l.src.join("Reincarnated as a Sword").join(better));
+        put(&l.src.join("Tensei Shitara Ken Deshita").join(worse));
+
+        let id = scan(&l, ImportMode::Move).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        assert_eq!(s.groups.len(), 2, "one card a name");
+        let report = confirm(&l, id).await;
+
+        assert_eq!(
+            (report.files_written, report.files_replaced),
+            (1, 0),
+            "{report:?}"
+        );
+        assert_eq!(videos(&l.media), [better]);
+        assert_eq!(videos(&l.src), [worse]);
+        let row = series::get_by_anilist_id(&l.state.db, 159042)
+            .await
+            .unwrap()
+            .unwrap();
+        let tags = episode_tags::get_for_series(&l.state.db, row.id)
+            .await
+            .unwrap();
+        assert_eq!(tags[&12].quality_tag, "WEB-1080p");
         stop_franchises().await;
     }
 }

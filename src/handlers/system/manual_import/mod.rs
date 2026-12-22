@@ -177,6 +177,8 @@ struct GroupCard {
     selectable: bool,
     /// The row's monitor choice (`SeriesGroup.monitor`).
     monitor: String,
+    /// Sent beside another card's answer, to be swapped in by its id.
+    oob: bool,
 }
 
 /// A folder scanned before, on the start page.
@@ -368,11 +370,9 @@ fn confirm_bar(
     }
 }
 
-/// The two out-of-band blocks for a Ready session, from a fresh
-/// projection of every group (pure, no I/O).
-fn oob_totals(session: &ImportSession, ctx: &RenderContext) -> String {
-    let views = project_views(session, ctx);
-    let summary = preview::summarize(session, &views);
+/// The two out-of-band blocks for a Ready session.
+fn oob_totals(session: &ImportSession, ctx: &RenderContext, views: &[GroupView]) -> String {
+    let summary = preview::summarize(session, views);
     let strip = SummaryStripPartial {
         session_id: session.id.clone(),
         root: session.root.display().to_string(),
@@ -562,6 +562,7 @@ fn build_card(
         action_error,
         selectable: group.pick.is_some(),
         monitor: group.monitor.clone(),
+        oob: false,
     }
 }
 
@@ -594,12 +595,7 @@ fn duplicate_for(firsts: &HashMap<i64, String>, group: &manual_import::SeriesGro
 
 /// Every group's outcome projection; what the summary needs.
 fn project_views(session: &ImportSession, ctx: &RenderContext) -> Vec<GroupView> {
-    let proj = ctx.projection();
-    session
-        .groups
-        .iter()
-        .map(|g| preview::project_group(g, &proj))
-        .collect()
+    preview::project_groups(&session.groups, &ctx.projection())
 }
 
 fn build_cards(session: &ImportSession, ctx: &RenderContext) -> (Vec<GroupCard>, Vec<GroupView>) {
@@ -1204,6 +1200,9 @@ pub async fn group_action(
     if !session::exists(&state.import_sessions, &session_id) {
         return htmx_aware_redirect(is_htmx, &session_url(&session_id));
     }
+    let series_at_idx = |s: &ImportSession| s.groups.get(idx).and_then(preview::series_of);
+    let series_before =
+        session::get(&state.import_sessions, &session_id).and_then(|s| series_at_idx(&s));
     let action_error = apply_group_action(&state, &session_id, idx, &form)
         .await
         .err()
@@ -1218,32 +1217,44 @@ pub async fn group_action(
     let Some(session) = session::get(&state.import_sessions, &session_id) else {
         return htmx_aware_redirect(true, &session_url(&session_id));
     };
-    let Some(group) = session.groups.get(idx) else {
+    if idx >= session.groups.len() {
         return htmx_aware_redirect(true, &session_url(&session_id));
-    };
+    }
     let ctx = render_context(&state).await;
-    let view = preview::project_group(group, &ctx.projection());
+    let views = project_views(&session, &ctx);
     let firsts = duplicate_picks(&session);
-    let card = build_card(
-        idx,
-        group,
-        view,
-        &ctx.title_pref,
-        duplicate_for(&firsts, group),
-        action_error,
-    );
-    let partial = GroupPartial {
-        session_id: session_id.clone(),
-        g: card,
-        monitor_choices: ctx.monitor_choices.clone(),
+    let render_card = |i: usize, action_error: String, oob: bool| {
+        let group = &session.groups[i];
+        let mut g = build_card(
+            i,
+            group,
+            views[i].clone(),
+            &ctx.title_pref,
+            duplicate_for(&firsts, group),
+            action_error,
+        );
+        g.oob = oob;
+        GroupPartial {
+            session_id: session_id.clone(),
+            g,
+            monitor_choices: ctx.monitor_choices.clone(),
+        }
+        .render()
+        .unwrap_or_default()
     };
-    // The card, then the summary strip and confirm bar out-of-band so
-    // the totals follow every skip / tick / pick.
-    let html = format!(
-        "{}{}",
-        partial.render().unwrap_or_default(),
-        oob_totals(&session, &ctx)
-    );
+    let mut html = render_card(idx, action_error, false);
+    // Two cards of one series share its episodes: a tick or a pick on one
+    // can hand an episode to the other's copy, or take it back.
+    let touched = [series_before, series_at_idx(&session)];
+    for (i, group) in session.groups.iter().enumerate() {
+        let series = preview::series_of(group);
+        if i != idx && series.is_some() && touched.contains(&series) {
+            html.push_str(&render_card(i, String::new(), true));
+        }
+    }
+    // Then the summary strip and confirm bar, so the totals follow every
+    // skip / tick / pick.
+    html.push_str(&oob_totals(&session, &ctx, &views));
     Html(html).into_response()
 }
 

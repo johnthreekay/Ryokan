@@ -142,6 +142,12 @@ impl CandidateFile {
             None => 0..0,
         }
     }
+
+    /// Whether the file goes to the Specials folder of the series `entry`:
+    /// a special of a TV series, whose number is no episode's.
+    pub fn is_special_of(&self, entry: &AnimeEntry) -> bool {
+        self.special && media::is_tv_format(&entry.format)
+    }
 }
 
 /// What Ryokan already holds for one episode of a matched series.
