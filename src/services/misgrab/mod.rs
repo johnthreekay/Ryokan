@@ -985,6 +985,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sweep_leaves_a_release_whose_file_hyphenates_a_synonym() {
+        let db = pool().await;
+        let title = "Seitokai ni mo Ana wa Aru!";
+        let sid = seed(&db, 191656, title, title).await;
+        let detail: AnimeDetail = serde_json::from_value(serde_json::json!({
+            "id": 191656,
+            "id_mal": 61578,
+            "title_romaji": title,
+            "title_english": "Even the Student Council Has Its Holes!",
+            "title_native": "生徒会にも穴はある！",
+            "synonyms": ["生穴る", "NamaAnaru", "สภานักเรียนฉบับรั่ว!"],
+            "format": "TV",
+            "status": "RELEASING",
+            "status_display": "Releasing",
+            "episodes": 12,
+            "duration": 24,
+            "season": "FALL",
+            "season_year": 2026,
+            "cover_url": "",
+            "banner_url": "",
+            "description": "",
+            "genres": [],
+            "average_score": null,
+            "average_score_display": null,
+            "score_is_ten_point": false,
+            "score_class": "",
+            "next_airing_at": null,
+            "streaming_episodes": [],
+            "relations": [],
+        }))
+        .unwrap();
+        metadata_cache::upsert(&db, sid, 191656, Some(61578), &detail)
+            .await
+            .unwrap();
+        let id = seed_grab(
+            &db,
+            sid,
+            "[Judas] Seitokai ni mo Ana wa Aru! {Even the Student Council Has Its Holes) - S01E11 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)",
+            60,
+        )
+        .await;
+        let client = Arc::new(FakeClient::with_files(&["[Judas] Nama-Anaru - S01E11.mkv"]));
+        let state = state_with(db.clone(), client.clone()).await;
+        let summary = sweep_once_with(&state, false).await.unwrap();
+        assert_eq!((summary.verified, summary.misgrabs), (1, 0));
+        assert!(client.deletes().is_empty());
+        let grab = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!(grab.state, "pending");
+    }
+
+    #[tokio::test]
     async fn sweep_removes_blocklists_and_marks_action_for_misgrab() {
         let db = pool().await;
         let sid = seed(

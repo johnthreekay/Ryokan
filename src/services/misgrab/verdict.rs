@@ -26,6 +26,11 @@ pub const SAMPLE_LIMIT: usize = 5;
 /// Share of an alias's distinctive tokens a file must carry to count as
 /// naming that alias. The title gate's figure.
 pub const FILE_MATCH_RATIO: f32 = 0.6;
+/// The shortest word [`joined_words`] gives. Shorter ones meet by chance:
+/// "Togainu no Chi" is not "Ame Nochi Hare".
+const JOINED_MIN_CHARS: usize = 6;
+/// The most words [`joined_words`] joins, so a long name stays cheap.
+const JOINED_MAX_WORDS: usize = 6;
 
 /// Release-side words that appear in file names without saying which
 /// series the file belongs to. `normalize_title` already drops bracket
@@ -229,9 +234,26 @@ pub(crate) fn normalize_path(path: &str) -> String {
 pub(crate) fn content_tokens(normalized_path: &str) -> HashSet<String> {
     token_set(normalized_path)
         .into_iter()
-        .filter(|t| !is_generic_title_token(t))
-        .filter(|t| !FILE_NOISE_TOKENS.contains(&t.as_str()))
-        .filter(|t| !is_structural_token(t))
+        .filter(|t| is_content_token(t))
+        .collect()
+}
+
+fn is_content_token(t: &str) -> bool {
+    !is_generic_title_token(t) && !FILE_NOISE_TOKENS.contains(&t) && !is_structural_token(t)
+}
+
+/// Every run of adjacent words of a normalized title, written as one word:
+/// "nama anaru" gives "namaanaru". AniList and the groups disagree on where
+/// a name has a space or a hyphen ("NamaAnaru" and "Nama-Anaru", "Aoashi"
+/// and "Ao Ashi"). A run needs a content token, or "the animation" and
+/// "season 2" would tie any two shows.
+fn joined_words(normalized: &str) -> Vec<String> {
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    (2..=JOINED_MAX_WORDS)
+        .flat_map(|len| words.windows(len))
+        .filter(|run| run.iter().any(|word| is_content_token(word)))
+        .map(|run| run.concat())
+        .filter(|joined| joined.chars().count() >= JOINED_MIN_CHARS)
         .collect()
 }
 
@@ -303,10 +325,14 @@ fn is_structural_token(t: &str) -> bool {
 /// and episode titles are real words too, and for a series titled with a
 /// number ("86") they can be the only Latin words in the path.
 ///
+/// A word of `known` (see [`alias_words`]) that the title writes as several
+/// is claimed too.
+///
 /// `memo` shares the per-segment parse across files of one pack, which sit
 /// under the same folders.
 pub(crate) fn claimed_title_tokens(
     path: &str,
+    known: &HashSet<String>,
     memo: &mut HashMap<String, HashSet<String>>,
 ) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -315,7 +341,7 @@ pub(crate) fn claimed_title_tokens(
             out.extend(cached.iter().cloned());
             continue;
         }
-        let tokens = segment_title_tokens(segment);
+        let tokens = segment_title_tokens(segment, known);
         out.extend(tokens.iter().cloned());
         memo.insert(segment.to_string(), tokens);
     }
@@ -323,7 +349,7 @@ pub(crate) fn claimed_title_tokens(
 }
 
 /// The title tokens one folder or file name claims.
-fn segment_title_tokens(segment: &str) -> HashSet<String> {
+fn segment_title_tokens(segment: &str, known: &HashSet<String>) -> HashSet<String> {
     let Some(title) = library_link::extract_anime_title(segment) else {
         return HashSet::new();
     };
@@ -338,7 +364,13 @@ fn segment_title_tokens(segment: &str) -> HashSet<String> {
     {
         return HashSet::new();
     }
-    content_tokens(&normalized)
+    let mut tokens = content_tokens(&normalized);
+    tokens.extend(
+        joined_words(&normalized)
+            .into_iter()
+            .filter(|word| known.contains(word)),
+    );
+    tokens
 }
 
 /// Only tokens written with Latin letters count as signal. A file named
@@ -434,13 +466,15 @@ pub(crate) fn file_matches_any(
     None
 }
 
-/// Every content token any alias contributes. A file that shares even
-/// one of these is ambiguous (abbreviated fansub names like "JoJo
-/// Stardust"), never a misgrab.
-fn alias_content_tokens(aliases: &[String]) -> HashSet<String> {
+/// Every content token any alias contributes, and its [`joined_words`]. A
+/// file that shares even one of these is ambiguous (abbreviated fansub names
+/// like "JoJo Stardust"), never a misgrab.
+fn alias_words(aliases: &[String]) -> HashSet<String> {
     let mut out = HashSet::new();
     for alias in aliases {
-        out.extend(content_tokens(&normalize_title(alias)));
+        let normalized = normalize_title(alias);
+        out.extend(content_tokens(&normalized));
+        out.extend(joined_words(&normalized));
     }
     out
 }
@@ -501,9 +535,10 @@ pub(crate) fn apply_identity(
         }
         Verdict::Verified { .. } => {
             let mut memo: HashMap<String, HashSet<String>> = HashMap::new();
+            let no_aliases = HashSet::new();
             let titled: Vec<&&String> = media
                 .iter()
-                .filter(|f| has_title_signal(&claimed_title_tokens(f, &mut memo)))
+                .filter(|f| has_title_signal(&claimed_title_tokens(f, &no_aliases, &mut memo)))
                 .collect();
             let all_rivals = !titled.is_empty()
                 && titled.iter().all(|f| {
@@ -558,7 +593,7 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
         .cloned()
         .collect();
 
-    let known = alias_content_tokens(&aliases);
+    let known = alias_words(&aliases);
     let prepared = prepare_aliases(&aliases, input.franchise_names);
     let mut claimed_memo: HashMap<String, HashSet<String>> = HashMap::new();
     let mut any_signal = false;
@@ -577,7 +612,7 @@ fn assess_names(input: &VerdictInput<'_>) -> Verdict {
         // bracket every field (`[Group][Show Title][05][1080p].mkv`), and
         // the normalized path drops bracketed text: without this a file
         // naming the series exactly would read "a title, and not ours".
-        let claimed = claimed_title_tokens(file, &mut claimed_memo);
+        let claimed = claimed_title_tokens(file, &known, &mut claimed_memo);
         if !claimed.is_subset(&path_tokens) {
             path_tokens.extend(claimed.iter().cloned());
             if let Some(alias) = file_matches_any(&normalized, &path_tokens, &prepared) {
@@ -727,6 +762,79 @@ mod tests {
             0,
         );
         assert_eq!(v.as_str(), "misgrab", "{v:?}");
+    }
+
+    #[test]
+    fn a_name_spaced_unlike_the_alias_is_not_a_misgrab() {
+        // Real files whose whole title is a name AniList writes as one word.
+        let v = run(
+            &[
+                "Seitokai ni mo Ana wa Aru!",
+                "Even the Student Council Has Its Holes!",
+                "生徒会にも穴はある！",
+                "生穴る",
+                "NamaAnaru",
+                "สภานักเรียนฉบับรั่ว!",
+            ],
+            &[],
+            &["[Judas] Nama-Anaru - S01E11.mkv"],
+            1,
+        );
+        match v {
+            Verdict::Verified { matched_alias, .. } => assert_eq!(matched_alias, "NamaAnaru"),
+            other => panic!("expected verified, got {other:?}"),
+        }
+        for file in [
+            "[Erai-raws] Ao Ashi Season 2 - 03 [1080p CR WEB-DL AVC AAC][MultiSub][B0682CF9].mkv",
+            "[SubsPlease] Ao Ashi S2 - 01 (1080p) [6DCF3E95].mkv",
+            "[Onalrie] Ao Ashi - S02E03 [1080p WEBRip AV1].mkv",
+        ] {
+            let v = run(
+                &["Aoashi 2nd Season", "Aoashi Season 2", "アオアシ 第2期"],
+                &["Aoashi", "アオアシ"],
+                &[file],
+                2,
+            );
+            assert_eq!(v.as_str(), "verified", "{file}: {v:?}");
+        }
+        // One word of a longer title: related, not a match.
+        let v = run(
+            &["Let's Go Kaikigumi", "Let's go KAIKIGUMI"],
+            &[],
+            &["[Judas] Kaiki-gumi - S01E01.mkv"],
+            1,
+        );
+        assert_eq!(v.as_str(), "unverifiable", "{v:?}");
+        // The file writes as one what the alias writes apart.
+        let v = run(
+            &["HUNTER×HUNTER: Phantom Rouge"],
+            &[],
+            &["[Group] HunterxHunter PhantomRouge - 01 [1080p].mkv"],
+            0,
+        );
+        assert_eq!(v.as_str(), "unverifiable", "{v:?}");
+    }
+
+    #[test]
+    fn words_joined_by_chance_do_not_spare_another_show() {
+        for (own, file) in [
+            // "Season 2" in the file is no word of the name.
+            (
+                "Kowaremono Season2",
+                "[Group] Grisaia Phantom Trigger Season 2 - 01 [1080p].mkv",
+            ),
+            (
+                "Kowaremono TheAnimation",
+                "[Group] Grisaia Phantom Trigger The Animation - 01 [1080p].mkv",
+            ),
+            (
+                "Togainu no Chi",
+                "[Group] Senpai wa Otokonoko - Ame Nochi Hare - 01 [1080p].mkv",
+            ),
+        ] {
+            let v = run(&[own], &[], &[file], 0);
+            assert!(v.is_misgrab(), "{own} / {file}: {v:?}");
+        }
     }
 
     #[test]
