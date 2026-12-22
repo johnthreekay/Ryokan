@@ -58,7 +58,7 @@ async fn mount(server: &MockServer, held: bool, lists: &[Option<[i32; 2]>]) {
 }
 
 /// The `POST`s after the login: the endpoint's name and the form.
-async fn posts(server: &MockServer) -> Vec<(String, String)> {
+pub(super) async fn posts(server: &MockServer) -> Vec<(String, String)> {
     let requests = server.received_requests().await.unwrap_or_default();
     requests
         .iter()
@@ -73,7 +73,7 @@ async fn posts(server: &MockServer) -> Vec<(String, String)> {
         .collect()
 }
 
-fn names(posts: &[(String, String)]) -> Vec<&str> {
+pub(super) fn names(posts: &[(String, String)]) -> Vec<&str> {
     posts.iter().map(|(name, _)| name.as_str()).collect()
 }
 
@@ -98,6 +98,58 @@ async fn the_files_are_picked_before_the_torrent_starts() {
         assert!(posts[0].1.contains(field), "{field} in {}", posts[0].1);
     }
     assert!(posts[1].1.contains("id=0&priority=0"), "{}", posts[1].1);
+}
+
+/// The pack's files, one of them at priority 0. Wins over [`mount`]'s.
+async fn mount_pack_with_a_skipped_file(server: &MockServer) {
+    let file = |name: &str, priority: i32| serde_json::json!({"name": name, "size": 1, "progress": 0.0, "priority": priority});
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            file("Pack/readme.txt", 0),
+            file("Pack/Show S2 - 01.mkv", 1),
+            file("Pack/Show S2 - 02.mkv", 1),
+        ])))
+        .mount(server)
+        .await;
+}
+
+/// qBittorrent's "Excluded file names" sets the matching files of a fresh
+/// add to priority 0. No earlier grab chose them.
+#[tokio::test]
+async fn a_file_qbittorrent_excludes_by_itself_does_not_stop_the_narrowing() {
+    let (server, client) = new_fixture().await;
+    mount_pack_with_a_skipped_file(&server).await;
+    mount(&server, false, &[None]).await;
+
+    let outcome = client
+        .add_torrent_with_file_filter(LINK, HASH, &mut |_| Some(vec![1]))
+        .await
+        .unwrap();
+
+    assert!(matches!(outcome, SelectiveOutcome::Filtered(ids) if ids == [1]));
+    let posts = posts(&server).await;
+    assert_eq!(names(&posts), ["add", "filePrio", "filePrio", "start"]);
+    assert!(posts[1].1.contains("id=0%7C2&priority=0"), "{}", posts[1].1);
+    assert!(posts[2].1.contains("id=1&priority=1"), "{}", posts[2].1);
+}
+
+/// In a torrent that was there the same file is an earlier grab's choice:
+/// what that grab wants stays wanted.
+#[tokio::test]
+async fn a_torrent_narrowed_before_only_gains_files() {
+    let (server, client) = new_fixture().await;
+    mount_pack_with_a_skipped_file(&server).await;
+    mount(&server, true, &[None]).await;
+
+    client
+        .add_torrent_with_file_filter(LINK, HASH, &mut |_| Some(vec![0, 1]))
+        .await
+        .unwrap();
+
+    let posts = posts(&server).await;
+    assert_eq!(names(&posts), ["filePrio", "start"]);
+    assert!(posts[0].1.contains("id=0&priority=1"), "{}", posts[0].1);
 }
 
 /// Nothing to narrow: the held torrent is let go.

@@ -434,6 +434,25 @@ async fn a_download_narrowed_before_only_gains_files() {
     assert_eq!(client.calls(), ["take [1]", "start"]);
 }
 
+/// A sample qBittorrent skips by itself ("Excluded file names") is no
+/// choice an earlier grab made.
+#[tokio::test]
+async fn a_sample_the_client_skipped_does_not_stop_the_narrowing() {
+    let mut files = films();
+    files.push(DownloadFile {
+        name: "Sample/sample.mkv".to_string(),
+        wanted: false,
+        ..films().remove(0)
+    });
+    let client = PackClient::new(Add::NoListYet, files);
+    let (state, series_id) = library(&client, true).await;
+    owed_grab(&state.db, series_id).await;
+
+    settle_owed(&state).await;
+
+    assert_eq!(client.calls(), ["skip [0, 2, 3]", "start"]);
+}
+
 /// A download the person ended is not started again, and grabbing the
 /// release afresh starts with nothing owed.
 #[tokio::test]

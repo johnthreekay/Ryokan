@@ -892,9 +892,10 @@ impl DownloadClient for QbitClient {
     /// at its file list with nothing downloaded, for the caller to narrow
     /// and start.
     ///
-    /// A file already at priority 0 means an earlier grab narrowed this
-    /// torrent: then only the new picks go from skip to normal, and
-    /// files already wanted are left alone.
+    /// A file already at priority 0 in a torrent that was there means an
+    /// earlier grab narrowed it: then only the new picks go from skip to
+    /// normal, and files already wanted are left alone. In a fresh add it
+    /// is qBittorrent's own doing (its "Excluded file names").
     async fn add_torrent_with_file_filter(
         &self,
         url: &str,
@@ -938,7 +939,8 @@ impl DownloadClient for QbitClient {
             }
         };
 
-        let already_narrowed = files.iter().any(|f| f.priority == 0);
+        let already_narrowed =
+            outcome == AddOutcome::AlreadyPresent && files.iter().any(|f| f.priority == 0);
 
         if already_narrowed {
             let to_bump: Vec<usize> = new_keep_ids

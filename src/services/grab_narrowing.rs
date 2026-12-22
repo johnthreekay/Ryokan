@@ -24,7 +24,7 @@ use crate::models::log::LogCategory;
 use crate::models::{metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::{self, DownloadClient, DownloadFile, SelectiveOutcome};
-use crate::services::{auto_search, logger};
+use crate::services::{auto_search, logger, post_processing};
 
 /// How long the task started at the grab waits for the file list.
 const LIST_WAIT: Duration = Duration::from_secs(180);
@@ -305,9 +305,11 @@ async fn narrow_and_start(
     if let Some(kept) = &kept {
         // A skipped video means the download was narrowed before (by an
         // earlier grab, or by hand in the client): only add to it. Other
-        // files don't, since qBittorrent skips the names it is set to
-        // exclude by itself.
-        let narrowed_before = files.iter().any(|f| !f.wanted && is_video(f));
+        // files and samples don't, since qBittorrent skips the names it is
+        // set to exclude by itself.
+        let narrowed_before = files
+            .iter()
+            .any(|f| !f.wanted && is_video(f) && !post_processing::is_sample_file(&f.name));
         let ids: Vec<usize> = if narrowed_before {
             kept.iter().copied().filter(|&i| !files[i].wanted).collect()
         } else {
