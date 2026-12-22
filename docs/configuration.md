@@ -24,8 +24,8 @@ A dimmed setting doesn't do anything because a setting it depends on is off. Hov
     A subtitle belongs to a video when one of these is true:
 
     - its name starts with the video's name
-    - it has the same episode number
     - its folder is named after the video, as in a pack's `Subs/` layout
+    - it has the same episode number (a special's number isn't an episode's) and isn't named after another video in the download
 
     Otherwise, if a download has only one video, every subtitle goes with it. Ryokan numbers duplicates.
 

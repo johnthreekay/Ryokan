@@ -3799,17 +3799,22 @@ async fn import_torrent(
                             .filter(|p| resolves_to_file_inside(p, Path::new(&source_base)))
                             .collect()
                     };
-                    // Every video, wanted or not: `find_subtitles`' lone
+                    // Every video, wanted or not: a subtitle named after
+                    // one left unticked is still that one's, and the lone
                     // video rule must not fire for a pack narrowed to one.
-                    let videos_in_download =
-                        files.iter().filter(|f| is_video_file(&f.name)).count();
+                    let videos: Vec<&Path> = files
+                        .iter()
+                        .filter(|f| is_video_file(&f.name))
+                        .map(|f| Path::new(&f.name))
+                        .collect();
                     let report = extras::import_subtitles(
                         &cfg.post_processing_mode,
                         &src,
                         &dest_video,
                         name_span,
+                        &series_anchors,
                         &candidates,
-                        videos_in_download,
+                        &videos,
                     )
                     .await;
                     if report.skipped > 0 {

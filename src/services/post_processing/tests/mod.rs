@@ -25,6 +25,7 @@ mod lone_video;
 mod media_server_files;
 mod owed_narrowing;
 mod own_season;
+mod pack_subtitles;
 mod run_once;
 mod sabnzbd_failures;
 mod sabnzbd_output;
