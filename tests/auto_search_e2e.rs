@@ -3800,6 +3800,378 @@ async fn auto_search_episode_handler_leaves_a_later_shows_release() {
     unset_nyaa_base();
 }
 
+/// One SPY x FAMILY entry, as each provider has it.
+struct SpyEntry {
+    anilist: i64,
+    mal: i64,
+    kitsu: &'static str,
+    title: &'static str,
+    english: &'static str,
+    mal_title: &'static str,
+    episodes: i32,
+    start: &'static str,
+    end: &'static str,
+    /// MAL's relations: the relation and the related entry's MAL id.
+    related: &'static [(&'static str, i64)],
+}
+
+const SPY_FIRST: SpyEntry = SpyEntry {
+    anilist: 140960,
+    mal: 50265,
+    kitsu: "45398",
+    title: "SPY×FAMILY",
+    english: "SPY x FAMILY",
+    mal_title: "Spy x Family",
+    episodes: 12,
+    start: "2022-04-09",
+    end: "2022-06-25",
+    related: &[("Sequel", 50602)],
+};
+const SPY_COUR2: SpyEntry = SpyEntry {
+    anilist: 142838,
+    mal: 50602,
+    kitsu: "45613",
+    title: "SPY×FAMILY Part 2",
+    english: "SPY x FAMILY Cour 2",
+    mal_title: "Spy x Family Part 2",
+    episodes: 13,
+    start: "2022-10-01",
+    end: "2022-12-24",
+    related: &[("Prequel", 50265), ("Sequel", 53887)],
+};
+const SPY_SECOND: SpyEntry = SpyEntry {
+    anilist: 158927,
+    mal: 53887,
+    kitsu: "46873",
+    title: "SPY×FAMILY Season 2",
+    english: "SPY x FAMILY Season 2",
+    mal_title: "Spy x Family Season 2",
+    episodes: 12,
+    start: "2023-10-07",
+    end: "2023-12-23",
+    related: &[("Prequel", 50602)],
+};
+const SPY_FAMILY: [&SpyEntry; 3] = [&SPY_FIRST, &SPY_COUR2, &SPY_SECOND];
+
+const SPY_FIRST_SEASON_02: (&str, u64) = (
+    "[SubsPlease] Spy x Family - 02 (1080p) [6C0C407E].mkv",
+    1515703,
+);
+const SPY_SECOND_SEASON_02: (&str, u64) = (
+    "[Erai-raws] Spy x Family Season 2 - 02 [1080p][Multiple Subtitle]",
+    1729078,
+);
+
+impl SpyEntry {
+    fn year(&self) -> i32 {
+        self.start[..4].parse().unwrap()
+    }
+
+    fn anilist_detail(&self) -> AnimeDetail {
+        let mut d = detail_for(self.anilist, self.title);
+        d.id_mal = Some(self.mal);
+        d.title_english = self.english.into();
+        d.episodes = Some(self.episodes);
+        d.season_year = Some(self.year());
+        d.end_year = Some(self.year());
+        d
+    }
+
+    fn mal_answer(&self) -> serde_json::Value {
+        let relations: Vec<serde_json::Value> = self
+            .related
+            .iter()
+            .map(|(relation, mal)| {
+                serde_json::json!({
+                    "relation": relation,
+                    "entry": [{ "mal_id": mal, "type": "anime", "name": "", "url": "" }]
+                })
+            })
+            .collect();
+        serde_json::json!({ "data": {
+            "mal_id": self.mal,
+            "title": self.mal_title,
+            "title_english": self.mal_title,
+            "title_japanese": null,
+            "type": "TV",
+            "status": "Finished Airing",
+            "episodes": self.episodes,
+            "year": self.year(),
+            "aired": {
+                "from": format!("{}T00:00:00+00:00", self.start),
+                "to": format!("{}T00:00:00+00:00", self.end)
+            },
+            "relations": relations
+        }})
+    }
+
+    /// MAL's answer for the entry, `times` times.
+    async fn mount_mal(&self, providers: &MockServer, times: impl Into<Option<u64>>) {
+        let mock = Mock::given(method("GET"))
+            .and(path(format!("/anime/{}/full", self.mal)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(self.mal_answer()));
+        match times.into() {
+            Some(n) => mock.up_to_n_times(n).mount(providers).await,
+            None => mock.mount(providers).await,
+        }
+    }
+
+    /// Kitsu's record, found by the entry's MAL id. It names no relations.
+    async fn mount_kitsu(&self, providers: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/mappings"))
+            .and(query_param("filter[externalId]", self.mal.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{ "id": "1", "type": "mappings" }],
+                "included": [{
+                    "id": self.kitsu,
+                    "type": "anime",
+                    "attributes": {
+                        "canonicalTitle": self.title,
+                        "titles": {
+                            "en": self.english,
+                            "en_jp": self.title,
+                            "ja_jp": self.title
+                        },
+                        "subtype": "TV",
+                        "status": "finished",
+                        "episodeCount": self.episodes,
+                        "startDate": self.start,
+                        "endDate": self.end
+                    }
+                }]
+            })))
+            .expect(1..)
+            .mount(providers)
+            .await;
+    }
+}
+
+/// 503 for whatever no other mock answers.
+async fn mount_outage(providers: &MockServer) {
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(503))
+        .mount(providers)
+        .await;
+}
+
+/// Nyaa listing `releases` (name, id) for every search, the first with
+/// the most seeders.
+async fn spy_nyaa_listing(releases: &[(&str, u64)]) -> MockServer {
+    let nyaa = MockServer::start().await;
+    let rows: String = releases
+        .iter()
+        .enumerate()
+        .map(|(i, (name, id))| {
+            nyaa_row(
+                &format!("{id:040}"),
+                *id,
+                name,
+                "1.4 GiB",
+                40 - 31 * i as i32,
+            )
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&nyaa)
+        .await;
+    set_nyaa_base(&nyaa.uri());
+    nyaa
+}
+
+/// SPY x FAMILY Season 2 in the library as a healthy AniList refresh left
+/// it, with its two earlier entries cached.
+async fn seed_spy_second_season(state: &AppState) {
+    let [first, cour2, second] = SPY_FAMILY.map(SpyEntry::anilist_detail);
+    let series_id = seed_series_with_cache(state, second.id, &second.title_romaji).await;
+    sqlx::query(
+        "UPDATE series SET mal_id = 53887, episodes = 12, cumulative_prior_episodes = 25, \
+         cumulative_offset_source = 'walk', cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, second.id, second.id_mal, &second)
+        .await
+        .unwrap();
+    seed_relatives_in_caches(&state.db, &first, &[(&cour2, "SEQUEL")]).await;
+    seed_relatives_in_caches(&state.db, &second, &[(&cour2, "PREQUEL")]).await;
+}
+
+/// What the automatic search grabs for episode 2 of the series `id`.
+async fn grabbed_for_episode_two(state: &AppState, id: i64) -> Vec<String> {
+    let result = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((id, 2_i32)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    let axum::response::Json(report) = result.expect("auto-search must succeed");
+    report
+        .grabbed
+        .into_iter()
+        .map(|hit| hit.release_title)
+        .collect()
+}
+
+/// The scheduled metadata refresh.
+async fn refresh_metadata(state: &AppState) {
+    ryokan::services::metadata_sync::refresh_all_series_metadata(&state.db)
+        .await
+        .expect("no other sweep holds the lock");
+}
+
+/// The automatic search for SPY x FAMILY Season 2 episode 2 when Nyaa
+/// lists only the first season's `- 02`, before and after "Rebuild
+/// metadata cache" is pressed with AniList and MAL down and Kitsu up.
+/// Kitsu's record names no other season. Written over the series' own, it
+/// left the search nothing to turn the first season's release away with.
+#[tokio::test]
+async fn a_rebuild_only_kitsu_answers_leaves_another_season_s_release_refused() {
+    let _gate = ENV_LOCK.lock().await;
+    ryokan::services::anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    let _nyaa = spy_nyaa_listing(&[SPY_FIRST_SEASON_02]).await;
+    let providers = MockServer::start().await;
+    SPY_SECOND.mount_kitsu(&providers).await;
+    mount_outage(&providers).await;
+    set_provider_bases(&providers.uri());
+
+    let state = build_state().await;
+    seed_spy_second_season(&state).await;
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let before = grabbed_for_episode_two(&state, SPY_SECOND.anilist).await;
+    let counts = ryokan::services::metadata_sync::rebuild_cached_metadata_for_all(&state.db)
+        .await
+        .expect("no other sweep holds the lock");
+    let after = grabbed_for_episode_two(&state, SPY_SECOND.anilist).await;
+    unset_nyaa_base();
+    unset_provider_bases();
+
+    assert!(before.is_empty(), "{before:?}");
+    assert!(after.is_empty(), "{after:?}");
+    assert!(client.add_calls().is_empty());
+    assert_eq!(counts, (0, 1, 0));
+    ryokan::services::anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
+/// What is grabbed for the second season after a metadata sweep in which
+/// AniList is down and MAL starts refusing partway: it answers for the
+/// second season, and Kitsu for the cour before it. Kitsu's record of that
+/// cour, cached, deleted the link through which the second season's search
+/// finds the first season, and the first season's better-seeded `- 02`
+/// was grabbed.
+async fn grabbed_after_kitsu_answers_for_the_prequel(rebuild: bool) -> Vec<String> {
+    let _gate = ENV_LOCK.lock().await;
+    ryokan::services::anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    let _nyaa = spy_nyaa_listing(&[SPY_FIRST_SEASON_02, SPY_SECOND_SEASON_02]).await;
+    let providers = MockServer::start().await;
+    SPY_SECOND.mount_mal(&providers, None).await;
+    // Once, for the second season's relation card.
+    SPY_COUR2.mount_mal(&providers, 1).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/anime/{}/full", SPY_COUR2.mal)))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+        .mount(&providers)
+        .await;
+    SPY_COUR2.mount_kitsu(&providers).await;
+    mount_outage(&providers).await;
+    set_provider_bases(&providers.uri());
+
+    let state = build_state().await;
+    seed_spy_second_season(&state).await;
+    let _client = install_recording_default_torrent_client(&state).await;
+    if rebuild {
+        let counts = ryokan::services::metadata_sync::rebuild_cached_metadata_for_all(&state.db)
+            .await
+            .expect("no other sweep holds the lock");
+        assert_eq!(counts, (1, 0, 0));
+    } else {
+        refresh_metadata(&state).await;
+    }
+    let grabbed = grabbed_for_episode_two(&state, SPY_SECOND.anilist).await;
+    unset_nyaa_base();
+    unset_provider_bases();
+    ryokan::services::anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+    grabbed
+}
+
+#[tokio::test]
+async fn a_rebuild_keeps_the_links_of_a_prequel_only_kitsu_answers_for() {
+    assert_eq!(
+        grabbed_after_kitsu_answers_for_the_prequel(true).await,
+        [SPY_SECOND_SEASON_02.0]
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_links_of_a_prequel_only_kitsu_answers_for() {
+    assert_eq!(
+        grabbed_after_kitsu_answers_for_the_prequel(false).await,
+        [SPY_SECOND_SEASON_02.0]
+    );
+}
+
+/// SPY x FAMILY added while AniList was down, so its entries are held
+/// under their MAL ids. MAL answered one refresh and fails the next, which
+/// Kitsu answers. Taking Kitsu's record as each series' own deleted every
+/// link between them, and the second season's search grabbed the first
+/// season's `- 02`.
+#[tokio::test]
+async fn mal_sourced_series_only_kitsu_answers_for_keep_their_links() {
+    let _gate = ENV_LOCK.lock().await;
+    ryokan::services::anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+
+    let _nyaa = spy_nyaa_listing(&[SPY_FIRST_SEASON_02, SPY_SECOND_SEASON_02]).await;
+    let healthy = MockServer::start().await;
+    for entry in SPY_FAMILY {
+        entry.mount_mal(&healthy, None).await;
+    }
+    mount_outage(&healthy).await;
+    set_provider_bases(&healthy.uri());
+
+    let state = build_state().await;
+    let mut second = 0;
+    for entry in SPY_FAMILY {
+        second = ryokan::test_support::seed_series(&state.db, -entry.mal, entry.mal_title).await;
+        sqlx::query("UPDATE series SET mal_id = ?, status = 'FINISHED' WHERE id = ?")
+            .bind(entry.mal)
+            .bind(second)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+    let _client = install_recording_default_torrent_client(&state).await;
+    refresh_metadata(&state).await;
+
+    ryokan::services::jikan::reset_state_for_tests().await;
+    let outage = MockServer::start().await;
+    for entry in SPY_FAMILY {
+        entry.mount_kitsu(&outage).await;
+    }
+    mount_outage(&outage).await;
+    set_provider_bases(&outage.uri());
+    refresh_metadata(&state).await;
+
+    let grabbed = grabbed_for_episode_two(&state, second).await;
+    unset_nyaa_base();
+    unset_provider_bases();
+    assert_eq!(grabbed, [SPY_SECOND_SEASON_02.0]);
+    ryokan::services::anilist::reset_state_for_tests();
+    ryokan::services::jikan::reset_state_for_tests().await;
+}
+
 /// Hunter x Hunter 2011 tracked with the alternate title `Hunter x
 /// Hunter`, and `[DP] Hunter x Hunter - 003`: the name is the 1999
 /// series' exactly and, through the alternate, the 2011 one's too.

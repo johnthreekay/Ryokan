@@ -800,7 +800,7 @@ pub async fn api_rebuild_cached_metadata(
         type Outcome = Result<(usize, usize, usize), String>;
         let (status, detail, payload): (&str, String, Option<Outcome>) = match middle.await {
             Ok(Ok(Ok((rebuilt, skipped, failed)))) => {
-                let st = if failed > 0 { "warn" } else { "ok" };
+                let st = if failed + skipped > 0 { "warn" } else { "ok" };
                 (
                     st,
                     format!("{rebuilt} series rebuilt, {skipped} skipped, {failed} failed"),
@@ -868,7 +868,7 @@ pub async fn api_rebuild_cached_metadata(
     );
 
     Ok(Json(serde_json::json!({
-        "ok": failed == 0,
+        "ok": failed + skipped == 0,
         "rebuilt": rebuilt,
         "skipped": skipped,
         "failed": failed,
