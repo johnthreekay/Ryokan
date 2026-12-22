@@ -3,9 +3,15 @@
 //! Full-width forms become ASCII, CJK brackets become `[` / `]`, dashes and
 //! wave dashes become `-` / `~`, a `★...★` decoration is dropped, and a
 //! trailing video or subtitle extension is cut off (a video one marks the
-//! title as naming a single file). Case is kept: the uppercase-only rules
-//! (Roman numerals, PROPER / REPACK) read it. HTML entities are not decoded
-//! here; every ingress already decodes them once.
+//! title as naming a single file), and a bit depth written as two words is
+//! joined into one. Case is kept: the uppercase-only rules (Roman numerals,
+//! PROPER / REPACK) read it. HTML entities are not decoded here; every
+//! ingress already decodes them once.
+
+use std::borrow::Cow;
+
+use super::rules::classify_word;
+use super::vocab::Class;
 
 /// Longest title read, cut on a char boundary. Matches the cap the file
 /// parser uses (`media::MAX_RELEASE_TITLE_BYTES`).
@@ -43,7 +49,72 @@ pub(super) fn normalize(input: &str) -> Normalized {
     }
     let text = drop_star_decoration(&text);
     let (text, single_file) = cut_extension(text.trim());
-    Normalized { text, single_file }
+    Normalized {
+        text: join_bit_depth(&text).into_owned(),
+        single_file,
+    }
+}
+
+/// `BDRip.10.bits.DD`, `HEVC 10 bit`: joined into the word the vocabulary
+/// knows (`10bits`), so that no rule reads the number as an episode.
+/// `10 Bit by Bit` is an episode and its title: words that go on as a
+/// title keep the number, unless metadata comes right before it.
+pub(super) fn join_bit_depth(text: &str) -> Cow<'_, str> {
+    const GAP: [char; 3] = [' ', '.', '_'];
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, _) in text.match_indices(['b', 'B']) {
+        let word = text[at..].split(|c: char| !c.is_alphanumeric()).next();
+        let Some(word) =
+            word.filter(|w| w.eq_ignore_ascii_case("bit") || w.eq_ignore_ascii_case("bits"))
+        else {
+            continue;
+        };
+        let before = text[..at].trim_end_matches(GAP);
+        let name = before.trim_end_matches(|c: char| c.is_ascii_digit());
+        if before.len() == at
+            || !matches!(&before[name.len()..], "8" | "10" | "12")
+            || name.ends_with(char::is_alphanumeric)
+        {
+            continue;
+        }
+        let after = &text[at + word.len()..];
+        let next = after
+            .strip_prefix('-')
+            .unwrap_or(after)
+            .trim_start_matches(GAP);
+        let goes_on = next.starts_with(char::is_alphanumeric);
+        let not_in_word = |c: char| !(c.is_alphanumeric() || c == '-');
+        let next = next.split(not_in_word).next().unwrap_or_default();
+        let previous = name
+            .trim_end_matches(GAP)
+            .rsplit(not_in_word)
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('-');
+        if goes_on
+            && !is_metadata(next)
+            && !next.split('-').next().is_some_and(is_metadata)
+            && !is_metadata(previous)
+            && !previous.rsplit('-').next().is_some_and(is_metadata)
+        {
+            continue;
+        }
+        out.push_str(&text[copied..before.len()]);
+        copied = at;
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
+}
+
+fn is_metadata(word: &str) -> bool {
+    matches!(
+        classify_word(&word.to_lowercase()),
+        Class::Meta | Class::Resolution(_)
+    )
 }
 
 fn map_char(c: char) -> char {
@@ -154,6 +225,36 @@ mod tests {
         );
         assert!(n.single_file);
         assert!(!normalize("Show.S01.1080p.WEB").single_file);
+    }
+
+    #[test]
+    fn a_bit_depth_in_two_words_becomes_one() {
+        for (text, joined) in [
+            ("BDRip.10.bits.DD.x265", "BDRip.10bits.DD.x265"),
+            ("[1080p HEVC  10 bits DDP]", "[1080p HEVC  10bits DDP]"),
+            ("[HEVC][10 bit][Opus]", "[HEVC][10bit][Opus]"),
+            ("x265_8_Bit", "x265_8Bit"),
+            ("x265.10.bit-GROUP", "x265.10bit-GROUP"),
+            ("Blu-ray 10 bits GROUP", "Blu-ray 10bits GROUP"),
+            ("Show 12 bit Blu-ray", "Show 12bit Blu-ray"),
+            ("x265 10 bit / x264 8 bit", "x265 10bit / x264 8bit"),
+        ] {
+            assert_eq!(join_bit_depth(text), joined);
+        }
+        for text in [
+            "Show - 10 Bit by Bit",
+            "Show - 10 Bit-by-Bit",
+            "16 Bit Show - 05",
+            "Show S01E10 Bits",
+            "Show - 10 Bitter End [1080p]",
+            "Show - 10 [10bit]",
+            "Show - 108 bits",
+            "HEVC 10-bit",
+            "Show - 10 - Bits",
+            "8 bité",
+        ] {
+            assert_eq!(join_bit_depth(text), text);
+        }
     }
 
     #[test]

@@ -1951,6 +1951,43 @@ async fn a_films_lone_video_is_its_episode_one_whatever_its_number() {
     assert!(landed[0].contains("S01E01"), "{landed:?}");
 }
 
+/// EMBER's film (nyaa 1839335): the `10.bits` in its file name read as
+/// episode 10, a stranger to the film's grab, which waited until the stall
+/// timer failed and blocklisted it.
+#[tokio::test]
+async fn a_film_whose_name_writes_its_bit_depth_apart_lands() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "Seishun.Buta.Yarou.wa.Randoseru.Girl.no.Yume.wo.Minai.1080p.BDRip.10.bits.DTS.x265-EMBER.mkv",
+    ];
+    let fx = seed_import_fixture(
+        "bitdepthfilm",
+        "[EMBER] Seishun Buta Yarou wa Randoseru Girl no Yume wo Minai (2023) (Movie) [BDRip] \
+         [1080p HEVC  10 bits DDP] (Rascal Does Not Dream of a Knapsack Kid)",
+        &[1],
+        false,
+        &files,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, \
+         title_romaji = 'Seishun Buta Yarou wa Randoseru Girl no Yume wo Minai', \
+         title_english = 'Rascal Does Not Dream of a Knapsack Kid' WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let landed = landed(&fx);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains("S01E01"), "{landed:?}");
+}
+
 /// The same name for an entry of several episodes is still a stranger to
 /// a grab of episode 1.
 #[tokio::test]

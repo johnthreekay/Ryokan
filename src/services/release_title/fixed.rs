@@ -36,6 +36,40 @@ fn codec_number() {
     assert!(episodes(r###"[T3KASHi] The Drops of God S01 MULTi 1080p CR WEBRiP AAC 2.0 x.265 (Kami no Shizuku, VF, VOSTFR)"###).is_empty());
 }
 
+/// A bit depth written as two words (`10 bit`) is not the number after the
+/// series' name.
+#[test]
+fn split_bit_depth() {
+    let read = |title: &str, name: &str| {
+        let mut eps: Vec<i32> = parse(title)
+            .for_series(&super::SeriesAnchors::new(&[name]))
+            .episodes
+            .into_iter()
+            .collect();
+        eps.sort_unstable();
+        eps
+    };
+    assert_eq!(
+        read("Show Title 10 bit 1080p x265 Opus", "Show Title"),
+        Vec::<i32>::new()
+    );
+    assert_eq!(
+        read("Show Title 10 (10 bit 1080p x265)", "Show Title"),
+        [10]
+    );
+    // A name that says it.
+    assert_eq!(
+        read("[Group] 8 Bit Show Title - 05 (1080p)", "8 Bit Show Title"),
+        [5]
+    );
+    assert_eq!(
+        parse("[Group] 8 Bit Show Title - 05 (1080p)")
+            .series_title
+            .as_deref(),
+        Some("8 Bit Show Title")
+    );
+}
+
 /// Episode shapes: CJK bracket, #N, 第N話, EPnn, N of M, a bracketed or bare range.
 #[test]
 fn episode_missed() {

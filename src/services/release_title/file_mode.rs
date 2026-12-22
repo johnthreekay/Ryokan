@@ -303,6 +303,8 @@ static RE_DASH_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
 /// before episode-title words (`- 39 Fanart Corner`) and a dot-delimited
 /// scene name (`Series.103.hdtv-lol`).
 fn file_reading(lower: &str) -> Option<EpisodeSpan> {
+    // The two shapes read the raw name, where `10.bits` is still a number.
+    let lower = &*super::normalize::join_bit_depth(lower);
     let title = super::parse(lower);
     if let Some(span) = title.file_span() {
         return Some(span);
@@ -709,6 +711,55 @@ mod tests {
             ("[Group] Show - 05 (1080p).mkv", 5),
         ] {
             assert_eq!(span(name), Some(ep), "{name}");
+        }
+    }
+
+    /// EMBER's film files, and other names that write the bit depth as two
+    /// words: the film's name holds no episode.
+    #[test]
+    fn a_bit_depth_written_as_two_words_is_no_episode() {
+        for name in [
+            "Seishun.Buta.Yarou.wa.Randoseru.Girl.no.Yume.wo.Minai.1080p.BDRip.10.bits.DTS.x265-EMBER.mkv",
+            "Natsu.e.no.Tunnel,Sayonara.no.Deguchi.1080p.BDRip.10.bits.DD.x265-EMBER.mkv",
+            "The.Deer.King.1080p.Dual.Audio.BDRip.10.bits.DD+.x265-EMBER.mkv",
+            "Rascal.Does.Not.Dream.of.a.Knapsack.Kid.1080p.Dual.Audio.BDRip.10.bits.DD+.x265-EMBER.mkv",
+            "One.Piece.Film.Red.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+            "Dragon.Ball.Super.Super.Hero.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+            "Made.in.Abyss-Dawn.of.the.Deep.Soul.1080p.Dual-Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+            "Suzume.2022.1080p.Dual.Audio.BDRip.10.bits.DD+.x265-EMBER.mkv",
+            "SpyxFamily.Code-White.1080p.Dual.Audio.BDRip.10.bits.DD+.x265-EMBER.mkv",
+            "The.Boy.and.the.Heron.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+            "Tiger.&.Bunny-The.Begining.1080p.Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+            "Mahouka.Koukou.no.Rettousei-Hoshi.wo.Yobu.Shoujo.Movie1080p BDRip.10.bits.DD.x265-EMBER.mkv",
+            "Made in Abyss - Dawn of the Deep Soul 1080p Dual Audio BDRip 10 bits x265-EMBER.mkv",
+            "[EMBER] Demon Slayer the Movie - Mugen Train [BDRip] [1080p Dual Audio HEVC 10 bits x265].mkv",
+            "[Pixel] Puella Magi Madoka Magica - Part III - Rebellion[1080p][BD][HEVC][10 bit][Dual Audio][Opus] v2.mkv",
+            "Show.Title.1080p.x265.10.bit-GROUP.mkv",
+            "Show.Title.1080p.x265.8.bit.mkv",
+            "Show_Title_10_bit_1080p.mkv",
+            "Show Title 1080p - 10 bits - x265.mkv",
+            "Show Title - 12 Bit HEVC.mkv",
+        ] {
+            assert_eq!(parse_episode_span(&name.to_lowercase()), None, "{name}");
+        }
+        // The episode beside one is still read.
+        let plain = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+        for (name, episode) in [
+            (
+                "Grisaia Phantom Trigger The Animation - 02. Soul Speed 1080p BDRip 10 bits DD x265-EMBER.mkv",
+                2,
+            ),
+            ("K-On! - 10v1 [x265 10 bit 1920x1080 AAC].mkv", 10),
+            ("Violet Evergarden - 11 (720p 10 bit EAC-3).mkv", 11),
+            ("Show.Title.10.1080p.BDRip.10.bits.x265-GROUP.mkv", 10),
+            ("Show.Title.E10.1080p.BDRip.10.bits.x265-GROUP.mkv", 10),
+            // An episode whose title opens with the word.
+            ("Show Title - 10 Bit by Bit [1080p].mkv", 10),
+            ("Show Title - 10 Bit-by-Bit [1080p].mkv", 10),
+            ("Show Title - 10 - Bits [1080p].mkv", 10),
+            ("Show.Title.10.Bit.by.Bit.1080p.mkv", 10),
+        ] {
+            assert_eq!(plain(name), Some(episode), "{name}");
         }
     }
 

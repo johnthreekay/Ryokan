@@ -120,6 +120,7 @@ const META: &[&str] = &[
     "12bit",
     "10bits",
     "8bits",
+    "12bits",
     "10-bit",
     "8-bit",
     "12-bit",

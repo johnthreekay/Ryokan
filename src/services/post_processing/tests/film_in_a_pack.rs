@@ -540,6 +540,49 @@ async fn a_season_pack_brings_a_missing_or_a_better_film() {
     assert_eq!(deleted, ["oldfilm"]);
 }
 
+/// EMBER's seasons with the film beside them (nyaa 1869969), grabbed for
+/// the first season. The film's `10.bits` read as episode 10, a second
+/// file for the season's tenth, and the whole pack was refused.
+#[tokio::test]
+async fn a_film_that_writes_its_bit_depth_apart_does_not_refuse_the_season() {
+    const PACK: &str = "[EMBER] Spy x Family (2022-2023) (Season 1 + 2 + Movie) [BDRip] \
+                        [1080p Dual Audio HEVC 10 bits DDP] (Batch)";
+    const FILM_FILE: &str =
+        "SpyxFamily.Code-White.1080p.Dual.Audio.BDRip.10.bits.DD+.x265-EMBER.mkv";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let mut files: Vec<String> = (1..=12).map(|n| format!("S01/S01E{n:02}.mkv")).collect();
+    files.push(FILM_FILE.to_string());
+    let episodes: Vec<i32> = (1..=12).collect();
+    let fx = seed_import_fixture("bitdepthpack", PACK, &episodes, true, &names(&files)).await;
+    let film = relation(
+        158927,
+        "SPY×FAMILY CODE: White",
+        "SPY x FAMILY CODE: White",
+        "MOVIE",
+        "SEQUEL",
+    );
+    let season = ("SPY×FAMILY", "SPY x FAMILY");
+    become_entry(
+        &fx,
+        fx.series_id,
+        140960,
+        season,
+        "TV",
+        12,
+        2022,
+        vec![film],
+    )
+    .await;
+    write_sources(&fx, &names(&files));
+
+    import(&fx, "bitdepthpack", &names(&files)).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let mut landed = videos_in(&fx, season.1);
+    landed.sort();
+    assert_eq!(landed, files[..12]);
+}
+
 /// nospaceleft's pack (AnimeTosho 631657) grabbed for the season 4 OVA.
 /// The two files left once the seasons are set aside are the films.
 #[tokio::test]

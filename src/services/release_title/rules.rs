@@ -878,7 +878,7 @@ fn group_before_alternate_title(ctx: &Ctx) -> Option<String> {
     })
 }
 
-fn classify_word(lower: &str) -> Class {
+pub(super) fn classify_word(lower: &str) -> Class {
     lex(lower)
         .toks
         .first()
