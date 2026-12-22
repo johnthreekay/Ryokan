@@ -1,6 +1,7 @@
 //! The connect handshake: which daemon the web UI is on, and the Label
 //! plugin.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -51,7 +52,7 @@ async fn web_get_hosts_empty_returns_descriptive_error() {
 
 /// A Deluge web process: one daemon connection for every login, and the
 /// daemons its Connection Manager lists. The answers are a real 2.2.0's.
-struct FakeWeb {
+pub(super) struct FakeWeb {
     /// The daemons' ids, in list order.
     hosts: Vec<&'static str>,
     /// Those that are running.
@@ -67,12 +68,16 @@ struct FakeWeb {
     methods_late: usize,
     /// Daemon connections opened. None is ever closed.
     connections: usize,
+    /// The labels the Label plugin has.
+    pub(super) labels: Vec<String>,
+    /// Every daemon's torrents and their labels, "" for none.
+    pub(super) torrents: BTreeMap<String, String>,
     /// Every method asked for, in order.
     calls: Vec<String>,
 }
 
 impl FakeWeb {
-    fn new(on: Option<&'static str>) -> Self {
+    pub(super) fn new(on: Option<&'static str>) -> Self {
         Self {
             hosts: vec!["host-a"],
             running: vec!["host-a"],
@@ -81,7 +86,22 @@ impl FakeWeb {
             label_on: vec!["host-a"],
             methods_late: 0,
             connections: usize::from(on.is_some()),
+            labels: vec!["ryokan-test".to_string()],
+            torrents: BTreeMap::new(),
             calls: Vec::new(),
+        }
+    }
+
+    /// As from Deluge's Preferences. The plugin's methods go on answering.
+    pub(super) fn turn_label_off(&mut self) {
+        self.label_on.clear();
+    }
+
+    /// As from Deluge's sidebar: no torrent keeps the label.
+    pub(super) fn remove_label(&mut self, label: &str) {
+        self.labels.retain(|l| l != label);
+        for held in self.torrents.values_mut().filter(|l| *l == label) {
+            held.clear();
         }
     }
 
@@ -146,11 +166,38 @@ impl FakeWeb {
                     self.methods_late -= 1;
                     Err(("Unknown method", 2))
                 } else {
-                    Ok(Value::Null)
+                    self.answer_label(m, &body["params"])
                 }
             }
+            // The filter drops every torrent while the plugin is off.
+            ("core.get_torrents_status", Some(on)) => {
+                let label = body["params"][0]["label"].as_str().unwrap_or_default();
+                let under = self
+                    .torrents
+                    .iter()
+                    .filter(|(_, held)| self.label_on.contains(&on) && *held == label)
+                    .map(|(hash, held)| (hash.clone(), json!({"hash": hash, "label": held})));
+                Ok(Value::Object(under.collect()))
+            }
+            ("core.get_torrent_status", Some(on)) => Ok(match self.torrents.get(&first_param) {
+                Some(held) if self.label_on.contains(&on) => {
+                    json!({"hash": first_param, "label": held})
+                }
+                Some(_) => json!({"hash": first_param}),
+                None => json!({}),
+            }),
+            ("core.get_filter_tree", Some(on)) => {
+                let counts = self
+                    .labels
+                    .iter()
+                    .map(|l| json!([l, self.torrents.values().filter(|held| *held == l).count()]));
+                Ok(if self.label_on.contains(&on) {
+                    json!({"label": counts.collect::<Value>()})
+                } else {
+                    json!({})
+                })
+            }
             ("daemon.get_version", _) => Ok(json!("2.2.0")),
-            ("core.get_torrent_status" | "core.get_torrents_status", _) => Ok(json!({})),
             _ => Ok(Value::Null),
         };
         let (result, error) = match result {
@@ -162,12 +209,32 @@ impl FakeWeb {
         }))
     }
 
-    fn count(&self, method: &str) -> usize {
+    fn answer_label(&mut self, method: &str, params: &Value) -> Result<Value, (&'static str, i32)> {
+        let param = |i: usize| params[i].as_str().unwrap_or_default().to_string();
+        match method {
+            "label.add" if self.labels.contains(&param(0)) => Err(("Label already exists", 4)),
+            "label.add" => {
+                self.labels.push(param(0));
+                Ok(Value::Null)
+            }
+            "label.set_torrent" if !self.labels.contains(&param(1)) => Err(("Unknown Label", 4)),
+            "label.set_torrent" => match self.torrents.get_mut(&param(0)) {
+                Some(held) => {
+                    *held = param(1);
+                    Ok(Value::Null)
+                }
+                None => Err(("Unknown Torrent", 4)),
+            },
+            _ => Ok(Value::Null),
+        }
+    }
+
+    pub(super) fn count(&self, method: &str) -> usize {
         self.calls.iter().filter(|m| *m == method).count()
     }
 }
 
-async fn serve(web: FakeWeb) -> (MockServer, Arc<Mutex<FakeWeb>>) {
+pub(super) async fn serve(web: FakeWeb) -> (MockServer, Arc<Mutex<FakeWeb>>) {
     let web = Arc::new(Mutex::new(web));
     let server = MockServer::start().await;
     let state = web.clone();
@@ -366,6 +433,12 @@ async fn a_session_deluge_no_longer_knows_is_logged_in_again() {
     )
     .await;
     install_rpc(&server, "core.get_torrents_status", json!({})).await;
+    install_rpc(
+        &server,
+        "core.get_filter_tree",
+        json!({"label": [["ryokan-test", 0]]}),
+    )
+    .await;
 
     let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
     client.test().await.expect("first connect");

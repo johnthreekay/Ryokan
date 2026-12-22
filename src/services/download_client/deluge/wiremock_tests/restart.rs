@@ -73,6 +73,7 @@ impl FakeWeb {
             "core.get_enabled_plugins" => ok(json!(["Label"])),
             "core.get_session_status" => ok(self.ticks.clone()),
             "core.get_torrents_status" => ok(json!({})),
+            "core.get_filter_tree" => ok(json!({"label": [["All", 0], ["ryokan-test", 0]]})),
             _ => ok(Value::Null),
         }
     }

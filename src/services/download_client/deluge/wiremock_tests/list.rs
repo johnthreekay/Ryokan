@@ -1,11 +1,15 @@
 //! `list_scoped`: `core.get_torrents_status` with a label filter, the
 //! answer keyed by infohash.
 
+use std::sync::{Arc, Mutex};
+
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::{install_rpc, new_fixture};
+use super::connect::{FakeWeb, serve};
+use super::fixture::{install_handshake, install_rpc, install_rpc_error, new_fixture};
+use crate::services::download_client::deluge::DelugeClient;
 use crate::services::download_client::{DownloadClient, DownloadItemState};
 
 fn torrent_dict(include_inner_hash: bool) -> serde_json::Value {
@@ -217,4 +221,91 @@ async fn a_label_with_capitals_lists_by_the_label_deluge_stores() {
         .await;
     let items = client.list_scoped().await.expect("list_scoped");
     assert_eq!(items.len(), 1);
+}
+
+const FIRST: &str = "aabbccddeeff00112233445566778899aabbccdd";
+const SECOND: &str = "bbccddeeff00112233445566778899aabbccddee";
+const SONARRS: &str = "ccddeeff00112233445566778899aabbccddeeff";
+
+/// A Deluge with two of Ryokan's downloads and one of Sonarr's, listed
+/// once.
+async fn two_downloads() -> (wiremock::MockServer, Arc<Mutex<FakeWeb>>, DelugeClient) {
+    let mut fake = FakeWeb::new(Some("host-a"));
+    fake.labels.push("tv-sonarr".to_string());
+    for (hash, label) in [
+        (FIRST, "ryokan-test"),
+        (SECOND, "ryokan-test"),
+        (SONARRS, "tv-sonarr"),
+    ] {
+        fake.torrents.insert(hash.to_string(), label.to_string());
+    }
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    assert_eq!(listed(&client).await, [FIRST, SECOND]);
+    (server, web, client)
+}
+
+async fn listed(client: &DelugeClient) -> Vec<String> {
+    let mut hashes: Vec<String> = client
+        .list_scoped()
+        .await
+        .expect("list_scoped")
+        .into_iter()
+        .map(|item| item.hash)
+        .collect();
+    hashes.sort();
+    hashes
+}
+
+/// The Label plugin turned off while downloads run. Deluge then answers a
+/// list by label with an empty one and no error, which would mark every
+/// one of them removed. Turned on again, it has their labels.
+#[tokio::test]
+async fn a_list_with_the_label_plugin_off_is_not_an_empty_one() {
+    let (_server, web, client) = two_downloads().await;
+    web.lock().unwrap().turn_label_off();
+    assert_eq!(listed(&client).await, [FIRST, SECOND]);
+    assert_eq!(web.lock().unwrap().count("web.connect"), 0);
+}
+
+/// The label removed in Deluge's sidebar, which takes it off the torrents.
+/// Those that had it get it back, and nothing else does.
+#[tokio::test]
+async fn a_label_removed_in_deluge_is_put_back_on_its_torrents() {
+    let (_server, web, client) = two_downloads().await;
+    web.lock().unwrap().remove_label("ryokan-test");
+    // One the user gave another label since, and one that never had any.
+    let by_hand = "ddeeff00112233445566778899aabbccddeeff00";
+    {
+        let mut web = web.lock().unwrap();
+        web.torrents
+            .insert(SECOND.to_string(), "tv-sonarr".to_string());
+        web.torrents.insert(by_hand.to_string(), String::new());
+    }
+    assert_eq!(listed(&client).await, [FIRST]);
+    let web = web.lock().unwrap();
+    assert_eq!(web.torrents[SECOND], "tv-sonarr");
+    assert_eq!(web.torrents[SONARRS], "tv-sonarr");
+    assert_eq!(web.torrents[by_hand], "");
+}
+
+/// A client with no downloads has an empty list, and no error.
+#[tokio::test]
+async fn a_label_with_no_torrents_lists_none() {
+    let (server, web) = serve(FakeWeb::new(Some("host-a"))).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    assert!(listed(&client).await.is_empty());
+    assert_eq!(web.lock().unwrap().count("auth.login"), 1);
+}
+
+/// Deluge can't say whether the label is there: the empty list is not
+/// taken for the answer, and the downloads wait.
+#[tokio::test]
+async fn an_empty_list_that_cannot_be_checked_is_an_error() {
+    let server = wiremock::MockServer::start().await;
+    install_rpc_error(&server, "core.get_filter_tree", "boom").await;
+    install_handshake(&server).await;
+    install_rpc(&server, "core.get_torrents_status", json!({})).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    assert_eq!(client.list_scoped().await.unwrap_err(), "boom");
 }

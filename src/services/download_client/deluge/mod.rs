@@ -21,6 +21,9 @@
 //!   - `core.add_torrent_url` answers only once Deluge has read the link,
 //!     and adds the torrent even when the caller stopped waiting. Ryokan
 //!     reads the link itself and sends the file.
+//!   - A list filtered by a label is empty, with no error, when the Label
+//!     plugin is off or the label is gone. The plugin's own methods still
+//!     answer once it is off, so only `core.get_filter_tree` tells.
 //!   - File priorities are 0 / 1 / 4 / 7 (Skip / Low / Normal / High),
 //!     not qBit's 0 / 1 / 6 / 7. Ryokan writes 0 and 4; `1` would mean Low.
 //!   - Deluge can break on removing an unfinished torrent
@@ -39,6 +42,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -110,6 +114,9 @@ pub struct DelugeClient {
     /// The daemon last used, for a web UI that lists several and has lost
     /// its connection.
     last_host: std::sync::Mutex<Option<String>>,
+    /// The torrents last seen under our label, which get it back when it is
+    /// removed in Deluge.
+    labeled: std::sync::Mutex<HashSet<String>>,
     /// One handshake at a time, so a burst of first callers doesn't all
     /// log in and set up the Label plugin.
     connect_lock: Arc<Mutex<()>>,
@@ -203,6 +210,7 @@ impl DelugeClient {
             connected: Arc::new(AtomicBool::new(false)),
             last_answer: std::sync::Mutex::new(None),
             last_host: std::sync::Mutex::new(None),
+            labeled: std::sync::Mutex::new(HashSet::new()),
             connect_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -620,9 +628,67 @@ impl DelugeClient {
     }
 
     async fn set_label(&self, hash: &str) -> Result<(), String> {
-        self.connected_rpc("label.set_torrent", json!([hash, self.label]))
-            .await?;
+        self.labeled.lock().unwrap().insert(hash.to_string());
+        match self
+            .connected_rpc("label.set_torrent", json!([hash, self.label]))
+            .await
+        {
+            Err(msg) if msg.contains("Unknown Label") => self.restore_label().await,
+            answer => answer.map(|_| ()),
+        }
+    }
+
+    /// Makes our label again after it was removed in Deluge, which took it
+    /// off every torrent, and puts it back on those last seen under it. One
+    /// that has another label by now is left alone.
+    async fn restore_label(&self) -> Result<(), String> {
+        self.ensure_label_exists().await?;
+        let labeled: Vec<String> = self.labeled.lock().unwrap().iter().cloned().collect();
+        for hash in labeled {
+            if self.held_label(&hash).await?.as_deref() == Some("") {
+                self.connected_rpc("label.set_torrent", json!([hash, self.label]))
+                    .await?;
+            }
+        }
         Ok(())
+    }
+
+    async fn torrents_under_label(&self) -> Result<HashMap<String, DelugeRawTorrent>, String> {
+        self.check_settled().await?;
+        // The empty key list asks for every field (`seeding_done` reads the
+        // ratio ones).
+        //
+        // Not `connected_rpc`: should the daemon restart right here, that
+        // would connect to the new one and list it unchecked.
+        let raw = self
+            .rpc(
+                "core.get_torrents_status",
+                json!([{"label": self.label}, []]),
+            )
+            .await?;
+        serde_json::from_value(raw).map_err(|e| format!("Deluge list_scoped parse failed: {e}"))
+    }
+
+    /// Whether Deluge knows our label, so whether an empty list under it
+    /// means no torrents.
+    async fn label_state(&self) -> Result<LabelState, String> {
+        // The sidebar's counts: every label, those with no torrent too, and
+        // no `label` at all while the plugin is off.
+        let tree = self
+            .connected_rpc(
+                "core.get_filter_tree",
+                json!([true, ["state", "tracker_host", "owner"]]),
+            )
+            .await?;
+        let Some(labels) = tree.get("label").and_then(Value::as_array) else {
+            return Ok(LabelState::PluginOff);
+        };
+        let ours = |entry: &Value| entry.get(0).and_then(Value::as_str) == Some(&self.label);
+        Ok(if labels.iter().any(ours) {
+            LabelState::Known
+        } else {
+            LabelState::Gone
+        })
     }
 
     /// Turns a release's URL into what Deluge is sent. An http(s) link is
@@ -794,6 +860,16 @@ enum AddSource {
 
 /// What [`DelugeClient::rpc`] puts before a transport error.
 const REQUEST_FAILED: &str = "Deluge request failed";
+
+/// What Deluge says of our label.
+#[derive(Debug, PartialEq, Eq)]
+enum LabelState {
+    Known,
+    /// Removed in Deluge. No torrent has it.
+    Gone,
+    /// The torrents keep their labels, unseen, until it is on again.
+    PluginOff,
+}
 
 /// A daemon in the web UI's Connection Manager.
 struct DelugeHost {
@@ -1013,18 +1089,32 @@ impl DownloadClient for DelugeClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        self.check_settled().await?;
-        // Filtered by label on the server. The empty key list asks for
-        // every field (`seeding_done` reads the ratio ones).
-        //
-        // Not `connected_rpc`: should the daemon restart right here, that
-        // would connect to the new one and list it unchecked.
-        let filter = json!({"label": self.label});
-        let raw: Value = self
-            .rpc("core.get_torrents_status", json!([filter, []]))
-            .await?;
-        let map: std::collections::HashMap<String, DelugeRawTorrent> = serde_json::from_value(raw)
-            .map_err(|e| format!("Deluge list_scoped parse failed: {e}"))?;
+        let mut map = self.torrents_under_label().await?;
+        // An empty list reads as every download in flight removed, so it
+        // has to be one: with the plugin off or the label gone it isn't.
+        if map.is_empty() {
+            match self.label_state().await? {
+                LabelState::Known => {}
+                lost => {
+                    if lost == LabelState::PluginOff {
+                        // The handshake turns it on, and its labels are back.
+                        self.connected.store(false, Ordering::SeqCst);
+                        self.connect().await?;
+                    } else {
+                        self.restore_label().await?;
+                    }
+                    map = self.torrents_under_label().await?;
+                    if map.is_empty() && self.label_state().await? != LabelState::Known {
+                        return Err(format!(
+                            "Deluge can't list the downloads under the label \"{}\". Its Label \
+                             plugin is off or the label is gone.",
+                            self.label
+                        ));
+                    }
+                }
+            }
+        }
+        *self.labeled.lock().unwrap() = map.keys().map(|h| h.to_ascii_lowercase()).collect();
 
         // The dict is keyed by infohash. Fill `hash` from the key when the
         // status omits it, or post-processing can't match any grab.

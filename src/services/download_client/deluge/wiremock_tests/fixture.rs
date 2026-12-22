@@ -69,6 +69,13 @@ pub(super) async fn install_handshake(server: &MockServer) {
         json!({"net.on_tick_counter": 50_000}),
     )
     .await;
+    // What an empty list is checked against.
+    install_rpc(
+        server,
+        "core.get_filter_tree",
+        json!({"label": [["All", 0], ["ryokan-test", 0]]}),
+    )
+    .await;
 }
 
 /// A mock server with the handshake mounted and a client bound to it.
