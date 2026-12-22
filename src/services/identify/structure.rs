@@ -338,13 +338,22 @@ fn titled_in(entry: &EntryCard, fields: &[Field], year: i32) -> bool {
         .any(|form| form.year == Some(year))
 }
 
+/// Whether the year is the entry's: of its run, in a title of it, or the
+/// first of its TVDB show, which groups write on every season.
 pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
-    let named = titled_in(
+    if entry.frames.tvdb_start_year == Some(year) {
+        return Fit::Yes;
+    }
+    own_year_fit(entry, year)
+}
+
+/// [`year_fit`] by the entry alone, its TVDB show aside.
+pub(super) fn own_year_fit(entry: &EntryCard, year: i32) -> Fit {
+    if titled_in(
         entry,
         &[Field::Romaji, Field::English, Field::Synonyms],
         year,
-    );
-    if named || entry.frames.tvdb_start_year == Some(year) {
+    ) {
         return Fit::Yes;
     }
     match entry.season_year {
@@ -358,6 +367,14 @@ pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
             }
         }
     }
+}
+
+/// Whether the year is the entry's for its TVDB show only: the first
+/// season's, and in no title the entry has or the user gave it.
+pub(super) fn is_only_its_shows_year(entry: &EntryCard, year: i32) -> bool {
+    entry.frames.tvdb_start_year == Some(year)
+        && own_year_fit(entry, year) == Fit::No
+        && !is_titled_with(entry, year)
 }
 
 /// The year beside a title's name that says it is another show.

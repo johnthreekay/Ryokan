@@ -9,6 +9,7 @@
 use async_trait::async_trait;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
 use ryokan::models::{grabbed_torrents, rss};
+use ryokan::services::anibridge;
 use ryokan::services::anilist::AnimeDetail;
 use ryokan::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
@@ -35,6 +36,7 @@ const OWN_PACK: &str =
 /// The 2019 series, whose first 136 numbers the 2023 one has as well.
 const PACK_2019: &str = "[Pokefans] Pocket Monsters (2019) 01-40";
 const MINI_BATCH_2019: &str = "[Some-Stuffs] Pocket Monsters (2019) (1080p) 071-136 [Mini-Batch] (PM19 | PM2019 | Pokemon 2019 | Pokémon Journeys The Series)";
+const EPISODE_1997: &str = "Pocket Monsters (1997) [TSHS] episode 072 [BF917360].mp4";
 const EARLY_2023: &str = "[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)";
 /// The 2026 Keroro remake's episode 11 as groups title it, with its year
 /// and without.
@@ -402,6 +404,9 @@ async fn a_bare_name_one_library_show_has_is_its() {
     assert_eq!(pending[0].series_id, of_2023);
 }
 
+async fn seed_1997(db: &sqlx::SqlitePool) -> i64 {
+    seed_cached(db, 527, ("Pocket Monsters", "Pokémon"), 276, (1997, 2002)).await
+}
 /// The 2023 and the 2019 series, each titled with its year. AniList links
 /// neither to the other.
 async fn seed_2023(db: &sqlx::SqlitePool) -> i64 {
@@ -459,6 +464,113 @@ async fn shows_titled_with_their_years_each_take_their_own_releases() {
         ];
         assert_eq!(taken, expected, "{summary:?}\n{decisions:#?}");
     }
+}
+
+/// TVDB files every Pocket Monsters series as a season of one show of 1997,
+/// and groups write a show's first year on its later seasons. The year still
+/// says which of these it is, whichever was added first, and with or without
+/// the chain of sequels from the 1997 series to the 2019 one (`linked`).
+#[tokio::test]
+async fn shows_tvdb_files_as_one_each_take_the_releases_of_their_year() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_tvdb_placements_for_tests(&[
+        (527, 76703, 1, Some(0)),
+        (527, 76703, 2, Some(-82)),
+        (112153, 76703, 19, Some(0)),
+        (158871, 76703, 20, None),
+    ])
+    .await;
+    let releases = [
+        (1997, EPISODE_1997),
+        (2019, PACK_2019),
+        (2019, MINI_BATCH_2019),
+        (2023, BATCH),
+        (2023, WEEKLY),
+    ];
+    let titles = releases.map(|(_, title)| title);
+    let of_1997 = (527, ("Pocket Monsters", "Pokémon"), "TV", Some(276), 1997);
+    let advanced = (
+        1564,
+        ("Pocket Monsters Advanced Generation", ""),
+        "TV",
+        Some(192),
+        2002,
+    );
+    let of_2019 = (
+        112153,
+        ("Pocket Monsters (2019)", ""),
+        "TV",
+        Some(136),
+        2019,
+    );
+    let master = (
+        158870,
+        ("Pocket Monsters: Mezase Pokémon Master", ""),
+        "TV",
+        Some(11),
+        2023,
+    );
+    let of_2023 = (158871, ("Pocket Monsters (2023)", ""), "TV", None, 2023);
+    let concierge = (162147, ("Pokémon Concierge", ""), "ONA", Some(8), 2023);
+    // As AniList has them, but for the five series after `advanced`. The
+    // cache holds each from both ends.
+    let relations = [
+        (of_1997, "SEQUEL", advanced, "PREQUEL"),
+        (of_2019, "SEQUEL", master, "PREQUEL"),
+        (of_2023, "SPIN_OFF", concierge, "PARENT"),
+        (advanced, "SEQUEL", of_2019, "PREQUEL"),
+    ];
+    let mut failed = Vec::new();
+    for (case, (added, linked)) in [
+        (&[1997, 2023][..], false),
+        (&[2023, 1997], true),
+        (&[2019, 2023], false),
+        (&[2023, 2019], false),
+        (&[1997, 2019], true),
+        (&[2019, 1997], false),
+        (&[1997, 2019, 2023], false),
+        (&[2023, 2019, 1997], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let db = in_memory_pool().await;
+        let mut row_of = std::collections::HashMap::new();
+        for year in added {
+            let row = match year {
+                1997 => seed_1997(&db).await,
+                2019 => seed_2019(&db).await,
+                _ => seed_2023(&db).await,
+            };
+            row_of.insert(*year, row);
+        }
+        for (from, relation, to, back) in &relations[..if linked { 4 } else { 3 }] {
+            relate(&db, from.0, relation, *to).await;
+            relate(&db, to.0, back, *from).await;
+        }
+        // The process keeps built franchises by the row counts of a database
+        // and the second of its last write, which two of these can share.
+        for n in 0..3 * case as i64 {
+            let other = (900_100 + n, ("Unrelated", ""), "TV", Some(12), 2000);
+            relate(&db, 900_000 + n, "SEQUEL", other).await;
+        }
+        let (_, _, decisions) = sync(&db, &titles).await;
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        for (n, (year, title)) in releases.iter().enumerate() {
+            let taken = pending
+                .iter()
+                .find(|grab| grab.hash == hash(n + 1))
+                .map(|grab| grab.series_id);
+            if taken != row_of.get(year).copied() {
+                let why = decisions.iter().find(|d| d.title == *title);
+                let why = why.map(|d| d.reason.as_str());
+                failed.push(format!("{added:?} {linked} {title}: {taken:?} ({why:?})"));
+            }
+        }
+    }
+    anibridge::clear_cache_for_tests().await;
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
 /// A cached relation: `to` (its id, romaji and English titles, format,

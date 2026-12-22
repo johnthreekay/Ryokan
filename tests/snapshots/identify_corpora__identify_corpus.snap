@@ -636,7 +636,7 @@ missed [9055, 11793, 20579, 21135] [9055: rival 20805 (names_more)] relatives []
     [neoHEVC] Tamayura Sotsugyou Shashin [Movies] [BD 1080p x265 HEVC AAC]
 missed [918, 2951, 6945, 7472, 9735, 10643, 15335, 20760, 20882, 21501, 21588, 114129, 126819, 169000, 178436] [918: rival 97889 (structure)] relatives [9969: rival 97889 (structure), 15417: rival 97889 (structure), 20996: rival 97889 (structure), 97889: target, 99714: rival 97889 (structure)] x1
     [Sylvar] Gintama Season 8 (BD Remux 1080p x264 8-bit FLAC) | Gintama.
-missed [934] [934: rival 114446 (structure)] relatives [114446: tie 131149] x1
+missed [934] [934: rival 114446 (structure)] relatives [114446: target] x1
     [LoliHouse] Higurashi no Naku Koro ni (2020) - 02 [WebRip 1080p HEVC-10bit AAC SRTx4].mkv
 missed [934] [934: rival 131149 (names_more)] relatives [131149: target] x6
     [Golumpa] Higurashi - When They Cry - SOTSU - 13 (Higurashi no Naku Koro ni Sotsu) [English Dub] [FuniDub 1080p x264 AAC] [MKV] [E7D04AED]
@@ -862,8 +862,6 @@ tie [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 1490
     [IceBlue] Boku no Hero Academia OVA's - [Multi-Sub][Legendado] 1080p WEBRip
 tie [894, 895, 896, 897, 898, 899, 900, 901, 902, 903, 904, 905, 906, 984, 985, 986, 5152, 6714, 10017, 12231, 14837, 20778, 138864] [] relatives [223: tie 813, 813: tie 223] x2
     [Anime Time] Dragon Ball & Dragon Ball Z Movies 1-17 + OVAs (Colour Corrected) [AMZN,BD,DVD] [SoM] [Dual Audio] [1040,480p][HEVC 10bit x265][AAC,AC3][Eng Sub] [Batch]
-tie [934] [934: rival 114446 (structure)] relatives [114446: tie 131149] x1
-    [LoliHouse] Higurashi no Naku Koro ni (2020) - 02 [WebRip 1080p HEVC-10bit AAC SRTx4].mkv
 tie [9362, 13127, 15377, 19255, 20823, 21299] [15377: target] relatives [8277: tie 13127] x1
     [GetItTwisted] Samurai Girls S02 [BD Remux 1080p AVC FLAC Dual-Audio] | Hyakka Ryouran: Samurai Bride | Season 2
 tie [951] [951: target] relatives [6149: tie 951] x1
@@ -1458,10 +1456,12 @@ wrong [5233] [] relatives [534: rival 1172 (structure), 1172: target, 4028: riva
     Slayers Try 1997 S03 German,Japansese,English (AC3,AAC,MP3) 1080p BDRip x265-iND
 wrong [527, 528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [527: target] relatives [112153: target] x2
     [Some-Stuffs] Pokémon - Kairyu and the Mail Carrier (1080p HEVC 10-bit Opus) [3AD32516] (Pokémon Day 2025 Commemorative Animation | Pokemon | Kairyu to Yuubin'ya-san | Dragonite and the Special Delivery)
-wrong [528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [] relatives [527: target, 112153: rival 527 (names_fully)] x4
+wrong [528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [] relatives [527: target, 112153: rival 527 (names_fully)] x3
     Pokémon Movies 1-23 (BD 1080p 5.1) (Japanese Audio Only with Matching Subs)
 wrong [528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [] relatives [527: target, 112153: rival 527 (names_more)] x1
     [ColdFusion] Pokemon - Adventures in the Orange Islands V2 (080-115, J083-118) English Dub Only
+wrong [528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [] relatives [527: target, 112153: rival 527 (structure)] x1
+    [AriesArtist] Pokemon (1997) EP018 Beauty and The Beach [ENG DUB RECONSTRUCTION]
 wrong [5337] [] relatives [2156: rival 10330 (names_more), 10330: target] x2
     Bakugan Battle Brawlers Mechtanium Surge 14 SUB - Descent (1280x720 TVHL).mkv
 wrong [5372] [5372: target] relatives [929: target] x1
@@ -1530,6 +1530,8 @@ wrong [9260, 15689, 17074, 20593, 20918, 21399, 21400, 21520, 100815, 180332] [2
     [smol] Monogatari (Season 5) (BD 1080p HEVC Opus) | Hanamonogatari: Suruga Devil | Monogatari Series | Flower Story
 wrong [9260, 15689, 17074, 20593, 20918, 21399, 21400, 21520, 100815, 180332] [] relatives [5081: target] x1
     [smol] Monogatari (Season 9) (BD 1080p 1920x816 HEVC Opus) | Kizumonogatari | Monogatari Series | Kizumonogatari: Tekketsu-hen | Kizumonogatari: Nekketsu-hen | Kizumonogatari: Reiketsu-hen
+wrong [934] [934: rival 114446 (structure)] relatives [114446: target] x1
+    [LoliHouse] Higurashi no Naku Koro ni (2020) - 02 [WebRip 1080p HEVC-10bit AAC SRTx4].mkv
 wrong [934] [934: rival 131149 (names_more)] relatives [131149: target] x6
     [Golumpa] Higurashi - When They Cry - SOTSU - 13 (Higurashi no Naku Koro ni Sotsu) [English Dub] [FuniDub 1080p x264 AAC] [MKV] [E7D04AED]
 wrong [9362, 13127, 15377, 19255, 20823, 21299] [15377: rival 8277 (names_fully)] relatives [8277: target] x1

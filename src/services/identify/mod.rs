@@ -481,6 +481,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     // one's of that name, one the target had ended by, or not the year the
     // target's own title has.
     let later_shows = settle_year(&mut t, &mut rivals, view);
+    settle_shared_shows_year(&mut t, &mut rivals, &view.claims, &names);
     let another = structure::another_shows_year(franchise, &view.claims);
     let other_year = later_shows.or(another.map(|other| other.year));
     // Groups date a pack by its first season (`(2013-2021) (Season 1+2+3)`),
@@ -892,6 +893,55 @@ fn settle_year(t: &mut Evidence, rivals: &mut [Evidence], view: &TitleView) -> O
         t.fits.year = Some(structure::Fit::No);
     }
     targets.then_some(year)
+}
+
+/// Fails the year for every entry that has it from its TVDB show alone and
+/// leaves it to the one the title is ([`has_the_year_alone`]).
+fn settle_shared_shows_year(
+    t: &mut Evidence,
+    rivals: &mut [Evidence],
+    claims: &Claims,
+    names: &[&ExactName],
+) {
+    let is_anothers = |e: &Evidence| {
+        std::iter::once(&*t).chain(&*rivals).any(|own| {
+            has_the_year_alone(own, e, claims)
+                // `Railgun T (2009)` is Railgun T's name exactly, whatever
+                // the year.
+                && !TitleView::names_past(names, e.entry, own.entry)
+        })
+    };
+    let targets = is_anothers(t);
+    let theirs: Vec<bool> = rivals.iter().map(is_anothers).collect();
+    for (r, _) in rivals.iter_mut().zip(theirs).filter(|(_, lost)| *lost) {
+        r.fits.year = Some(Fit::No);
+    }
+    if targets {
+        t.fits.year = Some(Fit::No);
+    }
+}
+
+/// Whether the year beside the title's name is `own`'s and not `other`'s,
+/// which has it only from the TVDB show that holds both: TVDB files every
+/// Pocket Monsters series in one show of 1997, and `Pocket Monsters (1997)
+/// - 72` is not the one of 2023.
+///
+/// Groups do write that year on a later season (`JoJo's Bizarre Adventure
+/// (2012) S05E12`), so the title has to say the same words of both names,
+/// and all else it claims has to fit `own`. A season tag or number that is
+/// not `own`'s leaves the year to both, and so does a pack across seasons
+/// or a span of years that goes on past `own`'s.
+fn has_the_year_alone(own: &Evidence, other: &Evidence, claims: &Claims) -> bool {
+    let Some(year) = claims.name_year.filter(|_| !claims.multi_season) else {
+        return false;
+    };
+    structure::is_only_its_shows_year(other.entry, year)
+        && structure::own_year_fit(own.entry, year) == Fit::Yes
+        && own.said == other.said
+        && own.fits.confirmed()
+        && claims
+            .name_year_end
+            .is_none_or(|end| structure::own_year_fit(own.entry, end) == Fit::Yes)
 }
 
 /// Whether a first-season tag says `other` as much as `named`: it can be
@@ -1771,6 +1821,9 @@ pub fn lists_another_entry(franchise: &Franchise, title: &str) -> bool {
 /// A season 0 tag is not the word: `Yu-Gi-Oh! [Season 0]` is what the 1998
 /// series is called, and no special of the 2000 one.
 ///
+/// The target's own year in the title says it is the target's, though
+/// TVDB may file both in one show ([`has_the_year_alone`]).
+///
 /// `posted` is `None` when the caller doesn't know it, which counts as
 /// now: a feed item or a push is a new release.
 pub fn later_namesake(
@@ -1802,6 +1855,9 @@ pub fn later_namesake(
     // The show by its name; the episode may be one of a later season's, and
     // a pack may run from the start of one season to the end of another.
     let holds = |r: &Evidence| {
+        if has_the_year_alone(&t, r, &view.claims) {
+            return false;
+        }
         let only_the_targets_format = says_ova
             && t.fits.format == Some(structure::Fit::Yes)
             && r.fits.format != Some(structure::Fit::Yes);

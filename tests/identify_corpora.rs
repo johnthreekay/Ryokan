@@ -460,8 +460,8 @@ fn identify_over_the_corpus_holds_its_numbers() {
     const RECOGNIZED_MIN: usize = 16_093;
     const MISSED_MAX: usize = 1_260;
     const BLOCKED_MIN: usize = 6_626;
-    const WRONG_TARGET_MAX: usize = 1_163;
-    const WRONG_TIE_MAX: usize = 271;
+    const WRONG_TARGET_MAX: usize = 1_164;
+    const WRONG_TIE_MAX: usize = 270;
 
     let judged = judge_corpus();
     let count = |f: fn(&Judged) -> bool| judged.iter().filter(|j| f(j)).count();

@@ -2524,6 +2524,167 @@ fn a_year_that_can_be_the_titled_series_own_rules_nothing_out() {
     assert!(!identify(&named, title).is_veto());
 }
 
+/// The three series AniList calls Pocket Monsters, all seasons of one show
+/// of 1997 on TVDB. Nothing links the 2023 one to the others, and a library
+/// that holds them brings them together. The 2019 one is on the chain of the
+/// 1997 one once the walk has read that far (`linked`).
+fn one_show_on_tvdb(linked: bool) -> FranchiseGraph {
+    let mut g = journeys();
+    if !linked {
+        g.edges.retain(|e| e.from != 112153);
+    }
+    let of_2023 = horizons();
+    g.nodes.extend(of_2023.nodes);
+    g.edges.extend(of_2023.edges);
+    g.tvdb = [
+        (527, 1, Some(0)),
+        (527, 2, Some(-82)),
+        (527, 3, Some(-118)),
+        (527, 4, Some(-159)),
+        (527, 5, Some(-211)),
+        (1564, 6, Some(0)),
+        (112153, 19, Some(0)),
+        (158871, 20, None),
+    ]
+    .map(|(id, season, episode_offset)| TvdbRow {
+        id,
+        tvdb_id: 76703,
+        season,
+        episode_offset,
+    })
+    .to_vec();
+    g
+}
+
+#[test]
+fn a_year_of_one_show_is_no_other_series_tvdb_files_with_it() {
+    let of_1997 = [
+        "Pocket Monsters (1997) [TSHS] episode 072 [BF917360].mp4",
+        "Pocket Monsters (1997) episodes 062-065, 071-072 [TSHS] English subtitled",
+        "[AriesArtist] Pokemon (1997) EP018 Beauty and The Beach [ENG DUB RECONSTRUCTION]",
+        "[Group] Pocket Monsters (1997-2002) 001-276 [480p]",
+    ];
+    let of_2019 = [
+        "[Pokefans] Pocket Monsters (2019) 01-40 [RUS SUB, 1080p]",
+        "[Some-Stuffs] Pocket Monsters (2019) (1080p) 071-136 [Mini-Batch] (PM19 | PM2019 | Pokemon 2019 | Pokémon Journeys The Series)",
+    ];
+    #[track_caller]
+    fn is_the_ones(g: &FranchiseGraph, title: &str, own: i64, others: &[i64]) {
+        let parsed = release_title::parse(title);
+        assert_eq!(verdict(g, own, title), Verdict::Target, "{title}");
+        assert_eq!(later(g, own, title, None), None, "{title}");
+        assert!(is_target_by_year(&g.build(own, &[]).unwrap(), &parsed));
+        for &other in others {
+            assert_rival(verdict(g, other, title), own, Tier::Structure);
+            assert!(!is_target_by_year(&g.build(other, &[]).unwrap(), &parsed));
+        }
+    }
+    for linked in [true, false] {
+        let g = one_show_on_tvdb(linked);
+        for title in of_1997 {
+            is_the_ones(&g, title, 527, &[112153, 158871]);
+        }
+        for title in of_2019 {
+            is_the_ones(&g, title, 112153, &[527, 158871]);
+        }
+        let of_2023 = "[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)";
+        assert!(!verdict(&g, 158871, of_2023).is_veto());
+    }
+    // With no 1997 series in reach, the show begins with the 2019 one.
+    let mut g = one_show_on_tvdb(false);
+    g.nodes.retain(|n| ![527, 1564].contains(&n.id));
+    g.tvdb.retain(|row| ![527, 1564].contains(&row.id));
+    for title in of_2019 {
+        is_the_ones(&g, title, 112153, &[158871]);
+    }
+}
+
+#[test]
+fn a_shows_first_year_on_a_later_season_of_the_same_name_rules_nothing_out() {
+    let mut g = graph(
+        &[
+            tv(1, "Example Show", "Example Show", 24, 2006),
+            tv(2, "Example Show'", "Example Show (2011)", 12, 2011),
+        ],
+        &[(2, 1)],
+    );
+    g.nodes[0].end_year = Some(2007);
+    g.nodes[1].end_year = Some(2011);
+    g.tvdb = [(1, 1), (2, 2)]
+        .map(|(id, season)| TvdbRow {
+            id,
+            tvdb_id: 9,
+            season,
+            episode_offset: Some(0),
+        })
+        .to_vec();
+    // The season, a number counted on past the first one, and packs that go
+    // on to the second.
+    for title in [
+        "[Group] Example Show (2006) S02E05 [1080p]",
+        "[Group] Example Show (2006) - 30 [1080p]",
+        "[Group] Example Show (2006) S01-S02 [BD 1080p]",
+        "[Group] Example Show (2006) 01-36 [BD 1080p]",
+        "[Group] Example Show (2006-2011) [Complete] [BD 1080p]",
+        "[Group] Example Show (2006-2010) [Complete] [BD 1080p]",
+    ] {
+        let judged = verdict(&g, 2, title);
+        assert!(!judged.is_veto(), "{title}: {judged:?}");
+    }
+    let first = "[Group] Example Show (2006) - 05 [1080p]";
+    assert_rival(verdict(&g, 2, first), 1, Tier::Structure);
+    assert_eq!(verdict(&g, 1, first), Verdict::Target);
+    // Not when the user calls the second one that.
+    let named = g.build(2, &["Example Show (2006)".to_string()]).unwrap();
+    assert!(!identify(&named, first).is_veto());
+}
+
+/// A sequel named by a letter the tokens drop is still the title's, whatever
+/// year of the show stands beside its name.
+#[test]
+fn a_sequel_named_by_a_letter_keeps_its_name_beside_the_shows_first_year() {
+    let mut g = graph(
+        &[
+            tv(
+                6213,
+                "Toaru Kagaku no Railgun",
+                "A Certain Scientific Railgun",
+                24,
+                2009,
+            ),
+            tv(
+                104462,
+                "Toaru Kagaku no Railgun T",
+                "A Certain Scientific Railgun T",
+                25,
+                2020,
+            ),
+        ],
+        &[(6213, 104462)],
+    );
+    g.nodes[0].end_year = Some(2010);
+    g.nodes[1].end_year = Some(2020);
+    g.tvdb = [(6213, 1), (104462, 3)]
+        .map(|(id, season)| TvdbRow {
+            id,
+            tvdb_id: 114921,
+            season,
+            episode_offset: Some(0),
+        })
+        .to_vec();
+    for title in [
+        "[Group] Toaru Kagaku no Railgun T (2009) - 05 [1080p]",
+        "[Group] A Certain Scientific Railgun T (2009) 01-12 [BD 1080p]",
+    ] {
+        assert_eq!(verdict(&g, 104462, title), Verdict::Target, "{title}");
+        assert_rival(verdict(&g, 6213, title), 104462, Tier::NamesFully);
+    }
+    // The first season's own name stays the first season's.
+    let first = "[Group] Toaru Kagaku no Railgun (2009) - 05 [1080p]";
+    assert_eq!(verdict(&g, 6213, first), Verdict::Target);
+    assert!(verdict(&g, 104462, first).is_veto());
+}
+
 /// The packs of older series that SOSSubs titles with the name they share.
 const OLDER_SERIES_PACKS: [&str; 5] = [
     "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
