@@ -6345,6 +6345,54 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// The film follows an OVA series titled "Armitage III", which is all that
+    /// is left of its releases' names with `Dual` read as an audio word. The
+    /// other film's name then differs from it by no word it lacks.
+    #[test]
+    fn a_film_with_dual_in_its_name_takes_its_own_releases() {
+        const OVAS: Entry<'static> = (1079, "Armitage III", "OVA", 4, 1995);
+        const POLY: Entry<'static> = (493, "Armitage III: POLY-MATRIX", "MOVIE", 1, 1996);
+        const DUAL: Entry<'static> = (492, "Armitage III: DUAL-MATRIX", "MOVIE", 1, 2002);
+        let mut film = detail(DUAL, vec![related("PREQUEL", OVAS)]);
+        film.title_english = "Armitage III: Dual Matrix".to_string();
+        film.synonyms = vec!["Amiteeji the Third Gekijouban".to_string()];
+        let poly = detail(POLY, vec![related("PARENT", OVAS)]);
+        let ovas = detail(
+            OVAS,
+            vec![related("SEQUEL", DUAL), related("SUMMARY", POLY)],
+        );
+        let episode = SearchTarget::Episode(1);
+        let taken_by = |title: &str| {
+            let mut ids = Vec::new();
+            for entry in [&film, &poly] {
+                if Search::of(entry, &SearchTarget::Single, &[]).takes(title) {
+                    ids.push(entry.id);
+                }
+            }
+            let ova = Search::of(&ovas, &episode, &[]);
+            if ova.gate(&episode, true, &hit(title, "")).0.is_some() {
+                ids.push(ovas.id);
+            }
+            ids
+        };
+        for title in [
+            "Armitage III Dual Matrix (DVD x264 Dual-Audio Opus) [eva]",
+            "[Exiled-Destiny] Armitage III Dual Matrix (Movie) [Dual Audio]",
+            "[Exiled-Destiny] Armitage III: Dual Matrix [640x480 AC3 5.1 Dual Audio]",
+            "Armitage III Dual Matrix (2002) (BDRip 1440x1080p x265 HEVC FLACx4 2.0x2+5.1x2)(Dual Audio)[sxales]",
+            "Armitage III Dual-Matrix (Dual Audio and SRT File)",
+        ] {
+            assert_eq!(taken_by(title), [492], "{title}");
+        }
+        for title in [
+            "Armitage III (DVD x264 Dual-Audio AC3) [eva]",
+            "[Exiled-Destiny] Armitage III [DVD Dual-audio]",
+            "[Exiled-Destiny] Armitage III Poly Matrix (Movie) [Dub]",
+        ] {
+            assert!(!taken_by(title).contains(&492), "{title}");
+        }
+    }
+
     /// The automatic search's fallback pass, by the looser names too.
     fn takes_by_any_name(entry: &AnimeDetail, title: &str) -> bool {
         Search::extended(entry, &SearchTarget::Single).takes(title)

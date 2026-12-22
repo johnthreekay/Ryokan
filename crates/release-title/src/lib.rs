@@ -30,6 +30,7 @@ use std::collections::{BTreeSet, HashSet};
 pub use anchors::{ExtraNumber, SeriesAnchors};
 pub use file_mode::ReleaseRevision;
 pub use normalize::{VIDEO_EXTENSIONS, fold};
+pub use rules::dual_names;
 pub use vocab::roman_value;
 
 /// Ranges wider than this name no slots (`1-1000` mega-batches); the
@@ -1562,6 +1563,61 @@ mod tests {
                 .series_title
                 .as_deref(),
             Some("Show Title")
+        );
+    }
+
+    /// `Dual` is an audio word only beside the metadata. Read as one in a
+    /// name, it ends the title at "Armitage III", with the numeral a season.
+    #[test]
+    fn a_name_keeps_the_word_dual() {
+        for (title, name) in [
+            (
+                "Armitage III Dual Matrix (DVD x264 Dual-Audio Opus) [eva]",
+                "Armitage III Dual Matrix",
+            ),
+            (
+                "[Exiled-Destiny] Armitage III Dual Matrix (Movie) [Dual Audio]",
+                "Armitage III Dual Matrix",
+            ),
+            (
+                "[Exiled-Destiny] Armitage III: Dual Matrix [640x480 AC3 5.1 Dual Audio]",
+                "Armitage III: Dual Matrix",
+            ),
+            ("Armitage Dual Matrix Xvid.avi", "Armitage Dual Matrix"),
+            (
+                "[BDMV] Dual! Parallel Trouble Adventure (1999) US SDBD, Discotek",
+                "Dual! Parallel Trouble Adventure",
+            ),
+            (
+                "[Erai-raws] Guilty Gear Strive: Dual Rulers - 05 [1080p CR WEB-DL AVC AAC][MultiSub][F863FAAB]",
+                "Guilty Gear Strive: Dual Rulers",
+            ),
+        ] {
+            let parsed = super::parse(title);
+            assert_eq!(parsed.series_title.as_deref(), Some(name), "{title}");
+            assert_eq!(parsed.season_hint(), None, "{title}");
+        }
+        for (title, name) in [
+            ("[Group] Show Title Dual Audio [1080p]", "Show Title"),
+            ("[Group] Show Title Dual Áudio [1080p]", "Show Title"),
+            ("Show.Title.DUAL.x264-GROUP", "Show Title"),
+            ("Show.Title.DUAL.AAC2.0.H.264-GROUP", "Show Title"),
+            (
+                "Uzumaki [2024] S01 COMPLETE 1080p BDRip x265 DTS-HD MA 2.0 Dual Kira [SEV]",
+                "Uzumaki",
+            ),
+            ("[Group] Show Title - 05 Dual Mystery [1080p]", "Show Title"),
+            (
+                "[Phoenix-no-Seinto.es] Girls Bravo Dual - Second Season 01-02",
+                "Girls Bravo",
+            ),
+        ] {
+            let parsed = super::parse(title);
+            assert_eq!(parsed.series_title.as_deref(), Some(name), "{title}");
+        }
+        assert_eq!(
+            super::parse("[Group] Show Title - 05 Dual Mystery [1080p]").release_episodes(),
+            [5].into()
         );
     }
 

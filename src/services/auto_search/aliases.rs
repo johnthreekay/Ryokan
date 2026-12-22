@@ -40,34 +40,27 @@ pub fn normalize_title(input: &str) -> String {
         }
     }
 
-    cleaned
-        .split_whitespace()
-        .filter(|token| {
-            // Release noise. Extensions survive as bare tokens (a `.`
-            // becomes a space); dropping them keeps them out of the
-            // surplus budget of `passes_content_surplus_check`.
-            !matches!(
-                *token,
-                "1080p"
-                    | "720p"
-                    | "2160p"
-                    | "webrip"
-                    | "web"
-                    | "bluray"
-                    | "aac"
-                    | "hevc"
-                    | "x265"
-                    | "x264"
-                    | "dual"
-                    | "audio"
-                    | "multisub"
-                    | "mkv"
-                    | "mp4"
-                    | "mka"
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut words = cleaned.split_whitespace().peekable();
+    let mut kept = Vec::new();
+    while let Some(word) = words.next() {
+        // Release noise. Extensions survive as bare tokens (a `.` becomes a
+        // space); dropping them keeps them out of the surplus budget of
+        // `passes_content_surplus_check`.
+        let noise = match word {
+            "1080p" | "720p" | "2160p" | "webrip" | "web" | "bluray" | "aac" | "hevc" | "x265"
+            | "x264" | "audio" | "multisub" | "mkv" | "mp4" | "mka" => true,
+            // All that tells "Armitage III: Dual Matrix" from the film "Poly
+            // Matrix" beside it.
+            "dual" => !words
+                .peek()
+                .is_some_and(|next| release_title::dual_names(next)),
+            _ => false,
+        };
+        if !noise {
+            kept.push(word);
+        }
+    }
+    kept.join(" ")
 }
 
 /// The text inside `input` when the whole (trimmed) input is a single
@@ -1627,8 +1620,12 @@ pub fn series_title_names_more(claimed: &str, known: &HashSet<String>) -> bool {
 /// one side of a title written twice.
 fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     let leftover = |text: &str| -> Vec<String> {
-        crate::services::misgrab::verdict::content_tokens(&normalize_title(text))
+        let normalized = normalize_title(text);
+        // Noise in a file name. The one `normalize_title` keeps is the name's.
+        let dual = normalized.split_whitespace().find(|w| *w == "dual");
+        crate::services::misgrab::verdict::content_tokens(&normalized)
             .into_iter()
+            .chain(dual.map(str::to_string))
             .filter(|t| !known.contains(t))
             .collect()
     };

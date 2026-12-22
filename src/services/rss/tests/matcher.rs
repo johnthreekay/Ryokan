@@ -2734,6 +2734,54 @@ fn a_release_noted_as_a_sequel_is_not_the_first_seasons() {
     }
 }
 
+/// `Dual` is a word of the second film's name, not the audio's, and all that
+/// tells it from the first: neither that film nor the OVAs take its releases.
+#[test]
+fn a_release_with_dual_in_its_name_is_the_film_named_so() {
+    type Node = (i64, &'static str, &'static str, &'static str, i32, i32);
+    const OVAS: Node = (1079, "Armitage III", "Armitage III", "OVA", 4, 1995);
+    const POLY: Node = (493, "Armitage III: POLY-MATRIX", "", "MOVIE", 1, 1996);
+    const DUAL: Node = (
+        492,
+        "Armitage III: DUAL-MATRIX",
+        "Armitage III: Dual Matrix",
+        "MOVIE",
+        1,
+        2002,
+    );
+    let whole = small_graph(
+        &[OVAS, POLY, DUAL],
+        &[
+            (492, 1079, "PREQUEL"),
+            (493, 1079, "PARENT"),
+            (1079, 492, "SEQUEL"),
+            (1079, 493, "SUMMARY"),
+        ],
+    );
+    // Right after adding, a film knows only the OVAs it is related to.
+    let poly_alone = small_graph(&[OVAS, POLY], &[(493, 1079, "PARENT")]);
+    let dual_alone = small_graph(&[OVAS, DUAL], &[(492, 1079, "PREQUEL")]);
+    for title in [
+        "Armitage III Dual Matrix (DVD x264 Dual-Audio Opus) [eva]",
+        "[Exiled-Destiny] Armitage III Dual Matrix (Movie) [Dual Audio]",
+        "[Exiled-Destiny] Armitage III: Dual Matrix [640x480 AC3 5.1 Dual Audio]",
+        "Armitage III Dual-Matrix (Dual Audio and SRT File)",
+    ] {
+        for (graph, id, taken) in [
+            (&whole, 492, true),
+            (&dual_alone, 492, true),
+            (&whole, 493, false),
+            (&poly_alone, 493, false),
+            (&whole, 1079, false),
+        ] {
+            let found = identified_series_match(&item(title), &fixture_metas(graph, &[(1, id)]))
+                .found()
+                .filter(|m| m.alias_score >= 1.0 && m.resolution_mode != CLAIMED_BY_ANOTHER);
+            assert_eq!(found.is_some(), taken, "{id}: {title}");
+        }
+    }
+}
+
 /// AniList titles an announced sequel with the word itself, so the note is
 /// that entry's name.
 #[test]

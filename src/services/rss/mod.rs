@@ -360,8 +360,8 @@ impl AliasForm {
 }
 
 /// The seasons a release named like this title would be read with. A release
-/// drops the title's colon (`Armitage III Dual Matrix`), and only then is a
-/// low Roman numeral read as a season.
+/// drops the title's colon, and only then can a low Roman numeral be read as
+/// a season (`Show III Final Battle` for "Show III: Final Battle").
 fn seasons_named_by(title: &str) -> Vec<i32> {
     let mut seasons = release_title::parse(title).seasons.numbers;
     seasons.extend(

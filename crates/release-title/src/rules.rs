@@ -23,7 +23,7 @@
 
 use super::anchors::title_words;
 use super::lexer::{Group, Kind, Lexed, Sep, Tok, lex};
-use super::normalize::normalize;
+use super::normalize::{fold, is_metadata, normalize};
 use super::vocab::{Class, classify, is_cjk_final_season, is_crc, word_ordinal};
 use super::{ClaimRule, EpisodeClaim, ParsedTitle, Seasons};
 
@@ -606,6 +606,9 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
                 .iter()
                 .all(|t| t.is_word() && classify(t) == Class::Plain)
         {
+            class[i] = Class::Plain;
+        }
+        if dual_is_the_names(&lexed.toks, &class, i) {
             class[i] = Class::Plain;
         }
     }
@@ -1242,6 +1245,39 @@ fn group_before_alternate_title(ctx: &Ctx) -> Option<String> {
                 .join(" ")
         })
     })
+}
+
+/// Whether a lone `Dual` is a word of the name (`Armitage III Dual Matrix`):
+/// the name is still running before it (not in `FLAC 2.0 Dual Kira`), and
+/// goes on after it ([`dual_names`]). Read as metadata it ends the name, and
+/// what is left is another entry's.
+fn dual_is_the_names(toks: &[Tok], class: &[Class], i: usize) -> bool {
+    toks[i].lower == "dual"
+        && toks[i].depth == 0
+        && toks[..i].iter().zip(class).all(|(tok, class)| {
+            tok.depth > 0
+                || !matches!(tok.kind, Kind::Num { .. } | Kind::Decimal { .. })
+                    && matches!(
+                        class,
+                        Class::Plain | Class::Roman(_) | Class::Of | Class::WordNumber(_)
+                    )
+        })
+        // `Dual! Parallel Trouble Adventure`.
+        && toks[i + 1..]
+            .iter()
+            .find(|tok| !matches!(tok.kind, Kind::Other | Kind::Colon))
+            .is_some_and(|next| next.depth == 0 && next.is_word() && dual_names(&next.text))
+}
+
+/// Whether `Dual` before the word `next` is a word of a name (`Dual Matrix`)
+/// and not the audio's (`Dual Audio`, `Dual Áudio`, `DUAL AAC2.0`, `DUAL
+/// x264-GROUP`, `DUAL H.264`).
+pub fn dual_names(next: &str) -> bool {
+    let next = fold(next);
+    next.starts_with(char::is_alphabetic)
+        && next.chars().nth(1).is_some()
+        && classify_word(&next) == Class::Plain
+        && !next.split('-').any(is_metadata)
 }
 
 pub(super) fn classify_word(lower: &str) -> Class {
