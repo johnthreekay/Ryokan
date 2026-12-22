@@ -33,6 +33,7 @@
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::time::Duration;
 
 #[cfg(test)]
@@ -44,6 +45,11 @@ use super::{
 
 /// Keeps a hung daemon from stalling the grab path.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// History slots asked for per request (`fetch_history`).
+const HISTORY_PAGE: usize = 200;
+/// Pages read at most: 10,000 jobs of Ryokan's category.
+const HISTORY_MAX_PAGES: usize = 50;
 
 /// Add a scheme to a bare `host:port`: `http://` for local addresses,
 /// `https://` otherwise. reqwest would read `localhost:8085` as scheme
@@ -609,11 +615,75 @@ impl SabClient {
         Ok(body.queue)
     }
 
+    /// Every history job of Ryokan's category, and the newest of the
+    /// others. Asked with no `limit`, SAB answers one page of its own
+    /// `history_limit` (10 by default, jobs waiting to unpack included), and
+    /// a job of Ryokan's past that page reads as removed by the user. So
+    /// the category is paged to its end; the unfiltered page keeps the jobs
+    /// SAB filed with no category (it drops a `cat=` it doesn't know), which
+    /// are fresh ones. With no category set, or one SAB's `cat=` filter
+    /// would split (a comma), everything is paged.
     async fn fetch_history(&self) -> Result<HistoryBlock, String> {
+        let configured = self.category.trim();
+        if configured.is_empty() || configured.contains(',') {
+            return self.fetch_history_pages(None).await;
+        }
+        let mut block = self.fetch_history_page(0, None).await?;
+        // SAB compares categories exactly and stores them in lower case.
+        let lower = configured.to_ascii_lowercase();
+        let cats = if lower == configured {
+            lower
+        } else {
+            format!("{configured},{lower}")
+        };
+        let own = self.fetch_history_pages(Some(&cats)).await?;
+        let seen: HashSet<String> = block.slots.iter().map(|s| s.nzo_id.clone()).collect();
+        block
+            .slots
+            .extend(own.slots.into_iter().filter(|s| !seen.contains(&s.nzo_id)));
+        Ok(block)
+    }
+
+    /// Pages `mode=history` (only categories `cats` when given) until a
+    /// page comes back short, at most `HISTORY_MAX_PAGES` pages.
+    async fn fetch_history_pages(&self, cats: Option<&str>) -> Result<HistoryBlock, String> {
+        let mut block = HistoryBlock::default();
+        let mut seen: HashSet<String> = HashSet::new();
+        for page in 0..HISTORY_MAX_PAGES {
+            let got = self.fetch_history_page(page * HISTORY_PAGE, cats).await?;
+            let full = got.slots.len() >= HISTORY_PAGE;
+            // A job finishing between two pages shifts the list down by one.
+            block.slots.extend(
+                got.slots
+                    .into_iter()
+                    .filter(|s| seen.insert(s.nzo_id.clone())),
+            );
+            if !full {
+                break;
+            }
+        }
+        Ok(block)
+    }
+
+    async fn fetch_history_page(
+        &self,
+        start: usize,
+        cats: Option<&str>,
+    ) -> Result<HistoryBlock, String> {
+        let start = start.to_string();
+        let limit = HISTORY_PAGE.to_string();
+        let mut params = vec![
+            ("mode", "history"),
+            ("start", start.as_str()),
+            ("limit", limit.as_str()),
+        ];
+        if let Some(cats) = cats {
+            params.push(("cat", cats));
+        }
         let resp = self
             .http
             .get(self.endpoint())
-            .query(&self.make_query(&[("mode", "history")]))
+            .query(&self.make_query(&params))
             .send()
             .await
             .map_err(|e| format!("SAB request failed: {}", e.without_url()))?;

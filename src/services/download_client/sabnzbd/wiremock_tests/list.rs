@@ -491,3 +491,126 @@ async fn list_scoped_never_reports_seeding_done_for_usenet() {
     assert!(!done.seeding_done);
     assert_eq!(client.protocol(), "usenet");
 }
+
+/// `mode=history` paged the way SABnzbd 5.2 pages it
+/// (`api.py::_api_history_default`): newest first, `start` and `limit`,
+/// `cat` as an exact comma-separated list, and with no `limit` its own
+/// `history_limit` setting, 10 unless the user changed it.
+struct SabHistory {
+    /// `(nzo_id, category)`, newest first.
+    jobs: Vec<(String, String)>,
+}
+
+impl wiremock::Respond for SabHistory {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let param = |key: &str| {
+            request
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.into_owned())
+        };
+        let start: usize = param("start").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let limit = param("limit")
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &usize| *n > 0)
+            .unwrap_or(10);
+        let cats: Option<Vec<String>> =
+            param("cat").map(|v| v.split(',').map(|c| c.trim().to_string()).collect());
+        let matching: Vec<&(String, String)> = self
+            .jobs
+            .iter()
+            .filter(|(_, cat)| cats.as_ref().is_none_or(|cats| cats.contains(cat)))
+            .collect();
+        let slots: Vec<serde_json::Value> = matching
+            .iter()
+            .skip(start)
+            .take(limit)
+            .map(|(id, cat)| {
+                serde_json::json!({
+                    "nzo_id": id,
+                    "name": format!("[Group] Show - {id} (1080p)"),
+                    "category": cat,
+                    "status": "Completed",
+                    "storage": format!("/sab/complete/{cat}/[Group] Show - {id} (1080p)"),
+                    "bytes": 1024,
+                    "url": "",
+                })
+            })
+            .collect();
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "history": { "noofslots": matching.len(), "slots": slots }
+        }))
+    }
+}
+
+async fn mount_empty_queue(server: &wiremock::MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "queue"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"queue": {"slots": []}})),
+        )
+        .mount(server)
+        .await;
+}
+
+fn history_ids(items: &[crate::services::download_client::DownloadItem]) -> Vec<String> {
+    let mut ids: Vec<String> = items.iter().map(|i| i.hash.clone()).collect();
+    ids.sort();
+    ids
+}
+
+/// More finished jobs than SAB's default page: every one of Ryokan's is
+/// listed, or post-processing reads the older ones as removed by the user.
+#[tokio::test]
+async fn list_scoped_sees_every_history_job_past_sabs_default_page() {
+    let (server, client) = new_fixture().await;
+    mount_empty_queue(&server).await;
+    let jobs: Vec<(String, String)> = (1..=12)
+        .rev()
+        .map(|n| (format!("job-{n:02}"), "ryokan-test".to_string()))
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "history"))
+        .respond_with(SabHistory { jobs })
+        .mount(&server)
+        .await;
+
+    let items = client.list_scoped().await.expect("list_scoped");
+
+    let expected: Vec<String> = (1..=12).map(|n| format!("job-{n:02}")).collect();
+    assert_eq!(history_ids(&items), expected);
+}
+
+/// A SAB shared with other apps, its history longer than a page in
+/// Ryokan's category alone: every job of the category is read across
+/// pages, the newest uncategorized one is kept, and other apps' jobs past
+/// the first page are not.
+#[tokio::test]
+async fn list_scoped_pages_the_category_and_keeps_fresh_uncategorized_jobs() {
+    let (server, client) = new_with_category("Ryokan-Test").await;
+    mount_empty_queue(&server).await;
+    let mut jobs: Vec<(String, String)> = vec![("fresh-nocat".to_string(), String::new())];
+    for n in (1..=450).rev() {
+        jobs.push((format!("own-{n:03}"), "ryokan-test".to_string()));
+        jobs.push((format!("tv-{n:03}"), "tv".to_string()));
+    }
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .and(query_param("mode", "history"))
+        .respond_with(SabHistory { jobs })
+        .mount(&server)
+        .await;
+
+    let items = client.list_scoped().await.expect("list_scoped");
+
+    let ids = history_ids(&items);
+    let own = ids.iter().filter(|id| id.starts_with("own-")).count();
+    assert_eq!(own, 450, "every job of Ryokan's category");
+    assert!(ids.contains(&"fresh-nocat".to_string()));
+    assert!(!ids.iter().any(|id| id.starts_with("tv-")));
+    let unique: std::collections::HashSet<&String> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "no job listed twice");
+}
