@@ -37,9 +37,9 @@ pub use aliases::{
     token_set, with_alternate_titles,
 };
 pub use pack_detection::{
-    TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack, detect_siblings_by_subtitle,
-    detect_siblings_numbered_from, expand_parent_with_transitive_relations,
-    is_transitive_walk_source,
+    PackFacts, TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
+    detect_siblings_by_subtitle, detect_siblings_numbered_from,
+    expand_parent_with_transitive_relations, is_transitive_walk_source,
 };
 pub use provenance::{
     AliasMatch, IdentityNote, IdentityVerdict, MatchKind, MatchPhase, MatchProvenance,

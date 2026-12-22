@@ -77,8 +77,11 @@ impl SingleEntryFiles {
 /// file of. A film AniList gives several episodes has numbered files of
 /// its own.
 pub(crate) fn has_one_slot(row: &Series) -> bool {
-    media::EntryShape::of(&row.format, row.episodes).is_single()
-        && row.episodes.is_none_or(|n| n <= 1)
+    one_slot(&row.format, row.episodes)
+}
+
+pub(crate) fn one_slot(format: &str, episodes: Option<i32>) -> bool {
+    media::EntryShape::of(format, episodes).is_single() && episodes.is_none_or(|n| n <= 1)
 }
 
 /// [`read`] for a library row, with the franchise out of the metadata

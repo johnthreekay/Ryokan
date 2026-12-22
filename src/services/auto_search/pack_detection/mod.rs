@@ -3,11 +3,18 @@
 //! one-hop relation graft for sagas AniList doesn't link directly
 //! (Owarimonogatari and its 2nd Season).
 
+use std::collections::HashMap;
+
+use crate::models::local_metadata::same_relation_entry;
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
 use crate::services::identify::{self, Franchise};
+use crate::services::release_title::{ParsedTitle, SeriesAnchors};
 use crate::services::{media, release_title};
 
-use super::{is_media_filename, normalize_subtitle, trailing_subtitle_of, within_episode_slack};
+use super::{
+    is_media_filename, is_season_marker_token, normalize_subtitle, trailing_subtitle_of,
+    within_episode_slack,
+};
 
 pub struct SiblingMatch {
     pub anilist_id: i64,
@@ -141,6 +148,21 @@ pub fn expand_parent_with_transitive_relations(
     expanded
 }
 
+/// What is on record about a pack and its parent's relations besides the
+/// relation cards. Only a series told by its whole name is read by it
+/// (`FullName`): two seasons can share that name.
+#[derive(Default)]
+pub struct PackFacts {
+    /// The release's own title.
+    pub release: String,
+    /// The season an entry's episodes begin, by AniList id. One whose season
+    /// nothing tells is absent.
+    pub seasons: HashMap<i64, i32>,
+    /// A relation's own relations, by its AniList id. One whose details are
+    /// not at hand is absent.
+    pub relations: HashMap<i64, Vec<RelatedEntry>>,
+}
+
 /// Sibling anime entries of the parent whose own episodes are in a
 /// pack's file list. Best effort.
 ///
@@ -158,7 +180,7 @@ pub fn detect_sibling_entries_in_pack(
     filenames: &[String],
     parent_detail: &AnimeDetail,
 ) -> Vec<SiblingMatch> {
-    detect_siblings_numbered_from(filenames, parent_detail, 0)
+    detect_siblings_numbered_from(filenames, parent_detail, 0, &PackFacts::default())
 }
 
 /// [`detect_sibling_entries_in_pack`] for a pack whose files number the
@@ -170,8 +192,9 @@ pub fn detect_siblings_numbered_from(
     filenames: &[String],
     parent_detail: &AnimeDetail,
     parent_offset: i32,
+    facts: &PackFacts,
 ) -> Vec<SiblingMatch> {
-    detect_siblings(filenames, parent_detail, parent_offset, true)
+    detect_siblings(filenames, parent_detail, parent_offset, true, facts)
 }
 
 /// [`detect_siblings_numbered_from`] by subtitle only, with no
@@ -181,8 +204,9 @@ pub fn detect_siblings_by_subtitle(
     filenames: &[String],
     parent_detail: &AnimeDetail,
     parent_offset: i32,
+    facts: &PackFacts,
 ) -> Vec<SiblingMatch> {
-    detect_siblings(filenames, parent_detail, parent_offset, false)
+    detect_siblings(filenames, parent_detail, parent_offset, false, facts)
 }
 
 fn detect_siblings(
@@ -190,6 +214,7 @@ fn detect_siblings(
     parent_detail: &AnimeDetail,
     parent_offset: i32,
     range_fallback: bool,
+    facts: &PackFacts,
 ) -> Vec<SiblingMatch> {
     if parent_detail.id <= 0 {
         return Vec::new();
@@ -225,10 +250,21 @@ fn detect_siblings(
     .map(|name| normalize_subtitle(name))
     .filter(|name| !name.is_empty())
     .collect();
+    // One episode can't be mistaken for a sibling's whole run, so a film or
+    // special can still be told from the series it is named after.
+    let parent_is_single = parent_detail.episodes == Some(1);
+    let entries = if parent_is_single {
+        Namesake::all_of(parent_detail, facts)
+    } else {
+        Vec::new()
+    };
 
     // One entry per relation with a usable subtitle, by index into
     // `parent_detail.relations`.
     let mut candidates: Vec<(usize, String, String)> = Vec::new(); // (rel_idx, raw subtitle, normalized needle)
+    // The candidates told by their whole name instead, by index into
+    // `candidates`.
+    let mut by_full_name: HashMap<usize, FullName> = HashMap::new();
     for (rel_idx, rel) in parent_detail.relations.iter().enumerate() {
         let rel_label = if !rel.title_english.is_empty() {
             rel.title_english.as_str()
@@ -281,12 +317,18 @@ fn detect_siblings(
             continue;
         }
         if parent_names.iter().any(|name| name.contains(&needle)) {
-            tracing::debug!(
-                "auto-expand: subtitle skip rel='{}' reason=in-parents-name needle='{}'",
-                sibling_title,
-                needle
-            );
-            continue;
+            let full_name = parent_is_single
+                .then(|| FullName::of(rel, facts, &entries))
+                .flatten();
+            let Some(name) = full_name else {
+                tracing::debug!(
+                    "auto-expand: subtitle skip rel='{}' reason=in-parents-name needle='{}'",
+                    sibling_title,
+                    needle
+                );
+                continue;
+            };
+            by_full_name.insert(candidates.len(), name);
         }
         tracing::debug!(
             "auto-expand: subtitle candidate rel='{}' relation_type={} subtitle='{}' needle='{}'",
@@ -308,6 +350,7 @@ fn detect_siblings(
 
     // Each media file goes to the candidate with the longest matching
     // needle (Stardust inside Stardust Crusaders).
+    let release = release_title::parse(&facts.release);
     let mut winner_by_file: std::collections::HashMap<usize, (usize, usize)> =
         std::collections::HashMap::new(); // file_idx → (candidate_idx, needle_len)
     for (file_idx, name) in filenames.iter().enumerate() {
@@ -317,12 +360,16 @@ fn detect_siblings(
         let normalized = normalize_subtitle(name);
         let mut best: Option<(usize, usize)> = None; // (candidate_idx, needle_len)
         for (cand_idx, (_, _, needle)) in candidates.iter().enumerate() {
-            if !normalized.contains(needle) {
+            let matched_len = match by_full_name.get(&cand_idx) {
+                Some(full) => full.match_len(name, &release),
+                None => normalized.contains(needle).then_some(needle.len()),
+            };
+            let Some(len) = matched_len else {
                 continue;
-            }
+            };
             match best {
-                Some((_, cur_len)) if cur_len >= needle.len() => {}
-                _ => best = Some((cand_idx, needle.len())),
+                Some((_, cur_len)) if cur_len >= len => {}
+                _ => best = Some((cand_idx, len)),
             }
         }
         if let Some(pick) = best {
@@ -341,6 +388,8 @@ fn detect_siblings(
 
     // Drop candidates with no files or past their episode-count cap.
     let mut out: Vec<SiblingMatch> = Vec::new();
+    // Siblings whose files are known to count the sibling's own episodes.
+    let mut own_numbers: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for (cand_idx, (rel_idx, subtitle, _)) in candidates.into_iter().enumerate() {
         let file_indices = std::mem::take(&mut per_candidate[cand_idx]);
         if file_indices.is_empty() {
@@ -349,6 +398,30 @@ fn detect_siblings(
         let rel: &RelatedEntry = &parent_detail.relations[rel_idx];
         if !within_episode_slack(file_indices.len(), rel.episodes.unwrap_or(0)) {
             continue;
+        }
+        if let Some(full) = by_full_name.get(&cand_idx) {
+            // A pack of the series alone is no release of the film: the
+            // grab would read as imported without it. An episode under the
+            // series' name is the series', also one past its count or of
+            // another season.
+            let holds_more = filenames.iter().enumerate().any(|(idx, name)| {
+                is_media_filename(name)
+                    && !file_indices.contains(&idx)
+                    && !media::path_names_extras(name)
+                    && !release_title::parse(file_name(name)).extra
+                    && !full.names_an_episode(name)
+            });
+            if !holds_more || !full.is_its_run(file_indices.iter().map(|&i| filenames[i].as_str()))
+            {
+                tracing::debug!(
+                    "auto-expand: subtitle skip rel_id={} reason=not-the-series-run files={} holds_more={}",
+                    rel.id,
+                    file_indices.len(),
+                    holds_more
+                );
+                continue;
+            }
+            own_numbers.insert(rel.id);
         }
         out.push(SiblingMatch {
             anilist_id: rel.id,
@@ -384,7 +457,10 @@ fn detect_siblings(
     let parent_cap = parent_detail.episodes.unwrap_or(0);
     if parent_cap > 0 {
         // The numeric packing has set its siblings' offsets already.
-        for m in out.iter_mut().filter(|m| m.episode_offset == 0) {
+        for m in out
+            .iter_mut()
+            .filter(|m| m.episode_offset == 0 && !own_numbers.contains(&m.anilist_id))
+        {
             m.episode_offset = compute_sibling_episode_offset(
                 &m.file_indices,
                 filenames,
@@ -394,6 +470,210 @@ fn detect_siblings(
     }
 
     out
+}
+
+/// The file's own name, its folders left out.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// A series whose film or special carries the series' name on ("Hajime no
+/// Ippo: The Fighting!" and its "The Fighting! - Champion Road"). The
+/// film's file and a later season's hold the subtitle as well, so a file is
+/// the series' only when it says the series' whole name and nothing after
+/// it, in a run that is most of the series.
+///
+/// The name alone does not say which season: "Kaguya-sama: Love is War?" is
+/// the second one, by a mark no file name keeps. So the series' own season
+/// has to be known, and a file has to agree with it.
+struct FullName<'a> {
+    /// Its titles, normalized.
+    names: Vec<String>,
+    anchors: SeriesAnchors,
+    season: i32,
+    began: Option<i32>,
+    episodes: i32,
+    /// The other entries with several episodes that share a name.
+    namesakes: Vec<&'a Namesake>,
+    /// Whether the series' own relations were looked at for `namesakes`,
+    /// not only the parent's.
+    relations_known: bool,
+}
+
+/// An entry with several episodes, as another that has its name sees it.
+struct Namesake {
+    id: (i64, Option<i64>),
+    names: Vec<String>,
+    season: Option<i32>,
+}
+
+/// `s2`, `2nd`, `season`, `ii`: not the kinds of a special (`ova`).
+fn says_a_season(word: &str) -> bool {
+    let kind = ["movie", "film", "ova", "oad", "ona", "special", "specials"];
+    let number = word.strip_prefix('s').unwrap_or(word);
+    number.parse::<u32>().is_ok() || is_season_marker_token(word) && !kind.contains(&word)
+}
+
+/// The season an entry's own titles give.
+fn titled_season(rel: &RelatedEntry) -> Option<i32> {
+    [&rel.title_romaji, &rel.title_english]
+        .into_iter()
+        .find_map(|title| release_title::named_season(title))
+}
+
+impl Namesake {
+    fn of(rel: &RelatedEntry, facts: &PackFacts) -> Self {
+        let titles = [&rel.title_romaji, &rel.title_english];
+        Self {
+            id: (rel.id, rel.id_mal),
+            // A remake's year is left out of a file's title when it is read
+            // ("Dragon Quest: Dai no Daibouken (2020)").
+            names: titles
+                .iter()
+                .flat_map(|title| {
+                    let read = release_title::parse(title);
+                    let without_year = read.name_year.and(read.series_title);
+                    [
+                        Some(normalize_subtitle(title)),
+                        without_year.map(|t| normalize_subtitle(&t)),
+                    ]
+                })
+                .flatten()
+                .filter(|name| !name.is_empty())
+                .collect(),
+            season: titled_season(rel).or_else(|| facts.seasons.get(&rel.id).copied()),
+        }
+    }
+
+    /// Every one among the parent's relations and theirs.
+    fn all_of(parent: &AnimeDetail, facts: &PackFacts) -> Vec<Self> {
+        let mut seen = std::collections::HashSet::new();
+        parent
+            .relations
+            .iter()
+            .chain(facts.relations.values().flatten())
+            .filter(|rel| {
+                rel.media_type.eq_ignore_ascii_case("ANIME")
+                    && is_pack_candidate_relation(&rel.relation_type)
+                    && rel.episodes != Some(1)
+                    && seen.insert(rel.id)
+            })
+            .map(|rel| Self::of(rel, facts))
+            .collect()
+    }
+}
+
+impl<'a> FullName<'a> {
+    /// `None` for an entry with one episode, a count nobody knows, or a
+    /// season nothing tells.
+    fn of(rel: &RelatedEntry, facts: &PackFacts, entries: &'a [Namesake]) -> Option<Self> {
+        let titles = [&rel.title_romaji, &rel.title_english];
+        let names: Vec<String> = titles
+            .iter()
+            .map(|title| normalize_subtitle(title))
+            .filter(|name| !name.is_empty())
+            .collect();
+        let namesakes = entries
+            .iter()
+            .filter(|other| {
+                !same_relation_entry(other.id, (rel.id, rel.id_mal))
+                    && other.names.iter().any(|name| names.contains(name))
+            })
+            .collect();
+        Some(Self {
+            names,
+            anchors: SeriesAnchors::new(&titles)
+                .with_specials_as_episodes(!media::is_tv_format(&rel.format)),
+            season: titled_season(rel).or_else(|| facts.seasons.get(&rel.id).copied())?,
+            began: rel.season_year,
+            episodes: rel.episodes.filter(|n| *n > 1)?,
+            namesakes,
+            relations_known: facts.relations.contains_key(&rel.id),
+        })
+    }
+
+    /// The length of the name, when the file says it and no more, is one of
+    /// the series' episodes, and is no other entry's by its season, its year
+    /// or a name they share. `release` is the release's own title, read.
+    fn match_len(&self, path: &str, release: &ParsedTitle) -> Option<usize> {
+        let mut names = path.rsplit(['/', '\\']).map(release_title::parse);
+        let file = names.next()?;
+        let title = normalize_subtitle(file.series_title.as_deref()?);
+        if !self.names.contains(&title) || self.span(path).is_none() {
+            return None;
+        }
+        let said: Vec<ParsedTitle> = [file].into_iter().chain(names).collect();
+        let another_season = said.iter().chain([release]).any(|name| {
+            let seasons = &name.seasons;
+            seasons.part.is_some()
+                || !seasons.numbers.is_empty() && !seasons.numbers.contains(&self.season)
+        });
+        let year = said.iter().find_map(|name| name.name_year);
+        if another_season || year.is_some_and(|year| self.is_another_shows(year)) {
+            return None;
+        }
+        let says_season = said
+            .iter()
+            .any(|name| name.seasons.numbers == [self.season]);
+        let shared = self
+            .namesakes
+            .iter()
+            .filter(|other| other.names.contains(&title))
+            .any(|other| !says_season || other.season.is_none_or(|season| season == self.season));
+        // A bare name is the first season's by habit. A later one's is its
+        // own only when the earlier one is known to have another.
+        let may_be_an_earlier_one = !says_season && self.season > 1 && !self.relations_known;
+        (!shared && !may_be_an_earlier_one).then_some(title.len())
+    }
+
+    /// Whether a year beside the name is another show's: a remake's, or the
+    /// original's. A later season's files can carry the first one's year,
+    /// and a disc the year after.
+    fn is_another_shows(&self, year: i32) -> bool {
+        self.began
+            .is_some_and(|began| year > began + 1 || self.season == 1 && year < began - 1)
+    }
+
+    /// Whether the file is an episode under the series' name, whatever its
+    /// number and season (`Show - 76`, `Show S2 - 01`).
+    fn names_an_episode(&self, path: &str) -> bool {
+        let file = release_title::parse(file_name(path));
+        let title = normalize_subtitle(file.series_title.as_deref().unwrap_or_default());
+        self.names.iter().any(|name| {
+            title.strip_prefix(name.as_str()).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(' ') && rest.split_whitespace().all(says_a_season)
+            })
+        }) && media::parse_file_path_for(path, &self.anchors).is_some_and(|span| !span.special)
+    }
+
+    fn span(&self, path: &str) -> Option<media::EpisodeSpan> {
+        media::parse_file_path_for(path, &self.anchors)
+            .filter(|span| !span.special && span.first > 0 && span.last <= self.episodes)
+    }
+
+    /// Whether the files are the series from its first episode on, three
+    /// quarters of it at least, each episode once (`61` and `61v2` are one).
+    /// A few films or part of a later season under the bare name are too
+    /// few, numbers counted on from an earlier season don't begin at 1, and
+    /// a second season under the same name repeats the first's.
+    fn is_its_run<'f>(&self, files: impl Iterator<Item = &'f str>) -> bool {
+        let mut versions = std::collections::HashSet::new();
+        let mut episodes = std::collections::HashSet::new();
+        for path in files {
+            let Some(span) = self.span(path) else {
+                continue;
+            };
+            let version = release_title::parse(file_name(path)).revision.version;
+            for episode in span.episodes() {
+                episodes.insert(episode);
+                if !versions.insert((episode, version)) {
+                    return false;
+                }
+            }
+        }
+        episodes.contains(&1) && episodes.len() * 4 >= self.episodes as usize * 3
+    }
 }
 
 /// `min_ep - 1` when the sibling's smallest parsed episode is past

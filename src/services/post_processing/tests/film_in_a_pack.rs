@@ -113,10 +113,20 @@ fn videos_in(fx: &ImportFixture, folder: &str) -> Vec<String> {
 /// One import pass, offline. The answer is what was deleted from the
 /// download client.
 async fn import(fx: &ImportFixture, hash: &str, files: &[&str]) -> Vec<String> {
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
-    let deleted = run_recording_deletes(fx, hash, files).await;
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
-    deleted
+    no_provider_answers();
+    run_recording_deletes(fx, hash, files).await
+}
+
+/// Left set: a series an import adds is refreshed in the background, also
+/// once the test has ended.
+fn no_provider_answers() {
+    for base in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+    }
 }
 
 fn names(files: &[String]) -> Vec<&str> {
@@ -664,4 +674,392 @@ async fn one_file_ticked_is_read_with_the_rest_of_the_pack() {
             assert_eq!(mode.as_deref(), Some("hardlink"), "{hash}");
         }
     }
+}
+
+/// Every video of `[WIP] Hajime no Ippo - S1 + OVA and Specials`
+/// (nyaa 2178831): the series' 75 episodes, `61` twice, and three specials.
+const IPPO_FILES: &str =
+    include_str!("../../../../tests/fixtures/pack-file-lists/nyaa-2178831-hajime-no-ippo.txt");
+const IPPO: (&str, &str) = (
+    "Hajime no Ippo: THE FIGHTING!",
+    "Hajime no Ippo: The Fighting!",
+);
+const IPPO_DIR: &str = "Hajime no Ippo_ The Fighting!";
+const CHAMPION_ROAD: (&str, &str) = (
+    "Hajime no Ippo: Champion Road",
+    "Hajime no Ippo: The Fighting! - Champion Road",
+);
+const BOXERS_FIST: (&str, &str) = (
+    "Hajime no Ippo: THE FIGHTING! Boxer no Kobushi",
+    "Hajime no Ippo: The Fighting! - Boxer's Fist",
+);
+
+/// The mappings as they are for the series (TVDB 79685, season 1). Held by
+/// the test that reads them.
+async fn ippo_is_a_first_season() -> tokio::sync::MutexGuard<'static, ()> {
+    placed_on_tvdb(&[(263, 79685, 1, Some(0))]).await
+}
+
+async fn placed_on_tvdb(
+    placements: &[(i64, i64, i32, Option<i32>)],
+) -> tokio::sync::MutexGuard<'static, ()> {
+    let held = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+    crate::services::anibridge::seed_tvdb_placements_for_tests(placements).await;
+    held
+}
+
+/// `files` grabbed for the one-episode `special` with the AniList id `id`,
+/// which AniList relates to the 75-episode series (263) by `kind`.
+async fn special_grab(
+    hash: &str,
+    release: &str,
+    (id, special): (i64, (&str, &str)),
+    kind: &str,
+    files: &[&str],
+) -> ImportFixture {
+    let fx = seed_import_fixture(hash, release, &[1], true, files).await;
+    let mut series = relation(263, IPPO.0, IPPO.1, "TV", kind);
+    series.episodes = Some(75);
+    let relations = vec![series];
+    become_entry(
+        &fx,
+        fx.series_id,
+        id,
+        special,
+        "SPECIAL",
+        1,
+        2003,
+        relations,
+    )
+    .await;
+    write_sources(&fx, files);
+    fx
+}
+
+/// The special's name holds the series', and the pack is still the series'
+/// too: both land. Boxer's Fist has no file the parser can tell, so nothing
+/// lands as it, another special least of all.
+#[tokio::test]
+async fn a_series_packed_with_its_special_lands_beside_it() {
+    const PACK: &str = "[WIP] Hajime no Ippo - S1 + OVA and Specials - Boxer`s Fist, \
+                        Champion Road, Kimura Tatsuya vs Mashiba Ryo [DVD]";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = ippo_is_a_first_season().await;
+    let files: Vec<&str> = IPPO_FILES.lines().collect();
+    let champion_road = "[WIP] Hajime no Ippo/Hajime no Ippo Champion Road - 1 - TV Special \
+                         [WIP] [BE4840C0].mkv";
+    for (hash, special, kind, own) in [
+        (
+            "championroad",
+            (264, CHAMPION_ROAD),
+            "PREQUEL",
+            &[champion_road][..],
+        ),
+        ("boxersfist", (12069, BOXERS_FIST), "PARENT", &[]),
+    ] {
+        let fx = special_grab(hash, PACK, special, kind, &files).await;
+
+        let deleted = import(&fx, hash, &files).await;
+
+        let dir = special.1.1.replace(':', "");
+        assert_eq!(videos_in(&fx, &dir), own, "{hash}");
+        let landed = videos_in(&fx, IPPO_DIR);
+        assert_eq!(landed.len(), 75, "{hash}");
+        for body in &landed {
+            assert!(
+                body.contains("/Hajime no Ippo The Fighting! - ") && !body.contains("Boxer"),
+                "{hash}: {body}"
+            );
+        }
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+        // The other specials are still in it.
+        let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+        assert_eq!(mode.as_deref(), Some("partial"), "{hash}");
+        assert_eq!(deleted, Vec::<String>::new(), "{hash}");
+    }
+}
+
+/// The series' episodes on disk before the special was grabbed, `1` from a
+/// better release than the pack and `2` from a worse one.
+async fn episodes_of_its_own(fx: &ImportFixture) {
+    let series = crate::test_support::seed_series(&fx.db, 263, IPPO.1).await;
+    sqlx::query("UPDATE series SET folder_name = ?, format = 'TV', episodes = 75 WHERE id = ?")
+        .bind(IPPO_DIR)
+        .bind(series)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    for (episode, title) in [
+        (1, "[Group] Hajime no Ippo - The Fighting! (BD 1080p)"),
+        (2, "[Group] Hajime no Ippo - The Fighting! (DVD 480p)"),
+    ] {
+        let name = format!("{IPPO_DIR} - S01E{episode:02}.mkv");
+        write_library_file(fx, IPPO_DIR, &name);
+        let source = crate::services::source::classify_release_sync(title, None);
+        episode_tags::record_grab(&fx.db, series, episode, &source, title, "", 13, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&fx.db, series, &[episode])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&fx.db, series, episode, &name, 13)
+            .await
+            .unwrap();
+    }
+}
+
+/// HDEncodes' pack (AnimeTosho 694740), numbered through to `76`, with
+/// Champion Road's file beside it.
+fn numbered_through() -> Vec<String> {
+    let mut files: Vec<String> = (1..=76)
+        .map(|n| {
+            format!(
+                "[HDEncodes] Hajime no Ippo - The Fighting! - {n:02} \
+                 (1080p NF WEBRip HEVC 10Bit NVENC AAC).mkv"
+            )
+        })
+        .collect();
+    files.push("[Group] Hajime no Ippo - Champion Road [1080p].mkv".to_string());
+    files
+}
+
+/// The pack was picked for the special. The series it brings along fills
+/// what is missing and replaces only what it improves on, which is no
+/// failure, and the episode it is refused keeps the download.
+#[tokio::test]
+async fn a_pack_picked_for_a_special_keeps_the_series_better_episodes() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = ippo_is_a_first_season().await;
+    let files = numbered_through();
+    let files = names(&files);
+    for (hash, import_mode) in [("ippokeep", "hardlink"), ("ippokeepmove", "move")] {
+        let release = "[HDEncodes] Hajime no Ippo - The Fighting! (2000) + Champion Road \
+                       (1080p NF WEBRip HEVC 10Bit NVENC AAC)";
+        let fx = special_grab(hash, release, (264, CHAMPION_ROAD), "PREQUEL", &files).await;
+        episodes_of_its_own(&fx).await;
+        sqlx::query("UPDATE config SET post_processing_mode = ? WHERE id = 1")
+            .bind(import_mode)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+
+        let deleted = import(&fx, hash, &files).await;
+
+        let own = CHAMPION_ROAD.1.replace(':', "");
+        assert_eq!(videos_in(&fx, &own), [files[76]], "{hash}");
+        let landed = videos_in(&fx, IPPO_DIR);
+        assert_eq!(landed.len(), 75, "{hash}");
+        let kept: Vec<&String> = landed.iter().filter(|body| *body == OLD_BODY).collect();
+        assert_eq!(kept.len(), 1, "{hash}: only the better episode stays");
+        assert!(!landed.iter().any(|body| body == files[0]), "{hash}");
+        assert!(fx.source_dir.join(files[0]).is_file(), "{hash}");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+        assert_eq!(deleted, Vec::<String>::new(), "{hash}");
+        let failures: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE level = 'error'")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+        assert_eq!(failures, 0, "{hash}");
+    }
+}
+
+/// `76` is past the series' end and nothing says it is the special's, so
+/// the grab does not come to cover it. Without the special's own file the
+/// pack is the series' alone, and brings nothing.
+#[tokio::test]
+async fn a_routed_series_does_not_widen_what_the_specials_grab_covers() {
+    use crate::services::auto_expand::{AutoExpandGrabContext, expand_from_files};
+    use crate::services::source::ClassificationResult;
+
+    const PACK: &str = "[HDEncodes] Hajime no Ippo - The Fighting! (2000) \
+                        (1080p NF WEBRip HEVC 10Bit NVENC AAC)";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let with_special = numbered_through();
+    let _mappings = ippo_is_a_first_season().await;
+    for (hash, special, kind, files, expected) in [
+        (
+            "ippocover",
+            (264, CHAMPION_ROAD),
+            "PREQUEL",
+            &with_special[..],
+            &[(75, 0)][..],
+        ),
+        (
+            "ippocoverbare",
+            (12069, BOXERS_FIST),
+            "PARENT",
+            &with_special[..76],
+            &[],
+        ),
+    ] {
+        let fx = special_grab(hash, PACK, special, kind, &names(files)).await;
+        let detail = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail;
+
+        no_provider_answers();
+        let added = expand_from_files(
+            &fx.db,
+            files,
+            &detail,
+            fx.series_id,
+            &[1],
+            fx.grab_id,
+            PACK,
+            &AutoExpandGrabContext {
+                classification: ClassificationResult::unknown(),
+                release_group: String::new(),
+                size_bytes: 0,
+            },
+        )
+        .await;
+
+        assert_eq!(added, expected.len(), "{hash}");
+        let routes = grabbed_torrents::get_series_routes(&fx.db, fx.grab_id)
+            .await
+            .unwrap();
+        let series: Vec<(usize, i64)> = routes
+            .iter()
+            .filter(|r| r.series_id != fx.series_id)
+            .map(|r| (r.file_indices.len(), r.episode_offset.into()))
+            .collect();
+        assert_eq!(series, expected, "{hash}: {routes:?}");
+        let covers: String =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE id = ?")
+                .bind(fx.grab_id)
+                .fetch_one(&fx.db)
+                .await
+                .unwrap();
+        assert_eq!(covers, "[1]", "{hash}");
+        let tagged: Vec<i32> = sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags WHERE series_id = ?",
+        )
+        .bind(fx.series_id)
+        .fetch_all(&fx.db)
+        .await
+        .unwrap();
+        assert_eq!(tagged, Vec::<i32>::new(), "{hash}");
+    }
+}
+
+/// `[neoHEVC+DB] Kaguya-sama: Love is War [Season 1 + 2 + OVA]` (nyaa
+/// 1504895) grabbed for the OVA, with season 2 in the library from a web
+/// release: its episodes are replaced by its own from the pack, once the
+/// mappings say it is the second season, and never by season 1's.
+#[tokio::test]
+async fn an_ova_pack_does_not_file_season_1_over_season_2() {
+    const RELEASE: &str = "[neoHEVC+DB] Kaguya-sama: Love is War [Season 1 + 2 + OVA] [BD 1080p \
+                           x265 HEVC AAC] [Dual Audio] Kaguya-sama wa Kokurasetai: Tensai-tachi \
+                           no Renai Zunousen";
+    const OVA: &str = "Kaguya-sama wa Kokurasetai: Tensaitachi no Renai Zunousen OVA";
+    const DIR: &str = "Kaguya-sama - Love is War S2";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files: Vec<&str> =
+        include_str!("../../../../tests/fixtures/pack-file-lists/nyaa-1504895-kaguya-sama.txt")
+            .lines()
+            .collect();
+    for (hash, placements, expected) in [
+        ("kaguyaova", &[][..], OLD_BODY),
+        (
+            "kaguyaovamapped",
+            &[(112641, 354198, 2, Some(0)), (101921, 354198, 1, Some(0))][..],
+            "S02E",
+        ),
+    ] {
+        let _mappings = placed_on_tvdb(placements).await;
+        let fx = seed_import_fixture(hash, RELEASE, &[1], true, &files).await;
+        let mut season_2 = relation(
+            112641,
+            "Kaguya-sama wa Kokurasetai?: Tensaitachi no Renai Zunousen",
+            "Kaguya-sama: Love is War?",
+            "TV",
+            "PARENT",
+        );
+        season_2.episodes = Some(12);
+        let relations = vec![season_2];
+        become_entry(
+            &fx,
+            fx.series_id,
+            125368,
+            (OVA, OVA),
+            "OVA",
+            1,
+            2021,
+            relations,
+        )
+        .await;
+        let mut detail = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail;
+        detail.title_english = String::new();
+        detail.synonyms = vec!["Kaguya-sama: Love is War OVA".to_string()];
+        metadata_cache::upsert(&fx.db, fx.series_id, 125368, None, &detail)
+            .await
+            .unwrap();
+        write_sources(&fx, &files);
+        let id =
+            crate::test_support::seed_series(&fx.db, 112641, "Kaguya-sama: Love is War?").await;
+        sqlx::query("UPDATE series SET folder_name = ?, format = 'TV', episodes = 12 WHERE id = ?")
+            .bind(DIR)
+            .bind(id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+        )
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        let title = "[HorribleSubs] Kaguya-sama wa Kokurasetai S2 [720p]";
+        let source = crate::services::source::classify_release_sync(title, None);
+        for episode in 1..=12 {
+            let name = format!("{DIR} - S01E{episode:02}.mkv");
+            write_library_file(&fx, DIR, &name);
+            episode_tags::record_grab(&fx.db, id, episode, &source, title, "", 13, false)
+                .await
+                .unwrap();
+            episode_tags::mark_completed(&fx.db, id, &[episode])
+                .await
+                .unwrap();
+            episode_tags::mark_grab_history_completed(&fx.db, id, episode, &name, 13)
+                .await
+                .unwrap();
+        }
+
+        import(&fx, hash, &files).await;
+
+        let held = videos_in(&fx, DIR);
+        assert_eq!(held.len(), 12, "{hash}");
+        for body in &held {
+            assert!(body.contains(expected), "{hash}: {body}");
+        }
+    }
+}
+
+/// HDEncodes' pack holds the series alone, numbered to `76`: no special is
+/// in it, so a grab for the special is not imported.
+#[tokio::test]
+async fn a_pack_of_the_series_alone_is_no_import_of_the_special() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = ippo_is_a_first_season().await;
+    let all = numbered_through();
+    let files = names(&all[..76]);
+    let release = "[HDEncodes] Hajime no Ippo - The Fighting! (2000) (1080p NF WEBRip HEVC 10Bit \
+                   NVENC AAC)";
+    let fx = special_grab("ippoalone", release, (12069, BOXERS_FIST), "PARENT", &files).await;
+
+    import(&fx, "ippoalone", &files).await;
+
+    assert_ne!(grab_state(&fx, fx.grab_id).await, "imported");
 }

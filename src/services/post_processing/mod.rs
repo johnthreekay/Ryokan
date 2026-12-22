@@ -2383,6 +2383,20 @@ async fn import_torrent(
                         target_series_id,
                         crate::services::grab_commit::series_anchors(&row),
                     );
+                    // A film's own file is told by what lies beside it, so
+                    // files routed to a series are read with the film's.
+                    let mut read_together = HashSet::from([target_series_id]);
+                    if target_series_id == grab.series_id && single_entry::has_one_slot(&row) {
+                        for sibling in routes.iter().map(|r| r.series_id) {
+                            if series::get_by_id(&state.db, sibling)
+                                .await
+                                .map_err(|e| e.to_string())?
+                                .is_some_and(|row| !single_entry::has_one_slot(&row))
+                            {
+                                read_together.insert(sibling);
+                            }
+                        }
+                    }
                     // The download's whole list, not only what may land.
                     let own_files: Vec<single_entry::PackFile> = files
                         .iter()
@@ -2390,10 +2404,11 @@ async fn import_torrent(
                         .filter(|(idx, file)| {
                             is_video_file(&file.name)
                                 && !unsafe_video_indices.contains(idx)
-                                && routes_by_file
-                                    .get(idx)
-                                    .map_or(grab.series_id, |(series_id, _)| *series_id)
-                                    == target_series_id
+                                && read_together.contains(
+                                    &routes_by_file
+                                        .get(idx)
+                                        .map_or(grab.series_id, |(series_id, _)| *series_id),
+                                )
                         })
                         .map(|(idx, file)| single_entry::PackFile {
                             idx,
@@ -2584,6 +2599,14 @@ async fn import_torrent(
     // An automatic grab replaces a file on disk only as an upgrade. The
     // episodes it is refused are in `failed_episodes` too.
     let automatic = grabbed_torrents::is_automatic(&state.db, grab.id).await;
+    // Picked for a film or special, a pack was not picked for the series it
+    // brings along.
+    let picked_for_one_entry = !routes_by_file.is_empty()
+        && series::get_by_id(&state.db, grab.series_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| single_entry::has_one_slot(&row));
     let mut not_upgrades: Vec<i32> = Vec::new();
 
     // Imported grabs a file of this pass replaced an episode of, by id.
@@ -3274,10 +3297,10 @@ async fn import_torrent(
         }
         // An automatic grab replaces a file only as an upgrade (never a
         // pinned one); a person's pick lands whatever it is, except the
-        // film packed with the series they picked it for. Judged before
-        // anything is placed.
+        // film packed with the series they picked it for, and the other way
+        // round. Judged before anything is placed.
         let nobody_picked = target_series_id != grab.series_id
-            && batch_episode_plan.named_entries.contains(file_idx);
+            && (picked_for_one_entry || batch_episode_plan.named_entries.contains(file_idx));
         if (automatic || nobody_picked)
             && is_upgrade
             && let Some(rejection) = automatic_replacement_refusal(
@@ -3295,9 +3318,9 @@ async fn import_torrent(
             .await
         {
             let refused: Vec<i32> = resolved.episodes().collect();
-            // The series' import is whole without the film, which the
-            // library has: no failure, and what the grab wrote for the
-            // film is undone.
+            // The import is whole without the file, whose episode the
+            // library has: no failure, and what the grab wrote for that
+            // episode is undone.
             if nobody_picked {
                 if first_said(*file_idx) {
                     logger::info(
@@ -3326,7 +3349,7 @@ async fn import_torrent(
                 )
                 .await;
                 // Where a whole import deletes the download at once
-                // (`client_cleanup::remove_after_import`), the film would
+                // (`client_cleanup::remove_after_import`), the file would
                 // go with it. Left behind, it stays.
                 if cfg.post_processing_mode == "move" || client.protocol() == "usenet" {
                     settled.remove(file_idx);

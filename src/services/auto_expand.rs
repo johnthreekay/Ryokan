@@ -10,17 +10,20 @@
 //! that timed out). Takes the file list as an argument, so no client is
 //! needed.
 
+use std::collections::HashMap;
+
 use sqlx::SqlitePool;
 
+use crate::models::local_metadata::aired_later;
 use crate::models::log::LogCategory;
-use crate::models::{config, episode_tags, grabbed_torrents, series};
+use crate::models::{config, episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::grab_commit::GrabSeries;
 use crate::services::numbering::{Numbering, Reading};
 use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
-use crate::services::{anilist, auto_search, cour_tags, logger, media, metadata_sync};
+use crate::services::{anibridge, anilist, auto_search, cour_tags, logger, media, metadata_sync};
 
 /// What each sibling's `episode_quality_tags` / `episode_grab_history` rows
 /// are written with, so its page shows the download before the import.
@@ -158,6 +161,78 @@ fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAn
         }
     }
     tagged.or(bare).unwrap_or(0)
+}
+
+/// What the detection is told about `parent`'s relations besides their
+/// cards: the season of each and its own relations, from the details this
+/// grab fetched (`neighbors`), the cached ones and the mappings. Only a
+/// one-episode parent's series are told by it.
+async fn pack_facts(
+    db: &SqlitePool,
+    parent: &AnimeDetail,
+    neighbors: &HashMap<i64, AnimeDetail>,
+    release: &str,
+) -> auto_search::PackFacts {
+    let mut facts = auto_search::PackFacts {
+        release: release.to_string(),
+        ..Default::default()
+    };
+    if parent.episodes != Some(1) {
+        return facts;
+    }
+    let mut details: HashMap<i64, AnimeDetail> = HashMap::new();
+    for rel in &parent.relations {
+        let detail = match neighbors.get(&rel.id) {
+            Some(detail) => Some(detail.clone()),
+            None => metadata_cache::get_by_provider_id(db, rel.id)
+                .await
+                .ok()
+                .flatten()
+                .map(|cached| cached.detail),
+        };
+        details.extend(detail.map(|detail| (rel.id, detail)));
+    }
+    let further = details.values().flat_map(|detail| &detail.relations);
+    for id in parent.relations.iter().chain(further).map(|rel| rel.id) {
+        if !facts.seasons.contains_key(&id)
+            && let Some(season) = first_season_of(id, details.get(&id)).await
+        {
+            facts.seasons.insert(id, season);
+        }
+    }
+    facts.relations = details
+        .into_iter()
+        .map(|(id, detail)| (id, detail.relations))
+        .collect();
+    facts
+}
+
+/// The season an entry's first episode is in: TVDB's by the mappings, or
+/// season 1 for one they do not place and that nothing came before. `None`
+/// when neither says: a part that begins inside a season, a sequel nobody
+/// placed, an entry with no `detail` at hand.
+async fn first_season_of(anilist_id: i64, detail: Option<&AnimeDetail>) -> Option<i32> {
+    let placed: Vec<_> = anibridge::tvdb_placements(anilist_id)
+        .await
+        .into_iter()
+        .filter(|placed| placed.season > 0)
+        .collect();
+    if placed.is_empty() {
+        let detail = detail?;
+        let follows_another = detail.relations.iter().any(|rel| {
+            rel.media_type.eq_ignore_ascii_case("ANIME")
+                && rel.relation_type == "PREQUEL"
+                && !aired_later(rel.season_year, detail.season_year)
+        });
+        return (!follows_another).then_some(1);
+    }
+    let mut from_its_start = placed
+        .iter()
+        .filter(|placed| placed.episode_offset.unwrap_or(0) == 0);
+    match (from_its_start.next(), from_its_start.next()) {
+        (Some(only), None) => Some(only.season),
+        _ => None,
+    }
 }
 
 /// Which of the two call sites is asking.
@@ -409,13 +484,24 @@ async fn expand(
         Some((part, _)) => part - 1,
         None => counts_on_from(filenames, parent_numbering, &parent_anchors),
     };
+    let facts = pack_facts(db, &expanded_parent, &neighbor_details, torrent_title).await;
     // A film part whose own number is not in the pack as an episode
     // (TVDB's `S00E19`): the numbers do not say where the parts begin, so
     // only a subtitle can name a sibling.
     let siblings = if film_part.is_some() && own_film.is_none() {
-        auto_search::detect_siblings_by_subtitle(&detect_names, &expanded_parent, detect_offset)
+        auto_search::detect_siblings_by_subtitle(
+            &detect_names,
+            &expanded_parent,
+            detect_offset,
+            &facts,
+        )
     } else {
-        auto_search::detect_siblings_numbered_from(&detect_names, &expanded_parent, detect_offset)
+        auto_search::detect_siblings_numbered_from(
+            &detect_names,
+            &expanded_parent,
+            detect_offset,
+            &facts,
+        )
     };
 
     // No early return without siblings: the parent-file walk below still
@@ -443,6 +529,7 @@ async fn expand(
     let siblings_considered = siblings.len();
     let mut added = 0_usize;
     let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut claimed_by_films: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut routes: Vec<grabbed_torrents::GrabSeriesRoute> = Vec::new();
 
     for sibling in siblings {
@@ -548,8 +635,9 @@ async fn expand(
         ep_nums.sort_unstable();
         ep_nums.dedup();
 
-        for &i in &sibling.file_indices {
-            claimed.insert(i);
+        claimed.extend(&sibling.file_indices);
+        if single_entry::one_slot(&sibling.format, sibling.episodes) {
+            claimed_by_films.extend(&sibling.file_indices);
         }
 
         // Grabbed rows so the sibling's page shows the download. Always a
@@ -618,11 +706,12 @@ async fn expand(
     let mut all_parent_eps: std::collections::BTreeSet<i32> =
         parent_eps_covered.iter().copied().collect();
     // A film's pack can hold a whole series, whose episodes the grab does
-    // not cover. The import reads the files the same way.
+    // not cover. The import reads the files the same way, a sibling series'
+    // among them.
     let not_the_parents = match &parent_row {
         Some(row) => {
             let mut files = PackFile::all_of(filenames.iter().map(String::as_str));
-            files.retain(|f| !claimed.contains(&f.idx));
+            files.retain(|f| !claimed_by_films.contains(&f.idx));
             single_entry::read_for_series(db, row, files).await
         }
         None => None,
@@ -836,6 +925,64 @@ mod tests {
             season_year: Some(2014),
             media_type: "ANIME".to_string(),
         }
+    }
+
+    /// A relation's season is TVDB's, or 1 for one that nothing came before
+    /// by its details, the cached ones when AniList did not answer. One that
+    /// neither places has none.
+    #[tokio::test]
+    async fn a_relations_season_is_known_or_absent() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        crate::models::migrate(&db).await.unwrap();
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[
+            (10, 1, 2, Some(0)),
+            // Every season of a long show.
+            (11, 2, 1, Some(0)),
+            (11, 2, 2, Some(-32)),
+            // The second half of a season.
+            (12, 3, 1, Some(12)),
+            // Specials alone.
+            (13, 4, 0, Some(0)),
+        ])
+        .await;
+        let prequel = |id: i64, year: i32| RelatedEntry {
+            relation_type: "PREQUEL".to_string(),
+            season_year: Some(year),
+            ..related_entry(id, "Earlier", Some(12))
+        };
+        let with_relations = |id: i64, relations: Vec<RelatedEntry>| AnimeDetail {
+            relations,
+            ..empty_anime_detail(id, "Relation", Some(12))
+        };
+        // Told later, set earlier.
+        let first = with_relations(14, vec![prequel(20, 2016)]);
+        let sequel = with_relations(15, vec![prequel(21, 2012)]);
+        for detail in [&first, &sequel] {
+            metadata_cache::upsert_provider(&db, detail.id, None, detail)
+                .await
+                .unwrap();
+        }
+        let mut parent = empty_anime_detail(1, "Special", Some(1));
+        parent.relations = (10..=16)
+            .map(|id| related_entry(id, "Relation", Some(12)))
+            .collect();
+        let fetched = HashMap::from([(13, with_relations(13, Vec::new()))]);
+
+        let facts = pack_facts(&db, &parent, &fetched, "Release").await;
+
+        let mut seasons: Vec<(i64, i32)> = facts.seasons.into_iter().collect();
+        seasons.sort_unstable();
+        assert_eq!(seasons, [(10, 2), (11, 1), (13, 1), (14, 1)]);
+        let mut known: Vec<i64> = facts.relations.into_keys().collect();
+        known.sort_unstable();
+        assert_eq!(known, [13, 14, 15]);
+        assert_eq!(facts.release, "Release");
+
+        // An entry with episodes of its own is not told by any of it.
+        parent.episodes = Some(12);
+        let facts = pack_facts(&db, &parent, &fetched, "Release").await;
+        assert!(facts.seasons.is_empty() && facts.relations.is_empty());
     }
 
     /// The grab-time pass never ran, so the grab has no routes. A later
