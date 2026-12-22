@@ -97,6 +97,12 @@ const TICK_COUNTER: &str = "net.on_tick_counter";
 /// daemon held to a fifth of a core still listed short at 4.
 const SETTLED_TICKS: i64 = 60;
 
+/// Between a resume and the look at whether it took.
+const RESUME_POLL: Duration = Duration::from_millis(250);
+
+/// How often a torrent that stays paused is told to start.
+const RESUME_TRIES: u32 = 3;
+
 pub struct DelugeClient {
     base_url: String,
     password: String,
@@ -653,6 +659,111 @@ impl DelugeClient {
         Ok(())
     }
 
+    /// Waits for the torrent's file list and wants only what `pick` picks
+    /// of it.
+    async fn narrow(
+        &self,
+        hash_lc: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        // No `has_metadata` field: a non-empty `files` is the signal.
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(500);
+        let files: Vec<DelugeRawFile> = loop {
+            let status: DelugeRawTorrent = serde_json::from_value(
+                self.connected_rpc(
+                    "core.get_torrent_status",
+                    json!([hash_lc, ["files", "file_priorities", "file_progress"]]),
+                )
+                .await?,
+            )
+            .map_err(|e| format!("Deluge metadata-poll parse failed: {e}"))?;
+            if !status.files.is_empty() {
+                break status.files;
+            }
+            if start.elapsed() >= METADATA_WAIT_TIMEOUT {
+                return Ok(SelectiveOutcome::AwaitingFiles);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(2));
+        };
+
+        let names: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        let keep_indices = match pick(&names) {
+            Some(ids) if !ids.is_empty() && ids.len() < files.len() => ids,
+            _ => return Ok(SelectiveOutcome::FullDownload),
+        };
+
+        // A skipped file means an earlier grab narrowed this torrent:
+        // only add the new picks (skip to normal) and leave the rest.
+        let current: Vec<i32> = serde_json::from_value(
+            self.connected_rpc(
+                "core.get_torrent_status",
+                json!([hash_lc, ["file_priorities"]]),
+            )
+            .await?,
+        )
+        .ok()
+        .and_then(|v: Value| {
+            v.get("file_priorities")
+                .cloned()
+                .and_then(|p| serde_json::from_value(p).ok())
+        })
+        .unwrap_or_else(|| vec![DELUGE_PRIO_NORMAL; files.len()]);
+
+        let already_narrowed = current.contains(&DELUGE_PRIO_SKIP);
+
+        let mut new_priorities: Vec<i32> = current.clone();
+        if new_priorities.len() != files.len() {
+            new_priorities = vec![DELUGE_PRIO_NORMAL; files.len()];
+        }
+
+        if already_narrowed {
+            for &i in &keep_indices {
+                if let Some(slot) = new_priorities.get_mut(i)
+                    && *slot == DELUGE_PRIO_SKIP
+                {
+                    *slot = DELUGE_PRIO_NORMAL;
+                }
+            }
+        } else {
+            for (i, slot) in new_priorities.iter_mut().enumerate() {
+                *slot = if keep_indices.contains(&i) {
+                    DELUGE_PRIO_NORMAL
+                } else {
+                    DELUGE_PRIO_SKIP
+                };
+            }
+        }
+
+        self.connected_rpc(
+            "core.set_torrent_options",
+            json!([[hash_lc], {"file_priorities": new_priorities}]),
+        )
+        .await?;
+
+        Ok(SelectiveOutcome::Filtered(keep_indices))
+    }
+
+    /// Tells a torrent to start, once.
+    async fn send_resume(&self, hash: &str) -> Result<(), String> {
+        self.connected_rpc("core.resume_torrent", json!([[hash]]))
+            .await
+            .map(|_| ())
+    }
+
+    /// Whether a torrent runs. Asking also renews the copy of its state
+    /// that Deluge goes by.
+    async fn run_state(&self, hash: &str) -> Result<DelugeRawTorrent, String> {
+        let raw = self
+            .connected_rpc(
+                "core.get_torrent_status",
+                json!([hash, ["state", "is_finished"]]),
+            )
+            .await?;
+        serde_json::from_value(raw).map_err(|e| format!("Deluge resume status parse failed: {e}"))
+    }
+
     async fn torrents_under_label(&self) -> Result<HashMap<String, DelugeRawTorrent>, String> {
         self.check_settled().await?;
         // The empty key list asks for every field (`seeding_done` reads the
@@ -1007,85 +1118,19 @@ impl DownloadClient for DelugeClient {
         }
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        self.add_torrent(url, &hash_lc).await?;
-
-        // No `has_metadata` field: a non-empty `files` is the signal.
-        let start = Instant::now();
-        let mut delay = Duration::from_millis(500);
-        let files: Vec<DelugeRawFile> = loop {
-            let status: DelugeRawTorrent = serde_json::from_value(
-                self.connected_rpc(
-                    "core.get_torrent_status",
-                    json!([hash_lc, ["files", "file_priorities", "file_progress"]]),
-                )
-                .await?,
-            )
-            .map_err(|e| format!("Deluge metadata-poll parse failed: {e}"))?;
-            if !status.files.is_empty() {
-                break status.files;
-            }
-            if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                return Ok(SelectiveOutcome::AwaitingFiles);
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(2));
-        };
-
-        let names: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-        let keep_indices = match pick(&names) {
-            Some(ids) if !ids.is_empty() && ids.len() < files.len() => ids,
-            _ => return Ok(SelectiveOutcome::FullDownload),
-        };
-
-        // A skipped file means an earlier grab narrowed this torrent:
-        // only add the new picks (skip to normal) and leave the rest.
-        let current: Vec<i32> = serde_json::from_value(
-            self.connected_rpc(
-                "core.get_torrent_status",
-                json!([hash_lc, ["file_priorities"]]),
-            )
-            .await?,
-        )
-        .ok()
-        .and_then(|v: Value| {
-            v.get("file_priorities")
-                .cloned()
-                .and_then(|p| serde_json::from_value(p).ok())
-        })
-        .unwrap_or_else(|| vec![DELUGE_PRIO_NORMAL; files.len()]);
-
-        let already_narrowed = current.contains(&DELUGE_PRIO_SKIP);
-
-        let mut new_priorities: Vec<i32> = current.clone();
-        if new_priorities.len() != files.len() {
-            new_priorities = vec![DELUGE_PRIO_NORMAL; files.len()];
+        let outcome = self.add_torrent(url, &hash_lc).await?;
+        // A duplicate add leaves a paused torrent paused. A magnet has no
+        // file list to narrow until it runs, and one with nothing left to
+        // download at its stop ratio only starts once it is narrowed.
+        let existing = outcome == AddOutcome::AlreadyPresent;
+        if existing {
+            self.send_resume(&hash_lc).await?;
         }
-
-        if already_narrowed {
-            for &i in &keep_indices {
-                if let Some(slot) = new_priorities.get_mut(i)
-                    && *slot == DELUGE_PRIO_SKIP
-                {
-                    *slot = DELUGE_PRIO_NORMAL;
-                }
-            }
-        } else {
-            for (i, slot) in new_priorities.iter_mut().enumerate() {
-                *slot = if keep_indices.contains(&i) {
-                    DELUGE_PRIO_NORMAL
-                } else {
-                    DELUGE_PRIO_SKIP
-                };
-            }
+        let selected = self.narrow(&hash_lc, pick).await?;
+        if existing {
+            self.resume(&hash_lc).await?;
         }
-
-        self.connected_rpc(
-            "core.set_torrent_options",
-            json!([[hash_lc], {"file_priorities": new_priorities}]),
-        )
-        .await?;
-
-        Ok(SelectiveOutcome::Filtered(keep_indices))
+        Ok(selected)
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
@@ -1147,9 +1192,35 @@ impl DownloadClient for DelugeClient {
         Ok(())
     }
 
+    /// Deluge skips a resume, without an error, for a torrent that has
+    /// finished and is at its stop ratio. It goes by a copy of the state up
+    /// to five seconds old, so right after a file is wanted again (the file
+    /// picker's Confirm, a pack narrowed for another series) the torrent
+    /// still reads as finished. So its state is read first, and again after
+    /// to see whether it took.
     async fn resume(&self, info_hash: &str) -> Result<(), String> {
-        self.connected_rpc("core.resume_torrent", json!([[info_hash]]))
-            .await?;
+        let paused = |t: &DelugeRawTorrent| t.state == "Paused";
+        let mut before = self.run_state(info_hash).await?;
+        for _ in 0..RESUME_TRIES {
+            self.send_resume(info_hash).await?;
+            if !paused(&before) {
+                return Ok(());
+            }
+            tokio::time::sleep(RESUME_POLL).await;
+            // Told to start by now: a look that fails is no failed resume.
+            match self.run_state(info_hash).await {
+                Ok(after) if paused(&after) => before = after,
+                _ => return Ok(()),
+            }
+        }
+        // One with nothing left to download stays paused at its stop ratio.
+        if !before.is_finished {
+            tracing::warn!(
+                target: "ryokan::download_client::deluge",
+                hash = %info_hash,
+                "Deluge was told to start a torrent and still has it paused"
+            );
+        }
         Ok(())
     }
 

@@ -21,6 +21,8 @@ struct FakeTorrent {
     /// Which files are on disk.
     done: Vec<bool>,
     paused: bool,
+    /// Deluge skips a resume of a finished torrent that is.
+    at_stop_ratio: bool,
     is_finished: bool,
     queued: bool,
     checking: bool,
@@ -87,7 +89,7 @@ impl FakeTorrent {
                 }
             }
             "core.pause_torrent" => self.paused = true,
-            "core.resume_torrent" => self.paused = false,
+            "core.resume_torrent" => self.paused &= self.is_finished && self.at_stop_ratio,
             "core.force_recheck" => {
                 self.rechecks += 1;
                 self.checking = true;
@@ -116,6 +118,7 @@ async fn fake_deluge(done: &[bool]) -> (MockServer, Arc<Mutex<FakeTorrent>>, Del
         priorities: vec![4; done.len()],
         done: done.to_vec(),
         paused: false,
+        at_stop_ratio: false,
         is_finished: false,
         queued: false,
         checking: false,
@@ -176,13 +179,18 @@ async fn a_paused_pack_narrowed_again_can_be_removed_before_the_new_file_is_in()
         .await
         .unwrap();
     assert!(matches!(first, SelectiveOutcome::Filtered(_)));
-    client.pause(HASH).await.unwrap();
+    {
+        let mut torrent = torrent.lock().unwrap();
+        torrent.paused = true;
+        torrent.at_stop_ratio = true;
+    }
     client
         .add_torrent_with_file_filter(MAGNET, HASH, &mut |_| Some(vec![1]))
         .await
         .unwrap();
     {
         let torrent = torrent.lock().unwrap();
+        assert!(!torrent.paused, "the new file downloads");
         assert!(!torrent.is_finished && !torrent.queued, "Deluge's own bug");
     }
 

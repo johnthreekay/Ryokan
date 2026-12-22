@@ -12,9 +12,9 @@ use wiremock::{Mock, ResponseTemplate};
 use super::fixture::{
     install_rpc, install_rpc_error, methods_called, new_fixture, serve_torrent, torrent_file,
 };
-use crate::services::download_client::AddOutcome;
 use crate::services::download_client::DownloadClient;
 use crate::services::download_client::deluge::DelugeClient;
+use crate::services::download_client::{AddOutcome, SelectiveOutcome};
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
 const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
@@ -538,4 +538,152 @@ async fn a_label_that_cannot_be_read_is_not_taken_for_none() {
         !calls.contains(&"label.set_torrent".to_string()),
         "{calls:?}"
     );
+}
+
+/// A pack an earlier grab narrowed to one film, finished and paused in
+/// Deluge (by hand, or stopped at its seed ratio), is narrowed again for
+/// another. The new pick is wanted, and nothing downloads until the torrent
+/// is started. Deluge ignores a resume that comes before the pick, and one
+/// right after it too, until the torrent's state has been read again.
+#[tokio::test]
+async fn narrowing_a_paused_duplicate_starts_it() {
+    let (server, client) = new_fixture().await;
+    install_rpc_error(
+        &server,
+        "core.add_torrent_magnet",
+        &format!("Torrent already in session ({HASH})."),
+    )
+    .await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({
+            "hash": HASH,
+            "label": "ryokan-test",
+            "state": "Paused",
+            "files": [
+                {"index": 0, "path": "Kizumonogatari [HD]/kizumonogatari_-_02_-_hot-blooded.mkv", "size": 10},
+                {"index": 1, "path": "Kizumonogatari [HD]/kizumonogatari_-_01_-_iron-blooded.mkv", "size": 10},
+                {"index": 2, "path": "Kizumonogatari [HD]/kizumonogatari_-_03_-_cold-blooded.mkv", "size": 10},
+            ],
+            "file_priorities": [4, 0, 0],
+            "file_progress": [1.0, 0.0, 0.0],
+        }),
+    )
+    .await;
+    install_rpc(&server, "core.set_torrent_options", json!(null)).await;
+    install_rpc(&server, "core.resume_torrent", json!(null)).await;
+
+    let mut pick = |_files: &[String]| Some(vec![2usize]);
+    let outcome = client
+        .add_torrent_with_file_filter(MAGNET, HASH, &mut pick)
+        .await
+        .expect("narrowing a duplicate");
+    assert!(matches!(outcome, SelectiveOutcome::Filtered(ref kept) if kept == &vec![2]));
+
+    let calls = methods_called(&server).await;
+    let picked = calls
+        .iter()
+        .position(|m| m == "core.set_torrent_options")
+        .expect("the pick");
+    assert_eq!(
+        calls[picked + 1..picked + 3],
+        ["core.get_torrent_status", "core.resume_torrent"],
+        "{calls:?}"
+    );
+}
+
+/// A torrent Ryokan has just added runs by itself.
+#[tokio::test]
+async fn narrowing_a_new_torrent_resumes_nothing() {
+    let (server, client) = new_fixture().await;
+    install_rpc(&server, "core.add_torrent_magnet", json!(HASH)).await;
+    install_rpc(&server, "label.set_torrent", json!(null)).await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({
+            "files": [{"path": "a/1.mkv", "size": 1}, {"path": "a/2.mkv", "size": 1}],
+            "file_priorities": [4, 4],
+        }),
+    )
+    .await;
+    install_rpc(&server, "core.set_torrent_options", json!(null)).await;
+    let mut pick = |_files: &[String]| Some(vec![0usize]);
+    client
+        .add_torrent_with_file_filter(MAGNET, HASH, &mut pick)
+        .await
+        .expect("narrowing");
+    let calls = methods_called(&server).await;
+    assert!(
+        !calls.contains(&"core.resume_torrent".to_string()),
+        "{calls:?}"
+    );
+}
+
+/// The file picker's Confirm, and the sweep for a picker that was left: the
+/// picks are written, then the torrent is resumed. The pack was stopped by
+/// Deluge at its stop ratio, and Deluge skips a resume while the state last
+/// read says it has finished.
+#[tokio::test]
+async fn a_picker_confirm_starts_a_pack_at_its_stop_ratio() {
+    struct Pack {
+        priorities: Vec<i64>,
+        last_read_finished: bool,
+        started: bool,
+    }
+    // The first file is there, the others were never wanted.
+    let pack = std::sync::Arc::new(std::sync::Mutex::new(Pack {
+        priorities: vec![4, 0, 0],
+        last_read_finished: true,
+        started: false,
+    }));
+    let (server, client) = new_fixture().await;
+    let state = pack.clone();
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = req.body_json().unwrap();
+            let mut pack = state.lock().unwrap();
+            let finished = pack.priorities[1..] == [0, 0];
+            let result = match body["method"].as_str().unwrap() {
+                "core.get_torrent_status" => {
+                    pack.last_read_finished = finished;
+                    json!({
+                        "hash": HASH,
+                        "label": "ryokan-test",
+                        "state": if pack.started { "Downloading" } else { "Paused" },
+                        "is_finished": finished,
+                        "files": [
+                            {"path": "p/2.mkv", "size": 1},
+                            {"path": "p/1.mkv", "size": 1},
+                            {"path": "p/3.mkv", "size": 1},
+                        ],
+                        "file_priorities": pack.priorities,
+                    })
+                }
+                "core.set_torrent_options" => {
+                    pack.priorities =
+                        serde_json::from_value(body["params"][1]["file_priorities"].clone())
+                            .unwrap();
+                    json!(null)
+                }
+                "core.resume_torrent" => {
+                    pack.started |= !pack.last_read_finished;
+                    json!(null)
+                }
+                _ => json!(null),
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"result": result, "error": null, "id": 1}))
+        })
+        .mount(&server)
+        .await;
+
+    client.set_file_wanted(HASH, &[0, 1], false).await.unwrap();
+    client.set_file_wanted(HASH, &[2], true).await.unwrap();
+    client.resume(HASH).await.unwrap();
+    let pack = pack.lock().unwrap();
+    assert_eq!(pack.priorities, [0, 0, 4]);
+    assert!(pack.started, "ticked, and never started");
 }
