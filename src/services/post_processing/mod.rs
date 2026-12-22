@@ -1241,6 +1241,11 @@ pub(crate) fn name_is_taken(path: &Path) -> bool {
     }
 }
 
+/// Whether `path` is a link whose file can't be read now.
+fn is_dead_link(path: &Path) -> bool {
+    path.is_symlink() && std::fs::metadata(path).is_err()
+}
+
 /// The mode an import actually used, for its log line, given the error
 /// that made [`do_file_op_reporting`] copy instead of link. `EXDEV` is
 /// named in words (two filesystems or two Docker mounts); anything else,
@@ -1588,6 +1593,10 @@ enum SpecialOutcome {
     /// grab is not done: counting it imported would let client cleanup
     /// delete a download that never landed.
     Occupied(PathBuf),
+    /// The same for a link whose file can't be reached (an offline drive).
+    /// Nobody can tell whether it holds this special, so that says nothing
+    /// against the release.
+    DeadLink(PathBuf),
 }
 
 /// Read size for [`files_same_content`].
@@ -1707,6 +1716,20 @@ async fn import_special_file(
             .await;
             taken.insert(dest);
             return Ok(SpecialOutcome::AlreadyThere);
+        }
+        if is_dead_link(&dest) {
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Special {} of '{}' is in the Specials folder as a link to a file that can't be reached. The link is kept and the download stays in the client",
+                    name_ctx.slot_label(),
+                    ctx.series.title
+                ),
+                &format!("existing={} incoming={}", dest.display(), src.display()),
+            )
+            .await;
+            return Ok(SpecialOutcome::DeadLink(dest));
         }
         logger::warn(
             &state.db,
@@ -2287,8 +2310,10 @@ async fn load_series_import_ctx(
 /// - `PartiallyImported`: some files landed, some failed or were left. The
 ///   row is `partial`, so the download stays, with one summary error log
 ///   naming the missing episodes.
-/// - `AllFailed`: every file op failed. The grab is marked failed instead
-///   of retrying (and logging) every tick.
+/// - `AllFailed`: every file op failed. The grab ends instead of being
+///   retried (and logged) every tick: failed, which blocklists the release,
+///   unless all that kept its files out was a dead link in the library
+///   (`behind_dead_links`).
 pub(crate) enum ImportOutcome {
     NotReady,
     Imported,
@@ -2303,6 +2328,7 @@ pub(crate) enum ImportOutcome {
     AllFailed {
         failed_episodes: Vec<i32>,
         failed_specials: Vec<String>,
+        behind_dead_links: bool,
     },
     /// Nothing landed: every file was an automatic grab's and no upgrade
     /// over the one on disk. `settings_changed`: a refusal rests on
@@ -3140,6 +3166,8 @@ async fn import_torrent(
     // Specials refused (`SpecialOutcome::Occupied`) or errored: their only
     // copy is in the download, so the grab is not imported whole.
     let mut specials_refused: Vec<String> = Vec::new();
+    // How many of them a dead link in the library kept out.
+    let mut dead_links = 0;
     let mut specials_written: HashSet<PathBuf> = HashSet::new();
     let mut special_claims: Vec<Vec<i32>> = Vec::new();
 
@@ -3473,6 +3501,13 @@ async fn import_torrent(
                     "this special is already in the library as a different file, {}; not replacing it",
                     existing.display()
                 ),
+                Ok(SpecialOutcome::DeadLink(existing)) => {
+                    dead_links += 1;
+                    format!(
+                        "this special is in the library as a link to a file that can't be reached, {}. Not replacing it",
+                        existing.display()
+                    )
+                }
                 Err((dest, e)) => {
                     if imported_count + specials_imported == 0
                         && let Some(refusal) =
@@ -4726,6 +4761,7 @@ async fn import_torrent(
             return Ok(ImportOutcome::AllFailed {
                 failed_episodes,
                 failed_specials: specials_refused,
+                behind_dead_links: false,
             });
         }
         if specials_imported > 0 {
@@ -4751,6 +4787,7 @@ async fn import_torrent(
             // file. Failed keeps the download in the client.
             return Ok(ImportOutcome::AllFailed {
                 failed_episodes: Vec::new(),
+                behind_dead_links: dead_links == specials_refused.len(),
                 failed_specials: specials_refused,
             });
         }
@@ -5731,7 +5768,13 @@ async fn import_pending(
             Ok(ImportOutcome::AllFailed {
                 failed_episodes,
                 failed_specials,
+                behind_dead_links,
             }) => {
+                let blocklist = if behind_dead_links {
+                    ". The library's links at their names lead nowhere, so the release is not on the blocklist"
+                } else {
+                    ""
+                };
                 logger::error(
                     &state.db,
                     LogCategory::PostProcess,
@@ -5740,15 +5783,17 @@ async fn import_pending(
                         grab.torrent_name
                     ),
                     &format!(
-                        "series_id={} failed_episodes={:?} failed_specials={:?}",
+                        "series_id={} failed_episodes={:?} failed_specials={:?}{blocklist}",
                         grab.series_id, failed_episodes, failed_specials
                     ),
                 )
                 .await;
-                if grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "")
-                    .await
-                    .unwrap_or(false)
-                {
+                let ended = if behind_dead_links {
+                    grabbed_torrents::give_up_if_pending(&state.db, grab.id).await
+                } else {
+                    grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "").await
+                };
+                if ended.unwrap_or(false) {
                     fail_grab_tags(state, grab).await;
                 }
             }

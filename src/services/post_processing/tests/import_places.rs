@@ -2325,7 +2325,8 @@ async fn an_import_keeps_other_episodes_whose_names_read_as_its_own() {
 
 /// A library can keep its files as links to another drive. While that
 /// drive is offline the link still has the special's name, and a new
-/// special does not take its place.
+/// special does not take its place. That is no fault of the release, which
+/// stays off the blocklist.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_special_does_not_replace_a_link_whose_target_is_offline() {
@@ -2357,7 +2358,11 @@ async fn a_special_does_not_replace_a_link_whose_target_is_offline() {
         assert_eq!(std::fs::read_link(&link).unwrap(), offline, "{mode}");
         assert_eq!(std::fs::read_dir(&specials).unwrap().count(), 1, "{mode}");
         let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
-        assert_eq!(state, "failed", "{mode}: {reason}");
+        assert_eq!(
+            (state.as_str(), reason.as_str()),
+            ("removed", "given_up"),
+            "{mode}"
+        );
         assert_eq!(deleted, Vec::<String>::new(), "{mode}");
         assert!(fx.source_dir.join(file).exists(), "{mode}");
     }
