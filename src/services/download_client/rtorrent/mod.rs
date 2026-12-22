@@ -696,6 +696,10 @@ impl DownloadClient for RtorrentClient {
             "rTorrent has no per-torrent seed limits (ratio={ratio} time={time} not applied to {info_hash}); configure a ratio group in .rtorrent.rc"
         ))
     }
+
+    fn takes_seed_rules(&self) -> bool {
+        false
+    }
 }
 
 /// The path `delete(delete_files=true)` may remove, or `None` to leave the

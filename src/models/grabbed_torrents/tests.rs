@@ -523,7 +523,7 @@ async fn set_indexer_attribution_writes_indexer_id_and_flag() {
     crate::models::migrate(&db).await.unwrap();
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
 
-    set_indexer_attribution(&db, grab_id, Some(42), true)
+    set_indexer_attribution(&db, grab_id, Some(42), true, false)
         .await
         .expect("attribution");
 
@@ -544,7 +544,7 @@ async fn set_indexer_attribution_with_none_clears_indexer_id() {
     crate::models::migrate(&db).await.unwrap();
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
 
-    set_indexer_attribution(&db, grab_id, None, false)
+    set_indexer_attribution(&db, grab_id, None, false, false)
         .await
         .expect("attribution");
 
@@ -568,7 +568,7 @@ async fn respects_seed_rules_returns_true_when_flag_set() {
     assert!(!respects_seed_rules(&db, &hash).await);
 
     // After stamping: flag set.
-    set_indexer_attribution(&db, grab_id, Some(7), true)
+    set_indexer_attribution(&db, grab_id, Some(7), true, false)
         .await
         .expect("attribution");
     assert!(respects_seed_rules(&db, &hash).await);

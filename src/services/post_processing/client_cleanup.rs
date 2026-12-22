@@ -23,7 +23,7 @@
 //! download mount takes the folders too and reads as waiting, so it can
 //! never empty a seeding client.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -74,8 +74,8 @@ pub struct SweepReport {
     pub removed: usize,
     /// Rows stamped because the item was already gone.
     pub gone: usize,
-    /// Items still seeding, errored, or on a client that could not be
-    /// listed.
+    /// Items still seeding, errored, owed their indexer's seed rules, or
+    /// on a client that could not be listed.
     pub waiting: usize,
     /// Client delete calls that failed; the row is retried next pass.
     pub failed: usize,
@@ -155,6 +155,13 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     if rows.is_empty() {
         return Ok(report);
     }
+    // On these the client stopped at its own limit, not the indexer's.
+    let owed: HashSet<i64> = grabbed_torrents::list_seed_rules_owed(&state.db)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|grab| grab.id)
+        .collect();
     // Listing cache keyed by the client's Arc address. The Arc is kept
     // in the value so the allocation cannot be recycled under the key
     // if the pool is rebuilt mid-sweep; `None` records a failed list.
@@ -163,27 +170,10 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
     let mut gone: Vec<i64> = Vec::new();
     let mut switches: HashMap<i64, bool> = HashMap::new();
     for grab in &rows {
-        let Some((client_id, client)) = state
-            .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
-            .await
-        else {
+        let Some((client_id, client)) = client_holding(state, grab).await else {
             report.unresolved += 1;
             continue;
         };
-        // The grab's own client is not in the pool and the default stood
-        // in. Right for a deleted client. A disabled one still holds the
-        // item, and the default's "not here" would stamp it gone for good,
-        // so the row waits (as does one whose client row can't be read).
-        if let Some(stamped) = grab.download_client_id
-            && stamped != client_id
-            && !matches!(
-                crate::models::download_clients::get_by_id(&state.db, stamped).await,
-                Ok(None)
-            )
-        {
-            report.unresolved += 1;
-            continue;
-        }
         if let std::collections::hash_map::Entry::Vacant(slot) = switches.entry(client_id) {
             slot.insert(client_allows_removal(&state.db, client_id).await);
         }
@@ -226,7 +216,7 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
         } else if item.state_kind.is_errored() {
             // An errored item is never "finished seeding".
             None
-        } else if item.seeding_done {
+        } else if item.seeding_done && !owed.contains(&grab.id) {
             Some(RemovalReason::SeedingDone)
         } else {
             None
@@ -257,6 +247,32 @@ pub async fn sweep_finished_seeds_now(state: &AppState) -> Result<SweepReport, S
         "finished-seed sweep"
     );
     Ok(report)
+}
+
+/// The client a grab's download is in, or `None` when that can't be told
+/// now.
+///
+/// A client that is not in the pool has the default standing in. Right
+/// for a deleted one. A disabled one still holds the item, and the
+/// default's "not here" would be taken for gone, so the grab waits (as
+/// does one whose client row can't be read).
+pub(super) async fn client_holding(
+    state: &AppState,
+    grab: &grabbed_torrents::GrabbedTorrent,
+) -> Option<(i64, Arc<dyn DownloadClient>)> {
+    let (client_id, client) = state
+        .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
+        .await?;
+    if let Some(stamped) = grab.download_client_id
+        && stamped != client_id
+        && !matches!(
+            crate::models::download_clients::get_by_id(&state.db, stamped).await,
+            Ok(None)
+        )
+    {
+        return None;
+    }
+    Some((client_id, client))
 }
 
 /// The client row's "Remove completed downloads" switch. A client the

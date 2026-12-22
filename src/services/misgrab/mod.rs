@@ -1174,7 +1174,7 @@ mod tests {
             60,
         )
         .await;
-        grabbed_torrents::set_indexer_attribution(&db, id, Some(1), true)
+        grabbed_torrents::set_indexer_attribution(&db, id, Some(1), true, false)
             .await
             .unwrap();
         let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));

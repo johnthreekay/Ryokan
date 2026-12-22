@@ -19,6 +19,7 @@ pub mod client_cleanup;
 mod client_paths;
 pub mod extras;
 mod hashless;
+mod seed_rules;
 pub(crate) mod single_entry;
 mod state;
 pub mod temp_sweep;
@@ -4235,9 +4236,20 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
     // downloads complete, moving no files.
     if !cfg.post_processing_enabled || cfg.media_root.is_empty() {
         let _ = advance_state_without_import(state).await;
-        return;
+    } else {
+        import_pending(state, cfg, stop).await;
     }
+    // Last, so a grab whose download was just found gets its rules, and
+    // before the finished-seed sweep that follows this pass.
+    seed_rules::deliver_owed(state).await;
+}
 
+/// Import every pending grab its client has finished.
+async fn import_pending(
+    state: &AppState,
+    cfg: config::Config,
+    stop: &crate::services::shutdown::Shutdown,
+) {
     let pending = match grabbed_torrents::get_all_pending(&state.db).await {
         Ok(p) => p,
         Err(e) => {

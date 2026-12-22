@@ -1014,20 +1014,48 @@ pub async fn completed_seen_at(db: &SqlitePool, id: i64) -> Option<String> {
     .flatten()
 }
 
-/// Stamp the source indexer and `respect_seed_rules` once the client has
-/// the grab and its seed rules. `None` means Nyaa. `respect_seed_rules`
-/// is true only when the indexer had seed rules and the client took
-/// them; deletes then leave the download to those rules.
+/// Stamp the source indexer and what became of its seed rules once the
+/// client has the grab. `None` means Nyaa. `respect_seed_rules` is true
+/// when the indexer has rules: deletes then leave the download to them.
+/// `seed_rules_owed` says the client doesn't have them yet
+/// ([`list_seed_rules_owed`]).
 pub async fn set_indexer_attribution(
     db: &SqlitePool,
     grab_id: i64,
     indexer_id: Option<i64>,
     respect_seed_rules: bool,
+    seed_rules_owed: bool,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE grabbed_torrents SET indexer_id = ?, respect_seed_rules = ? WHERE id = ?")
-        .bind(indexer_id)
-        .bind(respect_seed_rules as i64)
-        .bind(grab_id)
+    sqlx::query(
+        "UPDATE grabbed_torrents SET indexer_id = ?, respect_seed_rules = ?, seed_rules_owed = ? \
+         WHERE id = ?",
+    )
+    .bind(indexer_id)
+    .bind(respect_seed_rules as i64)
+    .bind(seed_rules_owed as i64)
+    .bind(grab_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Grabs whose client still has to be given the indexer's seed rules and
+/// whose download has a hash to set them by. In every state: a torrent
+/// Ryokan replaced or blocklisted is left in the client for those rules.
+pub async fn list_seed_rules_owed(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {GRAB_COLS} FROM grabbed_torrents \
+         WHERE seed_rules_owed = 1 AND client_removed_at IS NULL AND hash != '' \
+         ORDER BY grabbed_at ASC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql)).fetch_all(db).await?;
+    Ok(rows.iter().map(row_to_grab).collect())
+}
+
+/// The client has the seed rules, or there are none to give any more.
+pub async fn clear_seed_rules_owed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET seed_rules_owed = 0 WHERE id = ?")
+        .bind(id)
         .execute(db)
         .await?;
     Ok(())

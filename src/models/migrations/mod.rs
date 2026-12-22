@@ -1817,6 +1817,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
+    // Set while the client does not have those rules yet. Post-processing
+    // sets them once it lists the download (`post_processing::seed_rules`).
+    sqlx::query(
+        "ALTER TABLE grabbed_torrents ADD COLUMN seed_rules_owed INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
+
     // JSON array of the paths (Ryokan's view) an import took its files
     // from. Episode and series deletes clean them up when SAB's
     // `del_files=1` misses them: SAB can report the parent complete dir

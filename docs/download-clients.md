@@ -90,6 +90,8 @@ An indexer can have a **Seed ratio** and a **Seed time** (minutes). Ryokan passe
 | rTorrent | Ignored | Ignored |
 | SABnzbd | Not applicable | Not applicable |
 
+When an indexer lists a release without its info-hash, as many private trackers do, Ryokan sets the rules once it finds the download in the client, usually within a minute. If the client has already stopped the torrent at its own limit by then, Ryokan starts it again. It doesn't when the file operation mode is Move and the files are already in your library.
+
 For qBittorrent, a rule you leave empty uses qBittorrent's global limit. For rTorrent, set up a ratio group in `.rtorrent.rc` instead.
 
 When you delete or upgrade an episode in Ryokan, a torrent with seeding rules stays in the client so it can finish seeding.
