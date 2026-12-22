@@ -1800,6 +1800,9 @@ fn extra(ctx: &Ctx) -> bool {
             ) {
                 return true;
             }
+            if release_note_word(ctx, i) {
+                continue;
+            }
             // `Preview 01.mkv`, `Previews 02 [1080p]`: a name that is only
             // the label and its number (an extras folder's files).
             if !first_word_seen
@@ -1889,6 +1892,37 @@ fn extra(ctx: &Ctx) -> bool {
         }
     }
     false
+}
+
+/// Whether the extras word `i` is part of a note about the release, in a
+/// bracket past its season or tag: an alternate name that ends in the word,
+/// before the metadata (`S01E05 ... (Kimi wa Houkago Insomnia PV,
+/// Dual-Audio)`), or a `Custom ED`. `(Special Preview)`, `[Web Preview 02]`
+/// and `(BD Menu 1080p)` are labels.
+fn release_note_word(ctx: &Ctx, i: usize) -> bool {
+    let Some(g) = ctx.group(ctx.toks[i].group) else {
+        return false;
+    };
+    let tagged = (0..g.open)
+        .any(|j| !ctx.skip[j] && matches!(ctx.class[j], Class::Tag { .. } | Class::SeasonShort(_)));
+    if !tagged {
+        return false;
+    }
+    let content = ctx.content(g);
+    let (before, after): (Vec<usize>, Vec<usize>) = content
+        .into_iter()
+        .filter(|&c| c != i)
+        .partition(|&c| c < i);
+    let names = before.len() >= 3
+        && before
+            .iter()
+            .all(|&c| ctx.toks[c].is_word() && ctx.class[c] == Class::Plain)
+        && matches!(after[..], [comma, meta, ..]
+            if ctx.toks[comma].kind == Kind::Comma && ctx.class[meta].is_meta());
+    names
+        || before
+            .last()
+            .is_some_and(|&p| ctx.toks[p].lower == "custom")
 }
 
 /// Whether token `i` is joined to the previous one by `+` (directly, or

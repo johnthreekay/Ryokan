@@ -826,3 +826,32 @@ fn a_hyphen_number_in_a_word_is_no_episode() {
         assert_eq!(file(title), None, "{title}");
     }
 }
+
+/// An alternate name ending in `PV` and a `Custom ED` are notes about the
+/// tagged episode. A label in its own bracket is still an extra.
+#[test]
+fn an_extras_word_in_a_release_note_leaves_the_tag_alone() {
+    for (title, episode) in [
+        (
+            "Insomniacs After School S01E05 Canopus 1080p HIDI WEB-DL AAC2.0 H 264 DUAL-VARYG (Kimi wa Houkago Insomnia PV, Dual-Audio, Multi-Subs)",
+            5,
+        ),
+        (
+            "[anon] JoJo's Bizarre Adventure - S06E02 (1080p NF WEB-DL Dual Audio H.264 Custom ED AAC) [Custom Mux].mkv",
+            2,
+        ),
+    ] {
+        assert!(!parse(title).extra, "{title}");
+        assert_eq!(episodes(title), [episode], "{title}");
+    }
+    for title in [
+        "[Group] Series Title S01E05 (Special Preview) [1080p].mkv",
+        "[Group] Series Title S01E05 (PV, 1080p).mkv",
+        "[Group] Series Title S01E05 (Web Preview, 1080p).mkv",
+        "[Group] Series Title S01 [Blu-ray&DVD CM 01].mkv",
+        "[Group] Series Title (Kimi wa Houkago Insomnia PV, 1080p).mkv",
+    ] {
+        assert!(parse(title).extra, "{title}");
+        assert!(episodes(title).is_empty(), "{title}");
+    }
+}

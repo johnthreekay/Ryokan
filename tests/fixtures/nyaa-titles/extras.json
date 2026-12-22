@@ -324,6 +324,50 @@
       },
       "verified": "hand",
       "note": "a bonus clip after the episode number is the disc's extra, not the episode"
+    },
+    {
+      "title": "Insomniacs After School S01E05 Canopus 1080p HIDI WEB-DL AAC2.0 H 264 DUAL-VARYG (Kimi wa Houkago Insomnia PV, Dual-Audio, Multi-Subs)",
+      "url": "https://nyaa.si/view/1910469",
+      "expect": {
+        "group": "VARYG",
+        "seasons": [
+          1
+        ],
+        "episodes": [
+          5
+        ],
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Insomniacs after school",
+          "Kimi wa Houkago Insomnia"
+        ],
+        "episodes": [
+          5
+        ]
+      },
+      "verified": "hand",
+      "note": "the note's alternate name ends in PV; the release is the tagged episode"
+    },
+    {
+      "title": "[anon] JoJo's Bizarre Adventure - S06E02 (1080p NF WEB-DL Dual Audio H.264 Custom ED AAC) [Custom Mux].mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "anon",
+        "seasons": [
+          6
+        ],
+        "episodes": [
+          2
+        ],
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "Custom ED says how the tagged episode was made (AnimeTosho 694494)"
     }
   ]
 }
