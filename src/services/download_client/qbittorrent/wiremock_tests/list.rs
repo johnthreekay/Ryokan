@@ -53,6 +53,39 @@ async fn sends_category_as_query_param() {
     assert_eq!(items.len(), 2);
 }
 
+/// `list_all` asks with no category, and leaves nothing of it in the cache
+/// that `list_scoped` answers from, nor takes its answer from there.
+#[tokio::test]
+async fn list_all_lists_every_category_past_the_cache() {
+    let (server, client) = new_with_category("ryokan-test").await;
+    let ours = seeded_torrents();
+    let mut all = ours.clone();
+    all.as_array_mut().unwrap().push(serde_json::json!({
+        "hash": "c3", "name": "By hand", "size": 1, "progress": 1.0, "dlspeed": 0,
+        "state": "stalledUP", "category": "", "eta": 8_640_000,
+        "save_path": "/downloads", "content_path": "/downloads/By hand"
+    }));
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(query_param("category", "ryokan-test"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ours))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .and(wiremock::matchers::query_param_is_missing("category"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(all))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let listed = client.list_all().await.expect("list_all");
+    assert_eq!(listed.len(), 3);
+    assert_eq!(listed[2].content_path, "/downloads/By hand");
+    assert_eq!(client.list_scoped().await.expect("list_scoped").len(), 2);
+    assert_eq!(client.list_all().await.expect("list_all").len(), 3);
+}
+
 #[tokio::test]
 async fn sends_a_category_with_reserved_characters_whole() {
     // Unencoded, `&`, `+` and `#` in the label cut the query short and

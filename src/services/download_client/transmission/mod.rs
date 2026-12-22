@@ -271,6 +271,66 @@ impl TransmissionClient {
         }
     }
 
+    /// The torrents that carry `label`, or every torrent for `None`.
+    async fn fetch_torrents(&self, label: Option<&str>) -> Result<Vec<DownloadItem>, String> {
+        // No server-side label filter: fetch all, filter here.
+        let fields = [
+            "id",
+            "hashString",
+            "name",
+            "totalSize",
+            "percentDone",
+            "rateDownload",
+            "status",
+            "eta",
+            "downloadDir",
+            "labels",
+            "isStalled",
+            "errorString",
+            "error",
+            "isFinished",
+            "uploadRatio",
+            "seedRatioMode",
+            "seedRatioLimit",
+            "files",
+            "fileStats",
+        ];
+        let args = self.send("torrent-get", json!({"fields": fields})).await?;
+        // The daemon's ratio limit, for torrents in mode 0. Best effort:
+        // without it a 3.x global ratio stop reads as still seeding, the
+        // safe direction.
+        let global_ratio = match self
+            .send(
+                "session-get",
+                json!({"fields": ["seedRatioLimited", "seedRatioLimit"]}),
+            )
+            .await
+        {
+            Ok(session) => {
+                let limited = session
+                    .get("seedRatioLimited")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                limited
+                    .then(|| session.get("seedRatioLimit").and_then(|v| v.as_f64()))
+                    .flatten()
+            }
+            Err(_) => None,
+        };
+        let list: Vec<TxRawTorrent> = serde_json::from_value(
+            args.get("torrents")
+                .cloned()
+                .unwrap_or(Value::Array(vec![])),
+        )
+        .map_err(|e| format!("Transmission torrent list parse failed: {e}"))?;
+
+        Ok(list
+            .into_iter()
+            .filter(|t| label.is_none_or(|label| t.labels.iter().any(|l| l == label)))
+            .map(|t| to_download_item(t, global_ratio))
+            .collect())
+    }
+
     async fn get_torrent(&self, info_hash: &str, fields: &[&str]) -> Result<TxRawTorrent, String> {
         let hash_lc = info_hash.to_ascii_lowercase();
         let raw = self
@@ -594,62 +654,11 @@ impl DownloadClient for TransmissionClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        // No server-side label filter: fetch all, filter here.
-        let fields = [
-            "id",
-            "hashString",
-            "name",
-            "totalSize",
-            "percentDone",
-            "rateDownload",
-            "status",
-            "eta",
-            "downloadDir",
-            "labels",
-            "isStalled",
-            "errorString",
-            "error",
-            "isFinished",
-            "uploadRatio",
-            "seedRatioMode",
-            "seedRatioLimit",
-            "files",
-            "fileStats",
-        ];
-        let args = self.send("torrent-get", json!({"fields": fields})).await?;
-        // The daemon's ratio limit, for torrents in mode 0. Best effort:
-        // without it a 3.x global ratio stop reads as still seeding, the
-        // safe direction.
-        let global_ratio = match self
-            .send(
-                "session-get",
-                json!({"fields": ["seedRatioLimited", "seedRatioLimit"]}),
-            )
-            .await
-        {
-            Ok(session) => {
-                let limited = session
-                    .get("seedRatioLimited")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                limited
-                    .then(|| session.get("seedRatioLimit").and_then(|v| v.as_f64()))
-                    .flatten()
-            }
-            Err(_) => None,
-        };
-        let list: Vec<TxRawTorrent> = serde_json::from_value(
-            args.get("torrents")
-                .cloned()
-                .unwrap_or(Value::Array(vec![])),
-        )
-        .map_err(|e| format!("Transmission list_scoped parse failed: {e}"))?;
+        self.fetch_torrents(Some(&self.label)).await
+    }
 
-        Ok(list
-            .into_iter()
-            .filter(|t| t.labels.iter().any(|l| l == &self.label))
-            .map(|t| to_download_item(t, global_ratio))
-            .collect())
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        self.fetch_torrents(None).await
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {

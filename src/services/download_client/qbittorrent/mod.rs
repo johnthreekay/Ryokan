@@ -1009,6 +1009,16 @@ impl DownloadClient for QbitClient {
         result
     }
 
+    /// No category, and not through the cache `list_scoped` answers from.
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        let resp = self.do_get("/api/v2/torrents/info").await?;
+        let raw: Vec<QbitRawTorrent> = resp
+            .json()
+            .await
+            .map_err(|e| format!("failed to parse torrents: {e}"))?;
+        Ok(raw.into_iter().map(to_download_item).collect())
+    }
+
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
         super::check_info_hash(info_hash)?;
         let raw = self.get_torrent_files_raw(info_hash).await?;

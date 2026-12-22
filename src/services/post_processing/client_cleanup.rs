@@ -512,8 +512,8 @@ async fn finished_output(
     })
 }
 
-/// How long another client gets to list its downloads.
-const OTHER_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a client gets to list everything it holds.
+const LIST_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Why what is at `path` may be another download's than usenet job
 /// `hash`'s. A torrent of the same release has the job's name, and a
@@ -547,12 +547,14 @@ async fn another_downloads(
                 .collect(),
             Err(e) => return Some(format!("the other grabs could not be read: {e}")),
         };
-    let to_ask = pool.clients.iter().filter(|(id, _)| **id != client_id);
-    let lists = futures_util::future::join_all(to_ask.map(|(id, client)| async move {
-        let list = tokio::time::timeout(OTHER_CLIENT_TIMEOUT, client.list_scoped()).await;
-        (*id, list)
-    }))
-    .await;
+    // Whatever its category: what the user added by hand is in none of
+    // Ryokan's. This client is asked too, for the same reason.
+    let lists =
+        futures_util::future::join_all(pool.clients.iter().map(|(id, client)| async move {
+            let list = tokio::time::timeout(LIST_ALL_TIMEOUT, client.list_all()).await;
+            (*id, list)
+        }))
+        .await;
     for (id, list) in lists {
         let row = clients.iter().find(|row| row.id == id);
         let Ok(Ok(items)) = list else {
@@ -560,7 +562,7 @@ async fn another_downloads(
         };
         let download_path = row.map_or("", |row| row.download_path.as_str());
         for item in items {
-            // Two client rows can be one SABnzbd.
+            // The job itself. Two client rows can be one SABnzbd.
             if item.hash.eq_ignore_ascii_case(hash) {
                 continue;
             }

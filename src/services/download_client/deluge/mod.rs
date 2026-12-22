@@ -1255,6 +1255,24 @@ impl DownloadClient for DelugeClient {
             .collect())
     }
 
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        self.check_settled().await?;
+        // An empty filter is every torrent. As in `list_scoped`, not
+        // `connected_rpc`.
+        let raw = self
+            .rpc("core.get_torrents_status", json!([{}, []]))
+            .await?;
+        let map: std::collections::HashMap<String, DelugeRawTorrent> = serde_json::from_value(raw)
+            .map_err(|e| format!("Deluge list_all parse failed: {e}"))?;
+        Ok(map
+            .into_iter()
+            .map(|(hash, raw)| DownloadItem {
+                hash,
+                ..to_download_item(raw)
+            })
+            .collect())
+    }
+
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
         let status: DelugeRawTorrent = serde_json::from_value(
             self.connected_rpc(

@@ -89,6 +89,9 @@ async fn list_scoped_filters_on_custom1_equal_to_label() {
     let items = client.list_scoped().await.expect("list_scoped");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].name, "Ours");
+    let all = client.list_all().await.expect("list_all");
+    let paths: Vec<&str> = all.iter().map(|item| item.content_path.as_str()).collect();
+    assert_eq!(paths, ["/downloads/Ours", "/downloads/Theirs"]);
 }
 
 #[tokio::test]

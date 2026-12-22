@@ -1034,8 +1034,13 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        // d.multicall2 has no label filter, so every torrent is fetched
-        // and filtered on custom1 here.
+        // d.multicall2 has no label filter.
+        let mut items = self.list_all().await?;
+        items.retain(|item| item.category == self.label);
+        Ok(items)
+    }
+
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
         let getters = &[
             "d.hash=",
             "d.name=",
@@ -1077,9 +1082,6 @@ impl DownloadClient for RtorrentClient {
             let bytes_done = cols[3].as_int().unwrap_or(0);
             let dlspeed = cols[4].as_int().unwrap_or(0);
             let custom1 = cols[5].as_string().unwrap_or_default().to_string();
-            if custom1 != self.label {
-                continue;
-            }
             let complete = cols[6].as_int().unwrap_or(0) != 0;
             let is_active = cols[7].as_int().unwrap_or(0) != 0;
             let hashing = cols[8].as_int().unwrap_or(0) != 0;

@@ -104,6 +104,12 @@ async fn list_scoped_merges_queue_and_history_filtered_by_category() {
         items.iter().all(|i| i.hash != "SABnzbd_nzo_other"),
         "foreign-category slot must be filtered out by list_scoped"
     );
+    let all = client.list_all().await.expect("list_all");
+    let ids: Vec<&str> = all.iter().map(|item| item.hash.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["SABnzbd_nzo_q1", "SABnzbd_nzo_other", "SABnzbd_nzo_h1"]
+    );
 }
 
 #[tokio::test]

@@ -56,6 +56,33 @@ async fn list_scoped_sends_label_filter_to_get_torrents_status() {
     assert_eq!(items.len(), 1);
 }
 
+/// `list_all` filters by nothing, so a torrent with no label is in it.
+#[tokio::test]
+async fn list_all_sends_an_empty_filter() {
+    let (server, client) = new_fixture().await;
+    let mut torrents = torrent_dict(false);
+    torrents["ddee"] = json!({
+        "name": "By hand", "save_path": "/downloads", "label": "",
+        "files": [{"path": "By hand/01.mkv", "size": 1, "index": 0}],
+    });
+    install_rpc(&server, "core.get_torrents_status", torrents).await;
+    let mut items = client.list_all().await.expect("list_all");
+    items.sort_by(|a, b| a.hash.cmp(&b.hash));
+    let hashes: Vec<&str> = items.iter().map(|item| item.hash.as_str()).collect();
+    assert_eq!(hashes, ["aabbcc0011223344", "ddee"]);
+    assert_eq!(items[1].content_path, "/downloads/By hand");
+    let asked: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|request| request.body_json::<serde_json::Value>().ok())
+        .filter(|body| body["method"] == "core.get_torrents_status")
+        .map(|body| body["params"].clone())
+        .collect();
+    assert_eq!(asked, [json!([{}, []])]);
+}
+
 #[tokio::test]
 async fn list_scoped_parses_torrent_fields() {
     let (server, client) = new_fixture().await;

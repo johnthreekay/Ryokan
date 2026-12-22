@@ -53,6 +53,8 @@ Every impl has a distinct "things Ryokan added" filter so `list_scoped` never re
 
 Set at add-time, read at list-time. The label / category / custom1 string comes from the `download_clients` row, NOT a global setting — multi-client setups can give each client its own label.
 
+`list_all` is the same list without the filter, for one question: whether files about to be deleted are someone else's (`post_processing::client_cleanup::another_downloads`). Nothing is followed, shown or removed by it, and its trait default is an error, which keeps the files.
+
 ## Per-client `download_path`
 
 Ryokan and the client don't always see the same filesystem (Docker volumes on different host paths, seedbox over SSHFS/NFS/rclone). Each `download_clients` row has a `download_path`: Ryokan's view of that client's download folder. Blank means both see the same paths and nothing is rewritten.

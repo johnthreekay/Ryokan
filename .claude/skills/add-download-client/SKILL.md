@@ -32,6 +32,7 @@ impl DownloadClient for FooClient {
         pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String>;
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String>;
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String>;
     async fn pause(&self, info_hash: &str) -> Result<(), String>;
     async fn resume(&self, info_hash: &str) -> Result<(), String>;
@@ -65,6 +66,8 @@ Every impl needs a "things Ryokan added" filter so `list_scoped` doesn't return 
 - API has a custom1-style free-form field → use it (rtorrent)
 
 The label/category string comes from the `download_clients.label` row column (per-row, not global).
+
+`list_all` is the same list without the filter. Ryokan asks it before it deletes a usenet job's files, so implement it: the default is an error, and those files then always stay.
 
 ### File-priority gotchas (varies by client)
 
@@ -110,7 +113,7 @@ wiremock_tests/
 ├── auth.rs             # connection / login / API-key handshake
 ├── add.rs              # add_torrent / add_torrent_paused / add_torrent_returning_id;
 │                       #   calls test_helpers::assert_refuses_non_url_releases
-├── list.rs             # list_scoped + scoping filter behavior
+├── list.rs             # list_scoped + scoping filter behavior, list_all
 ├── files.rs            # get_files + set_file_wanted
 ├── control.rs          # pause / resume / delete (hash guards, empty-hash no-ops)
 ├── seed_rules.rs       # set_seed_rules + seeding_done (torrent clients)

@@ -11,12 +11,15 @@ use super::run_once::{
 use super::sabnzbd_failures::{JOB, RELEASE, Sab, grab_in};
 use crate::models::download_clients::set_remove_completed;
 use crate::models::grabbed_torrents;
+use crate::services::download_client::qbittorrent::QbitClient;
 use crate::services::download_client::{DownloadItem, DownloadItemState};
 use crate::services::post_processing;
 use axum::extract::{Json, Path as UrlPath, Query, State};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use wiremock::matchers::{path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A release that has one name on usenet and on Nyaa, its video's.
 const MIRRORED: &str = "[SubsPlease] Sousou no Frieren S2 - 06 (1080p) [31F231BC].mkv";
@@ -643,6 +646,96 @@ async fn a_torrent_of_the_release_outlives_the_usenet_job() {
             assert_eq!(left.as_deref(), fx.source_dir.join(at).to_str(), "{case}");
             assert_eq!(missing, None, "{case}");
         }
+    }
+}
+
+/// The torrent is one the user added to qBittorrent: no category, and saved
+/// at the top of the folder. The real `QbitClient`, which lists Ryokan's
+/// category for everything else.
+#[tokio::test]
+async fn a_torrent_added_by_hand_outlives_the_usenet_job() {
+    for cancel in [false, true] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        set_download_path(&fx, 1, &fx.source_dir).await;
+        let torrent = fx.source_dir.join(RELEASE).join("05.mkv");
+        write(&torrent);
+        let qbit = MockServer::start().await;
+        let answer = |route: &str, body: ResponseTemplate| {
+            Mock::given(path(route.to_string())).respond_with(body)
+        };
+        answer(
+            "/api/v2/auth/login",
+            ResponseTemplate::new(200).set_body_string("Ok."),
+        )
+        .mount(&qbit)
+        .await;
+        Mock::given(path("/api/v2/torrents/info"))
+            .and(query_param("category", "anime"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .with_priority(1)
+            .mount(&qbit)
+            .await;
+        answer(
+            "/api/v2/torrents/info",
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "hash": TORRENT, "name": RELEASE, "size": 13, "progress": 1.0,
+                "dlspeed": 0, "state": "stalledUP", "category": "", "eta": 8640000,
+                "save_path": "/downloads", "content_path": format!("/downloads/{RELEASE}"),
+            }])),
+        )
+        .mount(&qbit)
+        .await;
+        // The row, then the real client in place of the mock.
+        let none = RecordingClient::new(vec![]);
+        add_torrent_client(&fx, &fx.source_dir, Some(none)).await;
+        let sabnzbd = fx.state.client_by_id(1).await.unwrap();
+        let real = QbitClient::new(&qbit.uri(), "admin", "pass", "anime");
+        install_pool(
+            &fx.state,
+            vec![(1, sabnzbd, false), (2, Arc::new(real), true)],
+        )
+        .await;
+        let storage = Path::new("/config/Downloads/complete/anime").join(RELEASE);
+        sab.set(vec![], vec![finished(JOB, RELEASE, &storage)]);
+
+        let (left, missing) = rid_of(&fx, cancel).await;
+
+        assert!(
+            torrent.exists(),
+            "cancel {cancel}: the torrent's files went"
+        );
+        assert_eq!(sab.deleted(), vec![JOB]);
+        assert_eq!(left.as_deref(), fx.source_dir.join(RELEASE).to_str());
+        assert_eq!(missing, None);
+    }
+}
+
+/// The same for a job the user added to SABnzbd, in its default category.
+/// Ryokan's job is gone from disk, its category's folder with it.
+#[tokio::test]
+async fn a_job_added_by_hand_outlives_ryokans_of_the_same_release() {
+    for cancel in [false, true] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        set_download_path(&fx, 1, &fx.source_dir).await;
+        let by_hand = fx.source_dir.join(RELEASE).join("05.mkv");
+        write(&by_hand);
+        let complete = Path::new("/config/Downloads/complete");
+        let mut other = finished("by-hand", RELEASE, &complete.join(RELEASE));
+        other["category"] = json!("*");
+        let own = finished(JOB, RELEASE, &complete.join("anime").join(RELEASE));
+        sab.set(vec![], vec![own, other]);
+
+        let (left, missing) = rid_of(&fx, cancel).await;
+
+        assert!(
+            by_hand.exists(),
+            "cancel {cancel}: the other job's files went"
+        );
+        assert_eq!(sab.deleted(), vec![JOB]);
+        assert_eq!(left.as_deref(), fx.source_dir.join(RELEASE).to_str());
+        assert_eq!(missing, None);
     }
 }
 

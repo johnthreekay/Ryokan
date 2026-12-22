@@ -204,6 +204,16 @@ pub trait DownloadClient: Send + Sync {
     /// SABnzbd by category.
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
 
+    /// Everything the client holds, in any category or label: other apps'
+    /// downloads and the user's own. Only for showing that files are nobody
+    /// else's before Ryokan deletes them. What Ryokan follows, shows or
+    /// removes is [`list_scoped`](Self::list_scoped).
+    ///
+    /// The default is an error, so that a client without it keeps the files.
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        Err("this client lists only Ryokan's downloads".to_string())
+    }
+
     /// Where a finished usenet job was unpacked, word for word as the client
     /// reports it. [`list_scoped`](Self::list_scoped) gives the likeliest
     /// folder of the job, which is not enough to delete by. `None` for a job

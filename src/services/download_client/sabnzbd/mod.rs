@@ -459,6 +459,18 @@ impl DownloadClient for SabClient {
         Ok(out)
     }
 
+    /// What a client with no category lists.
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        let unscoped = Self {
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            category: String::new(),
+            http: self.http.clone(),
+            category_check_failed: std::sync::atomic::AtomicBool::new(false),
+        };
+        unscoped.list_scoped().await
+    }
+
     async fn finished_storage(&self, id: &str) -> Result<Option<String>, String> {
         let history = self.fetch_history().await?;
         Ok(history
