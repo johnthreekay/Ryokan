@@ -12,10 +12,12 @@
 //!     timeout and `web.connected`, which the web process answers itself.
 //!   - A daemon that has just started lists torrents it is still loading
 //!     as absent ([`DelugeClient::check_settled`]).
+//!   - The daemon connection is the web process's own, one for everybody
+//!     who uses that web UI, and a `web.connect` over a live one leaves
+//!     the old one open for good. So `web.connected` is asked first.
 //!   - Scoping needs the Label plugin, bundled but disabled by default.
-//!     The connect enables it when it is available but not enabled, then
-//!     calls `web.connect` again: Deluge doesn't register a newly
-//!     enabled plugin's RPC methods on an existing web session.
+//!     The connect enables it when it is off. The web process learns the
+//!     plugin's methods from the daemon by itself, a moment later.
 //!   - File priorities are 0 / 1 / 4 / 7 (Skip / Low / Normal / High),
 //!     not qBit's 0 / 1 / 6 / 7. Ryokan writes 0 and 4; `1` would mean Low.
 //!   - Deluge can break on removing an unfinished torrent
@@ -55,6 +57,10 @@ const RECHECK_WAIT: Duration = Duration::from_secs(1);
 const RECHECK_POLL: Duration = Duration::from_millis(50);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the web process gets to learn the daemon's methods after a
+/// connect or a plugin turned on.
+const METHODS_WAIT: Duration = Duration::from_secs(2);
 
 /// `web.connected` never waits on the daemon, so it needs far less than
 /// [`REQUEST_TIMEOUT`].
@@ -263,10 +269,7 @@ impl DelugeClient {
     /// Handshake: `auth.login`, `web.connect` when the web process has no
     /// daemon, then the Label plugin and our label. Concurrent callers
     /// collapse to one run under `connect_lock`.
-    ///
-    /// `reload_methods` runs `web.connect` over a live connection too: it
-    /// is what makes the web process read the daemon's method list again.
-    async fn connect(&self, reload_methods: bool) -> Result<(), String> {
+    async fn connect(&self) -> Result<(), String> {
         let _guard = self.connect_lock.lock().await;
         // Another task may have connected while we waited for the lock.
         if self.connected.load(Ordering::SeqCst) {
@@ -285,10 +288,8 @@ impl DelugeClient {
             return Err("Deluge auth failed: invalid password".into());
         }
 
-        // The daemon connection belongs to the web process and everyone
-        // using it, and `web.connect` over a live one never closes it, so
-        // a new login alone is no reason for another.
-        if reload_methods || self.web_connected().await != Ok(true) {
+        // Every login gets the connection the web process already has.
+        if self.web_connected().await != Ok(true) {
             let host_id = self.first_host().await?;
             self.rpc("web.connect", json!([host_id])).await?;
             // A daemon that is down is not an error to `web.connect`.
@@ -301,17 +302,37 @@ impl DelugeClient {
 
         // `list_scoped`'s label filter and the add's labeling need it.
         self.ensure_label_plugin().await?;
-
-        let _ = self.ensure_label_exists().await;
+        // Without the label no download would ever be listed.
+        self.ensure_label_exists().await?;
 
         *self.last_answer.lock().unwrap() = Some(Instant::now());
         self.connected.store(true, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Enables the Label plugin when it is available but off, then runs
-    /// `web.connect` again: Deluge 2.x doesn't register a newly enabled
-    /// plugin's RPC methods on an existing web session until a reconnect.
+    /// A handshake call to the daemon. The web process answers "Unknown
+    /// method" until it has the daemon's method list, which it asks for by
+    /// itself after a connect and when a plugin is turned on.
+    async fn rpc_once_known(&self, method: &str, params: Value) -> Result<Value, String> {
+        let start = Instant::now();
+        loop {
+            match self.rpc(method, params.clone()).await {
+                Err(msg) if msg.contains("Unknown method") => {
+                    if start.elapsed() >= METHODS_WAIT {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                answer => return answer,
+            }
+        }
+        // It has missed the list. A connect makes it ask again.
+        let host_id = self.first_host().await?;
+        self.rpc("web.connect", json!([host_id])).await?;
+        self.rpc(method, params).await
+    }
+
+    /// Turns the Label plugin on when it is available but off.
     async fn ensure_label_plugin(&self) -> Result<(), String> {
         #[derive(Deserialize)]
         struct Plugins {
@@ -333,15 +354,14 @@ impl DelugeClient {
             );
         }
 
-        let _ = self.rpc("core.enable_plugin", json!(["Label"])).await?;
-        let host_id = self.first_host().await?;
-        self.rpc("web.connect", json!([host_id])).await?;
+        self.rpc_once_known("core.enable_plugin", json!(["Label"]))
+            .await?;
         Ok(())
     }
 
     async fn ensure_label_exists(&self) -> Result<(), String> {
         // An existing label answers "Label already exists": success.
-        match self.rpc("label.add", json!([self.label])).await {
+        match self.rpc_once_known("label.add", json!([self.label])).await {
             Ok(_) => Ok(()),
             Err(msg) if msg.contains("Label already exists") => Ok(()),
             Err(msg) => Err(msg),
@@ -364,7 +384,7 @@ impl DelugeClient {
             self.connected.store(false, Ordering::SeqCst);
         }
         if !self.connected.load(Ordering::SeqCst) {
-            self.connect(false).await?;
+            self.connect().await?;
         }
         let mut result = self.rpc(method, params.clone()).await;
         let lost = match &result {
@@ -373,9 +393,8 @@ impl DelugeClient {
             Err(msg) => msg.starts_with(REQUEST_FAILED) && self.connection_lost().await,
         };
         if lost {
-            let reload_methods = matches!(&result, Err(msg) if msg.contains("Unknown method"));
             self.connected.store(false, Ordering::SeqCst);
-            self.connect(reload_methods).await?;
+            self.connect().await?;
             result = self.rpc(method, params).await;
         }
         if result.is_ok() {
@@ -564,7 +583,7 @@ fn is_disconnect_error(msg: &str) -> bool {
 #[async_trait]
 impl DownloadClient for DelugeClient {
     async fn test(&self) -> Result<String, String> {
-        self.connect(false).await?;
+        self.connect().await?;
         // Not `daemon.info`: the web proxy's `/json` doesn't expose it
         // (only the daemon's own RPC on port 58846 does), so it answers
         // "Unknown method" after a good handshake.
