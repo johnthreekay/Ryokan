@@ -6617,6 +6617,129 @@ mod one_episode_entry_tests {
         );
     }
 
+    /// A title that ends with `Movie` is the first film of what stands before
+    /// it, also when the show has another name on AniList, the release spells
+    /// the name apart, or the number is written another way.
+    #[test]
+    fn an_automatic_search_takes_no_later_film_by_any_spelling() {
+        let titled = |entry: Entry<'_>, english: &str, synonyms: &[&str], other| {
+            let mut film = detail(entry, vec![other]);
+            film.title_english = english.to_string();
+            film.synonyms = synonyms.iter().map(|s| s.to_string()).collect();
+            film
+        };
+        let patlabor = titled(
+            (1095, "Kidou Keisatsu Patlabor: The Movie", "MOVIE", 1, 1989),
+            "Patlabor: The Movie",
+            &[
+                "Kidou Keisatsu Patlabor Gekijouban",
+                "Patlabor 1: The Movie",
+                "Patlabor: The Mobile Police",
+                "Mobile Police Patlabor: The Movie",
+            ],
+            related("PREQUEL", (1288, "Kidou Keisatsu Patlabor", "OVA", 7, 1988)),
+        );
+        let sakura = titled(
+            (371, "Cardcaptor Sakura Movie", "MOVIE", 1, 1999),
+            "Cardcaptor Sakura: The Movie",
+            &["Card Captor Sakura"],
+            related("PARENT", (232, "Cardcaptor Sakura", "TV", 70, 1998)),
+        );
+        let yamato = titled(
+            (711, "Uchuu Senkan Yamato (Movie)", "MOVIE", 1, 1977),
+            "Space Battleship Yamato",
+            &[],
+            related("PARENT", (1650, "Uchuu Senkan Yamato", "TV", 26, 1974)),
+        );
+        let psycho = titled(
+            (20514, "PSYCHO-PASS Movie", "MOVIE", 1, 2015),
+            "PSYCHO-PASS: The Movie",
+            &[],
+            related("PREQUEL", (20513, "PSYCHO-PASS 2", "TV", 11, 2014)),
+        );
+        let keroro = titled(
+            (2407, "Keroro Gunsou Movie 1", "MOVIE", 1, 2006),
+            "Sergeant Keroro: The Super Duper Movie",
+            &["Keroro Gunsou the Movie"],
+            related("PARENT", (516, "Keroro Gunsou", "TV", 358, 2004)),
+        );
+        let one_piece = titled(
+            (459, "ONE PIECE (Movie)", "MOVIE", 1, 2000),
+            "ONE PIECE: The Movie",
+            &[],
+            related("PARENT", (21, "ONE PIECE", "TV", 0, 1999)),
+        );
+        // A name of its own beside the show's, and a group's number for it.
+        let the_last = titled(
+            (16870, "THE LAST: NARUTO THE MOVIE", "MOVIE", 1, 2014),
+            "The Last: Naruto the Movie",
+            &[],
+            related("PARENT", (1735, "NARUTO: Shippuuden", "TV", 500, 2007)),
+        );
+        // A second film with no other title, by its synonym.
+        let second = titled(
+            (9021, "Kidou Blue Summer Movie", "MOVIE", 1, 2014),
+            "Blue Summer the Movie",
+            &["Blue Summer Movie 02"],
+            related("PARENT", (9020, "Kidou Blue Summer", "TV", 12, 2012)),
+        );
+        for (film, title, taken) in [
+            (&patlabor, "[Group] Patlabor the Movie 2 [BD 1080p]", false),
+            (&patlabor, "[Group] Patlabor the Movie 1 [BD 1080p]", true),
+            (
+                &patlabor,
+                "Patlabor the Movie (1989) (BDRip 1912x1036p x265 HEVC TrueHD, FLAC, AAC 5.1x2+2.0)(Triple Audio)[sxales](v2)",
+                true,
+            ),
+            (
+                &sakura,
+                "[Group] Card Captor Sakura Movie 2 [BD 1080p]",
+                false,
+            ),
+            (
+                &sakura,
+                "[naiyas] Cardcaptor Sakura | Card Captor Sakura Movie - I 1999 (BD 1080p HEVC - 10 FLAC-AC3 Dual Audio).mkv",
+                true,
+            ),
+            (
+                &yamato,
+                "[Group] Space Battleship Yamato Movie 2 [BD 1080p]",
+                false,
+            ),
+            (
+                &yamato,
+                "[Group] Space Battleship Yamato Movie [BD 1080p]",
+                true,
+            ),
+            (&psycho, "[Group] Psycho-Pass Movie 2 [BD 1080p]", false),
+            (
+                &psycho,
+                "[Judas] Psycho-Pass - Movie 01 [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs]",
+                true,
+            ),
+            (&keroro, "[Group] Keroro Gunsou Movie 2 [BD 1080p]", false),
+            (&keroro, "[Group] Keroro Gunsou Movie 1 [BD 1080p]", true),
+            (&one_piece, "[Group] One Piece Movie - 09 [BD 1080p]", false),
+            (&one_piece, "[Group] One Piece 9th Movie [BD 1080p]", false),
+            (
+                &one_piece,
+                "[Group] One Piece Movie No. 9 [BD 1080p]",
+                false,
+            ),
+            (&one_piece, "[Group] One Piece Movie (9) [BD 1080p]", false),
+            (&one_piece, "[Group] One Piece Movie - 01 [BD 1080p]", true),
+            (
+                &the_last,
+                "[Group] The Last - Naruto the Movie (Movie 10) [BD 1080p]",
+                true,
+            ),
+            (&second, "[Group] Blue Summer the Movie 2 [BD 1080p]", true),
+            (&second, "[Group] Blue Summer the Movie 3 [BD 1080p]", false),
+        ] {
+            assert_eq!(takes_by_any_name(film, title), taken, "{title}");
+        }
+    }
+
     /// A name a user gives the first part is the set's, and the numbers after
     /// it are the later parts', also when AniList relates none.
     #[test]

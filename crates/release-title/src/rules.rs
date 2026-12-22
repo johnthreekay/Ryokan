@@ -3050,23 +3050,49 @@ fn special(ctx: &Ctx, claim: Option<&EpisodeClaim>, seasons: &Seasons) -> (bool,
 
 // ── Keywords ───────────────────────────────────────────────────────────
 
-/// The number right after the movie word `i` (`Movie 02`, `Movie #3`, `Movie
-/// II`), never a bit depth (`Movie 10 bit`).
+/// The number beside the movie word `i`: right after it (`Movie 02`, `Movie
+/// #3`, `Movie No. 3`, `Movie II`), alone in the bracket after it (`Movie
+/// (3)`), or as an ordinal (`3rd Movie`, `The Movie 2nd`). Never a bit depth
+/// or a frame rate (`Movie 10 bit`, `Movie 60 FPS`).
 fn film_number(ctx: &Ctx, i: usize) -> Option<i32> {
-    let mut k = ctx.next(i)?;
-    if ctx.toks[k].kind == Kind::Hash {
-        k = ctx.next(k)?;
+    let depth = ctx.toks[i].depth;
+    let ordinal = |k: usize| match ctx.class[k] {
+        Class::Ordinal(n) if n > 0 && english_ordinal(&ctx.toks[k].lower) => {
+            (ctx.toks[k].depth == depth).then_some(n as i32)
+        }
+        _ => None,
+    };
+    if let Some(p) = ctx.prev(i)
+        && let Some(n) = ordinal(p)
+    {
+        // `Show S1 + 2nd Movie` is a pack's extra film.
+        let extra = ctx.prev(p).is_some_and(|b| ctx.toks[b].kind == Kind::Plus);
+        return (!extra).then_some(n);
     }
-    if ctx.toks[k].depth != ctx.toks[i].depth {
-        return None;
+    let mut k = ctx.next(i)?;
+    if let Kind::Open(_) = ctx.toks[k].kind {
+        let [only] = ctx.content(ctx.group(ctx.toks[k].group)?)[..] else {
+            return None;
+        };
+        k = only;
+    } else {
+        if ctx.toks[k].kind == Kind::Hash || ctx.toks[k].lower == "no" {
+            k = ctx.next(k)?;
+        }
+        if ctx.toks[k].depth != depth {
+            return None;
+        }
     }
     if let Class::Roman(n) = ctx.class[k] {
         return Some(n as i32);
     }
+    if let Some(n) = ordinal(k) {
+        return Some(n);
+    }
     let (value, digits, _) = ctx.num(k)?;
     let measures = ctx
         .next(k)
-        .is_some_and(|n| matches!(ctx.toks[n].lower.as_str(), "bit" | "bits"));
+        .is_some_and(|n| matches!(ctx.toks[n].lower.as_str(), "bit" | "bits" | "fps"));
     (value > 0 && digits <= 2 && !measures).then_some(value as i32)
 }
 

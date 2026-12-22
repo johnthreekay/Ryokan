@@ -2151,6 +2151,95 @@ fn a_film_with_the_shows_name_takes_no_later_film() {
     }
 }
 
+/// The same by a title that ends with `Movie`, when the related show has
+/// another name, and by the film's other titles.
+#[test]
+fn a_film_named_the_movie_takes_no_later_film_of_a_show_named_otherwise() {
+    let mut graph = small_graph(
+        &[
+            (
+                1095,
+                "Kidou Keisatsu Patlabor: The Movie",
+                "Patlabor: The Movie",
+                "MOVIE",
+                1,
+                1989,
+            ),
+            (
+                1288,
+                "Kidou Keisatsu Patlabor",
+                "Mobile Police Patlabor",
+                "OVA",
+                7,
+                1988,
+            ),
+            (
+                711,
+                "Uchuu Senkan Yamato (Movie)",
+                "Space Battleship Yamato",
+                "MOVIE",
+                1,
+                1977,
+            ),
+            (
+                1650,
+                "Uchuu Senkan Yamato",
+                "Star Blazers: The Quest for Iscandar",
+                "TV",
+                26,
+                1974,
+            ),
+            (
+                9021,
+                "Kidou Blue Summer Movie",
+                "Blue Summer the Movie",
+                "MOVIE",
+                1,
+                2014,
+            ),
+            (
+                9020,
+                "Kidou Blue Summer",
+                "Mobile Blue Summer",
+                "TV",
+                12,
+                2012,
+            ),
+        ],
+        &[
+            (1095, 1288, "PREQUEL"),
+            (711, 1650, "PARENT"),
+            (9021, 9020, "PARENT"),
+        ],
+    );
+    graph.nodes[4].synonyms = vec!["Blue Summer Movie 02".to_string()];
+    for (id, title, taken) in [
+        (1095, "[Group] Patlabor the Movie 2 [BD 1080p]", false),
+        (
+            1095,
+            "Patlabor The Movie (1989) (DVDRip 720x480p x265 HEVC AC3x2 2.0+5.1)[sxales]",
+            true,
+        ),
+        (
+            711,
+            "[Group] Space Battleship Yamato Movie 2 [BD 1080p]",
+            false,
+        ),
+        (
+            711,
+            "[Group] Space Battleship Yamato Movie [BD 1080p]",
+            true,
+        ),
+        (9021, "[Group] Blue Summer the Movie 2 [BD 1080p]", true),
+        (9021, "[Group] Blue Summer the Movie 3 [BD 1080p]", false),
+    ] {
+        let metas = fixture_metas(&graph, &[(1, id)]);
+        let found = best_series_match(&item(title), &metas)
+            .filter(|m| m.alias_score >= 1.0 && m.resolution_mode != CLAIMED_BY_ANOTHER);
+        assert_eq!(found.is_some(), taken, "{id} {title}");
+    }
+}
+
 /// A film or special takes no release by a part of its title that the show or
 /// another film has too, and still takes one by a name only it has, or by the
 /// name of the set it is the first of.

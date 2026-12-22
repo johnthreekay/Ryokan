@@ -197,6 +197,8 @@ struct ParsedRelease {
     /// What the normalized title drops: the words in brackets and the marks
     /// (`auto_search::name_marks`).
     dropped_words: Vec<String>,
+    /// Every word of the title in order, the ones in brackets too.
+    all_words: Vec<String>,
     season_hint: Option<i32>,
     /// A later part of a season (2 or more) that the release's own show
     /// name states (`Show S02 Part 2 - E01`), never one an episode's
@@ -383,21 +385,49 @@ struct OwnTitle {
     is_a_shows: bool,
     /// The years those entries started.
     show_years: Vec<Option<i32>>,
-    /// The show, normalized, when the title says no more than its name and
-    /// what every title may say: `one piece` for "ONE PIECE: The Movie" and
+    /// The show, collapsed, when the title says no more than its name and
+    /// what every title may say: `onepiece` for "ONE PIECE: The Movie" and
     /// "ONE PIECE (Movie)".
     only_names: Option<String>,
+    /// What the title is the film of, collapsed, when it ends with the movie
+    /// word, whether or not a related show has that name: `patlabor` for
+    /// "Patlabor: The Movie", `kerorogunsou` for "Keroro Gunsou Movie 1".
+    film_of: Option<String>,
 }
 
-/// The first word a title has after the show's name, words every title may
-/// have (`the`, `movie`) aside: `4` for "Naruto Movie 4", empty when there is
-/// none. `None` for a title that does not start with the name.
-fn first_word_past<'a>(title: &'a str, show: &str) -> Option<&'a str> {
-    let rest = title.strip_prefix(show)?;
-    (rest.is_empty() || rest.starts_with(' ')).then(|| {
-        rest.split_whitespace()
-            .find(|word| !auto_search::is_generic_title_token(word))
-            .unwrap_or_default()
+fn is_movie_word(word: &str) -> bool {
+    matches!(
+        word,
+        "movie" | "movies" | "film" | "films" | "gekijouban" | "劇場版" | "映画"
+    )
+}
+
+/// The number a word of a title writes: `2`, `02v2`, `2nd`, `ii`.
+fn number_written(word: &str) -> Option<i32> {
+    let digits = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    word[..word.len() - digits.len()]
+        .parse()
+        .ok()
+        .or_else(|| release_title::roman_value(word).map(|n| n as i32))
+}
+
+/// Whether `words` go on from `name`, collapsed, with film `number`, one
+/// movie word and what every title may say aside: `card captor sakura the
+/// movie 2` from `cardcaptorsakura`. A second movie word gives a film with a
+/// name of its own its place (`The Last: Naruto the Movie (Movie 7)`).
+fn counts_on_to<S: AsRef<str>>(words: &[S], name: &str, number: i32) -> bool {
+    collapsed_runs(words, name).any(|(_, end)| {
+        let mut movie_words = 0;
+        words[end + 1..]
+            .iter()
+            .map(AsRef::as_ref)
+            .find(|word| {
+                movie_words += usize::from(is_movie_word(word));
+                movie_words > 1
+                    || !is_movie_word(word) && !auto_search::is_generic_title_token(word)
+            })
+            .and_then(number_written)
+            == Some(number)
     })
 }
 
@@ -416,19 +446,37 @@ impl OwnTitle {
             is_a_shows: false,
             show_years: Vec::new(),
             only_names: None,
+            film_of: None,
         };
         if !own.qualifier.is_empty() {
             own.compare_with_show(&own.normalized.clone());
         }
+        own.film_of = own.before_the_movie_word();
         own
+    }
+
+    /// `film_of`, from the title's own words.
+    fn before_the_movie_word(&self) -> Option<String> {
+        let mut words: Vec<&str> = self.normalized.split_whitespace().collect();
+        let is_the_bracket = self.qualifier.iter().any(|w| is_movie_word(w))
+            && (self.qualifier.iter())
+                .all(|w| is_movie_word(w) || auto_search::is_generic_title_token(w));
+        if !is_the_bracket {
+            words.pop_if(|word| number_written(word) == Some(1));
+            words.pop_if(|word| is_movie_word(word))?;
+            words.pop_if(|word| *word == "the");
+        }
+        (!words.is_empty()).then(|| words.concat())
     }
 
     /// Fills in `only_names` when `show`, normalized, is that show.
     fn compare_with_show(&mut self, show: &str) {
-        let generic = |word: &String| auto_search::is_generic_title_token(word);
-        if first_word_past(&self.normalized, show) == Some("") && self.qualifier.iter().all(generic)
-        {
-            self.only_names = Some(show.to_string());
+        let generic = auto_search::is_generic_title_token;
+        let says_no_more = self.normalized.strip_prefix(show).is_some_and(|rest| {
+            (rest.is_empty() || rest.starts_with(' ')) && rest.split_whitespace().all(generic)
+        });
+        if says_no_more && self.qualifier.iter().all(|word| generic(word)) {
+            self.only_names = Some(collapse_alias(show));
         }
     }
 
@@ -1114,28 +1162,55 @@ impl SeriesMeta {
         another_season && (episodes.is_empty() || by_the_shows_name())
     }
 
-    /// The later film a release is, for a film whose titles are only the
-    /// show's name: `One Piece - Movie 9` holds "ONE PIECE (Movie)", which
-    /// is the first. Not when a title that says more is in the release, nor
-    /// when a name of the film gives it that number after the same show's
-    /// (AniList's "Naruto Movie 4" is no fourth film of `Naruto Shippuuden`).
-    fn later_film(&self, parsed: &ParsedRelease) -> Option<i32> {
-        let number = parsed.title.film.filter(|n| *n > 1)?;
-        let mut named = self
-            .own_titles
-            .iter()
-            .filter(|t| t.is_in(parsed))
-            .peekable();
-        named.peek()?;
-        named
-            .all(|own| {
-                own.only_names.as_ref().is_some_and(|show| {
-                    !self.own_names.iter().chain(&self.synonyms).any(|name| {
-                        first_word_past(name, show).and_then(|w| w.parse().ok()) == Some(number)
-                    })
-                })
+    /// The later film a release is, for a film whose titles say only which
+    /// show it is of. That is the first:
+    ///
+    /// - A title is only a related show's name: `One Piece - Movie 9` holds
+    ///   "ONE PIECE (Movie)".
+    /// - A title ends with the movie word, whatever is related, and the
+    ///   release goes on from it with the number: `Patlabor the Movie 2` for
+    ///   "Patlabor: The Movie", whose show is "Mobile Police Patlabor". The
+    ///   film's other titles count then too ("Space Battleship Yamato" beside
+    ///   "Uchuu Senkan Yamato (Movie)").
+    ///
+    /// Not when a title that says more is in the release, nor when a name of
+    /// the film gives it that number after the same show's (AniList's "Naruto
+    /// Movie 4" is no fourth film of `Naruto Shippuuden`).
+    ///
+    /// `One Piece Movie - 09` reads as an episode, of `episodes`, and a film
+    /// of one episode has no ninth.
+    fn later_film(&self, parsed: &ParsedRelease, episodes: &HashSet<i32>) -> Option<i32> {
+        let title = &parsed.title;
+        let as_an_episode = || {
+            let one_film = title.movie && !title.special && !self.has_several_episodes();
+            let only = episodes.iter().copied().next();
+            only.filter(|_| one_film && episodes.len() == 1)
+        };
+        let number = title.film.or_else(as_an_episode).filter(|n| *n > 1)?;
+        let is_a_shows_film = self.own_titles.iter().any(|t| t.film_of.is_some());
+        let is_numbered = |show: &str| {
+            self.own_names.iter().chain(&self.synonyms).any(|name| {
+                let words: Vec<&str> = name.split_whitespace().collect();
+                counts_on_to(&words, show, number)
             })
-            .then_some(number)
+        };
+        let mut is_later = false;
+        for own in &self.own_titles {
+            let name = own
+                .film_of
+                .clone()
+                .unwrap_or_else(|| collapse_alias(&own.normalized));
+            let goes_on = is_a_shows_film && counts_on_to(&parsed.all_words, &name, number);
+            if !goes_on && !own.is_in(parsed) {
+                continue;
+            }
+            let says_more = own.only_names.is_none() && own.film_of.is_none() && !goes_on;
+            if says_more || is_numbered(own.only_names.as_ref().unwrap_or(&name)) {
+                return None;
+            }
+            is_later |= goes_on || own.only_names.is_some();
+        }
+        is_later.then_some(number)
     }
 
     /// Whether the title is a pack of a season that this OVA or special of
@@ -1207,7 +1282,7 @@ impl SeriesMeta {
         all_meta: &[SeriesMeta],
         episodes: &HashSet<i32>,
     ) -> Option<WholeEntryRefusal> {
-        if let Some(number) = self.later_film(parsed) {
+        if let Some(number) = self.later_film(parsed, episodes) {
             return Some(WholeEntryRefusal::LaterFilm(number));
         }
         let more = || {
@@ -1366,8 +1441,8 @@ fn collapsed_run_with_only(
 
 /// Every run of whole words of `words` that, joined, is `collapsed`:
 /// the first and last word's index.
-fn collapsed_runs<'a>(
-    words: &'a [String],
+fn collapsed_runs<'a, S: AsRef<str>>(
+    words: &'a [S],
     collapsed: &'a str,
 ) -> impl Iterator<Item = (usize, usize)> + 'a {
     (0..words.len()).filter_map(move |start| {
@@ -1376,7 +1451,7 @@ fn collapsed_runs<'a>(
         }
         let mut rest = collapsed;
         for (end, word) in words.iter().enumerate().skip(start) {
-            rest = rest.strip_prefix(word.as_str())?;
+            rest = rest.strip_prefix(word.as_ref())?;
             if rest.is_empty() {
                 return Some((start, end));
             }
@@ -4984,6 +5059,13 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
             auto_search::name_marks(&item.title),
         ]
         .concat(),
+        all_words: item
+            .title
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_string)
+            .collect(),
         season_hint: title.season_hint(),
         name_part,
         season_bound,
