@@ -31,7 +31,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use crate::models::config::Config;
+use crate::models::config::{self, Config};
 use crate::services::{artwork, crypto, paths, sanitize};
 
 #[cfg(test)]
@@ -427,6 +427,30 @@ pub async fn create_download(
     .map_err(|e| BackupError::Other(format!("the backup task ended early: {e}")))?
 }
 
+/// `path` with the part of it that exists resolved.
+fn resolve_existing(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .find_map(|there| {
+            let rest = path.strip_prefix(there).ok()?;
+            Some(fs::canonicalize(there).ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.clone())
+}
+
+/// Make the folder backups go to, with its parents.
+///
+/// One inside the media root is not made while the root is missing
+/// (`post_processing::may_make_folder`). One elsewhere is: the default is
+/// beside the database, and backups go on while the library is away.
+pub fn make_backup_dir(dir: &Path, media_root: &str) -> Result<(), String> {
+    let root = Path::new(media_root.trim());
+    if resolve_existing(dir).starts_with(resolve_existing(root)) {
+        crate::services::post_processing::may_make_folder(dir, media_root)?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))
+}
+
 async fn create_backup_now(
     db: &SqlitePool,
     paths: &BackupPaths,
@@ -450,9 +474,17 @@ async fn create_backup_now(
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.data_dir.clone());
+    // Settings that can't be read don't stop a backup: the callers then
+    // use the default folder, which is not in the library.
+    let media_root = config::get_config(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .media_root;
     // Made here and nowhere later: a folder removed meanwhile (an
     // abandoned download's) must not come back with the archive in it.
-    fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    make_backup_dir(&out_dir, &media_root)?;
 
     // Before the space is measured: a leftover is near full size, and on
     // a tight disk it would refuse every later backup.

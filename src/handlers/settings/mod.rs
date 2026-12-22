@@ -1941,8 +1941,9 @@ pub async fn settings_general_submit(
         let dir =
             crate::services::backup::BackupPaths::from_env().backup_dir(&cfg.backup_directory);
         let probe = dir.clone();
+        let media_root = cfg.media_root.clone();
         let writable = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            std::fs::create_dir_all(&probe).map_err(|e| e.to_string())?;
+            crate::services::backup::make_backup_dir(&probe, &media_root)?;
             let marker = probe.join(".ryokan-write-probe");
             std::fs::write(&marker, b"").map_err(|e| e.to_string())?;
             let _ = std::fs::remove_file(&marker);

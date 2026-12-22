@@ -1126,6 +1126,23 @@ pub(crate) fn create_dirs_below(root: &Path, dir: &Path) -> std::io::Result<()> 
     Ok(())
 }
 
+/// Asked before making a folder the user may have put inside the media
+/// root (the recycle bin, the backup folder): refused while neither it nor
+/// the root is there. A missing root is an unmounted share
+/// (`library_root::media_root_is_there`), and making the folder with its parents would
+/// make the root again on the wrong disk, where downloads would then be
+/// imported.
+pub(crate) fn may_make_folder(dir: &Path, media_root: &str) -> Result<(), String> {
+    let root = media_root.trim();
+    if dir.is_dir() || root.is_empty() || Path::new(root).is_dir() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is not there, and neither is the media root {root}",
+        dir.display()
+    ))
+}
+
 async fn place_file(
     mode: &str,
     src: &Path,

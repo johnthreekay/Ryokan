@@ -1055,24 +1055,17 @@ pub async fn summary(bin_path: &str) -> Result<(u64, u64), String> {
 /// Writability probe: creates the bin directory if needed and touches a
 /// probe file.
 ///
-/// No bin is created while the media root is missing, which is an
-/// unmounted share (`post_processing::media_root_is_there`): with the bin
-/// inside it that would make the root again on the wrong disk, and
-/// downloads would be imported there.
+/// No bin is created while the media root is missing
+/// (`post_processing::may_make_folder`).
 pub async fn probe_writable(bin_path: &str, media_root: &str) -> Result<(), String> {
     let bin = bin_path.trim().to_string();
     if bin.is_empty() {
         return Err("recycle bin path is empty".to_string());
     }
-    let media_root = media_root.trim().to_string();
+    let media_root = media_root.to_string();
     tokio::task::spawn_blocking(move || {
         let bin = Path::new(&bin);
-        if !bin.is_dir() && !media_root.is_empty() && !Path::new(&media_root).is_dir() {
-            return Err(format!(
-                "{} is not there, and neither is the media root {media_root}",
-                bin.display()
-            ));
-        }
+        crate::services::post_processing::may_make_folder(bin, &media_root)?;
         fs::create_dir_all(bin).map_err(|e| format!("create {}: {e}", bin.display()))?;
         let probe = bin.join(".ryokan-write-probe");
         fs::write(&probe, b"").map_err(|e| format!("write {}: {e}", probe.display()))?;

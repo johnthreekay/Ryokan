@@ -1079,7 +1079,7 @@ mod non_htmx_path {
     }
 
     /// A save while the library share is not mounted, with the recycle bin
-    /// inside the media root, creates neither.
+    /// and the backup folder inside the media root, creates none of them.
     #[tokio::test]
     async fn general_save_never_creates_a_missing_media_root() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1112,8 +1112,8 @@ mod non_htmx_path {
                 series_folder_format: String::new(),
                 season_folder_format: String::new(),
                 episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
+                backup_schedule: "daily".to_string(),
+                backup_directory: media_root.join("backups").display().to_string(),
                 backup_retention_count: 7,
                 backup_include_artwork: None,
                 theme: None,
@@ -1123,7 +1123,8 @@ mod non_htmx_path {
         .into_response();
         let body = body_string(resp).await;
         assert!(body.contains("not accessible"), "{body}");
-        assert!(body.contains("is not writable"), "{body}");
+        assert!(body.contains("Deletes will be refused"), "{body}");
+        assert!(body.contains("Scheduled backups will fail"), "{body}");
         assert!(!share.exists());
     }
 

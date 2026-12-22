@@ -27,6 +27,15 @@ async fn stage_restore(
     super::stage_restore(db, paths, backup_dir, upload).await
 }
 
+async fn run_to_folder(
+    db: &SqlitePool,
+    paths: &BackupPaths,
+    cfg: &Config,
+) -> Result<FolderRun, BackupError> {
+    let _serial = SERIAL.lock().await;
+    super::run_to_folder(db, paths, cfg).await
+}
+
 /// A data dir laid out like a real install: a key file and an artwork
 /// dir; the database is created by [`pool_at`].
 fn temp_paths(tag: &str) -> BackupPaths {
@@ -1313,4 +1322,89 @@ fn a_stop_clears_the_backup_work_dir_and_leaves_the_staging_dir() {
     // Nothing to clear is not an error.
     clear_backup_work_dir(&paths);
     cleanup(&paths);
+}
+
+/// The backup folder inside the media root, with the library share not
+/// mounted: neither a scheduled backup nor the one before a restore makes
+/// the media root again on the local disk, where an import waiting for
+/// the share would then land.
+#[tokio::test]
+async fn a_backup_makes_no_missing_media_root() {
+    let paths = temp_paths("unmounted");
+    let db = pool_at(&paths).await;
+    let share = paths.data_dir.parent().unwrap().join("nas");
+    let media_root = share.join("anime");
+    let backup_dir = media_root.join("backups");
+    let cfg = Config {
+        media_root: media_root.display().to_string(),
+        backup_directory: backup_dir.display().to_string(),
+        ..Config::default()
+    };
+    config::save_config(&db, &cfg).await.unwrap();
+
+    let err = run_to_folder(&db, &paths, &cfg).await.unwrap_err();
+    assert!(
+        err.to_string().contains("neither is the media root"),
+        "{err}"
+    );
+    assert!(
+        !share.exists(),
+        "a scheduled backup made {}",
+        share.display()
+    );
+
+    // A download goes nowhere near the library.
+    let upload = paths.data_dir.join("upload.tar.gz");
+    create_backup(&db, &paths, BackupOptions::default(), &upload)
+        .await
+        .unwrap();
+    let err = stage_restore(&db, &paths, &backup_dir, &upload)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("neither is the media root"),
+        "{err}"
+    );
+    assert!(!share.exists(), "a restore made {}", share.display());
+    assert!(!paths.pending_dir().exists());
+
+    // The default folder is beside the database: made with the library away.
+    let beside = Config {
+        backup_directory: String::new(),
+        ..cfg.clone()
+    };
+    let run = run_to_folder(&db, &paths, &beside).await.unwrap();
+    assert!(run.dir.join(&run.file_name).is_file());
+    assert!(!share.exists());
+
+    // The share is back: the folder is made and the backup lands in it.
+    fs::create_dir_all(&media_root).unwrap();
+    let run = run_to_folder(&db, &paths, &cfg).await.unwrap();
+    assert!(backup_dir.join(&run.file_name).is_file());
+    cleanup(&paths);
+}
+
+/// The media root can be reached by another name than the backup folder's.
+#[cfg(unix)]
+#[test]
+fn a_backup_folder_reaching_the_media_root_through_a_link_is_inside_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The mount point is there and empty.
+    let mount = tmp.path().join("nas");
+    fs::create_dir(&mount).unwrap();
+    let link = tmp.path().join("media");
+    std::os::unix::fs::symlink(&mount, &link).unwrap();
+    for (dir, root) in [
+        (link.join("anime/backups"), mount.join("anime")),
+        (mount.join("anime/backups"), link.join("anime")),
+    ] {
+        let err = make_backup_dir(&dir, root.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("neither is the media root"), "{err}");
+        assert!(!mount.join("anime").exists());
+    }
+    // A folder that only starts with the same letters is not inside it.
+    let sibling = mount.join("anime-backups");
+    make_backup_dir(&sibling, mount.join("anime").to_str().unwrap()).unwrap();
+    assert!(sibling.is_dir());
+    assert!(!mount.join("anime").exists());
 }
