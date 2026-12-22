@@ -11,6 +11,7 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 ## Split MAL entries
 
 - **A MAL list entry applies to every library row of its MAL id (#292)**: AniList splits some MAL entries in two, so `merge::existing_rows` / `update_existing_rows` (on both the anibridge-resolved and the Jikan path; anibridge maps a MAL id to one AniList id) update each such row and create nothing beside them, and `detect_removals` keeps a row whose MAL id is on a MAL list (`fetch_mal_ids`), since those rows carry the sync stamp but not the entry's AniList id.
+- **A MAL id is paired with an AniList id by the entry's own mappings record, never by its place in a show's record** (`anibridge::IdPairs`). An id the mappings contradict themselves on stays unpaired and goes the MAL-only way (`-mal_id`): the right show from MAL's data, rather than a guess at the AniList entry.
 
 ## Status to monitor mode
 

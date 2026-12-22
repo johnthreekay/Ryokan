@@ -688,6 +688,28 @@ async fn resolve_mal_anilist_ids_uses_anibridge_hit() {
 }
 
 #[tokio::test]
+async fn a_mal_list_resolves_to_its_own_series_with_the_real_mappings() {
+    let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+    let _guard = ANIBRIDGE_CACHE_GUARD.lock().await;
+    anibridge::seed_mappings_for_tests(include_str!(
+        "../../../../tests/fixtures/anibridge_records.json"
+    ))
+    .await;
+
+    // Saint Seiya, Nekomonogatari (Black), Space Dandy, Golden Kamuy's two
+    // seasons. The mappings contradict themselves on Space Dandy and on
+    // Golden Kamuy's first season, so those go on as MAL entries.
+    let list = [1254, 15689, 20057, 36028, 37989]
+        .map(|id| mal_entry(id, "watching"))
+        .to_vec();
+    let resolved = resolve_mal_anilist_ids(entries_from_mal(list)).await;
+    let ids: Vec<i64> = resolved.iter().map(|e| e.anilist_id).collect();
+    assert_eq!(ids, [1254, 15689, -20057, -36028, 102977]);
+
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
 async fn resolve_mal_anilist_ids_falls_back_to_negated_sentinel_on_miss() {
     let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
     // Empty cache: every MAL entry gets the `-mal_id` sentinel.
