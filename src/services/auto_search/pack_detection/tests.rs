@@ -155,6 +155,93 @@ fn detect_siblings_resolves_overlap_by_longest_subtitle() {
     assert_eq!(siblings[0].file_indices, vec![0, 1]);
 }
 
+/// "Attack on Titan: Lost Girls" is `S00E20`, `E22` and `E23` on TVDB: the
+/// number a pack gives its file is no episode of the three.
+#[test]
+fn a_number_among_the_shows_specials_is_no_episode_of_the_entry_named() {
+    let mut parent = detail_with_titles("Attack on Titan", "Shingeki no Kyojin");
+    parent.id = 16498;
+    parent.format = "TV".to_string();
+    parent.episodes = Some(25);
+    parent.relations = vec![RelatedEntry {
+        format: "OVA".to_string(),
+        ..related(
+            99634,
+            "Attack on Titan: Lost Girls",
+            "Shingeki no Kyojin: LOST GIRLS",
+            "SIDE_STORY",
+            Some(3),
+        )
+    }];
+    let files = [
+        "[Trix] Shingeki no Kyojin - AV1/OVAs/[Trix] Shingeki no Kyojin S00E20 - Lost Girls (Part 1) (BD 1080p AV1) [BD2FC806].mkv",
+        "[Trix] Shingeki no Kyojin - AV1/Season 1/[Trix] Shingeki no Kyojin S01E08 (08) (BD 1080p AV1) [C84F27F1].mkv",
+    ]
+    .map(String::from);
+
+    let siblings = detect_sibling_entries_in_pack(&files, &parent);
+
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].anilist_id, 99634);
+    assert_eq!(siblings[0].file_indices, Vec::<usize>::new());
+    assert_eq!(siblings[0].specials, [0]);
+}
+
+/// A season 0 number is the entry's own only when the files are its whole
+/// run. A TV entry has specials of its own, which the import files.
+#[test]
+fn a_season_zero_number_is_the_entrys_own_for_its_whole_run_alone() {
+    let mut parent = detail_with_titles("Show Title", "Show Title");
+    parent.id = 100;
+    parent.format = "TV".to_string();
+    parent.episodes = Some(12);
+    let special = |n: i32| format!("[Group] Show Title - S00E{n:02} - Lost Harbor.mkv");
+    let own = |n: i32| format!("[Group] Show Title - Lost Harbor - {n:02}.mkv");
+    for (format, episodes, files, expected, offset) in [
+        ("OVA", Some(2), vec![special(1), special(2)], (2, 0), 0),
+        ("MOVIE", Some(1), vec![special(1)], (1, 0), 0),
+        ("MOVIE", Some(1), vec![special(19)], (1, 0), 18),
+        ("OVA", Some(2), vec![special(13), special(14)], (2, 0), 12),
+        // A gap, or a run that is not the whole entry.
+        ("OVA", Some(2), vec![special(15), special(17)], (0, 2), 0),
+        ("MOVIE", Some(1), vec![special(8), special(9)], (0, 2), 0),
+        // One within the count can be any of the entry's episodes.
+        ("OVA", Some(3), vec![special(2), special(3)], (0, 2), 0),
+        ("OVA", None, vec![special(1)], (0, 1), 0),
+        ("OVA", Some(2), vec![own(1), own(2), special(7)], (2, 1), 0),
+        ("TV", Some(12), vec![own(1), special(5)], (2, 0), 0),
+    ] {
+        parent.relations = vec![RelatedEntry {
+            format: format.to_string(),
+            ..related(201, "Show Title: Lost Harbor", "", "SIDE_STORY", episodes)
+        }];
+        let siblings = detect_sibling_entries_in_pack(&files, &parent);
+        assert_eq!(siblings.len(), 1, "{format} {files:?}");
+        let found = (siblings[0].file_indices.len(), siblings[0].specials.len());
+        assert_eq!(found, expected, "{format} {episodes:?} {files:?}");
+        assert_eq!(siblings[0].episode_offset, offset, "{format} {files:?}");
+    }
+}
+
+/// Twelve more specials than the season has episodes are not the sequel's
+/// twelve episodes.
+#[test]
+fn specials_numbered_past_the_season_are_no_run_of_the_sequel() {
+    let mut parent = detail_with_titles("Show Title", "Show Title");
+    parent.id = 100;
+    parent.format = "TV".to_string();
+    parent.episodes = Some(12);
+    parent.relations = vec![related(201, "Show Title II", "", "SEQUEL", Some(12))];
+    let pack = |season: i32| -> Vec<String> {
+        let first = (1..=12).map(|n| format!("[Group] Show Title - S01E{n:02}.mkv"));
+        first
+            .chain((13..=24).map(|n| format!("[Group] Show Title - S{season:02}E{n:02}.mkv")))
+            .collect()
+    };
+    assert_eq!(detect_sibling_entries_in_pack(&pack(1), &parent).len(), 1);
+    assert!(detect_sibling_entries_in_pack(&pack(0), &parent).is_empty());
+}
+
 #[test]
 fn detect_siblings_skips_relations_without_own_subtitle() {
     // "Naruto Shippuden" has no trailing subtitle, so it can't narrow a

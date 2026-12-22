@@ -1401,8 +1401,19 @@ pub async fn titles_picked_by_ryokan(
     Ok(rows.into_iter().collect())
 }
 
+/// From now on the grab imports only the files its routes name: its other
+/// files are known to be no episode of the grab's own series.
+pub async fn import_only_routed_files(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET routed_files_only = 1 WHERE id = ?")
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Whether the grab imports only the files its routes name
-/// ([`hand_shared_grabs_to_siblings`] sets it). False on a failed read.
+/// ([`hand_shared_grabs_to_siblings`] and [`import_only_routed_files`] set
+/// it). False on a failed read.
 pub async fn imports_routed_files_only(db: &SqlitePool, grab_id: i64) -> bool {
     sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(routed_files_only, 0) FROM grabbed_torrents WHERE id = ?",

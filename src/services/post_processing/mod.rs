@@ -2525,7 +2525,7 @@ async fn import_torrent(
     //
     // Never for a pack that imports only what its routes name: the series
     // whose route is missing left the library, and this would add it back.
-    let routed_only = grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await;
+    let mut routed_only = grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await;
     if routes.is_empty()
         && (grab.is_batch
             || video_files
@@ -2583,6 +2583,7 @@ async fn import_torrent(
                 routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
                     .await
                     .unwrap_or_default();
+                routed_only = grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await;
             }
             Ok(None) => {
                 // The metadata sync has not cached this series yet.
@@ -2637,10 +2638,11 @@ async fn import_torrent(
     }
 
     // A pack one of whose series left the library
-    // (`hand_shared_grabs_to_siblings`, `route_only_packs_feeding`): the
-    // files no route names were the departed series'. Falling back to the
-    // grab's series would file them over its episodes, so they are left
-    // behind, which keeps the download in the client.
+    // (`hand_shared_grabs_to_siblings`, `route_only_packs_feeding`), whose
+    // files no route names were the departed series', or one with a show's
+    // specials beside an OVA's or film's files (auto-expand). Falling back
+    // to the grab's series would file them over its episodes, so they are
+    // left behind, which keeps the download in the client.
     if routed_only {
         video_files.retain(|(file_idx, _)| routes_by_file.contains_key(file_idx));
         if video_files.is_empty() {

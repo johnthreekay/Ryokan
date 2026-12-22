@@ -1440,3 +1440,145 @@ async fn a_half_episode_of_another_usenet_job_does_not_keep_this_one() {
         assert_eq!(client.deleted().is_empty(), is_kept, "{hash}");
     }
 }
+
+/// The names of every video below the series' library folder, sorted.
+fn names_in(fx: &ImportFixture, folder: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for place in ["Season 01", "Specials"] {
+        let dir = fx.media_root.path().join(folder).join(place);
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            names.push(format!("{place}/{}", entry.file_name().to_string_lossy()));
+        }
+    }
+    names.retain(|name| name.ends_with(".mkv"));
+    names.sort();
+    names
+}
+
+/// Trix's pack (nyaa 1809829) grabbed for the first season. `S00E20` is
+/// TVDB's number for the first part of "Attack on Titan: Lost Girls", an
+/// OVA of three episodes: it is the show's special and no episode 20 there.
+#[tokio::test]
+async fn a_shows_special_is_not_filed_as_an_episode_of_the_entry_it_names() {
+    const PACK: &str = "[Trix] Shingeki no Kyojin (Complete Series + OVAs) [Dual Audio] \
+                        (BD 1080p AV1 Opus) | Attack On Titan (AoT) S01-04 + OADs | \
+                        L'Attaque des Titans (SnK) VOSTFR (OAV) (Batch)";
+    const SHOW: (&str, &str) = ("Shingeki no Kyojin", "Attack on Titan");
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[Trix] Shingeki no Kyojin - AV1/OVAs/[Trix] Shingeki no Kyojin S00E20 - Lost Girls \
+         (Part 1) (BD 1080p AV1) [BD2FC806].mkv",
+        "[Trix] Shingeki no Kyojin - AV1/Season 1/[Trix] Shingeki no Kyojin S01E08 (08) \
+         (BD 1080p AV1) [C84F27F1].mkv",
+    ];
+    let fx = seed_import_fixture("aotpack", PACK, &[8], true, &files).await;
+    let mut lost_girls = relation(
+        99634,
+        "Shingeki no Kyojin: LOST GIRLS",
+        "Attack on Titan: Lost Girls",
+        "OVA",
+        "SIDE_STORY",
+    );
+    lost_girls.episodes = Some(3);
+    let relations = vec![lost_girls];
+    become_entry(&fx, fx.series_id, 16498, SHOW, "TV", 25, 2013, relations).await;
+    write_sources(&fx, &files);
+
+    import(&fx, "aotpack", &files).await;
+
+    let landed = names_in(&fx, SHOW.1);
+    assert_eq!(landed.len(), 2, "{landed:?}");
+    assert!(landed[0].starts_with("Season 01/Attack on Titan - S01E08"));
+    assert!(landed[1].starts_with("Specials/Attack on Titan - S00E20"));
+    let added = series::get_by_anilist_id(&fx.db, 99634).await.unwrap();
+    assert!(added.is_none(), "nothing in the pack is an episode of it");
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_eq!(mode.as_deref(), Some("hardlink"));
+}
+
+/// The same for a web series, whose files the import reads by number
+/// whatever their season: the special would be its episode 2, beside the
+/// real one. It stays in the download, and the episodes land.
+#[tokio::test]
+async fn a_web_series_special_named_as_another_entry_stays_in_the_download() {
+    const SHOW: (&str, &str) = ("Show Title", "Show Title");
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "Show Title - S00E02 - Lost Harbor (Part 1).mkv",
+        "Show Title - S01E01.mkv",
+        "Show Title - S01E02.mkv",
+        "Show Title - S01E03.mkv",
+    ];
+    let title = "[Group] Show Title (Season 1 + Specials) [BD 1080p]";
+    let fx = seed_import_fixture("onapack", title, &[1, 2, 3], true, &files).await;
+    let mut side_story = relation(
+        201,
+        "Show Title: Lost Harbor",
+        "Show Title: Lost Harbor",
+        "OVA",
+        "SIDE_STORY",
+    );
+    side_story.episodes = Some(3);
+    let relations = vec![side_story];
+    become_entry(&fx, fx.series_id, 100, SHOW, "ONA", 12, 2013, relations).await;
+    write_sources(&fx, &files);
+
+    let deleted = import(&fx, "onapack", &files).await;
+
+    let mut landed = videos_in(&fx, SHOW.1);
+    landed.sort();
+    assert_eq!(landed, files[1..]);
+    let added = series::get_by_anilist_id(&fx.db, 201).await.unwrap();
+    assert!(added.is_none());
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let mode = grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_eq!(mode.as_deref(), Some("partial"));
+    assert_eq!(deleted, Vec::<String>::new());
+}
+
+/// neoDESU's pack (AnimeTosho 619195) grabbed for the second season. The
+/// film is TVDB's `S00E31`, and the film's own entry has the one episode.
+#[tokio::test]
+async fn a_film_numbered_as_a_special_goes_to_its_own_entry() {
+    const PACK: &str = "[neoDESU] Miss Kobayashi's Dragon Maid [Season 2 + Movie] \
+                        [BD 1080p HEVC AV1 OPUS AAC] [Dual Audio] Kobayashi-san Chi no Maid Dragon";
+    const SHOW: (&str, &str) = (
+        "Kobayashi-san Chi no Maidragon S",
+        "Miss Kobayashi's Dragon Maid S",
+    );
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // `S00E08` too: past the season's count or within it, the same film.
+    for (hash, number) in [("dragonfilm", 31), ("dragonfilmlow", 8)] {
+        let files = [
+            format!(
+                "Specials/Miss Kobayashi's Dragon Maid - S00E{number:02} \
+                 [A Lonely Dragon Wants to be Loved].mkv"
+            ),
+            "Season 2/Miss Kobayashi's Dragon Maid - S02E01.mkv".to_string(),
+        ];
+        let files = names(&files);
+        let fx = seed_import_fixture(hash, PACK, &[1], true, &files).await;
+        let film = relation(
+            181839,
+            "Kobayashi-san Chi no Maidragon: Samishigariya no Ryuu",
+            "Miss Kobayashi's Dragon Maid: A lonely dragon wants to be loved",
+            "MOVIE",
+            "SEQUEL",
+        );
+        become_entry(&fx, fx.series_id, 107717, SHOW, "TV", 12, 2021, vec![film]).await;
+        write_sources(&fx, &files);
+
+        import(&fx, hash, &files).await;
+
+        let film = series::get_by_anilist_id(&fx.db, 181839)
+            .await
+            .unwrap()
+            .expect("the film is added");
+        let landed = names_in(&fx, &film.folder_name);
+        assert_eq!(landed.len(), 1, "{hash}: {landed:?}");
+        assert!(landed[0].contains("S01E01"), "{hash}: {landed:?}");
+        assert_eq!(names_in(&fx, SHOW.1).len(), 1, "{hash}");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+    }
+}

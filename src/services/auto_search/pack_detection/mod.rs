@@ -31,8 +31,13 @@ pub struct SiblingMatch {
     /// logged at grab time.
     pub matched_subtitle: String,
     /// Indices into the torrent's file list. Each index appears in one
-    /// sibling only.
+    /// sibling only. Empty when the pack names the sibling on `specials`
+    /// alone: none of its episodes is known to be here.
     pub file_indices: Vec<usize>,
+    /// Files that name the sibling and are numbered among the show's
+    /// specials (`S00E20 - Lost Girls (Part 1)`): not in `file_indices`,
+    /// since which of its episodes they are is not known.
+    pub specials: Vec<usize>,
     /// How many episodes to subtract from each file's parsed number to
     /// get this sibling's own episode.
     ///
@@ -65,6 +70,7 @@ impl SiblingMatch {
             season_year: rel.season_year,
             matched_subtitle: String::new(),
             file_indices: Vec::new(),
+            specials: Vec::new(),
             episode_offset: 0,
             by_number: false,
         }
@@ -416,7 +422,7 @@ fn detect_siblings(
     // Siblings whose files are known to count the sibling's own episodes.
     let mut own_numbers: std::collections::HashSet<i64> = std::collections::HashSet::new();
     for (cand_idx, (rel_idx, subtitle, _)) in candidates.into_iter().enumerate() {
-        let file_indices = std::mem::take(&mut per_candidate[cand_idx]);
+        let mut file_indices = std::mem::take(&mut per_candidate[cand_idx]);
         if file_indices.is_empty() {
             continue;
         }
@@ -448,6 +454,7 @@ fn detect_siblings(
             }
             own_numbers.insert(rel.id);
         }
+        let (specials, episode_offset) = split_off_specials(&mut file_indices, filenames, rel);
         out.push(SiblingMatch {
             anilist_id: rel.id,
             mal_id: rel.id_mal,
@@ -461,8 +468,9 @@ fn detect_siblings(
             season_year: rel.season_year,
             matched_subtitle: subtitle,
             file_indices,
-            // Set by the offset pass below.
-            episode_offset: 0,
+            specials,
+            // Set by the offset pass below when there is none yet.
+            episode_offset,
             by_number: false,
         });
     }
@@ -496,6 +504,45 @@ fn detect_siblings(
     }
 
     out
+}
+
+/// Takes the files tagged season 0 out of a sibling's `files`, and says how
+/// far the ones it leaves count past the sibling's own episodes. The tag
+/// counts the show's specials as TVDB lists them, which has the three
+/// episodes of "Attack on Titan: Lost Girls" at `S00E20`, `E22` and `E23`,
+/// so which episode one is can't be told from its number. Only of a whole
+/// run can it: as many as the sibling has episodes, one after another. A
+/// film's `S00E31` is its one episode.
+///
+/// A TV sibling keeps them: the import files them as its specials.
+fn split_off_specials(
+    files: &mut Vec<usize>,
+    filenames: &[String],
+    sibling: &RelatedEntry,
+) -> (Vec<usize>, i32) {
+    if media::is_tv_format(&sibling.format) {
+        return (Vec::new(), 0);
+    }
+    let season_zero =
+        |idx: usize| media::parse_file_path(&filenames[idx]).filter(|s| s.season == Some(0));
+    let numbers: std::collections::BTreeSet<i32> = files
+        .iter()
+        .filter_map(|&idx| season_zero(idx))
+        .flat_map(|span| span.episodes())
+        .collect();
+    // Beside files with numbers of its own, one offset can't serve both.
+    let all_specials = files.iter().all(|&idx| season_zero(idx).is_some());
+    if let Some((first, count)) = numbers.first().copied().zip(sibling.episodes)
+        && (first == 1 || first > 1 && all_specials)
+        && numbers.into_iter().eq(first..first.saturating_add(count))
+    {
+        return (Vec::new(), first - 1);
+    }
+    let (specials, own) = std::mem::take(files)
+        .into_iter()
+        .partition(|&idx| season_zero(idx).is_some());
+    *files = own;
+    (specials, 0)
 }
 
 /// The file's own name, its folders left out.
@@ -774,10 +821,14 @@ fn detect_sibling_via_episode_range(
             continue;
         }
         media_count += 1;
-        let Some((_, ep)) = media::parse_episode_number(&name.to_ascii_lowercase()) else {
+        let Some((season, ep)) = media::parse_episode_number(&name.to_ascii_lowercase()) else {
             continue;
         };
         parsed_count += 1;
+        // `S00E26` is the show's 26th special and no 26th episode.
+        if season == Some(0) {
+            continue;
+        }
         if ep > parent_cap {
             overflow.push((idx, ep));
         }
@@ -1094,6 +1145,7 @@ fn detect_sibling_via_episode_range(
             season_year: rel.season_year,
             matched_subtitle: "episode-range fallback (filename subtitle match)".to_string(),
             file_indices,
+            specials: Vec::new(),
             episode_offset: 0, // set by the caller's offset pass
             by_number: false,
         });
@@ -1224,6 +1276,7 @@ fn detect_sibling_via_episode_range(
             // an episode too low.
             episode_offset: base,
             by_number: true,
+            specials: Vec::new(),
         });
         base += winner.sib_cap;
     }

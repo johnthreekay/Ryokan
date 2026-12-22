@@ -279,6 +279,7 @@ async fn sibling_named(
                 season_year: row.season_year,
                 matched_subtitle: String::new(),
                 file_indices: Vec::new(),
+                specials: Vec::new(),
                 episode_offset: 0,
                 by_number: false,
             }
@@ -333,6 +334,7 @@ fn prefer_names(
                 let agreed = known.episode_offset == sibling.episode_offset;
                 sibling.file_indices.extend(others(known, agreed));
                 sibling.file_indices.sort_unstable();
+                sibling.specials = std::mem::take(&mut known.specials);
                 *known = sibling;
             }
             (Some(sibling), None) => siblings.push(sibling),
@@ -347,7 +349,7 @@ fn prefer_names(
             (None, None) => {}
         }
     }
-    siblings.retain(|s| !s.file_indices.is_empty());
+    siblings.retain(|s| !s.file_indices.is_empty() || !s.specials.is_empty());
 }
 
 fn sibling_anchors(sibling: &auto_search::SiblingMatch) -> SeriesAnchors {
@@ -803,8 +805,16 @@ async fn expand(
     let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut claimed_by_films: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut routes: Vec<grabbed_torrents::GrabSeriesRoute> = Vec::new();
+    // Files that name a sibling under a number of the show's specials.
+    let mut show_specials: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
     for sibling in siblings {
+        show_specials.extend(&sibling.specials);
+        // Named by specials alone, it gets nothing from the pack, so it is
+        // not added either.
+        if sibling.file_indices.is_empty() {
+            continue;
+        }
         let primary_title = if !sibling.title_english.is_empty() {
             sibling.title_english.clone()
         } else {
@@ -889,6 +899,8 @@ async fn expand(
         for &file_idx in &sibling.file_indices {
             if let Some(name) = filenames.get(file_idx)
                 && let Some(span) = media::parse_file_path_for(name, &sibling_anchors)
+                // A TV sibling's special has no slot, as the parent's below.
+                && (!span.special || sibling_anchors.specials_are_episodes())
             {
                 // Every episode a multi-episode file holds.
                 for raw in span.episodes() {
@@ -966,6 +978,15 @@ async fn expand(
         .await;
     }
 
+    // A TV show's special is filed in its `Specials` folder under the number
+    // it has. For any other parent the import would read `S00E20` as its own
+    // episode 20, so the file is left in the download.
+    let left_specials = if parent_anchors.specials_are_episodes() {
+        show_specials
+    } else {
+        std::collections::HashSet::new()
+    };
+
     // Every other media file no sibling claimed goes to the parent.
     let parent_file_indices: Vec<usize> = (0..filenames.len())
         .filter(|i| {
@@ -975,6 +996,7 @@ async fn expand(
                 .unwrap_or(false)
                 && !claimed.contains(i)
                 && !named_elsewhere(*i)
+                && !left_specials.contains(i)
         })
         .collect();
 
@@ -995,7 +1017,7 @@ async fn expand(
     // parent's. An episode only another entry's file has is not on it.
     let numbers_of = |named: bool| -> std::collections::HashSet<i32> {
         (0..filenames.len())
-            .filter(|i| named_elsewhere(*i) == named)
+            .filter(|i| named_elsewhere(*i) == named && !left_specials.contains(i))
             .filter_map(|i| media::parse_file_path_for(&filenames[i], &parent_anchors))
             .flat_map(|span| {
                 crate::services::grab_commit::file_slot_episodes(span, parent_numbering)
@@ -1108,7 +1130,9 @@ async fn expand(
         .await;
     }
 
-    if (!routes.is_empty() || pinned_offset.is_some()) && !parent_file_indices.is_empty() {
+    if (!routes.is_empty() || pinned_offset.is_some() || !left_specials.is_empty())
+        && !parent_file_indices.is_empty()
+    {
         if !routes.is_empty() {
             logger::warn(
                 db,
@@ -1151,9 +1175,11 @@ async fn expand(
         });
     }
 
+    let mut routed = true;
     if !routes.is_empty()
         && let Err(e) = grabbed_torrents::record_grab_series_routes(db, &routes).await
     {
+        routed = false;
         logger::warn(
             db,
             LogCategory::Library,
@@ -1162,6 +1188,37 @@ async fn expand(
                 torrent_title
             ),
             &e.to_string(),
+        )
+        .await;
+    }
+
+    // With no routes written the mark would import nothing at all. The import
+    // runs this again when it finds none.
+    if routed && !left_specials.is_empty() {
+        // The import gives a file without a route to the grab's series.
+        if let Err(e) = grabbed_torrents::import_only_routed_files(db, grab_id).await {
+            logger::warn(
+                db,
+                LogCategory::Library,
+                &format!(
+                    "Auto-expand: failed to leave {} special(s) of '{}' out of the import",
+                    left_specials.len(),
+                    torrent_title,
+                ),
+                &e.to_string(),
+            )
+            .await;
+        }
+        logger::info(
+            db,
+            LogCategory::Library,
+            &format!(
+                "Auto-expand: leaving {} special(s) of '{}' in the download, numbered as the show's and not as '{}'",
+                left_specials.len(),
+                torrent_title,
+                parent_title,
+            ),
+            &format!("grab_id={}, file_indices={:?}", grab_id, left_specials),
         )
         .await;
     }
@@ -2004,6 +2061,60 @@ mod tests {
                 .map(|r| (r.series_id, r.file_indices.clone()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// A TV sibling's own special goes to its `Specials` folder: its number
+    /// marks no episode of the sibling as downloading, nor as covered.
+    #[tokio::test]
+    async fn a_siblings_special_covers_no_episode_of_it() {
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        let db = crate::test_support::in_memory_pool().await;
+        let parent = crate::test_support::seed_series(&db, 100, "Show Title").await;
+        let sibling = crate::test_support::seed_series(&db, 201, "Show Title: Lost Harbor").await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12")
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut detail = empty_anime_detail(100, "Show Title", Some(12));
+        detail.relations = vec![related_entry(201, "Show Title: Lost Harbor", Some(12))];
+        let title = "[Group] Show Title + Lost Harbor [BD 1080p]";
+        let grab_id = grabbed_torrents::record_grab(&db, "tvspecial", title, parent, &[1], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files = [
+            "[Group] Show Title - 01.mkv",
+            "[Group] Show Title - Lost Harbor - 01.mkv",
+            "[Group] Show Title - S00E05 - Lost Harbor.mkv",
+        ]
+        .map(String::from);
+
+        expand_from_files(
+            &db,
+            &files,
+            &detail,
+            parent,
+            &[1],
+            grab_id,
+            title,
+            &unknown_ctx(),
+        )
+        .await;
+
+        let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+            .await
+            .unwrap();
+        let route = routes.iter().find(|r| r.series_id == sibling).unwrap();
+        assert_eq!(route.file_indices, [1, 2]);
+        assert_eq!(route.episode_numbers, [1]);
+        let grabbed: Vec<i32> = sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags WHERE series_id = ?",
+        )
+        .bind(sibling)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(grabbed, [1]);
     }
 
     /// A parent file past `parent_episode_numbers` (the BD's E13 of
