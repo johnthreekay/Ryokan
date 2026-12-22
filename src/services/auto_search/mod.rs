@@ -6106,6 +6106,41 @@ mod one_episode_entry_tests {
         ));
     }
 
+    /// A batch search for an OVA of several episodes. A pack of the show's
+    /// season is the show's, whatever extras it lists.
+    #[test]
+    fn a_batch_search_for_an_ova_takes_no_season_of_the_show() {
+        let mut punch = detail(
+            (21416, "One Punch Man OVA", "OVA", 6, 2016),
+            vec![related("PARENT", (21087, "One Punch Man", "TV", 12, 2015))],
+        );
+        punch.title_english = "One-Punch Man OVA".to_string();
+        let mut show = related(
+            "PREQUEL",
+            (149939, "Ranma 1/2: Nettou-hen", "TV", 143, 1989),
+        );
+        show.title_english = "Ranma ½ (1989)".to_string();
+        let mut ranma = detail((1007, "Ranma 1/2 (OVA)", "OVA", 6, 1993), vec![show]);
+        ranma.title_english = "Ranma ½ (OVA)".to_string();
+        for (ova, title, taken) in [
+            (
+                &punch,
+                "[0x539] One Punch Man S01 (Season 1 + OVAs + OAD)",
+                false,
+            ),
+            (&punch, "[Group] One Punch Man OVA 01-06 [BD 1080p]", true),
+            (
+                &ranma,
+                "[BBT-RMX] Ranma ½ Season 1 (BD 1080p x264 Hi10P FLAC) | Ranma 1/2",
+                false,
+            ),
+            (&ranma, "[Group] Ranma ½ OVA 01-06 [DVD 480p]", true),
+        ] {
+            let search = Search::of(ova, &SearchTarget::Single, &[]);
+            assert_eq!(search.takes(title), taken, "{title}");
+        }
+    }
+
     /// A series' disc release names no episode, like a film's one
     /// release, and the `Single` target asks for no episode: the
     /// 25-episode series' BD was grabbed for the 2013 film of the same

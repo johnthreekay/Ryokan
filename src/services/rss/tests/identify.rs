@@ -863,6 +863,91 @@ fn a_pack_of_seasons_is_not_for_an_ova_beside_them() {
     }
 }
 
+/// One season with its OVAs is the show's as well: the pack was taken as the
+/// OVA's, claiming the season's twelve episodes. What the OVA's name says more
+/// than the show's tells the two apart, and the OVA's own pack is still its.
+#[test]
+fn a_pack_of_one_season_is_not_for_an_ova_beside_it() {
+    let hellsing = [
+        Entry {
+            id: 270,
+            romaji: "Hellsing",
+            english: "Hellsing",
+            format: "TV",
+            episodes: 13,
+            year: 2001,
+            tvdb: &[1],
+            after: None,
+        },
+        Entry {
+            id: 777,
+            romaji: "Hellsing Ultimate",
+            english: "Hellsing Ultimate",
+            format: "OVA",
+            episodes: 10,
+            year: 2006,
+            tvdb: &[],
+            after: Some(270),
+        },
+    ];
+    let second = [
+        Entry {
+            id: 97668,
+            romaji: "One Punch Man 2",
+            english: "One-Punch Man Season 2",
+            format: "TV",
+            episodes: 12,
+            year: 2019,
+            tvdb: &[2],
+            after: None,
+        },
+        Entry {
+            id: 108945,
+            romaji: "One Punch Man 2 OVA",
+            english: "One-Punch Man Season 2 OVA",
+            format: "OVA",
+            episodes: 6,
+            year: 2019,
+            tvdb: &[0],
+            after: Some(97668),
+        },
+    ];
+    // No show is related: nothing is cached for it yet.
+    let unrelated = [Entry {
+        id: 21416,
+        romaji: "One Punch Man OVA",
+        english: "One-Punch Man OVA",
+        format: "OVA",
+        episodes: 6,
+        year: 2016,
+        tvdb: &[],
+        after: None,
+    }];
+    let season_1 = "[0x539] One Punch Man S01 (Season 1 + OVAs + OAD)";
+    let season_2 = "[Group] One Punch Man S02 (Season 2 + OVAs) [BD 1080p]";
+    let ovas = "[Group] One Punch Man OVA 01-06 [BD 1080p]";
+    let ultimate = "[Group] Hellsing Ultimate S01 [BD 1080p]";
+    for (entries, library, title, wanted) in [
+        (&ONE_PUNCH_MAN[..], &[21416][..], season_1, None),
+        (&ONE_PUNCH_MAN, &[21416, 21087], season_1, Some(21087)),
+        (&ONE_PUNCH_MAN, &[21087, 21416], season_1, Some(21087)),
+        (&ONE_PUNCH_MAN, &[21416], ovas, Some(21416)),
+        (&ONE_PUNCH_MAN, &[21087, 21416], ovas, Some(21416)),
+        (&unrelated, &[21416], season_1, None),
+        (&unrelated, &[21416], ovas, Some(21416)),
+        (&second, &[108945], season_2, None),
+        (&second, &[108945, 97668], season_2, Some(97668)),
+        (&hellsing, &[777], ultimate, Some(777)),
+        (&hellsing, &[270, 777], ultimate, Some(777)),
+    ] {
+        assert_eq!(
+            taken_by(entries, library, title),
+            wanted,
+            "{title} {library:?}"
+        );
+    }
+}
+
 /// `The Final Season` is the fourth by TVDB alone. A pack from the first
 /// season on goes to the first: for the fourth the import finds two files
 /// for one episode and fails.

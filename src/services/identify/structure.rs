@@ -21,6 +21,8 @@ pub(super) struct Claims {
     pub multi_season: bool,
     /// Every season the title names, season 0 aside.
     pub seasons: Vec<i32>,
+    /// The title is a pack's (`ParsedTitle::is_batch`).
+    pub pack: bool,
     pub part: Option<i32>,
     /// The part is not in the main name but in brackets beside it.
     pub part_beside: bool,
@@ -75,6 +77,7 @@ impl Claims {
             season,
             multi_season: positive.len() > 1,
             seasons: positive,
+            pack: parsed.is_batch(),
             part,
             part_beside: main_part.is_none(),
             final_season: parsed.final_season,

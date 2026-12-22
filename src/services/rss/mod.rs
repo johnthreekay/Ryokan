@@ -552,7 +552,7 @@ impl SeriesMeta {
                 }
                 continue;
             }
-            if let Some(whole) = auto_search::sequel_base(&cut.name)
+            if let Some(whole) = auto_search::sequel_base(&cut.name, can_be_a_season)
                 && !whole.side_entry
                 && named_season == i32::try_from(whole.position).ok()
             {
@@ -1026,6 +1026,31 @@ impl SeriesMeta {
         let by_the_shows_name =
             || in_full().next().is_none() && self.own_titles.iter().any(|t| t.is_in(parsed));
         another_season && (episodes.is_empty() || by_the_shows_name())
+    }
+
+    /// Whether the title is a pack of a season that this OVA or special of
+    /// several episodes only comes beside: `Shiki (S01 + OVA)` for "Shiki
+    /// Specials". Asked of a release that names no episode and holds none
+    /// of the row's titles whole. `identify` tells the two apart by the
+    /// show, and here none need be related.
+    fn comes_beside_the_season(&self, title: &release_title::ParsedTitle) -> bool {
+        let (format, episodes) = (&self.series.format, self.series.episodes);
+        if auto_search::can_be_a_season(format, episodes)
+            || media::EntryShape::of(format, episodes).is_single()
+            || !title.is_batch()
+            || title.special
+            || title.seasons.hint_only
+        {
+            return false;
+        }
+        let counted = self
+            .franchise
+            .as_ref()
+            .map(|f| f.target().seasons_in_a_pack())
+            .unwrap_or_default();
+        let mut seasons = title.seasons.numbers.iter().filter(|s| **s > 0).peekable();
+        seasons.peek().is_some()
+            && seasons.all(|s| !self.own_seasons.contains(s) && !counted.contains(s))
     }
 
     /// What keeps a release from being this one-episode entry's one
@@ -3999,6 +4024,9 @@ fn match_against(
         .own_names
         .iter()
         .any(|name| holds_whole_words(&parsed.normalized_title, name));
+    if !own_name && reading.episodes.is_empty() && meta.comes_beside_the_season(&parsed.title) {
+        return None;
+    }
     let (resolved_eps, resolution_mode) = resolve_episode_numbers(
         parsed,
         &reading.episodes,

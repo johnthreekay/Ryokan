@@ -1260,16 +1260,25 @@ fn a_first_season_tag_does_not_choose_between_a_series_and_its_remake() {
         let comes_in_volumes = older.format == "TV";
         let remake = graph(&[older, newer], &[]);
         // With TVDB's two shows, and with no TVDB data.
-        for g in [
-            placed(remake.clone(), &[(1, 100, 1, 0), (2, 200, 1, 0)]),
-            remake,
+        for (is_placed, g) in [
+            (
+                true,
+                placed(remake.clone(), &[(1, 100, 1, 0), (2, 200, 1, 0)]),
+            ),
+            (false, remake),
         ] {
             for title in [
                 "[Group] Show Title S01 [BD 1080p]",
                 "Show.Title.S01.1080p.BluRay.x265-GROUP",
                 "[Group] Show Title Season 1 [BD 1080p]",
             ] {
-                assert_ambiguous(verdict(&g, 1, title), 2);
+                // An OVA with a TV series beside it has no season 1 but one
+                // TVDB gives it.
+                if comes_in_volumes || is_placed {
+                    assert_ambiguous(verdict(&g, 1, title), 2);
+                } else {
+                    assert_rival(verdict(&g, 1, title), 2, Tier::Structure);
+                }
                 let remakes = verdict(&g, 2, title);
                 assert!(!remakes.is_veto(), "{title}: {remakes:?}");
             }
@@ -1396,7 +1405,12 @@ fn extras_listed_beside_the_season_leave_the_pack_the_series() {
         ("[Group] Show Title + SP S01 [BD 1080p]", 4),
     ] {
         assert_eq!(verdict(&g, 1, title), Verdict::Target, "{title}");
-        assert_rival(verdict(&g, extra, title), 1, Tier::NamesFully);
+        // A film has no seasons, so the name alone says it.
+        let tier = match extra {
+            3 => Tier::NamesFully,
+            _ => Tier::Structure,
+        };
+        assert_rival(verdict(&g, extra, title), 1, tier);
     }
     // An entry AniList titles by the plural.
     let ovas = graph(
@@ -1411,12 +1425,13 @@ fn extras_listed_beside_the_season_leave_the_pack_the_series() {
         "[Group] Show Title S01 + OVAs (2015) [BD 1080p]",
     ] {
         assert_eq!(verdict(&ovas, 1, title), Verdict::Target, "{title}");
-        assert_rival(verdict(&ovas, 2, title), 1, Tier::NamesFully);
+        assert_rival(verdict(&ovas, 2, title), 1, Tier::Structure);
     }
     let own = "[Group] Show Title OVAs S01 [BD 1080p]";
     assert!(verdict(&ovas, 1, own).is_veto());
     assert_eq!(verdict(&ovas, 2, own), Verdict::Target);
-    // Without a plus the title may be the OVA's own.
+    // Without a plus the title may be the OVA's own. The OVA alone does not
+    // say so.
     for title in [
         "[Group] Show Title S01 OVA [BD 1080p]",
         "[Group] Show Title S01 & OVA [BD 1080p]",
@@ -1424,7 +1439,7 @@ fn extras_listed_beside_the_season_leave_the_pack_the_series() {
         "[Group] Show Title, OVA S01 [BD 1080p]",
     ] {
         assert!(!verdict(&g, 1, title).is_veto(), "{title}");
-        assert_ambiguous(verdict(&g, 2, title), 1);
+        assert_ne!(verdict(&g, 2, title), Verdict::Target, "{title}");
     }
     // And these are.
     for own in [

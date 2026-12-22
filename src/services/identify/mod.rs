@@ -368,6 +368,14 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         }
     };
     settle_part(&mut t);
+    if let Some(show) = show_of_the_season(franchise, view, &names, &t) {
+        return Verdict::Rival(Rival {
+            entry: Some(show.id),
+            title: show.title.clone(),
+            tier: Tier::Structure,
+            reason: format!("the title is a season of {}", show.title),
+        });
+    }
     // A number that is another entry's in the numbering the two share fits
     // no other way of counting.
     let holders = shared::holders(franchise, view, &all);
@@ -1994,6 +2002,62 @@ fn veto(
         ));
     }
     None
+}
+
+/// The show whose season the title is, when the target is an OVA or special
+/// of several episodes beside it: `One Punch Man S01 (Season 1 + OVAs +
+/// OAD)` is the show's, whatever extras it lists, and the import files its
+/// episodes as the OVA's. The title has to say the show's name in full, and
+/// nothing more of the target's: `Hellsing Ultimate S01` is the OVA of that
+/// name. `None` for an entry TVDB counts as that season itself, and for a
+/// film or one-episode entry, which `rss::WholeEntry` judges.
+fn show_of_the_season<'f>(
+    franchise: &'f Franchise,
+    view: &TitleView,
+    names: &[&ExactName],
+    t: &Evidence,
+) -> Option<&'f EntryCard> {
+    let target = franchise.target();
+    let claims = &view.claims;
+    if target.is_series()
+        || target.is_single_entry()
+        || claims.special
+        || claims.movie
+        || !(claims.season.is_some() || claims.multi_season)
+        // Neither a pack nor an episode is a title the parser made nothing
+        // of (`(season 2) episode 22 OAD v2`).
+        || !(claims.pack || claims.episodes.is_some())
+        || target
+            .seasons_in_a_pack()
+            .iter()
+            .any(|season| claims.seasons.contains(season))
+    {
+        return None;
+    }
+    // `Show OVA S01` is "Show (OVA)" by its whole name. `Show S01` is not
+    // "Show" beside "Show (TV)".
+    let is_its_own = |show: &EntryCard| {
+        names.iter().any(|n| {
+            n.is_a_title_of(target)
+                && !n.is_a_title_of(show)
+                && n.words.iter().any(|word| names::is_extra(word))
+        })
+    };
+    franchise
+        .entries()
+        .iter()
+        .filter(|e| e.is_series() && !is_its_own(e))
+        .filter(|e| !TitleView::names_past(names, target, e))
+        .filter(|e| {
+            let show = Evidence::against(e, target, view);
+            !show.said.is_empty()
+                && show.unsaid_marked == Some(0)
+                && show.said.is_superset(&t.said)
+                && !show.fits.incompatible()
+                // `Tokyo Babylon (1992) S01` beside "Tokyo BABYLON 2021".
+                && !(t.fits.year == Some(Fit::Yes) && show.fits.year != Some(Fit::Yes))
+        })
+        .min_by_key(|e| !e.on_chain)
 }
 
 #[cfg(test)]
