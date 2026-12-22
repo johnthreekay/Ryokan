@@ -620,6 +620,25 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         return rival(r.entry, Tier::NamesFully, reason);
     }
 
+    // Or the rival's name short of its last subtitle: `One Piece - Episode
+    // of Sabo - 01` is the special AniList calls `ONE PIECE: Episode of Sabo
+    // - 3-Kyoudai no Kizuna ...`, and was grabbed as the series' episode 1.
+    // An entry of that exact name comes first, above.
+    if let Some(r) = rivals
+        .iter()
+        .chain(unfit.iter().filter(|r| r.fits.misnumbered_only()))
+        .filter(|r| {
+            r.said.len() > t.said.len()
+                && r.said.is_superset(&t.said)
+                && !(later_season && r.fits.season == Some(Fit::No))
+                && TitleView::shortens_past(&names, r.entry, target)
+        })
+        .min_by_key(|r| closeness(r))
+    {
+        let reason = format!("the title is {}'s name, shortened", r.entry.title);
+        return rival(r.entry, Tier::NamesFully, reason);
+    }
+
     // A name that says two or more words only another entry's names
     // hold names that entry too, whatever it says of the target's:
     // `Re:Zero kara Hajimeru Isekai Seikatsu S4 - Break Time` is a pack
@@ -1649,6 +1668,45 @@ impl ExactName {
     fn is_a_title_of(&self, entry: &EntryCard) -> bool {
         entry.exact_names.contains(&self.name) && (!self.past_volume || entry.is_series())
     }
+
+    /// The name is none of `other`'s titles and is one of them with whole
+    /// words after it that say which entry it is.
+    ///
+    /// Format words and `series` alone don't say it: `Show + OVA` is the
+    /// series and its OVA, not the entry titled `Show OVA`. Nor do they
+    /// after the longest of `other`'s titles that fits, whatever stands
+    /// after a shorter one: `Queen's Blade: Rurou no Senshi + Specials`
+    /// runs on from `Queen's Blade` too.
+    fn runs_on_from(&self, other: &EntryCard) -> bool {
+        let Self { name, words, .. } = self;
+        !other.exact_names.contains(name)
+            && other
+                .exact_names
+                .iter()
+                .filter_map(|shorter| {
+                    let mut taken = 0;
+                    let rest = words
+                        .iter()
+                        .skip_while(|w| {
+                            let before = taken;
+                            taken += w.len();
+                            before < shorter.len()
+                        })
+                        .collect::<Vec<_>>();
+                    // `shorter` ends on a word of the name, with words
+                    // after it.
+                    (name.starts_with(shorter.as_str())
+                        && !rest.is_empty()
+                        && rest.iter().map(|w| w.len()).sum::<usize>()
+                            == name.len() - shorter.len())
+                    .then_some(rest)
+                })
+                .min_by_key(Vec::len)
+                .is_some_and(|rest| {
+                    rest.iter()
+                        .any(|w| !names::is_extra(w) && w.as_str() != "series")
+                })
+    }
 }
 
 impl TitleView {
@@ -1836,43 +1894,19 @@ impl TitleView {
     /// season. It names `entry` and not `other`, whatever `NameForm`
     /// keeps of the difference (it drops a lone letter, and generic words
     /// like the `Ni` of `Baka to Test to Shoukanjuu Ni!`).
-    ///
-    /// Format words and `series` alone don't say it: `Show + OVA` is the
-    /// series and its OVA, not the entry titled `Show OVA`. Nor do they
-    /// after the longest of `other`'s titles that fits, whatever stands
-    /// after a shorter one: `Queen's Blade: Rurou no Senshi + Specials`
-    /// runs on from `Queen's Blade` too.
     fn names_past(names: &[&ExactName], entry: &EntryCard, other: &EntryCard) -> bool {
+        names
+            .iter()
+            .any(|exact| exact.is_a_title_of(entry) && exact.runs_on_from(other))
+    }
+
+    /// [`TitleView::names_past`] for a title that leaves out the last
+    /// subtitle of `entry`'s name, when `other`'s has no such part.
+    fn shortens_past(names: &[&ExactName], entry: &EntryCard, other: &EntryCard) -> bool {
         names.iter().any(|exact| {
-            let ExactName { name, words, .. } = exact;
-            exact.is_a_title_of(entry)
-                && !other.exact_names.contains(name)
-                && other
-                    .exact_names
-                    .iter()
-                    .filter_map(|shorter| {
-                        let mut taken = 0;
-                        let rest = words
-                            .iter()
-                            .skip_while(|w| {
-                                let before = taken;
-                                taken += w.len();
-                                before < shorter.len()
-                            })
-                            .collect::<Vec<_>>();
-                        // `shorter` ends on a word of the name, with words
-                        // after it.
-                        (name.starts_with(shorter.as_str())
-                            && !rest.is_empty()
-                            && rest.iter().map(|w| w.len()).sum::<usize>()
-                                == name.len() - shorter.len())
-                        .then_some(rest)
-                    })
-                    .min_by_key(Vec::len)
-                    .is_some_and(|rest| {
-                        rest.iter()
-                            .any(|w| !names::is_extra(w) && w.as_str() != "series")
-                    })
+            entry.short_names.contains(&exact.name)
+                && !other.short_names.contains(&exact.name)
+                && exact.runs_on_from(other)
         })
     }
 

@@ -1840,6 +1840,72 @@ fn a_name_that_runs_on_into_a_side_shows_words_names_the_side_show() {
 }
 
 #[test]
+fn a_special_named_without_its_last_subtitle_is_not_the_series_episode() {
+    // nyaa.si 726102 and 749022: the special's name up to its subtitle.
+    let node = |id, romaji: &str, english: &str, format: &str, episodes, year| GraphNode {
+        id,
+        title_romaji: romaji.to_string(),
+        title_english: english.to_string(),
+        format: format.to_string(),
+        episodes,
+        season_year: Some(year),
+        ..GraphNode::default()
+    };
+    let edge = |to, relation: &str| GraphEdge {
+        from: 21,
+        to,
+        relation: relation.to_string(),
+    };
+    let g = FranchiseGraph {
+        nodes: vec![
+            node(21, "ONE PIECE", "ONE PIECE", "TV", None, 1999),
+            node(
+                21230,
+                "ONE PIECE: Episode of Sabo - 3-Kyoudai no Kizuna Kiseki no Saikai to Uketsugareru Ishi",
+                "One Piece - Episode of Sabo: Bond of Three Brothers - A Miraculous Reunion and an Inherited Will",
+                "SPECIAL",
+                Some(1),
+                2015,
+            ),
+            node(
+                141902,
+                "ONE PIECE FILM: RED",
+                "One Piece Film: Red",
+                "MOVIE",
+                Some(1),
+                2022,
+            ),
+            node(171630, "THE ONE PIECE", "THE ONE PIECE", "", Some(7), 2027),
+        ],
+        edges: vec![
+            edge(21230, "SUMMARY"),
+            edge(141902, "SIDE_STORY"),
+            edge(171630, "ALTERNATIVE"),
+        ],
+        ..FranchiseGraph::default()
+    };
+    for title in [
+        "[HorribleSubs] One Piece - Episode of Sabo - 01 [1080p].mkv",
+        "[HorribleSubs] One Piece - Episode of Sabo - 01 [480p].mkv",
+        "[Animok] One Piece - Episode of Sabo - 01 [720p] [by mlouka].mp4",
+    ] {
+        assert_rival(verdict(&g, 21, title), 21230, Tier::NamesFully);
+        assert!(!verdict(&g, 21230, title).is_veto(), "{title}");
+    }
+    // The series' weeklies stay its own, a film's kind word (`FILM`) names
+    // no film, and an episode's title that shares a word names no special.
+    for title in [
+        "[HorribleSubs] One Piece - 01 [1080p].mkv",
+        "One Piece - 1178 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)",
+        "One Piece S01E1173 1080p NF WEB-DL AAC2.0 H.264-VARYG (Multi-Subs)",
+        "[Group] One Piece - Episode 01 [1080p].mkv",
+        "[Group] One Piece - 737 - Birth of the Legend, Sabo [1080p].mkv",
+    ] {
+        assert!(!verdict(&g, 21, title).is_veto(), "{title}");
+    }
+}
+
+#[test]
 fn seasons_named_by_their_marks_alone_are_told_apart_by_them() {
     // `K-On` keeps no word `NameForm` counts, so only the marks say which
     // season a release is.

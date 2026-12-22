@@ -235,6 +235,14 @@ pub(super) fn text_before_volume(name: &str) -> &str {
     VOLUME.find(name).map_or(name, |m| &name[..m.start()])
 }
 
+/// The name before each subtitle a title writes after a colon or a dash,
+/// shortest first. A colon needs a space after it (`Re:Zero`).
+pub(super) fn before_each_subtitle(title: &str) -> impl Iterator<Item = &str> {
+    static SEPARATOR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r":\s|：|\s[-\u{2013}\u{2014}]\s").unwrap());
+    SEPARATOR.find_iter(title).map(|m| &title[..m.start()])
+}
+
 /// The [`clean_title`] part of a [`marked_title`].
 pub(super) fn clean_title_of_marked(marked: &str) -> &str {
     marked.trim_end_matches(['!', '?', '\''])

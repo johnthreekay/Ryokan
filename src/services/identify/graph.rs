@@ -283,6 +283,10 @@ pub struct EntryCard {
     pub(super) marked_names: Vec<String>,
     /// The fractions in any of the entry's names (`BURN THE WITCH #0.8`).
     pub(super) fractions: Vec<String>,
+    /// Its romaji and English titles up to each subtitle, cleaned the same
+    /// way: `ONE PIECE` and `ONE PIECE: Episode of Sabo` of `ONE PIECE:
+    /// Episode of Sabo - 3-Kyoudai no Kizuna ...`.
+    pub(super) short_names: Vec<String>,
 }
 
 impl EntryCard {
@@ -819,6 +823,14 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         .flat_map(|t| reading::fractions(t))
         .map(str::to_string)
         .collect();
+    let mut short_names: Vec<String> = [&node.title_romaji, &node.title_english]
+        .into_iter()
+        .flat_map(|t| super::names::before_each_subtitle(t))
+        .map(super::names::clean_title)
+        .filter(|t| !t.is_empty() && !exact_names.contains(t))
+        .collect();
+    short_names.sort();
+    short_names.dedup();
     EntryCard {
         id: node.id,
         mal_id: node.mal_id,
@@ -842,6 +854,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         exact_names,
         marked_names,
         fractions,
+        short_names,
     }
 }
 
