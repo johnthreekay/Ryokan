@@ -93,6 +93,8 @@ The daily upgrade search only looks at files below the quality cutoff. Revision 
 
 To stop a series' files from being replaced, open its series page, click **Edit** in the toolbar, untick **Automatic upgrades**, and click **Save**. Ryokan then only grabs episodes you don't have. Searching a single episode yourself, or picking a release in interactive search, still replaces the file.
 
+**Grab the best batch**, the magnifier on a season's header, looks for the episodes you're missing. A file you already have is only replaced if the batch has an upgrade for it, by the rules above. If the best batch has neither, Ryokan doesn't download it and says so. To take a batch anyway, use **Pick a batch release** next to it.
+
 When Ryokan passes on a release, you'll find the reason in the RSS log and the automatic search log.
 
 ## What automatic search will and will not grab

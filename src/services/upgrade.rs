@@ -315,40 +315,73 @@ pub fn judge_release_coverage(
         if judged.is_some() && ctx.downloading.contains(&episode) {
             return refuse(source::UpgradeRejection::Downloading);
         }
-        let Some(file) = ctx.disk_files.iter().find(|f| f.holds(episode)) else {
-            continue;
-        };
-        if ctx.unclear.contains(&episode) {
-            return refuse(crate::services::own_season::SeriesFiles::refusal(file));
-        }
-        if !ctx.series_allows_upgrades {
-            return refuse(source::UpgradeRejection::SeriesUpgradesOff);
-        }
-        if ctx.private_tracker_blocked {
-            return refuse(source::UpgradeRejection::PrivateTracker);
-        }
-        if file.is_multi_episode() && !file.episodes().all(|e| episodes.contains(&e)) {
-            return refuse(source::UpgradeRejection::SpanNotCovered);
-        }
-        let tag = ctx.quality_tags.get(&episode);
-        if tag.is_some_and(|t| t.manual_override) {
-            return refuse(source::UpgradeRejection::Pinned);
-        }
-        let existing = auto_search::resolve_existing_classification(file, tag);
-        if let Err(rejection) = judge_release_for_episode(
-            ctx.policy,
-            ctx.cfs,
-            &existing,
-            tag,
-            Some(file),
-            incoming_classification,
-            result,
-            ctx.releases,
-        ) {
+        if let Some(rejection) =
+            file_refusal(ctx, &episodes, episode, incoming_classification, result)
+        {
             return refuse(rejection);
         }
     }
     Ok(())
+}
+
+/// Why a release holding `covered` may not replace the file of `episode`,
+/// one of them. `None` when it may, or when no file holds the episode.
+fn file_refusal(
+    ctx: &CoverageContext<'_>,
+    covered: &[i32],
+    episode: i32,
+    incoming_classification: &source::ClassificationResult,
+    result: &crate::services::nyaa::SearchResult,
+) -> Option<source::UpgradeRejection> {
+    let file = ctx.disk_files.iter().find(|f| f.holds(episode))?;
+    if ctx.unclear.contains(&episode) {
+        return Some(crate::services::own_season::SeriesFiles::refusal(file));
+    }
+    if !ctx.series_allows_upgrades {
+        return Some(source::UpgradeRejection::SeriesUpgradesOff);
+    }
+    if ctx.private_tracker_blocked {
+        return Some(source::UpgradeRejection::PrivateTracker);
+    }
+    if file.is_multi_episode() && !file.episodes().all(|e| covered.contains(&e)) {
+        return Some(source::UpgradeRejection::SpanNotCovered);
+    }
+    let tag = ctx.quality_tags.get(&episode);
+    if tag.is_some_and(|t| t.manual_override) {
+        return Some(source::UpgradeRejection::Pinned);
+    }
+    let existing = auto_search::resolve_existing_classification(file, tag);
+    judge_release_for_episode(
+        ctx.policy,
+        ctx.cfs,
+        &existing,
+        tag,
+        Some(file),
+        incoming_classification,
+        result,
+        ctx.releases,
+    )
+    .err()
+}
+
+/// Whether nothing in a pack holding `covered` may land: a file on disk
+/// has each of the episodes, and the pack may replace none of them. Names
+/// the first. An empty list says nothing about what the pack holds, and a
+/// file that may be another season's is left where it is, with the pack's
+/// beside it.
+pub fn brings_nothing(
+    ctx: &CoverageContext<'_>,
+    covered: &[i32],
+    incoming_classification: &source::ClassificationResult,
+    result: &crate::services::nyaa::SearchResult,
+) -> Option<CoverageRefusal> {
+    let mut refusals = covered.iter().map(|&episode| {
+        file_refusal(ctx, covered, episode, incoming_classification, result)
+            .filter(|rejection| *rejection != source::UpgradeRejection::SeasonUnclear)
+            .map(|rejection| CoverageRefusal { episode, rejection })
+    });
+    let first = refusals.next()??;
+    refusals.all(|refusal| refusal.is_some()).then_some(first)
 }
 
 /// The grabs under way or imported when an automatic path read the library

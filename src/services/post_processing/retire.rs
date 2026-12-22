@@ -108,8 +108,9 @@ pub(super) async fn pack_refusal(
     grab: &GrabbedTorrent,
     claimed: &[Claimed<'_>],
 ) -> Option<String> {
-    let automatic = grabbed_torrents::is_automatic(db, grab.id).await;
-    let replacing = replaced_by_a_pack(db, &cfg.media_root, claimed, automatic).await;
+    let only_upgrades = grabbed_torrents::is_automatic(db, grab.id).await
+        || grabbed_torrents::is_found_by_batch_search(db, grab.id).await;
+    let replacing = replaced_by_a_pack(db, &cfg.media_root, claimed, only_upgrades).await;
     let replacing = without_those_there(replacing, files_share_inode).await;
     let reason = refusal(cfg, grab, &old_files(&replacing)).await?;
     if not_yet(grab).is_some() {
@@ -155,7 +156,7 @@ async fn replaced_by_a_pack(
     db: &sqlx::SqlitePool,
     media_root: &str,
     claimed: &[Claimed<'_>],
-    automatic: bool,
+    only_upgrades: bool,
 ) -> Vec<Replacing> {
     let overlaps = |f: &media::EpisodeFile, slot: &ResolvedEpisode| {
         f.episode_number <= slot.episode_last && f.episode_last >= slot.episode
@@ -205,7 +206,7 @@ async fn replaced_by_a_pack(
                 .flat_map(|f| f.episodes())
                 .chain(slot.episodes());
             if there.iter().any(covers_more)
-                || (automatic || *came_along)
+                || (only_upgrades || *came_along)
                     && (!row.allow_upgrades || episodes.any(|n| pinned.contains(&n)))
             {
                 continue;

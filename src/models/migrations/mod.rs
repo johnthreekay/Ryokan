@@ -2720,15 +2720,17 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .ok();
     // Whether Ryokan picked the release itself
     // (`grabbed_torrents::mark_automatic`). Such a grab replaces a file
-    // only when it is an upgrade over it. 0 is a person's pick, 2 one the
-    // search made for a person (`AheadGrab::found_by_search`).
+    // only when it is an upgrade over it. 0 is a person's pick. 2 and 3 are
+    // ones a search made for a person, for one episode
+    // (`AheadGrab::found_by_search`) or for the missing ones in a pack
+    // (`AheadGrab::found_by_batch_search`).
     sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
         .execute(db)
         .await
         .ok();
     // The upgrade settings an automatic grab was chosen under
     // (`source::upgrade_settings_fingerprint`). NULL is not known: an
-    // older row, or a person's pick.
+    // older row, a person's pick, or one found for a single episode.
     sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN upgrade_settings TEXT")
         .execute(db)
         .await

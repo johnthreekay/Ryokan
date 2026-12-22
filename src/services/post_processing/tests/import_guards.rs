@@ -2264,12 +2264,18 @@ fn every_automatic_grab_path_marks_its_grab() {
             "{by_hand} records a release a person picked"
         );
     }
-    for search in [
-        "src/handlers/library/search/auto_search.rs",
-        "src/handlers/library/search/interactive.rs",
+    for (search, mark) in [
+        (
+            "src/handlers/library/search/auto_search.rs",
+            ".found_by_search()",
+        ),
+        (
+            "src/handlers/library/search/interactive.rs",
+            ".found_by_batch_search()",
+        ),
     ] {
         assert!(
-            read(search).contains(".found_by_search()"),
+            read(search).contains(mark),
             "{search} chooses the release a person asked for and does not say so"
         );
     }

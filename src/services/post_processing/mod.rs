@@ -1842,8 +1842,9 @@ async fn release_title_on_disk(
     .flatten()
 }
 
-/// Why a grab Ryokan chose itself (`grabbed_torrents::is_automatic`) may
-/// not replace the files on disk for the slot `src` resolves to, or `None`
+/// Why a grab Ryokan chose itself (`grabbed_torrents::is_automatic`), or a
+/// pack its batch search found (`is_found_by_batch_search`), may not
+/// replace the files on disk for the slot `src` resolves to, or `None`
 /// when it may. [`source::judge_upgrade`] is asked again here because the
 /// disk can have changed since the grab (a better release landed first),
 /// and a search for a missing episode judges nothing.
@@ -2358,10 +2359,10 @@ pub(crate) enum ImportOutcome {
         failed_specials: Vec<String>,
         behind_dead_links: bool,
     },
-    /// Nothing landed: every file was an automatic grab's and no upgrade
-    /// over the one on disk. `settings_changed`: a refusal rests on
-    /// settings the user changed after the release was chosen, so it says
-    /// nothing against the release.
+    /// Nothing landed: every file was an automatic grab's, or a batch
+    /// search's, and no upgrade over the one on disk. `settings_changed`: a
+    /// refusal rests on settings the user changed after the release was
+    /// chosen, so it says nothing against the release.
     NotAnUpgrade {
         refused_episodes: Vec<i32>,
         settings_changed: bool,
@@ -3243,6 +3244,9 @@ async fn import_torrent(
     // An automatic grab replaces a file on disk only as an upgrade. The
     // episodes it is refused are in `failed_episodes` too.
     let automatic = grabbed_torrents::is_automatic(&state.db, grab.id).await;
+    // So does a pack the batch search found for the missing episodes. The
+    // other episodes' files are kept (`kept`), and none of that is a failure.
+    let batch_search = grabbed_torrents::is_found_by_batch_search(&state.db, grab.id).await;
     let picked_by_person = grabbed_torrents::is_picked_by_person(&state.db, grab.id).await;
     let for_one_entry = series::get_by_id(&state.db, grab.series_id)
         .await
@@ -3253,6 +3257,7 @@ async fn import_torrent(
     // brings along.
     let picked_for_one_entry = for_one_entry && !routes_by_file.is_empty();
     let mut not_upgrades: Vec<i32> = Vec::new();
+    let mut kept: Vec<i32> = Vec::new();
     let mut refused_by_settings = false;
     // The ones whose file `playable` refused, in `failed_episodes` too.
     let mut unusable: Vec<i32> = Vec::new();
@@ -4119,8 +4124,9 @@ async fn import_torrent(
         // An automatic grab replaces a file only as an upgrade (never a
         // pinned one). A person's pick lands whatever it is, in the series
         // they picked it for: a sibling's files came along with the pack.
-        // Judged before anything is placed.
-        if (automatic || came_along)
+        // Those of episodes that were not missing came along with a batch
+        // search's. Judged before anything is placed.
+        if (automatic || batch_search || came_along)
             && is_upgrade
             && let Some(rejection) = automatic_replacement_refusal(
                 state,
@@ -4140,7 +4146,11 @@ async fn import_torrent(
             // The import is whole without the file, whose episode the
             // library has: no failure, and what the grab wrote for that
             // episode is undone.
-            if nobody_picked {
+            if nobody_picked || batch_search {
+                if batch_search {
+                    refused_by_settings |= rejection.rests_on_settings();
+                    kept.extend(refused.iter().copied());
+                }
                 if first_said(*file_idx) {
                     logger::info(
                         &state.db,
@@ -4824,6 +4834,23 @@ async fn import_torrent(
                 failed_episodes: Vec::new(),
                 behind_dead_links: dead_links == specials_refused.len(),
                 failed_specials: specials_refused,
+            });
+        }
+        // Every file of the batch search's pack was kept out, and no later
+        // pass would take one.
+        if !kept.is_empty() && !library_gone {
+            crate::services::notifications::emit_import_failed(
+                state,
+                grab.series_id,
+                None,
+                &source_base,
+                "Nothing in this batch is an upgrade over the files in the library.",
+            )
+            .await;
+            return Ok(ImportOutcome::NotAnUpgrade {
+                refused_episodes: kept,
+                settings_changed: refused_by_settings
+                    && grabbed_torrents::upgrade_settings_changed(&state.db, grab.id).await,
             });
         }
         return Ok(ImportOutcome::NotReady);

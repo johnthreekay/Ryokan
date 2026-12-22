@@ -193,6 +193,14 @@ async fn an_automatic_pack_that_may_not_replace_the_file_needs_no_bin() {
     .await;
     assert_only_the_new_episode_lands(&fx, OLD_BODY).await;
 
+    // Nor does one the batch search found.
+    let (fx, _) = half_new_pack("binbatchsearch").await;
+    let found = "UPDATE grabbed_torrents SET automatic = 3";
+    run_sql(&fx, found).await;
+    assert!(grabbed_torrents::is_found_by_batch_search(&fx.db, fx.grab_id).await);
+    run_sql(&fx, "UPDATE series SET allow_upgrades = 0").await;
+    assert_only_the_new_episode_lands(&fx, OLD_BODY).await;
+
     // A person's pick replaces it, so it does wait.
     let (fx, _) = half_new_pack("binpicked").await;
     run_sql(&fx, "UPDATE series SET allow_upgrades = 0").await;

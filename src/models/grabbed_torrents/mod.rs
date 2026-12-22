@@ -154,12 +154,24 @@ pub enum ChosenBy {
     /// Ryokan, for a person who asked it to look
     /// ([`AheadGrab::found_by_search`]).
     Search,
+    /// Ryokan, for a person who asked for the missing episodes in one pack
+    /// ([`AheadGrab::found_by_batch_search`]).
+    BatchSearch,
     /// A person, from a list.
     Person,
 }
 
-/// `grabbed_torrents.automatic` of a grab [`ChosenBy::Search`].
-const FOUND_BY_SEARCH: i64 = 2;
+impl ChosenBy {
+    /// What `grabbed_torrents.automatic` holds for it.
+    const fn stored(self) -> i64 {
+        match self {
+            Self::Person => 0,
+            Self::Ryokan => 1,
+            Self::Search => 2,
+            Self::BatchSearch => 3,
+        }
+    }
+}
 
 /// The release is already a `pending` grab of this series (picked again
 /// from another episode's list while it downloads): add `episodes` to its
@@ -170,8 +182,9 @@ const FOUND_BY_SEARCH: i64 = 2;
 /// answered `None` ([`record_grab`] itself leaves a pending row alone).
 ///
 /// An automatic grab a person picks or searches for is no longer one
-/// ([`is_automatic`]) and lands over a file whatever its quality. A person's
-/// pick stays theirs.
+/// ([`is_automatic`]) and lands over a file whatever its quality, or for a
+/// batch search over none it does not improve. What a person already asked
+/// for stays as it was asked for.
 pub async fn join_pending_grab(
     db: &SqlitePool,
     hash: &str,
@@ -192,16 +205,16 @@ pub async fn join_pending_grab(
     .await
     .ok()
     .flatten()?;
-    let automatic = match chosen {
+    let over = match chosen {
         ChosenBy::Ryokan => None,
-        ChosenBy::Search => Some(FOUND_BY_SEARCH),
-        ChosenBy::Person => Some(0),
+        ChosenBy::BatchSearch => Some("automatic = 1"),
+        ChosenBy::Search | ChosenBy::Person => Some("automatic != 0"),
     };
-    if let Some(automatic) = automatic {
-        let _ = sqlx::query(
-            "UPDATE grabbed_torrents SET automatic = ? WHERE id = ? AND automatic != 0",
-        )
-        .bind(automatic)
+    if let Some(over) = over {
+        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE grabbed_torrents SET automatic = ? WHERE id = ? AND {over}"
+        )))
+        .bind(chosen.stored())
         .bind(id)
         .execute(db)
         .await;
@@ -401,8 +414,8 @@ pub struct AheadGrab {
     /// The upgrade settings it was chosen under, for the same grab.
     /// `None` is those in force.
     chosen_under: Option<String>,
-    /// The same for [`AheadGrab::found_by_search`].
-    found_by_search: bool,
+    /// The search button that found it, for the same grab.
+    found_by: Option<ChosenBy>,
     /// [`GrabAhead::usenet_post`], for `sent` to write.
     usenet_post: Option<UsenetPost>,
     /// Held until the grab has its outcome, or is dropped.
@@ -469,7 +482,7 @@ impl AheadGrab {
                 series_gone: true,
                 automatic: grab.automatic,
                 chosen_under,
-                found_by_search: false,
+                found_by: None,
                 usenet_post: None,
                 _open: None,
             };
@@ -518,7 +531,7 @@ impl AheadGrab {
             series_gone: false,
             automatic: grab.automatic,
             chosen_under,
-            found_by_search: false,
+            found_by: None,
             usenet_post: grab.usenet_post.cloned(),
             _open: Some(open),
         }
@@ -533,32 +546,35 @@ impl AheadGrab {
             series_gone: false,
             automatic: false,
             chosen_under: None,
-            found_by_search: false,
+            found_by: None,
             usenet_post: None,
             _open: None,
         }
     }
 
     /// A person asked for the grab and Ryokan's search chose the release:
-    /// the auto search buttons. Said before the client is asked. The person
-    /// wants another release, so it replaces a file as their own pick does
-    /// ([`is_automatic`]), but nobody has looked at what it is
-    /// ([`is_picked_by_person`]).
-    pub async fn found_by_search(mut self) -> Self {
-        self.found_by_search = true;
-        if let Some(id) = self.id {
-            self.mark_found_by_search(id).await;
-        }
-        self
+    /// the auto search button of one episode. Said before the client is
+    /// asked. The person wants another release, so it replaces a file as
+    /// their own pick does ([`is_automatic`]), but nobody has looked at what
+    /// it is ([`is_picked_by_person`]).
+    pub async fn found_by_search(self) -> Self {
+        self.found_by(ChosenBy::Search).await
     }
 
-    /// A failed write must not read as a failed grab.
-    async fn mark_found_by_search(&self, id: i64) {
-        let _ = sqlx::query("UPDATE grabbed_torrents SET automatic = ? WHERE id = ?")
-            .bind(FOUND_BY_SEARCH)
-            .bind(id)
-            .execute(&self.db)
-            .await;
+    /// The same for the button that looks for one pack with the missing
+    /// episodes. The person asked for those, not for another file of the
+    /// episodes the pack brings beside them, so its files replace one only
+    /// as an upgrade ([`is_found_by_batch_search`]).
+    pub async fn found_by_batch_search(self) -> Self {
+        self.found_by(ChosenBy::BatchSearch).await
+    }
+
+    async fn found_by(mut self, button: ChosenBy) -> Self {
+        self.found_by = Some(button);
+        if let Some(id) = self.id {
+            mark_found_by(&self.db, id, button).await;
+        }
+        self
     }
 
     /// The series left the library (removed while the search ran). The
@@ -660,10 +676,8 @@ impl AheadGrab {
                 None => mark_automatic(&self.db, id).await,
             };
         }
-        if let Some(id) = recorded
-            && self.found_by_search
-        {
-            self.mark_found_by_search(id).await;
+        if let (Some(id), Some(button)) = (recorded, self.found_by) {
+            mark_found_by(&self.db, id, button).await;
         }
         Ok(recorded)
     }
@@ -1306,16 +1320,41 @@ pub async fn update_episode_coverage(
 /// and lands whatever its quality. The upgrade settings in force go onto
 /// the row with the mark ([`upgrade_settings_changed`]).
 pub async fn mark_automatic(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    let upgrade_settings = upgrade_settings_in_force(db, grab_id).await?;
+    stamp_automatic(db, grab_id, upgrade_settings.as_deref()).await
+}
+
+/// The upgrade settings the grab's series has now.
+async fn upgrade_settings_in_force(
+    db: &SqlitePool,
+    grab_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
     let series_id: Option<i64> =
         sqlx::query_scalar("SELECT series_id FROM grabbed_torrents WHERE id = ?")
             .bind(grab_id)
             .fetch_optional(db)
             .await?;
-    let upgrade_settings = match series_id {
+    Ok(match series_id {
         Some(id) => crate::services::source::upgrade_settings_fingerprint(db, id).await,
         None => None,
+    })
+}
+
+/// Record which search button found the grab. A batch search's files are
+/// judged as upgrades, so the settings it was found under go with it, as in
+/// [`mark_automatic`]. A failed write must not read as a failed grab.
+async fn mark_found_by(db: &SqlitePool, grab_id: i64, button: ChosenBy) {
+    let upgrade_settings = match button {
+        ChosenBy::BatchSearch => upgrade_settings_in_force(db, grab_id).await.unwrap_or(None),
+        _ => None,
     };
-    stamp_automatic(db, grab_id, upgrade_settings.as_deref()).await
+    let _ =
+        sqlx::query("UPDATE grabbed_torrents SET automatic = ?, upgrade_settings = ? WHERE id = ?")
+            .bind(button.stored())
+            .bind(upgrade_settings)
+            .bind(grab_id)
+            .execute(db)
+            .await;
 }
 
 async fn stamp_automatic(
@@ -1353,13 +1392,20 @@ pub async fn upgrade_settings_changed(db: &SqlitePool, grab_id: i64) -> bool {
 /// Whether the grab is automatic: nobody asked for it. False for old rows
 /// and on a failed read: a grab of unknown origin counts as picked by hand.
 pub async fn is_automatic(db: &SqlitePool, grab_id: i64) -> bool {
-    stored_automatic(db, grab_id).await == 1
+    stored_automatic(db, grab_id).await == ChosenBy::Ryokan.stored()
 }
 
 /// Whether a person picked the release, from a list. Not when they only
 /// asked for one ([`AheadGrab::found_by_search`]).
 pub async fn is_picked_by_person(db: &SqlitePool, grab_id: i64) -> bool {
-    stored_automatic(db, grab_id).await == 0
+    stored_automatic(db, grab_id).await == ChosenBy::Person.stored()
+}
+
+/// Whether the batch search found the pack
+/// ([`AheadGrab::found_by_batch_search`]): a file of it replaces one only as
+/// an upgrade, and one that is none is no fault of the pack.
+pub async fn is_found_by_batch_search(db: &SqlitePool, grab_id: i64) -> bool {
+    stored_automatic(db, grab_id).await == ChosenBy::BatchSearch.stored()
 }
 
 async fn stored_automatic(db: &SqlitePool, grab_id: i64) -> i64 {

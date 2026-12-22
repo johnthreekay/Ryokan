@@ -5,6 +5,7 @@
 
 mod batch_import_live;
 mod batch_preflight;
+mod batch_search_pack;
 mod classify_scan;
 mod client_cleanup;
 mod cut_short;

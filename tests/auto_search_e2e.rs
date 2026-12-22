@@ -7044,6 +7044,146 @@ async fn nyaa_listing_posted(rows: &[(&str, u64, &str)]) -> MockServer {
     server
 }
 
+/// The season header's button grabs a pack for the missing episodes, and its
+/// import leaves the better files there alone. A pack that could land no
+/// file at all is not downloaded.
+#[tokio::test]
+async fn the_batch_button_grabs_no_pack_that_brings_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let pack = "[Grp] Whole Show - 01-03 [BD 1080p][Batch]";
+    let better = "(2160p) [BD]";
+    let worse = "(480p) [WEB]";
+    let whole = &[(1, better), (2, better), (3, better)][..];
+    for (files, imports, brings) in [
+        (whole, true, false),
+        (&[(1, better), (2, better)][..], true, true),
+        (&[(1, better), (2, better), (3, worse)][..], true, true),
+        // With post-processing off nothing in the library is replaced.
+        (whole, false, true),
+    ] {
+        let _nyaa = nyaa_listing(&[(pack, 0x9409)]).await;
+        let cfg = Config {
+            post_processing_enabled: imports,
+            ..default_config()
+        };
+        let (state, series_id, client, _root) =
+            series_on_disk(9409, "Whole Show", files, cfg).await;
+        let pressed = ryokan::handlers::library::search::search_batch_releases(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let logs = dump_logs(&state.db).await;
+        assert_eq!(
+            client.add_calls().len(),
+            usize::from(brings),
+            "{files:?}\n{logs}"
+        );
+        let grabs: Vec<i64> = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+        if brings {
+            assert!(pressed.is_ok(), "{files:?}");
+            assert!(
+                ryokan::models::grabbed_torrents::is_found_by_batch_search(&state.db, grabs[0])
+                    .await
+            );
+            continue;
+        }
+        let (status, message) = pressed.map(|_| ()).unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            message,
+            format!(
+                "The best batch found is {pack}. It has no episode you're missing and no upgrade \
+                 for the ones you have. To take it anyway, use Pick a batch release."
+            )
+        );
+        assert_eq!(grabs, Vec::<i64>::new());
+        assert!(logs.contains("it would also replace episode 1"), "{logs}");
+    }
+    unset_nyaa_base();
+}
+
+/// With "Upgrades from private trackers" off, the button names that setting
+/// only for a pack that would be an upgrade without it.
+#[tokio::test]
+async fn the_batch_button_says_when_only_the_private_tracker_is_in_the_way() {
+    let _gate = ENV_LOCK.lock().await;
+    let pack = "[Grp] Guarded Show - 01-03 [BD 1080p][Batch]";
+    let _nyaa = nyaa_listing(&[]).await;
+    let tracker = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(torznab_feed(pack, &format!("{:040x}", 0x940b))),
+        )
+        .mount(&tracker)
+        .await;
+    let better = "(2160p) [BD]";
+    let worse = "(480p) [WEB]";
+    let no_upgrade = "It has no episode you're missing and no upgrade for the ones you have.";
+    let private = "It has no episode you're missing. It has an upgrade for the ones you have, but \
+                   it is from a private tracker, and Upgrades from private trackers is off for \
+                   this series.";
+    for (on_disk, allowed, refused) in [
+        (worse, false, Some(private)),
+        (better, false, Some(no_upgrade)),
+        (worse, true, None),
+    ] {
+        let files = [(1, on_disk), (2, on_disk), (3, on_disk)];
+        let cfg = Config {
+            post_processing_enabled: true,
+            ..default_config()
+        };
+        let (state, series_id, client, _root) =
+            series_on_disk(9411, "Guarded Show", &files, cfg).await;
+        ryokan::models::indexers::insert(
+            &state.db,
+            ryokan::models::indexers::IndexerForm {
+                name: "Tracker",
+                kind: ryokan::models::indexers::KIND_TORZNAB,
+                url: &format!("{}/api", tracker.uri()),
+                api_key: "key",
+                priority: 25,
+                enabled: true,
+                is_private_tracker: true,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                min_seeders: 0,
+                request_timeout_secs: Some(5),
+                download_client_id: None,
+                rss_enabled: false,
+                categories: "",
+            },
+        )
+        .await
+        .unwrap();
+        ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
+        ryokan::models::series::update_allow_pt_upgrades(&state.db, series_id, allowed)
+            .await
+            .unwrap();
+        let pressed = ryokan::handlers::library::search::search_batch_releases(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(series_id),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await;
+        let message = pressed.err().map(|(_, message)| message);
+        let expected = refused.map(|why| {
+            format!(
+                "The best batch found is {pack}. {why} To take it anyway, use Pick a batch release."
+            )
+        });
+        assert_eq!(message, expected, "{}", dump_logs(&state.db).await);
+        assert_eq!(client.add_calls().len(), usize::from(refused.is_none()));
+    }
+    unset_nyaa_base();
+}
+
 async fn search_series(
     state: &AppState,
     series_id: i64,

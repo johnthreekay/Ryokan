@@ -664,12 +664,13 @@ pub async fn interactive_search_episodes(
     path = "/api/series/{anilist_id}/search-batch",
     tag = "Library",
     summary = "Search for batch releases",
-    description = "Search for batch/complete-series torrent releases and grab the best match.",
+    description = "Search for batch/complete-series torrent releases and grab the best match. A file already in the library is only replaced as an upgrade, and a batch that brings nothing else is not grabbed.",
     params(
         ("anilist_id" = i64, Path, description = "AniList ID or internal series ID"),
     ),
     responses(
         (status = 200, description = "Batch search report", body = auto_search::AutoSearchReport),
+        (status = 404, description = "No batch found that brings the series anything"),
         (status = 502, description = "Metadata fetch failed"),
     ),
 )]
@@ -805,6 +806,70 @@ async fn search_and_send_batch(
                     "No magnet/torrent URL for batch release".to_string(),
                 ));
             }
+            let classification = crate::services::source::classify_release(
+                &state.db,
+                &result.title,
+                Some(&result.resolution),
+                Some(crate::services::source::NyaaContext {
+                    info_hash: &result.info_hash,
+                    view_url: &result.link,
+                    is_batch: result.is_batch,
+                }),
+                Some(crate::services::source::SeriesContext {
+                    status: &detail.status,
+                    season_year: detail.season_year,
+                    end_year: detail.end_year,
+                }),
+            )
+            .await;
+            // Every covered episode gets its tag row at grab time. A title
+            // with no range falls back to the series' episode count.
+            let ep_nums = match series_id_for_grab {
+                Some(sid) => grab_episode_list(
+                    &result.title,
+                    &GrabSeries::load(&state.db, sid)
+                        .await
+                        .with_episode_count(detail.episodes),
+                    GrabFor::Whole,
+                    true,
+                ),
+                None => Vec::new(),
+            };
+            if let Some(series) = &tracked_row
+                && let Some(refusal) = no_file_of_it_lands(
+                    &state,
+                    &cfg,
+                    &cfs,
+                    series,
+                    &result,
+                    &classification,
+                    &ep_nums,
+                )
+                .await
+            {
+                logger::info(
+                    &state.db,
+                    LogCategory::Grab,
+                    &format!("Batch not grabbed: {}", result.title),
+                    &format!("It has no missing episode, and it {refusal}"),
+                )
+                .await;
+                let why = if refusal.rejection
+                    == crate::services::source::UpgradeRejection::PrivateTracker
+                {
+                    "It has no episode you're missing. It has an upgrade for the ones you have, but it is from a private tracker, and Upgrades from private trackers is off for this series."
+                } else {
+                    "It has no episode you're missing and no upgrade for the ones you have."
+                };
+                let message = format!(
+                    "The best batch found is {}. {why} To take it anyway, use Pick a batch release.",
+                    result.title
+                );
+                if let Some(h) = &progress_handle {
+                    h.emit("done", "warn", &message, None, true).await;
+                }
+                return Err((axum::http::StatusCode::NOT_FOUND, message));
+            }
             if let Some(h) = &progress_handle {
                 h.emit(
                     "grab",
@@ -836,7 +901,7 @@ async fn search_and_send_batch(
                 }
                 None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
             }
-            .found_by_search()
+            .found_by_batch_search()
             .await;
             // Removed while the search ran: nothing could record the grab.
             if ahead.series_gone() {
@@ -896,22 +961,6 @@ async fn search_and_send_batch(
                 }
             };
             let effective_hash = added.hash.clone();
-            let classification = crate::services::source::classify_release(
-                &state.db,
-                &result.title,
-                Some(&result.resolution),
-                Some(crate::services::source::NyaaContext {
-                    info_hash: &result.info_hash,
-                    view_url: &result.link,
-                    is_batch: result.is_batch,
-                }),
-                Some(crate::services::source::SeriesContext {
-                    status: &detail.status,
-                    season_year: detail.season_year,
-                    end_year: detail.end_year,
-                }),
-            )
-            .await;
             let tier_label = classification.label();
             logger::info(
                 &state.db,
@@ -930,17 +979,6 @@ async fn search_and_send_batch(
             )
             .await;
             if let Some(sid) = series_id_for_grab {
-                // Every covered episode gets its tag row at grab time. A
-                // title with no range falls back to the series' episode
-                // count.
-                let ep_nums = grab_episode_list(
-                    &result.title,
-                    &GrabSeries::load(&state.db, sid)
-                        .await
-                        .with_episode_count(detail.episodes),
-                    GrabFor::Whole,
-                    true,
-                );
                 let grab_id = ahead
                     .sent(
                         &effective_hash,
@@ -963,7 +1001,7 @@ async fn search_and_send_batch(
                         &effective_hash,
                         sid,
                         &ep_nums,
-                        crate::models::grabbed_torrents::ChosenBy::Search,
+                        crate::models::grabbed_torrents::ChosenBy::BatchSearch,
                     )
                     .await
                     .is_none()
@@ -1059,6 +1097,71 @@ async fn search_and_send_batch(
             }))
         }
     }
+}
+
+/// Whether the import would land no file of the batch the button found
+/// (`upgrade::brings_nothing`), so it is not worth its download. Read off the
+/// release's name and page, as every automatic search does. Without
+/// post-processing nothing is imported, and the download is all there is.
+/// The private tracker is the reason only of a batch that has an upgrade.
+async fn no_file_of_it_lands(
+    state: &AppState,
+    cfg: &config::Config,
+    cfs: &[crate::services::custom_formats::CompiledCustomFormat],
+    series: &crate::models::series::Series,
+    result: &crate::services::nyaa::SearchResult,
+    classification: &crate::services::source::ClassificationResult,
+    ep_nums: &[i32],
+) -> Option<crate::services::upgrade::CoverageRefusal> {
+    if !cfg.post_processing_enabled || cfg.media_root.is_empty() {
+        return None;
+    }
+    let files = crate::services::library_root::held_files(
+        &state.db,
+        cfg,
+        series.id,
+        &series.folder_name,
+        i64::from(series.episodes.unwrap_or(0)),
+    )
+    .await
+    .files;
+    let present = files.present_episodes();
+    if ep_nums.is_empty() || !ep_nums.iter().all(|ep| present.contains(ep)) {
+        return None;
+    }
+    let classification = crate::services::source::ask_page_of_guessed_bluray(
+        &state.db,
+        classification.clone(),
+        &result.info_hash,
+        &result.link,
+    )
+    .await;
+    let private_trackers = if series.allow_pt_upgrades {
+        std::collections::HashSet::new()
+    } else {
+        crate::services::indexers::private_tracker_ids(&state.indexers).await
+    };
+    let mut context = crate::services::upgrade::CoverageContext {
+        policy: &crate::services::source::UpgradePolicy::from_config(cfg),
+        cfs,
+        quality_tags: &episode_tags::get_for_series(&state.db, series.id)
+            .await
+            .unwrap_or_default(),
+        disk_files: &files.present(),
+        releases: &crate::services::upgrade::GrabbedReleases::read(&state.db, series.id).await,
+        unclear: &files.unclear_episodes(),
+        downloading: &std::collections::HashSet::new(),
+        series_allows_upgrades: series.allow_upgrades,
+        private_tracker_blocked: false,
+    };
+    crate::services::upgrade::brings_nothing(&context, ep_nums, &classification, result).or_else(
+        || {
+            context.private_tracker_blocked = result
+                .indexer_id
+                .is_some_and(|id| private_trackers.contains(&id));
+            crate::services::upgrade::brings_nothing(&context, ep_nums, &classification, result)
+        },
+    )
 }
 
 /// Interactive search: return all scored candidates for an episode without grabbing.

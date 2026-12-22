@@ -1497,6 +1497,51 @@ async fn a_grab_a_persons_search_found_says_so_however_it_is_written() {
     assert!(is_picked_by_person(&db, id).await);
 }
 
+/// The button that looks for a pack with the missing episodes: a grab of its
+/// own kind, whose files are judged, however the row is written. The
+/// settings that judge them go with it.
+#[tokio::test]
+async fn a_grab_the_batch_search_found_says_so_however_it_is_written() {
+    let (db, series_id) = ahead_fixture().await;
+    crate::models::config::save_config(&db, &crate::models::config::Config::default())
+        .await
+        .unwrap();
+    let write = async |hash| {
+        let ahead = AheadGrab::write(&db, ahead_spec(hash, series_id)).await;
+        ahead.found_by_batch_search().await
+    };
+    let assert_found = async |id| {
+        assert!(is_found_by_batch_search(&db, id).await);
+        assert!(!is_automatic(&db, id).await);
+        assert!(!is_picked_by_person(&db, id).await);
+        let settings: Option<String> =
+            sqlx::query_scalar("SELECT upgrade_settings FROM grabbed_torrents WHERE id = ?")
+                .bind(id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert!(settings.is_some());
+    };
+
+    let ahead = write("abc").await;
+    let id = ahead.id().unwrap();
+    assert_found(id).await;
+    let sent = ahead.sent("abc", "[G] Show - 01-03", series_id, &[1, 2, 3], true);
+    assert_eq!(sent.await.unwrap(), Some(id));
+    assert_found(id).await;
+
+    let ahead = write("").await;
+    let sent = ahead.sent("SABnzbd_nzo_1", "Show.S01", series_id, &[4], true);
+    assert_found(sent.await.unwrap().unwrap()).await;
+
+    // The button of one episode is not it, and neither is a pick.
+    let one = AheadGrab::write(&db, ahead_spec("def", series_id)).await;
+    let one = one.found_by_search().await;
+    assert!(!is_found_by_batch_search(&db, one.id().unwrap()).await);
+    let picked = AheadGrab::write(&db, ahead_spec("ghi", series_id)).await;
+    assert!(!is_found_by_batch_search(&db, picked.id().unwrap()).await);
+}
+
 /// An automatic grab's row keeps the upgrade settings it was chosen
 /// under, however it is written, and a re-grab takes the ones in force
 /// then. A row without them (a person's pick, an older row) reads as
@@ -2096,6 +2141,30 @@ async fn a_grab_joined_by_hand_is_no_longer_automatic() {
     join_pending_grab(&db, "bare", series, &[2], ChosenBy::Person).await;
     join_pending_grab(&db, "bare", series, &[2], ChosenBy::Search).await;
     assert!(is_picked_by_person(&db, bare).await);
+}
+
+/// The batch search that comes upon a pack already downloading takes over
+/// one Ryokan grabbed by itself. It takes nothing from what a person asked
+/// for before.
+#[tokio::test]
+async fn a_batch_search_joins_a_grab_without_taking_back_what_was_asked_for() {
+    let db = crate::test_support::in_memory_pool().await;
+    let series = crate::test_support::seed_series(&db, 1, "Show").await;
+    let id = record_grab(&db, "pack", "[N] Show - 01-02", series, &[2], true)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_automatic(&db, id).await.unwrap();
+
+    join_pending_grab(&db, "pack", series, &[1], ChosenBy::BatchSearch).await;
+    assert!(is_found_by_batch_search(&db, id).await);
+
+    for asked in [ChosenBy::Search, ChosenBy::Person] {
+        join_pending_grab(&db, "pack", series, &[1], asked).await;
+        join_pending_grab(&db, "pack", series, &[1], ChosenBy::BatchSearch).await;
+        assert!(!is_found_by_batch_search(&db, id).await, "{asked:?}");
+        assert!(!is_automatic(&db, id).await, "{asked:?}");
+    }
 }
 
 /// A release the client never got from the indexer is off the blocklist,
