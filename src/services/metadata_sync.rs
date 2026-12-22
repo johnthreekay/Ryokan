@@ -1218,6 +1218,8 @@ async fn refresh_series_metadata_inner(
     {
         detail.relations = cached.detail.relations;
     }
+    let standin_count = detail.episodes.filter(|n| *n > 0);
+    keep_own_episode_count(db, tracked, &mut detail).await;
 
     // The manual rebuild promises a re-fetch: drop this series' Jikan
     // episode cache (a `__RYOKAN_EMPTY__` row would otherwise stand for its
@@ -1507,15 +1509,20 @@ async fn refresh_series_metadata_inner(
         // another provider. A title match's list is some other entry's,
         // and Missing / Future Episodes are decided from its dates.
         if answers_for_mal_id(tracked, &detail) {
+            // Listed at the provider's own count: MAL's titles are not asked
+            // for when an ONA has one episode, and a part of a longer entry
+            // would lose its own.
+            let mut entry = detail.clone();
+            entry.episodes = standin_count.or(entry.episodes);
             let mut merged =
-                build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
+                build_episode_cache(db, stored_anilist_id, &entry, force_kitsu_fallback).await;
             // Kitsu keeps as one entry what AniList splits, and the series
             // page shows every episode listed here: end the list at the
             // series' own count.
             if let Some(count) = tracked.episodes.filter(|n| *n > 0) {
                 merged.retain(|ep| ep.episode_number <= count);
             }
-            if !(merged.is_empty() && count_unknown(&detail)) {
+            if !(merged.is_empty() && count_unknown(&entry)) {
                 local_metadata::replace_episode_metadata(db, tracked.id, &merged)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -1569,6 +1576,52 @@ fn answers_for_mal_id(tracked: &series::Series, detail: &anilist::AnimeDetail) -
     detail
         .id_mal
         .is_some_and(|mid| mid > 0 && tracked.mal_id == Some(mid))
+}
+
+/// Give the MAL entry's detail the series' own episode count, when it
+/// stands in for the series' AniList entry and can't tell it: MAL has no
+/// count while an entry airs, and where AniList split the entry its count
+/// is all the parts' (Steel Ball Run 1st STAGE is one episode of 12). The
+/// count then written to the row would list the other parts' episodes, and
+/// Wanted would search for them.
+///
+/// Called before the refresh replaces the relations that show the split.
+/// The MAL entry's titles are stored here for that reason: they are what
+/// still shows it at the next refresh (`store_split_mal_entry_titles`).
+async fn keep_own_episode_count(
+    db: &SqlitePool,
+    tracked: &series::Series,
+    detail: &mut anilist::AnimeDetail,
+) {
+    let Some(own) = tracked.episodes.filter(|n| *n > 0) else {
+        return;
+    };
+    let Some(mal_id) = tracked.mal_id else {
+        return;
+    };
+    if tracked.anilist_id <= 0
+        || is_authoritative_detail(tracked, detail)
+        || !answers_for_mal_id(tracked, detail)
+    {
+        return;
+    }
+    let mut split = mal_entry_titles::is_split(db, mal_id).await;
+    if !split && mal_entry_titles::is_split_member(db, tracked.anilist_id, Some(mal_id)).await {
+        split = true;
+        if detail.id < 0
+            && let Err(e) = mal_entry_titles::set(db, mal_id, &mal_entry_title_list(detail)).await
+        {
+            tracing::debug!(
+                target: "ryokan::metadata_sync",
+                anilist_id = tracked.anilist_id,
+                mal_id,
+                "MAL titles for a split entry not stored: {e}"
+            );
+        }
+    }
+    if split || detail.episodes.is_none_or(|n| n <= 0) {
+        detail.episodes = Some(own);
+    }
 }
 
 pub async fn refresh_series_metadata(
