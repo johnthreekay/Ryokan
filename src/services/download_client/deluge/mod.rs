@@ -465,11 +465,17 @@ impl DelugeClient {
     }
 
     async fn ensure_label_exists(&self) -> Result<(), String> {
-        // An existing label answers "Label already exists": success.
-        match self.rpc_once_known("label.add", json!([self.label])).await {
-            Ok(_) => Ok(()),
-            Err(msg) if msg.contains("Label already exists") => Ok(()),
-            Err(msg) => Err(msg),
+        let err = match self.rpc_once_known("label.add", json!([self.label])).await {
+            Ok(_) => return Ok(()),
+            Err(msg) if msg.contains("Label already exists") => return Ok(()),
+            Err(msg) => msg,
+        };
+        // A Deluge that runs inside its desktop app says so in the app's
+        // language.
+        let labels = self.rpc("label.get_labels", json!([])).await;
+        match labels.as_ref().ok().and_then(Value::as_array) {
+            Some(labels) if labels.iter().any(|l| l.as_str() == Some(&self.label)) => Ok(()),
+            _ => Err(err),
         }
     }
 

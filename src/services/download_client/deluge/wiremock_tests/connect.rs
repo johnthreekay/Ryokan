@@ -553,3 +553,26 @@ async fn another_daemon_is_not_taken_for_one_that_is_down() {
     assert!(crate::services::upgrade::client_unreachable(&err));
     assert_eq!(web.lock().unwrap().on, None);
 }
+
+/// A Deluge that runs inside its desktop app answers in the app's language.
+/// The label is looked up then, and only one that is there will do.
+#[tokio::test]
+async fn an_existing_label_is_known_in_any_language() {
+    for (labels, connects) in [
+        (json!(["ryokan-test", "tv-sonarr"]), true),
+        (json!(["tv-sonarr"]), false),
+    ] {
+        let server = MockServer::start().await;
+        super::fixture::install_rpc_error(&server, "label.add", "Label existiert bereits").await;
+        install_rpc(&server, "label.get_labels", labels).await;
+        super::fixture::install_handshake(&server).await;
+        let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+        match client.test().await {
+            Ok(_) => assert!(connects),
+            Err(err) => {
+                assert!(!connects, "{err}");
+                assert_eq!(err, "Label existiert bereits");
+            }
+        }
+    }
+}
