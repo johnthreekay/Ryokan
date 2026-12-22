@@ -778,6 +778,12 @@ pub(super) fn is_sequel_note(note: &str) -> bool {
     matches!(word.as_str(), "zokuhen" | "続編")
 }
 
+/// `最终季` / `最終季` ("final season"), alone or ending a name written
+/// with no space before it.
+pub(super) fn is_cjk_final_season(word: &str) -> bool {
+    word.ends_with("最终季") || word.ends_with("最終季")
+}
+
 /// Whether a series' name says "sequel" with the same words, in a note or
 /// not (`Kingdom (Zoku-hen)`).
 pub(super) fn name_says_sequel(name: &str) -> bool {

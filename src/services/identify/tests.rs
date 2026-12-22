@@ -485,6 +485,122 @@ fn a_pack_across_seasons_spans() {
 }
 
 #[test]
+fn the_final_season_is_a_season_of_its_own() {
+    let show = graph(
+        &[
+            tv(1, "Hoshi no Umi", "Sea of Stars", 25, 2013),
+            tv(
+                2,
+                "Hoshi no Umi Season 2",
+                "Sea of Stars Season 2",
+                12,
+                2017,
+            ),
+            tv(
+                3,
+                "Hoshi no Umi: The Final Season",
+                "Sea of Stars Final Season",
+                16,
+                2021,
+            ),
+            tv(
+                4,
+                "Hoshi no Umi: The Final Season Part 2",
+                "Sea of Stars Final Season Part 2",
+                12,
+                2022,
+            ),
+            tv(5, "Hoshi no Umi Gaiden: Minato", "", 2, 2015),
+        ],
+        &[(2, 1), (3, 2), (4, 3)],
+    );
+    let refused_for = |target: i64, title: &str| {
+        let v = verdict(&show, target, title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(3)),
+            "{title} for {target}: {v:?}"
+        );
+    };
+    // Both parts in one box, whose numbers fit neither.
+    for boxed in [
+        "[Group][Hoshi no Umi: The Final Season][01-28][1080p]",
+        "[Group] Hoshi no Umi (The Final Season) 01-28 [1080p]",
+    ] {
+        refused_for(1, boxed);
+        refused_for(2, boxed);
+        assert_eq!(verdict(&show, 3, boxed), Verdict::Spans, "{boxed}");
+        assert_eq!(verdict(&show, 4, boxed), Verdict::Spans, "{boxed}");
+    }
+    // Numbers the first season has as well, the words in the name or not.
+    for title in [
+        "[Group] Hoshi no Umi The Final Season - 08 [1080p]",
+        "[Group] Hoshi no Umi (The Final Season) - 08 [1080p]",
+        "[Group] Sea of Stars (Hoshi no Umi) - Final Season - 08 [1080p]",
+    ] {
+        refused_for(1, title);
+        assert_eq!(verdict(&show, 3, title), Verdict::Target, "{title}");
+    }
+    // A pack that lists the other seasons too is a pack across them.
+    assert_eq!(
+        verdict(
+            &show,
+            1,
+            "[Group] Hoshi no Umi S1-S3 + The Final Season [BD]"
+        ),
+        Verdict::Spans
+    );
+    // The first season's own releases, an episode's title included.
+    for title in [
+        "[Group] Hoshi no Umi - 08 [1080p]",
+        "[Group] Hoshi no Umi - S01E12 - The Final Season [1080p]",
+    ] {
+        assert_eq!(verdict(&show, 1, title), Verdict::Target, "{title}");
+    }
+    // A spin-off's own word in the name is not the final season's.
+    assert_eq!(
+        verdict(
+            &show,
+            5,
+            "[Group] Hoshi no Umi Gaiden Minato - The Final Season - 01"
+        ),
+        Verdict::Target
+    );
+}
+
+#[test]
+fn a_final_season_no_entry_is_named_after_says_nothing() {
+    let show = graph(
+        &[
+            tv(1, "Hoshi no Umi", "Sea of Stars", 25, 2013),
+            tv(
+                2,
+                "Hoshi no Umi Season 2",
+                "Sea of Stars Season 2",
+                12,
+                2017,
+            ),
+        ],
+        &[(2, 1)],
+    );
+    assert_eq!(
+        verdict(
+            &show,
+            1,
+            "[Group] Hoshi no Umi The Final Season - 08 [1080p]"
+        ),
+        Verdict::Target
+    );
+    assert_eq!(
+        verdict(
+            &show,
+            1,
+            "[Group] Hoshi no Umi The Final Season [01-37][1080p]"
+        ),
+        Verdict::Spans
+    );
+}
+
+#[test]
 fn a_curated_offset_places_a_special_in_the_absolute_numbering() {
     let mut aot = graph(
         &[
@@ -3130,5 +3246,325 @@ fn a_remakes_later_season_numbered_on_from_it_is_the_remakes() {
         ("[Group] Berserk (05-24) [1080p] (Batch)", None),
     ] {
         assert_eq!(later(&g, 33, pack, 2018).as_deref(), show, "{pack}");
+    }
+}
+
+/// Attack on Titan with the Chinese name as the alternate title of
+/// `target`, which a person adds to find Chinese releases.
+fn aot_with_the_chinese_name(target: i64) -> Franchise {
+    graph(
+        &[
+            tv(16498, "Shingeki no Kyojin", "Attack on Titan", 25, 2013),
+            tv(
+                20958,
+                "Shingeki no Kyojin Season 2",
+                "Attack on Titan Season 2",
+                12,
+                2017,
+            ),
+            tv(
+                110277,
+                "Shingeki no Kyojin: The Final Season",
+                "Attack on Titan Final Season",
+                16,
+                2020,
+            ),
+            tv(
+                131681,
+                "Shingeki no Kyojin: The Final Season Part 2",
+                "Attack on Titan Final Season Part 2",
+                12,
+                2022,
+            ),
+            Node {
+                id: 146984,
+                romaji: "Shingeki no Kyojin: The Final Season - Kanketsu-hen Zenpen",
+                english: "Attack on Titan Final Season THE FINAL CHAPTERS Special 1",
+                format: "SPECIAL",
+                episodes: 1,
+                year: 2023,
+            },
+        ],
+        &[
+            (20958, 16498),
+            (110277, 20958),
+            (131681, 110277),
+            (146984, 131681),
+        ],
+    )
+    .build(
+        target,
+        &["进击的巨人".to_string(), "進擊的巨人".to_string()],
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_alternate_title_leaves_the_final_season_its_own() {
+    for (target, title) in [
+        (
+            16498,
+            "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        ),
+        (
+            20958,
+            "[NC-Raws] 进击的巨人 The Final Season Part 2 / Kyojin F Part 2 - 04 (B-Global 1920x1080 AVC AAC MKV)",
+        ),
+        (
+            20958,
+            "[NC-Raws] 进击的巨人 The Final Season Part 2（泰配版） / Thai ver. - 01 (B-Global 1920x1080 HEVC AAC MKV)",
+        ),
+    ] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert!(
+            matches!(v, Verdict::Rival(_)),
+            "{title} for {target}: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn an_alternate_title_leaves_the_final_seasons_first_part_its_own() {
+    let title = "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)";
+    let v = identify(&aot_with_the_chinese_name(131681), title);
+    assert!(
+        matches!(&v, Verdict::Rival(r) if r.entry == Some(110277)),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn a_part_named_beside_the_final_season_is_that_parts() {
+    // The part in brackets of its own, or a word.
+    for title in [
+        "[7³ACG x Sakurato] Shingeki no Kyojin 進撃の巨人 The Final Season (Part.2) [BDRip 1080p x265 FLAC]",
+        "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+    ] {
+        let v = identify(&aot_with_the_chinese_name(110277), title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(131681)),
+            "{title}: {v:?}"
+        );
+        let v = identify(&aot_with_the_chinese_name(131681), title);
+        assert_eq!(v, Verdict::Target, "{title}");
+    }
+    // Refused for another season in the name of the part it is.
+    let title = "[naiyas] Attack on Titan - Shingeki no Kyojin (The Final Season Part 2) - (WEBDL 1080p HEVC - 10 AAC Multiple Subtitle)";
+    for target in [16498, 20958] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(131681)),
+            "{target}: {v:?}"
+        );
+    }
+    // A part no entry is named after is not the first one's either: RSS
+    // hands a refused release to the entry the refusal names.
+    let title =
+        "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv";
+    let v = identify(&aot_with_the_chinese_name(131681), title);
+    assert!(
+        !matches!(&v, Verdict::Rival(r) if r.entry == Some(110277)),
+        "{v:?}"
+    );
+    // Both parts in one box.
+    let title = "[Group] Shingeki no Kyojin (The Final Season Part 1+2) 01-28 [1080p]";
+    for target in [110277, 131681] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert_eq!(v, Verdict::Spans, "{target}");
+    }
+}
+
+#[test]
+fn an_alternate_title_does_not_make_the_final_season_its_later_parts() {
+    // By the Chinese name every entry of the final season looks alike. The
+    // numbers are the first part's.
+    for (target, title) in [
+        (
+            146984,
+            "[酷漫404][进击的巨人.最终季][1080P][WEB][02][日配][简中日特效字幕(内嵌+外挂)][MKV][字幕组招人內详]",
+        ),
+        (
+            131681,
+            "[酷漫404][进击的巨人.最终季][1080P][WEB][02][日配][简中日特效字幕(内嵌+外挂)][MKV][字幕组招人內详]",
+        ),
+        (
+            131681,
+            "[酷漫404][进击的巨人.最终季][1080P][WEB][01-16][日配][简日对白字幕+特效注解字幕(内嵌+外挂)][HEVC-10bit AAC][MKV][字幕组招人內详]",
+        ),
+    ] {
+        let v = identify(&aot_with_the_chinese_name(target), title);
+        assert!(
+            matches!(&v, Verdict::Rival(r) if r.entry == Some(110277)),
+            "{title}: {v:?}"
+        );
+        let v = identify(&aot_with_the_chinese_name(110277), title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+    // The special's own, its full name in brackets.
+    let title = "[台配] 进击的巨人 The Final Season 完结篇  (Attack on Titan: The Final Season - Kanketsu-hen) (Mandarin Chinese Dub) [繁字][CHT][國語][国语][中文配音][中配版] (Season 4 Part 3) (Shingeki no Kyojin) (進擊的巨人 完結篇)";
+    let v = identify(&aot_with_the_chinese_name(146984), title);
+    assert_eq!(v, Verdict::Target);
+    // The second part's own: a number only it has, and its part.
+    for title in [
+        "[Group][进击的巨人.最终季][76][1080p]",
+        "[Group][进击的巨人.最终季 Part 2][02][1080p]",
+    ] {
+        let v = identify(&aot_with_the_chinese_name(131681), title);
+        assert!(!v.is_veto(), "{title}: {v:?}");
+    }
+}
+
+#[test]
+fn an_alternate_title_beside_the_series_name_keeps_the_final_seasons_parts_apart() {
+    // (the alternate title, the entry it is set on, another part's release)
+    for (alternate, target, title) in [
+        // Part 1's sixteen episodes and part 2's twelve, for a special.
+        (
+            "Shingeki no Kyojin",
+            146984,
+            "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+        ),
+        (
+            "Shingeki no Kyojin",
+            162314,
+            "[ShouryuuReppa] Shingeki no Kyojin (The Final Season Part 2) 1080p [HEVC][x265][10bit][AAC]",
+        ),
+        // The other special's file.
+        (
+            "Shingeki no Kyojin",
+            162314,
+            "[Raze] Shingeki no Kyojin (Attack on Titan) - The Final Season Part 3 - Part 1 x265 10bit 1080p 143.8561fps.mkv",
+        ),
+        (
+            "AoT",
+            162314,
+            "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 01 (1080p) [16A521B0].mkv",
+        ),
+        // Hand-written: part 1's pack, named like the DBD-Raws box.
+        (
+            "进击的巨人",
+            131681,
+            "[Group] 进击的巨人 最终季 / Shingeki no Kyojin The Final Season [01-16][1080p]",
+        ),
+        // The specials' files, for the twelve episodes of part 2.
+        (
+            "Shingeki no Kyojin",
+            131681,
+            "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv",
+        ),
+        (
+            "Shingeki no Kyojin",
+            131681,
+            "[BDMV] Shingeki no Kyojin The Final Season Ep. 88-89 [ITA]",
+        ),
+        // Part 1's pack, dated by the year it began.
+        (
+            "Attack on Titan",
+            131681,
+            "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+        ),
+        // The first special's file, the second called what both are.
+        (
+            "Shingeki no Kyojin: The Final Season Part 3",
+            162314,
+            "[Raze] Shingeki no Kyojin (Attack on Titan) - The Final Season Part 3 - Part 1 x265 10bit 1080p 143.8561fps.mkv",
+        ),
+    ] {
+        let graph: FranchiseGraph = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/franchises/shingeki-no-kyojin.json"
+        ))
+        .unwrap();
+        let franchise = graph.build(target, &[alternate.to_string()]).unwrap();
+        let v = identify(&franchise, title);
+        assert!(v != Verdict::Target, "{alternate} on {target}: {title}");
+    }
+}
+
+#[test]
+fn an_alternate_title_leaves_each_part_of_the_final_season_its_own_releases() {
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/franchises/shingeki-no-kyojin.json"
+    ))
+    .unwrap();
+    for alternate in [
+        "Shingeki no Kyojin",
+        "Attack on Titan",
+        "Attack on Titan Season 4",
+        "Attack on Titan Final Season",
+    ] {
+        for (target, title) in [
+            (
+                110277,
+                "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+            ),
+            (
+                131681,
+                "[ShouryuuReppa] Shingeki no Kyojin (The Final Season Part 2) 1080p [HEVC][x265][10bit][AAC]",
+            ),
+            (
+                131681,
+                "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+            ),
+            (
+                146984,
+                "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 01 (1080p) [16A521B0].mkv",
+            ),
+            (
+                162314,
+                "Attack.on.Titan/Shingeki.no.Kyojin.The.Final.Season.Part.4.The.Final.Chapters.Special.2.1080p.CR.WEBRip.x264-Rapta",
+            ),
+        ] {
+            let franchise = graph.build(target, &[alternate.to_string()]).unwrap();
+            let v = identify(&franchise, title);
+            assert_eq!(v, Verdict::Target, "{alternate} on {target}: {title}");
+        }
+    }
+}
+
+/// Prowlarr's `S01` behind the words is no word on the season: they are.
+#[test]
+fn an_added_first_season_tag_does_not_hide_the_final_season() {
+    let mut show = graph(
+        &[
+            tv(1, "Hoshi no Umi", "Sea of Stars", 25, 2013),
+            tv(
+                2,
+                "Hoshi no Umi Season 2",
+                "Sea of Stars Season 2",
+                12,
+                2017,
+            ),
+            tv(
+                3,
+                "Hoshi no Umi: The Final Season",
+                "Sea of Stars Final Season",
+                16,
+                2021,
+            ),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    show.tvdb = [(1, 1), (2, 2), (3, 3)]
+        .into_iter()
+        .map(|(id, season)| TvdbRow {
+            id,
+            tvdb_id: 9,
+            season,
+            episode_offset: Some(0),
+        })
+        .collect();
+    for title in [
+        "[Group] Hoshi no Umi: The Final Season S01 [BD 1080p]",
+        "[Group] Hoshi no Umi (The Final Season) S01 [BD 1080p]",
+        "[Group] Hoshi no Umi The Final Season S01  - 01 ~ 16 [1080p]",
+    ] {
+        for other in [1, 2] {
+            let v = verdict(&show, other, title);
+            assert!(
+                matches!(&v, Verdict::Rival(r) if r.entry == Some(3)),
+                "{title} for {other}: {v:?}"
+            );
+        }
+        assert_eq!(verdict(&show, 3, title), Verdict::Target, "{title}");
     }
 }

@@ -3446,6 +3446,103 @@ mod tests {
     }
 
     #[test]
+    fn a_box_of_the_final_season_is_not_the_first_seasons() {
+        use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode};
+        let node = |id, romaji: &str, english: &str, native: &str, episodes, year| GraphNode {
+            id,
+            title_romaji: romaji.to_string(),
+            title_english: english.to_string(),
+            title_native: native.to_string(),
+            format: "TV".to_string(),
+            episodes: Some(episodes),
+            season_year: Some(year),
+            ..GraphNode::default()
+        };
+        let graph = FranchiseGraph {
+            nodes: vec![
+                node(
+                    16498,
+                    "Shingeki no Kyojin",
+                    "Attack on Titan",
+                    "進撃の巨人",
+                    25,
+                    2013,
+                ),
+                node(
+                    110277,
+                    "Shingeki no Kyojin: The Final Season",
+                    "Attack on Titan Final Season",
+                    "進撃の巨人 The Final Season",
+                    16,
+                    2021,
+                ),
+                node(
+                    131681,
+                    "Shingeki no Kyojin: The Final Season Part 2",
+                    "Attack on Titan Final Season Part 2",
+                    "進撃の巨人 The Final Season Part 2",
+                    12,
+                    2022,
+                ),
+            ],
+            edges: [(110277, 16498), (131681, 110277)]
+                .map(|(from, to)| GraphEdge {
+                    from,
+                    to,
+                    relation: "PREQUEL".to_string(),
+                })
+                .to_vec(),
+            ..FranchiseGraph::default()
+        };
+        // The alternate titles a person adds to find Chinese releases.
+        let chinese = ["进击的巨人", "進擊的巨人"].map(String::from);
+        let outcome = |id: i64, own: &[&str], alternates: &[String], title: &str, target| {
+            let mut aliases: Vec<String> = own.iter().map(|a| a.to_string()).collect();
+            aliases.extend_from_slice(alternates);
+            let gate = GatePrecompute::build(&aliases)
+                .with_franchise(Arc::new(graph.build(id, alternates).unwrap()));
+            classify_match_detailed(title, &aliases, &gate, &target, 0, true, 0)
+        };
+        let first = ["Shingeki no Kyojin", "Attack on Titan"];
+        let boxed = "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)";
+        for (title, target) in [
+            (boxed, SearchTarget::Episode(1)),
+            (boxed, SearchTarget::Episode(25)),
+            (
+                "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+                SearchTarget::Episode(8),
+            ),
+            (
+                "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+                SearchTarget::Single,
+            ),
+            // Dated by the year it began, for the first season's batch grab.
+            (
+                "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+                SearchTarget::Single,
+            ),
+        ] {
+            for alternates in [&[][..], &chinese] {
+                match outcome(16498, &first, alternates, title, target.clone()) {
+                    MatchOutcome::Rival(_, rival) => assert_eq!(rival.entry, Some(110277)),
+                    other => panic!("{title} with {alternates:?}: {other:?}"),
+                }
+            }
+        }
+        // The final season's own search keeps it.
+        let own = [
+            "Shingeki no Kyojin: The Final Season",
+            "Attack on Titan Final Season",
+        ];
+        for alternates in [&[][..], &chinese] {
+            assert!(matches!(
+                outcome(110277, &own, alternates, boxed, SearchTarget::Episode(1)),
+                MatchOutcome::Matched(_, Some(_))
+            ));
+        }
+    }
+
+    #[test]
     fn identify_reads_an_episode_title_that_spells_a_relatives_name() {
         // The episode's own title spells a relative's name; the franchise
         // reads 30 as the sequel's absolute number (24 + 6).

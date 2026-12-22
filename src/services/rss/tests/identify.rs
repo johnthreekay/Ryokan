@@ -1232,3 +1232,26 @@ fn a_season_zero_release_is_no_episode_of_the_series_beside_the_specials() {
             .is_none_or(|m| m.series.id == 2 || m.resolved_eps.is_empty())
     );
 }
+
+#[test]
+fn a_final_seasons_special_leaves_the_other_specials_release() {
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/franchises/shingeki-no-kyojin.json"
+    ))
+    .unwrap();
+    let node = graph.nodes.iter().find(|n| n.id == 162314).unwrap();
+    let mut second = series(1, node.id, &node.title_romaji, 1, 2023);
+    second.title_english = node.title_english.clone();
+    second.title_native = node.title_native.clone();
+    second.format = "SPECIAL".to_string();
+    second.alternate_titles = "Shingeki no Kyojin".to_string();
+    let franchise = graph.build(node.id, &["Shingeki no Kyojin".to_string()]);
+    let all = vec![SeriesMeta::from_series(&second).with_franchise(franchise.map(Arc::new))];
+    let release = item(
+        "[DameDesuYo] Shingeki no Kyojin (The Final Season – The Final Part) - Part 1 (1920x1080 10bit EAC3) [3D8DC3D4].mkv",
+    );
+    let taken = identified_series_match(&release, &all)
+        .found()
+        .is_some_and(|m| m.resolved_eps.contains(&1));
+    assert!(!taken, "the first special's file as the second's episode");
+}

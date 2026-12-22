@@ -22,6 +22,10 @@ pub(super) struct Claims {
     /// Every season the title names, season 0 aside.
     pub seasons: Vec<i32>,
     pub part: Option<i32>,
+    /// The part is not in the main name but in brackets beside it.
+    pub part_beside: bool,
+    /// `The Final Season`, a season with no number.
+    pub final_season: bool,
     /// First and last episode the title names.
     pub episodes: Option<(i32, i32)>,
     /// The number is marked as the last one (`13 END`).
@@ -37,8 +41,9 @@ pub(super) struct Claims {
 
 impl Claims {
     /// The claims of a parsed title. The part is `main_part`, read from
-    /// the main name: a `Part 2` in an episode's own title (`Tokyo Colony
-    /// No 1-Part 2`) is no claim about the show.
+    /// the main name, else the one right after `The Final Season`, which
+    /// is often in brackets. No other: a `Part 2` in an episode's own
+    /// title (`Tokyo Colony No 1-Part 2`) is no claim about the show.
     pub fn of(parsed: &ParsedTitle, main_part: Option<i32>) -> Self {
         let positive: Vec<i32> = parsed
             .seasons
@@ -52,7 +57,7 @@ impl Claims {
             [one] if !hint_only => Some(*one),
             _ => None,
         };
-        let part = main_part.filter(|p| *p > 0);
+        let part = main_part.or(parsed.final_season_part).filter(|p| *p > 0);
         let episodes = if parsed.extra || parsed.half_episode {
             None
         } else {
@@ -67,6 +72,8 @@ impl Claims {
             multi_season: positive.len() > 1,
             seasons: positive,
             part,
+            part_beside: main_part.is_none(),
+            final_season: parsed.final_season,
             episodes,
             finale: parsed.end_marker,
             special: parsed.special || parsed.is_season_zero(),
@@ -87,6 +94,7 @@ impl Claims {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Fits {
     pub season: Option<Fit>,
+    pub final_season: Option<Fit>,
     pub part: Option<Fit>,
     pub episode: Option<Fit>,
     pub year: Option<Fit>,
@@ -94,9 +102,10 @@ pub(super) struct Fits {
 }
 
 impl Fits {
-    fn all(&self) -> [(&'static str, Option<Fit>); 5] {
+    fn all(&self) -> [(&'static str, Option<Fit>); 6] {
         [
             ("season", self.season),
+            ("final season", self.final_season),
             ("part", self.part),
             ("episode", self.episode),
             ("year", self.year),
@@ -118,10 +127,13 @@ impl Fits {
 
     /// Some claim is `No`, and only numbering claims (season, part,
     /// episode): numbers a frame the franchise doesn't know could hold.
-    /// A year or format the entry fails is the title saying it is
-    /// another entry.
+    /// A final season, year or format the entry fails is the title saying
+    /// it is another entry.
     pub fn misnumbered_only(&self) -> bool {
-        self.incompatible() && self.year != Some(Fit::No) && self.format != Some(Fit::No)
+        self.incompatible()
+            && [self.final_season, self.year, self.format]
+                .iter()
+                .all(|f| *f != Some(Fit::No))
     }
 
     /// The first claim the entry fails, for reasons.
@@ -134,8 +146,11 @@ impl Fits {
 }
 
 pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
+    // `The Final Season 2 - 01` counts the final season's parts.
+    let final_part = claims.final_season && entry.final_season == Some(true);
     Fits {
         season: match claims.season {
+            Some(season) if final_part && entry.parts.contains(&season) => Some(Fit::Yes),
             Some(season) => Some(season_fit(entry, &[season])),
             None if !claims.multi_season => None,
             // A film or OVA comes beside the seasons a pack counts,
@@ -143,6 +158,10 @@ pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
             None if !entry.is_series() => Some(Fit::Unknown),
             None => Some(season_fit(entry, &claims.seasons)),
         },
+        final_season: entry
+            .final_season
+            .filter(|_| claims.final_season)
+            .map(|named| if named { Fit::Yes } else { Fit::No }),
         part: claims.part.map(|p| part_fit(entry, p)),
         episode: claims.episodes.map(|(first, last)| {
             // A special's number is no episode of a TV or movie entry.

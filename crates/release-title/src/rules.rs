@@ -22,7 +22,7 @@
 use super::anchors::title_words;
 use super::lexer::{Group, Kind, Sep, Tok, lex};
 use super::normalize::normalize;
-use super::vocab::{Class, classify, is_crc, word_ordinal};
+use super::vocab::{Class, classify, is_cjk_final_season, is_crc, word_ordinal};
 use super::{ClaimRule, EpisodeClaim, ParsedTitle, Seasons};
 
 struct Ctx<'a> {
@@ -421,6 +421,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         out.episodes = None;
     }
     out.seasons = seasons(&ctx);
+    (out.final_season, out.final_season_part) = final_season(&ctx);
     out.includes_specials = includes_specials(&ctx);
     (out.special, out.special_from_title_word) = special(&ctx, out.episodes.as_ref(), &out.seasons);
     out.tagged_special = tagged_special(&ctx, out.episodes.as_ref());
@@ -1689,6 +1690,11 @@ fn seasons(ctx: &Ctx) -> Seasons {
             Class::SeasonWord => match ctx.ordinal_before_season_word(i) {
                 // `2nd Season 12`: the number after is the episode.
                 Some(n) => explicit.push(n),
+                // `The Final Season 1-28` is one season, not 28.
+                None if is_final_season(ctx, i)
+                    && ctx
+                        .next(i)
+                        .is_some_and(|k| ctx.range_after(k, false).is_some()) => {}
                 None => season_word_numbers(ctx, i, &mut explicit),
             },
             Class::CjkOrdinal => {
@@ -1874,6 +1880,58 @@ fn is_extras_word(ctx: &Ctx, i: usize) -> bool {
         ctx.class[i],
         Class::Special | Class::Sp | Class::Movie | Class::Movies | Class::Extra
     ) || ctx.toks[i].lower == "extras"
+}
+
+fn is_final_season(ctx: &Ctx, i: usize) -> bool {
+    ctx.class[i] == Class::SeasonWord && ctx.prev(i).is_some_and(|p| ctx.toks[p].lower == "final")
+        || is_cjk_final_season(&ctx.toks[i].lower)
+}
+
+/// `The Final Season` / `最终季` in the name or in brackets, and the part
+/// of it: the one written right after (`(The Final Season) - Part 1`), or
+/// after the number the season also has (`(Season 4) Part 2`). Not in an
+/// episode's own title (`Show - S01E12 - The Final Season`).
+fn final_season(ctx: &Ctx) -> (bool, Option<i32>) {
+    let mut past_episode = false;
+    let named: Vec<usize> = (0..ctx.toks.len())
+        .filter(|&i| !ctx.skip[i])
+        .filter(|&i| {
+            let top = ctx.toks[i].depth == 0;
+            past_episode |= top && ctx.marks_episode(i);
+            is_final_season(ctx, i) && !(top && past_episode)
+        })
+        .collect();
+    if named.is_empty() {
+        return (false, None);
+    }
+    let part = named.iter().find_map(|&i| part_after(ctx, i)).or_else(|| {
+        (0..ctx.toks.len())
+            .filter(|&i| !ctx.skip[i] && ctx.season_marker_before(i).is_some())
+            .find_map(|i| part_after(ctx, ctx.prev(i)?))
+    });
+    (true, part)
+}
+
+/// The part named next after token `i`, a dash or brackets between them or
+/// not: `Final Season Part 2`, `(Final Season) - Part 2`, `Final Season
+/// [Part Two]`.
+fn part_after(ctx: &Ctx, i: usize) -> Option<i32> {
+    let mut at = ctx.next(i)?;
+    while matches!(
+        ctx.toks[at].kind,
+        Kind::Open(_) | Kind::Close(_) | Kind::SegDash | Kind::LeadDash
+    ) {
+        at = ctx.next(at)?;
+    }
+    if ctx.class[at] != Class::PartWord {
+        return None;
+    }
+    let n = ctx.next(at)?;
+    let part = match ctx.class[n] {
+        Class::Roman(n) | Class::WordNumber(n) => n,
+        _ => ctx.num(n)?.0,
+    };
+    i32::try_from(part).ok()
 }
 
 /// The end of a season range starting at `S01` (token `i`): `S01-04`,

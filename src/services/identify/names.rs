@@ -55,6 +55,8 @@ pub(super) struct NameForm {
     /// An uppercase Roman number after the first word (`Kizumonogatari
     /// II: Nekketsu-hen`, `Lupin III`): a movie series' part number.
     pub sequence: Option<i32>,
+    /// The name calls its season the last (`The Final Season`).
+    pub final_season: bool,
     /// The name carries a format word (`HUNTER×HUNTER OVA`).
     pub format_word: bool,
     /// Every word of the name ([`clean_words`]), what the tokens leave
@@ -89,6 +91,7 @@ impl NameForm {
             part,
             sequence,
             words: clean_words(raw),
+            final_season: parsed.final_season,
             ..Self::default()
         };
         let mut latin: Vec<String> = Vec::new();

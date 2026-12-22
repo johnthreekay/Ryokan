@@ -181,14 +181,33 @@ impl PreparedTitle {
 }
 
 /// [`identify`] for a [`PreparedTitle`].
-///
+pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
+    let named = named_for(franchise, &title.view);
+    let verdict = verdict_in(named, title);
+    // The alternate titles can still refuse a title the target doesn't fit:
+    // `Shingeki no Kyojin The Final Season Ep. 88-89` is not part 2's twelve
+    // episodes.
+    if !std::ptr::eq(named, franchise)
+        && !verdict.is_veto()
+        && Evidence::own(named.target(), &title.view)
+            .fits
+            .incompatible()
+    {
+        let by_alternates = verdict_in(franchise, title);
+        if by_alternates.is_veto() {
+            return by_alternates;
+        }
+    }
+    verdict
+}
+
 /// A lone first-season tag is written on every entry by some groups, by
 /// Prowlarr's and Jackett's Nyaa and by their AnimeBytes, so it rules no
 /// entry out: a rival that wins the title without the tag wins it with
 /// the tag, on its words or on another claim the target fails
 /// ([`fails_past_its_tag`]). Not on being named in full alone: `The Rose
 /// of Versailles Season 1` says the series and not the film of that name.
-pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
+fn verdict_in(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
     let counted = shared::counted(franchise, &title.view);
     let view = counted.as_ref().unwrap_or(&title.view);
     // Seasons named by their marks alone (`K-On!` / `K-On!!`) clean to one
@@ -237,15 +256,33 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
 }
 
 /// Whether the target fails a claim that says more than a first-season
-/// tag: a year, a format, a part, or episodes that start past its own. A
-/// run that starts among them and ends later (`S01 [01-26]` of a
-/// 25-episode season) is that season with something counted in.
+/// tag: the final season, a year, a format, a part, or episodes that start
+/// past its own. A run that starts among them and ends later (`S01
+/// [01-26]` of a 25-episode season) is that season with something counted
+/// in.
 fn fails_past_its_tag(target: &EntryCard, claims: &Claims) -> bool {
     let fits = structure::fit(target, claims);
-    [fits.year, fits.format, fits.part].contains(&Some(Fit::No))
+    [fits.final_season, fits.year, fits.format, fits.part].contains(&Some(Fit::No))
         || claims
             .episodes
             .is_some_and(|(first, _)| structure::episode_fit(target, first, first) == Fit::No)
+}
+
+/// The franchise with the target's names as they count for this title.
+///
+/// An alternate title is mostly the show's plain name (`Attack on Titan`,
+/// `进击的巨人`), which every release of the final season says in full,
+/// whichever part it is of: a one-episode special took the first part's 16
+/// episodes by it. The parts' own titles tell them apart, so beside those
+/// it doesn't count. It does for a title that says none of them.
+fn named_for<'f>(franchise: &'f Franchise, view: &TitleView) -> &'f Franchise {
+    franchise
+        .own_titled
+        .as_deref()
+        .filter(|own| {
+            view.claims.final_season && !Evidence::own(own.target(), view).said.is_empty()
+        })
+        .unwrap_or(franchise)
 }
 
 fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
@@ -261,6 +298,17 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     if all.iter().all(|e| e.said.is_empty()) {
         return Verdict::Neither;
     }
+    // A part in brackets that no entry has (`Part 3` of the final season,
+    // for the two specials that are it) rules the other parts out and
+    // leaves nobody else in doubt.
+    let part_is_nobodys =
+        view.claims.part_beside && all.iter().all(|e| e.fits.part != Some(Fit::Yes));
+    let settle_part = |e: &mut Evidence| {
+        if part_is_nobodys && e.fits.part == Some(Fit::Unknown) {
+            e.fits.part = None;
+        }
+    };
+    settle_part(&mut t);
     // A number that is another entry's in the numbering the two share fits
     // no other way of counting.
     let holders = shared::holders(franchise, view, &all);
@@ -280,6 +328,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .filter(|(i, _)| *i != franchise.target && !all[*i].said.is_empty())
         .map(|(i, r)| {
             let mut r = Evidence::against(r, target, view);
+            settle_part(&mut r);
             if holders[i] == Some(franchise.target) {
                 r.fits.episode = Some(Fit::No);
             }
@@ -301,7 +350,10 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let dated_later = later.is_some() && !structure::is_the_films_year(franchise, &view.claims);
     // Another show the title carries the target's name on to.
     let namesake = view.carried_past_the_year(franchise, &names, &t);
-    if !dated_later && namesake.is_none() && spans(franchise, view, &t, &all) {
+    // `The Final Season` is one season: a pack of it is no pack across the
+    // others, however many episodes it counts.
+    let another_season = t.fits.final_season == Some(Fit::No) && !view.claims.multi_season;
+    if !dated_later && !another_season && namesake.is_none() && spans(franchise, view, &t, &all) {
         return Verdict::Spans;
     }
 
@@ -495,6 +547,21 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             }),
         };
     }
+    if view.claims.final_season
+        && !view.claims.multi_season
+        && let Some(r) = the_final_season(franchise, &t, view)
+    {
+        let part = view
+            .claims
+            .part
+            .filter(|_| r.fits.part == Some(Fit::Yes))
+            .map_or(String::new(), |part| format!("'s part {part}"));
+        let reason = format!(
+            "the title says the final season{part}, which is {}",
+            r.entry.title
+        );
+        return rival(r.entry, Tier::Structure, reason);
+    }
     if ties.is_empty() {
         return Verdict::Target;
     }
@@ -646,6 +713,66 @@ fn first_season_as_much(other: &EntryCard, named: &EntryCard) -> bool {
     }
 }
 
+/// The entry a title's `The Final Season` means, when that is not the
+/// target. The title's numbers may fit no part of it (a box of all three
+/// counts 01-28). Nor need its year for a target the title rules out:
+/// `S04 - 2020` is the final season AniList dates 2021, and never the
+/// first. Nor need it share a word with the title: a name in Chinese is
+/// known by the target's alternate title alone.
+fn the_final_season<'f>(
+    franchise: &'f Franchise,
+    t: &Evidence,
+    view: &TitleView,
+) -> Option<Evidence<'f>> {
+    let target = franchise.target();
+    // For another season, and for a part of another year, whoever fits best.
+    let elsewhere = t.fits.final_season == Some(Fit::No) || t.fits.year == Some(Fit::No);
+    // A word of the target's own titles in the name (a spin-off's) is not
+    // the final season's. Not its synonyms, which AniList lists apart for
+    // each entry, nor its alternate titles, which only the target has.
+    let titles = Evidence::with_fields(target, view, |f| {
+        f != Field::Alternates && NameFields::CANONICAL.contains(&f)
+    });
+    let r = franchise
+        .entries()
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != franchise.target)
+        .map(|(_, entry)| Evidence::against(entry, target, view))
+        .filter(|r| r.fits.final_season == Some(Fit::Yes))
+        .filter(|r| elsewhere || !r.fits.incompatible() || r.fits.misnumbered_only())
+        .filter(|r| r.said.is_superset(&titles.said))
+        .min_by_key(|r| {
+            (
+                !r.entry.on_chain,
+                r.fits.incompatible(),
+                r.fits.incompatible() && !r.fits.misnumbered_only(),
+                r.unsaid_marked.unwrap_or(usize::MAX),
+            )
+        })?;
+    let names_r_better = r
+        .unsaid_marked
+        .zip(titles.unsaid_marked)
+        .is_some_and(|(theirs, own)| theirs < own);
+    let means_r = match (t.fits.final_season, t.fits.part) {
+        (Some(Fit::No), _) => true,
+        (Some(Fit::Yes), Some(Fit::No)) => r.fits.part != Some(Fit::No),
+        // `The Final Season (2020)` is no part AniList dates 2022.
+        (Some(Fit::Yes), _) if t.fits.year == Some(Fit::No) => names_r_better,
+        // An alternate title alone names every entry of the final season
+        // alike. With numbers of its own, the one whose own titles add
+        // nothing to it is meant.
+        (Some(Fit::Yes), _) => {
+            titles.said.is_empty()
+                && !r.fits.incompatible()
+                && r.fits.episode == Some(Fit::Yes)
+                && names_r_better
+        }
+        _ => false,
+    };
+    means_r.then_some(r)
+}
+
 /// Whether a rival that fits every claim names the title at least as
 /// well as the target and fits as well.
 fn ties_with(t: &Evidence, r: &Evidence) -> bool {
@@ -710,6 +837,7 @@ pub struct Tie {
 /// never makes a tie.
 pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
     let view = TitleView::of(parsed);
+    let franchise = named_for(franchise, &view);
     let t = Evidence::own(franchise.target(), &view);
     if t.said.is_empty() {
         return None;
@@ -762,6 +890,7 @@ fn ties<'a>(
 /// the entries AniList has under that name, and still not the 1995 film.
 pub fn may_be_a_series_episode(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
     let view = TitleView::of(parsed);
+    let franchise = named_for(franchise, &view);
     let target = franchise.target();
     let t = Evidence::own(target, &view);
     let nothing_to_go_by = franchise.entries().len() == 1 || view.claims.season.is_some();
@@ -830,6 +959,7 @@ pub fn may_count_its_parts(
 /// `Jujutsu Kaisen` or `Jujutsu Kaisen 0 Interview`.
 pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
     let view = TitleView::of(parsed);
+    let franchise = named_for(franchise, &view);
     let target = franchise.target();
     let t = Evidence::own(target, &view);
     // What is left of the CJK text once the target's own runs are out.

@@ -413,6 +413,147 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[CameEsp] Shingeki no Kyojin - The Final Season (2023) - 02 [1080p][ESP-ENG][mkv].mkv",
         AnotherShow,
     ),
+    // A box of the final season's three parts, counted from 1. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        20958,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Spans,
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+        Spans,
+    ),
+    // The same box, its range right after the words. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+        Target,
+    ),
+    (
+        "shingeki-no-kyojin",
+        146984,
+        "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+        Rival(NamesFully, 110277),
+    ),
+    // The final season in brackets, beside the first season's name. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+        Target,
+    ),
+    // Dated by the year it began, where AniList has the next. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "Attack on Titan/Shingeki no Kyojin The Final Season/Season 4/S04 - 2020 1080p WEBRip 10bits x265-Rapta",
+        Target,
+    ),
+    // One part of it, the words in brackets and the part after them. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+        Rival(Structure, 110277),
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+        Target,
+    ),
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+        Rival(Structure, 131681),
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+        Target,
+    ),
+    // The part after the season's number. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        110277,
+        "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+        Rival(Structure, 131681),
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+        Target,
+    ),
+    // Its last special keeps the release that counts the specials. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        162314,
+        "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv",
+        Target,
+    ),
+    // The other special, its part in brackets and the show's tag. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        146984,
+        "[Yacef] Shingeki no Kyojin (Attack on Titan): The Final Season Part 3 - SP2 (S04E30) (WEB - HEVC x265 10bit)",
+        Rival(Structure, 162314),
+    ),
+    // Its second part, not season 2 and not its last special. (Nyaa.)
+    (
+        "shingeki-no-kyojin",
+        20958,
+        "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+        Rival(Structure, 131681),
+    ),
+    (
+        "shingeki-no-kyojin",
+        131681,
+        "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+        Target,
+    ),
+    (
+        "shingeki-no-kyojin",
+        162314,
+        "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+        Rival(Structure, 131681),
+    ),
     // The show's first year, on its second season.
     (
         "shingeki-no-kyojin",

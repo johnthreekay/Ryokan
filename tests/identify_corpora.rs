@@ -363,10 +363,10 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
     const RECOGNIZED_MIN: usize = 16_117;
-    const MISSED_MAX: usize = 1_249;
-    const BLOCKED_MIN: usize = 6_576;
-    const WRONG_TARGET_MAX: usize = 1_180;
-    const WRONG_TIE_MAX: usize = 294;
+    const MISSED_MAX: usize = 1_254;
+    const BLOCKED_MIN: usize = 6_591;
+    const WRONG_TARGET_MAX: usize = 1_177;
+    const WRONG_TIE_MAX: usize = 283;
 
     let judged = judge_corpus();
     let count = |f: fn(&Judged) -> bool| judged.iter().filter(|j| f(j)).count();

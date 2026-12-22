@@ -224,6 +224,10 @@ pub struct EntryCard {
     /// season; season 1 for a first TV entry with neither.
     pub(super) seasons: Vec<i32>,
     pub(super) parts: Vec<i32>,
+    /// Whether a name of the entry calls it the final season. `None` in a
+    /// franchise with no entry named so, where a title's `The Final
+    /// Season` picks out nothing.
+    pub(super) final_season: Option<bool>,
     /// A movie series' part number (`Kizumonogatari II`).
     pub(super) sequence: Option<i32>,
     pub(super) frames: Frames,
@@ -284,6 +288,9 @@ pub struct Franchise {
     /// The target is filed among a show's specials
     /// ([`FranchiseGraph::is_among_specials`]).
     pub(super) among_specials: bool,
+    /// The franchise without the target's alternate titles, for a target
+    /// whose own titles call it the final season.
+    pub(super) own_titled: Option<Box<Franchise>>,
 }
 
 impl Franchise {
@@ -415,8 +422,10 @@ impl FranchiseGraph {
         }
         let chain = self.chain_from(target);
         let mut spans = shared::spans_of(self);
+        let has_final_season = entries.iter().any(|e| e.final_season == Some(true));
         for entry in &mut entries {
             entry.on_chain = chain.contains(&entry.id);
+            entry.final_season = entry.final_season.filter(|_| has_final_season);
             entry.frames.spans = spans.remove(&entry.id).unwrap_or_default();
         }
         for edge in &self.edges {
@@ -429,6 +438,36 @@ impl FranchiseGraph {
                 && !entry.sequels.contains(&after)
             {
                 entry.sequels.push(after);
+            }
+        }
+        let final_season = entries[target_index].final_season == Some(true);
+        let own_titled = if final_season && !alternates.is_empty() {
+            self.build_with_names(target, &[], names)
+                .filter(|own| own.target().final_season == Some(true))
+                .map(Box::new)
+        } else {
+            None
+        };
+        // The final season is its own part 1 once another entry is named its
+        // part 2: `The Final Season Part 2` is not it. By its own titles: a
+        // special that a person also calls `The Final Season` is no part 1.
+        let second_parts: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.final_season == Some(true) && e.parts.contains(&2))
+            .flat_map(|e| e.exact_names.iter().cloned())
+            .collect();
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let own_names = match &own_titled {
+                Some(own) if i == target_index => &own.target().exact_names,
+                _ => &entry.exact_names,
+            };
+            if entry.final_season == Some(true)
+                && entry.parts.is_empty()
+                && own_names
+                    .iter()
+                    .any(|name| second_parts.contains(&format!("{name}part2")))
+            {
+                entry.parts.push(1);
             }
         }
         // A first TV entry with no season marker and no TVDB row is
@@ -449,6 +488,7 @@ impl FranchiseGraph {
             place_in_run: self.place_in_run(target, &entries),
             among_specials: self.is_among_specials(&entries[target_index]),
             entries,
+            own_titled,
         })
     }
 
@@ -651,6 +691,10 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
             }
         }
     }
+    let final_season = NameFields::ALL
+        .iter()
+        .flat_map(|field| names.get(*field))
+        .any(|form| form.final_season);
     let title = [&node.title_romaji, &node.title_english, &node.title_native]
         .into_iter()
         .find(|t| !t.trim().is_empty())
@@ -686,6 +730,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         names,
         seasons,
         parts,
+        final_season: Some(final_season),
         sequence,
         frames: Frames {
             absolute,

@@ -145,6 +145,12 @@ pub struct ParsedTitle {
     /// Vertical resolution (1080 for `1080p` or `1920x1080`).
     pub resolution: Option<u32>,
     pub seasons: Seasons,
+    /// The title calls its season the last and gives no number for it
+    /// (`The Final Season`, `最终季`), in the name or a note beside it.
+    /// Which season that is, only the show's entries can say.
+    pub final_season: bool,
+    /// The part of it the title names right after those words.
+    pub final_season_part: Option<i32>,
     pub episodes: Option<EpisodeClaim>,
     /// A bare number right after the title (`[EA]Dark_Gathering_24_`,
     /// `Mob Psycho 100 (BD)`). Only series context can say whether it is
@@ -1358,6 +1364,94 @@ mod tests {
         assert!(z.notes.is_empty(), "{:?}", z.notes);
         assert_eq!(zones("[Group][Show][01][1080p]").names, ["Show"]);
         assert!(zones("S02E04E05.720p.BluRay-FUTV").names.is_empty());
+    }
+
+    #[test]
+    fn a_final_season_is_read_from_the_name_and_its_notes() {
+        for title in [
+            "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+            "[AnimeRG] Shingeki no Kyojin (The Final Season) - 08 [1080p 10bit Dual Audio] (Attack on Titan - 67).mkv",
+            "[SubsPlease] Shingeki no Kyojin - The Final Season Part 3 - 02 (1080p) [49B60365].mkv",
+            "[Group][番組 最终季][01][1080p]",
+            "[Group][番組最終季][01][1080p]",
+            "[Group] Show - 05 [1080p] (Show The Final Season)",
+        ] {
+            assert!(super::parse(title).final_season, "{title}");
+        }
+        for title in [
+            "[Group] Show - 05 [1080p]",
+            "[Group] Show: The Final - 05 [1080p]",
+            "[Group] Show Season 3 - 12 FINAL [1080p]",
+            "[Group] Show - S01E12 - The Final Season [1080p]",
+        ] {
+            assert!(!super::parse(title).final_season, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_range_after_the_final_season_is_no_list_of_seasons() {
+        for (title, seasons) in [
+            (
+                "[Sunshine] Shingeki no Kyojin - The Final Season 1-28",
+                &[][..],
+            ),
+            ("[Group] Show The Final Season 01-28 [1080p]", &[]),
+            // A lone number counts its parts.
+            (
+                "[AnaF] Shingeki no Kyojin - The Final Season 2 - 01 [B7F41CBC].mkv",
+                &[2],
+            ),
+            ("[Group] Show Season 1-4 [1080p]", &[1, 2, 3, 4]),
+        ] {
+            assert_eq!(super::parse(title).seasons.numbers, seasons, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_final_seasons_part_is_the_one_named_right_after_it() {
+        for (title, part) in [
+            (
+                "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+                Some(1),
+            ),
+            (
+                "[7³ACG x Sakurato] Shingeki no Kyojin 進撃の巨人 The Final Season (Part.2) [BDRip 1080p x265 FLAC]",
+                Some(2),
+            ),
+            (
+                "[Marchi&NB] Shingeki no Kyojin, The Final Season [Part Two] - Bluray (Arabic Subtitle)",
+                Some(2),
+            ),
+            (
+                "[Dough-Fansubs] Beastars S03E01-12 [1080p NF WEB-DL AAC][Beastars Final Season Part 1]",
+                Some(1),
+            ),
+            // After the number the season also has.
+            (
+                "[Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season",
+                Some(2),
+            ),
+            (
+                "[Group] Show S04 Part 2 [1080p] (Show Final Season)",
+                Some(2),
+            ),
+            // An episode's own part.
+            (
+                "[Group] Show S04E05 - Name Part 2 [1080p] (Show Final Season)",
+                None,
+            ),
+            // The special's own two parts.
+            (
+                "[Anime Land] Shingeki no Kyojin (The Final Season – The Final Part) - Part 2 (1080p HEVC AAC) ARABIC [BFC8AD0A].mkv",
+                None,
+            ),
+            ("[Group] Show The Final Season [1080p]", None),
+            ("[Group] Show The Final Season - 02 [1080p]", None),
+            ("[Group] Show Part 2 - 05 [1080p]", None),
+            ("[Group] Show Season 3 Part 2 - 05 [1080p]", None),
+        ] {
+            assert_eq!(super::parse(title).final_season_part, part, "{title}");
+        }
     }
 
     #[test]

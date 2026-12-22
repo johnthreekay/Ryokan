@@ -67,6 +67,7 @@ record it).
 | `episodes` | the episode claim: a list, or `{first, last}` for a range; `null` means not checked. A special, extra or half episode names no slot, so `release_episodes()` is empty for those even when a claim exists | none |
 | `ambiguous` | a bare number after the title that only series context can place (`null` = none) | not checked |
 | `special`, `includes_specials`, `extra`, `half_episode` | flags | false |
+| `final_season` | the title says `The Final Season` / `最终季`, a season with no number | false |
 | `version` | release revision (`v2`, uppercase `REPACK` / `PROPER`) | 1 |
 | `resolution` | vertical resolution | not checked |
 | `year` | year token | not checked |

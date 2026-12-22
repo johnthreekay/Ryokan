@@ -242,10 +242,14 @@ missed [163133] [163133: rival 182158 (names_more)] relatives [182158: target] x
     [Erai-raws] Senpai wa Otokonoko - Ame Nochi Hare [1080p CR WEB-DL AVC AAC][MultiSub] [BATCH]
 missed [163142] [163142: rival 172192 (names_fully)] relatives [] x2
     [Doomdos] - A Returner's Magic Should Be Special Season2 - 第01话 - [1080p BILIBILI COM WEB-DL]
-missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 110277 (structure)] relatives [] x1
-    [IceBlue] Shingeki no Kyojin (Final Season) - 65 [Multi-Sub][Legendado] 1080p (Attack on Titan)
-missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 131681 (names_fully)] relatives [110277: rival 131681 (names_fully), 131681: target] x1
+missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 110277 (structure)] relatives [110277: target, 131681: rival 110277 (marker)] x1
+    Shingeki no Kyojin - The Final Season - End (Eng).ass
+missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 110277 (structure)] relatives [] x3
+    [DameDesuYo] Shingeki no Kyojin (The Final Season – The Final Part) - Part 1 (1920x1080 10bit EAC3) [3D8DC3D4].mkv
+missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 131681 (structure)] relatives [110277: rival 131681 (structure), 131681: target] x1
     [Erai-raws] Shingeki no Kyojin - The Final Season Part 2 - 12 END [1080p][Multiple Subtitle][D3F79E86].mkv
+missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 131681 (structure)] relatives [] x3
+    [Salieri] Attack On Titan - Shingeki No Kyojin Final Season Part 2 BD - (1080p) (HDR) [Dual Audio]
 missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 20958 (structure)] relatives [] x1
     [GapMoe] Attack on Titan S02 REPACK (2013) (1080p BluRay HEVC Dual-Audio FLAC 2.0)
 missed [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 21281 (names_more)] relatives [] x1
@@ -612,8 +616,6 @@ missed [856] [856: rival 21218 (names_more)] relatives [21218: target] x4
     [BlurayDesuYo] Utawarerumono - Itsuwari no Kamen - BD Box 1 (BD 1280x720 10bit AAC)
 missed [87, 88, 1090, 1091, 1092, 5270, 7060, 7113, 18449, 19977, 105595, 113138, 114841, 139273] [105595: rival 113971 (structure)] relatives [80: rival 113971 (structure), 95: rival 113971 (structure), 113971: target] x5
     MOBILE SUIT GUNDAM HATHAWAY The Sorcery of Nymph Circe 2026 REPACK 1080p AMZN WEB-DL Dual-Audio DDP 5.1 H.264-ppkhoa | Kidou Senshi Gundam: Senkou no Hathaway - Circe no Majo | 機動戦士ガンダム 閃光のハサウェイ キルケーの魔女
-missed [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 149073, 168013, 169402, 182896, 194403, 204356, 211711] [182896: rival 185736 (structure)] relatives [21459: rival 182896 (names_fully)] x1
-    [ToonsHub] My Hero Academia FINAL SEASON S01E12 1080p BILI WEB-DL AAC2.0 H.265 (Boku no Hero Academia FINAL SEASON, Multi-Subs)
 missed [87528, 106223, 131680, 155017] [155017: rival 97940 (names_fully)] relatives [97940: target] x1
     [Ohys-Raws] Black Clover - 11 (TX 1280x720 x264 AAC).mkv
 missed [8769] [8769: rival 10108 (names_more)] relatives [13659: rival 10108 (names_more), 18857: rival 10108 (names_more)] x1
@@ -710,12 +712,8 @@ tie [109261] [109261: target] relatives [103572: rival 109261 (structure), 16332
     [IceBlue] Go-toubun no Hanayome (Season 2) - 01 [Multi-Sub][Legendado] 1080p WEB-DL (The Quintessential Quintuplets)
 tie [109261] [] relatives [103572: rival 109261 (structure), 163327: tie 109261, 177191: tie 109261] x1
     The.Quintessential.Quintuplets.S02.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD
-tie [110277, 131681, 146984, 162314] [110277: target, 131681: tie 110277, 146984: tie 110277] relatives [16498: tie 110277] x1
-    [Anime Time] Shingeki no Kyojin - The Final Season Part 3 - Part 2 (Season 04 - 32-36) [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] Attack on Titan Season 4
-tie [110277, 131681, 146984, 162314] [110277: tie 16498, 131681: rival 16498 (marker)] relatives [16498: tie 110277] x1
-    [ShouryuuReppa] Shingeki no Kyojin: The Final Season - Kanketsu-hen 1080p [Multi-subs][HEVC][x265][10bit][AAC]
-tie [110277, 131681, 146984, 162314] [] relatives [16498: tie 110277] x3
-    Attack.on.Titan.S04.P1.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD
+tie [110277, 131681, 146984, 162314] [] relatives [16498: tie 20811] x1
+    Attack.on.Titan.S04.P3.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD
 tie [112177] [112177: target] relatives [102926: tie 112177] x1
     [Lilith-Raws] Nakanohito Genome [Jikkyouchuu] - OVA [Baha][WEB-DL][1080p][AVC AAC][CHT][MKV].srt
 tie [112641] [112641: target] relatives [101921: tie 112641] x2
@@ -752,10 +750,8 @@ tie [1531, 1815, 3221, 6330, 6572, 7375, 12823, 14957, 17551] [] relatives [355:
     Shakugan.no.Shana.OVA.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD
 tie [15809] [15809: target] relatives [130592: tie 15809] x1
     [Exiled-Destiny] The Devil Is A Part Timer
-tie [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 146984 (names_fully), 146984: target] relatives [110277: rival 146984 (names_fully), 131681: tie 16498] x9
+tie [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 146984 (names_fully), 146984: target] relatives [110277: rival 146984 (names_fully), 131681: tie 139754] x9
     [ASW] Shingeki no Kyojin - The Final Season Part 3 - 02 [1080p HEVC x265 10Bit][AAC]
-tie [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: tie 110277] relatives [110277: tie 16498, 131681: rival 16498 (marker)] x1
-    Shingeki no Kyojin - The Final Season - End (Eng).ass
 tie [166715] [] relatives [4898: rival 20606 (structure), 20606: target, 21425: tie 9136] x1
     [Holomux] Black Butler Season 3 (BD 1080p x264 Hi10P FLAC) [Dual Audio] | Black Butler: Book of Circus | Kuroshitsuji: Book of Circus
 tie [170083] [] relatives [223: tie 813] x1
@@ -778,8 +774,6 @@ tie [18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754] 
     Shingeki no Kyojin OVAs (Attack on Titan) 1-8 Batch
 tie [18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754] [] relatives [16498: tie 110277] x5
     [Breeze] Shingeki no Kyojin OAD (Attack on Titan OVA) [1080p BD][AV1][dual audio]
-tie [18397, 20691, 20811, 99634, 108942, 110277, 120257, 131681, 139754, 146984, 162314] [110277: tie 16498, 131681: tie 16498, 146984: tie 16498] relatives [16498: tie 99147] x1
-    [NanakoRaws] Shingeki no Kyojin The Final Season Part 3 Part 2 END (NHKG 1920x1080 HEVC 10bit AAC).mkv (include JPsub)
 tie [1852] [1852: tie 7062] relatives [7062: tie 1852] x1
     [Yousei-raws] Hidamari Sketch [DVDrip 1256x720 x264 FLAC]
 tie [18617, 18619, 21649, 99938, 107208, 114052, 124115, 132420, 144803, 154100, 154146, 154147, 176663] [] relatives [14131: rival 99938 (names_more), 202390: tie 124115] x1
@@ -870,8 +864,6 @@ tie [8675] [8675: tie 20448] relatives [10119: rival 8675 (names_fully), 20448: 
     [Coalgirls]_Seitokai_Yakuindomo_(1280x720_Blu-Ray_FLAC)
 tie [8687] [8687: tie 501] relatives [501: tie 2471, 2471: tie 501] x1
     NEW Doraemon Assorted BATCH [Orange-Flash]
-tie [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 149073, 168013, 169402, 182896, 194403, 204356, 211711] [182896: tie 21459] relatives [21459: tie 182896] x4
-    [Erai-raws] Boku no Hero Academia Final Season - More [1080p CR WEB-DL AVC AAC][MultiSub][D90BB796]
 tie [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 149073, 168013, 169402, 194403, 204356, 211711] [] relatives [21459: tie 182896] x1
     [IceBlue] Boku no Hero Academia OVA's - [Multi-Sub][Legendado] 1080p WEBRip
 tie [894, 895, 896, 897, 898, 899, 900, 901, 902, 903, 904, 905, 906, 984, 985, 986, 5152, 6714, 10017, 12231, 14837, 20778, 138864] [] relatives [223: tie 813, 813: tie 223] x2
@@ -890,9 +882,7 @@ tie [98502, 98580, 107717, 132096, 136436, 137804] [] relatives [21776: tie 1077
     [BlurayDesuYo] Kobayashi-san Chi no Maid Dragon S - 13 OVA (BD 1920x1080 10bit AAC) [D93B9111].mkv
 tie [98505] [98505: rival 101595 (names_more)] relatives [129759: tie 101595] x1
     Princess Principal - Crown Handler Chapter 2 + Extras [US BDMV]
-tie [99147, 104578] [] relatives [16498: rival 131681 (structure), 110277: tie 131681] x1
-    [BDMV] Attack on Titan Season 4 Part 2 [US]
-tie [99147, 104578] [] relatives [16498: tie 110277] x1
+tie [99147, 104578] [] relatives [16498: tie 18397] x1
     [NeoLX] Shingeki no Kyojin - Season 4 - Part 3 - Episode 2 [v1][END][1080p x264 WEBRIP][Multiple Subtitles].mkv
 wrong [100183] [] relatives [11757: target] x1
     Sword.Art.Online.Alternative.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.LPCM.x265-iAHD
@@ -988,8 +978,8 @@ wrong [109261] [109261: target] relatives [103572: rival 109261 (structure), 163
     [IceBlue] Go-toubun no Hanayome (Season 2) - 01 [Multi-Sub][Legendado] 1080p WEB-DL (The Quintessential Quintuplets)
 wrong [109492] [] relatives [103900: target] x1
     [BlackRabbit] We Never Learn - BOKUBEN (2019) - S00 [Bluray-1080p][Opus 2.0][AV1]
-wrong [110277, 131681, 146984, 162314] [] relatives [16498: target] x3
-    [BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x264 10bit FLAC)
+wrong [110277, 131681, 146984, 162314] [] relatives [16498: target] x1
+    [Judas] Shingeki no Kyojin (Attack on Titan) - S04E29-31v2 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)
 wrong [11099, 12015, 12017] [] relatives [9941: target] x2
     [AI-Raws] TIGER&BUNNY TV+OVA+Movie Complete Series BDRip 1080p MKV
 wrong [111729, 112323, 143846, 145560, 146921] [] relatives [100668: target] x1
@@ -1134,7 +1124,9 @@ wrong [163133] [163133: rival 182158 (names_more)] relatives [182158: target] x4
     [Erai-raws] Senpai wa Otokonoko - Ame Nochi Hare [1080p CR WEB-DL AVC AAC][MultiSub] [BATCH]
 wrong [1648] [] relatives [1127: target] x1
     [Exiled-Destiny] UFO Ultramaiden Valkyrie 4 [Dual Audio]
-wrong [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 131681 (names_fully)] relatives [110277: rival 131681 (names_fully), 131681: target] x1
+wrong [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 110277 (structure)] relatives [110277: target, 131681: rival 110277 (marker)] x1
+    Shingeki no Kyojin - The Final Season - End (Eng).ass
+wrong [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival 131681 (structure)] relatives [110277: rival 131681 (structure), 131681: target] x1
     [Erai-raws] Shingeki no Kyojin - The Final Season Part 2 - 12 END [1080p][Multiple Subtitle][D3F79E86].mkv
 wrong [16498, 18397, 20691, 20692, 20811, 99634, 100465, 108942, 119113, 120257, 139754, 146984, 162314] [16498: rival by year] relatives [110277: rival by year, 131681: target] x2
     [CameEsp] Shingeki no Kyojin - The Final Season (2023) - 02 [1080p][ESP-ENG][mkv].mkv
@@ -1198,8 +1190,6 @@ wrong [182578, 213657] [] relatives [158898: target] x22
     Mission Yozakura Family S02E13 Family Restaurant Meeting With Dad 1080p DSNP WEB-DL AAC2.0 H.264-VARYG (Yozakura-san Chi no Daisakusen 2nd Season, Multi-Subs)
 wrong [1830, 3593, 6743, 98547, 102573] [] relatives [856: target] x1
     Utawarerumono [GerJap-Dub][GerEng-Sub][THORA][Xell][720P][BD]
-wrong [18397, 20691, 20811, 99634, 108942, 110277, 120257, 131681, 139754, 146984, 162314] [] relatives [16498: target] x2
-    [Furretar] 台配 - 进击的巨人 The Final Season 完结篇 (Attack on Titan: The Final Season - Kanketsu-hen) (Mandarin Chinese Dub) (Matching Soft Subs) [繁字][CHT][國語][国语][中文配音][中配版] (Season 4 Part 3) (Shingeki no Kyojin) (進擊的巨人 完結篇)
 wrong [1859, 87501] [] relatives [97888: target] x1
     [DreamSubs] Baki (2018) Ep 10 PT-BR +subs
 wrong [1862, 20650] [] relatives [3667: rival 103119 (names_more), 103119: target] x1
@@ -1574,7 +1564,7 @@ wrong [98856] [] relatives [21851: target] x1
     [Drag] Busou Shoujo Machiavellianism - S00E01 (E13) (BD 1080p AVC Opus 2.0) [Dual Audio] (Busou Shoujo Machiavellianism: Doki! "Goken-darake" no Ian Ryokou / Armed Girl's Machiavellism: Badump! A Pleasure Trip with all the Five Swords)
 wrong [98878] [] relatives [97863: target] x1
     [CR] Hajimete no Gal (BD 1280x720 x264 AAC) For Ohys-Raws less ep. 11 (OVA)
-wrong [99147, 104578] [] relatives [16498: rival 110277 (structure), 110277: target, 131681: rival 110277 (marker)] x1
+wrong [99147, 104578] [] relatives [16498: rival 131681 (structure), 110277: rival 131681 (structure), 131681: target] x1
     [Anime Time] Attack on Titan (Season 4) Part 2 [Dual Audio][BD][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch] Shingeki No Kyojin The Final Season
 wrong [9919, 10647, 11266, 11737, 13677, 97891] [9919: rival 21861 (names_more)] relatives [21861: target] x11
     [BlurayDesuYo] Ao no Exorcist - Kyoto Fujouou-hen - 14 (OVA2) (DVD 1024x576 10bit AAC) [0759836D].mkv

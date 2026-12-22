@@ -5799,6 +5799,44 @@ mod one_episode_entry_tests {
         }
     }
 
+    #[test]
+    fn a_final_seasons_special_leaves_its_parts_packs() {
+        let graph: identify::FranchiseGraph = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/franchises/shingeki-no-kyojin.json"
+        ))
+        .unwrap();
+        let alternates = ["Shingeki no Kyojin".to_string()];
+        for id in [146984, 162314] {
+            let node = graph.nodes.iter().find(|n| n.id == id).unwrap();
+            let mut entry = detail((id, &node.title_romaji, "SPECIAL", 1, 2023), Vec::new());
+            entry.title_english = node.title_english.clone();
+            entry.title_native = node.title_native.clone();
+            let franchise = Arc::new(graph.build(id, &alternates).unwrap());
+            let whole_entry = Arc::new(rss::WholeEntry::for_tests(
+                &entry,
+                Some(franchise.clone()),
+                &[],
+            ));
+            let (aliases, canonical, _) = collect_aliases_with_variants(&entry);
+            let (aliases, _) = add_alternate_aliases(aliases, canonical, &alternates);
+            let search = Search {
+                gate: GatePrecompute::build(&aliases)
+                    .with_series_format(&entry.format)
+                    .with_franchise(franchise)
+                    .with_whole_entry(Some(whole_entry)),
+                own_aliases: aliases.clone(),
+                aliases,
+                seadex: HashSet::new(),
+            };
+            for title in [
+                "[BlurayDesuYo] Shingeki no Kyojin (The Final Season) - Part 1 (BD 1920x1080 x265 10bit FLAC)",
+                "[ShouryuuReppa] Shingeki no Kyojin (The Final Season Part 2) 1080p [HEVC][x265][10bit][AAC]",
+            ] {
+                assert!(!search.takes(title), "{id}: {title}");
+            }
+        }
+    }
+
     /// A series' disc release names no episode, like a film's one
     /// release, and the `Single` target asks for no episode: the
     /// 25-episode series' BD was grabbed for the 2013 film of the same
