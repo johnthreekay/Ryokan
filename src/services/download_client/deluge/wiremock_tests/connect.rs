@@ -211,3 +211,62 @@ async fn connect_is_serialized_under_concurrent_callers() {
     );
     assert!(r1.is_ok() && r2.is_ok(), "both calls should succeed");
 }
+
+/// Deluge's web process answers "Not authenticated" (code 1), not
+/// "Unknown method", to a session it no longer knows while it is
+/// connected to a daemon (as a real 2.2.0 does after `session_timeout`,
+/// an hour with no call). The client logs in again and the call goes
+/// through, instead of failing every call until Ryokan restarts.
+#[tokio::test]
+async fn a_session_deluge_no_longer_knows_is_logged_in_again() {
+    let server = MockServer::start().await;
+    // Two logins: the first connect, and the one after the session is gone.
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({"method": "auth.login"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": true, "error": null, "id": 1,
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    install_rpc(
+        &server,
+        "web.get_hosts",
+        json!([["host-abc", "127.0.0.1", 58846, "localclient"]]),
+    )
+    .await;
+    install_rpc(
+        &server,
+        "web.get_plugins",
+        json!({"enabled_plugins": ["Label"], "available_plugins": ["Label"]}),
+    )
+    .await;
+    install_rpc(&server, "web.connect", json!(null)).await;
+    install_rpc(&server, "label.add", json!(null)).await;
+    install_rpc(&server, "daemon.get_version", json!("2.2.0")).await;
+    // The session is gone: one "Not authenticated", exactly as Deluge
+    // sends it, then the list answers once logged in again.
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(
+            json!({"method": "core.get_torrents_status"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null,
+            "error": {"message": "Not authenticated", "code": 1},
+            "id": 1,
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    install_rpc(&server, "core.get_torrents_status", json!({})).await;
+
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.test().await.expect("first connect");
+    let listed = client.list_scoped().await;
+    assert!(
+        listed.is_ok(),
+        "an expired session must be logged in again, got: {listed:?}"
+    );
+}

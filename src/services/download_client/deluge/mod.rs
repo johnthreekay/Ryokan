@@ -258,8 +258,10 @@ impl DelugeClient {
     }
 
     /// An RPC call that needs the daemon. Connects first if needed, and
-    /// reconnects and retries once on a disconnect-shaped error: session
-    /// expiry and a lost daemon both answer "Unknown method", not a 401.
+    /// logs in again and retries once on a disconnect-shaped error
+    /// ([`is_disconnect_error`]). Deluge answers a refused call with an
+    /// RPC error, never a 401, and checks the session before dispatching,
+    /// so the retried call has not run.
     async fn connected_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         if !self.connected.load(Ordering::SeqCst) {
             self.connect().await?;
@@ -340,8 +342,13 @@ impl DelugeClient {
 
 fn is_disconnect_error(msg: &str) -> bool {
     // The web process drops the `core.*` methods when it loses the
-    // daemon, so a call answers "Unknown method".
-    msg.contains("Unknown method") || msg.contains("Not connected to a daemon")
+    // daemon, so a call answers "Unknown method". A session it no longer
+    // knows (`session_timeout`, an hour with no call by default) answers
+    // "Not authenticated" while it still holds the daemon connection,
+    // which belongs to the web process, not to the session.
+    msg.contains("Unknown method")
+        || msg.contains("Not connected to a daemon")
+        || msg.contains("Not authenticated")
 }
 
 #[async_trait]
@@ -646,7 +653,7 @@ impl DownloadClient for DelugeClient {
         if options.is_empty() {
             return Ok(());
         }
-        self.rpc("core.set_torrent_options", json!([[hash_lower], options]))
+        self.connected_rpc("core.set_torrent_options", json!([[hash_lower], options]))
             .await?;
         Ok(())
     }
@@ -808,6 +815,7 @@ mod tests {
     fn disconnect_error_matcher() {
         assert!(is_disconnect_error("Unknown method"));
         assert!(is_disconnect_error("Not connected to a daemon"));
+        assert!(is_disconnect_error("Not authenticated"));
         assert!(!is_disconnect_error("Tracker unreachable"));
     }
 
