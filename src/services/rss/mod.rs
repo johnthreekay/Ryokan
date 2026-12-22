@@ -3791,7 +3791,8 @@ fn evaluate_candidate(
 /// revision and group from its release title, its Custom Format total,
 /// and its age from the file's mtime. A file with no tag row has no known
 /// group, so a revision can never replace it (Sonarr's "existing release
-/// group is unknown"), and no score, while quality upgrades still can.
+/// group is unknown"), and no score to beat, while quality upgrades still
+/// can.
 fn episode_is_upgradeable(
     ep: &i32,
     parsed_eps: &HashSet<i32>,
@@ -3826,14 +3827,15 @@ fn episode_is_upgradeable(
     let existing_classification = auto_search::resolve_existing_classification(existing, tag);
     // A file with no tag row has no release title: no group (so no
     // revision) and no score, since the renamed library file is not a
-    // release title. The group is read from the stored title as the
+    // release title. Nor has a file Ryokan never grabbed a score: its
+    // stored title is its file name. The group is read from the title as the
     // incoming one is, not from the row's group column, which older rows
     // filled with another reader's value.
     let (release_title, release_group, scorable) = match tag {
         Some(t) if !t.release_title.is_empty() => (
             t.release_title.as_str(),
             release_title::release_fields(&t.release_title).group,
-            true,
+            t.grabbed_release,
         ),
         _ => (existing.filename.as_str(), String::new(), false),
     };

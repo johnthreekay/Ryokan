@@ -3869,6 +3869,7 @@ mod tests {
             classification_evidence: String::new(),
             classification_attempted_at: None,
             picked_by_ryokan: false,
+            grabbed_release: true,
         }
     }
 

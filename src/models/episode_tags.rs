@@ -147,6 +147,38 @@ pub struct EpisodeQualityTag {
     /// readers below fill it in.
     #[sqlx(skip)]
     pub picked_by_ryokan: bool,
+    /// Ryokan grabbed `release_title` for the series. Otherwise the title is
+    /// the name of a file it found (the library sweep, Library Import),
+    /// which mostly leaves out what a Custom Format reads, so the file has
+    /// no score to beat.
+    pub grabbed_release: bool,
+}
+
+/// [`EpisodeQualityTag::grabbed_release`] for a series id and a title, by
+/// the grabs kept for it, its own or a pack's routed to it.
+fn grabbed_release_sql(series_id: &str, title: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM grabbed_torrents g
+                  WHERE g.torrent_name = {title}
+                    AND (g.series_id = {series_id}
+                         OR EXISTS (SELECT 1 FROM grabbed_torrent_series r
+                                     WHERE r.grab_id = g.id AND r.series_id = {series_id})))"
+    )
+}
+
+/// Whether Ryokan grabbed a release of this title for the series. `false`
+/// for an empty title and on a failed read.
+pub async fn is_grabbed_release(db: &SqlitePool, series_id: i64, title: &str) -> bool {
+    if title.is_empty() {
+        return false;
+    }
+    let sql = format!("SELECT {}", grabbed_release_sql("?1", "?2"));
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(series_id)
+        .bind(title)
+        .fetch_one(db)
+        .await
+        .unwrap_or(false)
 }
 
 /// Record a grab: a history row, and an upsert of the episode's tag row.
@@ -319,7 +351,7 @@ pub async fn get_for_series(
     db: &SqlitePool,
     series_id: i64,
 ) -> Result<std::collections::HashMap<i32, EpisodeQualityTag>, sqlx::Error> {
-    let rows: Vec<EpisodeQualityTag> = sqlx::query_as(
+    let rows: Vec<EpisodeQualityTag> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT episode_number, quality_tag, release_title, release_group, state,
                 source, resolution, is_remux,
                 COALESCE(is_bdmv, 0) AS is_bdmv,
@@ -327,9 +359,11 @@ pub async fn get_for_series(
                 classification_confidence, needs_review,
                 COALESCE(manual_override, 0) AS manual_override,
                 COALESCE(classification_evidence, '') AS classification_evidence,
-                classification_attempted_at
-         FROM episode_quality_tags WHERE series_id = ?",
-    )
+                classification_attempted_at,
+                {} AS grabbed_release
+         FROM episode_quality_tags t WHERE series_id = ?",
+        grabbed_release_sql("t.series_id", "t.release_title")
+    )))
     .bind(series_id)
     .fetch_all(db)
     .await?;
@@ -354,7 +388,7 @@ pub async fn get_for_all_series(
     std::collections::HashMap<i64, std::collections::HashMap<i32, EpisodeQualityTag>>,
     sqlx::Error,
 > {
-    let rows = sqlx::query(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT series_id, episode_number, quality_tag, release_title, release_group, state,
                 source, resolution, is_remux,
                 COALESCE(is_bdmv, 0) AS is_bdmv,
@@ -362,9 +396,11 @@ pub async fn get_for_all_series(
                 classification_confidence, needs_review,
                 COALESCE(manual_override, 0) AS manual_override,
                 COALESCE(classification_evidence, '') AS classification_evidence,
-                classification_attempted_at
-         FROM episode_quality_tags",
-    )
+                classification_attempted_at,
+                {} AS grabbed_release
+         FROM episode_quality_tags t",
+        grabbed_release_sql("t.series_id", "t.release_title")
+    )))
     .fetch_all(db)
     .await?;
     let picked = grabbed_torrents::titles_picked_by_ryokan(db, None)
@@ -3087,6 +3123,49 @@ mod grab_history_state_tests {
         for ep in [5, 6] {
             assert_eq!(tags[&ep].web_kind, WebKind::WebRip.as_str(), "{ep}");
         }
+    }
+
+    /// A row knows whether its title is a release Ryokan grabbed for the
+    /// series, itself or through a pack routed to it, or a file's name.
+    #[tokio::test]
+    async fn a_row_tells_a_grabbed_release_from_a_files_name() {
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let sequel = seed_series(&db, 2, "Show 2nd Season").await;
+        let web = quality(source::Source::Web, source::Resolution::R1080p);
+        let titles = ["[G] Show - 01", "[P] Show S1+S2", "Show - S01E03.mkv"];
+        for series in [sid, sequel] {
+            for (ep, title) in (1..).zip(titles) {
+                assert!(
+                    record_file_on_disk(&db, series, ep, &web, title, "file.mkv", 1, false)
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        grab_row(&db, sid, titles[0], "imported").await;
+        // The torrent has left the client: still the file's release.
+        grab_row(&db, sid, titles[1], "removed").await;
+        sqlx::query(
+            "INSERT INTO grabbed_torrent_series (grab_id, series_id)
+             SELECT id, ? FROM grabbed_torrents WHERE torrent_name = ?",
+        )
+        .bind(sequel)
+        .bind(titles[1])
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let all = get_for_all_series(&db).await.unwrap();
+        for (series, expected) in [(sid, [true, true, false]), (sequel, [false, true, false])] {
+            let one = get_for_series(&db, series).await.unwrap();
+            for ((ep, title), grabbed) in (1..).zip(titles).zip(expected) {
+                assert_eq!(one[&ep].grabbed_release, grabbed, "{series} {title}");
+                assert_eq!(all[&series][&ep].grabbed_release, grabbed);
+                assert_eq!(is_grabbed_release(&db, series, title).await, grabbed);
+            }
+        }
+        assert!(!is_grabbed_release(&db, sid, "").await);
     }
 
     /// A pack downloading for one series left another series' episodes

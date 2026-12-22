@@ -1710,6 +1710,67 @@ async fn an_automatic_import_keeps_to_the_resolution_the_settings_name() {
     }
 }
 
+/// A file Ryokan only found has no release to score, so a release of its
+/// own quality never replaces it for Custom Format score. One it grabbed
+/// has.
+#[tokio::test]
+async fn an_automatic_grab_takes_no_score_upgrade_over_a_file_ryokan_found() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Show Title - 01 (480p WEB-DL).mkv"];
+    let title = WEB_480_TITLE;
+    for (hash, grabbed) in [("foundfile", false), ("grabbedfile", true)] {
+        let fx = seed_import_fixture(hash, title, &[1], false, &files).await;
+        write_sources(&fx, &files);
+        sqlx::query(
+            "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080',
+                 custom_format_cutoff_score = 10000 WHERE id = 1",
+        )
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        let scored = r#"{"name": "New", "specifications": [{"name": "New",
+            "implementation": "ReleaseTitleSpecification", "negate": false, "required": false,
+            "fields": {"value": "\\[New\\]"}}]}"#;
+        *fx.state.custom_formats.write().await = Arc::new(vec![
+            crate::services::custom_formats::compile_from_json(scored, 300, 1).unwrap(),
+        ]);
+        grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+            .await
+            .unwrap();
+        write_library_episode(&fx, 1);
+        // The library scan's row: the file's own name for a release.
+        let own_name = "[Old] Show Title - 01 (480p WEB-DL).mkv";
+        let web = crate::services::source::classify_release_sync(own_name, None);
+        assert!(
+            crate::models::episode_tags::record_file_on_disk(
+                &fx.db,
+                fx.series_id,
+                1,
+                &web,
+                own_name,
+                "Show Title - S01E01.mkv",
+                13,
+                false,
+            )
+            .await
+            .unwrap()
+        );
+        if grabbed {
+            seed_imported_grab(&fx, "oldweb", own_name, &[1], "hardlink").await;
+        }
+
+        run_recording_deletes(&fx, hash, &files).await;
+
+        let (body, state) = if grabbed {
+            ("video content", "imported")
+        } else {
+            (OLD_BODY, "failed")
+        };
+        assert_eq!(library_bodies(&fx), vec![body], "grabbed: {grabbed}");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, state);
+    }
+}
+
 /// The files of an automatic pack that are no upgrade are left out, the
 /// rest lands, and the download is kept.
 #[tokio::test]

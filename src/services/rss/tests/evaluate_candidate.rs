@@ -146,6 +146,7 @@ fn web_tag(ep: i32) -> (i32, EpisodeQualityTag) {
             classification_evidence: String::new(),
             classification_attempted_at: None,
             picked_by_ryokan: false,
+            grabbed_release: true,
         },
     )
 }
@@ -228,6 +229,42 @@ fn upgrades_off_for_the_series_takes_only_missing_episodes() {
             .reject_reason
             .is_none()
     );
+}
+
+#[test]
+fn a_file_ryokan_found_takes_no_score_upgrade() {
+    // Score upgrades on, and a release of the file's own quality that
+    // scores. The library scan's row has the file's name for a title.
+    let policy = source::UpgradePolicy {
+        format_cutoff_score: 10_000,
+        ..bluray_policy()
+    };
+    let incoming = classification(Source::Web, Resolution::R1080p, false, false);
+    let found = series("RELEASING");
+    let disk = vec![disk_file(1, "WEB-1080p")];
+    let item = item_with("[Group] Test Series - 01 (WEB 1080p HEVC)", false);
+    let mut gate = gate(&policy, &item);
+    gate.incoming_cf_score = 300;
+    let decide = |grabbed_release: bool| {
+        let (ep, mut tag) = web_tag(1);
+        tag.release_title = disk[0].filename.clone();
+        tag.grabbed_release = grabbed_release;
+        evaluate_candidate(
+            &found,
+            &item,
+            &incoming,
+            &disk,
+            &HashSet::from([1]),
+            &HashSet::from([1]),
+            &gate,
+            &HashMap::from([(ep, tag)]),
+        )
+    };
+    assert_eq!(
+        decide(false).reject_reason.as_deref(),
+        Some("Episode is already on disk: Existing file has no release record to score")
+    );
+    assert_eq!(decide(true).reject_reason, None);
 }
 
 #[test]

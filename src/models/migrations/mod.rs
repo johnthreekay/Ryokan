@@ -2410,6 +2410,7 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         "ALTER TABLE grabbed_torrents ADD COLUMN reviewed_at TEXT",
         "ALTER TABLE grabbed_torrents ADD COLUMN source_url TEXT NOT NULL DEFAULT ''",
         "CREATE INDEX IF NOT EXISTS idx_grabbed_torrents_verification ON grabbed_torrents (verification) WHERE verification IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_grabbed_torrents_name ON grabbed_torrents (torrent_name)",
         "CREATE INDEX IF NOT EXISTS idx_grabbed_torrents_failed_name ON grabbed_torrents (series_id, torrent_name) WHERE state = 'failed'",
         "ALTER TABLE config ADD COLUMN misgrab_auto_remove INTEGER NOT NULL DEFAULT 1",
     ] {

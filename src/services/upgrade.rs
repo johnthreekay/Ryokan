@@ -183,13 +183,15 @@ pub fn judge_release_for_episode(
     }
     let no_seadex_hashes: HashSet<String> = HashSet::new();
     // No tag row: no group, no revision, no score (the renamed library file
-    // is not a release title). The group is re-read from the stored title
-    // like the incoming one's, since an old row's stored group may differ.
+    // is not a release title). Nor a score for a file Ryokan never grabbed,
+    // whose stored title is its file name. The group is re-read from the
+    // stored title like the incoming one's, since an old row's stored group
+    // may differ.
     let (existing_title, existing_group, scorable) = match tag {
         Some(t) if !t.release_title.is_empty() => (
             t.release_title.as_str(),
             crate::services::release_title::release_fields(&t.release_title).group,
-            true,
+            t.grabbed_release,
         ),
         _ => (
             disk_file.map(|f| f.filename.as_str()).unwrap_or_default(),
@@ -1308,6 +1310,7 @@ mod tests {
     use crate::services::download_client::{
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
     };
+    use crate::services::source::Resolution;
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -2697,5 +2700,135 @@ mod tests {
         ] {
             assert!(!client_unreachable(err), "{err}");
         }
+    }
+
+    /// The library scan files a file Ryokan never grabbed (Library Import, a
+    /// library from before Ryokan) under its own name, which says nothing a
+    /// Custom Format reads.
+    #[test]
+    fn only_a_file_ryokan_grabbed_takes_a_score_upgrade() {
+        const DEFAULTS: &str = include_str!("../../static/default_custom_formats.json");
+        let value: serde_json::Value = serde_json::from_str(DEFAULTS).unwrap();
+        let cfs: Vec<crate::services::custom_formats::CompiledCustomFormat> = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let score = entry.get("score").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                crate::services::custom_formats::compile_from_json(
+                    &entry.to_string(),
+                    score,
+                    (i + 1) as i64,
+                )
+                .unwrap()
+            })
+            .collect();
+        let bd = |res| source::ClassificationResult {
+            source: source::Source::BluRay,
+            resolution: res,
+            is_remux: false,
+            web_kind: source::WebKind::Unknown,
+            is_bdmv: false,
+            confidence: 1.0,
+            needs_review: false,
+            evidence: Vec::new(),
+            decision_rule: source::DecisionRule::Empty,
+        };
+        let on_disk = bd(Resolution::R1080p);
+        let name = "Mob Psycho 100 III - S01E05 - Hmm, I Think That's Wrong ~The Guy Who Saw Through Everything~.mkv";
+        let mut tag = crate::models::episode_tags::EpisodeQualityTag {
+            episode_number: 5,
+            quality_tag: "BD-1080p".to_string(),
+            release_title: name.to_string(),
+            release_group: String::new(),
+            state: "completed".to_string(),
+            source: "BluRay".to_string(),
+            resolution: "1080p".to_string(),
+            is_remux: false,
+            is_bdmv: false,
+            web_kind: String::new(),
+            classification_confidence: 0.95,
+            needs_review: false,
+            manual_override: false,
+            classification_evidence: String::new(),
+            classification_attempted_at: Some("2026-12-21 00:00:00".to_string()),
+            picked_by_ryokan: false,
+            grabbed_release: false,
+        };
+        let file = media::EpisodeFile {
+            filename: format!("Season 01/{name}"),
+            episode_number: 5,
+            episode_last: 5,
+            season_number: Some(1),
+            quality: String::new(),
+            size_bytes: 1_500_000_000,
+            size_display: String::new(),
+            modified_secs: None,
+            is_special: false,
+        };
+        let title =
+            "[Serendipitously] Mob Psycho 100 Season 3 (BD 1080p HEVC Opus AAC) [Dual Audio]";
+        let result = crate::services::nyaa::SearchResult {
+            match_provenance: None,
+            title: title.to_string(),
+            group: "Serendipitously".to_string(),
+            size_bytes: 25 * 1024 * 1024 * 1024,
+            info_hash: "a".repeat(40),
+            link: String::new(),
+            magnet: String::new(),
+            torrent: String::new(),
+            size: String::new(),
+            seeders: 8,
+            leechers: 0,
+            downloads: 0,
+            resolution: "1080".to_string(),
+            quality_label: String::new(),
+            source: String::new(),
+            web_kind: String::new(),
+            is_remux: false,
+            is_bdmv: false,
+            is_batch: true,
+            is_trusted: false,
+            score: 0,
+            score_breakdown: Vec::new(),
+            upload_date: String::new(),
+            indexer_id: None,
+            indexer_name: String::new(),
+            usenet: None,
+        };
+        // "Upgrade until Custom Format score" raised above the default 0,
+        // the setting that turns score upgrades on.
+        let policy = source::UpgradePolicy {
+            cutoff: source::cutoff_classification(
+                source::Source::BluRay,
+                Resolution::R1080p,
+                false,
+                false,
+            ),
+            propers: source::ProperPolicy::PreferAndUpgrade,
+            format_cutoff_score: 10_000,
+            format_increment: 1,
+            resolution_ceiling: Resolution::Unknown,
+        };
+        let judge = |tag: &crate::models::episode_tags::EpisodeQualityTag| {
+            judge_release_for_episode(
+                &policy,
+                &cfs,
+                &on_disk,
+                Some(tag),
+                Some(&file),
+                &bd(Resolution::R1080p),
+                &result,
+                &GrabbedReleases::default(),
+            )
+        };
+        assert_eq!(
+            judge(&tag),
+            Err(source::UpgradeRejection::FormatScoreUnknown),
+            "a file Ryokan never grabbed was scored by its library name"
+        );
+        tag.grabbed_release = true;
+        assert_eq!(judge(&tag), Ok(source::UpgradeKind::FormatScore));
     }
 }

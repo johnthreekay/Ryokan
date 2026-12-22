@@ -1289,7 +1289,10 @@ async fn a_bluray_file_whose_name_does_not_say_so_is_not_replaced_by_web() {
     // under the file's own name with the evidence it had.
     const AAC: &str = r#"[{"source":"Web","confidence":0.85,"origin":"ffprobe","detail":"AAC audio without lossless track"}]"#;
     no_live_providers();
-    for (n, title, episode, file, source, evidence, web, bluray) in [
+    let unsure = "source is not known, so it may already be a BluRay";
+    // Read as WEB, and no grab of Ryokan's to take a score from.
+    let no_score = "Existing file has no release record to score";
+    for (n, title, episode, file, source, evidence, web, bluray, reason) in [
         (
             1,
             "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen",
@@ -1299,6 +1302,7 @@ async fn a_bluray_file_whose_name_does_not_say_so_is_not_replaced_by_web() {
             "[]",
             "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 03 [1080p CR WEB-DL AVC AAC][MultiSub][93F5CC80]",
             None,
+            unsure,
         ),
         (
             2,
@@ -1309,6 +1313,7 @@ async fn a_bluray_file_whose_name_does_not_say_so_is_not_replaced_by_web() {
             AAC,
             "[EMBER] Sousou no Frieren S01E02 [1080p] [HEVC WEBRip DDP]",
             Some("[GroupB] Sousou no Frieren - 02 (BD 1080p)"),
+            no_score,
         ),
     ] {
         let media_root = tempfile::tempdir().unwrap();
@@ -1354,9 +1359,7 @@ async fn a_bluray_file_whose_name_does_not_say_so_is_not_replaced_by_web() {
             "{title}, {summary:?}\n{decisions:#?}"
         );
         assert!(
-            decisions
-                .iter()
-                .any(|d| d.contains("source is not known, so it may already be a BluRay")),
+            decisions.iter().any(|d| d.contains(reason)),
             "{decisions:#?}"
         );
 

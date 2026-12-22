@@ -77,7 +77,7 @@ An upgrade never goes above your cutoff resolution, or your preferred resolution
 
 **Revision.** A v2, PROPER or REPACK of the same release from the same group. This replaces the file even if it already meets the cutoff. Through RSS, this only happens while the file is less than a week old. A v2 from a different group is ignored.
 
-**Custom Format score.** A release of the same quality with a higher Custom Format score, until the file's score reaches **Upgrade until Custom Format score**. The new release has to score higher by at least the **Minimum Custom Format score increment**. The default cutoff of 0 turns this off for any file scoring 0 or more. This also happens only through RSS, and only for files Ryokan grabbed itself.
+**Custom Format score.** A release of the same quality with a higher Custom Format score, until the file's score reaches **Upgrade until Custom Format score**. The new release has to score higher by at least the **Minimum Custom Format score increment**. The default cutoff of 0 turns this off for any file scoring 0 or more. This happens only for files Ryokan grabbed itself. A file it found in your library, or that you imported with Library Import, is never replaced for its score, because its name rarely says enough to score it.
 
 Many BluRay files don't say what they are in their names. When Ryokan can't tell a file's source, no release of the same resolution replaces it. A file Ryokan didn't grab that only looks like WEB, because of its audio for example, is replaced only by a release that says it's a BluRay. Either one still takes a higher resolution, or a v2 from its own group. If Ryokan can't read such a file's resolution either, it never replaces the file on its own.
 

@@ -1801,9 +1801,9 @@ async fn automatic_replacement_refusal(
                 .await
             }
         };
-        // No release record: no group (so no revision upgrade) and no
-        // score, as `upgrade::judge_release_for_episode` reads a file with
-        // no tag row. The renamed library file is no release title.
+        // No release record: no group (so no revision upgrade), as
+        // `upgrade::judge_release_for_episode` reads a file with no tag
+        // row. A score only for a release Ryokan grabbed.
         let group = if title.is_empty() {
             String::new()
         } else {
@@ -1822,17 +1822,19 @@ async fn automatic_replacement_refusal(
                 title.as_str()
             }),
             release_group: &group,
-            cf_score: (!title.is_empty()).then(|| {
-                total_cf_score_for_release(
-                    &cfs,
-                    &classification,
-                    &title,
-                    &group,
-                    size,
-                    "",
-                    &no_seadex_hashes,
-                )
-            }),
+            cf_score: episode_tags::is_grabbed_release(&state.db, ctx.series.id, &title)
+                .await
+                .then(|| {
+                    total_cf_score_for_release(
+                        &cfs,
+                        &classification,
+                        &title,
+                        &group,
+                        size,
+                        "",
+                        &no_seadex_hashes,
+                    )
+                }),
             age_days: None,
             picked_by_ryokan: picked.contains(&(ctx.series.id, title.clone())),
         };
