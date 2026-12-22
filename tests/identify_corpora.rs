@@ -871,9 +871,10 @@ fn a_remake_past_another_telling_is_told_by_the_year_of_the_post() {
         assert_eq!(later(666, title, 2012), Some(14719), "{title}");
         assert_eq!(later(666, title, 2011), None, "{title}");
     }
-    // Not when the title says it is the OVA.
+    // Saying it is the OVA is not enough: the 2012 series has no word of its
+    // own that the title leaves out, and a remake can have an OVA as well.
     let own = "[Group] JoJo's Bizarre Adventure OVA 01-06 [DVD]";
-    assert_eq!(later(666, own, 2018), None);
+    assert_eq!(later(666, own, 2018), Some(14719));
     // The third season of the 2024 Ranma has no episode count yet, and
     // claims no pack of the 1989 series' 18 for that.
     assert_eq!(later(210, "[Group] Ranma 1/2 01-18 [DVD]", 2026), None);
