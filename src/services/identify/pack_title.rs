@@ -71,7 +71,8 @@ pub(super) fn of<'a>(
     // `S01` is also what a group writes on every entry (`judge`).
     let later_season = view.claims.season.is_some_and(|s| s > 1);
     let ruled_out = |e: &Evidence| {
-        later_season && e.fits.season == Some(Fit::No) || e.fits.format == Some(Fit::No)
+        later_season && e.fits.season == Some(Fit::No)
+            || [e.fits.format, e.fits.final_season].contains(&Some(Fit::No))
     };
     // A run of other entries, each named by the title as well as the
     // target is. One with no episode count yet holds any range, so it has

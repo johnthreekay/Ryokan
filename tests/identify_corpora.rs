@@ -457,9 +457,9 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
     const RECOGNIZED_MIN: usize = 16_117;
-    const MISSED_MAX: usize = 1_254;
-    const BLOCKED_MIN: usize = 6_591;
-    const WRONG_TARGET_MAX: usize = 1_177;
+    const MISSED_MAX: usize = 1_257;
+    const BLOCKED_MIN: usize = 6_604;
+    const WRONG_TARGET_MAX: usize = 1_176;
     const WRONG_TIE_MAX: usize = 283;
 
     let judged = judge_corpus();

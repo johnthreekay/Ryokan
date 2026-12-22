@@ -405,7 +405,7 @@ async fn a_bare_name_one_library_show_has_is_its() {
 /// neither to the other.
 async fn seed_2023(db: &sqlx::SqlitePool) -> i64 {
     let titles = ("Pocket Monsters (2023)", "Pokémon Horizons: The Series");
-    seed_cached(db, 158871, titles, None, (2023, None)).await
+    seed_cached(db, 158871, titles, 160, (2023, None)).await
 }
 async fn seed_2019(db: &sqlx::SqlitePool) -> i64 {
     let titles = ("Pocket Monsters (2019)", "Pokémon Journeys: The Series");
