@@ -154,9 +154,9 @@ impl SeriesCleanupReport {
 }
 
 /// What the cleanup answers, with nothing touched, while a download is
-/// being imported into the series.
-pub const IMPORT_RUNNING: &str =
-    "A download of this series is being imported right now. Try again when it has finished.";
+/// being imported into the series, or while an earlier delete of its files
+/// still runs (its request may have timed out).
+pub const IMPORT_RUNNING: &str = "An import or another delete of this series is running right now. Try again when it has finished.";
 
 /// Delete a series' downloads and folder, for a removal with
 /// `delete_files`. In order:
@@ -1410,6 +1410,132 @@ mod shared_folder_tests {
             .unwrap();
         assert_eq!(tags.into_keys().collect::<Vec<_>>(), [9]);
         anibridge::clear_cache_for_tests().await;
+    }
+
+    async fn tag(library: &Library, episodes: &[i32]) {
+        let unknown = crate::services::source::ClassificationResult::unknown();
+        for &episode in episodes {
+            episode_tags::record_grab(
+                &library.db,
+                library.id,
+                episode,
+                &unknown,
+                "x",
+                "",
+                1,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        episode_tags::mark_completed(&library.db, library.id, episodes)
+            .await
+            .unwrap();
+    }
+
+    /// A state whose media server takes a second over a rescan, which the
+    /// cleanup asks for between the files and the rows.
+    async fn with_slow_media_server(db: &SqlitePool) -> (crate::AppState, wiremock::MockServer) {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+        let server = MockServer::start().await;
+        let slow = ResponseTemplate::new(204).set_delay(std::time::Duration::from_secs(1));
+        Mock::given(any()).respond_with(slow).mount(&server).await;
+        let state = build_test_app_state(db.clone(), None);
+        *state.jellyfin.write().await = Some(crate::services::jellyfin::JellyfinClient::new(
+            crate::services::jellyfin::MediaServerKind::Jellyfin,
+            &server.uri(),
+            "key",
+        ));
+        (state, server)
+    }
+
+    /// A reverse proxy's time limit: the connection closes, and the handler's
+    /// future is dropped where it waits.
+    async fn cut<T>(request: impl Future<Output = T>) {
+        let limit = std::time::Duration::from_millis(500);
+        let answer = tokio::time::timeout(limit, request).await;
+        assert!(answer.is_err(), "cut before it answered");
+        assert!(
+            !crate::services::shutdown::global().in_progress().is_empty(),
+            "a stop waits for what goes on"
+        );
+    }
+
+    async fn eventually(db: &SqlitePool, sql: &'static str) -> bool {
+        for _ in 0..200 {
+            if sqlx::query_scalar::<_, bool>(sql)
+                .fetch_one(db)
+                .await
+                .unwrap()
+            {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_removal_whose_request_is_cut_is_still_carried_out() {
+        let library = Library::with(&OWN, true).await;
+        let (state, _server) = with_slow_media_server(&library.db).await;
+        let form = RemoveSeriesForm {
+            id: library.id,
+            delete_files: Some(true),
+            add_exclusion: Some(true),
+        };
+
+        cut(remove_series(State(state), Json(form))).await;
+
+        assert!(
+            eventually(&library.db, "SELECT COUNT(*) = 0 FROM series").await,
+            "the series stays, and says every episode is there"
+        );
+        assert!(!library.show().exists());
+        assert!(
+            eventually(
+                &library.db,
+                "SELECT COUNT(*) = 1 FROM external_sync_exclusions"
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bulk_delete_whose_request_is_cut_is_still_carried_out() {
+        for remove in [true, false] {
+            let library = Library::with(&OWN, true).await;
+            tag(&library, &[5, 9]).await;
+            let other = seed_series(&library.db, 101_347, "Kusuriya no Hitorigoto").await;
+            let folder = library.media().join("Kusuriya no Hitorigoto");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("Kusuriya no Hitorigoto - S01E01.mkv"), b"1").unwrap();
+            let (state, _server) = with_slow_media_server(&library.db).await;
+            let request = BulkDeleteRequest {
+                series_ids: vec![library.id, other],
+                delete_files: true,
+                remove_series: remove,
+                add_exclusion: false,
+            };
+
+            cut(bulk_delete(State(state), Json(request))).await;
+
+            let done = if remove {
+                "SELECT COUNT(*) = 0 FROM series"
+            } else {
+                "SELECT COUNT(*) = 0 FROM episode_quality_tags"
+            };
+            assert!(eventually(&library.db, done).await, "remove={remove}");
+            assert!(!library.show().exists());
+            // The series after the one that was cut.
+            for _ in 0..200 {
+                if !folder.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            assert!(!folder.exists(), "remove={remove}");
+        }
     }
 
     #[cfg(unix)]

@@ -392,6 +392,11 @@ async fn nudge_jellyfin(state: &AppState) {
     ),
 )]
 pub async fn restore(State(state): State<AppState>, Path(entry_id): Path<String>) -> Response {
+    let restoring = restore_entry(state, entry_id);
+    crate::services::shutdown::to_the_end("restoring from the recycle bin", restoring).await
+}
+
+async fn restore_entry(state: AppState, entry_id: String) -> Response {
     let (bin, media_root) = match bin_path(&state).await {
         Ok(b) => b,
         Err(r) => return *r,
@@ -715,6 +720,67 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(tagged, "the restored files were left untagged");
+    }
+
+    /// A restore onto another disk copies for minutes, longer than a
+    /// reverse proxy waits. The request goes with the connection, and the
+    /// restore with its import locks has to go on without it.
+    #[tokio::test]
+    async fn a_restore_whose_request_is_cut_is_still_carried_out() {
+        use futures_util::FutureExt;
+        let db = in_memory_pool().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("recycle");
+        let season = tmp.path().join("media").join("Show").join("Season 01");
+        let file = season.join("[G] Show - 07 (BD 1080p).mkv");
+        std::fs::create_dir_all(&season).unwrap();
+        std::fs::write(&file, b"bytes").unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: tmp.path().join("media").display().to_string(),
+                recycle_bin_path: bin.display().to_string(),
+                ..config::Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        let series_id = crate::test_support::seed_series(&db, 79, "Show").await;
+        let recycle::RecycleOutcome::Recycled { entry_id } = recycle::recycle(
+            &db,
+            bin.to_str().unwrap(),
+            RecycleKind::Episode,
+            Some(series_id),
+            "Show",
+            &file,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Recycled");
+        };
+        let state = build_test_app_state(db.clone(), None);
+
+        let answer = restore(State(state), Path(entry_id)).now_or_never();
+
+        assert!(answer.is_none(), "cut before it answered");
+        let mut tagged = false;
+        for _ in 0..200 {
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM episode_quality_tags \
+                 WHERE series_id = ? AND episode_number = 7 AND state = 'completed'",
+            )
+            .bind(series_id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            tagged = rows == 1;
+            if tagged {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(tagged, "the file came back without its tag, or not at all");
+        assert!(file.is_file());
     }
 
     #[tokio::test]

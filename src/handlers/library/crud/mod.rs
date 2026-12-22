@@ -394,13 +394,20 @@ pub async fn reconcile_fallbacks(
     request_body = RemoveSeriesForm,
     responses(
         (status = 200, description = "Series removed", body = serde_json::Value),
-        (status = 409, description = "A download of the series is being imported; nothing was removed"),
+        (status = 409, description = "An import or another delete of the series is running; nothing was removed"),
         (status = 500, description = "Database error"),
     ),
 )]
 pub async fn remove_series(
     State(state): State<AppState>,
     Json(form): Json<RemoveSeriesForm>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    crate::services::shutdown::to_the_end("removing a series", remove_one(state, form)).await
+}
+
+async fn remove_one(
+    state: AppState,
+    form: RemoveSeriesForm,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
     let series_id = form.id;
     let delete_files = form.delete_files.unwrap_or(true);

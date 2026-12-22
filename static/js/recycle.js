@@ -60,6 +60,14 @@ function recycleSetBinTotals(entries, bytes) {
     btn.dataset.binBytes = String(Math.max(0, bytes));
 }
 
+function recycleFailed(title, res) {
+    if (window.ryokanProxyTimeout(res)) {
+        recycleToast('warn', 'Still working on it', 'The connection timed out, but Ryokan goes on. Reload the page in a few minutes.');
+    } else {
+        recycleToast('error', title, (res.body && res.body.message) || ('HTTP ' + res.status));
+    }
+}
+
 // Part of the bin could not be deleted. What is still listed has to be read
 // again, so the page reloads and the toast is shown on the new one.
 function recycleReloadWithLeft(body) {
@@ -122,7 +130,7 @@ function recycleRestore(id) {
                 recycleToast('success', 'Restored', res.body.message || 'Restored');
                 recycleRemoveRow(id);
             } else {
-                recycleToast('error', 'Restore failed', (res.body && res.body.message) || ('HTTP ' + res.status));
+                recycleFailed('Restore failed', res);
                 recycleSetRowBusy(id, false);
             }
         })
@@ -155,7 +163,7 @@ function recycleDeleteNow(id) {
                     recycleToast('success', 'Deleted', res.body.message || 'Deleted permanently');
                     recycleRemoveRow(id);
                 } else {
-                    recycleToast('error', 'Delete failed', (res.body && res.body.message) || ('HTTP ' + res.status));
+                    recycleFailed('Delete failed', res);
                     recycleSetRowBusy(id, false);
                 }
             })
@@ -200,7 +208,7 @@ function recycleEmpty(btn) {
                     recycleSetBinTotals(0, 0);
                     recycleRefreshSummary();
                 } else {
-                    recycleToast('error', 'Empty failed', (res.body && res.body.message) || ('HTTP ' + res.status));
+                    recycleFailed('Empty failed', res);
                 }
             })
             .catch(function (e) {

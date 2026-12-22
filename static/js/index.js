@@ -625,9 +625,21 @@ function confirmBulkDelete() {
             add_exclusion: choice.remove && !!(document.getElementById('bulk-delete-exclude') || {}).checked
         })
     })
-    .then(function (r) { return r.json(); })
+    .then(function (r) { return window.ryokanProxyTimeout(r) ? null : r.json(); })
     .then(function (outcome) {
         if (shown()) window.ryokanModal.close('bulk-delete-modal');
+        if (!outcome) {
+            if (window.ryokanToast) {
+                window.ryokanToast({
+                    kind: 'warn',
+                    title: 'Still deleting',
+                    body: 'The connection timed out, but Ryokan goes on with the delete. Reload the library in a few minutes.',
+                    category: 'library',
+                    sticky: true
+                });
+            }
+            return;
+        }
         if (!choice.remove) {
             // Files only: every series stays, so no card goes. Redraw for
             // the bars (now missing episodes) unless something failed,

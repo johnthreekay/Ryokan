@@ -1538,6 +1538,37 @@ async fn a_folder_of_the_series_own_name_holds_its_own_files() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// With the recycle bin on another disk a large episode takes longer to go
+/// than a reverse proxy waits. The rows about the file have to follow it.
+#[tokio::test]
+async fn a_file_delete_whose_request_is_cut_is_still_carried_out() {
+    use futures_util::FutureExt;
+    let lib = library(9041).await;
+    grabbed_rows(&lib.db, lib.series_id, 5, ON_DISK).await;
+    crate::models::episode_tags::mark_completed(&lib.db, lib.series_id, &[5])
+        .await
+        .unwrap();
+    let state = build_test_app_state(lib.db.clone(), None);
+
+    let answer = delete_episode_file(State(state), HxRequest(false), Path((lib.anilist_id, 5)))
+        .now_or_never();
+
+    assert!(answer.is_none(), "cut before it answered");
+    let mut tagged = true;
+    for _ in 0..200 {
+        let tags = crate::models::episode_tags::get_for_series(&lib.db, lib.series_id)
+            .await
+            .unwrap();
+        tagged = !tags.is_empty();
+        if !tagged {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(!tagged, "the episode still reads as downloaded");
+    assert!(!lib.file.exists());
+}
+
 // ─── Plex's match file ──────────────────────────────────────────────
 
 /// Plex's `.plexmatch` lists the series' episode files, so a delete

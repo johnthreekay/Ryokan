@@ -285,6 +285,16 @@ pub async fn delete_episode_file(
     HxRequest(is_htmx): HxRequest,
     Path((request_id, episode_number)): Path<(i64, i32)>,
 ) -> Response {
+    let deleting = delete_file_of(state, is_htmx, request_id, episode_number);
+    crate::services::shutdown::to_the_end("deleting an episode file", deleting).await
+}
+
+async fn delete_file_of(
+    state: AppState,
+    is_htmx: bool,
+    request_id: i64,
+    episode_number: i32,
+) -> Response {
     // Serves the JSON shape to non-htmx callers and, for the htmx modal,
     // an empty body with the result in `HX-Trigger`, so the modal footer
     // doesn't grow to fit a message. The JS row update and toast key off
