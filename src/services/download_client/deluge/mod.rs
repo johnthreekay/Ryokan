@@ -51,7 +51,7 @@ use tokio::sync::{Mutex, RwLock};
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
-use crate::services::torrent_file::{self, LinkError, LinkTarget, ReleaseLink};
+use crate::services::torrent_file::{self, FetchedRelease, LinkError};
 
 /// Deluge file priority: 0 = Skip, 1 = Low, 4 = Normal, 7 = High.
 /// Ryokan writes only 0 and 4.
@@ -900,13 +900,19 @@ impl DelugeClient {
     /// read here: Deluge reading it itself keeps the call waiting, and a
     /// torrent it adds after the wait was given up stays unlabeled.
     async fn read_release(&self, url: &str) -> Result<AddSource, String> {
-        if url.starts_with("magnet:") {
+        if torrent_file::is_magnet(url) {
             return Ok(AddSource::Magnet(url.to_string()));
         }
-        let body = match torrent_file::follow_link(url, self.link_timeout).await {
-            Ok(LinkTarget::Body(body)) => body,
+        let file = match torrent_file::fetch_release(url, self.link_timeout).await {
+            Ok(FetchedRelease::Torrent(file)) => file,
             // Deluge can't follow a redirect to a magnet.
-            Ok(LinkTarget::Magnet(uri)) => return Ok(AddSource::Magnet(uri)),
+            Ok(FetchedRelease::Magnet(uri)) => return Ok(AddSource::Magnet(uri)),
+            Ok(FetchedRelease::Nzb) => {
+                return Err("The release's link is an NZB, and Deluge takes torrents".to_string());
+            }
+            Ok(FetchedRelease::NoRelease) => {
+                return Err("The release's link is a web page, not a torrent".to_string());
+            }
             // Nothing sent: Deluge would wait on the same link, and add
             // the torrent whenever it comes.
             Err(LinkError::TooSlow) => {
@@ -917,26 +923,14 @@ impl DelugeClient {
                 ));
             }
             // Deluge may be on a network that reaches it.
-            Err(LinkError::Failed(why)) => return Ok(AddSource::Link { why }),
+            Err(e) => return Ok(AddSource::Link { why: e.to_string() }),
         };
-        // A SHA-1 and base64 over up to 10 MB: off the runtime.
-        tokio::task::spawn_blocking(move || match torrent_file::release_in(&body) {
-            ReleaseLink::Torrent(hash) => Ok(AddSource::File {
-                hash,
-                dump: BASE64.encode(&body),
-            }),
-            ReleaseLink::Nzb => {
-                Err("The release's link is an NZB, and Deluge takes torrents".to_string())
-            }
-            ReleaseLink::NoRelease => {
-                Err("The release's link is a web page, not a torrent".to_string())
-            }
-            ReleaseLink::Unread => Ok(AddSource::Link {
-                why: "it holds nothing Ryokan can read".to_string(),
-            }),
-        })
-        .await
-        .map_err(|e| format!("Reading the release's link failed: {e}"))?
+        let hash = file.hash;
+        // Base64 of up to 10 MB: off the runtime.
+        tokio::task::spawn_blocking(move || BASE64.encode(&file.bytes))
+            .await
+            .map(|dump| AddSource::File { hash, dump })
+            .map_err(|e| format!("Reading the release's link failed: {e}"))
     }
 
     /// The add, duplicate detection and labeling behind `add_torrent` and

@@ -11,8 +11,11 @@
 //!   - `list_scoped` is served from a 2 s cache. Its mutex is never held
 //!     across the HTTP call, so other calls don't queue behind a slow
 //!     seedbox.
-//!   - qBit 5.x answers a duplicate `torrents/add` with `200 "Fails."`,
-//!     the same as for a malformed magnet; see `add_torrent`.
+//!   - `torrents/add` answers an http(s) link before fetching it, so its
+//!     answer says nothing about the link. Ryokan fetches the link and
+//!     uploads the `.torrent`; see `add`.
+//!   - qBit 5.x answers a duplicate `torrents/add` with `200 "Fails."`
+//!     (5.3: 409), the same as for a malformed magnet; see `add_answer`.
 
 use async_trait::async_trait;
 use reqwest::{Client, StatusCode};
@@ -25,6 +28,7 @@ use tokio::sync::{Mutex, Notify};
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use crate::services::torrent_file::{self, FetchedRelease, TorrentFile};
 
 /// How long a `/torrents/info` result is served from the cache. The
 /// Downloads page and every open series tab poll every 5 s, each a full
@@ -82,17 +86,27 @@ const SESSION_WAIT: Duration = Duration::from_secs(10);
 /// waiting on the grab.
 const METADATA_WAIT: Duration = Duration::from_secs(10);
 
+/// A `torrents/add` parameter.
+type AddOption = (&'static str, &'static str);
+
 /// `torrents/add` parameters that stop the torrent once its file list is
 /// in, whether from a `.torrent` link or from peers, before any of its
 /// files download. An older qBittorrent ignores it (4.5 stops a magnet
 /// only, 4.4 nothing) and downloads until the files are picked.
 /// `stopped` (`paused` before 5.0) is sent for a user whose torrents are
 /// added stopped by default: a stopped magnet never fetches its list.
-const STOP_AT_FILE_LIST: [(&str, &str); 3] = [
+const STOP_AT_FILE_LIST: [AddOption; 3] = [
     ("stopCondition", "MetadataReceived"),
     ("stopped", "false"),
     ("paused", "false"),
 ];
+
+/// How long a release's link may take to answer Ryokan. qBittorrent gets
+/// to try it after that.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the upload of a `.torrent` may take.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Clears the in-flight flag and wakes waiters on drop, panics
 /// included. Built right after the compare-and-swap that elects the
@@ -299,13 +313,20 @@ impl QbitClient {
         endpoint: &str,
         form: &[(&str, &str)],
     ) -> Result<reqwest::Response, String> {
+        self.do_post(endpoint, |req| req.form(form)).await
+    }
+
+    /// `with_body` puts the body on the request; it runs again for the
+    /// retry after a new login.
+    async fn do_post(
+        &self,
+        endpoint: &str,
+        with_body: impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder + Send + Sync,
+    ) -> Result<reqwest::Response, String> {
         self.ensure_login().await?;
 
         let url = format!("{}{}", self.base_url, endpoint);
-        let resp = self
-            .http
-            .post(&url)
-            .form(form)
+        let resp = with_body(self.http.post(&url))
             .send()
             .await
             .map_err(|e| format!("request failed: {}", e))?;
@@ -313,9 +334,7 @@ impl QbitClient {
         if resp.status() == StatusCode::FORBIDDEN {
             *self.logged_in.lock().await = false;
             self.login().await?;
-            self.http
-                .post(&url)
-                .form(form)
+            with_body(self.http.post(&url))
                 .send()
                 .await
                 .map_err(|e| format!("retry failed: {}", e))
@@ -440,6 +459,155 @@ impl QbitClient {
         }
     }
 
+    /// Every add ends here. Returns the torrent's id in qBittorrent, read
+    /// from the release itself where that is possible, else `info_hash`.
+    ///
+    /// An http(s) link is fetched here and its `.torrent` uploaded, as
+    /// Sonarr does. qBittorrent answers a link before it fetches it, so a
+    /// link it can't use would read as added, and a magnet behind a
+    /// redirect would leave the grab without a hash.
+    ///
+    /// `options` are more `torrents/add` parameters.
+    async fn add(
+        &self,
+        url: &str,
+        info_hash: &str,
+        options: &[AddOption],
+    ) -> Result<(AddOutcome, String), String> {
+        super::check_release_url(url)?;
+        let url = url.trim();
+        if !info_hash.is_empty() {
+            super::check_info_hash(info_hash)?;
+            // qBittorrent 4.x answers `Ok.` to a duplicate add too, so the
+            // answer can't say whether this call created the torrent, and
+            // the file picker's cancel would delete another grab's download
+            // with its data. Ask first.
+            if self.already_present(info_hash).await? {
+                return Ok((AddOutcome::AlreadyPresent, info_hash.to_string()));
+            }
+        }
+        if torrent_file::is_magnet(url) {
+            let outcome = self.add_url(url, info_hash, options).await?;
+            return Ok((outcome, info_hash.to_string()));
+        }
+        // An indexer counts every fetch: none for a client that is down.
+        self.ensure_login().await?;
+        match torrent_file::fetch_release(url, FETCH_TIMEOUT).await {
+            Ok(FetchedRelease::Torrent(file)) => {
+                // A torrent with a v2 hash can be listed under that one, so
+                // its v1 hash is not an id to go by.
+                let id = if file.v2 {
+                    info_hash.to_string()
+                } else {
+                    file.hash.clone()
+                };
+                if self.is_a_duplicate(&id, info_hash).await? {
+                    return Ok((AddOutcome::AlreadyPresent, id));
+                }
+                let outcome = self.add_file(url, &file, &id, options).await?;
+                Ok((outcome, id))
+            }
+            Ok(FetchedRelease::Magnet(magnet)) => {
+                super::check_release_url(&magnet)?;
+                let id = torrent_file::magnet_info_hash(&magnet)
+                    .unwrap_or_else(|| info_hash.to_string());
+                if self.is_a_duplicate(&id, info_hash).await? {
+                    return Ok((AddOutcome::AlreadyPresent, id));
+                }
+                let outcome = self.add_url(&magnet, &id, options).await?;
+                Ok((outcome, id))
+            }
+            Ok(FetchedRelease::Nzb | FetchedRelease::NoRelease) | Err(_) => {
+                let outcome = self.add_url(url, info_hash, options).await?;
+                Ok((outcome, info_hash.to_string()))
+            }
+        }
+    }
+
+    /// [`already_present`](Self::already_present) for the hash a link
+    /// turned out to hold, unless it is the caller's, already asked about.
+    async fn is_a_duplicate(&self, hash: &str, asked: &str) -> Result<bool, String> {
+        if hash.is_empty() || hash.eq_ignore_ascii_case(asked) {
+            return Ok(false);
+        }
+        self.already_present(hash).await
+    }
+
+    /// Give qBittorrent a magnet, or a link to fetch itself.
+    async fn add_url(
+        &self,
+        url: &str,
+        info_hash: &str,
+        options: &[AddOption],
+    ) -> Result<AddOutcome, String> {
+        let mut form = vec![("urls", url), ("category", self.category.as_str())];
+        form.extend_from_slice(options);
+        let resp = self.do_post_form("/api/v2/torrents/add", &form).await?;
+        self.add_answer(resp, url, info_hash).await
+    }
+
+    /// Upload a `.torrent` that was fetched from `url`.
+    async fn add_file(
+        &self,
+        url: &str,
+        file: &TorrentFile,
+        info_hash: &str,
+        options: &[AddOption],
+    ) -> Result<AddOutcome, String> {
+        use reqwest::multipart::{Form, Part};
+        let resp = self
+            .do_post("/api/v2/torrents/add", |req| {
+                let part = Part::bytes(file.bytes.clone()).file_name("release.torrent");
+                let form = Form::new()
+                    .part("torrents", part)
+                    .text("category", self.category.clone());
+                let form = options
+                    .iter()
+                    .fold(form, |form, &(name, value)| form.text(name, value));
+                // Up to 10 MB, to a seedbox perhaps.
+                req.multipart(form).timeout(UPLOAD_TIMEOUT)
+            })
+            .await?;
+        // A proxy in front of qBittorrent can refuse a large upload
+        // (nginx: over 1 MB by default). The link is short.
+        if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            return self.add_url(url, info_hash, options).await;
+        }
+        self.add_answer(resp, url, info_hash).await
+    }
+
+    /// Read the answer to a `torrents/add`.
+    async fn add_answer(
+        &self,
+        resp: reqwest::Response,
+        url: &str,
+        info_hash: &str,
+    ) -> Result<AddOutcome, String> {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+
+        // `200 "Fails."` (checked on 5.1.4) or 409 (5.3), both for a
+        // release qBittorrent can't use and for a duplicate already in the
+        // session (one that arrived between the check before the add and
+        // the add). Look the hash up: present is `AlreadyPresent`, missing
+        // is a real rejection.
+        if body.trim() == "Fails." || status == StatusCode::CONFLICT {
+            if !info_hash.is_empty() && self.already_present(info_hash).await? {
+                return Ok(AddOutcome::AlreadyPresent);
+            }
+            return Err(format!(
+                "qbit add rejected url={}: qBit returned '{}'",
+                crate::services::sanitize::redact_url(url),
+                body.trim()
+            ));
+        }
+        if !status.is_success() {
+            return Err(format!("qbit add failed (HTTP {status}): {body}"));
+        }
+        self.invalidate_torrents_cache().await;
+        Ok(AddOutcome::Added)
+    }
+
     /// `/torrents/files`. qBit 5.x answers 404 `"Not Found"` while the
     /// torrent is still fetching metadata, read here as an empty list so
     /// the wait loops keep polling.
@@ -471,52 +639,6 @@ impl QbitClient {
             .await
             .map_err(|e| format!("failed to parse torrent files: {}", e))?;
         Ok(files)
-    }
-
-    /// `torrents/add` with `options` beside the URL and the category.
-    async fn add_with(
-        &self,
-        url: &str,
-        info_hash: &str,
-        options: &[(&str, &str)],
-    ) -> Result<AddOutcome, String> {
-        super::check_release_url(url)?;
-        if !info_hash.is_empty() {
-            super::check_info_hash(info_hash)?;
-            // qBittorrent 4.x answers `Ok.` to a duplicate add too, so the
-            // answer can't say whether this call created the torrent, and
-            // the file picker's cancel would delete another grab's download
-            // with its data. Ask first.
-            if self.already_present(info_hash).await? {
-                return Ok(AddOutcome::AlreadyPresent);
-            }
-        }
-        let mut form = vec![("urls", url), ("category", self.category.as_str())];
-        form.extend_from_slice(options);
-        let resp = self.do_post_form("/api/v2/torrents/add", &form).await?;
-
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-
-        if !status.is_success() {
-            return Err(format!("qbit add failed (HTTP {status}): {body}"));
-        }
-        // qBit 5.x (checked on 5.1.4) answers `200 "Fails."` both for a
-        // malformed magnet and for a duplicate already in the session
-        // (one that arrived between the check above and the add). Look
-        // the hash up: present is `AlreadyPresent`, missing is a real
-        // rejection.
-        if body.trim() == "Fails." {
-            if !info_hash.is_empty() && self.already_present(info_hash).await? {
-                return Ok(AddOutcome::AlreadyPresent);
-            }
-            return Err(format!(
-                "qbit add rejected url={}: qBit returned 'Fails.'",
-                crate::services::sanitize::redact_url(url)
-            ));
-        }
-        self.invalidate_torrents_cache().await;
-        Ok(AddOutcome::Added)
     }
 
     async fn list_scoped_uncached(&self) -> Result<Vec<DownloadItem>, String> {
@@ -565,7 +687,17 @@ impl DownloadClient for QbitClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
-        self.add_with(url, info_hash, &[]).await
+        Ok(self.add(url, info_hash, &[]).await?.0)
+    }
+
+    /// The id is the hash read from the release, so a grab whose indexer
+    /// gave no hash is still found by it.
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        info_hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        self.add(url, info_hash, &[]).await
     }
 
     /// The file picker's add. A stopped torrent on qBit 5.x never
@@ -637,7 +769,7 @@ impl DownloadClient for QbitClient {
         }
         let hash_lc = info_hash.to_ascii_lowercase();
 
-        let outcome = self.add_with(url, &hash_lc, &STOP_AT_FILE_LIST).await?;
+        let outcome = self.add(url, &hash_lc, &STOP_AT_FILE_LIST).await?.0;
         // One that was there and sits stopped without its file list
         // fetches it only once started.
         if outcome == AddOutcome::AlreadyPresent

@@ -1,0 +1,193 @@
+//! Adds by an http(s) link. qBittorrent answers `torrents/add` before it
+//! fetches a link, so the impl fetches the link and hands over what it
+//! holds: the `.torrent` as an upload, or the magnet it redirects to.
+
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+use super::fixture::new_fixture;
+use crate::services::download_client::AddOutcome;
+use crate::services::download_client::DownloadClient;
+use crate::services::torrent_file::torrent_info_hash;
+
+const TORRENT: &[u8] = b"d4:infod6:lengthi5e4:name5:a.mkv12:piece lengthi16384e6:pieces0:ee";
+
+/// An indexer answering its download link with `answer`, and the link.
+async fn indexer(answer: ResponseTemplate) -> (MockServer, String) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1/download"))
+        .respond_with(answer)
+        .mount(&server)
+        .await;
+    let link = format!("{}/1/download?apikey=k&file=x", server.uri());
+    (server, link)
+}
+
+/// `torrents/add` as qBittorrent 5.3 answers a link: accepted, nothing
+/// fetched yet.
+async fn takes_adds(qbit: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "added_torrent_ids": [], "failure_count": 0, "pending_count": 1, "success_count": 0
+        })))
+        .mount(qbit)
+        .await;
+}
+
+/// The bodies of every `torrents/add`, as text.
+async fn adds(qbit: &MockServer) -> Vec<String> {
+    let is_add = |r: &&Request| r.url.path() == "/api/v2/torrents/add";
+    let sent = qbit.received_requests().await.unwrap();
+    sent.iter()
+        .filter(is_add)
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect()
+}
+
+/// A torznab item with no hash whose link redirects to its magnet, as
+/// Prowlarr answers for a tracker with magnets only. The hash comes back
+/// as the grab's id, so the import finds the download whatever its name.
+#[tokio::test]
+async fn a_link_that_redirects_to_a_magnet_is_added_by_the_magnet_and_its_hash() {
+    const HASH: &str = "4e3fb14ed7db863dfed06b609c1b0f18a8b3a91c";
+    let magnet = format!(
+        "magnet:?xt=urn:btih:{HASH}&dn=%5BSubsPlease%5D%20Sousou%20no%20Frieren%20-%2006\
+         %20(1080p)%20%5BABCD1206%5D.mkv"
+    );
+    let (_indexer, link) =
+        indexer(ResponseTemplate::new(301).insert_header("Location", magnet.as_str())).await;
+    let (qbit, client) = new_fixture().await;
+    takes_adds(&qbit).await;
+
+    let (outcome, id) = client.add_torrent_returning_id(&link, "").await.unwrap();
+    assert_eq!((outcome, id.as_str()), (AddOutcome::Added, HASH));
+    let adds = adds(&qbit).await;
+    assert_eq!(adds.len(), 1);
+    assert!(
+        adds[0].starts_with("urls=magnet%3A%3Fxt%3Durn%3Abtih%3A4e3fb14e"),
+        "{adds:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_torrent_link_is_uploaded_and_its_hash_returned() {
+    let (indexer, link) = indexer(ResponseTemplate::new(200).set_body_bytes(TORRENT)).await;
+    let (qbit, client) = new_fixture().await;
+    takes_adds(&qbit).await;
+
+    let hash = torrent_info_hash(TORRENT).unwrap();
+    let (outcome, id) = client.add_torrent_returning_id(&link, "").await.unwrap();
+    assert_eq!((outcome, id), (AddOutcome::Added, hash));
+    let adds = adds(&qbit).await;
+    assert_eq!(adds.len(), 1);
+    let add = &adds[0];
+    assert!(add.contains(std::str::from_utf8(TORRENT).unwrap()), "{add}");
+    assert!(add.contains("filename="), "sent as a file: {add}");
+    assert!(
+        add.contains("name=\"category\"\r\n\r\nryokan-test"),
+        "{add}"
+    );
+    assert!(!add.contains("apikey"), "the link stays here: {add}");
+    assert_eq!(indexer.received_requests().await.unwrap().len(), 1);
+}
+
+/// The link's own hash is looked up as well: a hashless grab of a release
+/// qBittorrent already has must not read as one this add created, or the
+/// file picker's cancel would delete it.
+#[tokio::test]
+async fn a_torrent_link_to_a_release_already_there_adds_nothing() {
+    let (_indexer, link) = indexer(ResponseTemplate::new(200).set_body_bytes(TORRENT)).await;
+    let (qbit, client) = new_fixture().await;
+    takes_adds(&qbit).await;
+    let hash = torrent_info_hash(TORRENT).unwrap();
+    Mock::given(method("GET"))
+        .and(path("/api/v2/torrents/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(held(&hash)))
+        .mount(&qbit)
+        .await;
+
+    let (outcome, id) = client.add_torrent_returning_id(&link, "").await.unwrap();
+    assert_eq!((outcome, id), (AddOutcome::AlreadyPresent, hash));
+    assert_eq!(adds(&qbit).await, Vec::<String>::new());
+}
+
+fn held(hash: &str) -> serde_json::Value {
+    serde_json::json!([{
+        "hash": hash, "name": "a.mkv", "size": 5, "progress": 0.5, "dlspeed": 0,
+        "state": "downloading", "category": "ryokan-test", "eta": 0
+    }])
+}
+
+/// qBittorrent on libtorrent 2 lists a hybrid torrent under its v2 hash,
+/// so its v1 hash would never be found: the grab keeps the id it had.
+#[tokio::test]
+async fn a_hybrid_torrents_v1_hash_is_not_given_as_its_id() {
+    let hybrid = b"d4:infod6:lengthi5e12:meta versioni2e4:name5:a.mkv6:pieces0:ee";
+    let (_indexer, link) = indexer(ResponseTemplate::new(200).set_body_bytes(&hybrid[..])).await;
+    let (qbit, client) = new_fixture().await;
+    takes_adds(&qbit).await;
+    let (outcome, id) = client.add_torrent_returning_id(&link, "").await.unwrap();
+    assert_eq!((outcome, id.as_str()), (AddOutcome::Added, ""));
+    assert!(adds(&qbit).await[0].contains("filename="));
+}
+
+/// nginx refuses an upload over 1 MB by default.
+#[tokio::test]
+async fn a_proxy_that_refuses_the_upload_gets_the_link() {
+    let (_indexer, link) = indexer(ResponseTemplate::new(200).set_body_bytes(TORRENT)).await;
+    let (qbit, client) = new_fixture().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(wiremock::matchers::body_string_contains("filename="))
+        .respond_with(ResponseTemplate::new(413))
+        .mount(&qbit)
+        .await;
+    takes_adds(&qbit).await;
+    let (outcome, id) = client.add_torrent_returning_id(&link, "").await.unwrap();
+    assert_eq!(outcome, AddOutcome::Added);
+    assert_eq!(Some(id), torrent_info_hash(TORRENT));
+    let adds = adds(&qbit).await;
+    assert_eq!(adds.len(), 2);
+    assert!(adds[1].starts_with("urls=http"), "{adds:?}");
+}
+
+/// A client that can't be logged in to costs the indexer nothing.
+#[tokio::test]
+async fn a_link_is_not_fetched_for_a_client_that_refuses_the_login() {
+    let (indexer, link) = indexer(ResponseTemplate::new(200).set_body_bytes(TORRENT)).await;
+    let qbit = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/auth/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Fails."))
+        .mount(&qbit)
+        .await;
+    let client = crate::services::download_client::qbittorrent::QbitClient::new(
+        &qbit.uri(),
+        "admin",
+        "wrong",
+        "ryokan-test",
+    );
+    let err = client.add_torrent(&link, "").await.unwrap_err();
+    assert!(err.contains("qbit auth failed"), "{err}");
+    assert_eq!(indexer.received_requests().await.unwrap().len(), 0);
+}
+
+/// The session cookie expired: the upload is sent again after the login.
+#[tokio::test]
+async fn an_upload_is_repeated_after_a_new_login() {
+    let (_indexer, link) = indexer(ResponseTemplate::new(200).set_body_bytes(TORRENT)).await;
+    let (qbit, client) = new_fixture().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .respond_with(ResponseTemplate::new(403))
+        .up_to_n_times(1)
+        .mount(&qbit)
+        .await;
+    takes_adds(&qbit).await;
+    client.add_torrent(&link, "").await.unwrap();
+    let adds = adds(&qbit).await;
+    assert_eq!(adds.len(), 2);
+    assert!(adds.iter().all(|a| a.contains("filename=")), "{adds:?}");
+}

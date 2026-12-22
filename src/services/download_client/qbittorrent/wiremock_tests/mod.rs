@@ -6,6 +6,7 @@ mod auth;
 mod control;
 mod files;
 mod fixture;
+mod links;
 mod list;
 mod narrowing;
 mod seed_rules;

@@ -7,7 +7,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::fixture::new_fixture;
 use crate::services::download_client::{DownloadClient, SelectiveOutcome};
 
-const LINK: &str = "https://nyaa.example/download/1.torrent";
+const LINK: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
 const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
 
 /// Every `POST` answers `Ok.`; `/torrents/files` answers `lists` in

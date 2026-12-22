@@ -34,7 +34,7 @@ use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
 use crate::services::post_processing::client_paths::ClientPathMap;
-use crate::services::torrent_file::{self, FetchedRelease};
+use crate::services::torrent_file::{self, FetchedRelease, LinkError, TorrentFile};
 
 mod xmlrpc;
 
@@ -43,6 +43,10 @@ use xmlrpc::{XmlValue, decode_response, encode_request, xml_attr_escape};
 /// Longer than the other clients' 10s: cold DHT on a fresh rtorrent takes
 /// longer, and falling back to a full download is worse than waiting.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long Ryokan waits for a release's link. An indexer proxy fetches
+/// from the tracker on the way, some through a challenge solver.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a load has to show in the list. A file and a magnet are there
 /// on the next turn of rtorrent's loop; the rest is for a busy one.
@@ -321,17 +325,10 @@ impl RtorrentClient {
     /// Load a release the pre-check did not find, and see it listed.
     async fn load(&self, url: &str, info_hash: &str, purpose: Purpose) -> Result<Added, String> {
         let url = url.trim();
-        let is_magnet = url
-            .get(..7)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"));
-        let release = if is_magnet {
-            FetchedRelease::Magnet(url.to_string())
-        } else {
-            torrent_file::fetch_release(url).await?
-        };
+        let release = read_release(url).await?;
         let hash = match &release {
-            FetchedRelease::Torrent { info_hash, .. } => info_hash.clone(),
-            FetchedRelease::Magnet(uri) => torrent_file::magnet_info_hash(uri)
+            Release::File(file) => file.hash.clone(),
+            Release::Magnet(uri) => torrent_file::magnet_info_hash(uri)
                 .unwrap_or_else(|| info_hash.to_ascii_lowercase()),
         };
         // An indexer can list a release under no hash or a wrong one.
@@ -343,20 +340,20 @@ impl RtorrentClient {
         }
         // A magnet has to run to get its file list.
         let start = purpose != Purpose::Preview;
-        let running = start || matches!(release, FetchedRelease::Magnet(_));
+        let running = start || matches!(release, Release::Magnet(_));
         let (by_file, by_link) = if start {
             ("load.raw_start", "load.start_verbose")
         } else {
             ("load.raw", "load.verbose")
         };
         match release {
-            FetchedRelease::Magnet(uri) => {
+            Release::Magnet(uri) => {
                 self.call_load("load.start_verbose", XmlValue::String(uri))
                     .await?;
                 self.expect_listed(&hash, LISTED_WAIT).await?;
             }
-            FetchedRelease::Torrent { bytes, .. } => {
-                match self.call_load(by_file, XmlValue::Base64(bytes)).await {
+            Release::File(file) => {
+                match self.call_load(by_file, XmlValue::Base64(file.bytes)).await {
                     Ok(()) => self.expect_listed(&hash, LISTED_WAIT).await?,
                     // rtorrent and the web server before it cap a request's
                     // size (512 KB by default on 0.9), which a big pack's
@@ -441,6 +438,34 @@ impl RtorrentClient {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_secs(1));
         }
+    }
+}
+
+/// A release as rtorrent is handed it.
+enum Release {
+    Magnet(String),
+    File(TorrentFile),
+}
+
+/// rtorrent is only handed the release itself: it says nothing of a link
+/// it could not use.
+async fn read_release(url: &str) -> Result<Release, String> {
+    if torrent_file::is_magnet(url) {
+        return Ok(Release::Magnet(url.to_string()));
+    }
+    match torrent_file::fetch_release(url, FETCH_TIMEOUT).await {
+        Ok(FetchedRelease::Torrent(file)) => Ok(Release::File(file)),
+        Ok(FetchedRelease::Magnet(uri)) => Ok(Release::Magnet(uri)),
+        Ok(FetchedRelease::Nzb | FetchedRelease::NoRelease) => {
+            Err("The release's download link did not lead to a .torrent file.".to_string())
+        }
+        Err(LinkError::TooSlow) => Err(format!(
+            "The release's download link did not answer within {} seconds.",
+            FETCH_TIMEOUT.as_secs()
+        )),
+        Err(e) => Err(format!(
+            "The release's download link could not be read: {e}."
+        )),
     }
 }
 

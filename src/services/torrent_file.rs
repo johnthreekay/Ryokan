@@ -1,11 +1,9 @@
-//! Reading a torrent's v1 info-hash from a magnet link or a `.torrent`
-//! file, for grabs that arrive without one (an autobrr push with no
-//! `{{.InfoHash}}`). Without a hash the grab can only be found in the
-//! client by name, which a single-file torrent named after its file never
-//! matches, so post-processing would mark it removed mid-download.
-//!
-//! [`fetch_release`] reads a link for a client that cannot be trusted to
-//! read it itself (rTorrent).
+//! Fetching what a release's link holds, and reading a torrent's v1
+//! info-hash from a magnet link or a `.torrent` file, for grabs that
+//! arrive without one (an autobrr push with no `{{.InfoHash}}`). Without a
+//! hash the grab can only be found in the client by name, which a
+//! single-file torrent named after its file never matches, so
+//! post-processing would mark it removed mid-download.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -18,15 +16,25 @@ const TORRENT_BODY_CAP: usize = 10 << 20;
 /// handed the link all the same.
 const HASH_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+const MAX_REDIRECTS: usize = 5;
+
+/// Follows no redirect by itself, `follow` does. A release's link can lead
+/// to a magnet, and reqwest names the link it came from, with an indexer's
+/// API key in it, to the next server (`Referer`).
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
         .timeout(HASH_READ_TIMEOUT)
         .connect_timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("torrent-file HTTP client")
 });
+
+pub(crate) fn is_magnet(url: &str) -> bool {
+    url.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
+}
 
 /// The info-hash a magnet link names (`xt=urn:btih:`, 40 hex or 32
 /// base32 characters), as lowercase hex.
@@ -73,20 +81,29 @@ fn base32_to_hex(s: &str) -> Option<String> {
 /// value's bencoded bytes. `None` for anything that isn't a dictionary
 /// with an `info` dictionary (an NZB, an HTML error page).
 pub fn torrent_info_hash(bytes: &[u8]) -> Option<String> {
+    let info = dict_value(bytes, b"info").filter(|v| v.first() == Some(&b'd'))?;
+    let mut hasher = sha1_smol::Sha1::new();
+    hasher.update(info);
+    Some(hasher.digest().to_string())
+}
+
+/// Whether a `.torrent` has a v2 hash (v2 only, or a hybrid). A client
+/// may list such a torrent under that one, not under the v1 hash.
+fn has_v2_hash(bytes: &[u8]) -> bool {
+    dict_value(bytes, b"info").is_some_and(|info| dict_value(info, b"meta version").is_some())
+}
+
+/// The bencoded value under `key` in the dictionary `bytes` opens with.
+fn dict_value<'a>(bytes: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     if bytes.first() != Some(&b'd') {
         return None;
     }
     let mut i = 1;
     while *bytes.get(i)? != b'e' {
-        let (key, after_key) = bencode_string(bytes, i)?;
-        let end = bencode_end(bytes, after_key, 0)?;
-        if key == b"info" {
-            if bytes[after_key] != b'd' {
-                return None;
-            }
-            let mut hasher = sha1_smol::Sha1::new();
-            hasher.update(&bytes[after_key..end]);
-            return Some(hasher.digest().to_string());
+        let (name, value) = bencode_string(bytes, i)?;
+        let end = bencode_end(bytes, value, 0)?;
+        if name == key {
+            return bytes.get(value..end);
         }
         i = end;
     }
@@ -132,32 +149,54 @@ pub async fn fetch_torrent_info_hash(url: &str) -> Option<String> {
     }
 }
 
-/// Why a release's link could not be read.
+/// Why a release's link gave nothing to go by, for a person. Never holds
+/// the link: an indexer's carries its API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LinkError {
     /// No whole answer in the time given.
     TooSlow,
-    /// Not reached, or an error status. Says which, but not the link,
-    /// which can carry an API key.
+    /// An error status no other program would get past (404, 429, a
+    /// server error).
+    Refused(reqwest::StatusCode),
+    /// Not reached, not let in, or nothing Ryokan can read. A download
+    /// client may still get the release: it can hold the site's cookie or
+    /// reach a host Ryokan can't.
     Failed(String),
 }
 
+impl std::fmt::Display for LinkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooSlow => f.write_str("it took too long to answer"),
+            Self::Refused(status) => write!(f, "it answered {status}"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+fn failed<T>(why: impl Into<String>) -> Result<T, LinkError> {
+    Err(LinkError::Failed(why.into()))
+}
+
 /// Where a release's http(s) link leads.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LinkTarget {
-    /// A redirect to a magnet link: how Prowlarr answers for a release its
-    /// indexer has no `.torrent` of.
+enum LinkTarget {
+    /// How Prowlarr and Jackett answer for a release its indexer has no
+    /// `.torrent` of.
     Magnet(String),
     Body(Vec<u8>),
 }
 
-/// Follow a release's http(s) link and read what it leads to, within
-/// `timeout`.
-pub(crate) async fn follow_link(url: &str, timeout: Duration) -> Result<LinkTarget, LinkError> {
-    let read = async {
+async fn follow(url: &str, timeout: Duration) -> Result<LinkTarget, LinkError> {
+    let Ok(mut url) = reqwest::Url::parse(url.trim()) else {
+        return failed("it is not a valid address");
+    };
+    for _ in 0..=MAX_REDIRECTS {
+        if !matches!(url.scheme(), "http" | "https") {
+            return failed("it is not an http link");
+        }
         let resp = HTTP_CLIENT
-            .get(url)
-            // The timeout below ends it first, and is told apart.
+            .get(url.clone())
+            // The caller's limit ends it first, and is told apart.
             .timeout(timeout + Duration::from_secs(5))
             .send()
             .await
@@ -167,8 +206,6 @@ pub(crate) async fn follow_link(url: &str, timeout: Duration) -> Result<LinkTarg
                 // client is down, and here it is the release's server.
                 let why = if e.is_connect() {
                     "no connection to its server"
-                } else if e.is_redirect() {
-                    "it redirects too often"
                 } else {
                     "its server broke off"
                 };
@@ -176,70 +213,85 @@ pub(crate) async fn follow_link(url: &str, timeout: Duration) -> Result<LinkTarg
                 tracing::debug!(error = ?e.without_url(), "a release's link could not be read");
                 LinkError::Failed(why.to_string())
             })?;
-        // reqwest follows http redirects and hands back any other.
-        if resp.status().is_redirection()
+        let status = resp.status();
+        if status.is_redirection()
             && let Some(target) = resp.headers().get(reqwest::header::LOCATION)
-            // A release's name may stand in it as it is.
-            && let target = String::from_utf8_lossy(target.as_bytes())
-            && target
-                .get(..7)
-                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
         {
-            return Ok(LinkTarget::Magnet(format!("magnet:{}", &target[7..])));
+            // Lossy: a magnet's name can hold raw UTF-8.
+            let target = String::from_utf8_lossy(target.as_bytes());
+            let target = target.trim();
+            if is_magnet(target) {
+                // In small letters, as the clients look for it.
+                return Ok(LinkTarget::Magnet(format!("magnet:{}", &target[7..])));
+            }
+            let Ok(next) = url.join(target) else {
+                return failed("it redirects to an address that is not valid");
+            };
+            url = next;
+            continue;
         }
-        if !resp.status().is_success() {
-            return Err(LinkError::Failed(format!("it answered {}", resp.status())));
+        if status.is_success() {
+            return super::http_body::read_capped(resp, TORRENT_BODY_CAP)
+                .await
+                .map(LinkTarget::Body)
+                .map_err(LinkError::Failed);
         }
-        super::http_body::read_capped(resp, TORRENT_BODY_CAP)
-            .await
-            .map(LinkTarget::Body)
-            .map_err(LinkError::Failed)
-    };
-    tokio::time::timeout(timeout, read)
-        .await
-        .unwrap_or(Err(LinkError::TooSlow))
+        // 401 and 403: not signed in, as far as Ryokan is concerned.
+        return if matches!(status.as_u16(), 401 | 403) || status.is_redirection() {
+            failed(format!("it answered {status}"))
+        } else {
+            Err(LinkError::Refused(status))
+        };
+    }
+    failed("it redirects too often")
 }
 
-/// How long [`fetch_release`] waits. An indexer proxy fetches from the
-/// tracker on the way, some through a challenge solver.
-const RELEASE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// A release, read from its http(s) link.
+/// A `.torrent` as its link served it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FetchedRelease {
-    /// The `.torrent` itself and its info-hash.
-    Torrent { info_hash: String, bytes: Vec<u8> },
-    /// The magnet the link redirected to.
-    Magnet(String),
+pub(crate) struct TorrentFile {
+    pub bytes: Vec<u8>,
+    /// The v1 info-hash, lowercase hex.
+    pub hash: String,
+    /// It has a v2 hash too, so `hash` may not be the client's id for it.
+    pub v2: bool,
 }
 
-/// [`follow_link`] for a client that is only handed the release itself. An
-/// error says why there is no release to be had from the link, and never
-/// holds the link: an indexer's carries its key.
-pub async fn fetch_release(url: &str) -> Result<FetchedRelease, String> {
-    let bytes = match follow_link(url, RELEASE_FETCH_TIMEOUT).await {
-        Ok(LinkTarget::Body(bytes)) => bytes,
-        Ok(LinkTarget::Magnet(uri)) => return Ok(FetchedRelease::Magnet(uri)),
-        Err(LinkError::TooSlow) => {
-            return Err(format!(
-                "The release's download link did not answer within {} seconds.",
-                RELEASE_FETCH_TIMEOUT.as_secs()
-            ));
-        }
-        Err(LinkError::Failed(why)) => {
-            return Err(format!(
-                "The release's download link could not be read: {why}."
-            ));
-        }
+/// [`ReleaseLink`] with the release itself, for a client that is handed
+/// the release instead of its link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FetchedRelease {
+    Torrent(TorrentFile),
+    /// The link redirects to this magnet.
+    Magnet(String),
+    Nzb,
+    NoRelease,
+}
+
+/// Fetch what a release's http(s) link holds. `timeout` is for all of it,
+/// redirects and body included.
+pub(crate) async fn fetch_release(
+    url: &str,
+    timeout: Duration,
+) -> Result<FetchedRelease, LinkError> {
+    let body = match tokio::time::timeout(timeout, follow(url, timeout)).await {
+        Ok(Ok(LinkTarget::Body(body))) => body,
+        Ok(Ok(LinkTarget::Magnet(uri))) => return Ok(FetchedRelease::Magnet(uri)),
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err(LinkError::TooSlow),
     };
     // A bencode walk and a SHA-1 over up to the cap: off the runtime.
-    let (hash, bytes) = tokio::task::spawn_blocking(move || (torrent_info_hash(&bytes), bytes))
-        .await
-        .map_err(|e| format!("The release's .torrent file could not be read: {e}"))?;
-    match hash {
-        Some(info_hash) => Ok(FetchedRelease::Torrent { info_hash, bytes }),
-        None => Err("The release's download link did not lead to a .torrent file.".to_string()),
-    }
+    tokio::task::spawn_blocking(move || match release_in(&body) {
+        ReleaseLink::Torrent(hash) => Ok(FetchedRelease::Torrent(TorrentFile {
+            hash,
+            v2: has_v2_hash(&body),
+            bytes: body,
+        })),
+        ReleaseLink::Nzb => Ok(FetchedRelease::Nzb),
+        ReleaseLink::NoRelease => Ok(FetchedRelease::NoRelease),
+        ReleaseLink::Unread => failed("its answer is not a torrent Ryokan can read"),
+    })
+    .await
+    .unwrap_or_else(|_| failed("its answer could not be read"))
 }
 
 /// What a release's http(s) link answered with.
@@ -259,23 +311,18 @@ pub enum ReleaseLink {
 
 /// Read a release's link and say what it holds.
 pub async fn read_release_link(url: &str) -> ReleaseLink {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return ReleaseLink::Unread;
-    }
-    let body = match follow_link(url, HASH_READ_TIMEOUT).await {
-        Ok(LinkTarget::Body(body)) => body,
-        Ok(LinkTarget::Magnet(uri)) => {
-            return magnet_info_hash(&uri).map_or(ReleaseLink::Unread, ReleaseLink::Torrent);
+    match fetch_release(url, HASH_READ_TIMEOUT).await {
+        Ok(FetchedRelease::Torrent(file)) => ReleaseLink::Torrent(file.hash),
+        Ok(FetchedRelease::Magnet(uri)) => {
+            magnet_info_hash(&uri).map_or(ReleaseLink::Unread, ReleaseLink::Torrent)
         }
-        Err(_) => return ReleaseLink::Unread,
-    };
-    // A bencode walk and a SHA-1 over up to the cap: off the runtime.
-    tokio::task::spawn_blocking(move || release_in(&body))
-        .await
-        .unwrap_or(ReleaseLink::Unread)
+        Ok(FetchedRelease::Nzb) => ReleaseLink::Nzb,
+        Ok(FetchedRelease::NoRelease) => ReleaseLink::NoRelease,
+        Err(_) => ReleaseLink::Unread,
+    }
 }
 
-pub(crate) fn release_in(body: &[u8]) -> ReleaseLink {
+fn release_in(body: &[u8]) -> ReleaseLink {
     if let Some(hash) = torrent_info_hash(body) {
         return ReleaseLink::Torrent(hash);
     }
@@ -351,6 +398,117 @@ mod tests {
     }
 
     #[test]
+    fn a_v2_hash_is_told_by_the_info_dicts_own_version() {
+        let v1 = b"d4:infod6:lengthi5e4:name5:a.mkvee";
+        assert!(!has_v2_hash(v1));
+        let hybrid = b"d4:infod6:lengthi5e12:meta versioni2e4:name5:a.mkvee";
+        assert!(has_v2_hash(hybrid));
+        // The words in a file's name are not the key.
+        let named = b"d4:infod6:lengthi5e4:name12:meta versionee";
+        assert!(!has_v2_hash(named));
+    }
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// A server answering `GET /dl` with `status` and `location`.
+    async fn redirecting(status: u16, location: &str) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/dl"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(status).insert_header("Location", location),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Prowlarr and Jackett answer a magnet-only release's link this way.
+    #[tokio::test]
+    async fn a_link_that_redirects_to_a_magnet_gives_the_magnets_hash() {
+        let magnet = "magnet:?xt=urn:btih:4e3fb14ed7db863dfed06b609c1b0f18a8b3a91c\
+                      &dn=%5BSubsPlease%5D%20Sousou%20no%20Frieren%20-%2006%20(1080p)%20%5BABCD1206%5D.mkv";
+        let hash = "4e3fb14ed7db863dfed06b609c1b0f18a8b3a91c";
+        for status in [301, 302, 307] {
+            let server = redirecting(status, magnet).await;
+            let link = format!("{}/dl", server.uri());
+            assert_eq!(
+                read_release_link(&link).await,
+                ReleaseLink::Torrent(hash.to_string()),
+                "{status}"
+            );
+            assert_eq!(fetch_torrent_info_hash(&link).await.as_deref(), Some(hash));
+            assert_eq!(
+                fetch_release(&link, WAIT).await,
+                Ok(FetchedRelease::Magnet(magnet.to_string()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_redirects_are_followed_and_a_loop_ends() {
+        use wiremock::matchers::{method, path};
+        let torrent = b"d4:infod6:lengthi5e4:name5:a.mkvee".to_vec();
+        let server = redirecting(302, "files/a.torrent").await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/files/a.torrent"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(torrent.clone()))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            fetch_release(&format!("{}/dl?apikey=secret", server.uri()), WAIT).await,
+            Ok(FetchedRelease::Torrent(TorrentFile {
+                hash: torrent_info_hash(&torrent).unwrap(),
+                bytes: torrent,
+                v2: false,
+            }))
+        );
+        let asked = server.received_requests().await.unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(
+            asked[1].headers.get("referer").is_none(),
+            "the link holds the indexer's API key"
+        );
+
+        let looping = redirecting(302, "/dl").await;
+        assert_eq!(
+            read_release_link(&format!("{}/dl", looping.uri())).await,
+            ReleaseLink::Unread
+        );
+        assert_eq!(
+            looping.received_requests().await.unwrap().len(),
+            MAX_REDIRECTS + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_links_error_says_why_and_hides_the_link() {
+        use wiremock::matchers::method;
+        let mut links = vec![("http://127.0.0.1:9".to_string(), "no connection")];
+        let mut servers = Vec::new();
+        for (status, why) in [(404, "404"), (503, "503"), (403, "403"), (304, "304")] {
+            let server = wiremock::MockServer::start().await;
+            wiremock::Mock::given(method("GET"))
+                .respond_with(wiremock::ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            links.push((server.uri(), why));
+            servers.push(server);
+        }
+        for (base, why) in links {
+            let err = fetch_release(&format!("{base}/dl?apikey=secret"), WAIT)
+                .await
+                .unwrap_err();
+            let refused = matches!(why, "404" | "503");
+            assert_eq!(matches!(err, LinkError::Refused(_)), refused, "{err}");
+            let err = err.to_string();
+            assert!(err.contains(why) && !err.contains("secret"), "{err}");
+            assert!(!crate::services::upgrade::client_unreachable(&err), "{err}");
+        }
+    }
+
+    #[test]
     fn a_links_body_is_a_release_only_when_it_reads_as_one() {
         assert!(matches!(
             release_in(b"d4:infod6:lengthi5e4:name5:a.mkvee"),
@@ -377,94 +535,6 @@ mod tests {
             b"",
         ] {
             assert_eq!(release_in(unclear), ReleaseLink::Unread);
-        }
-    }
-
-    /// Prowlarr turns every link of a feed into one of its own, and answers
-    /// one for a magnet-only release with a redirect to the magnet.
-    #[tokio::test]
-    async fn a_link_that_redirects_to_a_magnet_has_the_magnets_hash() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
-        let magnet = format!("magnet:?xt=urn:btih:{hash}&dn=a%20release&tr=udp%3A%2F%2Fx%3A1");
-        let server = MockServer::start().await;
-        for (from, to) in [("/1/download", "/moved"), ("/moved", magnet.as_str())] {
-            Mock::given(method("GET"))
-                .and(path(from))
-                .respond_with(ResponseTemplate::new(301).insert_header("Location", to))
-                .mount(&server)
-                .await;
-        }
-        let link = format!("{}/1/download", server.uri());
-        assert_eq!(
-            follow_link(&link, Duration::from_secs(5)).await,
-            Ok(LinkTarget::Magnet(magnet))
-        );
-        assert_eq!(
-            read_release_link(&link).await,
-            ReleaseLink::Torrent(hash.to_string())
-        );
-    }
-
-    const MAGNET: &str = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=A%20B";
-
-    async fn answering(response: wiremock::ResponseTemplate) -> wiremock::MockServer {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .respond_with(response)
-            .mount(&server)
-            .await;
-        server
-    }
-
-    #[tokio::test]
-    async fn a_link_that_redirects_to_a_magnet_gives_the_magnet() {
-        for status in [301, 302, 307] {
-            let server = answering(
-                wiremock::ResponseTemplate::new(status).insert_header("Location", MAGNET),
-            )
-            .await;
-            assert_eq!(
-                fetch_release(&format!("{}/dl?apikey=secret", server.uri())).await,
-                Ok(FetchedRelease::Magnet(MAGNET.to_string())),
-                "{status}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn a_link_gives_the_torrent_it_leads_to() {
-        let torrent = b"d4:infod6:lengthi5e4:name5:a.mkvee".to_vec();
-        let file = answering(wiremock::ResponseTemplate::new(200).set_body_bytes(torrent.clone()));
-        let file = file.await;
-        let hop = answering(
-            wiremock::ResponseTemplate::new(302)
-                .insert_header("Location", format!("{}/a.torrent", file.uri())),
-        )
-        .await;
-        assert_eq!(
-            fetch_release(&hop.uri()).await,
-            Ok(FetchedRelease::Torrent {
-                info_hash: torrent_info_hash(&torrent).unwrap(),
-                bytes: torrent,
-            })
-        );
-    }
-
-    #[tokio::test]
-    async fn a_link_without_a_release_is_an_error_that_hides_the_link() {
-        let gone = answering(wiremock::ResponseTemplate::new(404)).await;
-        let page = answering(
-            wiremock::ResponseTemplate::new(200).set_body_string("<!doctype html><html></html>"),
-        )
-        .await;
-        for base in [gone.uri(), page.uri(), "http://127.0.0.1:9".to_string()] {
-            let err = fetch_release(&format!("{base}/dl?apikey=secret"))
-                .await
-                .unwrap_err();
-            assert!(!err.contains("secret"), "{err}");
         }
     }
 }
