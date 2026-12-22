@@ -76,6 +76,37 @@ pub(crate) fn restore_url(row: &grabbed_torrents::GrabbedTorrent) -> Option<Stri
     }
 }
 
+/// The client Restore re-adds with, and the id its new row names: the one
+/// the release was removed from, else, with that one turned off or deleted,
+/// the client a new grab from its source goes to.
+async fn restore_client(
+    state: &AppState,
+    row: &grabbed_torrents::GrabbedTorrent,
+) -> crate::ClientRoute {
+    if let Some(own) = row.download_client_id {
+        if let Some(client) = state.client_by_id(own).await {
+            return Ok((client, own));
+        }
+        // The row names an indexer but not a feed: one that sends only to
+        // this client may be the source.
+        let feed_sends_there = crate::models::direct_rss_feeds::list_all(&state.db)
+            .await
+            .map_or(true, |feeds| {
+                feeds.iter().any(|f| f.download_client_id == Some(own))
+            });
+        if row.indexer_id.is_none() && feed_sends_there {
+            return Err(state.why_no_grab_client(Some(own)).await);
+        }
+    }
+    let protocol = crate::services::download_client::protocol_of_id(&row.hash);
+    if row.indexer_id.is_none() && protocol == Some("usenet") {
+        return state
+            .client_for_source(&row.torrent_name, None, protocol)
+            .await;
+    }
+    state.client_for_pick(&row.hash, row.indexer_id).await
+}
+
 #[utoipa::path(
     post,
     path = "/api/library/misgrabs/{id}/restore",
@@ -153,17 +184,17 @@ pub async fn restore_misgrab(
             "Cannot restore: no source URL was recorded for this grab",
         );
     };
-    let Some(client) = state
-        .resolve_grab_client(row.download_client_id, &row.hash)
-        .await
-    else {
-        return respond(
-            is_htmx,
-            false,
-            id,
-            "restore",
-            "Cannot restore: no download client is configured",
-        );
+    let (client, client_id) = match restore_client(&state, &row).await {
+        Ok(route) => route,
+        Err(why) => {
+            return respond(
+                is_htmx,
+                false,
+                id,
+                "restore",
+                &format!("Cannot restore: {why}"),
+            );
+        }
     };
     // The new row first, then the client (`AheadGrab`). The failed row
     // being restored is not live, so it does not stand in the way.
@@ -174,7 +205,7 @@ pub async fn restore_misgrab(
             torrent_name: &row.torrent_name,
             series_id: row.series_id,
             is_batch: row.is_batch,
-            download_client_id: row.download_client_id,
+            download_client_id: Some(client_id),
             source_url: &url,
             automatic: false,
             indexer_id: row.indexer_id,
@@ -264,7 +295,7 @@ pub async fn restore_misgrab(
         .await;
     }
     let _ = grabbed_torrents::unblock_by_hash(db, &row.hash, new_id, Some(row.series_id)).await;
-    let _ = grabbed_torrents::set_download_client(db, new_id, row.download_client_id).await;
+    let _ = grabbed_torrents::set_download_client(db, new_id, Some(client_id)).await;
     // A re-added torrent is new to the client, so it gets the indexer's
     // seed rules afresh rather than the old row's flag.
     crate::services::download_client::stamp_seed_rules(
@@ -573,6 +604,78 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(history, 1);
+    }
+
+    async fn turned_off_client(db: &SqlitePool, id: i64) {
+        sqlx::query(
+            "INSERT INTO download_clients (id, name, kind, url, enabled, is_default) \
+             VALUES (?, 'Old qBit', 'qbittorrent', 'http://old:8080', 0, 0)",
+        )
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    /// The grab's own client was turned off when the user moved to another.
+    /// The new row names the one that took the release: only a grab's own
+    /// client is asked for it, so the old one's id would leave it waiting
+    /// for good.
+    #[tokio::test]
+    async fn restore_stamps_the_client_that_took_the_release() {
+        let db = in_memory_pool().await;
+        let sid = seed(&db).await;
+        turned_off_client(&db, 2).await;
+        let old = removed_misgrab(&db, sid).await;
+        grabbed_torrents::set_download_client(&db, old, Some(2))
+            .await
+            .unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+        let resp = restore_misgrab(State(state), HxRequest(true), Path(old)).await;
+        assert!(trigger(&resp).contains("\"ok\":true"), "{}", trigger(&resp));
+        assert_eq!(client.add_calls.lock().unwrap().len(), 1);
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].download_client_id, Some(1));
+    }
+
+    /// With the source still set to the turned-off client, Restore follows
+    /// that choice as a new grab does, and the row can be restored later.
+    #[tokio::test]
+    async fn restore_is_refused_while_the_sources_own_client_is_off() {
+        for pin in [
+            "UPDATE config SET nyaa_download_client_id = 2 WHERE id = 1",
+            "INSERT INTO direct_rss_feeds (name, url, download_client_id) \
+             VALUES ('Feed', 'http://feed', 2)",
+        ] {
+            let db = in_memory_pool().await;
+            let sid = seed(&db).await;
+            turned_off_client(&db, 2).await;
+            crate::models::config::save_config(&db, &Default::default())
+                .await
+                .unwrap();
+            sqlx::query(pin).execute(&db).await.unwrap();
+            let old = removed_misgrab(&db, sid).await;
+            grabbed_torrents::set_download_client(&db, old, Some(2))
+                .await
+                .unwrap();
+            let client = Arc::new(RecordingClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+            let resp = restore_misgrab(State(state), HxRequest(true), Path(old)).await;
+            let answer = trigger(&resp);
+            assert!(answer.contains("\"ok\":false"), "{pin}: {answer}");
+            assert!(answer.contains("turned off"), "{pin}: {answer}");
+            assert!(client.add_calls.lock().unwrap().is_empty(), "{pin}");
+            let row = grabbed_torrents::get_by_id(&db, old)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, "failed");
+            assert_eq!(row.verification.as_deref(), Some("misgrab"));
+        }
     }
 
     #[tokio::test]
