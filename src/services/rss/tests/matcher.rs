@@ -52,6 +52,7 @@ fn item(title: &str) -> RssItem {
         group: "Group".to_string(),
         resolution: "1080".to_string(),
         is_batch: false,
+        categories: Vec::new(),
         source: RssSource::Nyaa,
     }
 }

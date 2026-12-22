@@ -16,7 +16,7 @@ use crate::{
     services::source::{self, ClassificationResult, Resolution, Source},
     services::upgrade::GrabsSeen,
     services::{
-        anilist::AnimeDetail, auto_search, identify, logger, media,
+        anilist::AnimeDetail, auto_search, identify, indexers, logger, media,
         monitoring as monitoring_service, numbering, own_season, quality, release_title,
     },
 };
@@ -152,6 +152,9 @@ pub struct RssItem {
     pub group: String,
     pub resolution: String,
     pub is_batch: bool,
+    /// The torznab / newznab categories it is filed under; empty when the
+    /// feed gives none (Nyaa, a plain RSS feed).
+    pub categories: Vec<i32>,
     pub source: RssSource,
 }
 
@@ -2341,6 +2344,19 @@ impl<'a> Gates<'a> {
             return Err(refusal.reason(&item.group));
         }
 
+        // Filed as something that is no episode of this series, whatever
+        // its title says.
+        let series = &found.series;
+        if !indexers::filed_for_series(
+            &item.categories,
+            &indexers::search_categories(&series.format, series.is_adult),
+        ) {
+            return Err(format!(
+                "Filed under categories that don't fit the series ({:?})",
+                item.categories
+            ));
+        }
+
         // A special (`OVA 01`, `- SP1`) of a TV series is not one of its
         // episodes. The interactive picker is the way to grab one; the
         // import then files it under Specials.
@@ -2676,6 +2692,7 @@ pub async fn match_library_title(
         group: fields.group,
         resolution: fields.resolution,
         is_batch,
+        categories: Vec::new(),
         source: RssSource::Nyaa,
     };
     let found = identified_series_match(&pseudo, &all_meta).found()?;
@@ -2900,6 +2917,7 @@ fn title_item(title: &str) -> RssItem {
         group: fields.group,
         resolution: fields.resolution,
         is_batch: fields.is_batch,
+        categories: Vec::new(),
         source: RssSource::Nyaa,
     }
 }

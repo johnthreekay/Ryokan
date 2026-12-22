@@ -1885,3 +1885,141 @@ async fn an_episode_routed_to_a_sibling_while_the_sync_ran_is_left() {
         rig.decisions().await
     );
 }
+
+// ── What an indexer files a release under ────────────────────────────
+
+const ADULT_SITE_CAPS: &str = r#"{"categories":[{"id":6000,"name":"XXX","subcategories":[]},{"id":125996,"name":"Adult Anime","subcategories":[]}],"search_modes":[],"max_limit":null,"default_limit":null}"#;
+const BOOK_SITE_CAPS: &str = r#"{"categories":[{"id":7000,"name":"Books","subcategories":[{"id":7030,"name":"Comics","subcategories":[]}]}],"search_modes":[],"max_limit":null,"default_limit":null}"#;
+
+/// A torznab item under one category.
+fn torznab_item(title: &str, info_hash: &str, category: i32) -> String {
+    format!(
+        "<item><title>{title}</title><guid>guid-{info_hash}</guid>\
+         <enclosure url=\"http://indexer.example/dl/{info_hash}\" length=\"1000000000\" \
+         type=\"application/x-bittorrent\"/>\
+         <torznab:attr name=\"seeders\" value=\"5\"/>\
+         <torznab:attr name=\"infohash\" value=\"{info_hash}\"/>\
+         <torznab:attr name=\"category\" value=\"{category}\"/></item>"
+    )
+}
+
+/// Add an RSS indexer that answers `items` at `/<name>/api`.
+async fn indexer(rig: &Rig, name: &str, caps_json: &str, items: &[String]) {
+    use ryokan::models::indexers;
+    let id = indexers::insert(
+        &rig.db,
+        indexers::IndexerForm {
+            name,
+            kind: indexers::KIND_TORZNAB,
+            url: &format!("{}/{name}/api", rig.mock.uri()),
+            api_key: "k",
+            priority: 25,
+            enabled: true,
+            is_private_tracker: false,
+            seed_ratio: None,
+            seed_time_minutes: None,
+            min_seeders: 0,
+            request_timeout_secs: Some(5),
+            download_client_id: None,
+            rss_enabled: true,
+            categories: "",
+        },
+    )
+    .await
+    .unwrap();
+    indexers::update_caps(&rig.db, id, caps_json).await.unwrap();
+    Mock::given(method("GET"))
+        .and(path(format!("/{name}/api")))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "<rss version=\"2.0\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\">\
+             <channel>{}</channel></rss>",
+            items.join("")
+        )))
+        .mount(&rig.mock)
+        .await;
+    ryokan::services::indexers::refresh_cache_in_place(&rig.state.indexers, &rig.db).await;
+}
+
+#[tokio::test]
+async fn an_adult_upload_or_a_manga_volume_is_never_an_episode_of_a_tv_series() {
+    let rig = Rig::new().await;
+    rig.series(9501, "High School DxD", 12, "FINISHED").await;
+    rig.series(9502, "Shingeki no Kyojin", 25, "FINISHED").await;
+    rig.series(9503, "Jujutsu Kaisen", 24, "FINISHED").await;
+    let adult = rig.series(9504, "Adult Show", 2, "FINISHED").await;
+    sqlx::query("UPDATE series SET is_adult = 1, format = 'OVA' WHERE id = ?")
+        .bind(adult)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    rig.serve(&[]).await;
+    indexer(
+        &rig,
+        "sukebei",
+        ADULT_SITE_CAPS,
+        &[
+            torznab_item(
+                "[Fapservice] [Wizard] High School DXD seasons 1-2 [fanservice compilation] (1920x1080)",
+                &hash(0x61),
+                6000,
+            ),
+            torznab_item("Shingeki no Kyojin 01 HD.mkv", &hash(0x62), 6000),
+            torznab_item("[GroupA] Adult Show - 01 (1080p)", &hash(0x63), 6000),
+        ],
+    )
+    .await;
+    indexer(
+        &rig,
+        "books",
+        BOOK_SITE_CAPS,
+        &[torznab_item(
+            "Jujutsu Kaisen (2021-2026) (Digital) (1r0n, Rillant)",
+            &hash(0x64),
+            7030,
+        )],
+    )
+    .await;
+    indexer(
+        &rig,
+        "general",
+        "",
+        &[
+            torznab_item(
+                "[GroupA] Shingeki no Kyojin - 02 (1080p)",
+                &hash(0x65),
+                5070,
+            ),
+            torznab_item(
+                "Jujutsu Kaisen (2021-2025) (Digital) (1r0n, Rillant)",
+                &hash(0x66),
+                7030,
+            ),
+        ],
+    )
+    .await;
+
+    let summary = rig.sync().await;
+    let mut added = rig.client.added();
+    added.sort();
+    let decisions = rig.decisions().await;
+    assert_eq!(
+        added,
+        vec![hash(0x63), hash(0x65)],
+        "{summary:?}\n{decisions:#?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("HD.mkv") && d.contains("don't fit the series")),
+        "{decisions:#?}"
+    );
+    let asked: Vec<String> = rig
+        .mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert!(!asked.iter().any(|p| p == "/books/api"), "{asked:?}");
+}

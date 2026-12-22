@@ -2180,6 +2180,24 @@ async fn run_queries(
                 }
             }
         }
+        // Before the dedup, so a copy another indexer files as TV stands.
+        // The interactive lists keep every row for the person choosing.
+        if ctx.require_verbatim {
+            releases.retain(|release| {
+                let fits = crate::services::indexers::filed_for_series(
+                    &release.categories,
+                    ctx.indexer_categories,
+                );
+                if !fits {
+                    tracing::debug!(
+                        "auto-search: skipping a release filed under {:?} {:?}",
+                        release.categories,
+                        release.title
+                    );
+                }
+                fits
+            });
+        }
         // Same infohash from two indexers: the lowest priority number wins
         // attribution and seeders take the max. Left to `seen` below, the
         // winner would depend on arrival order.

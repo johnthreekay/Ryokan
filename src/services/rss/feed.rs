@@ -245,6 +245,8 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
             group,
             resolution,
             is_batch,
+            // A feed pasted from Prowlarr or Jackett carries them.
+            categories: crate::services::indexers::torznab::parser::extract_all_categories(block),
             source: source.clone(),
         });
     }
@@ -511,6 +513,7 @@ mod parser_tests {
             group: String::new(),
             resolution: String::new(),
             is_batch: false,
+            categories: Vec::new(),
             source: RssSource::Nyaa,
         }
     }

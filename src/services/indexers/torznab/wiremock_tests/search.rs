@@ -203,6 +203,75 @@ async fn caps_without_the_requested_category_fall_back_to_what_the_indexer_has()
     client.search(&query).await.expect("search must succeed");
 }
 
+/// A music tracker is not asked at all: its caps hold nothing that can
+/// be video, and a request without a category would list everything.
+#[tokio::test]
+async fn an_indexer_with_no_video_category_is_not_searched() {
+    use super::fixture::new_fixture_with_row;
+    let caps = r#"{"categories":[{"id":3000,"name":"Audio","subcategories":[{"id":3040,"name":"Lossless","subcategories":[]}]}],"search_modes":[],"max_limit":null,"default_limit":null}"#;
+    let (server, client) = new_fixture_with_row(|row| row.caps_json = caps.to_string()).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SEARCH_BODY))
+        .expect(0)
+        .mount(&server)
+        .await;
+    assert!(!client.is_searched());
+    let query = SearchQuery {
+        q: "Test Show".to_string(),
+        categories: vec![5070],
+        limit: None,
+        offset: None,
+    };
+    assert!(client.search(&query).await.expect("no failure").is_empty());
+
+    // Categories filled in by hand win.
+    let (server, client) = new_fixture_with_row(|row| {
+        row.caps_json = caps.to_string();
+        row.categories = "3000".to_string();
+    })
+    .await;
+    Mock::given(method("GET"))
+        .and(query_param("cat", "3000"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SEARCH_BODY))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(client.is_searched());
+    client.search(&query).await.expect("search must succeed");
+}
+
+/// An item that names no category is filed under the ones asked for, so
+/// an adult site's unlabeled upload is still known for one.
+#[tokio::test]
+async fn an_item_with_no_category_takes_the_ones_asked_for() {
+    use super::fixture::new_fixture_with_row;
+    let caps = r#"{"categories":[{"id":6000,"name":"XXX","subcategories":[]}],"search_modes":[],"max_limit":null,"default_limit":null}"#;
+    let (server, client) = new_fixture_with_row(|row| row.caps_json = caps.to_string()).await;
+    let item = |guid: &str, category: &str| {
+        format!(
+            r#"<item><title>Test Show 01</title><guid>{guid}</guid><enclosure url="http://server/dl/{guid}" length="1" type="application/x-bittorrent"/>{category}</item>"#
+        )
+    };
+    let body = format!(
+        r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>{}{}</channel></rss>"#,
+        item("a", ""),
+        item("b", r#"<torznab:attr name="category" value="5070"/>"#),
+    );
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let query = SearchQuery {
+        q: "Test Show".to_string(),
+        categories: vec![5070],
+        limit: None,
+        offset: None,
+    };
+    let releases = client.search(&query).await.expect("search must succeed");
+    let categories: Vec<_> = releases.iter().map(|r| r.categories.clone()).collect();
+    assert_eq!(categories, vec![vec![6000], vec![5070]]);
+}
+
 /// The override and the caps fallback apply to newznab rows too.
 #[tokio::test]
 async fn newznab_rows_get_the_same_category_override_and_fallback() {

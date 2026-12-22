@@ -174,6 +174,15 @@ impl Indexer for TorznabIndexer {
     fn download_client_id(&self) -> Option<i64> {
         self.download_client_id
     }
+    fn is_searched(&self) -> bool {
+        // Whatever is asked for: the fallback alone can come up empty.
+        !self.configured_categories.is_empty()
+            || !super::super::resolve_request_categories(
+                &[TORZNAB_CAT_ANIME],
+                &self.known_categories,
+            )
+            .is_empty()
+    }
 
     async fn caps(&self) -> Result<IndexerCaps, String> {
         let url = self.build_url("caps", &[]);
@@ -206,6 +215,11 @@ impl Indexer for TorznabIndexer {
                 requested
             );
         }
+        // Nothing it lists can hold video (`resolve_request_categories`).
+        // An answer with no releases, not a failed search.
+        if cats.is_empty() {
+            return Ok(Vec::new());
+        }
         let cat_csv = cats
             .iter()
             .map(|n| n.to_string())
@@ -227,10 +241,16 @@ impl Indexer for TorznabIndexer {
             tokio::task::spawn_blocking(move || parse_search_response(&body, id, priority, &name))
                 .await
                 .map_err(|e| format!("indexer response parse failed: {e}"))??;
-        let releases = match parsed {
+        let mut releases = match parsed {
             Ok(rs) => rs,
             Err(e) => return Err(format_torznab_error(&e)),
         };
+        // An item that names no category is under one that was asked for.
+        for release in &mut releases {
+            if release.categories.is_empty() {
+                release.categories.clone_from(&cats);
+            }
+        }
         Ok(self.apply_min_seeders(releases))
     }
 }

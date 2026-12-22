@@ -55,6 +55,7 @@ fn item(title: &str) -> RssItem {
         group: crate::services::release_title::release_fields(title).group,
         resolution: "1080".to_string(),
         is_batch: false,
+        categories: Vec::new(),
         source: RssSource::Nyaa,
     }
 }

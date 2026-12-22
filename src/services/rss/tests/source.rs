@@ -47,6 +47,7 @@ fn an_items_protocol_is_read_off_its_links() {
         group: String::new(),
         resolution: String::new(),
         is_batch: false,
+        categories: Vec::new(),
         source: RssSource::Nyaa,
     };
     for (item, expected) in [
@@ -143,6 +144,7 @@ async fn resolve_dispatch_for_item_returns_some_when_pool_has_default_client() {
         group: String::new(),
         resolution: String::new(),
         is_batch: false,
+        categories: Vec::new(),
         source: RssSource::Nyaa,
     };
     let pins: HashMap<i64, Option<i64>> = HashMap::new();

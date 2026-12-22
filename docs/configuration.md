@@ -165,7 +165,7 @@ An indexer is a place Ryokan searches. Nyaa is built in. Add torznab and newznab
 
 Each indexer has two optional fields:
 
-- **Categories**: leave blank and Ryokan asks for Anime (5070), plus Movies (2000) for a film and XXX (6000) for an adult title. If the indexer offers none of those, Ryokan asks for the ones it does offer. If you fill it in, Ryokan sends these comma-separated category ids on every search and RSS poll. Click a category in the edit form's list to add or remove it.
+- **Categories**: leave blank and Ryokan asks for Anime (5070), plus Movies (2000) for a film and XXX (6000) for an adult title. If the indexer offers none of those, Ryokan asks for its movie, TV or adult categories, and leaves an indexer alone when it only has music, books or games. If you fill it in, Ryokan sends these comma-separated category ids on every search and RSS poll. Click a category in the edit form's list to add or remove it. Automatic grabs skip music, books, games and software whatever the title says, and take a release filed only as adult for an adult title alone. Interactive search still lists them, so you can pick one yourself.
 - **Download client**: sends this indexer's grabs to a specific client, for example one with its own seeding rules.
 
 ### Nyaa

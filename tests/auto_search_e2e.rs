@@ -1252,6 +1252,105 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
     unset_nyaa_base();
 }
 
+/// An adult site's upload named like an episode of a TV series is no
+/// automatic grab. The interactive list still shows it.
+#[tokio::test]
+async fn an_adult_upload_is_listed_for_a_person_but_never_taken_by_a_search() {
+    use ryokan::services::auto_search::find_best_for_target;
+    use std::sync::Arc;
+
+    let _gate = ENV_LOCK.lock().await;
+    let nyaa = MockServer::start().await;
+    let empty = nyaa_results_page("");
+    for (rss_form, body) in [(false, html_results_page(&empty)), (true, empty)] {
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .and(move |request: &wiremock::Request| asks_for_rss(request) == rss_form)
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&nyaa)
+            .await;
+    }
+    set_nyaa_base(&nyaa.uri());
+    let torznab = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+  <title>Shingeki no Kyojin 01 HD.mkv</title>
+  <guid>g-adult</guid>
+  <enclosure url="http://server/dl/adult" length="1000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="seeders" value="4"/>
+  <torznab:attr name="infohash" value="8888888888888888888888888888888888888888"/>
+  <torznab:attr name="category" value="6000"/>
+</item></channel></rss>"#,
+        ))
+        .mount(&torznab)
+        .await;
+
+    let state = build_state().await;
+    let row = ryokan::models::indexers::Indexer {
+        id: 9102,
+        name: "sukebei".to_string(),
+        kind: ryokan::models::indexers::KIND_TORZNAB.to_string(),
+        url: format!("{}/api", torznab.uri()),
+        api_key: "k".to_string(),
+        priority: 25,
+        enabled: true,
+        is_private_tracker: false,
+        seed_ratio: None,
+        seed_time_minutes: None,
+        min_seeders: 0,
+        request_timeout_secs: Some(5),
+        download_client_id: None,
+        rss_enabled: false,
+        rss_last_polled_at: None,
+        rss_last_poll_error: String::new(),
+        rss_last_item_count: 0,
+        categories: String::new(),
+        caps_json: r#"{"categories":[{"id":6000,"name":"XXX","subcategories":[]}],"search_modes":[],"max_limit":null,"default_limit":null}"#.to_string(),
+        caps_refreshed_at: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    *state.indexers.write().await = Arc::new(vec![
+        ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
+            .expect("indexer must build"),
+    ]);
+
+    let detail = detail_for(1107, "Shingeki no Kyojin");
+    let cfg = default_config();
+    let target = SearchTarget::Episode(1);
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &target,
+        true,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    let best = find_best_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &target,
+        true,
+        false,
+        &[],
+        &state.indexers,
+        None,
+        Asked::Automatically,
+    )
+    .await;
+    unset_nyaa_base();
+    assert!(
+        listed.iter().any(|r| r.info_hash.starts_with("8888")),
+        "{listed:?}"
+    );
+    assert!(best.is_none(), "{best:?}");
+}
+
 // ─── Handler-level coverage ──────────────────────────────────────
 //
 // The `auto_search_episode` handler resolves the series context, builds the

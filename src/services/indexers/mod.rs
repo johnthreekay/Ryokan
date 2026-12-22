@@ -89,11 +89,12 @@ pub fn reported_categories(caps_json: &str) -> Vec<ReportedCategory> {
         .collect()
 }
 
-/// The categories to send one indexer: the requested ones it reports,
-/// or when it reports none of them, its own top-level categories. A
-/// tracker listing only XXX (sukebei) or only Movies (YTS) would
-/// otherwise answer every anime request with nothing. With no caps
-/// cached the request goes out as asked.
+/// The categories to send one indexer: the requested ones it reports, or
+/// when it reports none of them, the ones it does have that can hold
+/// video ([`video_categories`]). A tracker listing only XXX (sukebei) or
+/// only Movies (YTS) would otherwise answer every anime request with
+/// nothing. Empty for an indexer with nothing to ask for (music, books,
+/// games). With no caps cached the request goes out as asked.
 pub fn resolve_request_categories(requested: &[i32], known: &[i32]) -> Vec<i32> {
     if known.is_empty() {
         return requested.to_vec();
@@ -103,7 +104,7 @@ pub fn resolve_request_categories(requested: &[i32], known: &[i32]) -> Vec<i32> 
     // indexer that lists TV lists anime), and a request for a parent by
     // any of its children.
     let supports = |cat: i32| -> bool {
-        let standard = cat < 100_000;
+        let standard = cat < CUSTOM_CATEGORIES;
         let parent = cat - cat % 1000;
         known.iter().any(|k| {
             *k == cat
@@ -115,15 +116,59 @@ pub fn resolve_request_categories(requested: &[i32], known: &[i32]) -> Vec<i32> 
     if !supported.is_empty() {
         return supported;
     }
-    let mut parents: Vec<i32> = known
+    video_categories(known)
+}
+
+/// Ids from here on are an indexer's own, with no standard meaning.
+const CUSTOM_CATEGORIES: i32 = 100_000;
+
+/// The categories of an indexer that can hold video: Movies, TV and XXX,
+/// top-level ones when it lists them.
+///
+/// Other counts only for an indexer that sorts nothing (TorrentKitty and
+/// the DHT indexes file every upload there). One that lists Audio, Books
+/// or PC beside it has said its uploads are not video. Custom ids count
+/// only when there is no standard one to go by.
+fn video_categories(known: &[i32]) -> Vec<i32> {
+    let standard: Vec<i32> = known
         .iter()
         .copied()
-        .filter(|k| *k < 100_000 && k % 1000 == 0)
+        .filter(|k| *k < CUSTOM_CATEGORIES)
         .collect();
-    if parents.is_empty() {
-        parents = known.to_vec();
+    if standard.is_empty() {
+        return known.to_vec();
     }
-    parents
+    let mut kept: Vec<i32> = standard
+        .iter()
+        .copied()
+        .filter(|k| matches!(k / 1000, 2 | 5 | 6))
+        .collect();
+    if kept.is_empty() && standard.iter().all(|k| matches!(k / 1000, 0 | 8)) {
+        kept = standard;
+    }
+    let parents: Vec<i32> = kept.iter().copied().filter(|k| k % 1000 == 0).collect();
+    if parents.is_empty() { kept } else { parents }
+}
+
+/// Whether an automatic grab may take a release `filed` under these
+/// categories for a series searched for under `asked`
+/// ([`search_categories`]). Titles alone can't tell: a manga volume, a
+/// soundtrack and an adult parody are all named after the show.
+///
+/// Refused when nothing it is filed under is video (Console, Audio, PC,
+/// Books), and when the only video is XXX and the series is not adult.
+/// One category that fits is enough, and a release with no category, or
+/// with custom ids alone, is not judged.
+pub fn filed_for_series(filed: &[i32], asked: &[i32]) -> bool {
+    let mut standard = filed.iter().filter(|c| **c < CUSTOM_CATEGORIES).peekable();
+    standard.peek().is_none()
+        || standard.any(|c| match c / 1000 {
+            1 | 4 | 7 => false,
+            // 3020 is music video, the one child of Audio that is video.
+            3 => c / 10 == 302,
+            6 => asked.contains(&TORZNAB_CAT_XXX),
+            _ => true,
+        })
 }
 
 /// The categories a search for a series asks an indexer for. A parent
@@ -235,7 +280,8 @@ pub struct Release {
     /// Lowercase hex. Empty when the indexer omits it (some private
     /// trackers, every newznab one).
     pub info_hash: String,
-    /// May hold indexer-specific ids, and may be empty.
+    /// What it is filed under, custom ids included; the ones asked for
+    /// when the indexer names none. See [`filed_for_series`].
     pub categories: Vec<i32>,
     /// `1.0` full count, `0.0` freeleech. Private trackers only.
     pub download_volume_factor: Option<f32>,
@@ -294,6 +340,13 @@ pub trait Indexer: Send + Sync {
     /// grab time.
     fn kind(&self) -> &str {
         "torznab"
+    }
+
+    /// False for an indexer that lists no category that can hold video
+    /// and has no Categories of its own set: [`search`](Self::search)
+    /// then answers with nothing and sends no request.
+    fn is_searched(&self) -> bool {
+        true
     }
 
     /// Fetch `t=caps`. The caller stores the result with
@@ -540,6 +593,7 @@ impl Release {
             group,
             resolution,
             is_batch,
+            categories: self.categories.clone(),
             source: crate::services::rss::RssSource::Indexer {
                 id: self.indexer_id,
                 name: indexer_name.to_string(),
@@ -968,6 +1022,49 @@ mod search_categories_tests {
             resolve_request_categories(&[5070], &[100001, 100002]),
             vec![100001, 100002]
         );
+    }
+
+    #[test]
+    fn the_fallback_asks_only_for_what_can_be_video() {
+        // Nipponsei: music.
+        assert!(resolve_request_categories(&[5070], &[3000, 3040, 100001]).is_empty());
+        // EBookBay: books.
+        assert!(resolve_request_categories(&[5070, 2000], &[7000, 7030]).is_empty());
+        assert!(resolve_request_categories(&[5070], &[1000, 4000, 4050]).is_empty());
+        assert_eq!(
+            resolve_request_categories(&[5070], &[2000, 2040, 3000, 7000]),
+            vec![2000]
+        );
+        // Children alone.
+        assert_eq!(
+            resolve_request_categories(&[5070], &[2040, 2045, 3040]),
+            vec![2040, 2045]
+        );
+        // Everything under Other: an indexer that sorts nothing. Beside
+        // another category, Other is what is left over.
+        assert_eq!(resolve_request_categories(&[5070], &[8000]), vec![8000]);
+        assert!(resolve_request_categories(&[5070], &[7000, 8000]).is_empty());
+    }
+
+    #[test]
+    fn filed_for_series_refuses_what_is_no_video_and_adult_uploads_for_the_rest() {
+        let tv = search_categories("TV", false);
+        let adult = search_categories("OVA", true);
+        for filed in [&[5070][..], &[5000], &[2040], &[8010], &[3020]] {
+            assert!(filed_for_series(filed, &tv), "{filed:?}");
+        }
+        for filed in [&[3000][..], &[3040], &[7000, 7030], &[4000], &[1000]] {
+            assert!(!filed_for_series(filed, &tv), "{filed:?}");
+            assert!(!filed_for_series(filed, &adult), "{filed:?}");
+        }
+        assert!(!filed_for_series(&[6000, 125996], &tv));
+        assert!(filed_for_series(&[6000, 125996], &adult));
+        // One that fits is enough.
+        assert!(filed_for_series(&[5070, 6000], &tv));
+        assert!(filed_for_series(&[3040, 5070], &tv));
+        // Nothing to go by.
+        assert!(filed_for_series(&[], &tv));
+        assert!(filed_for_series(&[140679], &tv));
     }
 
     #[test]

@@ -628,6 +628,10 @@ pub async fn settings_indexers_delete(
 
 // ── Test RSS feed for indexers ──────────────────────────────────────
 
+/// Both Test buttons' answer for an indexer Ryokan never asks
+/// (`Indexer::is_searched`).
+const NOTHING_TO_SEARCH: &str = "Ryokan doesn't search this indexer. It lists no category for video. To search it anyway, fill in Categories.";
+
 /// The indexer-RSS Test request: one empty-`q` `?t=tvsearch` against the
 /// saved row, answering the item count and first title.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -677,6 +681,14 @@ pub async fn settings_indexers_test_rss(
         });
     };
 
+    if !indexer.is_searched() {
+        return Json(IndexerRssTestResponse {
+            ok: false,
+            error: Some(NOTHING_TO_SEARCH.to_string()),
+            item_count: None,
+            first_title: None,
+        });
+    }
     let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
     match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
         Ok(items) => {
@@ -887,6 +899,9 @@ pub async fn settings_indexers_test_stateless(
         },
     };
 
+    if !indexer.is_searched() {
+        return indexer_test_trigger(false, NOTHING_TO_SEARCH);
+    }
     let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
     match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
         Ok(items) => {
