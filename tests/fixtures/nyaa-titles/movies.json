@@ -233,6 +233,26 @@
       },
       "verified": "hand",
       "note": "an audio layout written 5.1x2 (two 5.1 tracks) is metadata, never the tag 1x2; from the AnimeTosho corpus"
+    },
+    {
+      "title": "Violet.Evergarden.Gaiden.2019.1080..Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "EMBER",
+        "ambiguous": null,
+        "resolution": 1080,
+        "year": 2019,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Violet Evergarden Gaiden"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a file name whose height lost its p: between the year and the metadata it is no episode 1080"
     }
   ]
 }

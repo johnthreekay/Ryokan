@@ -2854,7 +2854,7 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
         }) {
             continue;
         }
-        if lists_a_volume(ctx, k) {
+        if lists_a_volume(ctx, k) || resolution_after_year(ctx, k) {
             continue;
         }
         // `Doraemon - 1986.07.18 (0875)`: a date's parts.
@@ -3080,6 +3080,27 @@ fn only_bracketed_years_between(ctx: &Ctx, from: usize, to: usize) -> bool {
         })
 }
 
+/// A standard height written without its `p`.
+fn is_bare_height(value: u32) -> bool {
+    matches!(value, 480 | 576 | 720 | 1080 | 2160)
+}
+
+/// `Violet.Evergarden.Gaiden.2019.1080..Dual.Audio`: a height between the
+/// name's year and the metadata is the resolution, no episode, unless the
+/// title writes another (`One.Piece.1999.1080.WEB.720p`).
+fn resolution_after_year(ctx: &Ctx, k: usize) -> bool {
+    ctx.num(k).is_some_and(|(value, ..)| is_bare_height(value))
+        && !ctx
+            .class
+            .iter()
+            .any(|class| matches!(class, Class::Resolution(_)))
+        && ctx
+            .prev(k)
+            .and_then(|p| ctx.num(p))
+            .is_some_and(|(value, digits, _)| is_year(value, digits))
+        && ctx.next(k).is_some_and(|n| ctx.class[n].is_meta())
+}
+
 /// A standard height written without `p` (`10-bit 1080 BluRay`), read
 /// as a resolution only beside metadata and only when it is not the
 /// episode (One Piece's `- 1080` is claimed first).
@@ -3091,7 +3112,7 @@ fn bare_resolution(ctx: &Ctx, claim: Option<&EpisodeClaim>) -> Option<u32> {
         let Some((value, _, _)) = ctx.num(k) else {
             continue;
         };
-        if !matches!(value, 480 | 576 | 720 | 1080 | 2160)
+        if !is_bare_height(value)
             || claim.is_some_and(|c| c.first == value as i32 || c.last == value as i32)
         {
             continue;

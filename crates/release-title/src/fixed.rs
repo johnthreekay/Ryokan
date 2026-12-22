@@ -901,3 +901,38 @@ fn a_half_episode_with_a_letter_is_no_whole_episode() {
         assert_eq!(episodes(title), [episode], "{title}");
     }
 }
+
+/// A height without its `p` between the year and the metadata is the
+/// resolution. An episode of that number is written with one beside it, or
+/// with no year before it.
+#[test]
+fn a_height_after_the_year_is_the_resolution() {
+    let read = |title: &str| {
+        let parsed = parse(title);
+        let file = super::file_mode::parse_episode_span(&title.to_lowercase());
+        (
+            parsed.resolution,
+            parsed.ambiguous_number,
+            file.map(|s| s.first),
+        )
+    };
+    for (title, resolution) in [
+        (
+            "Violet.Evergarden.Gaiden.2019.1080..Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+            1080,
+        ),
+        ("Film.Title.2019.720.BDRip.x264.mkv", 720),
+    ] {
+        assert_eq!(read(title), (Some(resolution), None, None), "{title}");
+    }
+    for (title, resolution, episode) in [
+        ("One.Piece.1999.1080.WEB.720p.mkv", 720, 1080),
+        ("One.Piece.480.HDTV.x264.mkv", 480, 480),
+    ] {
+        assert_eq!(
+            read(title),
+            (Some(resolution), Some(episode), Some(episode)),
+            "{title}"
+        );
+    }
+}

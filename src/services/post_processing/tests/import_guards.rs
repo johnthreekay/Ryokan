@@ -2863,6 +2863,39 @@ async fn a_film_whose_name_writes_its_bit_depth_apart_lands() {
     assert!(landed[0].contains("S01E01"), "{landed:?}");
 }
 
+/// EMBER's film: the height in its file name lost its `p`, and read as
+/// episode 1080.
+#[tokio::test]
+async fn a_film_whose_name_lost_the_p_of_its_height_lands() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["Violet.Evergarden.Gaiden.2019.1080..Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv"];
+    let fx = seed_import_fixture(
+        "heightfilm",
+        "[EMBER] Violet Evergarden Gaiden (movie) (2019) [1080p] [Dual-Audio HEVC BDRip]",
+        &[1],
+        false,
+        &files,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', episodes = 1, \
+         title_romaji = 'Violet Evergarden Gaiden: Eien to Jidou Shuki Ningyou', \
+         title_english = 'Violet Evergarden: Eternity and the Auto Memory Doll' WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let landed = landed(&fx);
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert!(landed[0].contains("S01E01"), "{landed:?}");
+}
+
 /// The same name for an entry of several episodes is still a stranger to
 /// a grab of episode 1.
 #[tokio::test]

@@ -379,6 +379,8 @@ fn file_reading(title: &super::ParsedTitle, lower: &str) -> Option<EpisodeSpan> 
             .is_empty()
             .then(|| parse_dot_delimited_episode(lower))
             .flatten()
+            // `Film.2019.720.BDRip`: the height, already read as one.
+            .filter(|&n| title.resolution != u32::try_from(n).ok())
     })
     .map(|n| EpisodeSpan {
         season: None,
