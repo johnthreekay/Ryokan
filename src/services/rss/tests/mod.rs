@@ -6,6 +6,7 @@ mod evaluate_candidate;
 mod exact_title;
 mod identify;
 mod matcher;
+mod pack_files;
 mod parse_release;
 mod queue;
 mod source;

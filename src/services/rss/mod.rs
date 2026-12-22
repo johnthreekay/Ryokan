@@ -22,6 +22,7 @@ use crate::{
 };
 
 pub mod feed;
+mod pack_files;
 use feed::{build_item_key, fetch_feeds, hashless_item_key};
 
 /// The `(rss_seen.source, rss_seen.source_id)` pair for a source.
@@ -793,6 +794,37 @@ impl SeriesMeta {
         self.franchise
             .as_ref()
             .is_some_and(|franchise| identify::tied_entry(franchise, &parsed.title).is_some())
+    }
+
+    /// Whether the release says no more than an earlier part of the row's
+    /// season does: `Umamusume.Cinderella.Gray.S01` for the second cour,
+    /// which TVDB keeps in season 1, or `Show S3` for "Show Season 3 Part
+    /// 2". Such a pack can hold the first part alone, so its files have to
+    /// say (`pack_files`). Not one that names the row's own part, or a
+    /// season of the row's own, nor one that fits no other entry of the
+    /// franchise. With no franchise to compare with, nothing says so.
+    fn named_by_a_shared_season(&self, parsed: &ParsedRelease) -> bool {
+        let tag_season = self.series.numbering().tag_season.map(|tag| tag.season);
+        let later_part = self.named_parts.iter().any(|part| *part > 1);
+        if tag_season.is_none() && !later_part {
+            return false;
+        }
+        let shared = |season: i32| {
+            tag_season == Some(season) || (later_part && self.named_season.unwrap_or(1) == season)
+        };
+        let seasons = &parsed.title.seasons;
+        if !seasons.numbers.is_empty() && !parsed.season_hint.is_some_and(shared) {
+            return false;
+        }
+        let own_part = !seasons.part_is_volume
+            && seasons
+                .part
+                .is_some_and(|part| self.named_parts.contains(&part));
+        !own_part
+            && self.franchise.as_ref().is_none_or(|franchise| {
+                franchise.entries().len() < 2
+                    || identify::tied_entry(franchise, &parsed.title).is_some()
+            })
     }
 
     /// How much of the release's title the row's aliases account for:
@@ -2692,6 +2724,16 @@ impl<'a> Gates<'a> {
             judge_queued_revision(&self.policy, queued, &item.group)?;
         }
 
+        // Last: it may have to read the release's link.
+        if item.is_batch
+            && found.resolved_eps.is_empty()
+            && let Some(meta) = meta
+            && meta.named_by_a_shared_season(&found.parsed)
+        {
+            let named = found.parsed.title.for_series(&meta.anchors).episodes;
+            pack_files::check(&found.series, item, &named).await?;
+        }
+
         Ok(Accepted {
             new_episode_count: decision.new_episode_count,
             is_upgrade: decision.is_upgrade,
@@ -2718,14 +2760,16 @@ pub struct PushedGrab {
 
 /// Judge a release pushed to Ryokan the way the sweep judges a feed
 /// item: the same matcher, then the same gates (`Gates::judge`), then
-/// the Custom Format minimum. `indexer_id` is the push's indexer row,
-/// when it matched one, for the private-tracker rule. `Err` is the
-/// reason the push is not taken.
+/// the Custom Format minimum. `url` is the push's download link, read only
+/// when the files have to say what a pack holds (`pack_files`).
+/// `indexer_id` is the push's indexer row, when it matched one, for the
+/// private-tracker rule. `Err` is the reason the push is not taken.
 pub async fn judge_push(
     state: &AppState,
     cfg: &config::Config,
     title: &str,
     info_hash: &str,
+    url: &str,
     indexer_id: Option<i64>,
 ) -> Result<PushedGrab, String> {
     const NO_SERIES: &str = "no tracked series matched the release title";
@@ -2738,11 +2782,14 @@ pub async fn judge_push(
     let mut gates = Gates::load(state, cfg, &tracked).await;
     let mut item = title_item(title);
     item.info_hash = info_hash.to_string();
+    item.torrent = url.to_string();
     if let Some(id) = indexer_id {
+        let indexers = state.indexers.read().await.clone();
+        let kind = indexers.iter().find(|i| i.id() == id).map(|i| i.kind());
         item.source = RssSource::Indexer {
             id,
             name: String::new(),
-            kind: String::new(),
+            kind: kind.unwrap_or_default().to_string(),
         };
     }
     let found = match identified_series_match(&item, &gates.all_meta) {

@@ -7,7 +7,12 @@ use super::super::*;
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
 use crate::services::identify::{FranchiseGraph, GraphNode, OffsetRow};
 
-fn series(id: i64, title: &str, episodes: i32, cumulative_prior_episodes: i32) -> series::Series {
+pub(super) fn series(
+    id: i64,
+    title: &str,
+    episodes: i32,
+    cumulative_prior_episodes: i32,
+) -> series::Series {
     series::Series {
         is_adult: false,
         id,

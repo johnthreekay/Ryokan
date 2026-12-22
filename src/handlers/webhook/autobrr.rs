@@ -327,13 +327,15 @@ pub async fn webhook_autobrr(
     // the title must name a tracked series, then the release filter
     // (group and audio), monitoring, the file on disk (only an upgrade
     // replaces it) and what is already downloading. All before any client
-    // is asked or .torrent fetched: autobrr's filters can't know what the
+    // is asked, and with no .torrent fetched but a pack's whose name
+    // doesn't say what it holds: autobrr's filters can't know what the
     // library holds. A refusal is logged and skipped.
     let judged = match rss::judge_push(
         &state,
         &cfg,
         &payload.torrent_name,
         &info_hash_lc,
+        payload.torrent_url.trim(),
         indexer_id,
     )
     .await

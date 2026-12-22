@@ -2745,6 +2745,402 @@ async fn a_seasons_weekly_release_is_not_sent_for_its_ova() {
     );
 }
 
+// ── A later cour alone in the library ────────────────────────────────
+
+/// One AniList entry as the caches hold it.
+struct Entry {
+    id: i64,
+    romaji: &'static str,
+    english: &'static str,
+    episodes: i32,
+    year: i32,
+}
+
+const GRAY: Entry = Entry {
+    id: 180516,
+    romaji: "Uma Musume: Cinderella Gray",
+    english: "Umamusume: Cinderella Gray",
+    episodes: 13,
+    year: 2025,
+};
+const GRAY_2: Entry = Entry {
+    id: 195240,
+    romaji: "Uma Musume: Cinderella Gray Part 2",
+    english: "Umamusume: Cinderella Gray 2nd Cour",
+    episodes: 10,
+    year: 2025,
+};
+
+/// `entry`'s detail, with `beside` as its one relation.
+fn cour_detail(
+    entry: &Entry,
+    beside: &Entry,
+    relation: &str,
+) -> ryokan::services::anilist::AnimeDetail {
+    use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
+    AnimeDetail {
+        is_adult: false,
+        id: entry.id,
+        id_mal: None,
+        title_romaji: entry.romaji.to_string(),
+        title_english: entry.english.to_string(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: String::new(),
+        episodes: Some(entry.episodes),
+        duration: None,
+        season: String::new(),
+        season_year: Some(entry.year),
+        end_year: Some(entry.year),
+        description: String::new(),
+        genres: Vec::new(),
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: Vec::new(),
+        streaming_episodes: Vec::new(),
+        relations: vec![RelatedEntry {
+            id: beside.id,
+            id_mal: None,
+            title_romaji: beside.romaji.to_string(),
+            title_english: beside.english.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: String::new(),
+            episodes: Some(beside.episodes),
+            relation_type: relation.to_string(),
+            season_year: Some(beside.year),
+            media_type: "ANIME".to_string(),
+        }],
+    }
+}
+
+/// `second`, the cour that goes on from `first` in TVDB's season 1, in the
+/// library with nothing on disk, its caches as an add leaves them.
+async fn second_cour(rig: &Rig, first: &Entry, second: &Entry, cached: bool) -> i64 {
+    let id = rig
+        .series(second.id, second.romaji, second.episodes, "FINISHED")
+        .await;
+    sqlx::query(
+        "UPDATE series SET title_romaji = ?, title_english = ?, format = 'TV', season_year = ?, \
+         end_year = ?, cumulative_prior_episodes = ?, cumulative_offset_source = 'rule', \
+         cumulative_offset_season = 1, cumulative_offset_season_prior = ? WHERE id = ?",
+    )
+    .bind(second.romaji)
+    .bind(second.english)
+    .bind(second.year)
+    .bind(second.year)
+    .bind(first.episodes)
+    .bind(first.episodes)
+    .bind(id)
+    .execute(&rig.db)
+    .await
+    .unwrap();
+    if !cached {
+        return id;
+    }
+    let own = cour_detail(second, first, "PREQUEL");
+    ryokan::models::metadata_cache::upsert(&rig.db, id, second.id, None, &own)
+        .await
+        .unwrap();
+    for (entry, detail) in [(first, cour_detail(first, second, "SEQUEL")), (second, own)] {
+        ryokan::models::metadata_cache::upsert_provider(&rig.db, entry.id, None, &detail)
+            .await
+            .unwrap();
+        ryokan::models::local_metadata::replace_relations_for_provider(&rig.db, entry.id, &detail)
+            .await
+            .unwrap();
+    }
+    ryokan::services::anibridge::seed_tvdb_placements_for_tests(&[
+        (first.id, 1, 1, Some(0)),
+        (second.id, 1, 1, Some(first.episodes)),
+    ])
+    .await;
+    id
+}
+
+/// A `.torrent` that lists `files` under the folder `name`.
+fn torrent_of(name: &str, files: &[String]) -> Vec<u8> {
+    let files: String = files
+        .iter()
+        .map(|file| format!("d6:lengthi5e4:pathl{}:{file}ee", file.len()))
+        .collect();
+    format!(
+        "d8:announce9:http://t/4:infod5:filesl{files}e4:name{}:{name}12:piece lengthi16384e6:pieces0:ee",
+        name.len()
+    )
+    .into_bytes()
+}
+
+/// A feed item the way Nyaa's own feed writes one: the `.torrent` as its
+/// link, and the hash.
+fn torrent_item(title: &str, info_hash: &str, url: &str) -> String {
+    format!(
+        "<item><title>{title}</title><link>{url}</link><guid>guid-{info_hash}</guid>\
+         <nyaa:infoHash>{info_hash}</nyaa:infoHash></item>"
+    )
+}
+
+/// `{before}{number}{after}` for each number, two digits.
+fn numbered(before: &str, numbers: std::ops::RangeInclusive<i32>, after: &str) -> Vec<String> {
+    numbers.map(|n| format!("{before}{n:02}{after}")).collect()
+}
+
+const KYOSO: &str = "Umamusume.Cinderella.Gray.S01.1080p.BluRay.AV1.Opus.5.1-Kyoso";
+
+/// The first cour's 13 files.
+fn kyoso_files() -> Vec<String> {
+    numbered(
+        "Umamusume.Cinderella.Gray.S01E",
+        1..=13,
+        ".1080p.BluRay.AV1.Opus.5.1-Kyoso.mkv",
+    )
+}
+
+/// Serve one pack with its `.torrent`, and sync. The reads of the
+/// `.torrent` are what `reads` counts.
+async fn sync_pack(rig: &Rig, title: &str, info_hash: &str, files: &[String]) {
+    let route = format!("/t/{info_hash}.torrent");
+    let url = format!("{}{route}", rig.mock.uri());
+    rig.serve(&[torrent_item(title, info_hash, &url)]).await;
+    Mock::given(method("GET"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(torrent_of(title, files)))
+        .mount(&rig.mock)
+        .await;
+    rig.sync().await;
+}
+
+async fn reads(rig: &Rig) -> usize {
+    rig.mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with(".torrent"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_first_cours_season_pack_is_not_sent_for_the_second_cour() {
+    // TVDB keeps both cours in season 1, so the tag fits the second one
+    // and the pack was grabbed as all of its episodes. It holds the first
+    // cour's thirteen.
+    for (cached, info_hash) in [(true, hash(0x91)), (false, hash(0x92))] {
+        let rig = Rig::new().await;
+        second_cour(&rig, &GRAY, &GRAY_2, cached).await;
+        sync_pack(&rig, KYOSO, &info_hash, &kyoso_files()).await;
+        let decisions = rig.decisions().await;
+        assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+        assert!(
+            decisions[0].contains("its files don't hold this series' episodes"),
+            "{decisions:#?}"
+        );
+        assert_eq!(reads(&rig).await, 1);
+
+        // The feed goes on listing it. Its files are known by now.
+        rig.sync().await;
+        assert_eq!(rig.client.added(), Vec::<String>::new());
+        assert_eq!(reads(&rig).await, 1, "the link is read once");
+    }
+}
+
+#[tokio::test]
+async fn a_season_pack_is_the_second_cours_when_its_files_are() {
+    let show = "[Group] Umamusume - Cinderella Gray - ";
+    for (n, title, files, taken) in [
+        // Both cours under the season's tag: the import places E14 on.
+        (
+            0xa1,
+            "[Group] Umamusume: Cinderella Gray S01 [BD 1080p]",
+            numbered(&format!("{show}S01E"), 1..=23, " [BD 1080p].mkv"),
+            true,
+        ),
+        // The second cour alone, tagged or counted on.
+        (
+            0xa2,
+            "[Group] Umamusume: Cinderella Gray S01 [WEB 1080p]",
+            numbered(&format!("{show}S01E"), 14..=23, " [WEB 1080p].mkv"),
+            true,
+        ),
+        (
+            0xa3,
+            "[Group] Umamusume: Cinderella Gray S01 [1080p]",
+            numbered(show, 14..=23, " [1080p].mkv"),
+            true,
+        ),
+        // A cour short.
+        (
+            0xa4,
+            "[Group] Umamusume: Cinderella Gray S01 [BD 720p]",
+            numbered(&format!("{show}S01E"), 1..=20, " [BD 720p].mkv"),
+            false,
+        ),
+        // Bare numbers from 1: the import reads the first cour's as the
+        // second's own.
+        (
+            0xa5,
+            "[Group] Umamusume: Cinderella Gray S01 [WEB 720p]",
+            numbered(show, 1..=23, " [WEB 720p].mkv"),
+            false,
+        ),
+        (
+            0xa6,
+            "[Group] Umamusume: Cinderella Gray S01 [720p]",
+            numbered(show, 1..=13, " [720p].mkv"),
+            false,
+        ),
+        // It says which cour it is.
+        (
+            0xa7,
+            "Umamusume:.Cinderella.Gray.2025.S01.Part.1.1080p.BluRay.Opus.5.1.AV1-Pi13",
+            numbered(
+                "Umamusume.Cinderella.Gray.2025.S01E",
+                1..=13,
+                ".1080p.BluRay.Opus.5.1.AV1-Pi13.mkv",
+            ),
+            false,
+        ),
+    ] {
+        let rig = Rig::new().await;
+        second_cour(&rig, &GRAY, &GRAY_2, true).await;
+        sync_pack(&rig, title, &hash(n), &files).await;
+        let expected = if taken { vec![hash(n)] } else { Vec::new() };
+        assert_eq!(
+            rig.client.added(),
+            expected,
+            "{title}\n{:#?}",
+            rig.decisions().await
+        );
+        assert_eq!(reads(&rig).await, 1, "{title}");
+    }
+}
+
+#[tokio::test]
+async fn a_season_pack_with_no_file_list_to_read_is_not_the_second_cours() {
+    // A magnet lists no files, and a link can be down.
+    let rig = Rig::new().await;
+    second_cour(&rig, &GRAY, &GRAY_2, true).await;
+    let gone = format!("{}/t/gone.torrent", rig.mock.uri());
+    rig.serve(&[
+        item(KYOSO, &hash(0xb1)),
+        torrent_item(
+            "[Group] Umamusume: Cinderella Gray S01 [BD 1080p]",
+            &hash(0xb2),
+            &gone,
+        ),
+    ])
+    .await;
+    rig.sync().await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    assert!(
+        decisions
+            .iter()
+            .all(|line| line.contains("its file list can't be read")),
+        "{decisions:#?}"
+    );
+    assert_eq!(
+        reads(&rig).await,
+        1,
+        "a dead link is left alone for a while"
+    );
+}
+
+#[tokio::test]
+async fn a_pack_that_names_the_second_cour_is_taken_unread() {
+    for (n, title) in [
+        (
+            0xc1,
+            "[Group] Umamusume: Cinderella Gray Part 2 [BD 1080p] (Batch)",
+        ),
+        (
+            0xc2,
+            "[Group] Umamusume: Cinderella Gray S01 Part 2 [BD 1080p]",
+        ),
+        (
+            0xc3,
+            "[Group] Umamusume: Cinderella Gray 2nd Cour [BD 1080p] (Batch)",
+        ),
+        (
+            0xc4,
+            "[Group] Umamusume: Cinderella Gray S01 (14-23) [BD 1080p]",
+        ),
+        (
+            0xc5,
+            "[Group] Umamusume: Cinderella Gray (14-23) [BD 1080p]",
+        ),
+    ] {
+        let rig = Rig::new().await;
+        second_cour(&rig, &GRAY, &GRAY_2, true).await;
+        rig.serve(&[item(title, &hash(n))]).await;
+        rig.sync().await;
+        assert_eq!(
+            rig.client.added(),
+            vec![hash(n)],
+            "{title}\n{:#?}",
+            rig.decisions().await
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pushed_season_pack_is_judged_by_its_files_too() {
+    let rig = Rig::new().await;
+    second_cour(&rig, &GRAY, &GRAY_2, true).await;
+    let cfg = config::Config::default();
+    let whole = numbered(
+        "[Group] Umamusume - Cinderella Gray - S01E",
+        1..=23,
+        " [BD 1080p].mkv",
+    );
+    for (route, files) in [
+        ("/t/first.torrent", kyoso_files()),
+        ("/t/whole.torrent", whole),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(torrent_of("pack", &files)))
+            .mount(&rig.mock)
+            .await;
+    }
+    let push = async |title: &str, url: &str| {
+        ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", url, None)
+            .await
+            .map(|grab| grab.series.anilist_id)
+    };
+    let first = push(KYOSO, &format!("{}/t/first.torrent", rig.mock.uri())).await;
+    assert!(
+        first
+            .as_ref()
+            .is_err_and(|why| why.contains("its files don't hold this series' episodes")),
+        "{first:?}"
+    );
+    let whole = push(
+        "[Group] Umamusume: Cinderella Gray S01 [BD 1080p]",
+        &format!("{}/t/whole.torrent", rig.mock.uri()),
+    )
+    .await;
+    assert_eq!(whole, Ok(GRAY_2.id));
+    // A push that is a magnet has no list to read.
+    let magnet = push(KYOSO, "").await;
+    assert!(
+        magnet
+            .as_ref()
+            .is_err_and(|why| why.contains("its file list can't be read")),
+        "{magnet:?}"
+    );
+}
+
 // ── A pack that holds another series' episodes ───────────────────────
 
 /// A pending pack grabbed for `owner` whose second file auto-expand

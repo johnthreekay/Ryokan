@@ -4,6 +4,9 @@
 //! hash the grab can only be found in the client by name, which a
 //! single-file torrent named after its file never matches, so
 //! post-processing would mark it removed mid-download.
+//!
+//! And the file list of a `.torrent`, for a pack whose title doesn't say
+//! which episodes it holds (`rss::pack_files`).
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -81,10 +84,14 @@ fn base32_to_hex(s: &str) -> Option<String> {
 /// value's bencoded bytes. `None` for anything that isn't a dictionary
 /// with an `info` dictionary (an NZB, an HTML error page).
 pub fn torrent_info_hash(bytes: &[u8]) -> Option<String> {
-    let info = dict_value(bytes, b"info").filter(|v| v.first() == Some(&b'd'))?;
     let mut hasher = sha1_smol::Sha1::new();
-    hasher.update(info);
+    hasher.update(info_dict(bytes)?);
     Some(hasher.digest().to_string())
+}
+
+/// The top-level `info` dictionary's bencoded bytes.
+fn info_dict(bytes: &[u8]) -> Option<&[u8]> {
+    dict_value(bytes, b"info").filter(|v| v.first() == Some(&b'd'))
 }
 
 /// Whether a `.torrent` has a v2 hash (v2 only, or a hybrid). A client
@@ -108,6 +115,65 @@ fn dict_value<'a>(bytes: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
         i = end;
     }
     None
+}
+
+/// The files a `.torrent` lists, in its order, each with its folders as a
+/// client shows them (`Show S01/Show - S01E01.mkv`). `None` for anything
+/// without a v1 `info` dictionary.
+pub fn torrent_file_names(bytes: &[u8]) -> Option<Vec<String>> {
+    let info = dict_entries(info_dict(bytes)?)?;
+    let value = |key: &[u8]| info.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+    let name = bencode_text(value(b"name")?)?;
+    let Some(files) = value(b"files") else {
+        return Some(vec![name]);
+    };
+    list_items(files)?
+        .into_iter()
+        .map(|file| {
+            let entries = dict_entries(file)?;
+            let (_, path) = entries.iter().find(|(key, _)| *key == b"path")?;
+            let mut parts = vec![name.clone()];
+            for part in list_items(path)? {
+                parts.push(bencode_text(part)?);
+            }
+            Some(parts.join("/"))
+        })
+        .collect()
+}
+
+/// A bencoded dictionary's keys with their values' bencoded bytes.
+fn dict_entries(dict: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    if dict.first() != Some(&b'd') {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut i = 1;
+    while *dict.get(i)? != b'e' {
+        let (key, start) = bencode_string(dict, i)?;
+        i = bencode_end(dict, start, 0)?;
+        entries.push((key, &dict[start..i]));
+    }
+    Some(entries)
+}
+
+/// A bencoded list's values, each as its bencoded bytes.
+fn list_items(list: &[u8]) -> Option<Vec<&[u8]>> {
+    if list.first() != Some(&b'l') {
+        return None;
+    }
+    let mut items = Vec::new();
+    let mut i = 1;
+    while *list.get(i)? != b'e' {
+        let end = bencode_end(list, i, 0)?;
+        items.push(&list[i..end]);
+        i = end;
+    }
+    Some(items)
+}
+
+fn bencode_text(value: &[u8]) -> Option<String> {
+    let (text, _) = bencode_string(value, 0)?;
+    Some(String::from_utf8_lossy(text).into_owned())
 }
 
 /// A byte string at `start`: its contents and the index past it.
@@ -322,6 +388,18 @@ pub async fn read_release_link(url: &str) -> ReleaseLink {
     }
 }
 
+/// The files the `.torrent` behind a release's link lists. `None` when
+/// the link can't be read or is something else.
+pub async fn fetch_torrent_file_names(url: &str) -> Option<Vec<String>> {
+    let Ok(FetchedRelease::Torrent(file)) = fetch_release(url, HASH_READ_TIMEOUT).await else {
+        return None;
+    };
+    // A bencode walk over up to the cap: off the runtime.
+    tokio::task::spawn_blocking(move || torrent_file_names(&file.bytes))
+        .await
+        .ok()?
+}
+
 fn release_in(body: &[u8]) -> ReleaseLink {
     if let Some(hash) = torrent_info_hash(body) {
         return ReleaseLink::Torrent(hash);
@@ -505,6 +583,30 @@ mod tests {
             let err = err.to_string();
             assert!(err.contains(why) && !err.contains("secret"), "{err}");
             assert!(!crate::services::upgrade::client_unreachable(&err), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_torrents_files_are_read_with_their_folders() {
+        let pack = b"d8:announce9:http://x/4:infod5:filesl\
+            d6:lengthi5e4:pathl15:Show S01E01.mkvee\
+            d6:lengthi5e4:pathl6:Extras4:NCOPeee\
+            4:name8:Show S0112:piece lengthi16384eee";
+        assert_eq!(
+            torrent_file_names(pack).unwrap(),
+            ["Show S01/Show S01E01.mkv", "Show S01/Extras/NCOP"]
+        );
+        assert_eq!(
+            torrent_file_names(b"d4:infod6:lengthi5e4:name5:a.mkvee").unwrap(),
+            ["a.mkv"]
+        );
+        for unreadable in [
+            &b"<!doctype html>"[..],
+            b"d4:infod4:name5:a.mkv",
+            // A path that is no list.
+            b"d4:infod5:filesld4:path3:abcee4:name1:aee",
+        ] {
+            assert_eq!(torrent_file_names(unreadable), None);
         }
     }
 
