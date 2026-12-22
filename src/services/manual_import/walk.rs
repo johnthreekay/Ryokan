@@ -4,8 +4,9 @@
 //! Hidden entries are skipped and symlinks not followed unless asked for
 //! (*arr libraries often link media-side files to download-side originals,
 //! and following both imports the same bytes twice). Ryokan's media root
-//! and recycle bin are always excluded, so a walk over a folder holding
-//! them doesn't re-import tracked files. A release's sample clip is left
+//! and recycle bin are always excluded, also through a link that is
+//! followed, so a walk over a folder holding them doesn't re-import
+//! tracked files. A release's sample clip is left
 //! out too: it reads as the episode it was cut from.
 //!
 //! IO and permission errors are counted per entry and skipped. Only a
@@ -168,6 +169,16 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
         ));
     }
 
+    // Below a followed link the paths carry the link's name, not where it
+    // leads, so a folder or link is also compared by its real path. A file
+    // that is no link is where its folder is.
+    let linked_into_excluded = |e: &walkdir::DirEntry| {
+        opts.follow_symlinks
+            && (e.path_is_symlink() || e.file_type().is_dir())
+            && std::fs::canonicalize(e.path())
+                .is_ok_and(|real| excludes.iter().any(|ex| real.starts_with(ex)))
+    };
+
     let skips = Skips::default();
     let include_hidden = opts.include_hidden;
     let follow = opts.follow_symlinks;
@@ -193,7 +204,7 @@ pub fn walk_blocking(opts: &WalkOptions) -> Result<WalkOutput, String> {
                 skips.symlinks.set(skips.symlinks.get() + 1);
                 return false;
             }
-            if excludes.iter().any(|ex| e.path().starts_with(ex)) {
+            if excludes.iter().any(|ex| e.path().starts_with(ex)) || linked_into_excluded(e) {
                 skips.excluded.set(skips.excluded.get() + 1);
                 return false;
             }
@@ -402,6 +413,45 @@ mod tests {
         let out = walk_blocking(&opts).unwrap();
         assert_eq!(rel_names(&out), vec!["Other/Other - 01.mkv"]);
         assert_eq!(out.stats.skipped_excluded, 1);
+    }
+
+    /// Every link that can lead into the media root or the bin: to it, to a
+    /// folder in it, to a folder above it, and to one file in it. A link
+    /// to anywhere else is followed as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_followed_link_does_not_lead_into_an_excluded_subtree() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("downloads");
+        let srv = tmp.path().join("srv");
+        let media = srv.join("anime");
+        let bin = srv.join("bin");
+        touch(&media.join("Show/Season 01/Show - S01E01.mkv"));
+        touch(&bin.join("2026-01-01/Show/Season 01/Show - S01E02.mkv"));
+        touch(&srv.join("other/Other - 01.mkv"));
+        touch(&root.join("Show/Show - 03.mkv"));
+        symlink(&media, root.join("library")).unwrap();
+        symlink(media.join("Show"), root.join("one show")).unwrap();
+        symlink(&bin, root.join("deleted")).unwrap();
+        symlink(&srv, root.join("srv")).unwrap();
+        symlink(
+            media.join("Show/Season 01/Show - S01E01.mkv"),
+            root.join("Show/Show - 01.mkv"),
+        )
+        .unwrap();
+
+        let mut opts = WalkOptions::new(&root);
+        opts.excludes = vec![media, bin];
+        opts.follow_symlinks = true;
+        let out = walk_blocking(&opts).unwrap();
+        assert_eq!(
+            rel_names(&out),
+            vec!["Show/Show - 03.mkv", "srv/other/Other - 01.mkv"]
+        );
+        // The four links, and the root and the bin again under `srv`.
+        assert_eq!(out.stats.skipped_excluded, 6);
+        assert_eq!(out.stats.errors, 0);
     }
 
     #[test]
