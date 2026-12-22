@@ -25,6 +25,7 @@ mod film;
 mod hashless;
 mod library_refuses;
 mod library_use;
+pub(crate) mod other_files;
 mod playable;
 mod retire;
 pub(crate) mod retried;
@@ -332,6 +333,7 @@ const SKIP_PAST_THE_END: &str =
     "it is one of a run numbered past the series' last episode, another entry's";
 const SKIP_APART_FROM_RELEASE: &str =
     "it sits in a folder apart from the release's episodes and is numbered outside them";
+const SKIP_ANOTHER_WORK: &str = "it has another name than the series and sits in a folder apart from an episode of the same number";
 
 /// [`PackSeries::release_span`] for a pack grabbed for `row`: what its
 /// title names, read in the title's own numbers and in the series', so
@@ -359,7 +361,7 @@ const SKIP_NOT_THE_SINGLE_ENTRY: &str =
 ///
 /// The offset alone is not enough: it counts TV seasons, and a season can
 /// follow a film (Made in Abyss: Retsujitsu no Ougonkyou is TVDB season 2).
-async fn first_season_only(db: &sqlx::SqlitePool, row: &series::Series) -> bool {
+pub(crate) async fn first_season_only(db: &sqlx::SqlitePool, row: &series::Series) -> bool {
     if row.cumulative_prior_episodes > 0 || row.tag_season().is_some_and(|tag| tag.season > 1) {
         return false;
     }
@@ -442,6 +444,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         route_offset: Option<i32>,
         numbering: Numbering,
         span: media::EpisodeSpan,
+        path: &'a str,
         name: &'a str,
         folder: &'a Path,
         lower: String,
@@ -520,6 +523,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             route_offset: if the_entry { Some(0) } else { *route_offset },
             numbering: (*numbering).into(),
             span,
+            path: name.as_str(),
             name: filename,
             folder: Path::new(name.as_str())
                 .parent()
@@ -581,6 +585,75 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             folder: n.folder,
         });
     }
+
+    // A first season's pack can hold the seasons after it, each counted
+    // from 1 (`Show S2 - 01`, `Show III - 01`), and another work in a folder
+    // of its own (`Mob Psycho Mini - S01E01` beside `Mob Psycho 100 - 01`).
+    // Only for a first season: a later one's longer name leaves the first's
+    // files looking like its own. The other work is told by its name, and
+    // only where two files would tie on one slot and fail the pack, since a
+    // file can carry a name the series' titles don't list, and where the
+    // series' own files are the more: under an unlisted name they would be
+    // the ones left. Both are looked for in the whole pack before either is
+    // taken out.
+    let mut not_its_own: HashMap<usize, &'static str> = HashMap::new();
+    for (series_id, _) in facts
+        .iter()
+        .filter(|(_, f)| f.first_season_only && f.single.is_none())
+    {
+        let files: Vec<other_files::NamedFile<'_>> = named
+            .iter()
+            .filter(|n| n.series_id == *series_id)
+            .map(|n| other_files::NamedFile {
+                idx: n.file_idx,
+                path: n.path,
+                span: n.span,
+            })
+            .collect();
+        for idx in other_files::later_season_files(&files) {
+            not_its_own.insert(idx, SKIP_OTHER_SEASON);
+        }
+
+        let Some(names) = anchors.get(series_id) else {
+            continue;
+        };
+        let (its_own, others): (Vec<_>, Vec<_>) = entries
+            .iter()
+            .filter(|e| e.series_id == *series_id)
+            .filter_map(|e| Some((e, other_files::is_named_as(e.name, names)?)))
+            .partition(|(_, own)| *own);
+        let ties = |e: &Entry<'_>| {
+            its_own.iter().any(|(own, _)| {
+                own.version == e.version
+                    && own.single == e.single
+                    && own
+                        .resolved
+                        .episodes()
+                        .any(|n| e.resolved.episodes().contains(&n))
+            })
+        };
+        let in_folder = |folder: &Path| {
+            entries
+                .iter()
+                .filter(|e| e.series_id == *series_id && e.folder == folder)
+                .map(|e| e.file_idx)
+                .collect::<Vec<_>>()
+        };
+        let other_folders: HashSet<&Path> = others
+            .iter()
+            .filter(|(e, _)| ties(e) && !its_own.iter().any(|(own, _)| own.folder == e.folder))
+            .map(|(e, _)| e.folder)
+            .collect();
+        for files in other_folders.into_iter().map(in_folder) {
+            if files.len() < its_own.len() {
+                for idx in files {
+                    not_its_own.entry(idx).or_insert(SKIP_ANOTHER_WORK);
+                }
+            }
+        }
+    }
+    entries.retain(|e| !not_its_own.contains_key(&e.file_idx));
+    skipped.extend(not_its_own);
 
     // A volume pack can carry another work in a folder of its own (a
     // disc's mini-anime `[09]`, `[10]` beside episodes `21-24`). Its

@@ -1326,6 +1326,41 @@ async fn a_season_that_follows_a_film_keeps_its_own_season_tag() {
     assert_eq!(said, 1);
 }
 
+/// A complete collection grabbed for the first season, each later season
+/// counted from 1 behind a marker that is no tag. The first season lands,
+/// the rest stays in the download, and the release is not blocklisted.
+#[tokio::test]
+async fn a_complete_packs_first_season_lands_and_the_rest_stays() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[G] Show Title - 01 [720p].mkv",
+        "[G] Show Title - 02 [720p].mkv",
+        "[G] Show Title S2 - 01 [720p].mkv",
+        "[G] Show Title S2 - 02 [720p].mkv",
+        "[G] Show Title S2 - 03 [720p].mkv",
+        "[G] Show Title III - 1 [720p].mkv",
+    ];
+    let title = "[G] Show Title Complete [S01-S03] [720p]";
+    let fx = seed_import_fixture("completepack", title, &[1, 2], true, &files).await;
+    mark_first_season(&fx).await;
+    write_sources(&fx, &files);
+
+    let deleted = run_recording_deletes(&fx, "completepack", &files).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(
+        landed(&fx),
+        vec![
+            "Show Title - S01E01.mkv".to_string(),
+            "Show Title - S01E02.mkv".to_string()
+        ]
+    );
+    assert_eq!(deleted, Vec::<String>::new());
+    for file in files {
+        assert!(fx.source_dir.join(file).exists(), "{file}");
+    }
+}
+
 /// Another season's files are left in the download folder, their only
 /// copy, so the import is partial and the torrent stays.
 #[tokio::test]

@@ -21,6 +21,8 @@ use crate::services::anilist::AnimeDetail;
 use crate::services::grab_commit::GrabSeries;
 use crate::services::identify::{self, FileOwner, OwnerEntry};
 use crate::services::numbering::{Numbering, Reading};
+use crate::services::post_processing::first_season_only;
+use crate::services::post_processing::other_files::{NamedFile, later_season_files};
 use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
@@ -1054,22 +1056,28 @@ async fn expand(
     }
     .map(|single| single.others)
     .unwrap_or_default();
-    for &file_idx in &parent_file_indices {
-        if not_the_parents.contains(&file_idx) {
-            continue;
-        }
-        let Some(name) = filenames.get(file_idx) else {
-            continue;
-        };
-        let Some(span) = media::parse_file_path_for(name, &parent_anchors) else {
-            continue;
-        };
+    let mut parent_files: Vec<NamedFile<'_>> = parent_file_indices
+        .iter()
+        .filter(|idx| !not_the_parents.contains(idx))
+        .filter_map(|&idx| {
+            let path = filenames.get(idx)?;
+            let span = media::parse_file_path_for(path, &parent_anchors)?;
+            Some(NamedFile { idx, path, span })
+        })
         // A TV series' special goes to Specials with no slot: tagging its
         // number would mark a regular episode grabbed, and the specials
         // cleanup would then delete that row.
-        if span.special && !parent_anchors.specials_are_episodes() {
-            continue;
-        }
+        .filter(|f| !f.span.special || parent_anchors.specials_are_episodes())
+        .collect();
+    // The import leaves a later season's files where they are, so its `13`
+    // is no thirteenth episode of a first season of twelve.
+    if let Some(row) = &parent_row
+        && first_season_only(db, row).await
+    {
+        let later = later_season_files(&parent_files);
+        parent_files.retain(|f| !later.contains(&f.idx));
+    }
+    for NamedFile { span, .. } in parent_files {
         let slots: Vec<i32> = match pinned_offset {
             Some(offset) => (span.first - offset..=span.last - offset).collect(),
             None => {
@@ -1791,6 +1799,83 @@ mod tests {
                 assert_eq!(route.episode_numbers, (21..=40).collect::<Vec<_>>());
             }
         }
+    }
+
+    /// A complete pack for a first season of 12: the second season's `S2 -
+    /// 13` is no thirteenth episode of the first, which the import never
+    /// files and the page would show as downloading.
+    #[tokio::test]
+    async fn a_later_seasons_files_are_not_the_first_seasons_episodes() {
+        // The neighbor fetch goes to a dead address.
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 21507, "Mob Psycho 100").await;
+        sqlx::query(
+            "UPDATE series SET format = 'TV', episodes = 12, cumulative_offset_known = 1 \
+             WHERE id = ?",
+        )
+        .bind(first)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut detail = empty_anime_detail(21507, "Mob Psycho 100", Some(12));
+        for (id, name, episodes) in [
+            (101338, "Mob Psycho 100 II", 13),
+            (140439, "Mob Psycho 100 III", 12),
+        ] {
+            let mut sequel = related_entry(id, name, Some(episodes));
+            sequel.relation_type = "SEQUEL".to_string();
+            detail.relations.push(sequel);
+        }
+        let title = "[ShafinKun] Mob Psycho 100 Complete [S01-S03 + OVA] [720p Dual Audio CC]";
+        let grab_id = grabbed_torrents::record_grab(&db, "mobcomplete", title, first, &[1], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = (1..=12)
+            .map(|n| format!("[ShafinKun] Mob Psycho 100 - {n:02} 720p BD Dual Audio HEVC.mkv"))
+            .chain((1..=13).map(|n| {
+                format!("[ShafinKun] Mob Psycho 100 S2 - {n:02} 720p Dual Audio x265.mkv")
+            }))
+            .chain(
+                (1..=12)
+                    .map(|n| format!("[ShafinKun] Mob Psycho 100 III - {n} 720p Dual Audio.mkv")),
+            )
+            .collect();
+
+        let added = expand_from_files(
+            &db,
+            &files,
+            &detail,
+            first,
+            &[1],
+            grab_id,
+            title,
+            &unknown_ctx(),
+        )
+        .await;
+
+        // The other seasons' files are theirs by name.
+        assert_eq!(added, 2);
+        let grab = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, (1..=12).collect::<Vec<_>>());
+        let rows: Vec<i32> = sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags WHERE series_id = ? ORDER BY 1",
+        )
+        .bind(first)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows, (2..=12).collect::<Vec<_>>());
     }
 
     /// Two one-film parts of a trilogy in the library, the second with the

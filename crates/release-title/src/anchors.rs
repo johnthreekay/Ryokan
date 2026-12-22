@@ -151,23 +151,43 @@ impl SeriesAnchors {
     /// R2` is not Code Geass's; `Kaguya-sama wa Kokurasetai` is the longer
     /// name's.
     pub fn knows_every_word_of(&self, show_name: &str) -> bool {
-        let known: std::collections::HashSet<&str> =
-            self.seqs.iter().flatten().map(String::as_str).collect();
+        let known = self.seqs.iter().flatten().map(String::as_str).collect();
+        self.only_markers_besides(&said_words(show_name), &known)
+    }
+
+    /// Whether a show name read off a title is one of the series' names in
+    /// full, with nothing after it but season markers (as above): `Mob
+    /// Psycho 100 III` is Mob Psycho 100's, and `Code Geass` is not Code
+    /// Geass R2's.
+    pub fn is_one_in_full(&self, show_name: &str) -> bool {
+        let said = said_words(show_name);
+        self.seqs.iter().any(|seq| {
+            let mut rest = said.iter();
+            seq.iter()
+                .filter(|w| is_written_word(w))
+                .all(|w| rest.next() == Some(w))
+                && self.only_markers_besides(rest.as_slice(), &Default::default())
+        })
+    }
+
+    /// Whether every word is `known` or a season marker.
+    fn only_markers_besides(
+        &self,
+        words: &[String],
+        known: &std::collections::HashSet<&str>,
+    ) -> bool {
         let mut after_marker_word = false;
-        alias_words(show_name)
-            .iter()
-            .filter(|w| w.chars().any(char::is_alphanumeric))
-            .all(|w| {
-                let class = classify_text(w);
-                let numbered = after_marker_word && w.bytes().all(|b| b.is_ascii_digit());
-                after_marker_word = matches!(class, Class::SeasonWord | Class::PartWord);
-                let marker = numbered
-                    || after_marker_word
-                    || matches!(class, Class::SeasonShort(_) | Class::Ordinal(1..))
-                    || (self.specials_are_episodes && matches!(class, Class::Special))
-                    || super::roman_value(w).is_some_and(|n| (2..=9).contains(&n));
-                marker || known.contains(w.as_str())
-            })
+        words.iter().all(|w| {
+            let class = classify_text(w);
+            let numbered = after_marker_word && w.bytes().all(|b| b.is_ascii_digit());
+            after_marker_word = matches!(class, Class::SeasonWord | Class::PartWord);
+            let marker = numbered
+                || after_marker_word
+                || matches!(class, Class::SeasonShort(_) | Class::Ordinal(1..))
+                || (self.specials_are_episodes && matches!(class, Class::Special))
+                || super::roman_value(w).is_some_and(|n| (2..=9).contains(&n));
+            marker || known.contains(w.as_str())
+        })
     }
 
     /// Whether the number `n` in `words` counts a disc's extras: an
@@ -390,6 +410,17 @@ pub(super) fn opens_on_extra_label(words: &[Word]) -> bool {
 
 fn classify_text(text: &str) -> Class {
     lex(text).toks.first().map(classify).unwrap_or(Class::Plain)
+}
+
+/// [`alias_words`] of a show name without its lone punctuation.
+fn said_words(show_name: &str) -> Vec<String> {
+    let mut words = alias_words(show_name);
+    words.retain(|w| is_written_word(w));
+    words
+}
+
+fn is_written_word(word: &str) -> bool {
+    word.chars().any(char::is_alphanumeric)
 }
 
 /// Normalized words of an alias, lowercased, with compounds split on
@@ -648,6 +679,28 @@ mod tests {
         assert!(anchors.knows_every_word_of("Code Geass II"));
         assert!(!anchors.knows_every_word_of("Code Geass R2"));
         assert!(!anchors.knows_every_word_of("Code Geass - Recap"));
+    }
+
+    #[test]
+    fn a_name_in_full_is_no_part_of_a_longer_one() {
+        let anchors = SeriesAnchors::new(&["Mob Psycho 100", "Code Geass: Lelouch R2"]);
+        for name in [
+            "Mob Psycho 100",
+            "Mob Psycho 100 S2",
+            "Mob Psycho 100 III",
+            "Code Geass - Lelouch R2",
+        ] {
+            assert!(anchors.is_one_in_full(name), "{name}");
+        }
+        for name in [
+            "Mob Psycho",
+            "Mob Psycho Mini",
+            "Code Geass",
+            "Mob Psycho 100 Mini",
+            "",
+        ] {
+            assert!(!anchors.is_one_in_full(name), "{name}");
+        }
     }
 
     #[test]

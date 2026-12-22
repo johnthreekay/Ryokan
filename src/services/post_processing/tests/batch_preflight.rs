@@ -1084,3 +1084,143 @@ fn a_file_outside_the_titles_run_beside_its_episodes_still_lands() {
     assert_eq!(episode_of(&plan, 0), Some(1));
     assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
 }
+
+/// The first season's names, episode count and place, as the import knows
+/// them.
+fn plan_for_a_first_season(
+    paths: &[&str],
+    names: &[&str],
+    episode_count: i32,
+) -> Result<crate::services::post_processing::BatchPlan, String> {
+    let files: Vec<PackFile> = paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| tagged(idx, path))
+        .collect();
+    validate_batch_episode_map_with_anchors(
+        &files,
+        &HashSet::from([MOB]),
+        &[(MOB, SeriesAnchors::new(names))].into_iter().collect(),
+        &[(
+            MOB,
+            PackSeries {
+                episode_count,
+                first_season_only: true,
+                ..PackSeries::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+    )
+}
+
+/// `[ShafinKun] Mob Psycho 100 Complete [S01-S03 + OVA]` as it lies on disk,
+/// grabbed for the first season: each season counts from 1, and the shorts
+/// are tagged as a first season's.
+#[test]
+fn a_complete_packs_other_seasons_and_shorts_take_no_slot_of_the_first() {
+    let mut paths: Vec<String> = Vec::new();
+    for n in 1..=12 {
+        paths.push(format!(
+            "Mob Psycho 100 (Season 1) [2016]/[ShafinKun] Mob Psycho 100 - {n:02} 720p BD Dual Audio HEVC.mkv"
+        ));
+    }
+    for n in 1..=13 {
+        paths.push(format!(
+            "Mob Psycho 100 (Season 2) [2019]/[ShafinKun] Mob Psycho 100 S2 - {n:02} 720p Dual Audio x265.mkv"
+        ));
+    }
+    for n in 1..=12 {
+        paths.push(format!(
+            "Mob Psycho 100 (Season 3) [2022]/[ShafinKun] Mob Psycho 100 III - {n} 720p Dual Audio.mkv"
+        ));
+    }
+    for n in [1, 2, 4, 5, 6] {
+        paths.push(format!(
+            "Mob Psycho Mini (2016)/[Judas] Mob Psycho Mini - S01E{n:02}.mkv"
+        ));
+    }
+    paths.push("OVA (2019)/[Judas] Mob Psycho 100 - OVA.mkv".to_string());
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+    let plan = plan_for_a_first_season(&paths, &["Mob Psycho 100"], 12).unwrap();
+    for n in 1..=12 {
+        assert_eq!(episode_of(&plan, n - 1), Some(n as i32), "{}", paths[n - 1]);
+    }
+    assert_eq!(plan.slots.len(), 12);
+    assert_eq!(plan.skipped.len(), 13 + 12 + 5);
+    assert_eq!(plan.specials, HashSet::from([42]));
+}
+
+/// `Overlord S1-S3 (UnOfficial Batch) - [HorribleSubs]`: the season stands
+/// in the name as a numeral.
+#[test]
+fn seasons_told_by_a_numeral_take_no_slot_of_the_first() {
+    let paths = [
+        "Season 01/[HorribleSubs] OverLord - 01 [1080p].mkv",
+        "Season 01/[HorribleSubs] OverLord - 02 [1080p].mkv",
+        "Season 02/[HorribleSubs] Overlord II - 01 [1080p].mkv",
+        "Season 02/[HorribleSubs] Overlord II - 02 [1080p].mkv",
+        "Season 03/[HorribleSubs] Overlord III - 01 [1080p].mkv",
+        "Season 03/[HorribleSubs] Overlord III - 14 [1080p].mkv",
+    ];
+    let plan = plan_for_a_first_season(&paths, &["Overlord"], 13).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(1));
+    assert_eq!(episode_of(&plan, 1), Some(2));
+    assert_eq!(plan.slots.len(), 2);
+    assert_eq!(plan.skipped.len(), 4);
+}
+
+/// What the two rules must not reach: a pack that cannot be told apart
+/// still fails before anything is changed, and an entry of two seasons
+/// keeps both.
+#[test]
+fn a_pack_whose_files_cannot_be_told_apart_still_fails_whole() {
+    // Two files of one name and number, in two folders.
+    let paths = [
+        "A/[Group] Show Title - 01 [1080p].mkv",
+        "B/[Group] Show Title - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+    // Another name in the same folder.
+    let paths = [
+        "[Group] Show Title - 01 [1080p].mkv",
+        "[Group] Show Title - 02 [1080p].mkv",
+        "[Group] Show Title Mini - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+    // The series under a name its titles don't list: the few files that say
+    // the listed one are not taken for it.
+    let paths = [
+        "[Group] Sho Taitoru - 01 [1080p].mkv",
+        "[Group] Sho Taitoru - 02 [1080p].mkv",
+        "TV/[Group] Show Title - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+    // Two later seasons, with nothing of the first.
+    let paths = [
+        "Season 2/[Group] Show Title - 01 [1080p].mkv",
+        "Season 3/[Group] Show Title - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+
+    let paths = [
+        "Season 1/[Group] Show Title - 12 [1080p].mkv",
+        "Season 2/[Group] Show Title - 13 [1080p].mkv",
+        "Season 2/[Group] Show Title - 24 [1080p].mkv",
+    ];
+    let plan = plan_for_a_first_season(&paths, &["Show Title"], 24).unwrap();
+    assert_eq!(episode_of(&plan, 1), Some(13));
+    assert_eq!(episode_of(&plan, 2), Some(24));
+}
+
+/// A series that may be a later season keeps failing on such a pack: the
+/// files that say no season can be the first season's.
+#[test]
+fn a_complete_pack_for_a_later_season_still_fails_whole() {
+    let files = vec![
+        tagged(0, "[Group] Show Title - 01 [1080p].mkv"),
+        tagged(1, "[Group] Show Title S2 - 01 [1080p].mkv"),
+    ];
+    assert!(plan_with(&files, count(13)).is_err());
+}
