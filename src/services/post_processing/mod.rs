@@ -21,6 +21,7 @@ mod client_paths;
 pub mod extras;
 mod film;
 mod hashless;
+mod library_use;
 pub(crate) mod retried;
 mod seed_rules;
 pub(crate) mod single_entry;

@@ -26,7 +26,8 @@ use super::run_once::{
 pub(super) struct ScriptedClient {
     items: Mutex<Vec<DownloadItem>>,
     files: HashMap<String, Vec<DownloadFile>>,
-    deleted: Mutex<Vec<String>>,
+    /// Each delete it was asked for, and whether the files go too.
+    deletes: Mutex<Vec<(String, bool)>>,
     lists: Mutex<u32>,
     protocol: &'static str,
     db: Option<sqlx::SqlitePool>,
@@ -52,7 +53,7 @@ impl ScriptedClient {
         Self {
             items: Mutex::new(items),
             files: HashMap::new(),
-            deleted: Mutex::new(Vec::new()),
+            deletes: Mutex::new(Vec::new()),
             lists: Mutex::new(0),
             protocol: "torrent",
             db: None,
@@ -89,7 +90,11 @@ impl ScriptedClient {
     }
 
     pub(super) fn deleted(&self) -> Vec<String> {
-        self.deleted.lock().unwrap().clone()
+        self.deletes().into_iter().map(|(hash, _)| hash).collect()
+    }
+
+    pub(super) fn deletes(&self) -> Vec<(String, bool)> {
+        self.deletes.lock().unwrap().clone()
     }
 
     async fn run(&self, sql: &Option<String>) {
@@ -143,8 +148,11 @@ impl DownloadClient for ScriptedClient {
     async fn resume(&self, _hash: &str) -> Result<(), String> {
         Ok(())
     }
-    async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
-        self.deleted.lock().unwrap().push(hash.to_string());
+    async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+        self.deletes
+            .lock()
+            .unwrap()
+            .push((hash.to_string(), delete_files));
         let held = self.hold_first_delete.lock().unwrap().take();
         if let Some(held) = held {
             held.asked.notify_one();

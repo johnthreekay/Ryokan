@@ -948,6 +948,19 @@ pub async fn imported_source_paths_for_series(
         .collect())
 }
 
+/// The library folders of the series a grab was for: its own, and each one
+/// auto-expand gave a part of it to.
+pub async fn series_folders(db: &SqlitePool, grab_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT folder_name FROM series \
+         WHERE id = (SELECT series_id FROM grabbed_torrents WHERE id = ?1) \
+            OR id IN (SELECT series_id FROM grabbed_torrent_series WHERE grab_id = ?1)",
+    )
+    .bind(grab_id)
+    .fetch_all(db)
+    .await
+}
+
 /// A grab's `client_content_path`, where a delete looks for the
 /// download-side copy. Empty when unknown.
 pub async fn get_client_content_path(db: &SqlitePool, grab_id: i64) -> String {
