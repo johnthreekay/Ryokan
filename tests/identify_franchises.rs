@@ -36,7 +36,8 @@ fn load(name: &str) -> FranchiseGraph {
 enum Expect {
     Target,
     Rival(Tier, i64),
-    /// A show the franchise has no entry of, by the year in the title.
+    /// An entry the franchise doesn't have, by the year in the title or
+    /// the number its name ends in.
     AnotherShow,
     Spans,
     Ambiguous(i64),
@@ -675,7 +676,53 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "spy-x-family",
         140960,
         "[Naruto-Kun.Hu] Spy X Family 3 - 01 [BD][1080p].mkv",
-        Ambiguous(142838),
+        Rival(Structure, 177937),
+    ),
+    // The number a title's name ends in is the season, whatever AniList
+    // calls the entry. (Nyaa, and constructed after it.)
+    (
+        "spy-x-family",
+        177937,
+        "[Naruto-Kun.Hu] Spy X Family 3 - 01 [BD][1080p].mkv",
+        Target,
+    ),
+    (
+        "jujutsu-kaisen",
+        113415,
+        "[Group] Jujutsu Kaisen 2 - 01 [1080p].mkv",
+        Rival(Structure, 145064),
+    ),
+    (
+        "jujutsu-kaisen",
+        145064,
+        "[Group] Jujutsu Kaisen 2 - 01 [1080p].mkv",
+        Target,
+    ),
+    (
+        "kusuriya-no-hitorigoto",
+        161645,
+        "[Group] Kusuriya no Hitorigoto 2 - 01 [1080p].mkv",
+        Rival(Structure, 176301),
+    ),
+    (
+        "kusuriya-no-hitorigoto",
+        161645,
+        "[Group] Kusuriya no Hitorigoto 2 - 01 ~ 24 [1080p] [BATCH]",
+        Rival(Structure, 176301),
+    ),
+    // No season of that number yet.
+    (
+        "spy-x-family",
+        140960,
+        "[Group] Spy x Family 4 - 01 [1080p].mkv",
+        AnotherShow,
+    ),
+    // The number is of the film's name, and the film's release.
+    (
+        "jujutsu-kaisen",
+        113415,
+        "[Group] Jujutsu Kaisen 0 [BD 1080p]",
+        Rival(NamesMore, 131573),
     ),
     (
         "spy-x-family",
@@ -977,6 +1024,33 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "tantei-wa-mou",
         152677,
         "[LoliHouse] 侦探已经，死了。 第二季 / Tantei wa Mou, Shindeiru. S2 - 02 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
+        Target,
+    ),
+    // A padded number is a name's own or a pack's first episode, never a
+    // season. (Nyaa, and constructed after it.)
+    (
+        "digimon-adventure",
+        1313,
+        "[Rodododgy] Digimon Adventure 02 - 28 (BD 720p) [Dual Audio] FIX",
+        Target,
+    ),
+    (
+        "digimon-adventure",
+        552,
+        "[Rodododgy] Digimon Adventure 02 - 28 (BD 720p) [Dual Audio] FIX",
+        Rival(NamesMore, 1313),
+    ),
+    ("naruto", 20, "[Shippuden.co.il] Naruto 051 - 100", Target),
+    (
+        "jujutsu-kaisen",
+        113415,
+        "[Group] Jujutsu Kaisen 03 - 04 [BD 1080p]",
+        Target,
+    ),
+    (
+        "oshi-no-ko",
+        150672,
+        "[Group] Oshi no Ko 05 - 08 [BD 1080p]",
         Target,
     ),
     // Counted from 1, the episode 0 makes 13 the first cour's last.
@@ -1298,6 +1372,8 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("chitose", &[180082]),
     ("zettai-karen-children", &[4038]),
     ("tantei-wa-mou", &[128712]),
+    ("digimon-adventure", &[552]),
+    ("naruto", &[20]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request

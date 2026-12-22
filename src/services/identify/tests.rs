@@ -3879,6 +3879,86 @@ fn a_first_season_tag_on_a_pack_does_not_hide_whose_it_is() {
     }
 }
 
+/// Two series of one name, as every group but AniList may number them.
+fn numbered_sequel(first: &'static str, sequel: &'static str) -> FranchiseGraph {
+    graph(
+        &[
+            tv(1, first, first, 24, 2020),
+            tv(2, sequel, sequel, 12, 2023),
+        ],
+        &[(2, 1)],
+    )
+}
+
+#[test]
+fn the_number_a_name_ends_in_is_the_season() {
+    let g = numbered_sequel("First Show", "First Show 2nd Season");
+    for title in [
+        "[Group] First Show 2 - 01 (1080p)",
+        "[Group][First Show 2][01][1080p][JPSC].mp4",
+        "[Group] First Show 2 - 01 ~ 12 [1080p] [BATCH]",
+        "[Group] First Show 2 [BD 1080p] [Batch]",
+    ] {
+        assert_rival(verdict(&g, 1, title), 2, Tier::Structure);
+        assert_eq!(verdict(&g, 2, title), Verdict::Target, "{title}");
+    }
+    // A sequel numbered in another way is the same season.
+    let roman = numbered_sequel("First Show", "First Show II");
+    let title = "[Group] First Show 2 - 01 (1080p)";
+    assert_rival(verdict(&roman, 1, title), 2, Tier::Structure);
+    assert_eq!(verdict(&roman, 2, title), Verdict::Target);
+}
+
+#[test]
+fn a_season_the_franchise_lacks_is_still_not_the_first() {
+    let alone = graph(&[tv(1, "First Show", "First Show", 24, 2020)], &[]);
+    let v = verdict(&alone, 1, "[Group] First Show 2 - 01 (1080p)");
+    assert!(
+        matches!(&v, Verdict::Rival(r) if r.entry.is_none() && r.title == "First Show 2"),
+        "{v:?}"
+    );
+    // A number too high for a season is more likely the pack's first
+    // episode.
+    let pack = "[Group] First Show 11 - 20 [Batch]";
+    assert_eq!(verdict(&alone, 1, pack), Verdict::Target);
+}
+
+/// Groups pad an episode, not a season.
+#[test]
+fn a_padded_number_after_the_name_is_a_packs_first_episode() {
+    let g = numbered_sequel("First Show", "First Show 2nd Season");
+    for title in [
+        "[Group] First Show 02 - 04 [BD]",
+        "[Group] First Show 05 - 08 [BD]",
+    ] {
+        assert_eq!(verdict(&g, 1, title), Verdict::Target, "{title}");
+    }
+}
+
+#[test]
+fn a_number_of_the_entrys_own_name_is_no_season() {
+    let g = graph(&[tv(1177, "Alien 9", "Alien 9", 4, 2001)], &[]);
+    let title = "[Group] Alien 9 - 03 [DVD]";
+    assert_eq!(verdict(&g, 1177, title), Verdict::Target);
+
+    let g = numbered_sequel("Digimon Adventure", "Digimon Adventure 02");
+    let title = "[Group] Digimon Adventure 02 - 03 (1080p)";
+    assert_eq!(verdict(&g, 2, title), Verdict::Target);
+    assert!(verdict(&g, 1, title).is_veto());
+
+    let g = graph(
+        &[
+            tv(21507, "Mob Psycho 100", "Mob Psycho 100", 12, 2016),
+            tv(101338, "Mob Psycho 100 II", "Mob Psycho 100 II", 13, 2019),
+        ],
+        &[(101338, 21507)],
+    );
+    let first = "[Group] Mob Psycho 100 - 01 [1080p]";
+    assert_eq!(verdict(&g, 21507, first), Verdict::Target);
+    let second = "[Group] Mob Psycho 100 2 - 01 [1080p]";
+    assert_rival(verdict(&g, 21507, second), 101338, Tier::Structure);
+}
+
 /// `Hataraku Maou-sama!!` has no part in its name, and its sequel is the
 /// second part of the same season.
 #[test]

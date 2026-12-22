@@ -29,6 +29,7 @@
 use crate::services::release_title::ParsedTitle;
 
 use super::graph::{EntryCard, Field, Franchise, NameFields};
+use super::reading;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
@@ -41,6 +42,9 @@ pub enum Fit {
 pub(super) struct Claims {
     /// One explicit season (never season 0, the specials season).
     pub season: Option<i32>,
+    /// The season is only the number the title's name ends in
+    /// (`Sousou no Frieren 2 - 05`, `TitleView::read_in`).
+    pub season_after_name: bool,
     /// Several seasons (`S01-S04`): a pack across entries.
     pub multi_season: bool,
     /// Every season the title names, season 0 aside.
@@ -110,6 +114,7 @@ impl Claims {
         };
         Self {
             season,
+            season_after_name: false,
             multi_season: positive.len() > 1,
             seasons: positive,
             pack: parsed.is_batch(),
@@ -196,6 +201,10 @@ pub(super) fn fit(entry: &EntryCard, claims: &Claims) -> Fits {
     Fits {
         season: match claims.season {
             Some(season) if final_part && entry.parts.contains(&season) => Some(Fit::Yes),
+            // A number after the name is as often a part's or a film's.
+            Some(season) if claims.season_after_name && reading::counts(entry, season) => {
+                Some(Fit::Yes)
+            }
             Some(season) => Some(season_fit(entry, &[season])),
             None if !claims.multi_season => None,
             // A film or OVA comes beside the seasons a pack counts,

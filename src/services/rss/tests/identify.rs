@@ -1440,6 +1440,43 @@ fn a_season_numbered_on_through_its_parts_reaches_the_later_one() {
     }
 }
 
+/// `Show 2 - 05` is the sequel's, whatever AniList calls it, and never the
+/// first season's.
+#[test]
+fn a_release_numbered_after_the_name_is_not_the_first_seasons() {
+    let graph = FranchiseGraph {
+        nodes: vec![
+            node(154587, "Sousou no Frieren", "TV", 28, 2023),
+            node(182255, "Sousou no Frieren 2nd Season", "TV", 10, 2026),
+        ],
+        edges: vec![GraphEdge {
+            from: 182255,
+            to: 154587,
+            relation: "PREQUEL".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    let first = series(1, 154587, "Sousou no Frieren", 28, 2023);
+    let second = series(2, 182255, "Sousou no Frieren 2nd Season", 10, 2026);
+    let release = item("[Group] Sousou no Frieren 2 - 05 [1080p].mkv");
+
+    let both = vec![meta(&first, &graph), meta(&second, &graph)];
+    for library in [&both[..1], &both] {
+        match identified_series_match(&release, library) {
+            SeriesMatch::LooksLike { rival, .. } => assert_eq!(rival.entry, Some(182255)),
+            _ => panic!("expected the second season to be named"),
+        }
+    }
+
+    // The first season's own releases are still its own.
+    let own = item("[Group] Sousou no Frieren - 05 [1080p].mkv");
+    assert!(
+        identified_series_match(&own, &both)
+            .found()
+            .is_some_and(|m| m.series.id == 1)
+    );
+}
+
 /// A name that ends in a padded number is read to its episode, not as a
 /// range from the number up.
 #[test]

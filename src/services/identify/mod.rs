@@ -40,6 +40,10 @@
 //! no name for (`Pocket Monsters (Pokemon) - Full Diamond & Pearl`) is
 //! vetoed too.
 //!
+//! Nor does it need one for the number a title's name ends in, when that
+//! is not the target's season: `Spy X Family 3 - 03` is not the first
+//! season's, with or without an entry for the third.
+//!
 //! With no veto, a rival that names the title at least as well (or fits
 //! claims the target fails) makes the verdict `Ambiguous`, unless notes
 //! beside the name or a marker the title states point at the target.
@@ -66,9 +70,11 @@ mod load;
 mod names;
 mod pack;
 mod pack_title;
+mod reading;
 mod shared;
 mod structure;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 pub use folder::folder_is_another_entrys;
@@ -119,9 +125,9 @@ impl Tier {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rival {
-    /// `None` when the title says it is another show by its year, or by
-    /// the words its name goes on with, and no entry of the franchise is
-    /// that show.
+    /// `None` when the title says it is another show by its year, or
+    /// another entry by the words its name goes on with or the number it
+    /// ends in, and no entry of the franchise is that one.
     pub entry: Option<i64>,
     pub title: String,
     pub tier: Tier,
@@ -241,18 +247,20 @@ impl PreparedTitle {
 
 /// [`identify`] for a [`PreparedTitle`].
 pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
-    let named = named_for(franchise, &title.view);
-    let verdict = verdict_in(named, title);
+    // By every name of the target, its alternate titles too: a number one
+    // of them holds is no season.
+    let read = title.view.read_in(franchise);
+    let untagged = title.untagged.as_ref();
+    let named = named_for(franchise, &read);
+    let verdict = verdict_in(named, &read, untagged);
     // The alternate titles can still refuse a title the target doesn't fit:
     // `Shingeki no Kyojin The Final Season Ep. 88-89` is not part 2's twelve
     // episodes.
     if !std::ptr::eq(named, franchise)
         && !verdict.is_veto()
-        && Evidence::own(named.target(), &title.view)
-            .fits
-            .incompatible()
+        && Evidence::own(named.target(), &read).fits.incompatible()
     {
-        let by_alternates = verdict_in(franchise, title);
+        let by_alternates = verdict_in(franchise, &read, untagged);
         if by_alternates.is_veto() {
             return by_alternates;
         }
@@ -266,9 +274,9 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
 /// the tag, on its words or on another claim the target fails
 /// ([`fails_past_its_tag`]). Not on being named in full alone: `The Rose
 /// of Versailles Season 1` says the series and not the film of that name.
-fn verdict_in(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
-    let counted = shared::counted(franchise, &title.view);
-    let view = counted.as_ref().unwrap_or(&title.view);
+fn verdict_in(franchise: &Franchise, title: &TitleView, untagged: Option<&TitleView>) -> Verdict {
+    let counted = shared::counted(franchise, title);
+    let view = counted.as_ref().unwrap_or(title);
     // Seasons named by their marks alone (`K-On!` / `K-On!!`) clean to one
     // name, and `K-On` keeps no word `judge` counts. Marks the title adds
     // name the other season. Marks it lacks may be dropped ones, so they
@@ -297,7 +305,7 @@ fn verdict_in(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
     if verdict.is_veto() {
         return verdict;
     }
-    let Some(untagged) = &title.untagged else {
+    let Some(untagged) = untagged else {
         return verdict;
     };
     let counted = shared::counted(franchise, untagged);
@@ -623,6 +631,26 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .iter()
         .filter(|r| ties_with(&t, r) && !noted.contains(&r.entry.id))
         .collect();
+    // The title's name ends in a number, the target is no season of that
+    // number, and no entry that is one took the title above: a season the
+    // franchise doesn't hold yet, or holds without its number. Where the
+    // target's season isn't known, its whole name said before the number
+    // still makes it another one.
+    if view.claims.season_after_name
+        && let Some(number) = view.claims.season
+        && (t.fits.season == Some(Fit::No)
+            || t.fits.season == Some(Fit::Unknown) && t.unsaid_marked == Some(0))
+    {
+        return Verdict::Rival(Rival {
+            entry: None,
+            title: view.name.clone(),
+            tier: Tier::Structure,
+            reason: format!(
+                "the title's name ends in {number}, and {} is no season {number}",
+                target.title
+            ),
+        });
+    }
     // The title's name carries another show's year, one in reach or not
     // (`Pocket Monsters (2023)` hangs off the 1997 series by no edge the
     // franchise walk takes).
@@ -940,7 +968,7 @@ pub struct Tie {
 /// `None` when the title says none of the target's words: missing data
 /// never makes a tie.
 pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
-    let view = TitleView::of(parsed);
+    let view = TitleView::of_in(parsed, franchise);
     let franchise = named_for(franchise, &view);
     let t = Evidence::own(franchise.target(), &view);
     if t.said.is_empty() {
@@ -1073,7 +1101,7 @@ pub fn holds_an_earlier_season(franchise: &Franchise, parsed: &ParsedTitle) -> b
 /// `Ghost in the Shell - Stand Alone Complex - S03E01` is no episode of
 /// the entries AniList has under that name, and still not the 1995 film.
 pub fn may_be_a_series_episode(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
-    let view = TitleView::of(parsed);
+    let view = TitleView::of_in(parsed, franchise);
     let franchise = named_for(franchise, &view);
     let target = franchise.target();
     let t = Evidence::own(target, &view);
@@ -1118,7 +1146,7 @@ pub fn may_count_its_parts(
             .flat_map(|field| entry.names.get(*field))
             .any(|form| form.latin.contains(word))
     };
-    let view = TitleView::of(parsed);
+    let view = TitleView::of_in(parsed, franchise);
     let written = NameForm::of(file).latin;
     let names_the_film_beside = |series: &EntryCard| {
         written
@@ -1142,7 +1170,7 @@ pub fn may_count_its_parts(
 /// `Jujutsu Kaisen 0` and `Jujutsu Kaisen 0 The Movie` for the film, not
 /// `Jujutsu Kaisen` or `Jujutsu Kaisen 0 Interview`.
 pub fn names_only_the_target(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
-    let view = TitleView::of(parsed);
+    let view = TitleView::of_in(parsed, franchise);
     let franchise = named_for(franchise, &view);
     let target = franchise.target();
     let t = Evidence::own(target, &view);
@@ -1298,7 +1326,7 @@ pub fn later_namesake(
     if later.is_empty() {
         return None;
     }
-    let view = TitleView::of(parsed);
+    let view = TitleView::of_in(parsed, franchise);
     let t = Evidence::own(target, &view);
     if t.said.is_empty() {
         return None;
@@ -1447,6 +1475,9 @@ struct TitleView {
     /// as written.
     carried_on: Option<String>,
     claims: Claims,
+    /// The number the name ends in, a season unless a name of the
+    /// franchise holds it (`reading::after_the_name`).
+    after_name: Option<i32>,
     /// A number the parser can't tell from a part of the name
     /// (`Hataraku Maou-sama!! 22`).
     lone_number: Option<i32>,
@@ -1537,6 +1568,7 @@ impl TitleView {
             continued,
             carried_on: zones.carried_on,
             claims: Claims::of(parsed, mains.iter().find_map(|f| f.part)),
+            after_name: reading::after_the_name(parsed, &zones.names),
             lone_number: parsed
                 .ambiguous_number
                 .filter(|_| !parsed.extra && !parsed.half_episode),
@@ -1556,6 +1588,17 @@ impl TitleView {
                 .filter(|(clean, marked)| !clean.is_empty() && marked.len() > clean.len())
                 .collect(),
         }
+    }
+
+    /// [`TitleView::of`], read by the names of `franchise`
+    /// ([`TitleView::read_in`]).
+    fn of_in(parsed: &ParsedTitle, franchise: &Franchise) -> Self {
+        let view = Self::of(parsed);
+        let read = match view.read_in(franchise) {
+            Cow::Owned(read) => Some(read),
+            Cow::Borrowed(_) => None,
+        };
+        read.unwrap_or(view)
     }
 
     /// The entry the title's name is exactly, marks and all, when it is

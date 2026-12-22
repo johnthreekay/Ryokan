@@ -171,6 +171,10 @@ impl NameFields {
         !self.get(field).is_empty()
     }
 
+    pub fn all(&self) -> impl Iterator<Item = &NameForm> {
+        Self::ALL.into_iter().flat_map(|field| self.get(field))
+    }
+
     /// Fields that name the entry: romaji, English, native, alternates.
     pub const CANONICAL: [Field; 4] = [
         Field::Romaji,

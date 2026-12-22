@@ -1,0 +1,862 @@
+{
+  "name": "naruto",
+  "roots": [
+    20
+  ],
+  "nodes": [
+    {
+      "id": 20,
+      "mal_id": 20,
+      "title_romaji": "NARUTO",
+      "title_english": "Naruto",
+      "title_native": "NARUTO -ナルト-",
+      "synonyms": [
+        "נארוטו",
+        "ناروتو",
+        "火影忍者",
+        "นารูโตะ นินจาจอมคาถา",
+        "Наруто"
+      ],
+      "format": "TV",
+      "episodes": 220,
+      "season_year": 2002,
+      "end_year": 2007
+    },
+    {
+      "id": 442,
+      "mal_id": 442,
+      "title_romaji": "NARUTO: Dai Katsugeki! Yuki Hime Ninpouchou Dattebayo!!",
+      "title_english": "Naruto the Movie: Ninja Clash in the Land of Snow",
+      "title_native": "劇場版 NARUTO -ナルト- 大活劇!雪姫忍法帖だってばよ!!",
+      "synonyms": [
+        "NARUTO: Dai Katsugeki! Yuki Hime Shinobu Houjou Dattebayo!!",
+        "Naruto: It's the Snow Princess' Ninja Art Book!",
+        "Naruto la película: ¡Batalla ninja en la tierra de la nieve!",
+        "Naruto Movie 01: La primavera nel Paese della neve"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2004,
+      "end_year": 2004
+    },
+    {
+      "id": 594,
+      "mal_id": 594,
+      "title_romaji": "NARUTO: Takigakure no Shitou - Ore ga Eiyuu Dattebayo!",
+      "title_english": "Naruto: The Lost Story - Mission: Protect the Waterfall Village",
+      "title_native": "NARUTO -ナルト- 滝隠れの死闘 オレが英雄だってばよ！",
+      "synonyms": [
+        "Battle at Hidden Falls. I am the Hero!",
+        "Naruto OVA 2",
+        "Naruto: Jump Festa 2004",
+        "Misión: ¡Proteger la aldea de la cascada!"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2003,
+      "end_year": 2003
+    },
+    {
+      "id": 761,
+      "mal_id": 761,
+      "title_romaji": "NARUTO: Akaki Yotsuba no Clover wo Sagase",
+      "title_english": "",
+      "title_native": "NARUTO -ナルト- 紅き四つ葉のクローバーを探せ",
+      "synonyms": [
+        "Naruto: Jump Festa 2003",
+        "Naruto: Find the Crimson Four-leaf Clover!",
+        "Naruto: Find the Four-Leaf Red Clover!"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2003,
+      "end_year": 2003
+    },
+    {
+      "id": 936,
+      "mal_id": 936,
+      "title_romaji": "NARUTO: Dai Gekitotsu! Maboroshi no Chitei Iseki Dattebayo",
+      "title_english": "Naruto the Movie: Legend of the Stone of Gelel",
+      "title_native": "劇場版 NARUTO -ナルト- 大激突!幻の地底遺跡だってばよ",
+      "synonyms": [
+        "Naruto THE Movie vol.2",
+        "Naruto Movie 2",
+        "Gekijouban Naruto",
+        "Naruto the Movie: The Great Clash! The Phantom Ruins in the Depths of the Earth",
+        "Naruto La Légende de la Pierre de Guelel",
+        "Naruto la película: La leyenda de la piedra de Gelel",
+        "Naruto Movie 02: La leggenda della pietra di Gelel"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2005,
+      "end_year": 2005
+    },
+    {
+      "id": 1074,
+      "mal_id": 1074,
+      "title_romaji": "NARUTO: Narutimate Hero 3: Tsui ni Gekitotsu! Jounin VS Genin!! Musabetsu Dairansen Taikai Kaisai!!",
+      "title_english": "",
+      "title_native": "NARUTO -ナルト- ナルティメットヒーロー3 ついに激突! 上忍VS下忍!! 無差別大乱戦大会開催!!",
+      "synonyms": [
+        "Naruto Narutimate Hero 3 OVA",
+        "Naruto: Finally a Clash!! Jounin vs. Genin!"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2006,
+      "end_year": 2005
+    },
+    {
+      "id": 1735,
+      "mal_id": 1735,
+      "title_romaji": "NARUTO: Shippuuden",
+      "title_english": "Naruto: Shippuden",
+      "title_native": "NARUTO -ナルト- 疾風伝",
+      "synonyms": [
+        "Naruto Shippuuden",
+        "Naruto Shippuden",
+        "נארוטו שיפודן",
+        "火影忍者 疾风传",
+        "นารูโตะ ตำนานวายุสลาตัน",
+        "ناروتو شيبودن",
+        "Наруто: Ураганные хроники"
+      ],
+      "format": "TV",
+      "episodes": 500,
+      "season_year": 2007,
+      "end_year": 2017
+    },
+    {
+      "id": 2144,
+      "mal_id": 2144,
+      "title_romaji": "NARUTO: Dai Koufun! Mikazukijima no Animal Panic Dattebayo!",
+      "title_english": "Naruto the Movie: Guardians of the Crescent Moon Kingdom",
+      "title_native": "劇場版 NARUTO -ナルト- 大興奮!みかづき島のアニマル騒動だってばよ",
+      "synonyms": [
+        "Naruto Movie Volume 3",
+        "Naruto: Gekijouban Naruto: Dai Koufun! Mikazuki-jima no Animal Panic Datte ba yo!",
+        "Naruto Mission spéciale au pays de la Lune",
+        "Naruto la película: Los guardianes del Reino de la Luna Creciente",
+        "Naruto Movie 03: I guardiani del Regno della Luna Crescente"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2006,
+      "end_year": 2006
+    },
+    {
+      "id": 2472,
+      "mal_id": 2472,
+      "title_romaji": "NARUTO: Shippuuden Movie",
+      "title_english": "Naruto Shippuden the Movie",
+      "title_native": "劇場版 NARUTO -ナルト- 疾風伝",
+      "synonyms": [
+        "Naruto Shippuuden Movie",
+        "Naruto Movie 4",
+        "Gekijouban Naruto Shippuuden",
+        "Naruto Shippuden Un Funeste Présage",
+        "Naruto Shippuden Movie 01: L'esercito fantasma"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2007,
+      "end_year": 2007
+    },
+    {
+      "id": 4437,
+      "mal_id": 4437,
+      "title_romaji": "NARUTO: Shippuuden - Kizuna",
+      "title_english": "Naruto Shippuden the Movie: Bonds",
+      "title_native": "劇場版 NARUTO -ナルト- 疾風伝 絆",
+      "synonyms": [
+        "Naruto Movie 5",
+        "Naruto Shippuuden Movie 2",
+        "Naruto Shippuuden: Bonds",
+        "Naruto Shippuden Les Liens",
+        "Naruto Shippuden Movie 02: Il maestro e il discepolo"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2008,
+      "end_year": 2008
+    },
+    {
+      "id": 6325,
+      "mal_id": 6325,
+      "title_romaji": "NARUTO: Shippuuden - Hi no Ishi wo Tsugu Mono",
+      "title_english": "Naruto Shippuden the Movie: The Will of Fire",
+      "title_native": "劇場版 NARUTO -ナルト- 疾風伝 火の意志を継ぐ者",
+      "synonyms": [
+        "Naruto Shippuuden Movie 3",
+        "Naruto Movie 6",
+        "Naruto Shippuuden 3: Inheritors of Will of Fire",
+        "Naruto Shippūden la película: La voluntad de fuego",
+        "Naruto Shippuden - Eredi della volontà del Fuoco",
+        "Naruto Shippuden Movie 03: Gli eredi della volontà del Fuoco",
+        "Naruto Shippuden O Filme: Herdeiros da Vontade do Fogo"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2009,
+      "end_year": 2009
+    },
+    {
+      "id": 7367,
+      "mal_id": 7367,
+      "title_romaji": "NARUTO: THE CROSS ROADS",
+      "title_english": "",
+      "title_native": "NARUTO -ナルト- THE CROSS ROADS",
+      "synonyms": [
+        "Naruto's 10th Anniversary"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2009,
+      "end_year": 2009
+    },
+    {
+      "id": 8246,
+      "mal_id": 8246,
+      "title_romaji": "NARUTO: Shippuuden - The Lost Tower",
+      "title_english": "Naruto Shippuden the Movie: The Lost Tower",
+      "title_native": "劇場版 NARUTO -ナルト- 疾風伝 ザ・ロストタワー",
+      "synonyms": [
+        "Naruto Movie 7",
+        "Gekijouban Naruto Shippuuden: The Lost Tower",
+        "Naruto Shippūden la película: La torre perdida",
+        "Naruto Shippuden Movie 04: La torre perduta"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2010,
+      "end_year": 2010
+    },
+    {
+      "id": 10589,
+      "mal_id": 10589,
+      "title_romaji": "NARUTO: Blood Prison",
+      "title_english": "Naruto Shippuden the Movie: Blood Prison",
+      "title_native": "劇場版 NARUTO -ナルト- ブラッド・プリズン",
+      "synonyms": [
+        "Naruto Movie 8",
+        "Naruto Shippuuden Movie 5",
+        "Naruto Shippūden la película: Prisión de sangre",
+        "Naruto Shippuden Movie 05: La prigione insanguinata"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2011,
+      "end_year": 2011
+    },
+    {
+      "id": 10659,
+      "mal_id": 10659,
+      "title_romaji": "NARUTO: Soyokazeden - Naruto to Mashin to Mitsu no Onegai Dattebayo!!",
+      "title_english": "Naruto, the Genie, and the Three Wishes, Believe It!",
+      "title_native": "劇場版 NARUTO -ナルト- そよかぜ伝 ナルトと魔神と3つのお願いだってばよ!!",
+      "synonyms": [
+        "Gekijouban Naruto Soyokazeden: Naruto to Mashin to Mitsu no Onegai Dattebayo!!",
+        "Naruto: Gentle Breeze Chronicles the Film: Naruto",
+        "the Genie",
+        "and the Three Wishes Dattebayo!!"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2010,
+      "end_year": 2010
+    },
+    {
+      "id": 10686,
+      "mal_id": 10686,
+      "title_romaji": "NARUTO: Honoo no Chuunin Shiken! Naruto vs Konohamaru!!",
+      "title_english": "",
+      "title_native": "NARUTO -ナルト- 炎の中忍試験! ナルトvs木ノ葉丸!!",
+      "synonyms": [
+        "Naruto Shippuden: Chuunin Exam on Fire! Naruto vs. Konohamaru!"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2011,
+      "end_year": 2011
+    },
+    {
+      "id": 13667,
+      "mal_id": 13667,
+      "title_romaji": "ROAD TO NINJA: NARUTO THE MOVIE",
+      "title_english": "Road to Ninja: Naruto the Movie",
+      "title_native": "ROAD TO NINJA -NARUTO THE MOVIE-",
+      "synonyms": [
+        "Naruto Movie 9",
+        "Naruto Shippūden la película: El camino Ninja",
+        "Naruto Shippuden Movie 06: La via del Ninja",
+        "Naruto Shippuden the Movie 6: Road to Ninja",
+        "Naruto Shippuden O Filme: Caminho do Ninja",
+        "Naruto Shippuden 6: O Caminho Ninja"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2012,
+      "end_year": 2012
+    },
+    {
+      "id": 16870,
+      "mal_id": 16870,
+      "title_romaji": "THE LAST: NARUTO THE MOVIE",
+      "title_english": "The Last: Naruto the Movie",
+      "title_native": "THE LAST -NARUTO THE MOVIE-",
+      "synonyms": [
+        "Naruto Movie 10",
+        "Naruto Shippuden Movie 07: The Last"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2014,
+      "end_year": 2014
+    },
+    {
+      "id": 21220,
+      "mal_id": 28755,
+      "title_romaji": "BORUTO: NARUTO THE MOVIE",
+      "title_english": "Boruto: Naruto the Movie",
+      "title_native": "BORUTO -NARUTO THE MOVIE-",
+      "synonyms": [],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 21579,
+      "mal_id": 32365,
+      "title_romaji": "BORUTO: NARUTO THE MOVIE - Naruto ga Hokage ni Natta Hi",
+      "title_english": "Boruto: Naruto the Movie - The Day Naruto Became Hokage",
+      "title_native": "BORUTO -NARUTO THE MOVIE- ナルトが火影になった日",
+      "synonyms": [],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 97938,
+      "mal_id": 34566,
+      "title_romaji": "BORUTO: NARUTO NEXT GENERATIONS",
+      "title_english": "Boruto: Naruto Next Generations",
+      "title_native": "BORUTO-ボルト- NARUTO NEXT GENERATIONS",
+      "synonyms": [
+        "博人传 火影忍者新时代",
+        "โบรูโตะ: นารูโตะ เน็กซ์ เจนเนเรชั่น",
+        "بوروتو: الأجيال القادمة من ناروتو"
+      ],
+      "format": "TV",
+      "episodes": 293,
+      "season_year": 2017,
+      "end_year": 2023
+    },
+    {
+      "id": 100721,
+      "mal_id": 35072,
+      "title_romaji": "BORUTO: Jump Festa 2016 Special",
+      "title_english": "Boruto: Jump Festa 2016 Special",
+      "title_native": "BORUTOジャンプフェスタ 2016",
+      "synonyms": [],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 155348,
+      "mal_id": 53236,
+      "title_romaji": "ROAD OF NARUTO",
+      "title_english": "",
+      "title_native": "ROAD OF NARUTO",
+      "synonyms": [
+        "NARUTO - ナルト -  20 周年記念",
+        "NARUTO 20 Shuunenkinen",
+        "Naruto 20th Anniversary PV"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2022,
+      "end_year": 2022
+    },
+    {
+      "id": 165523,
+      "mal_id": 54687,
+      "title_romaji": "BORUTO: NARUTO NEXT GENERATIONS Part 2",
+      "title_english": "",
+      "title_native": "BORUTO-ボルト- NARUTO NEXT GENERATIONS 第二部",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": null,
+      "season_year": null,
+      "end_year": null
+    }
+  ],
+  "edges": [
+    {
+      "from": 20,
+      "to": 442,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 594,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 761,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 936,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 1074,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 1735,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 20,
+      "to": 2144,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 7367,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 10659,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20,
+      "to": 155348,
+      "relation": "SUMMARY"
+    },
+    {
+      "from": 1735,
+      "to": 20,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 1735,
+      "to": 2472,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 4437,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 6325,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 8246,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 10589,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 10686,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 13667,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 16870,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 1735,
+      "to": 21579,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 1735,
+      "to": 97938,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 1735,
+      "to": 155348,
+      "relation": "SUMMARY"
+    },
+    {
+      "from": 21220,
+      "to": 21579,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 21220,
+      "to": 97938,
+      "relation": "ALTERNATIVE"
+    },
+    {
+      "from": 21579,
+      "to": 1735,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 21579,
+      "to": 21220,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 21579,
+      "to": 97938,
+      "relation": "ALTERNATIVE"
+    },
+    {
+      "from": 97938,
+      "to": 1735,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 97938,
+      "to": 21220,
+      "relation": "ALTERNATIVE"
+    },
+    {
+      "from": 97938,
+      "to": 21579,
+      "relation": "ALTERNATIVE"
+    },
+    {
+      "from": 97938,
+      "to": 100721,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 97938,
+      "to": 165523,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 165523,
+      "to": 97938,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 20,
+      "tvdb_id": 78857,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 20,
+      "tvdb_id": 78857,
+      "season": 2,
+      "episode_offset": -35
+    },
+    {
+      "id": 20,
+      "tvdb_id": 78857,
+      "season": 3,
+      "episode_offset": -83
+    },
+    {
+      "id": 20,
+      "tvdb_id": 78857,
+      "season": 4,
+      "episode_offset": -131
+    },
+    {
+      "id": 20,
+      "tvdb_id": 78857,
+      "season": 5,
+      "episode_offset": -179
+    },
+    {
+      "id": 442,
+      "tvdb_id": 78857,
+      "season": 0,
+      "episode_offset": 3
+    },
+    {
+      "id": 594,
+      "tvdb_id": 78857,
+      "season": 0,
+      "episode_offset": 1
+    },
+    {
+      "id": 761,
+      "tvdb_id": 78857,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 936,
+      "tvdb_id": 78857,
+      "season": 0,
+      "episode_offset": 4
+    },
+    {
+      "id": 1074,
+      "tvdb_id": 78857,
+      "season": 0,
+      "episode_offset": 5
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 1,
+      "episode_offset": -242
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 1,
+      "episode_offset": -196
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 2,
+      "episode_offset": -32
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 3,
+      "episode_offset": -53
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 4,
+      "episode_offset": -71
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 5,
+      "episode_offset": -88
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 6,
+      "episode_offset": -112
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 7,
+      "episode_offset": -143
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 8,
+      "episode_offset": -151
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 9,
+      "episode_offset": -175
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 10,
+      "episode_offset": -196
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 11,
+      "episode_offset": -222
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 12,
+      "episode_offset": -242
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 13,
+      "episode_offset": -260
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 14,
+      "episode_offset": -295
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 15,
+      "episode_offset": -320
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 16,
+      "episode_offset": -348
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 17,
+      "episode_offset": -361
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 18,
+      "episode_offset": -393
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 19,
+      "episode_offset": -413
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 20,
+      "episode_offset": -431
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 21,
+      "episode_offset": -450
+    },
+    {
+      "id": 1735,
+      "tvdb_id": 79824,
+      "season": 22,
+      "episode_offset": -458
+    },
+    {
+      "id": 2144,
+      "tvdb_id": 78857,
+      "season": 0,
+      "episode_offset": 6
+    },
+    {
+      "id": 2472,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 4437,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 1
+    },
+    {
+      "id": 6325,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 2
+    },
+    {
+      "id": 7367,
+      "tvdb_id": 78857,
+      "season": 0,
+      "episode_offset": 8
+    },
+    {
+      "id": 8246,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 3
+    },
+    {
+      "id": 10589,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 6
+    },
+    {
+      "id": 10659,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 7
+    },
+    {
+      "id": 10686,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 8
+    },
+    {
+      "id": 13667,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 9
+    },
+    {
+      "id": 16870,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 11
+    },
+    {
+      "id": 21220,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 12
+    },
+    {
+      "id": 21579,
+      "tvdb_id": 79824,
+      "season": 0,
+      "episode_offset": 13
+    },
+    {
+      "id": 97938,
+      "tvdb_id": 321285,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 100721,
+      "tvdb_id": 321285,
+      "season": 0,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": []
+}

@@ -1,0 +1,755 @@
+{
+  "name": "digimon-adventure",
+  "roots": [
+    552
+  ],
+  "nodes": [
+    {
+      "id": 552,
+      "mal_id": 552,
+      "title_romaji": "Digimon Adventure",
+      "title_english": "Digimon: Digital Monsters",
+      "title_native": "デジモンアドベンチャー",
+      "synonyms": [
+        "Digimon Adventure 01"
+      ],
+      "format": "TV",
+      "episodes": 54,
+      "season_year": 1999,
+      "end_year": 2000
+    },
+    {
+      "id": 859,
+      "mal_id": 859,
+      "title_romaji": "Digimon Savers",
+      "title_english": "Digimon Data Squad",
+      "title_native": "デジモンセイバーズ",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 48,
+      "season_year": 2006,
+      "end_year": 2007
+    },
+    {
+      "id": 874,
+      "mal_id": 874,
+      "title_romaji": "Digimon Tamers",
+      "title_english": "",
+      "title_native": "デジモンテイマーズ",
+      "synonyms": [
+        "Digimon: Digital Monsters 03"
+      ],
+      "format": "TV",
+      "episodes": 51,
+      "season_year": 2001,
+      "end_year": 2002
+    },
+    {
+      "id": 1132,
+      "mal_id": 1132,
+      "title_romaji": "Digimon Frontier",
+      "title_english": "",
+      "title_native": "デジモンフロンティア",
+      "synonyms": [
+        "Digimon Season Four"
+      ],
+      "format": "TV",
+      "episodes": 50,
+      "season_year": 2002,
+      "end_year": 2003
+    },
+    {
+      "id": 1313,
+      "mal_id": 1313,
+      "title_romaji": "Digimon Adventure 02",
+      "title_english": "Digimon: Digital Monsters 02",
+      "title_native": "デジモンアドベンチャー０２",
+      "synonyms": [
+        "Digimon Zero Two"
+      ],
+      "format": "TV",
+      "episodes": 50,
+      "season_year": 2000,
+      "end_year": 2001
+    },
+    {
+      "id": 2123,
+      "mal_id": 2123,
+      "title_romaji": "DIGITAL MONSTER X-evolution",
+      "title_english": "Digmon X-Evolution",
+      "title_native": "デジタルモンスター ゼヴォリューション",
+      "synonyms": [
+        "Digimon X",
+        "Digital Monster X-Evolution: 13 Royal Knights"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2005,
+      "end_year": 2005
+    },
+    {
+      "id": 2397,
+      "mal_id": 2397,
+      "title_romaji": "Digimon Adventure: Bokura no War Game!",
+      "title_english": "Digimon: Our War Game",
+      "title_native": "デジモンアドベンチャー ぼくらのウォーゲーム!",
+      "synonyms": [
+        "Digimon: The Movie",
+        "Digimon Adventure: Children's War Game!"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2000,
+      "end_year": 2000
+    },
+    {
+      "id": 2398,
+      "mal_id": 2398,
+      "title_romaji": "Digimon Adventure 02: Diablomon no Gyakushuu",
+      "title_english": "Digimon Adventure 02: Revenge of Diaboromon",
+      "title_native": "デジモンアドベンチャー02 ディアボロモンの逆襲",
+      "synonyms": [
+        "Digimon Adventure 02: Return of Diablomon",
+        "Digimon Adventure 02: Diablomon Strikes Back"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2001,
+      "end_year": 2001
+    },
+    {
+      "id": 2961,
+      "mal_id": 2961,
+      "title_romaji": "Digimon Adventure (Movie)",
+      "title_english": "Digimon Adventure (Movie)",
+      "title_native": "デジモンアドベンチャー (Movie)",
+      "synonyms": [
+        "Digimon: The Movie"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 1999,
+      "end_year": 1999
+    },
+    {
+      "id": 2962,
+      "mal_id": 2962,
+      "title_romaji": "Digimon Adventure 02: Digimon Hurricane Jouriku!! / Chouzetsu Shinka!! Ougon no Digimental",
+      "title_english": "Digimon: Hurricane Touchdown",
+      "title_native": "デジモンアドベンチャー０２ 前篇 デジモンハリケーン上陸！！ 後篇 超絶進化！！黄金のデジメンタル",
+      "synonyms": [
+        "Digimon Adventure 02: Zenpen Digimon Hurricane Jouriku!! - Kouhen Chouzetsu Shinka!! Ougon no Digimental",
+        "Digimon Movie 02 - Digimon Hurricane Touchdown! Supreme Evolution! The Golden Digimentals.",
+        "Digimon: The Movie"
+      ],
+      "format": "MOVIE",
+      "episodes": 2,
+      "season_year": 2000,
+      "end_year": 2000
+    },
+    {
+      "id": 8490,
+      "mal_id": 8490,
+      "title_romaji": "Digimon Adventure 3D: Digimon Grand Prix!",
+      "title_english": "",
+      "title_native": "デジモンアドベンチャー3D デジモングランプリ!",
+      "synonyms": [
+        "Digimon - Grand Prix - CG Toei Animation Festival"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2000,
+      "end_year": 2000
+    },
+    {
+      "id": 8624,
+      "mal_id": 8624,
+      "title_romaji": "Digimon Xros Wars",
+      "title_english": "Digimon Fusion",
+      "title_native": "デジモンクロスウォーズ",
+      "synonyms": [
+        "Digimon Cross Wars"
+      ],
+      "format": "TV",
+      "episodes": 30,
+      "season_year": 2010,
+      "end_year": 2011
+    },
+    {
+      "id": 20802,
+      "mal_id": 25687,
+      "title_romaji": "Digimon Adventure tri. 1: Saikai",
+      "title_english": "Digimon Adventure tri. Chapter 1: Reunion",
+      "title_native": "デジモンアドベンチャー tri. 第1章「再会」",
+      "synonyms": [
+        "Digimon tri. 1"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 21500,
+      "mal_id": 32108,
+      "title_romaji": "Digimon Adventure tri. 2: Ketsui",
+      "title_english": "Digimon Adventure tri. Chapter 2: Determination",
+      "title_native": "デジモンアドベンチャー tri. 第2章「決意」",
+      "synonyms": [
+        "Digimon tri. 2"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 21596,
+      "mal_id": 32551,
+      "title_romaji": "Digimon Adventure tri. 3: Kokuhaku",
+      "title_english": "Digimon Adventure tri. Chapter 3: Confession",
+      "title_native": "デジモンアドベンチャー tri. 第3章「告白」",
+      "synonyms": [
+        "Digimon tri. 3"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 21820,
+      "mal_id": 33314,
+      "title_romaji": "Digimon Universe: Appli Monsters",
+      "title_english": "Digimon Universe App Monsters",
+      "title_native": "デジモンユニバース アプリモンスターズ",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 52,
+      "season_year": 2016,
+      "end_year": 2017
+    },
+    {
+      "id": 97734,
+      "mal_id": 34299,
+      "title_romaji": "Digimon Adventure tri. 4: Soushitsu",
+      "title_english": "Digimon Adventure tri. Chapter 4: Loss",
+      "title_native": "デジモンアドベンチャー tri. 第4章「喪失」",
+      "synonyms": [
+        "Digimon tri. 4"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2017,
+      "end_year": 2017
+    },
+    {
+      "id": 98402,
+      "mal_id": 34962,
+      "title_romaji": "Digimon Adventure tri. 5: Kyousei",
+      "title_english": "Digimon Adventure tri. Chapter 5: Coexistance",
+      "title_native": "デジモンアドベンチャー tri. 第5章「共生」",
+      "synonyms": [
+        "Digimon tri. 5",
+        " Digimon Adventure tri. 5: Symbiosis",
+        "Digimon Adventure tri. 5: Union"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2017,
+      "end_year": 2017
+    },
+    {
+      "id": 100181,
+      "mal_id": 36466,
+      "title_romaji": "Digimon Adventure tri. 6: Bokura no Mirai",
+      "title_english": "Digimon Adventure tri. Chapter 6: Our Future",
+      "title_native": "デジモンアドベンチャー tri. 第6章「ぼくらの未来」",
+      "synonyms": [
+        "Digimon tri. 6",
+        "Digimon Adventure tri. 6: Future"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2018,
+      "end_year": 2018
+    },
+    {
+      "id": 108260,
+      "mal_id": 38088,
+      "title_romaji": "Digimon Adventure: LAST EVOLUTION Kizuna",
+      "title_english": "Digimon Adventure: Last Evolution Kizuna",
+      "title_native": "デジモンアドベンチャー LAST EVOLUTION 絆",
+      "synonyms": [
+        "数码宝贝大冒险 最后的进化 绊"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2020,
+      "end_year": 2020
+    },
+    {
+      "id": 114811,
+      "mal_id": 41074,
+      "title_romaji": "Digimon Adventure:",
+      "title_english": "Digimon Adventure:",
+      "title_native": "デジモンアドベンチャー:",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 67,
+      "season_year": 2020,
+      "end_year": 2021
+    },
+    {
+      "id": 115107,
+      "mal_id": 41206,
+      "title_romaji": "Digimon Adventure: 20th Memorial Story",
+      "title_english": "DIGIMON ADVENTURE 20th memorial story",
+      "title_native": "デジモンアドベンチャー20th メモリアルストーリー",
+      "synonyms": [],
+      "format": "ONA",
+      "episodes": 5,
+      "season_year": 2020,
+      "end_year": 2020
+    },
+    {
+      "id": 137309,
+      "mal_id": 49515,
+      "title_romaji": "Digimon Ghost Game",
+      "title_english": "Digimon Ghost Game",
+      "title_native": "デジモンゴーストゲーム",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 67,
+      "season_year": 2021,
+      "end_year": 2023
+    },
+    {
+      "id": 137310,
+      "mal_id": 49523,
+      "title_romaji": "Digimon Adventure 02 THE BEGINNING",
+      "title_english": "Digimon Adventure 02 The Beginning",
+      "title_native": "デジモンアドベンチャー02 THE BEGINNING",
+      "synonyms": [
+        "Digimon Adventure 02: Începutul"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2023,
+      "end_year": 2023
+    },
+    {
+      "id": 188388,
+      "mal_id": 61269,
+      "title_romaji": "DIGIMON BEATBREAK",
+      "title_english": "DIGIMON BEATBREAK",
+      "title_native": "DIGIMON BEATBREAK",
+      "synonyms": [
+        "デジモンビートブレイク",
+        "ดิจิมอน บีตเบรก",
+        "디지몬 비트브레이크"
+      ],
+      "format": "TV",
+      "episodes": 49,
+      "season_year": 2025,
+      "end_year": 2026
+    },
+    {
+      "id": 204482,
+      "mal_id": 61286,
+      "title_romaji": "Digimon Adventure: BEYOND",
+      "title_english": "Digimon Adventure-BEYOND-",
+      "title_native": "デジモンアドベンチャー-BEYOND-",
+      "synonyms": [
+        "デジモンアドベンチャー25周年記念PV",
+        "Digimon Adventure 25 Shuunen Kinen PV",
+        "Digimon Adventure 25th Anniversary PV"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2025,
+      "end_year": 2025
+    }
+  ],
+  "edges": [
+    {
+      "from": 552,
+      "to": 859,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 552,
+      "to": 874,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 552,
+      "to": 1132,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 552,
+      "to": 2123,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 552,
+      "to": 2397,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 552,
+      "to": 2961,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 552,
+      "to": 8490,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 552,
+      "to": 8624,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 552,
+      "to": 21820,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 552,
+      "to": 114811,
+      "relation": "ALTERNATIVE"
+    },
+    {
+      "from": 552,
+      "to": 137309,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 552,
+      "to": 188388,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 1313,
+      "to": 2397,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 1313,
+      "to": 2398,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 1313,
+      "to": 2962,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 2397,
+      "to": 552,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 2397,
+      "to": 1313,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 2398,
+      "to": 1313,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 2398,
+      "to": 20802,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 2961,
+      "to": 552,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 20802,
+      "to": 2398,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 20802,
+      "to": 21500,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 21500,
+      "to": 20802,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 21500,
+      "to": 21596,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 21596,
+      "to": 21500,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 21596,
+      "to": 97734,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 97734,
+      "to": 21596,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 97734,
+      "to": 98402,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 98402,
+      "to": 97734,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 98402,
+      "to": 100181,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 100181,
+      "to": 98402,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 100181,
+      "to": 115107,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 108260,
+      "to": 115107,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 108260,
+      "to": 137310,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 115107,
+      "to": 100181,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 115107,
+      "to": 108260,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 137310,
+      "to": 1313,
+      "relation": "PARENT"
+    },
+    {
+      "from": 137310,
+      "to": 108260,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 137310,
+      "to": 204482,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 204482,
+      "to": 552,
+      "relation": "PARENT"
+    },
+    {
+      "from": 204482,
+      "to": 137310,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 552,
+      "tvdb_id": 72241,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 859,
+      "tvdb_id": 339733,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 874,
+      "tvdb_id": 277575,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 1132,
+      "tvdb_id": 380653,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 1313,
+      "tvdb_id": 72241,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 2123,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 2123,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 7
+    },
+    {
+      "id": 2397,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 1
+    },
+    {
+      "id": 2398,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 3
+    },
+    {
+      "id": 2961,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 8624,
+      "tvdb_id": 202241,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 8624,
+      "tvdb_id": 202241,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 20802,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 6
+    },
+    {
+      "id": 20802,
+      "tvdb_id": 290290,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 21596,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 8
+    },
+    {
+      "id": 21820,
+      "tvdb_id": 317566,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 97734,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 9
+    },
+    {
+      "id": 98402,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 10
+    },
+    {
+      "id": 100181,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 11
+    },
+    {
+      "id": 108260,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 12
+    },
+    {
+      "id": 114811,
+      "tvdb_id": 376003,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 115107,
+      "tvdb_id": 380103,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 137309,
+      "tvdb_id": 407850,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 137310,
+      "tvdb_id": 72241,
+      "season": 0,
+      "episode_offset": 22
+    },
+    {
+      "id": 188388,
+      "tvdb_id": 461683,
+      "season": 1,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": [
+    {
+      "id": 21500,
+      "episodes": 1
+    },
+    {
+      "id": 21596,
+      "episodes": 2
+    },
+    {
+      "id": 97734,
+      "episodes": 3
+    },
+    {
+      "id": 98402,
+      "episodes": 4
+    },
+    {
+      "id": 100181,
+      "episodes": 5
+    }
+  ]
+}
