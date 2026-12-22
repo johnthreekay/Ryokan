@@ -1699,20 +1699,20 @@ async fn async_main() {
             supervise(&registry, "rss_sync", move || {
                 let inner_state = rss_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(60));
                     // From the last recorded run, so a restart doesn't sync
                     // at once. Never run: fire on the first tick.
-                    let mut minutes_since_last: i64 =
+                    let mut last_run = services::ticks::LastRun::minutes_ago(
                         models::scheduled_tasks::minutes_since_last_finished(
                             &inner_state.db,
                             "rss_sync",
                         )
                         .await
-                        .unwrap_or(10_000);
+                        .unwrap_or(10_000),
+                    );
                     let mut consecutive_errors: i64 = 0;
                     loop {
                         interval.tick().await;
-                        minutes_since_last += 1;
 
                         let cfg = match models::config::get_config(&inner_state.db).await {
                             Ok(Some(cfg)) => cfg,
@@ -1738,16 +1738,16 @@ async fn async_main() {
                         } else {
                             every
                         };
-                        if minutes_since_last < backoff {
+                        if last_run.minutes() < backoff {
                             continue;
                         }
                         // A manual Sync now is running and stands for this one.
                         if services::rss::is_running() {
-                            minutes_since_last = 0;
+                            last_run.starts();
                             continue;
                         }
 
-                        minutes_since_last = 0;
+                        last_run.starts();
                         let _ = models::scheduled_tasks::mark_started(
                             &inner_state.db,
                             "rss_sync",
@@ -1786,6 +1786,7 @@ async fn async_main() {
                                 .await;
                             }
                         }
+                        last_run.ends(every);
                     }
                 }
             })
@@ -2311,7 +2312,7 @@ async fn async_main() {
             supervise(&registry, "post_processing", move || {
                 let pp_state = pp_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(60));
                     loop {
                         interval.tick().await;
                         let enabled = models::config::get_config(&pp_state.db)
@@ -2528,7 +2529,7 @@ async fn async_main() {
                 let searches = progress_state.interactive_search_cache.clone();
                 let imports = progress_state.import_sessions.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(30));
                     loop {
                         interval.tick().await;
                         progress.sweep(std::time::Duration::from_secs(60)).await;
@@ -2552,7 +2553,7 @@ async fn async_main() {
             supervise(&registry, "grab_sweep", move || {
                 let state = grab_sweep_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(services::grab_sweep::SWEEP_INTERVAL);
+                    let mut interval = services::ticks::every(services::grab_sweep::SWEEP_INTERVAL);
                     loop {
                         interval.tick().await;
                         if let Err(e) = services::grab_sweep::sweep_once(&state).await {
@@ -2578,7 +2579,7 @@ async fn async_main() {
             supervise(&registry, "misgrab_sweep", move || {
                 let state = misgrab_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(services::misgrab::SWEEP_INTERVAL);
+                    let mut interval = services::ticks::every(services::misgrab::SWEEP_INTERVAL);
                     loop {
                         interval.tick().await;
                         match services::misgrab::sweep_once(&state).await {
@@ -2618,13 +2619,13 @@ async fn async_main() {
             supervise(&registry, "external_sync", move || {
                 let state = ext_sync_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                    let mut minutes_since_last: i64 =
-                        services::external_sync::minutes_since_last_run(&state.db).await;
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(60));
+                    let mut last_run = services::ticks::LastRun::minutes_ago(
+                        services::external_sync::minutes_since_last_run(&state.db).await,
+                    );
                     let mut consecutive_errors: i64 = 0;
                     loop {
                         interval.tick().await;
-                        minutes_since_last += 1;
 
                         let cfg = match models::config::get_config(&state.db).await {
                             Ok(Some(cfg)) => cfg,
@@ -2657,18 +2658,18 @@ async fn async_main() {
                         } else {
                             every
                         };
-                        if minutes_since_last < backoff {
+                        if last_run.minutes() < backoff {
                             continue;
                         }
 
-                        // No account: write no run row, and leave the
-                        // counter so a new link syncs on the next tick
-                        // instead of a full interval later.
+                        // No account: write no run row, and leave the last
+                        // run as it is, so a new link syncs on the next
+                        // tick instead of a full interval later.
                         if !has_linked {
                             continue;
                         }
 
-                        minutes_since_last = 0;
+                        last_run.starts();
                         let _ = models::scheduled_tasks::mark_started(
                             &state.db,
                             "external_sync",
@@ -2708,6 +2709,7 @@ async fn async_main() {
                                 .await;
                             }
                         }
+                        last_run.ends(every);
                     }
                 }
             })

@@ -25,6 +25,7 @@ pub mod sanitize;
 pub mod scoring;
 pub mod shutdown;
 pub mod theme;
+pub mod ticks;
 
 pub mod jellyfin;
 
