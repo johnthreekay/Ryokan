@@ -13474,3 +13474,33 @@ async fn a_search_over_files_leaves_a_range_no_offset_explains() {
     unset_nyaa_base();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// TITAN's last part is `S03E13` to `S03E22`.
+#[tokio::test]
+async fn the_batch_button_leaves_a_tagged_range_past_the_parts_end() {
+    let _gate = ENV_LOCK.lock().await;
+    let pack = |title, seeders| Pack {
+        title,
+        seeders,
+        files: None,
+    };
+    for title in [
+        "[Group] Attack on Titan S03E23-S03E29 [1080p] [Batch]",
+        "[Group] Attack on Titan S03E21-S03E24 [1080p] [Batch]",
+    ] {
+        let pressed = press_search_batch(&TITAN, 3, &[pack(title, 900)]).await;
+        assert_eq!(pressed.grabbed, Vec::<usize>::new());
+        assert_eq!(
+            pressed.refused,
+            Some(format!(
+                "1 batch release(s) had an episode range that runs past the last episode of the \
+                 season, for example \"{title}\". Interactive search still lists them."
+            ))
+        );
+
+        let own = pack("[Group] Attack on Titan S03E13-S03E22 [1080p] [Batch]", 3);
+        let pressed = press_search_batch(&TITAN, 3, &[pack(title, 900), own]).await;
+        assert_eq!(pressed.refused, None);
+        assert_eq!(pressed.grabbed, [1]);
+    }
+}

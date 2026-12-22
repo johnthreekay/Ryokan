@@ -5105,7 +5105,8 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
 const CLAIMED_BY_ANOTHER: &str = "claimed_by_another";
 
 /// The same for a range that runs past the season's last episode and doesn't
-/// fit the count on from the one before either (`Numbering::for_release`).
+/// fit the count on from the one before either, or that its season tag puts
+/// past the series' last episode (`Numbering::for_release`).
 const PAST_THE_END: &str = "past_the_end";
 
 /// The series-relative episodes `reading` (the title's episodes for
@@ -5183,8 +5184,9 @@ fn resolve_episode_numbers(
         if tag.is_some() && tag_prior.is_none() {
             return (reading.clone(), "explicit_season");
         }
-        // A whole season from a number the offset doesn't give. As a plain
-        // miss it would pass for a pack that names no range.
+        // A whole season from a number the offset doesn't give, or a tag past
+        // the part's end (`S04E29-35` for one that ends at `S04E28`). As a
+        // plain miss it would pass for a pack that names no range.
         if numbering.for_release(&parsed.title, reading).is_none() {
             return (HashSet::new(), PAST_THE_END);
         }

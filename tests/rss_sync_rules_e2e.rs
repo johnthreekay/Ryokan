@@ -4562,6 +4562,45 @@ async fn a_range_no_offset_explains_is_refused_where_numbers_only_count_on() {
     }
 }
 
+/// The Final Season Part 2 is TVDB's `S04E17` to `S04E28`. The two specials
+/// after it came as `S04E29-35`, and the first file landed as the part's
+/// episode 13.
+#[tokio::test]
+async fn a_tagged_range_past_a_later_parts_end_is_not_sent_for_it() {
+    const SPECIALS: &str = "Attack on Titan S04E29-35 1080p WEB H.264 AAC -Tsundere-Raws (DSNP) (Shingeki no Kyojin: The Final Season - Kanketsu-hen, Attack on Titan: Final Season - The Final Chapters)";
+    const TWO_SPECIALS: &str = "[Group] Attack on Titan S04E29-S04E30 [1080p] [Batch]";
+    const THE_END_AND_THEM: &str = "[Group] Attack on Titan S04E28-S04E30 [1080p] [Batch]";
+    const PART_2: &str = "[Group] Attack on Titan S04E17-S04E28 [1080p] [Batch]";
+    for (n, title, recorded) in [
+        (0x26, SPECIALS, None),
+        (0x27, TWO_SPECIALS, None),
+        (0x29, THE_END_AND_THEM, None),
+        (0x28, PART_2, Some((1..=12).collect::<Vec<i32>>())),
+    ] {
+        let rig = Rig::new().await;
+        later_part(&rig, &FINAL, &FINAL_PART_2, (4, 59), true).await;
+        rig.serve(&[item(title, &hash(n))]).await;
+        rig.sync().await;
+        let decisions = rig.decisions().await;
+        let grabbed: Option<String> =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+                .fetch_optional(&rig.db)
+                .await
+                .unwrap();
+        let grabbed = grabbed.map(|list| {
+            let mut episodes = serde_json::from_str::<Vec<i32>>(&list).unwrap();
+            episodes.sort_unstable();
+            episodes
+        });
+        assert_eq!(grabbed, recorded, "{title}\n{decisions:#?}");
+        assert_eq!(rig.client.added().len(), usize::from(recorded.is_some()));
+        assert!(
+            recorded.is_some() || decisions[0].contains("runs past the last episode of the season"),
+            "{decisions:#?}"
+        );
+    }
+}
+
 /// AniList has Mushoku Tensei's second season as two entries of twelve. The
 /// pack of both is the first one's, though a pack of an earlier season and
 /// this one has the same numbers.

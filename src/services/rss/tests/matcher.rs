@@ -3098,6 +3098,55 @@ fn a_range_after_the_tracked_first_season_maps_without_a_stored_offset() {
     }
 }
 
+/// The specials after The Final Season Part 2 are TVDB's `S04E29` on, and
+/// the part ends at `S04E28`. Neither special holds a range of them, so
+/// `identify` has nobody else to name.
+#[test]
+fn a_tagged_range_past_a_later_parts_end_is_none_of_its_episodes() {
+    const PART_2: (i64, i64) = (1, 131681);
+    let graph = franchise_graph("shingeki-no-kyojin");
+    let part_2 = |rows: &[(i64, i64)]| {
+        let mut metas = fixture_metas(&graph, rows);
+        let row = &mut metas[0].series;
+        row.cumulative_prior_episodes = 75;
+        row.cumulative_offset_source = "rule".to_string();
+        row.cumulative_offset_season = Some(4);
+        row.cumulative_offset_season_prior = Some(16);
+        metas
+    };
+    // Alone, and beside the part before it and the two specials.
+    for rows in [
+        &[PART_2][..],
+        &[PART_2, (2, 110277), (3, 146984), (4, 162314)],
+    ] {
+        let metas = part_2(rows);
+        for title in [
+            // https://nyaa.si/view/2070855
+            "Attack on Titan S04E29-35 1080p WEB H.264 AAC -Tsundere-Raws (DSNP) (Shingeki no Kyojin: The Final Season - Kanketsu-hen, Attack on Titan: Final Season - The Final Chapters)",
+            "[Judas] Shingeki no Kyojin (Attack on Titan) - S04E29-31v2 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)",
+            "[Group] Attack on Titan S04E27-S04E35 [1080p]",
+        ] {
+            let found = identified_series_match(&item(title), &metas).found();
+            assert!(
+                found.as_ref().is_none_or(|m| {
+                    m.resolution_mode == PAST_THE_END || m.resolution_mode == CLAIMED_BY_ANOTHER
+                }),
+                "{title}: {:?}",
+                found.map(|m| (m.series.id, m.resolution_mode, resolved(&m)))
+            );
+        }
+        // Its own, by the same tag.
+        for (tag, episodes) in [("S04E17-28", 1..=12), ("S04E20-S04E25", 4..=9)] {
+            let title = format!("[Group] Attack on Titan {tag} [1080p]");
+            let found = identified_series_match(&item(&title), &metas)
+                .found()
+                .expect(&title);
+            assert_eq!(found.series.id, 1, "{title}");
+            assert_eq!(resolved(&found), episodes.collect::<Vec<i32>>(), "{title}");
+        }
+    }
+}
+
 // ── Specials numbered across a spaced dash ─────────────────────────────────
 
 /// `OVA 01 - 02` holds two OVAs, not the season's first two episodes: a TV

@@ -444,15 +444,32 @@ impl Numbering {
             && !self.tag_season.is_some_and(|tag| starts_after(tag.prior))
     }
 
+    /// Whether a release's season tag puts its `numbers` past the series'
+    /// last episode in the TVDB season the series starts part-way into. All
+    /// of them, as `S04E29-35` for The Final Season Part 2, which is
+    /// `S04E17` to `S04E28`, or a range that isn't cut where the series is
+    /// ([`Numbering::runs_past_the_end`]), as `S04E27-35`.
+    fn is_tagged_past_the_end(&self, tag: Option<i32>, numbers: &HashSet<i32>) -> bool {
+        let prior = tag
+            .and_then(|season| self.tag_prior(season))
+            .filter(|prior| *prior > 0);
+        let (Some(prior), Some(count)) = (prior, self.own_count) else {
+            return false;
+        };
+        let own: HashSet<i32> = numbers.iter().map(|n| n.saturating_sub(prior)).collect();
+        !own.is_empty() && own.iter().all(|n| *n > count) || self.runs_past_the_end(&own)
+    }
+
     /// The reading for a whole release holding `numbers`: a season tag's
     /// ([`Numbering::for_tag`]), or absolute for a range that counts on past
     /// the series' end.
     ///
     /// `None` when nothing says which episodes the range holds, so no
-    /// automatic path takes it: it is the whole season counted from a number
-    /// that fits neither the season nor the offset, or the title names a
-    /// later season and its range runs past that season's end without fitting
-    /// the offset.
+    /// automatic path takes it: its tag puts it past the series' end
+    /// ([`Numbering::is_tagged_past_the_end`]), or it is the whole season
+    /// counted from a number that fits neither the season nor the offset, or
+    /// the title names a later season and its range runs past that season's
+    /// end without fitting the offset.
     pub fn for_release(
         self,
         release: &crate::services::release_title::ParsedTitle,
@@ -460,6 +477,9 @@ impl Numbering {
     ) -> Option<Self> {
         let tag = season_tag(release);
         if tag.is_none() && self.counts_from_elsewhere(numbers) {
+            return None;
+        }
+        if self.is_tagged_past_the_end(tag, numbers) {
             return None;
         }
         if tag.is_some() || self.reading == Reading::Absolute || !self.runs_past_the_end(numbers) {
@@ -1249,6 +1269,58 @@ mod tests {
             read("[SubsPlease] Dr. Stone S4 (26-38) (720p) [Batch]"),
             None
         );
+    }
+
+    /// The Final Season Part 2: 75 episodes before its 12, which are TVDB's
+    /// `S04E17` to `S04E28`.
+    fn final_season_part_2() -> Numbering {
+        after(75, 12).with_tag_season(Some(TagSeason {
+            season: 4,
+            prior: 16,
+        }))
+    }
+
+    #[rstest]
+    // The two specials after it, as TVDB numbers them and cut into seven.
+    #[case::the_specials("[Group] Attack on Titan S04E29-30 [1080p]")]
+    #[case::the_specials_in_parts("[Group] Attack on Titan S04E29-35 [1080p]")]
+    #[case::a_tag_on_both_ends("[Group] Attack on Titan S04E29-S04E35 [1080p]")]
+    #[case::one_episode("[Group] Attack on Titan S04E29 [1080p]")]
+    // Cut where the series isn't.
+    #[case::its_last_and_the_specials("[Group] Attack on Titan S04E28-30 [1080p]")]
+    #[case::its_last_two_and_the_specials("[Group] Attack on Titan S04E27-35 [1080p]")]
+    fn a_tag_past_the_series_last_episode_is_not_placed(#[case] title: &str) {
+        assert_eq!(held(title, final_season_part_2()), None);
+    }
+
+    #[rstest]
+    #[case::the_whole_part("[Group] Attack on Titan S04E17-28 [1080p]", 1..=12)]
+    #[case::some_of_it("[Group] Attack on Titan S04E20-25 [1080p]", 4..=9)]
+    #[case::the_whole_season("[Group] Attack on Titan S04E01-28 [1080p]", 1..=12)]
+    // The whole part, whatever comes after it.
+    #[case::the_part_and_the_specials("[Group] Attack on Titan S04E17-30 [1080p]", 1..=12)]
+    #[case::the_season_and_the_specials("[Group] Attack on Titan S04E01-30 [1080p]", 1..=12)]
+    // Two numbers can be one file, a finale AniList counts once.
+    #[case::two_numbers("[Group] Attack on Titan S04E28-29 [1080p]", 12..=12)]
+    fn a_tagged_range_that_holds_the_series_is_placed(
+        #[case] title: &str,
+        #[case] episodes: std::ops::RangeInclusive<i32>,
+    ) {
+        assert_eq!(
+            held(title, final_season_part_2()),
+            Some(episodes.collect::<Vec<i32>>())
+        );
+    }
+
+    #[rstest]
+    #[case::unknown_count(final_season_part_2().with_own_count(None))]
+    // Its place in the season is not on record.
+    #[case::no_tag_season(final_season_part_2().with_tag_season(None))]
+    #[case::another_season(
+        final_season_part_2().with_tag_season(Some(TagSeason { season: 5, prior: 16 }))
+    )]
+    fn a_tag_is_judged_only_where_the_series_place_is_known(#[case] numbering: Numbering) {
+        assert!(held("[Group] Attack on Titan S04E29-35 [1080p]", numbering).is_some());
     }
 
     #[rstest]
