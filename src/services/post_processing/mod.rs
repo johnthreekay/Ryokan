@@ -18,6 +18,7 @@ use crate::services::{grab_narrowing, logger, media, naming, nfo, plexmatch};
 mod artwork_copy;
 pub mod client_cleanup;
 mod client_paths;
+mod cut_short;
 pub mod extras;
 mod film;
 mod hashless;
@@ -1104,11 +1105,12 @@ async fn place_file(
 }
 
 /// Hardlink, else a staged copy; returns the link error when it copied.
-/// `hard_link` refuses an existing dst, so one is removed first, or a
-/// re-import would silently become a copy. The caller has already ruled
-/// out dst being src's own inode. Blocking.
+/// `hard_link` refuses an existing dst, so one is removed, or a re-import
+/// would silently become a copy. Never for a src that isn't there: dst can
+/// then be the only copy of it. The caller has already ruled out dst being
+/// src's own inode. Blocking.
 fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<Option<std::io::Error>> {
-    if dst.exists() {
+    if dst.exists() && std::fs::metadata(src)?.is_file() {
         let _ = std::fs::remove_file(dst);
     }
     match std::fs::hard_link(src, dst) {
@@ -2107,6 +2109,12 @@ async fn import_torrent(
         )
         .await;
         return Ok(ImportOutcome::NotReady);
+    }
+
+    // What a killed pass had moved out of the download and not yet put in
+    // place counts as there again.
+    if !files_from_walk {
+        cut_short::put_back(&state.db, cfg, grab, &source_base, &video_files).await;
     }
 
     // A client file list is not proof the files are there. With none of
@@ -3850,12 +3858,10 @@ async fn import_torrent(
                     &e.to_string(),
                 )
                 .await;
-                // Drop anything left at the landing path (a `.ryokan-new`
-                // or a destination that is not whole) so the slot reads
-                // as empty next pass. Never the source's own link.
-                if landing.is_file() && !files_share_inode(&src, &landing) {
-                    let _ = tokio::fs::remove_file(&landing).await;
-                }
+                // Whatever is at the landing path was there before: a file
+                // op that fails leaves nothing under that name. A
+                // `.ryokan-new` can be the only copy of a file a killed
+                // pass had moved out of its download (`cut_short`).
                 failed_episodes.extend(resolved.episodes());
             }
         }

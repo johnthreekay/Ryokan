@@ -71,7 +71,7 @@ To decide each case yourself, turn off **Remove and blocklist detected misgrabs*
 
 An interrupted import leaves these behind, for example after a power cut. Ryokan cleans them up once they're more than two hours old. A newer one may be a copy in progress, so leave it.
 
-A `.ryokan-new` file is a complete episode that was about to replace an older one. It goes to the recycle bin if you have one. To keep it, rename it in the season folder: remove the leading dot and the `.ryokan-new` ending.
+A `.ryokan-new` file is a complete episode that was about to replace an older one. When it came from a download that is still being imported, Ryokan finishes the job at its next start. Any other goes to the recycle bin if you have one. To keep it, rename it in the season folder: remove the leading dot and the `.ryokan-new` ending.
 
 ## Searching
 
