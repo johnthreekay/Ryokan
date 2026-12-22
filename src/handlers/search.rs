@@ -1241,11 +1241,10 @@ pub async fn grab_release(
     };
     let detail = match &link_outcome {
         Some(crate::services::library_link::LibraryLinkOutcome::AmbiguousMatch {
-            parsed_title,
             al_title,
+            ..
         }) => Some(format!(
-            "Parsed \"{}\" matched AL \"{}\" but tokens did not overlap",
-            parsed_title, al_title
+            "The closest match, \"{al_title}\", may be a different series"
         )),
         Some(crate::services::library_link::LibraryLinkOutcome::AutoAddDisabled {
             al_title,

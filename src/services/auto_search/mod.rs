@@ -2458,7 +2458,10 @@ fn apply_interactive_filter_and_push(
     };
     // Reject results clearly from another season.
     let release = release_title::parse(&result.title);
-    if !ctx.numbering.season_allowed(&release, ctx.expected_season) {
+    if !ctx
+        .numbering
+        .season_allowed(&release, ctx.expected_season, ctx.gate.anchors())
+    {
         return;
     }
     // Episode check for episode targets (batches pass), read through the

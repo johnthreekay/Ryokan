@@ -3467,6 +3467,17 @@ fn match_against(
     if alias_score < 0.82 {
         return None;
     }
+    // `Show (Zoku-hen) - 02` says "sequel" and gives no season number for
+    // the score below to judge.
+    if parsed.title.names_a_sequel()
+        && !meta.series.numbering().season_allowed(
+            &parsed.title,
+            meta.season_num.unwrap_or(0),
+            &meta.anchors,
+        )
+    {
+        return None;
+    }
 
     let siblings = related_family(meta, all_meta);
     let reading = parsed.title.for_series(&meta.anchors);

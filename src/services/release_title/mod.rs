@@ -332,6 +332,27 @@ impl ParsedTitle {
         self.seasons.numbers.iter().any(|&n| n > 0) && !self.seasons.numbers.contains(&expected)
     }
 
+    /// Whether the release is a sequel ([`ParsedTitle::names_a_sequel`])
+    /// and season `expected` of the series `anchors` name is the first (0,
+    /// a series named by no season, is read as 1). Not for a series whose
+    /// own name says "sequel" the same way: AniList calls an announced
+    /// season `Kingdom (Zoku-hen)`.
+    pub fn is_sequel_to(&self, expected: i32, anchors: &SeriesAnchors) -> bool {
+        expected <= 1 && !anchors.say_sequel() && self.names_a_sequel()
+    }
+
+    /// Whether a note beside the name says the release is a sequel, and not
+    /// which (`Houkago Shounen Hanako-kun (Zoku-hen) - 02`): some season
+    /// after the first, though its episodes count from 1 and a group may tag
+    /// it `S01`. A pack of several seasons can hold the first.
+    pub fn names_a_sequel(&self) -> bool {
+        self.seasons.numbers.len() < 2
+            && self
+                .name_notes
+                .iter()
+                .any(|note| vocab::is_sequel_note(note))
+    }
+
     /// What one file's name holds, the import's question: the episode
     /// claim (a loose range keeps its first number, a run longer than
     /// [`file_mode::MAX_FILE_SPAN`] is no file), else a bare number right
@@ -965,6 +986,51 @@ mod tests {
         assert!(z.notes.is_empty(), "{:?}", z.notes);
         assert_eq!(zones("[Group][Show][01][1080p]").names, ["Show"]);
         assert!(zones("S02E04E05.720p.BluRay-FUTV").names.is_empty());
+    }
+
+    #[test]
+    fn a_note_that_only_says_sequel_is_another_season_than_the_first() {
+        // An expected season of 0 is a series named by no season.
+        let first = super::SeriesAnchors::new(&["Show", "Houkago Shounen Hanako-kun"]);
+        for title in [
+            "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 01 [480p][Multiple Subtitle][830DBDAD].mkv",
+            "[Group] Show (Zokuhen) - 02 [1080p]",
+            "[Group] Show (Zoku Hen) - S01E02 [1080p]",
+            "[Group][Show][続編][02][1080p]",
+        ] {
+            let parsed = super::parse(title);
+            assert!(parsed.is_sequel_to(0, &first), "{title}");
+            assert!(parsed.is_sequel_to(1, &first), "{title}");
+        }
+        // It doesn't say which later season it is.
+        let sequel = super::parse("[Group] Show (Zoku-hen) - 02 [1080p]");
+        assert!(!sequel.is_sequel_to(2, &first));
+        assert!(!sequel.is_sequel_to(3, &first));
+        // An entry AniList names by the same word is the sequel itself.
+        for name in [
+            "Show (Zoku-hen)",
+            "Show Zokuhen",
+            "番組（続編）",
+            "番組続編",
+        ] {
+            let own = super::SeriesAnchors::new(&["Another Show", name]);
+            assert!(!sequel.is_sequel_to(0, &own), "{name}");
+        }
+        // Not one whose name only holds `Zoku`.
+        let zoku = super::SeriesAnchors::new(&["Zoku Show", "Show Zoku", "Show Hen"]);
+        assert!(sequel.is_sequel_to(0, &zoku));
+        // A group of that name, the word in a show's own name, and a pack
+        // of the first season with the next say nothing of the sort.
+        for title in [
+            "[Zoku] One Piece - Season 1 Voyage 8 (867-878) [1080p] [Funi WEB] [English Audio]",
+            "[CyC] Zoku Natsume Yuujinchou (BD 1080p Hi10 x264 FLAC)",
+            "[SallySubs] Yahari Ore no Seishun Love Comedy wa Machigatteiru Zoku [BD 1080p FLAC]",
+            "[SubsPlease] Houkago Shounen Hanako-kun - 02 (1080p) [2CA9D193].mkv",
+            "[Group] Show (Zoku-hen) S01-S02 [BD 1080p]",
+        ] {
+            assert!(!super::parse(title).is_sequel_to(1, &first), "{title}");
+        }
     }
 
     #[test]

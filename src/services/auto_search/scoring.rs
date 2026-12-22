@@ -301,7 +301,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
 
     // Season mismatch, by the gate's own `season_allowed` rule.
     let release = release_title::parse(&result.title);
-    if !numbering.season_allowed(&release, expected_season) {
+    if !numbering.season_allowed(&release, expected_season, anchors) {
         add(
             &mut parts,
             "Season mismatch",

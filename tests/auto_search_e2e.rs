@@ -6315,6 +6315,61 @@ async fn the_upgrade_sweep_leaves_an_episode_another_path_grabbed_meanwhile() {
     unset_nyaa_base();
 }
 
+#[tokio::test]
+async fn a_sequel_named_only_by_a_note_replaces_no_first_season_episode() {
+    // Erai-raws names the second season `(Zoku-hen)`, "sequel", a word none
+    // of AniList's names hold, and numbers it from 1 as the first season is.
+    const SEQUEL: &str = "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]";
+    const OWN: &str = "[SubsPlease] Houkago Shounen Hanako-kun - 02 (1080p) [2CA9D193].mkv";
+    let _gate = ENV_LOCK.lock().await;
+    let only_the_sequel = nyaa_listing(&[(SEQUEL, 0x8821)]).await;
+    let (state, series_id, client, _root) = series_on_disk(
+        159074,
+        "Houkago Shounen Hanako-kun",
+        &[(2, "(720p) [WEB]")],
+        default_config(),
+    )
+    .await;
+    let mut sequel = detail_for(170893, "Houkago Shounen Hanako-kun 2");
+    sequel.title_english = "After-school Hanako-kun Season 2".into();
+    seed_sequel_in_caches(
+        &state.db,
+        &detail_for(159074, "Houkago Shounen Hanako-kun"),
+        &sequel,
+    )
+    .await;
+
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(
+        summary.upgrades_grabbed,
+        0,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let report = search_series(&state, series_id).await;
+    assert!(report.grabbed.is_empty(), "{report:?}");
+    assert!(client.add_calls().is_empty());
+    drop(only_the_sequel);
+
+    // The first season's own release is still an upgrade.
+    let _both = nyaa_listing(&[(SEQUEL, 0x8821), (OWN, 0x8822)]).await;
+    let summary = ryokan::services::upgrade::run_once(&state)
+        .await
+        .expect("the sweep runs");
+    assert_eq!(
+        summary.upgrades_grabbed,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let calls = client.add_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, format!("{:040x}", 0x8822));
+    unset_nyaa_base();
+}
+
 /// A second library series under the same media root, with `files` as
 /// in [`series_on_disk`].
 async fn add_series_on_disk(
@@ -6762,4 +6817,121 @@ async fn a_library_series_of_the_films_name_keeps_its_disc_release() {
         "[Group] Blue Summer (2012) [BD 720p]"
     );
     unset_nyaa_base();
+}
+
+/// AniList titles an announced sequel `<Show> (Zoku-hen)` until it has a
+/// name. Its own releases stay on its interactive list.
+#[tokio::test]
+async fn a_sequel_named_zoku_hen_by_anilist_lists_its_own_releases() {
+    const OWN: &str = "[Group] Fate/strange Fake (Zoku-hen) - 01 [1080p]";
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[(OWN, 0x9984)]).await;
+    let state = build_state().await;
+    let sequel = detail_for(209984, "Fate/strange Fake (Zoku-hen)");
+    seed_sequel_in_caches(&state.db, &detail_for(166617, "Fate/strange Fake"), &sequel).await;
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    let results = find_all_for_target(
+        &state.db,
+        &sequel,
+        &default_config(),
+        &SearchTarget::Episode(1),
+        true,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(results.len(), 1, "the entry's own release is not listed");
+    unset_nyaa_base();
+}
+
+/// The Search page asks AniList for the name without its note, and the
+/// first hit is the entry the note rules out. Real titles, and AniList's
+/// real first hits.
+#[tokio::test]
+async fn a_release_noted_as_another_entry_is_not_linked_to_the_first() {
+    use ryokan::services::library_link::{LibraryLinkOutcome, resolve_or_add_series_for_grab};
+    let _gate = ENV_LOCK.lock().await;
+    let entry = |id: i64, romaji: &str, english: &str| {
+        let mut detail = detail_for(id, romaji);
+        detail.title_english = english.into();
+        detail
+    };
+    let cases = [
+        (
+            "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            entry(
+                159074,
+                "Houkago Shounen Hanako-kun",
+                "After-school Hanako-kun",
+            ),
+            entry(
+                170893,
+                "Houkago Shounen Hanako-kun 2",
+                "After-school Hanako-kun Season 2",
+            ),
+        ),
+        (
+            "[AnimeSkulls] Jojo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) Episode 01 [1080p] [Dual.Audio] [x265] [RD]",
+            entry(
+                20474,
+                "JoJo no Kimyou na Bouken: Stardust Crusaders",
+                "JoJo's Bizarre Adventure: Stardust Crusaders",
+            ),
+            entry(
+                20799,
+                "JoJo no Kimyou na Bouken: Stardust Crusaders - Egypt-hen",
+                "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+            ),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (release, first, second) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": { "Page": { "media": [{
+                    "id": first.id, "idMal": null,
+                    "title": {
+                        "romaji": first.title_romaji,
+                        "english": first.title_english,
+                        "native": "",
+                    },
+                    "coverImage": { "large": "" },
+                    "format": "TV", "status": "FINISHED", "episodes": 12,
+                    "seasonYear": 2024, "averageScore": 80,
+                }] } }
+            })))
+            .mount(&server)
+            .await;
+        ryokan::services::anilist::reset_state_for_tests();
+        set_provider_bases(&server.uri());
+        let state = build_state().await;
+        for detail in [&first, &second] {
+            let row =
+                ryokan::test_support::seed_series(&state.db, detail.id, &detail.title_romaji).await;
+            ryokan::models::metadata_cache::upsert(&state.db, row, detail.id, None, detail)
+                .await
+                .unwrap();
+        }
+        seed_sequel_in_caches(&state.db, &first, &second).await;
+        let outcome = resolve_or_add_series_for_grab(&state, release, false).await;
+        if let LibraryLinkOutcome::LinkedExisting {
+            series,
+            episode_numbers,
+        }
+        | LibraryLinkOutcome::LinkedByAnilist {
+            series,
+            episode_numbers,
+        } = &outcome
+            && series.anilist_id == first.id
+        {
+            wrong.push(format!(
+                "{release}\n    linked to {} {episode_numbers:?}",
+                series.title
+            ));
+        }
+        unset_provider_bases();
+        ryokan::services::anilist::reset_state_for_tests();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

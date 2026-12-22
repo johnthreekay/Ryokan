@@ -322,6 +322,98 @@ async fn ambiguous_match_refuses_unrelated_al_top_hit() {
     teardown();
 }
 
+/// The search drops the note beside the name, so its first hit is the
+/// entry the note rules out. Real titles, and AniList's real first hits.
+#[tokio::test]
+async fn a_release_noted_as_another_entry_adds_no_series() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    let hanako = ["Houkago Shounen Hanako-kun", "After-school Hanako-kun"];
+    let jojo = [
+        "JoJo no Kimyou na Bouken: Stardust Crusaders",
+        "JoJo's Bizarre Adventure: Stardust Crusaders",
+    ];
+    let sequel = json!([{
+        "relationType": "SEQUEL",
+        "node": {
+            "id": 20799,
+            "idMal": null,
+            "type": "ANIME",
+            "title": {
+                "romaji": "JoJo no Kimyou na Bouken: Stardust Crusaders - Egypt-hen",
+                "english": "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+                "native": ""
+            },
+            "coverImage": { "large": "" },
+            "format": "TV",
+            "status": "FINISHED",
+            "episodes": 24,
+            "seasonYear": 2015
+        }
+    }]);
+    for (id, names, word, relations) in [
+        (159074, hanako, "Hanako", json!([])),
+        (20474, jojo, "Stardust", sequel),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("SEARCH_MATCH"))
+            .and(body_string_contains(word))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(search_response_for(id, names[0], names[1], "")),
+            )
+            .mount(&mock)
+            .await;
+        let mut detail = detail_response(id, names[0]);
+        detail["data"]["Media"]["title"]["english"] = json!(names[1]);
+        detail["data"]["Media"]["relations"]["edges"] = relations;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("Media(id:"))
+            .and(body_string_contains(id.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(detail))
+            .mount(&mock)
+            .await;
+    }
+
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    for release in [
+        "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+        "[AnimeSkulls] Jojo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) Episode 01 [1080p] [Dual.Audio] [x265] [RD]",
+    ] {
+        let outcome = resolve_or_add_series_for_grab(&state, release, false).await;
+        assert!(
+            matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }),
+            "{release}: {outcome:?}"
+        );
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM series")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "nothing is added for them");
+
+    // The entries' own releases still add them.
+    for (release, id) in [
+        (
+            "[SubsPlease] Houkago Shounen Hanako-kun - 02 (1080p) [2CA9D193].mkv",
+            159074,
+        ),
+        (
+            "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders - 01 [1080p].mkv",
+            20474,
+        ),
+    ] {
+        match resolve_or_add_series_for_grab(&state, release, false).await {
+            LibraryLinkOutcome::AutoAdded { series, .. } => assert_eq!(series.anilist_id, id),
+            other => panic!("{release}: {other:?}"),
+        }
+    }
+    teardown();
+}
+
 #[tokio::test]
 async fn detail_fetch_failed_when_al_search_hits_but_detail_5xxs() {
     let _gate = ENV_LOCK.lock().await;

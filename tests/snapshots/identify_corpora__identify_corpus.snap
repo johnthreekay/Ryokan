@@ -118,7 +118,7 @@ missed [12321] [12321: rival 125447 (structure)] relatives [] x2
     [Doomdos] - Thermae Romae - 04 [Dub] [1080p OV WEB-DL]
 missed [12365] [12365: rival 102608 (names_fully)] relatives [7674: rival 102608 (names_fully)] x1
     [Biraru] Bakuman. 3rd Season Specials (BD 1080p x264 Hi10P FLAC)
-missed [125368, 151384, 165557, 194884] [194884: rival 101921 (names_fully)] relatives [101921: tie 112641, 112641: tie 101921] x4
+missed [125368, 151384, 165557, 194884] [194884: rival 101921 (names_fully)] relatives [101921: tie 112641, 112641: tie 101921] x2
     [AnoZu] Kaguya-sama: Love Is War S00E15 Chika Fujiwara Wants to Surprise Miyuki Shirogane Wants to Talk Kaguya Shinomiyas Impossible Task 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | Kaguya-sama wa Kokurasetai: Otona e no Kaidan
 missed [126192] [126192: rival 154692 (structure)] relatives [] x1
     [Yameii] Girlfriend, Girlfriend - S02E10 [English Dub] [CR WEB-DL 1080p] [1C121FFF] (Kanojo mo Kanojo Season 2 | S2)
@@ -308,6 +308,8 @@ missed [20521] [20521: rival 20711 (names_more)] relatives [20711: target] x2
     [SallySubs] Hamatora - Re_Hamatora [BD 1080p FLAC]
 missed [205909] [205909: rival 218938 (names_more)] relatives [] x1
     [MariMax] Hotaru no Yomeiri - Choitashi Mini Anime S1E01-02 [YTB WEB-DL 1080P AVC]
+missed [20605] [20605: rival 21132 (names_fully)] relatives [21132: tie 21326, 21326: tie 21132] x2
+    [Moxie] Tokyo Ghoul - OVA (BD Remux 1080p FLAC) [Dual Audio] (Jack, Pinto)
 missed [20605] [20605: rival 21132 (names_more)] relatives [21132: target, 21326: rival 21132 (names_more)] x2
     [BlurayDesuYo] Tokyo Ghoul - Jack OVA (BD 1280x720 10bit AAC) [32CE496B].mkv
 missed [20605] [20605: rival 21326 (names_more)] relatives [21132: rival 21326 (names_more), 21326: target] x2
@@ -430,6 +432,8 @@ missed [235, 779, 780, 781, 1363, 1364, 1365, 1366, 1367, 1368, 1369, 1505, 1506
     [SubsPlease] Detective Conan - The Counterfeit Case of Ultra 30 (1080p) [6BD3ED0A].mkv
 missed [2403] [2403: rival 4195 (structure)] relatives [] x1
     [030] Kodomo no Jikan S02 + OADs (DVDRip 1280x720 HEVC 10-bit AC3)
+missed [269, 834, 1686, 2889, 4835, 8247, 154037] [269: rival 116674 (names_fully)] relatives [] x1
+    Bleach - Box 17 Remastered (V3.1) [Thousand-Year Blood War] (1080p x265 AAC Multi) - Ryūjin 竜神
 missed [269, 834, 1686, 2889, 4835, 8247, 154037] [269: rival 116674 (names_more)] relatives [116674: target] x1
     [NanakoRaws] Bleach - Sennen Kessen-hen cour 2 (1080p)
 missed [269, 834, 1686, 2889, 4835, 8247, 154037] [269: rival 159322 (structure)] relatives [116674: rival 159322 (structure), 159322: target] x1
@@ -684,7 +688,7 @@ tie [124223] [] relatives [98514: tie 124223] x1
     [Okay-Subs] Uma Musume Pretty Derby S2 - Volume 1 (BD 1080p)
 tie [125351] [125351: tie 136137] relatives [216645: tie 125351] x2
     [Gecko] Hetalia World Stars - S01 + ExtraS S00E01-S00E03/13-15 (ヘタリア World★Stars; Hetalia World★Stars) [CTHP.WEB-DL 1080P AVC, AAC, D-SUB][BATCH]
-tie [125368, 151384, 165557, 194884] [194884: rival 101921 (names_fully)] relatives [101921: tie 112641, 112641: tie 101921] x4
+tie [125368, 151384, 165557, 194884] [194884: rival 101921 (names_fully)] relatives [101921: tie 112641, 112641: tie 101921] x2
     [AnoZu] Kaguya-sama: Love Is War S00E15 Chika Fujiwara Wants to Surprise Miyuki Shirogane Wants to Talk Kaguya Shinomiyas Impossible Task 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | Kaguya-sama wa Kokurasetai: Otona e no Kaidan
 tie [125368, 151384, 165557, 194884] [] relatives [101921: tie 112641, 112641: tie 101921] x1
     [H3LL] Kaguya sama - Love Is War - The Stairs to Adulthood 01 [1080p][x264 10bits][AAC][Multiple Subtitles].mkv
@@ -776,7 +780,7 @@ tie [20448] [20448: tie 8675] relatives [8675: tie 20448, 10119: rival 8675 (str
     [UTW]_Seitokai_Yakuindomo_Bleep_-_09_[h264-480p][FB69C701].mp4
 tie [20448] [20448: tie 8675] relatives [8675: tie 20448, 10119: tie 8675] x16
     [UTW]_Seitokai_Yakuindomo_Bleep_-_01_[h264-480p][6ACA50F6].mp4
-tie [20605] [20605: tie 20850] relatives [21132: tie 21326, 21326: tie 21132] x2
+tie [20605] [20605: rival 21132 (names_fully)] relatives [21132: tie 21326, 21326: tie 21132] x2
     [Moxie] Tokyo Ghoul - OVA (BD Remux 1080p FLAC) [Dual Audio] (Jack, Pinto)
 tie [20657] [20657: tie 21180] relatives [21180: tie 20657] x1
     [Beatrice-Raws] Saenai Heroine no Sodatekata [BDRip 1920x1080 HEVC FLAC]
@@ -1002,10 +1006,8 @@ wrong [114446] [] relatives [934: target] x1
     [Dyna] Higurashi When They Cry S01 (BD 1080p AVC Opus 2.0) [Dual Audio] | Higurashi Gou
 wrong [11531, 12411] [] relatives [10798: target] x1
     [Yousei-raws] UN-GO [BDrip 1920x1080 x264 FLAC]
-wrong [116674, 159322, 169755, 185874] [116674: target, 159322: target, 169755: target, 185874: target] relatives [269: target] x2
-    [Late] Bleach TYBW 46 (Web, x264, 10b. EAC3. ASS) | THOUSAND-YEAR BLOOD WAR SEASON 4 EPISODE 6
-wrong [116674, 159322, 169755, 185874] [] relatives [269: target] x5
-    Bleach 367 Remaster [Thousand-Year Blood War] (BDRip 1080p x265 AAC Multi) - Ryūjin 竜神
+wrong [116674, 159322, 169755, 185874] [] relatives [269: target] x2
+    [BlackRabbit] Bleach (2004) - S04 [DVD-576p][Opus 2.0][Dual Audio][AV1]
 wrong [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: rival 108759 (names_more), 108759: target] x1
     [Unofficial HorribleSubs Batch] Sword Art Online - Alicization - War of Underworld [with chapters] [Complete][1080p]
 wrong [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: target] x1

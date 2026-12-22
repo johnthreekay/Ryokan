@@ -13,6 +13,10 @@
 //!    substantive token with the hit (guards against an unrelated top hit
 //!    for a short or mangled query).
 //!
+//! Steps 3 and 4 take the hit only when the release isn't another entry's
+//! ([`is_another_entrys`]). The import lands a person's pick over any file,
+//! so a wrong link replaces a right episode.
+//!
 //! Every linked outcome carries the grab's episode list from
 //! [`grab_episode_list`], so callers can write the grabbed tags before
 //! post-processing runs.
@@ -22,9 +26,12 @@ use std::sync::LazyLock;
 
 use crate::AppState;
 use crate::models::log::LogCategory;
-use crate::models::{config, series};
-use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
-use crate::services::{anilist, logger, metadata_sync, rss};
+use crate::models::{config, metadata_cache, series};
+use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list, series_names};
+use crate::services::identify::{self, Franchise};
+use crate::services::numbering::Numbering;
+use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
+use crate::services::{anilist, auto_search, logger, metadata_sync, rss};
 
 /// Result of [`resolve_or_add_series_for_grab`]: enough for the grab
 /// handler to write the linkage rows and pick the toast.
@@ -47,8 +54,9 @@ pub enum LibraryLinkOutcome {
         series: series::Series,
         episode_numbers: Vec<i32>,
     },
-    /// The hit shares no substantive token with the parsed title, or a MAL
-    /// hit's id names several library series. Nothing is linked or added.
+    /// The hit shares no substantive token with the parsed title, a MAL
+    /// hit's id names several library series, or the release is another
+    /// entry's than the hit. Nothing is linked or added.
     AmbiguousMatch {
         parsed_title: String,
         al_title: String,
@@ -196,6 +204,56 @@ pub async fn title_language(db: &sqlx::SqlitePool) -> String {
         .unwrap_or_else(|| "english".to_string())
 }
 
+/// Whether the release is another entry's than the one the search found.
+/// The search asks for the show's name without the note beside it, and the
+/// first answer is usually the franchise's first entry, so a release the
+/// matcher has just refused for that entry comes back to it here: `Houkago
+/// Shounen Hanako-kun (Zoku-hen) - 02`, `Stardust Crusaders (Battle In
+/// Egypt) Episode 01`. `names` are the hit's own titles.
+fn is_another_entrys(
+    release: &ParsedTitle,
+    names: &[String],
+    numbering: Numbering,
+    franchise: Option<&Franchise>,
+) -> bool {
+    let season = names
+        .iter()
+        .find_map(|name| release_title::season_marker(name))
+        .unwrap_or(0);
+    // A season number is `identify`'s to judge: a series can carry one its
+    // own name doesn't have.
+    let sequel = release.names_a_sequel()
+        && !numbering.season_allowed(release, season, &SeriesAnchors::new(names));
+    sequel || franchise.is_some_and(|f| identify::identify_parsed(f, release).is_veto())
+}
+
+/// [`is_another_entrys`] for a library row. With no cached metadata only
+/// the row's names can say.
+async fn is_another_entrys_than_row(
+    db: &sqlx::SqlitePool,
+    release: &ParsedTitle,
+    row: &series::Series,
+) -> bool {
+    let franchise = match metadata_cache::get_by_series_id(db, row.id).await {
+        Ok(Some(cached)) => Some(
+            identify::load_franchise(
+                db,
+                &cached.detail,
+                row.cumulative_prior_episodes,
+                &row.alternate_title_list(),
+            )
+            .await,
+        ),
+        _ => None,
+    };
+    is_another_entrys(
+        release,
+        &series_names(row),
+        row.numbering(),
+        franchise.as_deref(),
+    )
+}
+
 /// Orchestrator. See module docs for the resolution chain.
 pub async fn resolve_or_add_series_for_grab(
     state: &AppState,
@@ -238,8 +296,17 @@ pub async fn resolve_or_add_series_for_grab(
         };
     };
 
+    let release = release_title::parse(title);
+    let ambiguous = || LibraryLinkOutcome::AmbiguousMatch {
+        parsed_title: parsed_title.clone(),
+        al_title: entry_display_title(&title_pref, &top).to_string(),
+    };
+
     // 4. The hit's id in the library.
     if let Ok(Some(existing)) = series::get_by_anilist_id(&state.db, top.id).await {
+        if is_another_entrys_than_row(&state.db, &release, &existing).await {
+            return ambiguous();
+        }
         let eps = grab_episode_list(
             title,
             &GrabSeries::from_row(&existing),
@@ -263,6 +330,9 @@ pub async fn resolve_or_add_series_for_grab(
             0 => {}
             1 => {
                 let existing = rows.into_iter().next().expect("one row");
+                if is_another_entrys_than_row(&state.db, &release, &existing).await {
+                    return ambiguous();
+                }
                 let eps = grab_episode_list(
                     title,
                     &GrabSeries::from_row(&existing),
@@ -274,21 +344,13 @@ pub async fn resolve_or_add_series_for_grab(
                     episode_numbers: eps,
                 };
             }
-            _ => {
-                return LibraryLinkOutcome::AmbiguousMatch {
-                    parsed_title,
-                    al_title: entry_display_title(&title_pref, &top).to_string(),
-                };
-            }
+            _ => return ambiguous(),
         }
     }
 
     // 5. Refuse an auto-add when the hit shares no substantive token.
     if !al_entry_shares_token(&parsed_title, &top) {
-        return LibraryLinkOutcome::AmbiguousMatch {
-            parsed_title,
-            al_title: entry_display_title(&title_pref, &top).to_string(),
-        };
+        return ambiguous();
     }
 
     // 6. The auto-add toggle.
@@ -325,6 +387,16 @@ pub async fn resolve_or_add_series_for_grab(
             };
         }
     };
+
+    let franchise = identify::load_franchise(&state.db, &detail, 0, &[]).await;
+    if is_another_entrys(
+        &release,
+        &auto_search::collect_aliases(&detail),
+        Numbering::relative(),
+        Some(&franchise),
+    ) {
+        return ambiguous();
+    }
 
     let display_title = detail_display_title(&title_pref, &detail).to_string();
     let core = series::SeriesCore {
@@ -471,6 +543,41 @@ mod tests {
             "The Mob Psycho 100 OVA",
             "Mob Psycho 100 III"
         ));
+    }
+
+    #[test]
+    fn a_sequel_note_is_judged_by_the_hits_own_names() {
+        let refused = |release: &str, names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            is_another_entrys(
+                &release_title::parse(release),
+                &names,
+                Numbering::relative(),
+                None,
+            )
+        };
+        let noted = "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]";
+        assert!(refused(
+            noted,
+            &["Houkago Shounen Hanako-kun", "After-school Hanako-kun"]
+        ));
+        assert!(!refused(
+            noted,
+            &[
+                "Houkago Shounen Hanako-kun 2",
+                "After-school Hanako-kun Season 2"
+            ]
+        ));
+        assert!(!refused(
+            "[SubsPlease] Houkago Shounen Hanako-kun - 02 (1080p) [2CA9D193].mkv",
+            &["Houkago Shounen Hanako-kun", "After-school Hanako-kun"]
+        ));
+        assert!(!refused(
+            "[Group] Kingdom (Zoku-hen) - 02 [1080p]",
+            &["Kingdom (Zoku-hen)"]
+        ));
+        // A season number alone decides nothing here.
+        assert!(!refused("[Group] Kingdom S02E02 [1080p]", &["Kingdom"]));
     }
 
     #[test]

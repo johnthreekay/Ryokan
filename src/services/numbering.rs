@@ -299,16 +299,24 @@ impl Numbering {
     /// True when a release whose seasons `parsed` reads may be this
     /// series under the season gate: its own `expected` season, or the
     /// TVDB season its tags count on in (`S06E07` for Steel Ball Run 2nd -
-    /// 3rd STAGE, whose own name names no season).
+    /// 3rd STAGE, whose own name names no season). `anchors` are the
+    /// series' names: a sequel to them is another season with no number
+    /// ([`ParsedTitle::is_sequel_to`]).
+    ///
+    /// [`ParsedTitle::is_sequel_to`]: crate::services::release_title::ParsedTitle::is_sequel_to
     pub fn season_allowed(
         &self,
         parsed: &crate::services::release_title::ParsedTitle,
         expected: i32,
+        anchors: &crate::services::release_title::SeriesAnchors,
     ) -> bool {
-        !parsed.conflicts_with_season(expected)
-            || self.tag_season.is_some_and(|season| {
-                self.tag_counts_on(season) && !parsed.conflicts_with_season(season)
-            })
+        let fits = |season: i32| {
+            !parsed.conflicts_with_season(season) && !parsed.is_sequel_to(season, anchors)
+        };
+        fits(expected)
+            || self
+                .tag_season
+                .is_some_and(|season| self.tag_counts_on(season) && fits(season))
     }
 
     /// The offset a file name's span (`season` set only for a real tag)

@@ -960,3 +960,103 @@ fn seasons_named_by_their_marks_alone_are_told_apart_by_them() {
     assert_ambiguous(verdict(&working, 20819, first), 6956);
     assert!(!verdict(&working, 6956, first).is_veto());
 }
+
+#[test]
+fn a_note_that_finishes_an_entrys_name_names_that_entry() {
+    // The words that tell the two cours apart are in the note only.
+    let g = graph(
+        &[
+            tv(
+                20474,
+                "JoJo no Kimyou na Bouken: Stardust Crusaders",
+                "JoJo's Bizarre Adventure: Stardust Crusaders",
+                24,
+                2014,
+            ),
+            tv(
+                20799,
+                "JoJo no Kimyou na Bouken: Stardust Crusaders - Egypt-hen",
+                "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+                24,
+                2015,
+            ),
+        ],
+        &[(20799, 20474)],
+    );
+    let noted =
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) Episode 01 [1080p]";
+    assert_rival(verdict(&g, 20474, noted), 20799, Tier::NamesFully);
+    assert_eq!(verdict(&g, 20799, noted), Verdict::Target);
+    // A pack is read the same way.
+    let pack =
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) (01-24) [BD 1080p]";
+    assert_rival(verdict(&g, 20474, pack), 20799, Tier::NamesFully);
+
+    // A note that finishes only half the name finishes nothing, and
+    // neither does one whose words are the target's own.
+    for title in [
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (Egypt) - 05 [1080p]",
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders (JoJo no Kimyou na Bouken) - 05 [1080p]",
+        "[Group] JoJo's Bizarre Adventure Stardust Crusaders - 05 [1080p]",
+    ] {
+        assert_eq!(verdict(&g, 20474, title), Verdict::Target, "{title}");
+    }
+
+    // A note that writes a whole name again is an alternate title, not
+    // the name carried on: it vetoes nothing.
+    let keroro = graph(
+        &[
+            tv(516, "Keroro Gunsou", "Sgt. Frog", 358, 2004),
+            tv(20543, "Keroro", "", 23, 2014),
+        ],
+        &[(20543, 516)],
+    );
+    let alternate = "[Group] KERORO - S01E01 (Keroro Gunsou) [WEB 1080p]";
+    assert!(!verdict(&keroro, 20543, alternate).is_veto());
+
+    // A note listing the target's part beside the rival's is a pack of
+    // both, not the rival's name carried on.
+    let mut arise = graph(
+        &[
+            Node {
+                id: 20776,
+                romaji: "Koukaku Kidoutai ARISE Specials",
+                english: "Ghost in the Shell: Arise Specials",
+                format: "SPECIAL",
+                episodes: 4,
+                year: 2013,
+            },
+            Node {
+                id: 18989,
+                romaji: "Koukaku Kidoutai ARISE: ANOTHER MISSION",
+                english: "Ghost in the Shell: Arise - Another Mission",
+                format: "SPECIAL",
+                episodes: 1,
+                year: 2013,
+            },
+        ],
+        &[],
+    );
+    arise.nodes[0].synonyms = vec!["Logicoma Beat".to_string()];
+    let both =
+        "[Group] Ghost in the Shell Arise Specials (Logicoma Beat & Another Mission) (BD 1080p)";
+    assert!(!verdict(&arise, 20776, both).is_veto());
+
+    // An alternate title in a note is every entry's: the second season
+    // keeps its release though the note is the first season's name.
+    let aot = graph(
+        &[
+            tv(16498, "Shingeki no Kyojin", "Attack on Titan", 25, 2013),
+            tv(
+                20958,
+                "Shingeki no Kyojin Season 2",
+                "Attack on Titan Season 2",
+                12,
+                2017,
+            ),
+        ],
+        &[(20958, 16498)],
+    );
+    let alternate = "[Group] Shingeki no Kyojin S2 (Attack on Titan) - 05 [1080p]";
+    assert!(!verdict(&aot, 20958, alternate).is_veto());
+}

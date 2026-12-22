@@ -195,6 +195,14 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     // Only numbers fail the target, and not a later season's tag.
     let misnumbered =
         t.fits.misnumbered_only() && !(later_season && t.fits.season == Some(structure::Fit::No));
+    // Rivals the notes tell the target apart from: a note finishes the
+    // target's name with words the rival has no name for, so the rival's
+    // shorter name being said in full proves nothing.
+    let noted: HashSet<i64> = rivals
+        .iter()
+        .filter(|r| view.note_completes(target, r.entry).is_some())
+        .map(|r| r.entry.id)
+        .collect();
     let veto = rivals
         .iter()
         .filter_map(|r| {
@@ -203,6 +211,9 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             let past = view.names_past(target, r.entry);
             veto(&t, r, past && misnumbered, past).map(|(tier, reason)| (tier, r, reason))
         })
+        .filter(|(tier, r, _)| {
+            !(noted.contains(&r.entry.id) && matches!(tier, Tier::NamesFully | Tier::Marker))
+        })
         .min_by_key(|(tier, r, _)| (*tier, closeness(r)));
     if let Some((tier, r, reason)) = veto {
         return Verdict::Rival(Rival {
@@ -210,6 +221,31 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             title: r.entry.title.clone(),
             tier,
             reason,
+        });
+    }
+
+    // A note that finishes a rival's name the title's name starts, with
+    // words the target has no name for, names the rival: `Stardust
+    // Crusaders (Battle in Egypt) Episode 01` is the second cour's. Not
+    // the tie-break below, which the notes decide for the target only:
+    // here the words that tell the two entries apart are in the note and
+    // nowhere else, so without it the rival is never in the running.
+    if let Some((r, words)) = rivals
+        .iter()
+        .chain(unfit.iter().filter(|r| r.fits.misnumbered_only()))
+        .filter(|r| r.said.is_superset(&t.said) && !noted.contains(&r.entry.id))
+        .filter_map(|r| Some((r, view.note_completes(r.entry, target)?)))
+        .min_by_key(|(r, _)| closeness(r))
+    {
+        return Verdict::Rival(Rival {
+            entry: r.entry.id,
+            title: r.entry.title.clone(),
+            tier: Tier::NamesFully,
+            reason: format!(
+                "a note finishes {}'s name with {}",
+                r.entry.title,
+                words.join(" ")
+            ),
         });
     }
 
@@ -308,7 +344,10 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         return Verdict::Neither;
     }
 
-    let ties: Vec<&Evidence> = rivals.iter().filter(|r| ties_with(&t, r)).collect();
+    let ties: Vec<&Evidence> = rivals
+        .iter()
+        .filter(|r| ties_with(&t, r) && !noted.contains(&r.entry.id))
+        .collect();
     if ties.is_empty() {
         return Verdict::Target;
     }
@@ -454,6 +493,11 @@ struct TitleView {
     notes: Vec<NameForm>,
     notes_latin: HashSet<String>,
     notes_text: String,
+    /// The notes that share no word with the main names: a note that
+    /// carries the name on (`Stardust Crusaders (Battle in Egypt)`), not
+    /// one that writes a whole name again (`| Higurashi Gou`), which only
+    /// breaks ties.
+    continued: Vec<HashSet<String>>,
     claims: Claims,
     /// The main names as `names::clean_title` reads them, each with the
     /// words it was joined from.
@@ -479,6 +523,11 @@ impl TitleView {
             numbers.insert(n.to_string());
         }
         let notes: Vec<NameForm> = zones.notes.iter().map(|n| NameForm::of(n)).collect();
+        let continued = notes
+            .iter()
+            .filter(|f| !f.latin.is_empty() && f.latin.iter().all(|t| !latin.contains(t)))
+            .map(|f| f.latin.iter().cloned().collect())
+            .collect();
         Self {
             latin,
             cjk_text: names::fold(&zones.names.join(" ")),
@@ -486,6 +535,7 @@ impl TitleView {
             notes_latin: notes.iter().flat_map(|f| f.latin.iter().cloned()).collect(),
             notes_text: names::fold(&zones.notes.join(" ")),
             notes,
+            continued,
             claims: Claims::of(parsed, mains.iter().find_map(|f| f.part)),
             exact: zones
                 .names
@@ -568,6 +618,54 @@ impl TitleView {
                         && rest.iter().any(|w| !names::says_no_entry(w))
                 })
         })
+    }
+
+    /// The words by which a note carrying the name on finishes one of
+    /// `entry`'s canonical names: the title's name says part of it, one
+    /// note the rest, and no name of `other` holds a word of that note.
+    /// A note naming an entry whole (`(Keroro Gunsou)` beside `KERORO`)
+    /// finishes nothing: that is an alternate title, and notes naming an
+    /// entry only break a tie for the target. Nor does a note listing
+    /// both (`Arise Specials (Logicoma Beat & Another Mission)`, where
+    /// `Logicoma Beat` is the target's). Only name fields both entries
+    /// have are read, and a name's own season, part or format marker has
+    /// to be stated, as for any name said in full.
+    fn note_completes(&self, entry: &EntryCard, other: &EntryCard) -> Option<Vec<String>> {
+        if self.continued.is_empty() {
+            return None;
+        }
+        let others: HashSet<&str> = NameFields::ALL
+            .iter()
+            .flat_map(|f| other.names.get(*f))
+            .flat_map(|form| form.latin.iter().map(String::as_str))
+            .collect();
+        let notes: Vec<&HashSet<String>> = self
+            .continued
+            .iter()
+            .filter(|note| note.iter().all(|t| !others.contains(t.as_str())))
+            .collect();
+        if notes.is_empty() {
+            return None;
+        }
+        NameFields::CANONICAL
+            .into_iter()
+            .filter(|f| other.names.has(*f))
+            .flat_map(|f| entry.names.get(f))
+            .filter(|form| {
+                form.cjk.iter().all(|c| self.says_cjk(c))
+                    && form.sequel_marker().is_none_or(|m| self.claims.states(m))
+                    && (!form.format_word || self.claims.special || self.claims.movie)
+            })
+            .find_map(|form| {
+                let (said, rest): (Vec<&String>, Vec<&String>) =
+                    form.latin.iter().partition(|t| self.says_latin(t));
+                let finished = !said.is_empty()
+                    && !rest.is_empty()
+                    && notes
+                        .iter()
+                        .any(|note| rest.iter().all(|t| note.contains(*t)));
+                finished.then(|| rest.into_iter().cloned().collect())
+            })
     }
 
     fn says_latin(&self, token: &str) -> bool {

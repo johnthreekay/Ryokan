@@ -734,6 +734,31 @@ pub(super) fn is_crc(text: &str) -> bool {
     text.len() == 8 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether a note beside the name (`(Zoku-hen)`, `[続編]`) says "sequel"
+/// and nothing else. Not `Zoku` alone: that is a release group, and part
+/// of the official names that use it (`Zoku Natsume Yuujinchou`).
+pub(super) fn is_sequel_note(note: &str) -> bool {
+    let word: String = note
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(word.as_str(), "zokuhen" | "続編")
+}
+
+/// Whether a series' name says "sequel" with the same words, in a note or
+/// not (`Kingdom (Zoku-hen)`).
+pub(super) fn name_says_sequel(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    lower.contains("続編")
+        || words.contains(&"zokuhen")
+        || words.windows(2).any(|pair| pair == ["zoku", "hen"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -91,6 +91,20 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "JUJUTSU KAISEN S03E08 Tokyo Colony No 1-Part 2 1080p CR WEB-DL AAC2.0 H 264-VARYG (Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen, Multi-Subs)",
         Rival(Structure, 172463),
     ),
+    // The second cour named in a note after the first cour's whole name:
+    // the note's words are the only ones that tell the two apart. (Nyaa.)
+    (
+        "jojo",
+        20474,
+        "[AnimeSkulls] Jojo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) Episode 01 [1080p] [Dual.Audio] [x265] [RD]",
+        Rival(NamesFully, 20799),
+    ),
+    (
+        "jojo",
+        20799,
+        "[AnimeSkulls] Jojo's Bizarre Adventure Stardust Crusaders (Battle In Egypt) Episode 01 [1080p] [Dual.Audio] [x265] [RD]",
+        Target,
+    ),
     // Sibling-overlap cases. (Constructed.)
     (
         "jujutsu-kaisen",

@@ -12,7 +12,7 @@
 
 use super::lexer::{Kind, lex};
 use super::normalize::normalize;
-use super::vocab::{Class, classify};
+use super::vocab::{Class, classify, name_says_sequel};
 
 /// One word of the title text the anchors are matched against.
 #[derive(Debug, Clone)]
@@ -31,6 +31,9 @@ pub struct SeriesAnchors {
     /// The series is not a TV entry (OVA, ONA, special, movie): a special
     /// marker is part of its name, so `OVA 01` is its episode 1.
     specials_are_episodes: bool,
+    /// One of the names says "sequel" and not which
+    /// (`vocab::name_says_sequel`).
+    says_sequel: bool,
 }
 
 impl SeriesAnchors {
@@ -58,6 +61,7 @@ impl SeriesAnchors {
         Self {
             seqs,
             specials_are_episodes: false,
+            says_sequel: aliases.iter().any(|a| name_says_sequel(a.as_ref())),
         }
     }
 
@@ -74,6 +78,10 @@ impl SeriesAnchors {
 
     pub fn is_empty(&self) -> bool {
         self.seqs.is_empty()
+    }
+
+    pub(super) fn say_sequel(&self) -> bool {
+        self.says_sequel
     }
 
     /// Whether an alias found in `words` ends in a special marker word

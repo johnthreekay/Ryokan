@@ -1747,3 +1747,84 @@ fn a_title_in_two_languages_is_named_by_the_side_that_names_the_series() {
     let title = "[Group] 葬送的芙莉蓮 第二季 / Sousou no Frieren 2nd Season - 05 [1080p]";
     assert_eq!(sweep_takes(title, &metas), None, "{title}");
 }
+
+/// AniList names After-school Hanako-kun's second season by its number
+/// alone, and one group names it only by a note, "sequel".
+#[test]
+fn a_release_noted_as_a_sequel_is_not_the_first_seasons() {
+    let graph = small_graph(
+        &[
+            (
+                159074,
+                "Houkago Shounen Hanako-kun",
+                "After-school Hanako-kun",
+                "TV_SHORT",
+                4,
+                2023,
+            ),
+            (
+                170893,
+                "Houkago Shounen Hanako-kun 2",
+                "After-school Hanako-kun Season 2",
+                "TV_SHORT",
+                4,
+                2024,
+            ),
+        ],
+        &[(159074, 170893, "SEQUEL"), (170893, 159074, "PREQUEL")],
+    );
+    let first = fixture_metas(&graph, &[(1, 159074)]);
+    let bare = vec![SeriesMeta::from_series(&first[0].series)];
+    let mut both = fixture_metas(&graph, &[(1, 159074), (2, 170893)]);
+    both[1].series.cumulative_prior_episodes = 4;
+    for metas in [&first, &bare, &both] {
+        for title in [
+            "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 04 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+        ] {
+            assert_eq!(sweep_takes(title, metas), None, "{title}");
+        }
+        assert_eq!(
+            sweep_takes(
+                "[SubsPlease] Houkago Shounen Hanako-kun - 02 (1080p) [2CA9D193].mkv",
+                metas
+            ),
+            Some((1, vec![2]))
+        );
+    }
+}
+
+/// AniList titles an announced sequel with the word itself, so the note is
+/// that entry's name.
+#[test]
+fn a_sequel_named_by_the_word_takes_its_own_releases() {
+    let graph = small_graph(
+        &[
+            (
+                166617,
+                "Fate/strange Fake",
+                "Fate/strange Fake",
+                "TV",
+                13,
+                2026,
+            ),
+            (209984, "Fate/strange Fake (Zoku-hen)", "", "TV", 12, 2027),
+        ],
+        &[(166617, 209984, "SEQUEL"), (209984, 166617, "PREQUEL")],
+    );
+    let noted = "[Group] Fate/strange Fake (Zoku-hen) - 01 [1080p]";
+    let first = "[Group] Fate/strange Fake - 01 [1080p]";
+    let both = fixture_metas(&graph, &[(1, 166617), (2, 209984)]);
+    assert_eq!(sweep_takes(noted, &both), Some((2, vec![1])));
+    assert_eq!(sweep_takes(first, &both), Some((1, vec![1])));
+    let alone = fixture_metas(&graph, &[(2, 209984)]);
+    assert_eq!(sweep_takes(noted, &alone), Some((2, vec![1])));
+    // Its name without the note is the first season's.
+    assert!(
+        identified_series_match(&item(first), &alone)
+            .found()
+            .is_none()
+    );
+    let only_first = fixture_metas(&graph, &[(1, 166617)]);
+    assert_eq!(sweep_takes(noted, &only_first), None);
+}

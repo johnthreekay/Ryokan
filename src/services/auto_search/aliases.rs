@@ -1252,7 +1252,7 @@ pub fn classify_match_detailed(
         // An explicit other season is refused. A split part also answers to
         // the TVDB season its offset counts in (`S06E07` for Steel Ball Run
         // 2nd - 3rd STAGE).
-        if !numbering.season_allowed(parsed_title, expected_season) {
+        if !numbering.season_allowed(parsed_title, expected_season, &gate.anchors) {
             return MatchOutcome::NoMatch;
         }
 
@@ -1284,6 +1284,11 @@ pub fn classify_match_detailed(
         // from them.)
         let parsed_title = release.insert(release_title::parse(title));
         if parsed_title.extra || parsed_title.half_episode {
+            return MatchOutcome::NoMatch;
+        }
+        // Season numbers are left to `identify` here. It compares names, and
+        // a note that only says "sequel" is in none.
+        if parsed_title.is_sequel_to(expected_season, &gate.anchors) {
             return MatchOutcome::NoMatch;
         }
     }
@@ -2716,6 +2721,54 @@ mod tests {
             false,
             0
         ));
+    }
+
+    #[test]
+    fn a_release_noted_as_a_sequel_is_not_the_first_seasons() {
+        // AniList names the second season by its number alone, so only the
+        // word itself says the release is not the first's.
+        let aliases = vec![
+            "Houkago Shounen Hanako-kun".to_string(),
+            "After-school Hanako-kun".to_string(),
+        ];
+        let gate = GatePrecompute::build(&aliases).with_series_format("TV_SHORT");
+        let takes = |title: &str, target: &SearchTarget| {
+            matches_target(title, &aliases, &gate, target, 0, true, 0)
+        };
+        let second = SearchTarget::Episode(2);
+        for title in [
+            "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][HEVC][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            "[Erai-raws] Houkago Shounen Hanako-kun (Zoku-hen) - 02 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][ARA][FRE][GER][ITA][RUS]",
+            "[Group] Houkago Shounen Hanako-kun (Zoku-hen) - 01 ~ 04 [1080p][Batch]",
+        ] {
+            assert!(!takes(title, &second), "{title}");
+            // A batch search asks for no episode.
+            assert!(!takes(title, &SearchTarget::Single), "{title}");
+        }
+        assert!(takes(
+            "[SubsPlease] Houkago Shounen Hanako-kun - 02 (1080p) [2CA9D193].mkv",
+            &second
+        ));
+        assert!(takes(
+            "[Group] Houkago Shounen Hanako-kun - 01 ~ 04 [1080p][Batch]",
+            &SearchTarget::Single
+        ));
+
+        // AniList names an announced sequel by the word itself.
+        let aliases = vec!["Kingdom (Zoku-hen)".to_string()];
+        let gate = GatePrecompute::build(&aliases);
+        for (title, target) in [
+            ("[Group] Kingdom (Zoku-hen) - 02 [1080p]", &second),
+            (
+                "[Group] Kingdom (Zoku-hen) - 01 ~ 12 [1080p][Batch]",
+                &SearchTarget::Single,
+            ),
+        ] {
+            assert!(
+                matches_target(title, &aliases, &gate, target, 0, true, 0),
+                "{title}"
+            );
+        }
     }
 
     #[test]

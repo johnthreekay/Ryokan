@@ -375,9 +375,8 @@ pub(crate) struct GrabSeries {
     episode_count: Option<i32>,
 }
 
-/// A library series' names and format as `release_title` reads them, for
-/// reading its releases and its files.
-pub(crate) fn series_anchors(row: &Series) -> SeriesAnchors {
+/// A library series' own names: its titles and its alternate titles.
+pub(crate) fn series_names(row: &Series) -> Vec<String> {
     let mut names = vec![
         row.title.clone(),
         row.title_romaji.clone(),
@@ -386,7 +385,14 @@ pub(crate) fn series_anchors(row: &Series) -> SeriesAnchors {
     ];
     names.extend(row.alternate_title_list());
     names.retain(|n| !n.trim().is_empty());
-    SeriesAnchors::new(&names).with_specials_as_episodes(!media::is_tv_format(&row.format))
+    names
+}
+
+/// A library series' names and format as `release_title` reads them, for
+/// reading its releases and its files.
+pub(crate) fn series_anchors(row: &Series) -> SeriesAnchors {
+    SeriesAnchors::new(&series_names(row))
+        .with_specials_as_episodes(!media::is_tv_format(&row.format))
 }
 
 impl GrabSeries {
