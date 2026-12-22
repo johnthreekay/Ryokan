@@ -113,6 +113,7 @@ fn history_matching() {
             resolution: fields.resolution,
             is_batch: fields.is_batch,
             categories: Vec::new(),
+            posted: None,
             source: RssSource::Nyaa,
         };
         if let Some(found) = best_series_match(&pseudo, &metas) {

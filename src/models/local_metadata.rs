@@ -922,6 +922,35 @@ pub fn aired_through_from(
     aired_state(status, total, counted.max(before_next))
 }
 
+/// The day each episode of a library series airs: its slot in the
+/// schedule, else the provider's date. An episode with neither is left out.
+pub async fn episode_air_dates(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<crate::services::numbering::AirDates, sqlx::Error> {
+    use crate::services::datetime;
+    let dated: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT episode_number, aired FROM series_episode_metadata
+         WHERE series_id = ? AND episode_number >= 1",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await?;
+    let slots: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT episode, airing_at FROM episode_airings WHERE series_id = ?")
+            .bind(series_id)
+            .fetch_all(db)
+            .await?;
+    let dated = dated
+        .into_iter()
+        .filter_map(|(ep, day)| Some((ep, datetime::parse_date(day.get(..10)?)?)));
+    let slots = slots
+        .into_iter()
+        .filter_map(|(ep, at)| Some((ep, datetime::from_unix(at)?.date())));
+    // The slots last: they win over the dates.
+    Ok(dated.chain(slots).collect())
+}
+
 /// The schedule's aired count for one series, `None` with no schedule rows.
 pub async fn scheduled_aired_bound(
     db: &SqlitePool,
@@ -1657,5 +1686,45 @@ mod tests {
         ] {
             assert!(!not_started(status), "{status:?}");
         }
+    }
+    #[tokio::test]
+    async fn an_episodes_slot_wins_over_the_providers_date() {
+        use crate::services::datetime::parse_date;
+        let db = test_pool().await;
+        sqlx::query(
+            "INSERT INTO series (id, anilist_id, title, folder_name) VALUES (1, 1, 't', '')",
+        )
+        .execute(&db)
+        .await
+        .expect("series");
+        // 1: dated. 2: dated and in the schedule. 3 and 4: no usable date.
+        // 5: in the schedule only.
+        for (episode, aired) in [(1, "2024-07-03"), (2, "2024-07-10"), (3, "-"), (4, "")] {
+            sqlx::query(
+                "INSERT INTO series_episode_metadata (series_id, episode_number, aired)
+                 VALUES (1, ?, ?)",
+            )
+            .bind(episode)
+            .bind(aired)
+            .execute(&db)
+            .await
+            .expect("dated");
+        }
+        // 2024-07-17 and 2024-08-07, both 14:00 UTC.
+        for (episode, at) in [(2, 1_721_224_800_i64), (5, 1_723_039_200)] {
+            sqlx::query(
+                "INSERT INTO episode_airings (series_id, episode, airing_at) VALUES (1, ?, ?)",
+            )
+            .bind(episode)
+            .bind(at)
+            .execute(&db)
+            .await
+            .expect("slot");
+        }
+        let want = [(1, "2024-07-03"), (2, "2024-07-17"), (5, "2024-08-07")]
+            .into_iter()
+            .map(|(episode, day)| (episode, parse_date(day).expect("a day")))
+            .collect();
+        assert_eq!(episode_air_dates(&db, 1).await.expect("dates"), want);
     }
 }

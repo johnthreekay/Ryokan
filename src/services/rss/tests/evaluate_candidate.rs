@@ -52,6 +52,7 @@ fn item_with(title: &str, is_batch: bool) -> RssItem {
         resolution: "1080".to_string(),
         is_batch,
         categories: Vec::new(),
+        posted: None,
         source: RssSource::Nyaa,
     }
 }

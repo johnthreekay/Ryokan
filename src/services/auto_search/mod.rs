@@ -11,7 +11,7 @@ use crate::services::{
     anilist::AnimeDetail,
     group_filter::{self, GroupFilter},
     identify, media,
-    numbering::{self, Numbering},
+    numbering::{self, AirDates, Numbering},
     nyaa::{self, SearchOptions, SearchResult},
     quality,
     release_title::{self, SeriesAnchors},
@@ -104,6 +104,9 @@ pub struct GateDiagnostics {
     /// `(release title, the later show of the series' name it may be)`
     /// (`identify::later_namesake`).
     pub later_show: Vec<(String, String)>,
+    /// `(release title, the day it was posted)`: releases posted too long
+    /// before the episode aired to be it (`Numbering::posted_too_early`).
+    pub too_early: Vec<(String, String)>,
     /// `(release title, why)`: titles that name no episode, turned away
     /// from a film or one-episode entry because something else can claim
     /// them as well (`rss::WholeEntryRefusal::reason`).
@@ -124,6 +127,7 @@ impl GateDiagnostics {
             && self.looked_like.is_empty()
             && self.shared.is_empty()
             && self.later_show.is_empty()
+            && self.too_early.is_empty()
             && self.unnumbered.is_empty()
             && self.outside_group_filter.is_empty()
     }
@@ -165,6 +169,16 @@ impl GateDiagnostics {
             .any(|(t, _)| t.eq_ignore_ascii_case(title))
         {
             self.later_show.push((title.to_string(), entry.to_string()));
+        }
+    }
+
+    fn note_too_early(&mut self, title: &str, posted: &str) {
+        if !self
+            .too_early
+            .iter()
+            .any(|(t, _)| t.eq_ignore_ascii_case(title))
+        {
+            self.too_early.push((title.to_string(), posted.to_string()));
         }
     }
 
@@ -246,6 +260,20 @@ impl GateDiagnostics {
                 sample
             ));
         }
+        if !self.too_early.is_empty() {
+            let sample = self
+                .too_early
+                .iter()
+                .take(2)
+                .map(|(t, posted)| format!("\"{t}\" (posted {posted})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) were posted long before the episode aired, so their number counts on from an earlier season, for example {}. Interactive search still lists them.",
+                self.too_early.len(),
+                sample
+            ));
+        }
         if !self.unnumbered.is_empty() {
             let sample = self
                 .unnumbered
@@ -304,6 +332,11 @@ impl GateDiagnostics {
                     .map(|(t, entry)| format!("{t} (or {entry})")),
             )
             .chain(
+                self.too_early
+                    .iter()
+                    .map(|(t, posted)| format!("{t} (posted {posted})")),
+            )
+            .chain(
                 self.unnumbered
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
@@ -322,6 +355,7 @@ impl GateDiagnostics {
             + self.looked_like.len()
             + self.shared.len()
             + self.later_show.len()
+            + self.too_early.len()
             + self.unnumbered.len()
             + self.outside_group_filter.len()
     }
@@ -466,6 +500,7 @@ async fn find_all_for_target_with_probes(
         prefer_revisions: series_ctx.prefer_revisions,
         prefer_subs: config.prefer_subs,
         numbering: series_ctx.numbering,
+        own_reading: None,
         categories: &categories,
         indexers: indexer_slice,
         asked: nyaa::Asked::by_person(),
@@ -566,6 +601,7 @@ async fn find_all_for_target_with_probes(
             target: &franchise_pass.target,
             // `target` already carries the absolute number.
             numbering: Numbering::relative(),
+            own_reading: Some(franchise_pass.own_reading),
             ..ctx
         };
         run_queries_interactive(
@@ -1061,6 +1097,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
         episode_count: detail.effective_episode_count(),
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
+        own_reading: None,
+        air_dates: &series_ctx.air_dates,
         indexers,
         memo: None,
         skip_native_script: config.skip_native_script_queries
@@ -1398,6 +1436,8 @@ async fn collect_scored_for_target(
         episode_count: detail.effective_episode_count(),
         reject_specials: require_verbatim && media::is_tv_format(&detail.format),
         numbering: series_ctx.numbering,
+        own_reading: None,
+        air_dates: &series_ctx.air_dates,
         indexers,
         memo: None,
         skip_native_script: config.skip_native_script_queries
@@ -1525,6 +1565,7 @@ async fn collect_scored_for_target(
             gate: &franchise_precompute,
             target: &franchise_pass.target,
             numbering: Numbering::relative(),
+            own_reading: Some(franchise_pass.own_reading),
             ..ctx
         };
         run_queries(
@@ -1626,6 +1667,9 @@ impl AutoQueryCtx<'_> {
     /// report names is noted once; the same release comes back from
     /// every query and category of a sweep.
     fn gate(&self, result: &SearchResult) -> Option<MatchProvenance> {
+        if is_another_of_its_season(&result.title, self.gate.anchors(), self.own_reading) {
+            return None;
+        }
         // A pick that plainly holds other episodes than the target is
         // read by the ordinary gate below, which turns it away.
         if is_seadex_match(&result.info_hash, self.seadex_hashes)
@@ -1777,9 +1821,38 @@ impl AutoQueryCtx<'_> {
                 .note_later_show(&result.title, &later.title);
             return None;
         }
+        // Posted long before the episode it is numbered as had aired: its
+        // group counts on from an earlier season.
+        if self.require_verbatim && self.posted_too_early(result) {
+            tracing::debug!(
+                "auto-search: {:?} (posted {:?}) is out too early for {:?}",
+                result.title,
+                result.upload_date,
+                self.target
+            );
+            self.fuzzy_rejected
+                .lock()
+                .unwrap()
+                .note_too_early(&result.title, result.upload_date_short());
+            return None;
+        }
         let mut provenance = alias_match.into_provenance(self.phase);
         provenance.identity = identity;
         Some(provenance)
+    }
+
+    /// [`Numbering::posted_too_early`] for the episode searched for.
+    fn posted_too_early(&self, result: &SearchResult) -> bool {
+        let SearchTarget::Episode(episode) = self.target else {
+            return false;
+        };
+        let Some(posted) = crate::services::datetime::parse_date(result.upload_date_short()) else {
+            return false;
+        };
+        let release = release_title::parse(&result.title);
+        let numbers = release.for_series(self.gate.anchors()).episodes;
+        self.numbering
+            .posted_too_early(&release, &numbers, *episode, posted, self.air_dates)
     }
 }
 
@@ -1857,6 +1930,11 @@ struct AutoQueryCtx<'a> {
     /// Relative for the franchise pass, whose target already carries the
     /// absolute number.
     numbering: Numbering,
+    /// On the franchise pass, the series' own numbering and the episode
+    /// searched for ([`is_another_of_its_season`]).
+    own_reading: Option<(Numbering, i32)>,
+    /// See [`SeriesSearchCtx::air_dates`].
+    air_dates: &'a AirDates,
     /// Torznab / newznab indexers to fan out to beside Nyaa, snapshot once
     /// per collector. Empty: Nyaa only.
     indexers: &'a [std::sync::Arc<dyn crate::services::indexers::Indexer>],
@@ -1907,6 +1985,8 @@ struct InteractiveQueryCtx<'a> {
     prefer_subs: bool,
     /// See `AutoQueryCtx::numbering`.
     numbering: Numbering,
+    /// See `AutoQueryCtx::own_reading`.
+    own_reading: Option<(Numbering, i32)>,
     /// A person's search (`nyaa::Asked::by_person`), taken when the
     /// context was built.
     asked: nyaa::Asked,
@@ -2433,13 +2513,56 @@ fn seadex_pick_is_another_episode(
     if parsed.is_empty() || parsed.iter().any(|n| *n < 1 || *n > episode_count) {
         return false;
     }
-    let reading = numbering.for_tag(numbering::season_tag(&release));
-    let holds_target = if parsed.len() > 2 && release.is_batch() {
-        pack_episode_match(&parsed, *target_ep, reading)
+    !holds_episode(&release, &parsed, *target_ep, numbering)
+}
+
+/// Whether `release`, holding the numbers `parsed`, has episode `episode`
+/// as `numbering` reads it: a pack by [`pack_episode_match`], anything else
+/// by [`episode_match`].
+fn holds_episode(
+    release: &release_title::ParsedTitle,
+    parsed: &HashSet<i32>,
+    episode: i32,
+    numbering: Numbering,
+) -> bool {
+    let reading = numbering.for_tag(numbering::season_tag(release));
+    if parsed.len() > 2 && release.is_batch() {
+        pack_episode_match(parsed, episode, reading)
     } else {
-        episode_match(&parsed, *target_ep, reading)
+        episode_match(parsed, episode, reading)
+    }
+}
+
+/// Whether a release the franchise pass found is another episode than the
+/// one searched for because it names its season. The pass looks for the
+/// counted-on number (12 for episode 1 after a season of 11), which is
+/// right for the franchise's name alone (`Oshi no Ko - 12`). `Oshi no Ko -
+/// S02E12` counts within the season, so the series' own numbering decides,
+/// as on every other pass. A `Part 2` alone names no season: groups number
+/// the parts of a show through. Two titles that name a season stay counted
+/// on: one with a number the series doesn't have (`S2 (13-25)` for a season
+/// of 13), and one naming the season the offset counts in
+/// ([`Numbering::tag_season`]: `Season 1 - 13` for a second cour).
+fn is_another_of_its_season(
+    title: &str,
+    anchors: &SeriesAnchors,
+    own_reading: Option<(Numbering, i32)>,
+) -> bool {
+    let Some((numbering, episode)) = own_reading else {
+        return false;
     };
-    !holds_target
+    let release = release_title::parse(title);
+    let own_season = release
+        .season_hint()
+        .is_some_and(|season| !numbering.tag_counts_on(season));
+    if release.seasons.hint_only || !own_season {
+        return false;
+    }
+    let parsed = release.for_series(anchors).episodes;
+    let past_its_count = |n: &i32| numbering.own_count.is_some_and(|count| *n > count);
+    !parsed.is_empty()
+        && !parsed.iter().any(past_its_count)
+        && !holds_episode(&release, &parsed, episode, numbering)
 }
 
 /// Fan interactive-search queries out to the indexers, dedup the releases
@@ -2553,6 +2676,9 @@ fn apply_interactive_filter_and_push(
         // A half episode or an extra reads no episode and would sit on
         // every episode's list; the import gives it no slot either.
         if release.half_episode || release.extra {
+            return;
+        }
+        if is_another_of_its_season(&result.title, ctx.gate.anchors(), ctx.own_reading) {
             return;
         }
         let parsed = release.for_series(ctx.gate.anchors()).episodes;
@@ -2726,6 +2852,9 @@ struct SeriesSearchCtx {
     /// How the series' release numbers map onto its own episodes
     /// (`Series::numbering`).
     numbering: Numbering,
+    /// When the episodes air, for a series whose numbers read both ways
+    /// (`Numbering::reads_both_ways`). Empty for any other.
+    air_dates: AirDates,
     /// The offset the franchise pass and the franchise-name aliases run
     /// with: a rule's or a TV walk's absolute offset. 0 for a split
     /// (groups name a split by its own MAL entry, and the franchise head
@@ -2749,6 +2878,9 @@ struct SeriesSearchCtx {
 struct FranchisePass {
     /// The absolute episode.
     target: SearchTarget,
+    /// The series' own numbering and the episode searched for
+    /// ([`is_another_of_its_season`]).
+    own_reading: (Numbering, i32),
     /// The names the gate takes with that number.
     aliases: Vec<String>,
     queries: Vec<String>,
@@ -2780,6 +2912,7 @@ impl SeriesSearchCtx {
         );
         Some(FranchisePass {
             target,
+            own_reading: (self.numbering, *ep),
             aliases: dedupe_strings([self.franchise_aliases.clone(), seasons].concat()),
             queries,
         })
@@ -2820,6 +2953,7 @@ async fn resolve_search_overrides(
             .prefers_revisions(),
             // Not in the library: no offset, so relative numbering.
             numbering: Numbering::relative(),
+            air_dates: AirDates::default(),
             franchise_offset: 0,
             franchise_aliases: Vec::new(),
             alternate_titles: Vec::new(),
@@ -2879,7 +3013,8 @@ fn nyaa_search_categories(config: &Config, format: &str) -> Vec<String> {
     quality::nyaa_categories_for_format(format, config.allow_non_english)
 }
 
-/// `resolve_search_overrides_from_row` plus the franchise aliases.
+/// `resolve_search_overrides_from_row` plus the franchise aliases and the
+/// air dates.
 async fn resolve_search_overrides_from_row_async(
     db: &SqlitePool,
     series: &crate::models::series::Series,
@@ -2887,6 +3022,11 @@ async fn resolve_search_overrides_from_row_async(
 ) -> SeriesSearchCtx {
     let mut ctx = resolve_search_overrides_from_row(series, config);
     ctx.franchise_aliases = franchise_aliases_for_row(db, series).await;
+    if ctx.numbering.reads_both_ways() {
+        ctx.air_dates = crate::models::local_metadata::episode_air_dates(db, series.id)
+            .await
+            .unwrap_or_default();
+    }
     ctx
 }
 
@@ -2936,6 +3076,8 @@ fn resolve_search_overrides_from_row(
         prefer_revisions: crate::services::source::ProperPolicy::from_str(&config.proper_policy)
             .prefers_revisions(),
         numbering: series.numbering(),
+        // Filled by `resolve_search_overrides_from_row_async`.
+        air_dates: AirDates::default(),
         franchise_offset: franchise_offset(series),
         // Filled by `resolve_search_overrides_from_row_async`.
         franchise_aliases: Vec::new(),
@@ -3277,6 +3419,7 @@ mod tests {
             prefer_revisions: true,
             prefer_subs: true,
             numbering: Numbering::relative(),
+            own_reading: None,
             categories: &categories,
             indexers: &[],
             asked: nyaa::Asked::by_person(),
@@ -3358,6 +3501,7 @@ mod tests {
             prefer_revisions: true,
             prefer_subs: true,
             numbering: Numbering::relative(),
+            own_reading: None,
             categories: &categories,
             indexers: &[],
             asked: nyaa::Asked::by_person(),
@@ -4589,6 +4733,7 @@ mod tests {
             prefer_revisions: true,
             prefer_subs: true,
             numbering: Numbering::relative(),
+            own_reading: None,
             categories: &categories,
             indexers: &[],
             indexer_categories: &[],
@@ -4637,6 +4782,43 @@ mod tests {
         let p2 = candidates[2].match_provenance.as_ref().expect("stamped");
         assert_eq!(p2.kind, MatchKind::SeadexCurated);
         assert!(p2.alias.is_empty());
+    }
+
+    // ── is_another_of_its_season ─────────────────────────────────────
+
+    /// The franchise pass's hits for episode 1 of a sequel, by whether
+    /// their number is the season's own.
+    #[test]
+    fn a_title_that_names_the_season_is_read_by_the_series_own_numbering() {
+        let anchors = SeriesAnchors::new(&["Some Show".to_string()]);
+        // 13 episodes after 12.
+        let sequel = Numbering::either(12).with_own_count(Some(13));
+        // The same as a second cour TVDB keeps in season 1.
+        let cour = sequel.with_tag_season(Some(numbering::TagSeason {
+            season: 1,
+            prior: 12,
+        }));
+        for (title, numbering, another) in [
+            ("[Group] Some Show - S02E13 (1080p)", sequel, true),
+            ("[Group] Some Show S2 - 13 (1080p)", sequel, true),
+            // The franchise's name alone, and a part of a show.
+            ("[Group] Some Show - 13 (1080p)", sequel, false),
+            ("[Group] Some Show Part 2 - 13 (1080p)", sequel, false),
+            // The season has no episode 25, so the pack counts on.
+            ("[Group] Some Show S2 (13-25) (BD 1080p)", sequel, false),
+            // Counted within the season the cour is in.
+            ("[Group] Some Show Season 1 - 13 (1080p)", cour, false),
+            ("[Group] Some Show - S01E13 (1080p)", cour, false),
+            ("[Group] Some Show S2 - 13 (1080p)", cour, true),
+        ] {
+            assert_eq!(
+                is_another_of_its_season(title, &anchors, Some((numbering, 1))),
+                another,
+                "{title}"
+            );
+            // Only the franchise pass asks.
+            assert!(!is_another_of_its_season(title, &anchors, None), "{title}");
+        }
     }
 }
 
@@ -5158,6 +5340,8 @@ mod one_episode_entry_tests {
                 episode_count: 1,
                 reject_specials: automatic && media::is_tv_format(&self.format),
                 numbering: Numbering::relative(),
+                own_reading: None,
+                air_dates: &AirDates::default(),
                 indexers: &[],
                 memo: None,
                 skip_native_script: false,
@@ -5192,6 +5376,7 @@ mod one_episode_entry_tests {
                 prefer_revisions: true,
                 prefer_subs: true,
                 numbering: Numbering::relative(),
+                own_reading: None,
                 asked: nyaa::Asked::by_person(),
             };
             let mut candidates = Vec::new();

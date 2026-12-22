@@ -596,6 +596,10 @@ impl Release {
             resolution,
             is_batch,
             categories: self.categories.clone(),
+            posted: Some(self.publish_date)
+                .filter(|at| *at > 0)
+                .and_then(crate::services::datetime::from_unix)
+                .map(|at| at.date()),
             source: crate::services::rss::RssSource::Indexer {
                 id: self.indexer_id,
                 name: indexer_name.to_string(),

@@ -129,6 +129,14 @@ pub fn rfc2822_minute(text: &str) -> Option<String> {
     at.to_utc().format(MINUTE).ok()
 }
 
+/// The UTC day of an RFC 2822 date, a feed item's `pubDate`. `None` when
+/// the text does not parse, and for the first day of 1970: a feed with no
+/// date for an item can write zero seconds.
+pub fn rfc2822_day(text: &str) -> Option<Date> {
+    let at = time::OffsetDateTime::parse(text.trim(), &Rfc2822).ok()?;
+    Some(at.to_utc().date()).filter(|day| *day > UtcDateTime::UNIX_EPOCH.date())
+}
+
 /// Stored seconds as `2026-08-05 09:03 UTC`.
 pub fn minute_label(secs: i64) -> Option<String> {
     from_unix(secs)?.format(MINUTE_UTC).ok()
@@ -298,6 +306,21 @@ mod tests {
         );
         for bad in ["", "2026-08-05 09:03", "Wed, 32 Aug 2026 09:03:07 -0000"] {
             assert_eq!(rfc2822_minute(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_rss_pub_date_reads_as_its_utc_day() {
+        let day = Some(date!(2026 - 08 - 05));
+        assert_eq!(rfc2822_day("Wed, 05 Aug 2026 09:03:07 -0000"), day);
+        assert_eq!(rfc2822_day(" Tue, 04 Aug 2026 23:33:07 -0930 "), day);
+        for none in [
+            "",
+            "2026-08-05 09:03",
+            "Wed, 32 Aug 2026 09:03:07 -0000",
+            "Thu, 01 Jan 1970 00:00:00 +0000",
+        ] {
+            assert_eq!(rfc2822_day(none), None, "{none:?}");
         }
     }
 

@@ -155,6 +155,8 @@ pub struct RssItem {
     /// The torznab / newznab categories it is filed under; empty when the
     /// feed gives none (Nyaa, a plain RSS feed).
     pub categories: Vec<i32>,
+    /// The day it was posted, when the feed says.
+    pub posted: Option<time::Date>,
     pub source: RssSource,
 }
 
@@ -2368,6 +2370,40 @@ impl<'a> Gates<'a> {
             .is_some_and(|m| found.parsed.title.is_special_for(&m.anchors))
     }
 
+    /// The episode `found` was read as, when `item` was posted weeks before
+    /// it aired and the number can be an earlier one counted on
+    /// (`Numbering::posted_too_early`). The item's own day decides: a feed
+    /// made from a search lists a show's releases for months, and a refused
+    /// item is judged again on every sync, so by today's date it would pass
+    /// once the episode is near. With no day given (a push) it counts as
+    /// posted today.
+    async fn numbered_ahead_of_air(&self, item: &RssItem, found: &MatchResult) -> Option<i32> {
+        let numbering = found.series.numbering();
+        if !numbering.reads_both_ways() {
+            return None;
+        }
+        let episode = *found.resolved_eps.iter().min()?;
+        let meta = self
+            .all_meta
+            .iter()
+            .find(|m| m.series.id == found.series.id)?;
+        let title = &found.parsed.title;
+        let numbers = title.for_series(&meta.anchors).episodes;
+        let aired =
+            crate::models::local_metadata::episode_air_dates(&self.state.db, found.series.id)
+                .await
+                .ok()?;
+        numbering
+            .posted_too_early(
+                title,
+                &numbers,
+                episode,
+                item.posted.unwrap_or_else(crate::services::datetime::today),
+                &aired,
+            )
+            .then_some(episode)
+    }
+
     /// Every check between "the title names this series exactly" and
     /// scoring. `Err` is the reason the release is not taken, as the
     /// decision log words it.
@@ -2403,6 +2439,11 @@ impl<'a> Gates<'a> {
             return Err(format!(
                 "Could be {}, a later show of the same name",
                 later.title
+            ));
+        }
+        if let Some(episode) = self.numbered_ahead_of_air(item, found).await {
+            return Err(format!(
+                "Posted long before episode {episode} airs, so the number counts on from an earlier season"
             ));
         }
         if let Err(refusal) =
@@ -2763,6 +2804,7 @@ pub async fn match_library_title(
         resolution: fields.resolution,
         is_batch,
         categories: Vec::new(),
+        posted: None,
         source: RssSource::Nyaa,
     };
     let found = identified_series_match(&pseudo, &all_meta).found()?;
@@ -2988,6 +3030,7 @@ fn title_item(title: &str) -> RssItem {
         resolution: fields.resolution,
         is_batch: fields.is_batch,
         categories: Vec::new(),
+        posted: None,
         source: RssSource::Nyaa,
     }
 }

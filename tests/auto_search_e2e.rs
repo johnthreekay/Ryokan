@@ -8323,3 +8323,251 @@ async fn an_absolute_number_after_another_entrys_subtitle_is_not_the_sequels() {
     assert!(report.grabbed.is_empty(), "{report:?}");
     unset_nyaa_base();
 }
+
+/// Oshi no Ko's second season (AniList 166531) as the library holds it: 13
+/// episodes after the first season's 11, the first of them out on
+/// 2024-07-03 and the twelfth on 2024-09-25.
+async fn seed_oshi_no_ko_2(db: &sqlx::SqlitePool, dated: bool) -> (i64, AnimeDetail) {
+    use ryokan::models::local_metadata::{CachedEpisodeMetadata, replace_episode_metadata};
+    let series_id = seed_franchise_chain(
+        db,
+        166531,
+        "[Oshi no Ko] 2nd Season",
+        150672,
+        "[Oshi no Ko]",
+        11,
+    )
+    .await;
+    sqlx::query("UPDATE series SET episodes = 13, title_english = ? WHERE id = ?")
+        .bind("Oshi no Ko Season 2")
+        .bind(series_id)
+        .execute(db)
+        .await
+        .unwrap();
+    // The first season has 11 episodes, so no 12 is one of its own.
+    sqlx::query("UPDATE provider_relations_cache SET episodes = 11 WHERE related_provider_id = ?")
+        .bind(150672_i64)
+        .execute(db)
+        .await
+        .unwrap();
+    if dated {
+        let rows: Vec<CachedEpisodeMetadata> = [(1, "2024-07-03"), (12, "2024-09-25")]
+            .map(|(episode_number, aired)| CachedEpisodeMetadata {
+                episode_number,
+                title: String::new(),
+                title_romaji: String::new(),
+                title_english: String::new(),
+                title_native: String::new(),
+                aired: aired.to_string(),
+                source: "jikan".to_string(),
+            })
+            .into();
+        replace_episode_metadata(db, series_id, &rows)
+            .await
+            .unwrap();
+    }
+    let mut detail = detail_for(166531, "[Oshi no Ko] 2nd Season");
+    detail.title_english = "Oshi no Ko Season 2".into();
+    detail.title_native = String::new();
+    detail.episodes = Some(13);
+    (series_id, detail)
+}
+
+/// The automatic search's pick for one episode of `detail`, and what its
+/// gate turned away. `packs`: a pack that holds the episode counts, as in
+/// the upgrade search.
+async fn best_episode(
+    state: &AppState,
+    detail: &AnimeDetail,
+    episode: i32,
+    packs: bool,
+) -> (
+    Option<String>,
+    ryokan::services::auto_search::GateDiagnostics,
+) {
+    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+        &state.db,
+        detail,
+        &Config {
+            finished_series_quality: "prefer_bd".into(),
+            ..default_config()
+        },
+        &SearchTarget::Episode(episode),
+        packs,
+        packs,
+        &[],
+        &state.indexers,
+        None,
+        Asked::Automatically,
+    )
+    .await;
+    (best.map(|r| r.title), diag)
+}
+
+/// Most groups number Oshi no Ko's second season from 1. New-raws writes
+/// `S2` too and counts on from the first season's 11, so its `S2 - 12` is
+/// episode 1, out the day that aired. The search for episode 12 took it
+/// over the real one and filed it as episode 12.
+#[tokio::test]
+async fn a_number_counted_on_from_season_1_is_not_the_sequels_own_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    const COUNTED_ON: &str = "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv";
+    const EPISODE_12: &str = "[Erai-raws] Oshi no Ko 2nd Season - 12 (REPACK) [1080p AMZN WEBRip HEVC EAC3][MultiSub][C5919323]";
+    let counted_on = nyaa_row_posted(
+        &"12".repeat(20),
+        1840769,
+        COUNTED_ON,
+        "1.4 GiB",
+        900,
+        "03 Jul 2024",
+    );
+    let episode_12 = nyaa_row_posted(
+        &"34".repeat(20),
+        1840769,
+        EPISODE_12,
+        "1.4 GiB",
+        5,
+        "25 Sep 2024",
+    );
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&format!(
+            "{counted_on}{episode_12}"
+        ))))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let db = in_memory_pool().await;
+    let (_, detail) = seed_oshi_no_ko_2(&db, true).await;
+    let state = build_test_app_state(db, None);
+    let (best, diag) = best_episode(&state, &detail, 12, false).await;
+    assert_eq!(best.as_deref(), Some(EPISODE_12));
+    assert_eq!(
+        diag.too_early,
+        [(COUNTED_ON.to_string(), "2024-07-03".to_string())]
+    );
+    let said = diag.describe("release").expect("the report names it");
+    assert!(
+        said.contains("posted long before the episode aired"),
+        "{said}"
+    );
+
+    // A person's list still holds both.
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Episode(12),
+        true,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(listed.len(), 2, "{listed:?}");
+
+    // With no air dates nothing tells the two apart, and both stand.
+    let db = in_memory_pool().await;
+    let (_, detail) = seed_oshi_no_ko_2(&db, false).await;
+    let undated = build_test_app_state(db, None);
+    let (best, diag) = best_episode(&undated, &detail, 12, false).await;
+    assert_eq!(best.as_deref(), Some(COUNTED_ON));
+    assert!(diag.too_early.is_empty(), "{diag:?}");
+
+    unset_nyaa_base();
+}
+
+/// The franchise pass looks for episode 1 under its counted-on number, 12.
+/// `Oshi no Ko - S02E12` names the season the 12 counts in, so it is the
+/// season's episode 12, whichever group the series is limited to. The
+/// franchise's name alone, `Oshi no Ko - 12`, still is episode 1.
+#[tokio::test]
+async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
+    let _gate = ENV_LOCK.lock().await;
+    const EPISODE_12: &str =
+        "[Judas] Oshi no Ko - S02E12 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)";
+    const EPISODE_1: &str = "[Group] Oshi no Ko - 12 (1080p) [ABCD1234].mkv";
+    const COUNTED_ON_PACK: &str = "[Group] Oshi no Ko S2 (12-24) (BD 1080p)";
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&nyaa_row_posted(
+            &"56".repeat(20),
+            1840769,
+            EPISODE_12,
+            "1.4 GiB",
+            300,
+            "27 Sep 2024",
+        ))))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let db = in_memory_pool().await;
+    let (series_id, detail) = seed_oshi_no_ko_2(&db, true).await;
+    sqlx::query("UPDATE series SET only_groups = 'Judas' WHERE id = ?")
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let (best, _) = best_episode(&state, &detail, 1, false).await;
+    assert_eq!(best, None, "S02E12 is not episode 1");
+    let (best, _) = best_episode(&state, &detail, 12, false).await;
+    assert_eq!(best.as_deref(), Some(EPISODE_12));
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Episode(1),
+        true,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    assert!(listed.is_empty(), "nor on episode 1's list: {listed:?}");
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&nyaa_row_posted(
+            &"78".repeat(20),
+            1840769,
+            EPISODE_1,
+            "1.4 GiB",
+            300,
+            "03 Jul 2024",
+        ))))
+        .mount(&server)
+        .await;
+    sqlx::query("UPDATE series SET only_groups = '' WHERE id = ?")
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let (best, _) = best_episode(&state, &detail, 1, false).await;
+    assert_eq!(best.as_deref(), Some(EPISODE_1));
+
+    // A pack that names the season and can only be counted on, since the
+    // season has no episode 24, still holds episode 1.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .respond_with(Listing(nyaa_results_page(&nyaa_row_posted(
+            &"9a".repeat(20),
+            1840769,
+            COUNTED_ON_PACK,
+            "1.4 GiB",
+            300,
+            "01 Nov 2024",
+        ))))
+        .mount(&server)
+        .await;
+    let (best, _) = best_episode(&state, &detail, 1, true).await;
+    assert_eq!(best.as_deref(), Some(COUNTED_ON_PACK));
+
+    unset_nyaa_base();
+}

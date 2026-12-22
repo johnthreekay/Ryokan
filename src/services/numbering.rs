@@ -16,7 +16,14 @@
 //! together can say: `services::own_season` reads those, from the same
 //! offset.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+use time::Date;
+
+/// How long before an episode airs a release of it can be out: an early
+/// stream, or an air date some days off. Longer than that, the release is
+/// another episode ([`Numbering::posted_too_early`]).
+const EARLY_RELEASE_DAYS: i64 = 14;
 
 /// Where `series.cumulative_prior_episodes` came from, as
 /// `series.cumulative_offset_source` stores it.
@@ -107,6 +114,25 @@ pub enum Reading {
 pub struct TagSeason {
     pub season: i32,
     pub prior: i32,
+}
+
+/// The day each episode of a series airs, as far as it is known
+/// (`local_metadata::episode_air_dates`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AirDates(BTreeMap<i32, Date>);
+
+impl FromIterator<(i32, Date)> for AirDates {
+    fn from_iter<T: IntoIterator<Item = (i32, Date)>>(dates: T) -> Self {
+        AirDates(dates.into_iter().collect())
+    }
+}
+
+impl AirDates {
+    /// The day before which `episode` has not aired: its own date, or with
+    /// none known the last known one of the episodes before it.
+    fn no_earlier_than(&self, episode: i32) -> Option<Date> {
+        self.0.range(..=episode).next_back().map(|(_, day)| *day)
+    }
 }
 
 /// A series' offset and reading, resolved once from its row.
@@ -320,6 +346,52 @@ impl Numbering {
             Reading::Absolute => absolute() && parsed.iter().all(|n| *n > self.offset),
             Reading::Either => relative() || absolute() && !own(),
         }
+    }
+
+    /// True when a number can be one of the series' own episodes and an
+    /// earlier one counted on: the series has, or may have, more episodes
+    /// than came before it.
+    pub fn reads_both_ways(&self) -> bool {
+        self.reading == Reading::Either
+            && self.offset > 0
+            && self.own_count.is_none_or(|count| count > self.offset)
+    }
+
+    /// Whether `release`, which names `episode` among its `numbers`, was
+    /// out on `posted`, too early to hold it as the series' own.
+    ///
+    /// [`Numbering::accepts`] takes a number the series has for the
+    /// series' own, as most groups mean it. A few write the season and
+    /// still count on from the one before: New-raws' `Oshi No Ko S2 - 12`,
+    /// after a first season of 11, is episode 1. Nothing in such a title
+    /// says so, but it is out with episode 1, months before 12 airs.
+    ///
+    /// Only for a release whose numbers all read both ways, and never on a
+    /// missing date. One out before the counted-on episode aired as well
+    /// says nothing: the whole season was out early.
+    pub fn posted_too_early(
+        &self,
+        release: &crate::services::release_title::ParsedTitle,
+        numbers: &HashSet<i32>,
+        episode: i32,
+        posted: Date,
+        aired: &AirDates,
+    ) -> bool {
+        let (Some(&first), Some(&last)) = (numbers.iter().min(), numbers.iter().max()) else {
+            return false;
+        };
+        if !self.for_tag(season_tag(release)).reads_both_ways()
+            || !numbers.contains(&episode)
+            || first <= self.offset
+        {
+            return false;
+        }
+        let too_early_for = |day: Date| (day - posted).whole_days() > EARLY_RELEASE_DAYS;
+        aired.no_earlier_than(last).is_some_and(too_early_for)
+            && !aired
+                .0
+                .get(&(first - self.offset))
+                .is_some_and(|day| too_early_for(*day))
     }
 
     /// [`Numbering::accepts`] for a pack. The import reads a pack's
@@ -664,5 +736,108 @@ mod tests {
         let split = Numbering::resolve(12, OffsetSource::Split, NumberingSetting::Automatic)
             .with_own_count(Some(13));
         assert!(split.accepts(&set(&[13]), 1));
+    }
+
+    /// Shaped like Oshi no Ko's second season: 13 episodes after 11, the
+    /// first on 2024-07-03 and the twelfth on 2024-09-25.
+    fn oshi_no_ko_2() -> (Numbering, AirDates) {
+        let days = [
+            "2024-07-03",
+            "2024-07-10",
+            "2024-07-17",
+            "2024-07-24",
+            "2024-07-31",
+            "2024-08-07",
+            "2024-08-21",
+            "2024-08-28",
+            "2024-09-04",
+            "2024-09-11",
+            "2024-09-18",
+            "2024-09-25",
+            "2024-10-02",
+        ];
+        let aired = (1..).zip(days.map(day)).collect();
+        (
+            Numbering::resolve(11, OffsetSource::Walk, NumberingSetting::Automatic)
+                .with_own_count(Some(13)),
+            aired,
+        )
+    }
+
+    fn day(text: &str) -> Date {
+        crate::services::datetime::parse_date(text).unwrap()
+    }
+
+    fn too_early(
+        numbering: Numbering,
+        aired: &AirDates,
+        title: &str,
+        episode: i32,
+        posted: &str,
+    ) -> bool {
+        let release = crate::services::release_title::parse(title);
+        let numbers = release.release_episodes();
+        numbering.posted_too_early(&release, &numbers, episode, day(posted), aired)
+    }
+
+    #[rstest]
+    // Out the day episode 1 aired: the group counts on.
+    #[case::counted_on(
+        "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv",
+        12,
+        "2024-07-03",
+        true
+    )]
+    #[case::out_with_its_own_episode(
+        "[Erai-raws] Oshi no Ko 2nd Season - 12 [1080p][HEVC]",
+        12,
+        "2024-09-25",
+        false
+    )]
+    // Streamed a week ahead, or dated a day late.
+    #[case::a_week_early("[Group] Oshi no Ko S2 - 12 [1080p]", 12, "2024-09-18", false)]
+    #[case::a_later_disc("[Group] Oshi no Ko S2 - 12 (BD 1080p)", 12, "2025-02-01", false)]
+    // The number has one reading only.
+    #[case::no_earlier_reading("[Group] Oshi no Ko S2 - 11 [1080p]", 11, "2024-07-03", false)]
+    #[case::found_for_the_counted_on_one(
+        "[Group] Oshi no Ko S2 - 14 [1080p]",
+        3,
+        "2024-07-17",
+        false
+    )]
+    // Out before episode 1 aired too: the season was, not the number.
+    #[case::the_season_was_early("[Group] Oshi no Ko S2 - 12 [1080p]", 12, "2024-05-01", false)]
+    fn a_release_out_long_before_its_episode_counts_on(
+        #[case] title: &str,
+        #[case] episode: i32,
+        #[case] posted: &str,
+        #[case] expected: bool,
+    ) {
+        let (numbering, aired) = oshi_no_ko_2();
+        assert_eq!(
+            too_early(numbering, &aired, title, episode, posted),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_missing_date_or_a_chosen_numbering_leaves_the_number_alone() {
+        let title = "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv";
+        let (numbering, aired) = oshi_no_ko_2();
+        let early =
+            |numbering, aired: &AirDates| too_early(numbering, aired, title, 12, "2024-07-03");
+        assert!(early(numbering, &aired));
+        assert!(!early(numbering, &AirDates::default()));
+        for setting in [NumberingSetting::AniList, NumberingSetting::Absolute] {
+            let chosen =
+                Numbering::resolve(11, OffsetSource::Walk, setting).with_own_count(Some(13));
+            assert!(!early(chosen, &aired), "{setting:?}");
+        }
+        // Episode 12 has no date yet and episode 11 is weeks away.
+        let airing: AirDates = (1..).zip(aired.0.values().copied()).take(11).collect();
+        assert!(early(numbering, &airing));
+        // Nothing past the premiere is dated.
+        let premiere: AirDates = [(1, day("2024-07-03"))].into_iter().collect();
+        assert!(!early(numbering, &premiere));
     }
 }

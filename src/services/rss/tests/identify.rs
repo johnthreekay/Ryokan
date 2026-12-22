@@ -53,6 +53,7 @@ fn item(title: &str) -> RssItem {
         resolution: fields.resolution,
         is_batch: fields.is_batch,
         categories: Vec::new(),
+        posted: None,
         source: RssSource::Nyaa,
     }
 }

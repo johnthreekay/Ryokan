@@ -2179,3 +2179,148 @@ async fn an_adult_upload_or_a_manga_volume_is_never_an_episode_of_a_tv_series() 
         .collect();
     assert!(!asked.iter().any(|p| p == "/books/api"), "{asked:?}");
 }
+
+// ── Numbers that count on from an earlier season ─────────────────────
+
+/// An airing sequel of 13 episodes after a first season of 11, one episode
+/// a week, `aired` of them out.
+async fn airing_sequel(rig: &Rig, aired: i64) -> i64 {
+    let id = rig
+        .series(166531, "Oshi no Ko 2nd Season", 13, "RELEASING")
+        .await;
+    sqlx::query("UPDATE series SET cumulative_prior_episodes = 11 WHERE id = ?")
+        .bind(id)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    let now = ryokan::services::datetime::now_unix();
+    for episode in 1..=13_i64 {
+        sqlx::query("INSERT INTO episode_airings (series_id, episode, airing_at) VALUES (?, ?, ?)")
+            .bind(id)
+            .bind(episode)
+            .bind(now + (episode - aired) * 7 * 86_400 - 3_600)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+    }
+    id
+}
+
+#[tokio::test]
+async fn a_counted_on_number_is_not_an_episode_that_airs_months_later() {
+    // The group writes `S2` and counts on from the first season: out with
+    // episode 1, this is episode 1.
+    let counted_on = item(
+        "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv",
+        &hash(0x12),
+    );
+    let rig = Rig::new().await;
+    airing_sequel(&rig, 1).await;
+    rig.serve(&[
+        counted_on.clone(),
+        item(
+            "[Erai-raws] Oshi no Ko 2nd Season - 01 [1080p][HEVC]",
+            &hash(0x01),
+        ),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x01)],
+        "{summary:?}\n{decisions:#?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("counts on from an earlier season")),
+        "{decisions:#?}"
+    );
+
+    // The same title once episode 12 is out is episode 12.
+    let rig = Rig::new().await;
+    airing_sequel(&rig, 12).await;
+    rig.serve(&[counted_on]).await;
+    let summary = rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0x12)],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+/// `item`, a feed's or an indexer's, with the day it was posted.
+fn posted(item: String, days_ago: i64) -> String {
+    let day = (time::OffsetDateTime::now_utc() - time::Duration::days(days_ago))
+        .format(&time::format_description::well_known::Rfc2822)
+        .unwrap();
+    item.replace("</item>", &format!("<pubDate>{day}</pubDate></item>"))
+}
+
+/// A feed made from a search for one show lists its releases for months,
+/// and a refused item is judged again on every sync. The release that came
+/// out with episode 1 is still episode 1 when episode 12 is near, and after
+/// it aired. The season's own releases in the same feed are taken.
+#[tokio::test]
+async fn a_counted_on_number_still_in_the_feed_stays_refused() {
+    const COUNTED_ON: &str = "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv";
+    for aired in [1, 9, 10, 11, 12, 13] {
+        let since_episode_1 = (aired - 1) * 7;
+        let rig = Rig::new().await;
+        airing_sequel(&rig, aired).await;
+        let mut items = vec![
+            posted(item(COUNTED_ON, &hash(0x12)), since_episode_1),
+            posted(
+                item(
+                    "[Erai-raws] Oshi no Ko 2nd Season - 01 [1080p][HEVC]",
+                    &hash(0x01),
+                ),
+                since_episode_1,
+            ),
+        ];
+        let mut want = vec![hash(0x01)];
+        if aired >= 12 {
+            items.push(posted(
+                item(
+                    "[Erai-raws] Oshi no Ko 2nd Season - 12 (REPACK) [1080p AMZN WEBRip HEVC EAC3][MultiSub][C5919323]",
+                    &hash(0xc),
+                ),
+                (aired - 12) * 7,
+            ));
+            want.push(hash(0xc));
+        }
+        rig.serve(&items).await;
+        rig.sync().await;
+        let mut added = rig.client.added();
+        added.sort();
+        assert_eq!(
+            added,
+            want,
+            "{aired} episodes aired\n{:#?}",
+            rig.decisions().await
+        );
+    }
+
+    // An indexer's items carry the day too.
+    let rig = Rig::new().await;
+    airing_sequel(&rig, 11).await;
+    rig.serve(&[]).await;
+    indexer(
+        &rig,
+        "anime",
+        "",
+        &[posted(torznab_item(COUNTED_ON, &hash(0x12), 5070), 70)],
+    )
+    .await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("Posted long before episode 12 airs")),
+        "{decisions:#?}"
+    );
+}

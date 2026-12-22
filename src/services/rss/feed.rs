@@ -247,6 +247,9 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
             is_batch,
             // A feed pasted from Prowlarr or Jackett carries them.
             categories: crate::services::indexers::torznab::parser::extract_all_categories(block),
+            posted: crate::services::datetime::rfc2822_day(&decode_xml(&extract_tag(
+                block, "pubDate",
+            ))),
             source: source.clone(),
         });
     }
@@ -265,6 +268,7 @@ static RE_EXTRACT_TAGS: LazyLock<HashMap<&'static str, Regex>> = LazyLock::new(|
         "nyaa:downloadurl",
         "nyaa:magneturi",
         "nyaa:infohash",
+        "pubDate",
     ] {
         let pattern = format!(r"(?is)<{tag}[^>]*>(.*?)</{tag}>", tag = tag);
         m.insert(
@@ -514,6 +518,7 @@ mod parser_tests {
             resolution: String::new(),
             is_batch: false,
             categories: Vec::new(),
+            posted: None,
             source: RssSource::Nyaa,
         }
     }
