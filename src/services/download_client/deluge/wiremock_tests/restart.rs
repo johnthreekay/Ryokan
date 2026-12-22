@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
+use super::fixture::serve_torrent;
 use crate::services::download_client::DownloadClient;
 use crate::services::download_client::deluge::DelugeClient;
 
@@ -167,23 +168,17 @@ async fn a_daemon_that_is_still_down_is_named_and_tried_again_on_the_next_call()
 
 #[tokio::test]
 async fn a_call_deluge_holds_with_the_daemon_connected_is_not_sent_twice() {
-    // A `.torrent` link Deluge is still fetching: sent again it would be
-    // a second add.
-    let (_server, web, client) = fake_web(false).await;
+    // An add Deluge is still at: sent again it would be a second one.
+    let (server, web, client) = fake_web(false).await;
+    let (link, hash) = serve_torrent(&server, Duration::ZERO).await;
     client.list_scoped().await.expect("the first list");
-    web.lock().unwrap().hung_method = Some("core.add_torrent_url");
+    web.lock().unwrap().hung_method = Some("core.add_torrent_file");
 
-    let err = client
-        .add_torrent(
-            "http://example.com/release.torrent",
-            "aabbccddeeff00112233445566778899aabbccdd",
-        )
-        .await
-        .unwrap_err();
+    let err = client.add_torrent(&link, &hash).await.unwrap_err();
 
     assert!(err.starts_with("Deluge request failed"), "{err}");
     let web = web.lock().unwrap();
-    assert_eq!(web.count("core.add_torrent_url"), 1);
+    assert_eq!(web.count("core.add_torrent_file"), 1);
     assert_eq!(web.count("web.connect"), 1, "only the first handshake's");
 }
 

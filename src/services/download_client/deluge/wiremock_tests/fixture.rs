@@ -2,6 +2,8 @@
 //! pre-mounted connect handshake, so a test mounts only the method it
 //! exercises.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -75,4 +77,39 @@ pub(super) async fn new_fixture() -> (MockServer, DelugeClient) {
     install_handshake(&server).await;
     let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
     (server, client)
+}
+
+/// A one-file `.torrent` and its info-hash.
+pub(super) fn torrent_file() -> (Vec<u8>, String) {
+    let body = b"d4:infod6:lengthi5e4:name5:a.mkv12:piece lengthi16384e6:pieces0:ee".to_vec();
+    let hash = crate::services::torrent_file::torrent_info_hash(&body).expect("a torrent");
+    (body, hash)
+}
+
+/// Serves [`torrent_file`] as the release's link, after `delay`. Returns
+/// the link and the info-hash.
+pub(super) async fn serve_torrent(server: &MockServer, delay: Duration) -> (String, String) {
+    let (body, hash) = torrent_file();
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body)
+                .set_delay(delay),
+        )
+        .mount(server)
+        .await;
+    (format!("{}/release.torrent", server.uri()), hash)
+}
+
+/// The RPC methods `server` was asked for, in order.
+pub(super) async fn methods_called(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|req| req.body_json::<Value>().ok())
+        .filter_map(|body| Some(body["method"].as_str()?.to_string()))
+        .collect()
 }

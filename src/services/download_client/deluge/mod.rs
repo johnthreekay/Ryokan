@@ -18,6 +18,9 @@
 //!   - Scoping needs the Label plugin, bundled but disabled by default.
 //!     The connect enables it when it is off. The web process learns the
 //!     plugin's methods from the daemon by itself, a moment later.
+//!   - `core.add_torrent_url` answers only once Deluge has read the link,
+//!     and adds the torrent even when the caller stopped waiting. Ryokan
+//!     reads the link itself and sends the file.
 //!   - File priorities are 0 / 1 / 4 / 7 (Skip / Low / Normal / High),
 //!     not qBit's 0 / 1 / 6 / 7. Ryokan writes 0 and 4; `1` would mean Low.
 //!   - Deluge can break on removing an unfinished torrent
@@ -30,6 +33,8 @@
 //!     deserializer here uses `#[serde(default)]`.
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -42,6 +47,7 @@ use tokio::sync::Mutex;
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use crate::services::torrent_file::{self, LinkError, LinkTarget, ReleaseLink};
 
 /// Deluge file priority: 0 = Skip, 1 = Low, 4 = Normal, 7 = High.
 /// Ryokan writes only 0 and 4.
@@ -58,6 +64,10 @@ const RECHECK_WAIT: Duration = Duration::from_secs(1);
 const RECHECK_POLL: Duration = Duration::from_millis(50);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a release's link may take to answer. An indexer behind
+/// FlareSolverr needs 10 to 60 s.
+const LINK_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// How long a daemon gets to say whether it is running. One that can't be
 /// reached at all takes the web process much longer to give up on.
@@ -90,6 +100,8 @@ pub struct DelugeClient {
     http: Client,
     /// [`REQUEST_TIMEOUT`], shorter in tests.
     request_timeout: Duration,
+    /// [`LINK_TIMEOUT`], shorter in tests.
+    link_timeout: Duration,
     /// Set after the handshake succeeds. A lost session or daemon clears
     /// it so the next call runs the handshake again.
     connected: Arc<AtomicBool>,
@@ -187,6 +199,7 @@ impl DelugeClient {
             label: label_id(label),
             http,
             request_timeout: REQUEST_TIMEOUT,
+            link_timeout: LINK_TIMEOUT,
             connected: Arc::new(AtomicBool::new(false)),
             last_answer: std::sync::Mutex::new(None),
             last_host: std::sync::Mutex::new(None),
@@ -455,6 +468,16 @@ impl DelugeClient {
     /// callers stop waiting before [`REQUEST_TIMEOUT`] does, and would
     /// never get as far as reconnecting.
     async fn connected_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.connected_rpc_within(self.request_timeout, method, params)
+            .await
+    }
+
+    async fn connected_rpc_within(
+        &self,
+        timeout: Duration,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         if self.connected.load(Ordering::SeqCst)
             && !self.connection_is_fresh()
             && self.connection_lost().await
@@ -464,7 +487,7 @@ impl DelugeClient {
         if !self.connected.load(Ordering::SeqCst) {
             self.connect().await?;
         }
-        let mut result = self.rpc(method, params.clone()).await;
+        let mut result = self.rpc_within(timeout, method, params.clone()).await;
         let lost = match &result {
             Ok(_) => false,
             Err(msg) if is_disconnect_error(msg) => true,
@@ -473,7 +496,7 @@ impl DelugeClient {
         if lost {
             self.connected.store(false, Ordering::SeqCst);
             self.connect().await?;
-            result = self.rpc(method, params).await;
+            result = self.rpc_within(timeout, method, params).await;
         }
         if result.is_ok() {
             *self.last_answer.lock().unwrap() = Some(Instant::now());
@@ -547,6 +570,58 @@ impl DelugeClient {
         }
     }
 
+    async fn holds(&self, hash: &str) -> bool {
+        self.connected_rpc("core.get_torrent_status", json!([hash, ["hash"]]))
+            .await
+            .is_ok_and(|status| status.get("hash").is_some())
+    }
+
+    /// Turns a release's URL into what Deluge is sent. An http(s) link is
+    /// read here: Deluge reading it itself keeps the call waiting, and a
+    /// torrent it adds after the wait was given up stays unlabeled.
+    async fn read_release(&self, url: &str) -> Result<AddSource, String> {
+        if url.starts_with("magnet:") {
+            return Ok(AddSource::Magnet(url.to_string()));
+        }
+        let body = match torrent_file::follow_link(url, self.link_timeout).await {
+            Ok(LinkTarget::Body(body)) => body,
+            Ok(LinkTarget::Magnet(_)) => {
+                return Ok(AddSource::Link {
+                    why: "it leads to a magnet".to_string(),
+                });
+            }
+            // Nothing sent: Deluge would wait on the same link, and add
+            // the torrent whenever it comes.
+            Err(LinkError::TooSlow) => {
+                return Err(format!(
+                    "The release's link did not answer within {} seconds, so nothing was sent to \
+                     Deluge",
+                    self.link_timeout.as_secs()
+                ));
+            }
+            // Deluge may be on a network that reaches it.
+            Err(LinkError::Failed(why)) => return Ok(AddSource::Link { why }),
+        };
+        // A SHA-1 and base64 over up to 10 MB: off the runtime.
+        tokio::task::spawn_blocking(move || match torrent_file::release_in(&body) {
+            ReleaseLink::Torrent(hash) => Ok(AddSource::File {
+                hash,
+                dump: BASE64.encode(&body),
+            }),
+            ReleaseLink::Nzb => {
+                Err("The release's link is an NZB, and Deluge takes torrents".to_string())
+            }
+            ReleaseLink::NoRelease => {
+                Err("The release's link is a web page, not a torrent".to_string())
+            }
+            ReleaseLink::Unread => Ok(AddSource::Link {
+                why: "it holds nothing Ryokan can read".to_string(),
+            }),
+        })
+        .await
+        .map_err(|e| format!("Reading the release's link failed: {e}"))?
+    }
+
     /// The add, duplicate detection and labeling behind `add_torrent` and
     /// `add_torrent_paused`.
     async fn add_torrent_inner(
@@ -555,37 +630,64 @@ impl DelugeClient {
         info_hash: &str,
         add_paused: bool,
     ) -> Result<AddOutcome, String> {
-        // Each method rejects the other's URL shape.
-        let (method, params) = if url.starts_with("magnet:") {
-            (
-                "core.add_torrent_magnet",
-                json!([url, {"add_paused": add_paused}]),
-            )
-        } else {
-            (
-                "core.add_torrent_url",
-                json!([url, {"add_paused": add_paused}, Value::Null]),
-            )
+        // Before the link is read: an indexer can count every read.
+        if !self.connected.load(Ordering::SeqCst) {
+            self.connect().await?;
+        }
+        let options = json!({"add_paused": add_paused});
+        // The hash to label by when Deluge hands none back. None for an
+        // empty one: labeling "" only errors.
+        let caller_hash = Some(info_hash.to_ascii_lowercase()).filter(|h| !h.is_empty());
+
+        let (answer, known_hash) = match self.read_release(url).await? {
+            AddSource::Magnet(uri) => (
+                self.connected_rpc("core.add_torrent_magnet", json!([uri, options]))
+                    .await,
+                caller_hash,
+            ),
+            // With no file name, a copy Deluge is set to keep is named
+            // after the torrent.
+            AddSource::File { hash, dump } => (
+                self.connected_rpc("core.add_torrent_file", json!(["", dump, options]))
+                    .await,
+                Some(hash),
+            ),
+            AddSource::Link { why } => (
+                self.connected_rpc_within(
+                    self.link_timeout,
+                    "core.add_torrent_url",
+                    json!([url, options, Value::Null]),
+                )
+                .await
+                .map_err(|e| {
+                    if is_duplicate_add_error(&e) || e.starts_with(REQUEST_FAILED) {
+                        e
+                    } else {
+                        format!(
+                            "Ryokan could not read the release's link ({why}), and neither could \
+                             Deluge: {e}"
+                        )
+                    }
+                }),
+                caller_hash,
+            ),
         };
 
-        // The hash to label by when Deluge hands none back (a URL add, a
-        // duplicate). None for an empty hash: labeling "" only errors.
-        let caller_hash = if info_hash.is_empty() {
-            None
-        } else {
-            Some(info_hash.to_ascii_lowercase())
-        };
-
-        let (outcome, hash_for_label) = match self.connected_rpc(method, params).await {
+        let (outcome, hash_for_label) = match answer {
             Ok(Value::String(hash)) if !hash.is_empty() => (AddOutcome::Added, Some(hash)),
-            // `add_torrent_url` answers null on success, not the hash.
-            Ok(_) => (AddOutcome::Added, caller_hash.clone()),
+            Ok(_) => (AddOutcome::Added, known_hash),
             Err(msg) if is_duplicate_add_error(&msg) => {
                 // Label the existing torrent too, so one added without
                 // the label is adopted rather than invisible to
                 // `list_scoped`.
-                (AddOutcome::AlreadyPresent, caller_hash)
+                (AddOutcome::AlreadyPresent, known_hash)
             }
+            // The answer was lost, not the add: a daemon that is only slow
+            // has the torrent by now.
+            Err(msg) if msg.starts_with(REQUEST_FAILED) => match known_hash {
+                Some(hash) if self.holds(&hash).await => (AddOutcome::AlreadyPresent, Some(hash)),
+                _ => return Err(msg),
+            },
             Err(msg) => return Err(msg),
         };
 
@@ -608,6 +710,20 @@ impl DelugeClient {
 
         Ok(outcome)
     }
+}
+
+/// A release as Deluge is handed it.
+enum AddSource {
+    Magnet(String),
+    /// A `.torrent`: its info-hash and its base64.
+    File {
+        hash: String,
+        dump: String,
+    },
+    /// The link, for Deluge to read: Ryokan couldn't, and `why` says why.
+    Link {
+        why: String,
+    },
 }
 
 /// What [`DelugeClient::rpc`] puts before a transport error.

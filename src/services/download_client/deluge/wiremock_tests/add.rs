@@ -1,16 +1,21 @@
-//! `add_torrent` and `add_torrent_paused`: magnet vs URL method,
+//! `add_torrent` and `add_torrent_paused`: magnet, file or link,
 //! duplicate detection, labeling.
 
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::{install_rpc, install_rpc_error, new_fixture};
+use super::fixture::{
+    install_rpc, install_rpc_error, methods_called, new_fixture, serve_torrent, torrent_file,
+};
 use crate::services::download_client::AddOutcome;
 use crate::services::download_client::DownloadClient;
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
-const HTTP_URL: &str = "http://example.com/release.torrent";
 const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
 
 #[tokio::test]
@@ -45,39 +50,162 @@ async fn magnet_url_dispatches_to_add_torrent_magnet() {
     assert_eq!(outcome, AddOutcome::Added);
 }
 
+/// An indexer behind FlareSolverr takes longer to hand the `.torrent` over
+/// than a call to Deluge may take. Left to read the link, Deluge keeps the
+/// call waiting until it gives up, then adds the torrent with no label.
+/// Ryokan reads the link and sends the file, which is answered at once.
 #[tokio::test]
-async fn http_url_dispatches_to_add_torrent_url() {
+async fn a_slow_link_is_read_here_and_sent_as_a_file() {
     let (server, client) = new_fixture().await;
+    let (link, hash) = serve_torrent(&server, Duration::from_secs(1)).await;
     Mock::given(method("POST"))
         .and(path("/json"))
-        .and(body_partial_json(json!({"method": "core.add_torrent_url"})))
+        .and(body_partial_json(json!({
+            "method": "core.add_torrent_file",
+            "params": ["", BASE64.encode(torrent_file().0), {"add_paused": false}],
+        })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            // `add_torrent_url` answers null on success, not the hash.
-            "result": null,
-            "error": null,
-            "id": 1,
+            "result": hash, "error": null, "id": 1,
         })))
         .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
         .and(path("/json"))
-        .and(body_partial_json(
-            json!({"method": "core.add_torrent_magnet"}),
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "result": HASH,
-            "error": null,
-            "id": 1,
-        })))
+        .and(body_partial_json(json!({"method": "core.add_torrent_url"})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"result": hash, "error": null, "id": 1}))
+                .set_delay(Duration::from_secs(16)),
+        )
         .expect(0)
         .mount(&server)
         .await;
-    let outcome = client
-        .add_torrent(HTTP_URL, HASH)
-        .await
-        .expect("add http url");
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({
+            "method": "label.set_torrent",
+            "params": [hash, "ryokan-test"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null, "error": null, "id": 1,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let outcome = client.add_torrent(&link, &hash).await.expect("add");
     assert_eq!(outcome, AddOutcome::Added);
+}
+
+/// A link that never comes: Deluge is sent nothing, or it would add the
+/// torrent whenever the link did answer. The link is what is slow, so a
+/// search goes on to its next release.
+#[tokio::test]
+async fn a_link_that_never_answers_sends_deluge_nothing() {
+    let (server, mut client) = new_fixture().await;
+    client.link_timeout = Duration::from_millis(200);
+    let (link, hash) = serve_torrent(&server, Duration::from_secs(30)).await;
+    let err = client.add_torrent(&link, &hash).await.unwrap_err();
+    assert!(err.contains("did not answer"), "{err}");
+    assert!(!crate::services::upgrade::client_unreachable(&err));
+    let calls = methods_called(&server).await;
+    assert!(
+        !calls.iter().any(|m| m.starts_with("core.add_torrent")),
+        "{calls:?}"
+    );
+}
+
+/// A link only Deluge can open (its network, not Ryokan's) is left to it.
+/// When it can't either, the error says what each of them got.
+#[tokio::test]
+async fn a_link_ryokan_cannot_open_is_left_to_deluge() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let link = format!("{}/release.torrent", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({
+            "method": "core.add_torrent_url",
+            "params": [link, {"add_paused": false}, null],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": HASH, "error": null, "id": 1,
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    install_rpc_error(&server, "core.add_torrent_url", "404 Not Found").await;
+
+    let outcome = client.add_torrent(&link, HASH).await.expect("add");
+    assert_eq!(outcome, AddOutcome::Added);
+
+    let err = client.add_torrent(&link, HASH).await.unwrap_err();
+    assert!(
+        err.contains("403 Forbidden") && err.contains("404 Not Found"),
+        "{err}"
+    );
+    assert!(!crate::services::upgrade::client_unreachable(&err));
+}
+
+/// A login page in the torrent's place is no torrent to Deluge either.
+#[tokio::test]
+async fn a_link_that_is_a_web_page_is_refused() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<!doctype html><html></html>"))
+        .mount(&server)
+        .await;
+    let link = format!("{}/release.torrent", server.uri());
+    let err = client.add_torrent(&link, HASH).await.unwrap_err();
+    assert!(err.contains("web page"), "{err}");
+    let calls = methods_called(&server).await;
+    assert!(
+        !calls.iter().any(|m| m.starts_with("core.add_torrent")),
+        "{calls:?}"
+    );
+}
+
+/// A daemon too slow to answer in time has taken the torrent all the same.
+/// It is found and labeled, not left behind as a failed grab.
+#[tokio::test]
+async fn an_add_whose_answer_is_lost_is_looked_up() {
+    let (server, mut client) = new_fixture().await;
+    client.request_timeout = Duration::from_millis(400);
+    let (link, hash) = serve_torrent(&server, Duration::ZERO).await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(
+            json!({"method": "core.add_torrent_file"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"hash": hash, "label": ""}),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(json!({
+            "method": "label.set_torrent",
+            "params": [hash, "ryokan-test"],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": null, "error": null, "id": 1,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let outcome = client.add_torrent(&link, &hash).await.expect("add");
+    assert_eq!(outcome, AddOutcome::AlreadyPresent);
 }
 
 #[tokio::test]
@@ -225,10 +353,11 @@ async fn refuses_a_non_url_release_before_any_request() {
 #[tokio::test]
 async fn a_paused_add_of_a_torrent_already_in_deluge_leaves_its_files_and_state_alone() {
     let (server, client) = new_fixture().await;
+    let (link, hash) = serve_torrent(&server, Duration::ZERO).await;
     install_rpc_error(
         &server,
-        "core.add_torrent_url",
-        "Torrent already in session (aabbccddeeff00112233445566778899aabbccdd).",
+        "core.add_torrent_file",
+        &format!("Torrent already in session ({hash})."),
     )
     .await;
     install_rpc(&server, "label.set_torrent", json!(null)).await;
@@ -270,7 +399,7 @@ async fn a_paused_add_of_a_torrent_already_in_deluge_leaves_its_files_and_state_
         .await;
 
     let outcome = client
-        .add_torrent_paused(HTTP_URL, HASH)
+        .add_torrent_paused(&link, &hash)
         .await
         .expect("paused add of an existing torrent");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
