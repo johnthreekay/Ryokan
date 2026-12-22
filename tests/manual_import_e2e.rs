@@ -1141,7 +1141,7 @@ async fn a_season_s_absolute_numbers_are_read_under_its_own_folder() {
 /// adds none.
 #[tokio::test]
 async fn an_unknown_sequel_s_offset_is_walked_from_anilist() {
-    use ryokan::services::manual_import::mapping::apply_season_offset;
+    use ryokan::services::manual_import::mapping::{apply_season_mapping, apply_season_offset};
     let _gate = ENV_LOCK.lock().await;
     let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
     anilist::reset_state_for_tests();
@@ -1204,6 +1204,31 @@ async fn an_unknown_sequel_s_offset_is_walked_from_anilist() {
             "{id}"
         );
     }
+
+    // TMDB numbers the season from 1 and has no episode 30 in it, and
+    // neither has the entry. Read as its fifth, the file is ticked again;
+    // a number that stays past the entry's end is not.
+    anibridge::seed_tmdb_episode_spans_for_tests(&[(95, 3, 1, 12, 9503, 1)]).await;
+    let mut g = group();
+    g.files = vec![
+        file("Show Title/Season 03/[Own] Show Title - 03.mkv", 3),
+        file("Show Title/Season 03/[Group] Show Title - 30.mkv", 30),
+        file("Show Title/Season 03/[Other] Show Title - 45.mkv", 45),
+    ];
+    g.candidates = serde_json::from_value(json!([{
+        "id": 9503, "id_mal": null, "title_romaji": "Show Title Season 3",
+        "title_english": "", "title_native": "", "cover_url": "", "format": "TV",
+        "status": "FINISHED", "status_display": "", "episodes": 12,
+        "season_year": 2024, "source": "anilist", "average_score": null
+    }]))
+    .unwrap();
+    g.pick = Some(0);
+    let mut read = Vec::new();
+    for g in apply_season_mapping(g).await {
+        let g = apply_season_offset(&db, g).await;
+        read.extend(g.files.iter().map(|f| (f.episode, f.selected)));
+    }
+    assert_eq!(read, [(Some(3), true), (Some(5), true), (Some(45), false)]);
 }
 
 /// `S01` files whose TMDB season 1 is, or looks like, another entry's: the

@@ -259,9 +259,9 @@ pub struct EpisodeSpan {
 }
 
 impl EpisodeSpan {
-    /// Whether the mappings give the run no end: it says where the entry
-    /// starts in the season, not which episodes it holds.
-    fn is_open(&self) -> bool {
+    /// Whether the mappings give the run no end (`"41-"`) and no other
+    /// entry's follows it.
+    pub fn is_open(&self) -> bool {
         self.tmdb_end - self.tmdb_start > 10_000
     }
 
@@ -1582,9 +1582,6 @@ impl CacheBuilder {
         } = self;
 
         for (season, (tmdb, span)) in compose_episode_spans(source_key, target_obj, "tmdb_show") {
-            if span.is_open() {
-                continue;
-            }
             tmdb_episode_spans
                 .entry((tmdb, season))
                 .or_default()
@@ -1842,6 +1839,7 @@ impl CacheBuilder {
         for v in tmdb_episode_spans.values_mut() {
             v.sort_by_key(|s| (s.tmdb_start, s.anilist_id));
             v.dedup();
+            end_open_spans(v);
         }
         // A season named without a usable range (`"7,12-13"`) is a placement
         // at an unknown episode.
@@ -1938,6 +1936,32 @@ fn settle_films(
             anilist_to_movie.insert(entry, movie);
         } else {
             mal_to_movie.insert(-entry, movie);
+        }
+    }
+}
+
+/// Settles the open spans (`"41-"`) of one season, `spans` being sorted by
+/// start. The mappings leave the newest cour open and often give its range
+/// in a second record too: the closed copy says nothing more and goes. An
+/// open span ends where another entry's begins.
+fn end_open_spans(spans: &mut Vec<EpisodeSpan>) {
+    let all = spans.clone();
+    spans.retain(|s| {
+        s.is_open()
+            || !all.iter().any(|o| {
+                o.is_open()
+                    && (o.anilist_id, o.tmdb_start, o.anilist_start)
+                        == (s.anilist_id, s.tmdb_start, s.anilist_start)
+            })
+    });
+    for s in spans.iter_mut().filter(|s| s.is_open()) {
+        let next = all
+            .iter()
+            .filter(|o| o.anilist_id != s.anilist_id && o.tmdb_start > s.tmdb_start)
+            .map(|o| o.tmdb_start)
+            .min();
+        if let Some(next) = next {
+            s.tmdb_end = next - 1;
         }
     }
 }
@@ -3481,10 +3505,9 @@ mod episode_span_tests {
     }
 
     /// An entry whose last episode the mappings don't know yet has open
-    /// ranges on both sides. TVDB still places it, at its offset, and its
-    /// TMDB season has no span, as before.
+    /// ranges on both sides. TVDB places it at its offset.
     #[test]
-    fn an_open_range_places_an_entry_on_tvdb_only() {
+    fn an_open_range_places_an_entry_on_tvdb() {
         let data = json!({
             "anilist:185874": {
                 "tmdb_show:30984:s2": {"1-": "41-"},
@@ -3509,7 +3532,6 @@ mod episode_span_tests {
             cache.anilist_tvdb_placements.get(&199221),
             Some(&vec![placed(355774, 4, 24)])
         );
-        assert!(spans(&cache, 30984, 2).is_empty());
     }
 
     #[test]
@@ -3629,6 +3651,9 @@ mod episode_span_tests {
         assert_eq!(parse_episode_range("62-77"), Some((62, 77)));
         assert_eq!(parse_episode_range("41-"), Some((41, OPEN_END)));
         assert_eq!(parse_episode_range("-41"), None);
+        assert_eq!(parse_episode_range("0-"), None);
+        assert_eq!(parse_episode_range("-"), None);
+        assert_eq!(parse_episode_range("1|0"), None);
         assert_eq!(parse_episode_range("0"), None);
         assert_eq!(parse_episode_range("7-3"), None);
         assert_eq!(parse_episode_range("x"), None);
@@ -3645,6 +3670,67 @@ mod episode_span_tests {
             Some((821, 1))
         );
         assert!(spans(&cache, 40424, 9).is_empty());
+    }
+
+    /// The mappings leave a show's newest cour open (`"41-"`). Records of
+    /// the real file (2026-12-20): TMDB season 2 of Bleach is the four cours
+    /// of Thousand-Year Blood War, One Piece's season 23 is still running.
+    #[test]
+    fn an_open_ended_range_maps_the_newest_cour() {
+        let raw = r#"{
+            "anilist:21": {"tmdb_show:37854:s23": {"1156-": "1156-"}},
+            "anilist:185874": {"mal:60636": {"1-": "1-"}, "tmdb_show:30984:s2": {"1-": "41-"}, "tvdb_show:74796:s17": {"1-": "41-"}},
+            "tmdb_show:30984:s2": {"anidb:15449:R": {"1-13": "1-13"}, "anidb:17765:R": {"14-26": "1-13"}, "anidb:18220:R": {"27-40": "1-14"}, "anidb:19079:R": {"41-50": "1-10"}, "anilist:116674": {"1-13": "1-13"}, "anilist:159322": {"14-26": "1-13"}, "anilist:169755": {"27-40": "1-14"}, "anilist:185874": {"41-": "1-"}, "mal:41467": {"1-13": "1-13"}, "mal:53998": {"14-26": "1-13"}, "mal:56784": {"27-40": "1-14"}, "mal:60636": {"41-50": "1-10"}, "tvdb_show:74796:s17": {"1-50": "1-50"}}
+        }"#;
+        let cache = parse_bytes(raw.as_bytes()).unwrap();
+        let s2 = spans(&cache, 30984, 2);
+        for (ep, at) in [
+            (1, (116674, 1)),
+            (14, (159322, 1)),
+            (27, (169755, 1)),
+            (40, (169755, 14)),
+            (41, (185874, 1)),
+            (50, (185874, 10)),
+        ] {
+            assert_eq!(map_tmdb_episode(&s2, ep), Some(at), "S02E{ep}");
+        }
+        assert_eq!(s2.iter().filter(|s| s.is_open()).count(), 1);
+        assert_eq!(
+            map_tmdb_episode(&spans(&cache, 37854, 23), 1181),
+            Some((21, 1181))
+        );
+        assert_eq!(
+            cache.anilist_tvdb_placements[&185874],
+            [TvdbPlacement {
+                tvdb_id: 74796,
+                season: 17,
+                episode_offset: Some(40),
+                last: None,
+            }]
+        );
+    }
+
+    /// `tmdb_show:60761:s4`: the airing cour is open, and the next one is
+    /// already listed after it. A closed copy of the open range adds nothing.
+    #[test]
+    fn an_open_span_ends_where_the_next_entry_begins() {
+        let span = |start: i32, end: i32, id: i64| EpisodeSpan {
+            tmdb_start: start,
+            tmdb_end: end,
+            anilist_id: id,
+            anilist_start: 1,
+        };
+        let mut spans = vec![
+            span(1, OPEN_END, 177634),
+            span(1, 13, 177634),
+            span(14, 25, 213658),
+        ];
+        end_open_spans(&mut spans);
+        assert_eq!(spans, [span(1, 13, 177634), span(14, 25, 213658)]);
+        // Nothing follows: it stays open.
+        let mut spans = vec![span(1, 12, 5), span(13, OPEN_END, 6)];
+        end_open_spans(&mut spans);
+        assert_eq!(spans, [span(1, 12, 5), span(13, OPEN_END, 6)]);
     }
 
     /// Ryokan numbers an entry from 1; TMDB may have it in a later

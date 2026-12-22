@@ -154,8 +154,9 @@ fn left_as_parsed(mut group: SeriesGroup, al: i64, season: i32, error: &str) -> 
 
 /// Resolve `group` through the TMDB mapping into the groups that replace
 /// it: one per AniList entry its files map to, then the uncovered files
-/// under the search's pick. A group the mapping can't help (no season,
-/// show unknown, nothing covered) comes back as it was.
+/// under the search's pick, unticked when it has no such episode. A group
+/// the mapping can't help (no season, show unknown, nothing covered) comes
+/// back as it was.
 ///
 /// A guess is flagged and unticked.
 pub async fn apply_season_mapping(mut group: SeriesGroup) -> Vec<SeriesGroup> {
@@ -269,6 +270,34 @@ pub async fn apply_season_mapping(mut group: SeriesGroup) -> Vec<SeriesGroup> {
         }
     }
 
+    // The mappings leave the newest cour open (`"41-"`), so its end is the
+    // entry's own count. A file past it is not the entry's.
+    for (idx, files) in mapped.iter_mut() {
+        let al = order[*idx];
+        let Some(count) = candidates
+            .iter()
+            .find(|e| e.id == al)
+            .and_then(|e| e.episodes)
+            .filter(|n| *n > 0)
+        else {
+            continue;
+        };
+        if spans.iter().any(|s| s.anilist_id == al && s.is_open()) {
+            let (own, past): (Vec<_>, Vec<_>) = std::mem::take(files)
+                .into_iter()
+                .partition(|f| f.episode.is_none_or(|e| e <= count));
+            *files = own;
+            unmapped.extend(past.into_iter().map(|mut f| {
+                f.episode = f.source_episode.take().or(f.episode);
+                f
+            }));
+        }
+    }
+    mapped.retain(|_, files| !files.is_empty());
+    if mapped.is_empty() {
+        return vec![group];
+    }
+
     let split = mapped.len() > 1 || !unmapped.is_empty();
     let mut out: Vec<SeriesGroup> = Vec::new();
     for (idx, files) in mapped {
@@ -298,6 +327,17 @@ pub async fn apply_season_mapping(mut group: SeriesGroup) -> Vec<SeriesGroup> {
     }
     if !unmapped.is_empty() {
         let mut g = group;
+        // The pick is the search's guess for the season. A number it can't
+        // hold is some other entry's episode, so that file isn't ticked.
+        if let Some(pick) = g.picked().cloned()
+            && let Some(count) = pick.episodes.filter(|n| *n > 0)
+        {
+            for f in unmapped.iter_mut().filter(|f| !counts_specials(f, &pick)) {
+                if f.episode.is_some_and(|ep| ep > count) {
+                    f.untick_for(&pick);
+                }
+            }
+        }
         g.files = unmapped;
         g.resolved_by_id = true;
         g.mapping_note = Some(format!(
@@ -508,6 +548,16 @@ mod tests {
         assert_eq!(out[1].files[0].episode, Some(8));
         assert_eq!(out[1].files[0].source_episode, Some(20));
         assert_eq!(out[2].files.len(), 2, "episode 30 and the unnumbered file");
+        assert!(
+            !out[2].files[0].selected,
+            "the pick has 12 episodes, so 30 is none of them"
+        );
+        assert_eq!(
+            out[2].files[0].unticked_for,
+            Some(56),
+            "another match ticks it again"
+        );
+        assert!(out[2].files[1].selected);
         assert_eq!(
             out[2].picked().map(|e| e.id),
             Some(56),
@@ -520,6 +570,53 @@ mod tests {
                 .unwrap()
                 .starts_with("Outside the TMDB mapping")
         );
+        clear_cache_for_tests().await;
+    }
+
+    /// `Bleach (2004)/Season 02`: TMDB's season 2 is all of Thousand-Year
+    /// Blood War, whose newest cour (The Calamity) the mappings leave open
+    /// from episode 41. The title search picked The Separation.
+    #[tokio::test]
+    async fn the_newest_cour_takes_its_files_up_to_its_episode_count() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        seed_tmdb_episode_spans_for_tests(&[
+            (30984, 2, 14, 26, 159322, 1),
+            (30984, 2, 27, 40, 169755, 1),
+            (30984, 2, 41, i32::MAX / 2, 185874, 1),
+        ])
+        .await;
+        let mut separation = entry(159322, "BLEACH: Thousand-Year Blood War - The Separation");
+        separation.episodes = Some(13);
+        let mut calamity = entry(185874, "BLEACH: Thousand-Year Blood War - The Calamity");
+        calamity.episodes = Some(10);
+        let g = group(
+            vec![file(Some(41)), file(Some(42)), file(Some(51))],
+            vec![separation.clone(), calamity.clone()],
+        );
+        let out = apply_season_mapping(g).await;
+        let read = |g: &SeriesGroup| -> Vec<(Option<i32>, Option<i32>, bool)> {
+            g.files
+                .iter()
+                .map(|f| (f.episode, f.source_episode, f.selected))
+                .collect()
+        };
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].picked().map(|e| e.id), Some(185874));
+        assert_eq!(
+            read(&out[0]),
+            [(Some(1), Some(41), true), (Some(2), Some(42), true)]
+        );
+        // The Calamity has ten episodes and The Separation thirteen: 51 is
+        // neither's, and one click on Import must not file it.
+        assert_eq!(out[1].picked().map(|e| e.id), Some(159322));
+        assert_eq!(read(&out[1]), [(Some(51), None, false)]);
+
+        // Still airing, with no count: every file from 41 on is the cour's.
+        calamity.episodes = None;
+        let g = group(vec![file(Some(51))], vec![separation, calamity]);
+        let out = apply_season_mapping(g).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(read(&out[0]), [(Some(11), Some(51), true)]);
         clear_cache_for_tests().await;
     }
 
@@ -837,6 +934,8 @@ pub async fn apply_season_offset(db: &SqlitePool, mut group: SeriesGroup) -> Ser
         if whose.first != file.episode_number && matches!(whose.owner, Owner::Series { .. }) {
             group.files[at].episode = Some(whose.first);
             group.files[at].source_episode = Some(file.episode_number);
+            // The season mapping unticked it for a number the entry lacks.
+            group.files[at].set_selected(true);
             renumbered.push(file.episode_number);
         }
     }
