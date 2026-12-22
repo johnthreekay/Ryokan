@@ -91,6 +91,8 @@ Automatic search and RSS only grab a release whose name contains one of the seri
 
 A release named in two languages, such as a Chinese title followed by the romaji one, counts when one of the two is the series' title.
 
+A year after the name counts too. "Pocket Monsters (2023)" isn't grabbed for the Pocket Monsters series that ended in 2002. If the 2023 series is in your library, it gets the release.
+
 When a search skips releases for this reason, the toast and the log list them. If one of them is right:
 
 1. Open the series page and click **Edit** in the toolbar.
@@ -120,4 +122,4 @@ Fansub groups often keep counting across seasons, so "Jujutsu Kaisen - 56" is se
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-21.*

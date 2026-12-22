@@ -135,7 +135,7 @@ impl Judged {
     fn missed(&self) -> bool {
         !self.own.is_empty()
             && self.own.iter().all(|(_, v)| match v {
-                Verdict::Rival(r) => !self.label.contains(&r.entry),
+                Verdict::Rival(r) => r.entry.is_none_or(|entry| !self.label.contains(&entry)),
                 _ => false,
             })
     }
@@ -169,7 +169,10 @@ impl Judged {
 fn short(verdict: &Verdict) -> String {
     match verdict {
         Verdict::Target => "target".to_string(),
-        Verdict::Rival(r) => format!("rival {} ({})", r.entry, r.tier.as_str()),
+        Verdict::Rival(r) => match r.entry {
+            Some(entry) => format!("rival {entry} ({})", r.tier.as_str()),
+            None => "rival by year".to_string(),
+        },
         Verdict::Spans => "spans".to_string(),
         Verdict::Ambiguous { entry, .. } => format!("tie {entry}"),
         Verdict::Neither => "neither".to_string(),
@@ -353,11 +356,11 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 /// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
-    const RECOGNIZED_MIN: usize = 16_138;
-    const MISSED_MAX: usize = 1_197;
-    const BLOCKED_MIN: usize = 6_467;
-    const WRONG_TARGET_MAX: usize = 1_262;
-    const WRONG_TIE_MAX: usize = 316;
+    const RECOGNIZED_MIN: usize = 16_085;
+    const MISSED_MAX: usize = 1_260;
+    const BLOCKED_MIN: usize = 6_513;
+    const WRONG_TARGET_MAX: usize = 1_218;
+    const WRONG_TIE_MAX: usize = 314;
 
     let judged = judge_corpus();
     let count = |f: fn(&Judged) -> bool| judged.iter().filter(|j| f(j)).count();
@@ -417,6 +420,51 @@ fn identify_over_the_corpus_holds_its_numbers() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The 1997 Pocket Monsters series as AniList has it: the 2023 one is in
+/// no reach of its franchise walk, and only the year in the title tells
+/// the two apart. (Titles from Nyaa, December 2026.)
+#[test]
+fn a_later_show_of_the_name_is_told_by_its_year_alone() {
+    let graph = vendored().graph;
+    // What the caches hold after an add: the relations of the series and
+    // of its sequel, and no further.
+    let mut fresh = graph.clone();
+    fresh.edges.retain(|e| [527, 1564].contains(&e.from));
+    let fresh = fresh.around(527).unwrap().build(527, &[]).unwrap();
+    // After every sweep: the whole chain, where an 11-episode entry of
+    // 2023 may be the one named.
+    let index = graph.index();
+    let whole = index.franchise(527).unwrap();
+    let later = index.franchise(158871).expect("the 2023 series");
+    assert!(whole.entry(158870).is_some() && whole.entry(158871).is_none());
+    for title in [
+        "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+        "[Some-Stuffs] Pocket Monsters (2023) 157 (1080p) v2 [CE2064AE]",
+        "[Some-Stuffs] Pocket Monsters (2023) 162 (1080p HEVC 10-bit) [9F1F267C]",
+        "[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)",
+        "[Some-Stuffs] Pocket Monsters (2023) 001-136 (1080p) [Batch]",
+        "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-Batch]",
+    ] {
+        match identify::identify(&fresh, title) {
+            Verdict::Rival(r) => {
+                assert_eq!(
+                    (r.entry, r.title.as_str()),
+                    (None, "Pocket Monsters (2023)")
+                );
+            }
+            other => panic!("{title}: {other:?}"),
+        }
+        let verdict = identify::identify(&whole, title);
+        assert!(verdict.is_veto(), "{title}: {verdict:?}");
+        let parsed = release_title::parse(title);
+        assert!(identify::is_target_by_year(&later, &parsed), "{title}");
+    }
+    let own = "[SOSSubs] Pocket Monsters (Pokemon) - Full Original Series";
+    for franchise in [&fresh, &whole] {
+        assert_eq!(identify::identify(franchise, own), Verdict::Target);
+    }
 }
 
 /// Vendors `franchises.json.gz`: loads anibridge's mappings (cached under

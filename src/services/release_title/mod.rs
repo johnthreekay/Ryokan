@@ -128,6 +128,12 @@ pub struct ParsedTitle {
     /// (`Kimetsu no Yaiba - Yuukaku-hen`).
     pub series_title: Option<String>,
     pub year: Option<i32>,
+    /// The year written beside the show's name (`Show (2023) - 05`, `Show
+    /// 2016 01-12`, `[Show][2026][05]`, `Show S01 [2024-2025]`): when that
+    /// show or season aired. Never a year inside the metadata (`[BD
+    /// 2019]`, `(Channel 2013 Restored)`) or a date (`[2019.12.03]`),
+    /// which `year` may be.
+    pub name_year: Option<i32>,
     /// Vertical resolution (1080 for `1080p` or `1920x1080`).
     pub resolution: Option<u32>,
     pub seasons: Seasons,
@@ -1030,6 +1036,76 @@ mod tests {
             "[Group] Show (Zoku-hen) S01-S02 [BD 1080p]",
         ] {
             assert!(!super::parse(title).is_sequel_to(1, &first), "{title}");
+        }
+    }
+
+    #[test]
+    fn the_year_beside_the_name_is_told_from_other_years() {
+        let year = |t: &str| super::parse(t).name_year;
+        for (title, expected) in [
+            (
+                "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+                2023,
+            ),
+            (
+                "[NanakoRaws] Pocket Monsters (2023) - 056 (1080p).mkv (include JPsub)",
+                2023,
+            ),
+            (
+                "[Some-Stuffs] Pocket Monsters (2019) (1080p) 001-070 [Mini-Batch] (PM19 | PM2019 | Pokemon 2019 | Pokémon Journeys The Series)",
+                2019,
+            ),
+            (
+                "[NewbSubs] Berserk 2016 01-12 (1080p Blu-ray Dual Audio x265 AAC) [NoobSubs]",
+                2016,
+            ),
+            (
+                "Hunter.x.Hunter.2011.1080-10p.E001-E148+Movies.Edited.for.Content.(EFC)",
+                2011,
+            ),
+            (
+                "[GM-Team][国漫][记忆管理局][The Memory Bureau][2026][05][AVC][GB][1080P]",
+                2026,
+            ),
+            (
+                "Orb : On the Movements of the Earth S01 [2024-2025] 1080p BDRip x265 FLAC 2.0 Kira [SEV]",
+                2024,
+            ),
+            (
+                "[Ironclad] Magic Knight Rayearth - S01E01 [WEB.1080p.AV1] | Magic Knight Rayearth (2026) (Multi-Subs) (Weekly)",
+                2026,
+            ),
+            (
+                "[Leopard-Raws] Ranma 1/2 (2024) - 28 RAW (NTV 1280x720 x264 AAC).mp4",
+                2024,
+            ),
+            (
+                "Pokemon Horizons The Series S01E090-E101 1080p NF WEB-DL MULTi AAC2.0 H 264-VARYG (Pocket Monsters (2023), Multi-Audio, Multi-Subs)",
+                2023,
+            ),
+            (
+                "[EMBER] Frieren: Beyond Journey`s End (2023) (Season 1) [1080p] [Dual Audio HEVC WEBRip DDP] (Sousou no Frieren) (Batch)",
+                2023,
+            ),
+        ] {
+            assert_eq!(year(title), Some(expected), "{title}");
+        }
+        for title in [
+            // A disc's or a broadcast's year, in the metadata.
+            "(Subtitles only) [IIDX-RAWS] Dragon Ball GT 1-64 + Special (Animax 2013 Restored)",
+            "[Group] Show Name - 05 [BD 2019]",
+            "[Group] Show Name [BD][2019]",
+            "[Group] Show Name 1080p BluRay 2019",
+            // A date: the release's, or the episode's.
+            "[CMEN][2019.12.03][BDMV] K-ON! (けいおん!) ULTIMATE COLLECTION",
+            "Doraemon - 1979.07.04 (0081) - The Day When I was Born (Remastered)[Orange-Flash][588C37A4].mkv",
+            "Doraemon - 1295 (1994.08.04) - Life Do-Over Machine [Orange-Flash][C50373FC].mkv",
+            // A number of the name, and no year at all.
+            "[Group] Show 2077 Runners - 05 (1080p)",
+            "[SubsPlease] Kaizoku Oujo - 07 (720p) [2085C1C2].mkv",
+            "[Group] Show Name - 05 (1920x1080)",
+        ] {
+            assert_eq!(year(title), None, "{title}");
         }
     }
 

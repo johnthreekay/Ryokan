@@ -5241,15 +5241,16 @@ mod one_episode_entry_tests {
         let mut film = film;
         film.title_english = "The Wind Rises".to_string();
         let search = Search::of(&film, &SearchTarget::Single, &[]);
-        for title in [
-            "The Wind Rises 1976 1080p WEB-DL AAC2.0 H.264-NOGRP",
-            "The.Wind.Rises.2019.1080p.BluRay.x264-GRP",
-        ] {
-            let (kept, diag) = search.gate(&SearchTarget::Single, true, &hit(title, ""));
-            assert!(kept.is_none(), "{title}");
-            assert_eq!(diag.unnumbered.len(), 1, "{title}");
-            assert!(diag.unnumbered[0].1.starts_with("dated "), "{title}");
-        }
+        let title = "The Wind Rises 1976 1080p WEB-DL AAC2.0 H.264-NOGRP";
+        let (kept, diag) = search.gate(&SearchTarget::Single, true, &hit(title, ""));
+        assert!(kept.is_none(), "{title}");
+        assert_eq!(diag.unnumbered.len(), 1, "{title}");
+        assert!(diag.unnumbered[0].1.starts_with("dated "), "{title}");
+        // A year past the entry's end is `identify`'s to refuse.
+        let title = "The.Wind.Rises.2019.1080p.BluRay.x264-GRP";
+        let (kept, diag) = search.gate(&SearchTarget::Single, true, &hit(title, ""));
+        assert!(kept.is_none(), "{title}");
+        assert_eq!(diag.looked_like.len(), 1, "{title}");
         for title in [
             "The.Wind.Rises.2013.1080p.BluRay.x264-GRP",
             "The.Wind.Rises.2014.1080p.BluRay.x264-GRP",

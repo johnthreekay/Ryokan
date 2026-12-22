@@ -2696,7 +2696,7 @@ mod tests {
             "[Group] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 06 (1080p)",
             6,
         ) {
-            MatchOutcome::Rival(_, rival) => assert_eq!(rival.entry, 2),
+            MatchOutcome::Rival(_, rival) => assert_eq!(rival.entry, Some(2)),
             other => panic!("expected a rival, got {other:?}"),
         }
         match outcome("[Group] Jujutsu Kaisen - 06 (1080p)", 6) {
@@ -2769,6 +2769,55 @@ mod tests {
                 "{title}"
             );
         }
+    }
+
+    #[test]
+    fn a_later_shows_release_is_not_the_ended_series_episode() {
+        use crate::services::identify::{FranchiseGraph, GraphNode};
+        // The 1997 series; the 2023 one is no entry of its franchise.
+        let graph = FranchiseGraph {
+            nodes: vec![GraphNode {
+                id: 527,
+                title_romaji: "Pocket Monsters".to_string(),
+                title_english: "Pokémon".to_string(),
+                format: "TV".to_string(),
+                episodes: Some(276),
+                season_year: Some(1997),
+                end_year: Some(2002),
+                ..GraphNode::default()
+            }],
+            ..FranchiseGraph::default()
+        };
+        let aliases = vec!["Pocket Monsters".to_string(), "Pokémon".to_string()];
+        let gate = GatePrecompute::build(&aliases)
+            .with_franchise(Arc::new(graph.build(527, &[]).unwrap()));
+        let outcome = |title: &str, target| {
+            classify_match_detailed(title, &aliases, &gate, &target, 0, false, 0)
+        };
+        for (title, target) in [
+            (
+                "[Some-Stuffs] Pocket Monsters (2023) 157 (1080p) v2 [CE2064AE]",
+                SearchTarget::Episode(157),
+            ),
+            (
+                "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+                SearchTarget::Episode(161),
+            ),
+        ] {
+            match outcome(title, target) {
+                MatchOutcome::Rival(_, rival) => {
+                    assert_eq!(rival.title, "Pocket Monsters (2023)")
+                }
+                other => panic!("{title}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            outcome(
+                "[Group] Pocket Monsters - 161 [480p]",
+                SearchTarget::Episode(161)
+            ),
+            MatchOutcome::Matched(_, Some(_))
+        ));
     }
 
     #[test]

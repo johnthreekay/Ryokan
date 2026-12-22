@@ -374,6 +374,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         is_year(v, d).then_some(v as i32)
     });
     out.year_range = year_range(&ctx);
+    out.name_year = name_year(&ctx);
     out.hash = ctx
         .groups
         .iter()
@@ -435,6 +436,77 @@ fn year_range(ctx: &Ctx) -> bool {
         }
         let year = |at: Option<usize>| at.and_then(|k| ctx.num(k)).filter(|&(v, d, _)| is_year(v, d));
         matches!((year(ctx.prev(i)), year(ctx.next(i))), (Some((a, _, _)), Some((b, _, _))) if a < b)
+    })
+}
+
+/// `ParsedTitle::name_year`: the first year that stands alone, in the open
+/// or in its own bracket (a span counts, `[2017 - 2023]`), right after a
+/// word or number of the name, with no metadata before it. An alternate
+/// name starts afresh (`Show - 01 [1080p] | Other Name (2026)`), and so
+/// does one inside a bracket (`Show - 01 1080p (Other Name (2026))`).
+fn name_year(ctx: &Ctx) -> Option<i32> {
+    let year = |k: usize| {
+        ctx.num(k)
+            .filter(|&(value, digits, _)| is_year(value, digits))
+            .map(|(value, ..)| value as i32)
+    };
+    let is_name = |k: usize| {
+        let tok = &ctx.toks[k];
+        match ctx.class[k] {
+            Class::Batch | Class::Collection | Class::Extra => false,
+            class if class.is_meta() => false,
+            _ => tok.is_word() || tok.num().is_some() || matches!(tok.kind, Kind::Decimal { .. }),
+        }
+    };
+    (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]).find_map(|i| {
+        let found = year(i)?;
+        let tok = &ctx.toks[i];
+        let from = match ctx.group(tok.group) {
+            Some(g) => {
+                let alone = ctx.content(g).iter().all(|&k| {
+                    year(k).is_some() || matches!(ctx.toks[k].kind, Kind::RangeOp | Kind::SegDash)
+                });
+                if !alone {
+                    return None;
+                }
+                g.open
+            }
+            None => {
+                // `Cyberpunk 2077 Edgerunners`, `1979.04.03`: a word of
+                // the name, a date.
+                let next = ctx.toks.get(i + 1);
+                let goes_on = next.is_some_and(|n| {
+                    n.is_word() && ctx.class[i + 1] == Class::Plain
+                        || n.kind == Kind::RangeOp && year(i + 2).is_none()
+                        || n.sep == Sep::Dot && n.num().is_some_and(|(_, digits, _)| digits <= 2)
+                });
+                if goes_on {
+                    return None;
+                }
+                i
+            }
+        };
+        let inside = ctx
+            .groups
+            .iter()
+            .filter(|g| g.open < from && from < g.close)
+            .map(|g| g.open + 1)
+            .max()
+            .unwrap_or(0);
+        let before: Vec<usize> = (inside..from)
+            .rev()
+            .filter(|&k| !ctx.skip[k])
+            .take_while(|&k| ctx.toks[k].kind != Kind::Alt)
+            .filter(|&k| {
+                !matches!(
+                    ctx.toks[k].kind,
+                    Kind::Open(_) | Kind::Close(_) | Kind::Other
+                )
+            })
+            .collect();
+        let named = before.first().is_some_and(|&k| is_name(k))
+            && !before.iter().any(|&k| ctx.class[k].is_meta());
+        named.then_some(found)
     })
 }
 

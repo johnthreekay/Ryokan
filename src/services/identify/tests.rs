@@ -74,7 +74,7 @@ fn verdict(graph: &FranchiseGraph, target: i64, title: &str) -> Verdict {
 #[track_caller]
 fn assert_rival(v: Verdict, entry: i64, tier: Tier) {
     match v {
-        Verdict::Rival(r) => assert_eq!((r.entry, r.tier), (entry, tier), "{}", r.reason),
+        Verdict::Rival(r) => assert_eq!((r.entry, r.tier), (Some(entry), tier), "{}", r.reason),
         other => panic!("expected a {tier:?} rival {entry}, got {other:?}"),
     }
 }
@@ -1059,4 +1059,176 @@ fn a_note_that_finishes_an_entrys_name_names_that_entry() {
     );
     let alternate = "[Group] Shingeki no Kyojin S2 (Attack on Titan) - 05 [1080p]";
     assert!(!verdict(&aot, 20958, alternate).is_veto());
+}
+
+/// AniList's 1997 Pocket Monsters and its sequel. The 2019 series is
+/// further along the chain than a fresh library's caches reach, and the
+/// 2023 one hangs off it by no edge the walk takes: neither is here.
+fn pocket_monsters() -> FranchiseGraph {
+    let mut g = graph(
+        &[
+            tv(527, "Pocket Monsters", "Pokémon", 276, 1997),
+            tv(
+                1564,
+                "Pocket Monsters Advanced Generation",
+                "Pokémon the Series: Ruby and Sapphire",
+                192,
+                2002,
+            ),
+        ],
+        &[(1564, 527)],
+    );
+    g.nodes[0].end_year = Some(2002);
+    g.nodes[1].end_year = Some(2006);
+    g
+}
+
+#[track_caller]
+fn assert_other_show(v: Verdict, name: &str) {
+    match v {
+        Verdict::Rival(r) => assert_eq!(
+            (r.entry, r.title.as_str(), r.tier),
+            (None, name, Tier::Structure),
+            "{}",
+            r.reason
+        ),
+        other => panic!("expected {name}, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_year_the_target_had_ended_by_is_another_show_with_no_rival_in_reach() {
+    let g = pocket_monsters();
+    for title in [
+        "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+        "[Some-Stuffs] Pocket Monsters (2023) 162 (1080p HEVC 10-bit) [9F1F267C]",
+        "[Some-Stuffs] Pocket Monsters (2023) 157 (1080p) v2 [CE2064AE]",
+        "[NanakoRaws] Pocket Monsters (2023) - 056 (1080p).mkv (include JPsub)",
+        "[Some-Stuffs] Pocket Monsters (2023) 001-136 (1080p) [Batch]",
+        "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-Batch]",
+    ] {
+        assert_other_show(verdict(&g, 527, title), "Pocket Monsters (2023)");
+    }
+    assert_other_show(
+        verdict(
+            &g,
+            527,
+            "[Some-Stuffs] Pocket Monsters (2019) (1080p) 001-070 [Mini-Batch] (PM19 | PM2019 | Pokemon 2019 | Pokémon Journeys The Series)",
+        ),
+        "Pocket Monsters (2019)",
+    );
+    // The series' own releases, with its own year or none.
+    for title in [
+        "Pocket Monsters - 161 - Miltank!! Revenge Battle.mkv",
+        "[SOSSubs] Pocket Monsters (Pokemon) - Full Original Series",
+        "[Group] Pocket Monsters (1997) - 161 [480p]",
+        "[Group] Pocket Monsters (1997-2002) 001-276 [480p]",
+        // A disc's year, in its metadata.
+        "[Group] Pocket Monsters - 161 [BD 2019]",
+    ] {
+        assert_eq!(verdict(&g, 527, title), Verdict::Target, "{title}");
+    }
+}
+
+#[test]
+fn a_late_year_rules_nothing_out_when_the_run_may_not_be_over() {
+    let title = "[Group] Pocket Monsters (2023) - 162 (1080p)";
+    // Still airing, or no end year known.
+    let mut airing = pocket_monsters();
+    airing.nodes[0].end_year = None;
+    assert_eq!(verdict(&airing, 527, title), Verdict::Target);
+    // A disc the year after the run.
+    let mut alone = pocket_monsters();
+    alone.nodes.truncate(1);
+    alone.edges.clear();
+    let disc = "[Group] Pocket Monsters (2003) - 162 [DVD]";
+    assert_eq!(verdict(&alone, 527, disc), Verdict::Target);
+    // A year one of the entry's own titles carries.
+    let mut named = pocket_monsters();
+    named.nodes[0].synonyms = vec!["Pocket Monsters (2023)".to_string()];
+    assert_eq!(verdict(&named, 527, title), Verdict::Target);
+    // Or an alternate title the user gave the series.
+    let alternate = ["Pocket Monsters (2023)".to_string()];
+    let franchise = pocket_monsters().build(527, &alternate).unwrap();
+    assert_eq!(identify(&franchise, title), Verdict::Target);
+}
+
+#[test]
+fn a_first_seasons_year_on_a_later_season_rules_nothing_out() {
+    // `[GapMoe] Attack on Titan S02 (2013)`: the show's year.
+    let mut g = graph(
+        &[
+            tv(1, "Shingeki no Kyojin", "Attack on Titan", 25, 2013),
+            tv(
+                2,
+                "Shingeki no Kyojin Season 2",
+                "Attack on Titan Season 2",
+                12,
+                2017,
+            ),
+        ],
+        &[(2, 1)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([2013, 2017]) {
+        node.end_year = Some(end);
+    }
+    let title = "[GapMoe] Attack on Titan S02 (2013) (1080p BluRay AV1 Dual-Audio Opus 2.0)";
+    assert!(!verdict(&g, 2, title).is_veto());
+}
+
+#[test]
+fn a_late_year_names_the_entry_of_that_year_when_its_data_is_thin() {
+    // The remake's episode count is unknown, so it does not fit every
+    // claim: its year still says whose the release is.
+    let mut g = graph(
+        &[
+            tv(120, "Fruits Basket", "Fruits Basket", 26, 2001),
+            tv(
+                105334,
+                "Fruits Basket 1st Season",
+                "Fruits Basket",
+                25,
+                2019,
+            ),
+        ],
+        &[],
+    );
+    g.edges = vec![GraphEdge {
+        from: 120,
+        to: 105334,
+        relation: "ALTERNATIVE".to_string(),
+    }];
+    g.nodes[0].end_year = Some(2001);
+    g.nodes[1].episodes = None;
+    let title = "[Leopard-Raws] Fruits Basket (2019) - 25 END (TX 1280x720 x264 AAC).mp4";
+    assert_rival(verdict(&g, 120, title), 105334, Tier::Structure);
+}
+
+#[test]
+fn a_pack_dated_after_every_entry_does_not_span_them() {
+    // Neither 2008-2009 season holds 25 episodes, so an undated pack is
+    // one across both.
+    let mut g = graph(
+        &[
+            tv(2966, "Ookami to Koushinryou", "Spice and Wolf", 13, 2008),
+            tv(
+                5341,
+                "Ookami to Koushinryou II",
+                "Spice and Wolf II",
+                12,
+                2009,
+            ),
+        ],
+        &[(5341, 2966)],
+    );
+    for (node, end) in g.nodes.iter_mut().zip([2008, 2009]) {
+        node.end_year = Some(end);
+    }
+    let undated = "[Group] Spice and Wolf 01-25 [1080p]";
+    assert_eq!(verdict(&g, 2966, undated), Verdict::Spans);
+    let dated = "[Group] Spice and Wolf (2024) 01-25 [1080p]";
+    assert_other_show(verdict(&g, 2966, dated), "Spice and Wolf (2024)");
+    // A pack that ends in the second season's year still spans.
+    let second = "[Group] Spice and Wolf (2009) 01-25 [1080p]";
+    assert_eq!(verdict(&g, 2966, second), Verdict::Spans);
 }

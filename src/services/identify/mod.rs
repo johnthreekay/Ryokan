@@ -28,6 +28,10 @@
 //! target's side of B and C reads names without markers, so a target
 //! named only by its marker is C's case.
 //!
+//! A year beside the title's name that the target had ended by is a veto
+//! with no rival in reach: `Pocket Monsters (2023) 161` is not the 1997
+//! series', though AniList links the two by no edge the walk takes.
+//!
 //! With no veto, a rival that names the title at least as well (or fits
 //! claims the target fails) makes the verdict `Ambiguous`, unless notes
 //! beside the name or a marker the title states point at the target.
@@ -87,7 +91,9 @@ impl Tier {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rival {
-    pub entry: i64,
+    /// `None` when the title's year says it is another show and no entry
+    /// of the franchise has that year.
+    pub entry: Option<i64>,
     pub title: String,
     pub tier: Tier,
     pub reason: String,
@@ -144,7 +150,7 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
     // season tag or other evidence beyond the name.
     match view.marked_rival(franchise) {
         Some((r, true)) => Verdict::Rival(Rival {
-            entry: r.id,
+            entry: Some(r.id),
             title: r.title.clone(),
             tier: Tier::NamesFully,
             reason: format!("the title is {}'s name exactly, marks and all", r.title),
@@ -172,7 +178,17 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     if all.iter().all(|e| e.said.is_empty()) {
         return Verdict::Neither;
     }
-    if spans(franchise, view, &all) {
+    // The year beside the title's name when the target had ended by it.
+    let later = structure::year_after_the_run(target, &view.claims);
+    // A pack dated after every entry is another show's, not a pack across
+    // these (`Spice and Wolf (2024) 01-25` for the two 2008 seasons).
+    let dated_past_all = later.is_some_and(|year| {
+        franchise
+            .entries()
+            .iter()
+            .all(|e| structure::year_fit(e, year) == structure::Fit::No)
+    });
+    if !dated_past_all && spans(franchise, view, &all) {
         return Verdict::Spans;
     }
 
@@ -217,7 +233,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .min_by_key(|(tier, r, _)| (*tier, closeness(r)));
     if let Some((tier, r, reason)) = veto {
         return Verdict::Rival(Rival {
-            entry: r.entry.id,
+            entry: Some(r.entry.id),
             title: r.entry.title.clone(),
             tier,
             reason,
@@ -238,7 +254,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .min_by_key(|(r, _)| closeness(r))
     {
         return Verdict::Rival(Rival {
-            entry: r.entry.id,
+            entry: Some(r.entry.id),
             title: r.entry.title.clone(),
             tier: Tier::NamesFully,
             reason: format!(
@@ -267,7 +283,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         let mut extra: Vec<&str> = r.said.difference(&t.said).map(String::as_str).collect();
         extra.sort_unstable();
         return Verdict::Rival(Rival {
-            entry: r.entry.id,
+            entry: Some(r.entry.id),
             title: r.entry.title.clone(),
             tier: Tier::NamesMore,
             reason: format!("{} also names {}", r.entry.title, extra.join(" ")),
@@ -291,7 +307,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .min_by_key(|r| closeness(r))
     {
         return Verdict::Rival(Rival {
-            entry: r.entry.id,
+            entry: Some(r.entry.id),
             title: r.entry.title.clone(),
             tier: Tier::NamesFully,
             reason: format!("the title is {}'s name exactly", r.entry.title),
@@ -319,7 +335,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             })
     {
         return Verdict::Rival(Rival {
-            entry: r.entry.id,
+            entry: Some(r.entry.id),
             title: r.entry.title.clone(),
             tier: Tier::NamesFully,
             reason: format!(
@@ -348,6 +364,23 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .iter()
         .filter(|r| ties_with(&t, r) && !noted.contains(&r.entry.id))
         .collect();
+    // The title's name carries a year the target had ended by: another
+    // show of that name, in reach or not (`Pocket Monsters (2023)` hangs
+    // off the 1997 series by no edge the franchise walk takes).
+    if let Some(year) = later {
+        // An entry of that year only when the title says its whole name:
+        // `Pocket Monsters: Mezase Pokémon Master` is of 2023 too.
+        let rival = ties
+            .iter()
+            .filter(|r| r.fits.year == Some(structure::Fit::Yes) && r.unsaid_marked == Some(0))
+            .min_by_key(|r| closeness(r));
+        return Verdict::Rival(Rival {
+            entry: rival.map(|r| r.entry.id),
+            title: rival.map_or_else(|| view.dated_name(year), |r| r.entry.title.clone()),
+            tier: Tier::Structure,
+            reason: format!("the title says {year}, after {} ended", target.title),
+        });
+    }
     if ties.is_empty() {
         return Verdict::Target;
     }
@@ -360,7 +393,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let exact_ties: Vec<&&Evidence> = ties.iter().filter(|r| view.is_exactly(r.entry)).collect();
     if !target_exact && let Some(r) = exact_ties.iter().min_by_key(|r| closeness(r)) {
         return Verdict::Rival(Rival {
-            entry: r.entry.id,
+            entry: Some(r.entry.id),
             title: r.entry.title.clone(),
             tier: Tier::NamesFully,
             reason: format!("the title is {}'s name exactly", r.entry.title),
@@ -481,9 +514,24 @@ pub fn tied_entry(franchise: &Franchise, parsed: &ParsedTitle) -> Option<Tie> {
         })
 }
 
+/// Whether the title is the target's (or a pack across its entries) and
+/// says so with the year beside its name: `Pocket Monsters (2023) - 05`
+/// for the 2023 series.
+pub fn is_target_by_year(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    parsed
+        .name_year
+        .is_some_and(|year| structure::year_fit(franchise.target(), year) == structure::Fit::Yes)
+        && matches!(
+            identify_parsed(franchise, parsed),
+            Verdict::Target | Verdict::Spans
+        )
+}
+
 /// The title's side: its main names' tokens, numbers it writes, notes
 /// and claims.
 struct TitleView {
+    /// The first main name as written.
+    name: String,
     latin: HashSet<String>,
     /// The main names folded, for CJK containment.
     cjk_text: String,
@@ -529,6 +577,7 @@ impl TitleView {
             .map(|f| f.latin.iter().cloned().collect())
             .collect();
         Self {
+            name: zones.names.first().cloned().unwrap_or_default(),
             latin,
             cjk_text: names::fold(&zones.names.join(" ")),
             numbers,
@@ -666,6 +715,16 @@ impl TitleView {
                         .any(|note| rest.iter().all(|t| note.contains(*t)));
                 finished.then(|| rest.into_iter().cloned().collect())
             })
+    }
+
+    /// The title's name with the year it writes beside it, for a show the
+    /// franchise has no entry of.
+    fn dated_name(&self, year: i32) -> String {
+        if self.name.contains(&year.to_string()) {
+            self.name.clone()
+        } else {
+            format!("{} ({year})", self.name)
+        }
     }
 
     fn says_latin(&self, token: &str) -> bool {

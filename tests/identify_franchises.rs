@@ -36,6 +36,8 @@ fn load(name: &str) -> FranchiseGraph {
 enum Expect {
     Target,
     Rival(Tier, i64),
+    /// A show the franchise has no entry of, by the year in the title.
+    AnotherShow,
     Spans,
     Ambiguous(i64),
     Neither,
@@ -46,13 +48,14 @@ fn matches(verdict: &Verdict, expect: Expect) -> bool {
         (Verdict::Target, Expect::Target)
         | (Verdict::Spans, Expect::Spans)
         | (Verdict::Neither, Expect::Neither) => true,
-        (Verdict::Rival(r), Expect::Rival(tier, entry)) => r.tier == tier && r.entry == entry,
+        (Verdict::Rival(r), Expect::Rival(tier, entry)) => r.tier == tier && r.entry == Some(entry),
+        (Verdict::Rival(r), Expect::AnotherShow) => r.entry.is_none(),
         (Verdict::Ambiguous { entry, .. }, Expect::Ambiguous(e)) => *entry == e,
         _ => false,
     }
 }
 
-use Expect::{Ambiguous, Neither, Rival, Spans, Target};
+use Expect::{Ambiguous, AnotherShow, Neither, Rival, Spans, Target};
 use Tier::{Marker, NamesFully, NamesMore, Structure};
 
 /// `(franchise, target AniList id, title, expected)`. Titles are from
@@ -278,6 +281,20 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         10087,
         "Fate/Zero.S02.1080p.Blu-Ray.10-Bit.Dual-Audio.LPCM.x265-iAHD",
         Rival(Structure, 11741),
+    ),
+    // A year after the first season ended, and no entry named so in full.
+    (
+        "shingeki-no-kyojin",
+        16498,
+        "[CameEsp] Shingeki no Kyojin - The Final Season (2023) - 02 [1080p][ESP-ENG][mkv].mkv",
+        AnotherShow,
+    ),
+    // The show's first year, on its second season.
+    (
+        "shingeki-no-kyojin",
+        20958,
+        "[GapMoe] Attack on Titan S02 (2013) (1080p BluRay AV1 Dual-Audio Opus 2.0)",
+        Target,
     ),
 ];
 

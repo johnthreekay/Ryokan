@@ -3230,6 +3230,61 @@ async fn auto_search_episode_handler_skips_a_release_another_entry_fits_better()
     unset_nyaa_base();
 }
 
+#[tokio::test]
+async fn auto_search_episode_handler_leaves_a_later_shows_release() {
+    let _gate = ENV_LOCK.lock().await;
+
+    // The 1997 series' episode 157 is missing, and what Nyaa has under the
+    // name is the 2023 series, which no cached relation leads to.
+    let server = MockServer::start().await;
+    let html = nyaa_results_page(&nyaa_row(
+        "5656565656565656565656565656565656565656",
+        99211,
+        "[Some-Stuffs] Pocket Monsters (2023) 157 (1080p) v2 [CE2064AE]",
+        "1.4 GiB",
+        200,
+    ));
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(html))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let anilist_id: i64 = 527;
+    let state = build_state().await;
+    let series_id = seed_series_with_cache(&state, anilist_id, "Pocket Monsters").await;
+    let mut original = detail_for(anilist_id, "Pocket Monsters");
+    original.title_english = "Pokémon".into();
+    original.episodes = Some(276);
+    original.season_year = Some(1997);
+    original.end_year = Some(2002);
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &original)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+
+    let result = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((anilist_id, 157_i32)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    let axum::response::Json(report) = result.expect("auto-search must succeed");
+    assert!(report.grabbed.is_empty(), "report={report:?}");
+    assert!(client.add_calls().is_empty());
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.contains("looks like Pocket Monsters (2023)")),
+        "report={report:?}"
+    );
+
+    unset_nyaa_base();
+}
+
 /// Hunter x Hunter 2011 tracked with the alternate title `Hunter x
 /// Hunter`, and `[DP] Hunter x Hunter - 003`: the name is the 1999
 /// series' exactly and, through the alternate, the 2011 one's too.

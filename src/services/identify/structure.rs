@@ -25,6 +25,8 @@ pub(super) struct Claims {
     pub special: bool,
     pub movie: bool,
     pub year: Option<i32>,
+    /// The year written beside the show's name (`ParsedTitle::name_year`).
+    pub name_year: Option<i32>,
 }
 
 impl Claims {
@@ -63,6 +65,7 @@ impl Claims {
             special: parsed.special || season_zero,
             movie: parsed.movie,
             year: parsed.year,
+            name_year: parsed.name_year,
         }
     }
 
@@ -212,7 +215,7 @@ fn episode_fit(entry: &EntryCard, first: i32, last: i32) -> Fit {
     Fit::No
 }
 
-fn year_fit(entry: &EntryCard, year: i32) -> Fit {
+pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
     let named = [
         &entry.names.romaji,
         &entry.names.english,
@@ -235,6 +238,19 @@ fn year_fit(entry: &EntryCard, year: i32) -> Fit {
             }
         }
     }
+}
+
+/// The year beside the title's name when the entry had ended by then, with
+/// a year to spare for a disc or a season running over New Year. `None`
+/// for an entry with no end year (an airing show's releases carry later
+/// years) and for a year one of the user's alternate titles has. An
+/// earlier year says nothing either way: groups write the first season's
+/// on a later one (`Show S02 (2013)`).
+pub(super) fn year_after_the_run(entry: &EntryCard, claims: &Claims) -> Option<i32> {
+    let year = claims.name_year?;
+    let end = entry.end_year?;
+    let by_alternate = entry.names.alternates.iter().any(|f| f.year == Some(year));
+    (year > end + 1 && !by_alternate && year_fit(entry, year) == Fit::No).then_some(year)
 }
 
 fn format_fit(entry: &EntryCard, claims: &Claims) -> Option<Fit> {

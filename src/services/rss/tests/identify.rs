@@ -108,7 +108,7 @@ fn a_release_the_franchise_gives_an_untracked_entry_matches_nothing() {
     match identified_series_match(&release, &all) {
         SeriesMatch::LooksLike { winner, rival } => {
             assert_eq!(winner.series.id, 1);
-            assert_eq!(rival.entry, 172463);
+            assert_eq!(rival.entry, Some(172463));
         }
         _ => panic!("expected the third season to be named"),
     }
@@ -322,4 +322,152 @@ fn a_film_dated_another_year_is_not_the_librarys_film() {
     ] {
         assert_eq!(episodes(title), vec![1], "{title}");
     }
+}
+
+/// AniList's 1997 Pocket Monsters and, in a graph of its own, the 2023
+/// series: AniList links them by no edge the franchise walk takes.
+fn pocket_monsters() -> [(series::Series, FranchiseGraph); 2] {
+    let alone = |node: GraphNode| FranchiseGraph {
+        nodes: vec![node],
+        ..FranchiseGraph::default()
+    };
+    let mut original = series(14, 527, "Pocket Monsters", 276, 1997);
+    original.title_english = "Pokémon".to_string();
+    original.end_year = Some(2002);
+    let mut original_node = node(527, "Pocket Monsters", "TV", 276, 1997);
+    original_node.title_english = "Pokémon".to_string();
+    original_node.end_year = Some(2002);
+    let mut horizons = series(15, 158871, "Pocket Monsters (2023)", 162, 2023);
+    horizons.title_english = "Pokémon Horizons: The Series".to_string();
+    horizons.end_year = Some(2026);
+    let mut horizons_node = node(158871, "Pocket Monsters (2023)", "TV", 162, 2023);
+    horizons_node.title_english = "Pokémon Horizons: The Series".to_string();
+    horizons_node.end_year = Some(2026);
+    [
+        (original, alone(original_node)),
+        (horizons, alone(horizons_node)),
+    ]
+}
+
+const HORIZONS_RELEASES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
+    (
+        "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+        161..=161,
+    ),
+    (
+        "[Some-Stuffs] Pocket Monsters (2023) 157 (1080p) v2 [CE2064AE]",
+        157..=157,
+    ),
+    (
+        "[NanakoRaws] Pocket Monsters (2023) - 056 (1080p).mkv (include JPsub)",
+        56..=56,
+    ),
+    (
+        "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-Batch]",
+        137..=150,
+    ),
+];
+
+#[test]
+fn a_later_shows_release_is_not_the_ended_series_of_that_name() {
+    let [(original, graph), _] = pocket_monsters();
+    let all = vec![meta(&original, &graph)];
+    for (title, _) in HORIZONS_RELEASES {
+        // The name alone fits the 1997 series...
+        assert!(
+            best_series_match(&item(title), &all).is_some_and(|m| m.series.id == 14),
+            "{title}"
+        );
+        // ...the year does not.
+        match identified_series_match(&item(title), &all) {
+            SeriesMatch::LooksLike { rival, .. } => {
+                assert_eq!(rival.title, "Pocket Monsters (2023)", "{title}")
+            }
+            _ => panic!("taken for the 1997 series: {title}"),
+        }
+    }
+    let own = item("[Group] Pocket Monsters - 161 [480p]");
+    assert!(
+        identified_series_match(&own, &all)
+            .found()
+            .is_some_and(|m| m.series.id == 14)
+    );
+}
+
+#[test]
+fn a_tracked_series_of_the_titles_year_takes_the_release() {
+    let [(original, graph), (horizons, horizons_graph)] = pocket_monsters();
+    let all = vec![meta(&original, &graph), meta(&horizons, &horizons_graph)];
+    for (title, episodes) in HORIZONS_RELEASES {
+        let found = identified_series_match(&item(title), &all)
+            .found()
+            .unwrap_or_else(|| panic!("no series took {title}"));
+        assert_eq!(found.series.id, 15, "{title}");
+        assert_eq!(found.alias_score, 1.0, "{title}");
+        assert_eq!(found.resolved_eps, episodes.clone().collect(), "{title}");
+    }
+    // The same once the 1997 series' chain is cached up to an untracked
+    // entry of 2023 that fits the lower numbers.
+    let mut chain = graph.clone();
+    chain.nodes.push(node(
+        158870,
+        "Pocket Monsters: Mezase Pokémon Master",
+        "TV",
+        11,
+        2023,
+    ));
+    chain.edges.push(GraphEdge {
+        from: 158870,
+        to: 527,
+        relation: "PREQUEL".to_string(),
+    });
+    let cached = vec![meta(&original, &chain), meta(&horizons, &horizons_graph)];
+    for (title, episode) in [
+        ("[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)", 5),
+        (
+            "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+            161,
+        ),
+    ] {
+        let found = identified_series_match(&item(title), &cached)
+            .found()
+            .unwrap_or_else(|| panic!("no series took {title}"));
+        assert_eq!(found.series.id, 15, "{title}");
+        assert_eq!(found.resolved_eps, HashSet::from([episode]), "{title}");
+    }
+    // That 2023 entry does not take them in the 2023 series' place.
+    let mezase = series(
+        16,
+        158870,
+        "Pocket Monsters: Mezase Pokémon Master",
+        11,
+        2023,
+    );
+    let spin_off = vec![meta(&original, &chain), meta(&mezase, &chain)];
+    for title in [
+        "[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)",
+        "[Some-Stuffs] Pocket Monsters (2023) 161 (1080p) [5E78C435]",
+    ] {
+        assert!(
+            identified_series_match(&item(title), &spin_off)
+                .found()
+                .is_none_or(|m| m.alias_score < 1.0),
+            "{title}"
+        );
+    }
+    // A third show of the name, of a year no row has, is nobody's.
+    assert!(matches!(
+        identified_series_match(
+            &item("[Some-Stuffs] Pocket Monsters (2019) (1080p) 001-070 [Mini-Batch]"),
+            &all
+        ),
+        SeriesMatch::LooksLike { .. }
+    ));
+    // With no year in the title the 1997 series keeps its own.
+    let own = item("[Group] Pocket Monsters - 161 [480p]");
+    assert!(
+        identified_series_match(&own, &all)
+            .found()
+            .is_some_and(|m| m.series.id == 14)
+    );
 }

@@ -3394,6 +3394,15 @@ fn is_finished_status(status: &str) -> bool {
 type MatchTie = (bool, bool, bool, std::cmp::Reverse<i64>);
 
 fn best_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> Option<MatchResult> {
+    best_series_match_among(item, all_meta, |_| true)
+}
+
+/// The best match among the rows `may_match` admits.
+fn best_series_match_among(
+    item: &RssItem,
+    all_meta: &[SeriesMeta],
+    may_match: impl Fn(&SeriesMeta) -> bool,
+) -> Option<MatchResult> {
     let parsed = parse_release(item);
     let item_tokens = auto_search::token_set(&parsed.normalized_title);
     let item_core_tokens = auto_search::token_set(&parsed.core_title);
@@ -3408,7 +3417,7 @@ fn best_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> Option<MatchRes
     };
 
     let mut best: Option<(f32, MatchTie, MatchResult)> = None;
-    for meta in all_meta {
+    for meta in all_meta.iter().filter(|meta| may_match(meta)) {
         let Some((score, tie, result)) = match_against(&parsed, &item_view, meta, all_meta) else {
             continue;
         };
@@ -3602,11 +3611,11 @@ impl SeriesMatch {
 
 /// `best_series_match`, then `identify` on the winner. When another entry
 /// of the winner's franchise fits the release better, that entry takes it
-/// if it is a tracked series the release also matches; otherwise nothing
-/// does. Never a runner-up by score: the runner-up is the series the
-/// release fits worse. When another tracked series fits it just as well
-/// (a tie), neither takes it, as Sonarr rejects a release two library
-/// series match.
+/// if it is a tracked series the release also matches; otherwise only a
+/// tracked series that the year in the title is does. Never a runner-up by
+/// score: the runner-up is the series the release fits worse. When
+/// another tracked series fits it just as well (a tie), neither takes it,
+/// as Sonarr rejects a release two library series match.
 fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMatch {
     let Some(winner) = best_series_match(item, all_meta) else {
         return SeriesMatch::None;
@@ -3639,8 +3648,7 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
         }
         _ => return SeriesMatch::Found(winner),
     };
-    let rival_row = row_for(rival.entry);
-    if let Some(row) = rival_row {
+    if let Some(row) = rival.entry.and_then(row_for) {
         let parsed = parse_release(item);
         let item_tokens = auto_search::token_set(&parsed.normalized_title);
         let item_core_tokens = auto_search::token_set(&parsed.core_title);
@@ -3657,7 +3665,18 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
             return SeriesMatch::Found(result);
         }
     }
-    SeriesMatch::LooksLike { winner, rival }
+    // The winner's franchise need not hold the show the title is about,
+    // and the library still may: the series that the year beside the name
+    // is takes it (`Pocket Monsters (2023) - 05`), by its own franchise.
+    let by_year = best_series_match_among(item, all_meta, |m| {
+        m.franchise
+            .as_ref()
+            .is_some_and(|f| identify::is_target_by_year(f, &winner.parsed.title))
+    });
+    match by_year {
+        Some(result) => SeriesMatch::Found(result),
+        None => SeriesMatch::LooksLike { winner, rival },
+    }
 }
 
 fn canonical_family_key(family: &[SeriesMeta]) -> String {

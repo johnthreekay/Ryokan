@@ -161,8 +161,9 @@ impl IdentityVerdict {
 }
 
 /// The identify verdict stamped on a candidate: the other entry it
-/// looks like (a rival or a tie), and for a rival the tier its claim
-/// rests on (`Tier::as_str`).
+/// looks like (a rival or a tie; a title with no `entry` for a show
+/// outside the franchise), and for a rival the tier its claim rests on
+/// (`Tier::as_str`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct IdentityNote {
     pub verdict: IdentityVerdict,
@@ -195,7 +196,7 @@ impl IdentityNote {
             },
             Verdict::Rival(r) => IdentityNote {
                 verdict: IdentityVerdict::Rival,
-                entry: Some(r.entry),
+                entry: r.entry,
                 entry_title: r.title.clone(),
                 tier: Some(r.tier.as_str().to_string()),
             },
@@ -209,10 +210,10 @@ impl IdentityNote {
             out.push_str(&format!(" tier={tier}"));
         }
         if let Some(entry) = self.entry {
-            out.push_str(&format!(
-                " entry={entry} entry_title={:?}",
-                self.entry_title
-            ));
+            out.push_str(&format!(" entry={entry}"));
+        }
+        if !self.entry_title.is_empty() {
+            out.push_str(&format!(" entry_title={:?}", self.entry_title));
         }
         out
     }
@@ -408,7 +409,7 @@ mod tests {
             );
         }
         let rival = IdentityNote::from_verdict(&Verdict::Rival(Rival {
-            entry: 14719,
+            entry: Some(14719),
             title: "JoJo no Kimyou na Bouken (TV)".to_string(),
             tier: Tier::NamesFully,
             reason: String::new(),
@@ -418,6 +419,18 @@ mod tests {
             "identity=rival tier=names_fully entry=14719 entry_title=\"JoJo no Kimyou na Bouken (TV)\""
         );
         assert_eq!(rival.looks_like(), Some("JoJo no Kimyou na Bouken (TV)"));
+        // A show by its year, which is no entry of the franchise.
+        let by_year = IdentityNote::from_verdict(&Verdict::Rival(Rival {
+            entry: None,
+            title: "Pocket Monsters (2023)".to_string(),
+            tier: Tier::Structure,
+            reason: String::new(),
+        }));
+        assert_eq!(
+            by_year.log_fragment(),
+            "identity=rival tier=structure entry_title=\"Pocket Monsters (2023)\""
+        );
+        assert_eq!(by_year.looks_like(), Some("Pocket Monsters (2023)"));
         let target = IdentityNote::from_verdict(&Verdict::Target);
         assert_eq!(target.log_fragment(), "identity=target");
         assert_eq!(target.looks_like(), None);
