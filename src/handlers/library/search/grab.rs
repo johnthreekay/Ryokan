@@ -7,6 +7,7 @@ use axum::{
 };
 
 use crate::AppState;
+use crate::handlers::grab::outlive_request;
 use crate::models::episode_tags;
 use crate::models::log::LogCategory;
 use crate::services::anilist::AnimeDetail;
@@ -96,6 +97,14 @@ pub async fn grab_batch_result(
     State(state): State<AppState>,
     Path(request_id): Path<i64>,
     Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    outlive_request(send_batch(state, request_id, body)).await
+}
+
+async fn send_batch(
+    state: AppState,
+    request_id: i64,
+    body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await
@@ -390,6 +399,15 @@ pub async fn grab_interactive_result(
     State(state): State<AppState>,
     Path((request_id, episode_number)): Path<(i64, i32)>,
     Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    outlive_request(send_episode(state, request_id, episode_number, body)).await
+}
+
+async fn send_episode(
+    state: AppState,
+    request_id: i64,
+    episode_number: i32,
+    body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let (tracked_row, _, detail) = resolve_series_context(&state.db, request_id)
         .await

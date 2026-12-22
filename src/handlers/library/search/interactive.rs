@@ -666,6 +666,14 @@ pub async fn search_batch_releases(
     Path(request_id): Path<i64>,
     Query(q): Query<AutoSearchQuery>,
 ) -> Result<Json<auto_search::AutoSearchReport>, (axum::http::StatusCode, String)> {
+    crate::handlers::grab::outlive_request(search_and_send_batch(state, request_id, q)).await
+}
+
+async fn search_and_send_batch(
+    state: AppState,
+    request_id: i64,
+    q: AutoSearchQuery,
+) -> Result<Json<auto_search::AutoSearchReport>, (axum::http::StatusCode, String)> {
     let progress_handle = match progress::sanitize_progress_id(q.progress_id.as_deref()) {
         Some(id) => Some(state.progress.register(id).await),
         None => None,

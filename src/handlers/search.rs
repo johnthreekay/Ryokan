@@ -889,6 +889,13 @@ pub async fn grab_release(
     State(state): State<AppState>,
     Json(form): Json<GrabForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    super::grab::outlive_request(send_release(state, form)).await
+}
+
+async fn send_release(
+    state: AppState,
+    form: GrabForm,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     // A supplied hash has to be a real one (qBittorrent reads `all` as
     // every torrent); see `download_client::normalize_info_hash`.
     let form_hash = match form.info_hash.as_deref().unwrap_or("").trim() {

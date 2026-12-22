@@ -1650,12 +1650,15 @@ mod handler_endpoints {
     /// a no-op.
     struct GrabRecordingClient {
         add_calls: Mutex<Vec<(String, String)>>, // (url, info_hash)
+        /// How long an add takes to be answered.
+        add_takes: std::time::Duration,
     }
 
     impl GrabRecordingClient {
         fn new() -> Self {
             Self {
                 add_calls: Mutex::new(Vec::new()),
+                add_takes: std::time::Duration::ZERO,
             }
         }
         fn add_calls(&self) -> Vec<(String, String)> {
@@ -1677,6 +1680,7 @@ mod handler_endpoints {
                 .lock()
                 .unwrap()
                 .push((url.to_string(), info_hash.to_string()));
+            tokio::time::sleep(self.add_takes).await;
             Ok(crate::services::download_client::AddOutcome::Added)
         }
         async fn add_torrent_with_file_filter(
@@ -1804,6 +1808,92 @@ mod handler_endpoints {
         .await
         .unwrap();
         assert_eq!(tag_count, 1);
+    }
+
+    /// The page is closed while the client is still taking the release.
+    /// The grab is recorded all the same: its episodes, their tags and
+    /// what follows the add.
+    #[tokio::test]
+    async fn a_grab_is_recorded_though_its_page_leaves_during_the_add() {
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        use axum::extract::{Json, Path, State};
+
+        for batch in [false, true] {
+            let db = in_memory_pool().await;
+            let anilist_id: i64 = 801;
+            let series_id = seed_series(&db, anilist_id, "Grab Show").await;
+            let mut detail = empty_anime_detail(anilist_id, "Grab Show");
+            detail.episodes = Some(3);
+            crate::models::metadata_cache::upsert(&db, series_id, anilist_id, None, &detail)
+                .await
+                .unwrap();
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(GrabRecordingClient {
+                add_takes: std::time::Duration::from_millis(300),
+                ..GrabRecordingClient::new()
+            });
+            install_grab_pool(
+                &state,
+                client.clone() as Arc<dyn crate::services::download_client::DownloadClient>,
+            )
+            .await;
+            let hash = "0123456789abcdef0123456789abcdef01234567";
+            let body = serde_json::json!({
+                "url": format!("magnet:?xt=urn:btih:{hash}"),
+                "title": if batch {
+                    "[Group] Grab Show - 01-03 (1080p) [WEB]"
+                } else {
+                    "[Group] Grab Show - 03 (1080p) [WEB].mkv"
+                },
+                "group": "Group",
+                "resolution": "1080p",
+                "info_hash": hash,
+            });
+
+            let page = async {
+                if batch {
+                    super::super::grab::grab_batch_result(
+                        State(state.clone()),
+                        Path(anilist_id),
+                        Json(body),
+                    )
+                    .await
+                } else {
+                    super::super::grab::grab_interactive_result(
+                        State(state.clone()),
+                        Path((anilist_id, 3_i32)),
+                        Json(body),
+                    )
+                    .await
+                }
+            };
+            let cut = tokio::time::timeout(std::time::Duration::from_millis(150), page).await;
+            assert!(cut.is_err(), "the add had not answered yet");
+            assert_eq!(client.add_calls().len(), 1);
+
+            let wanted: Vec<i32> = if batch { vec![1, 2, 3] } else { vec![3] };
+            let mut tagged: Vec<i32> = Vec::new();
+            for _ in 0..200 {
+                tagged = sqlx::query_scalar(
+                    "SELECT episode_number FROM episode_quality_tags \
+                     WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+                )
+                .bind(series_id)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+                if tagged == wanted {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(tagged, wanted, "batch={batch}");
+            let grab = crate::models::grabbed_torrents::get_all_pending(&db)
+                .await
+                .unwrap();
+            assert_eq!(grab.len(), 1);
+            assert_eq!(grab[0].episode_numbers, wanted, "batch={batch}");
+        }
     }
 
     /// A page open on a removed series sends its library id, which must

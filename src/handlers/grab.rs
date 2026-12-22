@@ -487,6 +487,29 @@ pub async fn grab_preview(
     State(state): State<AppState>,
     Json(form): Json<GrabPreviewForm>,
 ) -> Result<Json<GrabPreviewCreated>, (StatusCode, String)> {
+    outlive_request(add_for_preview(state, form)).await
+}
+
+/// Run what a handler does once it asks a download client for a release,
+/// to its end, though the page that asked is closed or reloaded meanwhile.
+/// axum drops a handler with its request, and an add can take many
+/// seconds: cut there, the client keeps a download Ryokan has not recorded,
+/// narrowed or taken back.
+pub(crate) async fn outlive_request<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, (StatusCode, String)>> + Send + 'static,
+) -> Result<T, (StatusCode, String)> {
+    tokio::spawn(work).await.unwrap_or_else(|e| {
+        Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The grab stopped before it was done: {e}"),
+        ))
+    })
+}
+
+async fn add_for_preview(
+    state: AppState,
+    form: GrabPreviewForm,
+) -> Result<Json<GrabPreviewCreated>, (StatusCode, String)> {
     if form.url.trim().is_empty() || form.info_hash.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -587,6 +610,17 @@ pub async fn grab_preview(
         };
     }
     let lost = grab_without_download(&state.db, &*client, dispatch_client_id, &info_hash).await;
+    let ended = || {
+        (
+            StatusCode::GATEWAY_TIMEOUT,
+            "The download client took too long to add the release. Try again.".to_string(),
+        )
+    };
+    // Kept for the take-back below, when the row itself is gone.
+    let row = pending_grabs::get(&state.db, &preview_id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(ended)?;
     let outcome = match client.add_torrent_paused(&form.url, &info_hash).await {
         Ok(v) => v,
         Err(e) => {
@@ -604,20 +638,27 @@ pub async fn grab_preview(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if !row_kept {
-        // The walkaway sweep dropped the row while the add ran, so
-        // nothing would resume or cancel the paused torrent. Take back
-        // what this add created, unless another preview has the hash now.
-        // Files stay, as in `take_back_preview`.
+        // The picker was closed while the add ran, or the walkaway sweep
+        // dropped the row, so nothing would resume or cancel the paused
+        // torrent. Take back what this add created, unless another
+        // preview has the hash now.
         let taken_over = pending_grabs::get_by_hash(&state.db, &info_hash)
             .await
             .map_or(true, |row| row.is_some());
-        if we_added && !taken_over {
-            let _ = client.delete(&info_hash, false).await;
+        let row = pending_grabs::PendingGrab {
+            we_added_torrent: we_added,
+            ..row
+        };
+        if !taken_over && let Err(e) = take_back_preview(&state.db, &*client, &row).await {
+            tracing::warn!(
+                target: "ryokan::handlers::grab",
+                preview_id = %preview_id,
+                hash = %info_hash,
+                error = %e,
+                "could not take back the torrent of a preview that ended during its add"
+            );
         }
-        return Err((
-            StatusCode::GATEWAY_TIMEOUT,
-            "The download client took too long to add the release. Try again.".to_string(),
-        ));
+        return Err(ended());
     }
 
     // Wait for the file list in the background. qBit may have it already;
@@ -1312,8 +1353,8 @@ pub async fn grab_cancel(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // By hash when the page left before the preview answered with an id.
     // Otherwise the walkaway sweep would grab every file. A cancel during
-    // the add drops the reserved row, and `grab_preview` then takes back
-    // the torrent it added.
+    // the add drops the reserved row, and `add_for_preview`, which goes on
+    // without its page, then takes back the torrent it added.
     let by_hash = form
         .info_hash
         .as_deref()
@@ -3008,6 +3049,9 @@ mod tests {
         /// The paused add skips every file, as on all but Deluge.
         add_skips_files: bool,
         list_fails: bool,
+        /// How long the paused add waits for the file list before it
+        /// answers, with the torrent in the client all the while.
+        add_takes: std::time::Duration,
     }
 
     impl HoldingClient {
@@ -3035,6 +3079,8 @@ mod tests {
             if self.held().is_some() {
                 return Ok(AddOutcome::AlreadyPresent);
             }
+            self.hold(true, true);
+            tokio::time::sleep(self.add_takes).await;
             self.hold(!self.add_skips_files, false);
             Ok(AddOutcome::Added)
         }
@@ -3159,6 +3205,87 @@ mod tests {
         .await
         .expect("confirm");
         assert!(result.ok);
+    }
+
+    /// The page is closed or reloaded while the picker still waits for the
+    /// file list: its request is cut, and the cancel it sends on the way
+    /// out has only the hash. The add ends without its page, and the
+    /// torrent goes.
+    #[tokio::test]
+    async fn a_page_that_leaves_during_the_add_leaves_no_torrent_behind() {
+        let client = std::sync::Arc::new(HoldingClient {
+            add_skips_files: true,
+            add_takes: std::time::Duration::from_millis(300),
+            ..Default::default()
+        });
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            open_pack(&state, series_id),
+        )
+        .await;
+        assert!(cut.is_err(), "the add had not answered yet");
+        assert_eq!(client.held(), Some((vec![true; 3], true)));
+        let _ = grab_cancel(
+            State(state.clone()),
+            Json(GrabCancelForm {
+                preview_id: String::new(),
+                info_hash: Some(VALID_HASH.into()),
+            }),
+        )
+        .await
+        .expect("cancel by hash");
+
+        for _ in 0..200 {
+            if client.held().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(client.held(), None, "the release would download in full");
+        assert_eq!(pending_grabs::count(&db).await.unwrap(), 0);
+    }
+
+    /// As above, but by the time the add ends another path has grabbed the
+    /// release for the library. The torrent is that grab's now.
+    #[tokio::test]
+    async fn a_page_that_leaves_during_the_add_takes_no_grab_with_it() {
+        let client = std::sync::Arc::new(HoldingClient {
+            add_skips_files: true,
+            add_takes: std::time::Duration::from_millis(300),
+            ..Default::default()
+        });
+        let db = in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            open_pack(&state, series_id),
+        )
+        .await;
+        assert!(cut.is_err(), "the add had not answered yet");
+        sqlx::query("DELETE FROM pending_grabs")
+            .execute(&db)
+            .await
+            .unwrap();
+        grabbed_torrents::record_grab(&db, VALID_HASH, PACK_TITLE, series_id, &[1, 2, 3], true)
+            .await
+            .unwrap();
+
+        let runs_whole = Some((vec![true; 3], true));
+        // Past the add's end, which first stops the torrent.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for _ in 0..200 {
+            if client.held() == runs_whole {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(client.held(), runs_whole);
     }
 
     async fn cancel_preview(state: &AppState, preview_id: String) {
