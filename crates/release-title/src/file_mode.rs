@@ -105,6 +105,12 @@ pub struct EpisodeSpan {
     /// for an OVA / special entry the marker is its name and the file an
     /// ordinary episode ([`is_tv_format`]).
     pub special: bool,
+    /// The season named right before a number that is no tag's (`S2 - 15`).
+    /// Read only where a download's numbers are placed
+    /// (`Numbering::season_of`): the number may count within the season or
+    /// be the entry's own.
+    #[serde(skip)]
+    pub marked_season: Option<i32>,
 }
 
 impl EpisodeSpan {
@@ -114,6 +120,7 @@ impl EpisodeSpan {
             first: episode,
             last: episode,
             special: false,
+            marked_season: None,
         }
     }
 
@@ -378,6 +385,7 @@ fn file_reading(title: &super::ParsedTitle, lower: &str) -> Option<EpisodeSpan> 
         first: n,
         last: n,
         special: false,
+        marked_season: None,
     })
 }
 

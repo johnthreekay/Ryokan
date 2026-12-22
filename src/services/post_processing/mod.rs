@@ -165,7 +165,7 @@ fn resolve_episode(
     claimed: &[i32],
     episode_count: i32,
 ) -> Result<ResolvedEpisode, String> {
-    let episode_offset = route_offset.unwrap_or_else(|| match span.season {
+    let episode_offset = route_offset.unwrap_or_else(|| match numbering.season_of(&span) {
         // A tag counts within its season, unless it names the TVDB season
         // the entry starts part-way into (`Numbering::tag_season`).
         Some(season) => numbering.file_offset(Some(season), span.first),
@@ -221,6 +221,7 @@ pub(crate) fn span_from_grab_episodes(episode_numbers: &[i32]) -> Option<media::
         first,
         last,
         special: false,
+        marked_season: None,
     })
 }
 
@@ -306,7 +307,7 @@ pub(crate) struct PackSeries {
 pub(crate) const OVERFLOW_ALLOWANCE: usize = 3;
 
 const SKIP_OTHER_SEASON: &str = "its name gives a later season, and this series is a first season";
-const SKIP_UNREAD_TAG: &str = "the pack runs past the series' last episode under a season number TVDB doesn't give it, so its episodes can't be told from an earlier season's";
+const SKIP_UNREAD_TAG: &str = "the pack runs past the series' last episode and its season number doesn't say whose episodes they are, so they can't be told from an earlier season's";
 const SKIP_PAST_THE_END: &str =
     "it is one of a run numbered past the series' last episode, another entry's";
 const SKIP_APART_FROM_RELEASE: &str =
@@ -486,7 +487,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             skipped.insert(*file_idx, SKIP_OTHER_SEASON);
             continue;
         }
-        if span.season.is_some()
+        if span.season.or(span.marked_season).is_some()
             && route_offset.is_none()
             && facts.get(series_id).is_some_and(|f| f.unread_tags)
         {
@@ -517,7 +518,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
 
     let reads_either = |n: &Named<'_>| {
         n.route_offset.is_none()
-            && n.span.season.is_none()
+            && n.numbering.season_of(&n.span).is_none()
             && n.numbering.reading == crate::services::numbering::Reading::Either
             && n.numbering.offset > 0
             && n.span.first > 0
@@ -3048,6 +3049,7 @@ async fn import_torrent(
                 first: 1,
                 last: 1,
                 special: true,
+                marked_season: None,
             });
             match import_special_file(
                 state,
@@ -3423,6 +3425,7 @@ async fn import_torrent(
                     first: ep_num,
                     last: ep_last,
                     special: false,
+                    marked_season: None,
                 };
                 existing.push((dest_video.clone(), span));
             }

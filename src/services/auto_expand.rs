@@ -381,7 +381,7 @@ fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAn
         if span.special && !anchors.specials_are_episodes() {
             continue;
         }
-        match span.season {
+        match numbering.season_of(&span) {
             Some(season) => match numbering.tag_prior(season) {
                 Some(prior) => tagged = Some(prior),
                 None => return 0,
@@ -671,7 +671,7 @@ async fn expand(
                         "Auto-expand: skipping '{}', its season tags can't be read for '{}'",
                         torrent_title, parent_title
                     ),
-                    "it runs past the series' last episode under a season number TVDB doesn't give it",
+                    "it runs past the series' last episode and its season number doesn't say whose episodes they are",
                 )
                 .await;
                 return 0;

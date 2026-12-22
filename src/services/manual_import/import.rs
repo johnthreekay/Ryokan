@@ -699,6 +699,7 @@ pub async fn run_import(
                     first: ep,
                     last,
                     special: false,
+                    marked_season: None,
                 }
                 .label();
                 let old = post_processing::files_to_retire(

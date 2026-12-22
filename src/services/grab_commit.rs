@@ -1005,12 +1005,13 @@ pub(crate) fn grab_list_numbering(
 
 /// The library slots a file's parsed span lands in, by the import's rule
 /// (`resolve_episode`): a `SxxExx` name is already relative, and a bare number
-/// is read as the series' numbering says.
+/// is read as the numbering says.
 pub(crate) fn file_slot_episodes(
     span: crate::services::media::EpisodeSpan,
     numbering: impl Into<Numbering>,
 ) -> impl Iterator<Item = i32> {
-    let offset = numbering.into().file_offset(span.season, span.first);
+    let numbering = numbering.into();
+    let offset = numbering.file_offset(numbering.season_of(&span), span.first);
     // The import gives a span whose first episode is no slot nothing at
     // all (`resolve_episode`), a split part's `01-02` included.
     let first = span.first - offset;
@@ -1646,6 +1647,16 @@ mod tests {
             file_slot_episodes(span(Some(1), 25), cour.numbering).collect::<Vec<_>>(),
             vec![13]
         );
+        // The picker's files, for a release whose markers count as tags.
+        let marked = |series: &GrabSeries, n: i32| {
+            episode_numbers_for_commit("", &[format!("[Group] Show Title S1 - {n}.mkv")], series)
+        };
+        let as_tags = cour
+            .clone()
+            .with_numbering(cour.numbering.with_marks_as_tags());
+        assert_eq!(marked(&as_tags, 25), vec![13]);
+        assert!(marked(&as_tags, 12).is_empty(), "the first cour's");
+        assert_eq!(marked(&cour, 12), vec![12]);
         assert!(
             file_slot_episodes(span(Some(1), 12), cour.numbering)
                 .next()
@@ -1699,6 +1710,7 @@ mod tests {
             first: 1,
             last: 2,
             special: false,
+            marked_season: None,
         };
         assert!(file_slot_episodes(multi, sbr.numbering).next().is_none());
         assert_eq!(

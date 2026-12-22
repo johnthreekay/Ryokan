@@ -116,6 +116,7 @@ impl EpisodeFile {
             first: self.episode_number,
             last: self.episode_last,
             special: self.is_special,
+            marked_season: None,
         }
     }
 }
@@ -2430,6 +2431,7 @@ mod tests {
             first: 5,
             last: 6,
             special: false,
+            marked_season: None,
         };
         assert!(s.is_multi());
         assert_eq!(s.count(), 2);

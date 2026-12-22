@@ -156,6 +156,11 @@ pub struct Numbering {
     /// and never also an earlier one counted on (see
     /// [`Numbering::accepts`]).
     pub own_count: Option<i32>,
+    /// The files' numbers count within the season named before them as a
+    /// tag's do (`S2 - 15` is `S02E15`). Said of one release
+    /// (`cour_tags::numbering_for`), never of a series: `S2 - 05` is as
+    /// often the entry's own fifth.
+    pub marks_are_tags: bool,
 }
 
 impl Default for Numbering {
@@ -217,7 +222,8 @@ pub fn setting_hint(
 /// The season of the title's episode claim when it is a real season tag
 /// (`S01E07`, `1x07`), the claim [`Numbering::for_tag`] reads within its
 /// season. A season marker before a bare number (`S2 - 05`) is not one:
-/// the import reads those as bare numbers.
+/// the import reads those as bare numbers, unless the release shows that
+/// they count as tags ([`Numbering::marks_are_tags`]).
 pub fn season_tag(parsed: &crate::services::release_title::ParsedTitle) -> Option<i32> {
     parsed
         .episodes
@@ -234,6 +240,7 @@ impl Numbering {
             reading: Reading::Relative,
             tag_season: None,
             own_count: None,
+            marks_are_tags: false,
         }
     }
 
@@ -261,6 +268,7 @@ impl Numbering {
             reading,
             tag_season: None,
             own_count: None,
+            marks_are_tags: false,
         }
     }
 
@@ -277,6 +285,24 @@ impl Numbering {
     /// ([`Numbering::tag_season`]).
     pub fn with_tag_season(self, tag_season: Option<TagSeason>) -> Self {
         Numbering { tag_season, ..self }
+    }
+
+    /// The same rule for a release whose season markers count as tags
+    /// ([`Numbering::marks_are_tags`]).
+    pub fn with_marks_as_tags(self) -> Self {
+        Numbering {
+            marks_are_tags: true,
+            ..self
+        }
+    }
+
+    /// The season a file's number counts within: its tag's, or its
+    /// marker's where this release's markers count as tags.
+    pub fn season_of(&self, span: &crate::services::media::EpisodeSpan) -> Option<i32> {
+        span.season.or_else(|| {
+            span.marked_season
+                .filter(|season| self.marks_are_tags && self.tag_counts_on(*season))
+        })
     }
 
     /// The offset absolute numbers carry, 0 when none are read (no
@@ -433,8 +459,9 @@ impl Numbering {
             })
     }
 
-    /// The offset a file name's span (`season` set only for a real tag)
-    /// starting at `first` is read with: a tag counts within its season
+    /// The offset a file name's span (`season` from
+    /// [`Numbering::season_of`]) starting at `first` is read with: a tag
+    /// counts within its season
     /// (offset 0) unless it names [`Numbering::tag_season`]; a bare number
     /// per [`Numbering::run_offset`].
     pub fn file_offset(&self, season: Option<i32>, first: i32) -> i32 {
@@ -639,6 +666,32 @@ mod tests {
         assert!(ona.for_tag(Some(1)).accepts(&set(&[14]), 1));
         assert!(!ona.for_tag(Some(1)).accepts(&set(&[1]), 1));
         assert!(ona.for_tag(None).accepts(&set(&[1]), 1));
+    }
+
+    /// `S2 - 15` is `S02E15` only for a release said to be numbered so, and
+    /// only behind the marker of the season the entry sits in.
+    #[test]
+    fn a_marker_is_a_tag_only_where_the_release_says_so() {
+        let span = |name: &str| crate::services::media::parse_episode_span(name).unwrap();
+        let marked = span("re zero kara hajimeru isekai seikatsu s2 - 15.mkv");
+        assert_eq!((marked.season, marked.marked_season), (None, Some(2)));
+        let series = Numbering::resolve(38, OffsetSource::Rule, NumberingSetting::Automatic)
+            .with_tag_season(Some(TagSeason {
+                season: 2,
+                prior: 13,
+            }));
+        let release = series.with_marks_as_tags();
+        assert_eq!(series.season_of(&marked), None);
+        assert_eq!(release.season_of(&marked), Some(2));
+        assert_eq!(release.file_offset(release.season_of(&marked), 15), 13);
+        for (name, season) in [
+            ("show s02e15.mkv", Some(2)),
+            ("show s3 - 15.mkv", None),
+            ("show - 40.mkv", None),
+        ] {
+            assert_eq!(release.season_of(&span(name)), season, "{name}");
+            assert_eq!(series.season_of(&span(name)), season, "{name}");
+        }
     }
 
     #[test]

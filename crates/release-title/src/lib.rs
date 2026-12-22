@@ -435,6 +435,7 @@ impl ParsedTitle {
                     first: claim.last,
                     last: claim.last,
                     special: self.file_special(),
+                    marked_season: None,
                 });
             }
             let first = claim.list.first().copied().unwrap_or(claim.first);
@@ -463,13 +464,17 @@ impl ParsedTitle {
                 claim.last
             };
             // Only a tag names a file's season: the import and the scanner
-            // read `S3 - 01` as a relative episode with no season.
-            let season = claim.season.filter(|_| claim.rule == ClaimRule::Tag);
+            // read `S3 - 01` as a relative episode with no season. A part
+            // stated beside the marker may be what the number counts in.
+            let tagged = claim.rule == ClaimRule::Tag;
             return Some(file_mode::EpisodeSpan {
-                season,
+                season: claim.season.filter(|_| tagged),
                 first,
                 last,
                 special: self.file_special(),
+                marked_season: claim
+                    .season
+                    .filter(|_| !tagged && self.seasons.part.is_none()),
             });
         }
         // `Chihayafuru 2 - OVA - ...`: a bare special names no episode,
@@ -482,6 +487,7 @@ impl ParsedTitle {
             first: n,
             last: n,
             special: self.file_special(),
+            marked_season: None,
         })
     }
 
