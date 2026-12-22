@@ -62,7 +62,7 @@ pub(super) struct FakeWeb {
     /// Those that are running.
     running: Vec<&'static str>,
     /// The daemon the web process is on.
-    on: Option<&'static str>,
+    pub(super) on: Option<&'static str>,
     /// What `default_daemon` names in the web process's own config.
     default_daemon: &'static str,
     /// The running daemons with the Label plugin on.

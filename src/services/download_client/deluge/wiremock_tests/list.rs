@@ -309,3 +309,68 @@ async fn an_empty_list_that_cannot_be_checked_is_an_error() {
     let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
     assert_eq!(client.list_scoped().await.unwrap_err(), "boom");
 }
+
+/// The label is gone and the web UI has restarted, so the next login makes
+/// the label again before any list can miss it. The torrents that had it
+/// are still owed it.
+#[tokio::test]
+async fn a_label_made_again_by_the_login_is_put_back_too() {
+    let (_server, web, client) = two_downloads().await;
+    {
+        let mut web = web.lock().unwrap();
+        web.remove_label("ryokan-test");
+        web.on = None;
+    }
+    assert_eq!(listed(&client).await, [FIRST, SECOND]);
+    assert_eq!(web.lock().unwrap().torrents[SONARRS], "tv-sonarr");
+}
+
+/// The Downloads page lists every few seconds, also while the
+/// post-processing pass is putting a removed label back. Each list has
+/// every download or is an error.
+#[tokio::test]
+async fn no_list_is_taken_while_the_label_is_put_back() {
+    let mut short = 0;
+    for _ in 0..40 {
+        let (_server, web, client) = two_downloads().await;
+        web.lock().unwrap().remove_label("ryokan-test");
+        let client = Arc::new(client);
+        let mut lists = Vec::new();
+        for i in 0..4u64 {
+            let client = client.clone();
+            lists.push(tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_micros(700 * i)).await;
+                client.list_scoped().await
+            }));
+        }
+        for list in lists {
+            short += usize::from(list.await.unwrap().is_ok_and(|items| items.len() < 2));
+        }
+    }
+    assert_eq!(short, 0, "lists without every download, and no error");
+}
+
+/// The caller of a list can stop waiting for it (the *arr queue does after
+/// five seconds). When that cuts off a label being put back, the next list
+/// finishes it.
+#[tokio::test]
+async fn a_label_put_back_half_way_is_finished_by_the_next_list() {
+    let (_server, web, client) = two_downloads().await;
+    web.lock().unwrap().remove_label("ryokan-test");
+    let mut list = Box::pin(client.list_scoped());
+    // Cut off as soon as the label is there again.
+    while !web
+        .lock()
+        .unwrap()
+        .labels
+        .contains(&"ryokan-test".to_string())
+    {
+        tokio::select! {
+            biased;
+            _ = &mut list => panic!("finished before the cut"),
+            _ = tokio::time::sleep(std::time::Duration::from_micros(50)) => {}
+        }
+    }
+    drop(list);
+    assert_eq!(listed(&client).await, [FIRST, SECOND]);
+}
