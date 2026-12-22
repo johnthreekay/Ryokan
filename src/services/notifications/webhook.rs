@@ -29,32 +29,26 @@ const WEBHOOK_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// can be tens of KB of HTML.
 const RESPONSE_BODY_LOG_CAP: usize = 256;
 
+/// How many redirects one event is taken along.
+const MAX_REDIRECTS: usize = 4;
+
 /// Shared by the webhook and Discord senders. No cookie store.
 ///
-/// A redirect is followed only on the same receiver, and no request
-/// carries a `Referer`: the address is as secret as the headers (ntfy,
-/// Gotify and Home Assistant carry a token in it, Discord in its path).
-/// reqwest's default follows any host, drops only `Authorization` and
-/// cookies, and names the first address in `Referer`, which would hand
-/// a custom `X-Api-Key` and the token to wherever a redirect pointed. A
-/// redirect not followed is reported with its status like any failure.
+/// It follows no redirect itself and sends no `Referer`: the address is
+/// as secret as the headers (ntfy, Gotify and Home Assistant carry a
+/// token in it, Discord in its path). reqwest's default follows any
+/// host, drops only `Authorization` and cookies, and names the first
+/// address in `Referer`, which would hand a custom `X-Api-Key` and the
+/// token to wherever a redirect pointed. It also turns a 301 or 302 into
+/// a GET with no body. [`post_event`] follows the ones that stay on the
+/// receiver.
 pub static WEBHOOK_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
         .timeout(WEBHOOK_REQUEST_TIMEOUT)
         .pool_max_idle_per_host(8)
         .referer(false)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            let same_receiver = attempt
-                .previous()
-                .first()
-                .is_some_and(|first| same_receiver(first, attempt.url()));
-            if same_receiver && attempt.previous().len() < 5 {
-                attempt.follow()
-            } else {
-                attempt.stop()
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("building the webhook reqwest client should not fail")
 });
@@ -73,6 +67,23 @@ fn same_receiver(first: &reqwest::Url, next: &reqwest::Url) -> bool {
         && first.port_or_known_default() == Some(80)
         && next.port_or_known_default() == Some(443);
     same_origin || upgrade
+}
+
+/// Whether the event is sent on to `next`, where a redirect points.
+///
+/// 307 and 308 ask for the same request again. A 301 or 302 does not say
+/// so, but one to the same address is a proxy's move to HTTPS or a
+/// trailing slash. One to another page is for a person, such as a
+/// sign-in form, and a form can answer the event with a 200.
+fn takes_the_event(status: u16, first: &reqwest::Url, next: &reqwest::Url) -> bool {
+    let same_address = first.path().trim_end_matches('/') == next.path().trim_end_matches('/')
+        && first.query() == next.query();
+    same_receiver(first, next)
+        && match status {
+            307 | 308 => true,
+            301 | 302 => same_address,
+            _ => false,
+        }
 }
 
 /// `notification_providers.config_json` for `kind = 'webhook'`.
@@ -212,11 +223,39 @@ impl NotificationProvider for WebhookProvider {
     }
 
     async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
-        let (body, headers) = build_request(event, &self.config)?;
+        let answer = post_event(&self.config, event).await?;
+        if answer.status.is_success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "receiver returned {} ({}): {}",
+                answer.status.as_u16(),
+                answer.status.canonical_reason().unwrap_or(""),
+                answer.body
+            ))
+        }
+    }
+}
+
+/// What the receiver answered.
+struct Answer {
+    status: reqwest::StatusCode,
+    /// Its body, cut for the log, or for a redirect that was not followed
+    /// a sentence saying so.
+    body: String,
+}
+
+/// Send one event, along with any redirect [`takes_the_event`] allows.
+async fn post_event(config: &WebhookConfig, event: &NotificationEvent) -> Result<Answer, String> {
+    let (body, headers) = build_request(event, config)?;
+    let first = reqwest::Url::parse(&config.url).map_err(|e| format!("URL parse failed: {e}"))?;
+    let mut url = first.clone();
+    let mut followed = 0;
+    loop {
         let response = match WEBHOOK_HTTP_CLIENT
-            .post(&self.config.url)
-            .headers(headers)
-            .body(body)
+            .post(url)
+            .headers(headers.clone())
+            .body(body.clone())
             .send()
             .await
         {
@@ -229,20 +268,37 @@ impl NotificationProvider for WebhookProvider {
             }
             Err(e) => return Err(format!("transport error: {}", e.without_url())),
         };
-
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if status.is_success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "receiver returned {} ({}): {}",
-                status.as_u16(),
-                status.canonical_reason().unwrap_or(""),
-                truncate(&body, RESPONSE_BODY_LOG_CAP)
-            ))
+        let Some(next) = redirect_target(&response) else {
+            let body = response.text().await.unwrap_or_default();
+            return Ok(Answer {
+                status,
+                body: truncate(&body, RESPONSE_BODY_LOG_CAP),
+            });
+        };
+        if followed < MAX_REDIRECTS && takes_the_event(status.as_u16(), &first, &next) {
+            followed += 1;
+            url = next;
+            continue;
         }
+        // Only the host: the rest of the address can hold a token.
+        return Ok(Answer {
+            status,
+            body: format!(
+                "it redirects to another address on {}, so the event was not delivered. Enter the address that accepts it",
+                next.origin().ascii_serialization()
+            ),
+        });
     }
+}
+
+/// Where a redirect answer points. `None` for any other answer.
+fn redirect_target(response: &reqwest::Response) -> Option<reqwest::Url> {
+    if !response.status().is_redirection() {
+        return None;
+    }
+    let location = response.headers().get(reqwest::header::LOCATION)?;
+    response.url().join(location.to_str().ok()?).ok()
 }
 
 /// The body bytes and headers for one delivery, shared by `send` and
@@ -339,28 +395,10 @@ pub async fn send_test(
     provider: &WebhookProvider,
     event: &NotificationEvent,
 ) -> Result<TestSendResult, String> {
-    let (body, headers) = build_request(event, &provider.config)?;
-    let response = match WEBHOOK_HTTP_CLIENT
-        .post(&provider.config.url)
-        .headers(headers)
-        .body(body)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) if e.is_timeout() => {
-            return Err(format!(
-                "request timed out after {}s",
-                WEBHOOK_REQUEST_TIMEOUT.as_secs()
-            ));
-        }
-        Err(e) => return Err(format!("transport error: {}", e.without_url())),
-    };
-    let status = response.status().as_u16();
-    let body_text = response.text().await.unwrap_or_default();
+    let answer = post_event(&provider.config, event).await?;
     Ok(TestSendResult {
-        status,
-        body: truncate(&body_text, RESPONSE_BODY_LOG_CAP),
+        status: answer.status.as_u16(),
+        body: answer.body,
     })
 }
 
@@ -495,6 +533,37 @@ mod tests {
         let secure = url("https://ntfy.lan/topic");
         assert!(!same_receiver(&secure, &url("http://ntfy.lan/topic")));
         assert!(!same_receiver(&secure, &url("http://ntfy.lan:443/topic")));
+    }
+
+    #[test]
+    fn a_redirect_takes_the_event_only_where_it_still_goes_to_the_receiver() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        let first = url("http://ntfy.lan/topic?auth=t");
+        let moved = url("https://ntfy.lan/topic?auth=t");
+        let slash = url("http://ntfy.lan/topic/?auth=t");
+        let sign_in = url("http://ntfy.lan/login?rd=/topic");
+        for status in [301, 302] {
+            assert!(takes_the_event(status, &first, &moved), "{status}");
+            assert!(takes_the_event(status, &first, &slash), "{status}");
+            assert!(!takes_the_event(status, &first, &sign_in), "{status}");
+        }
+        // These two ask for the same request at the other address.
+        for status in [307, 308] {
+            assert!(takes_the_event(status, &first, &moved), "{status}");
+            assert!(takes_the_event(status, &first, &sign_in), "{status}");
+        }
+        // "See the result over there": nothing is to be sent again.
+        assert!(!takes_the_event(303, &first, &slash));
+        assert!(!takes_the_event(
+            301,
+            &first,
+            &url("https://sso.lan/topic?auth=t")
+        ));
+        assert!(!takes_the_event(
+            308,
+            &first,
+            &url("https://sso.lan/topic?auth=t")
+        ));
     }
 
     #[test]
