@@ -112,6 +112,30 @@ fn an_entry_tmdb_leaves_out_comes_with_the_season_it_is_in() {
     }
 }
 
+/// A cour TVDB keeps inside an earlier season has a season number on TMDB
+/// alone. Against `tests/fixtures/anibridge_tmdb_only_seasons.json`, real
+/// records too.
+#[test]
+fn a_season_only_tmdb_numbers_is_its_own_entry() {
+    let data = parse_bytes(include_bytes!(
+        "../../../../tests/fixtures/anibridge_tmdb_only_seasons.json"
+    ))
+    .unwrap();
+    for (show, season, entry) in [
+        // The second half of Gintama's Silver Soul Arc, in TVDB's season 10.
+        (79895, 11, 101925),
+        // Fate/Zero and Space Dandy, one season each on TVDB.
+        (275798, 2, 11741),
+        (272849, 2, 20666),
+    ] {
+        assert_eq!(
+            found(&data, show, &[season], SeasonNumbers::Tmdb),
+            whole(&[entry], season),
+            "{show}"
+        );
+    }
+}
+
 #[test]
 fn a_season_of_a_long_entry_is_part_of_it() {
     let data = mappings();

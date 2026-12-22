@@ -208,6 +208,38 @@ pub async fn add_series(
     // Without the mappings the id is unknown, not unmapped: 503, never the
     // title-search fallback below.
     anibridge::require_loaded().await?;
+
+    // Seerr marks the requested seasons in the list the lookup gave it, so
+    // one the list lacks arrives as seasons with none monitored. That names
+    // a season Ryokan can't place, not the whole show. Refused, Seerr marks
+    // the request failed.
+    let lists_seasons = body.seasons.as_ref().is_some_and(|s| !s.is_empty());
+    if lists_seasons && requested_seasons.is_empty() && body.monitored != Some(false) {
+        let listed: Vec<i32> = body
+            .seasons
+            .iter()
+            .flatten()
+            .map(|s| s.season_number)
+            .collect();
+        let title = match body.title.as_deref() {
+            Some(title) if !title.is_empty() => title.to_string(),
+            _ => format!("TVDB {tvdb_id}"),
+        };
+        logger::warn(
+            &state.db,
+            LogCategory::Library,
+            &format!(
+                "Seerr add: nothing added for {title}. The requested season is not one Ryokan knows for this show."
+            ),
+            &format!("tvdb_id={tvdb_id}, known seasons={listed:?}. Add the season from Add New."),
+        )
+        .await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "The requested season is not one Ryokan knows for this show, so nothing was added. Add it from Add New in Ryokan.".to_string(),
+        ));
+    }
+
     // No TMDB fallback: one that equals some anime's TMDB id would add the
     // wrong show. An unmapped id goes to the title search below.
     //

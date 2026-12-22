@@ -805,6 +805,126 @@ async fn a_request_for_several_seasons_adds_and_monitors_each() {
 }
 
 #[tokio::test]
+async fn a_request_whose_season_is_not_listed_adds_nothing() {
+    // Seerr's request for a season the lookup didn't list: every season is
+    // there and none is monitored. Read as "the whole show", it added and
+    // searched every season.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    seed_show_with_specials().await;
+    let mock = mock_anilist_detail_by_id().await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let here = ryokan::test_support::seed_series(&db, 63001, "Fan Show 63001").await;
+    sqlx::query("UPDATE series SET episodes = 3, monitor_mode = 'none' WHERE id = ?")
+        .bind(here)
+        .execute(&db)
+        .await
+        .unwrap();
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let (status, _) = post_json(app, "/api/v3/series", SONARR_KEY, seerr_request(4300, &[])).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "Seerr shows it as failed");
+    assert_eq!(tracked_anilist_ids(&db).await, vec![63001]);
+    let row = series::get_by_id(&db, here).await.unwrap().unwrap();
+    assert_eq!(row.monitor_mode, "none", "the series here is left alone");
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE message LIKE '%nothing added for Fan Show%'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(logged, 1);
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+/// Requests `season` the way Seerr does: looks the show up, marks the
+/// requested number in the seasons it got and posts them back.
+async fn request_season_as_seerr(
+    app: &axum::Router,
+    tvdb_id: i64,
+    season: i64,
+) -> (Vec<i64>, StatusCode, serde_json::Value) {
+    let found = get_json(
+        app.clone(),
+        &format!("/api/v3/series/lookup?term=tvdb:{tvdb_id}"),
+        SONARR_KEY,
+    )
+    .await;
+    let mut show = found[0].clone();
+    let mut listed = Vec::new();
+    for s in show["seasons"].as_array_mut().unwrap() {
+        let number = s["seasonNumber"].as_i64().unwrap();
+        listed.push(number);
+        s["monitored"] = json!(number == season);
+    }
+    let (status, body) = post_json(
+        app.clone(),
+        "/api/v3/series",
+        SONARR_KEY,
+        json!({
+            "tvdbId": tvdb_id,
+            "title": show["title"],
+            "seasons": show["seasons"],
+            "monitored": true,
+            "seriesType": "anime",
+            "addOptions": {"ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": false},
+        }),
+    )
+    .await;
+    (listed, status, body)
+}
+
+#[tokio::test]
+async fn a_season_only_tmdb_numbers_adds_its_own_entry() {
+    // Seerr's Gintama Season 11 and Fate/Zero Season 2, with the real
+    // records: TVDB keeps both cours inside an earlier season.
+    let _gate = ENV_LOCK.lock().await;
+    for (tvdb_id, season, anilist_id, all_seasons) in [
+        (79895, 11, 101925, (0..=11).collect::<Vec<i64>>()),
+        (275798, 2, 11741, vec![0, 1, 2]),
+    ] {
+        anilist::reset_state_for_tests();
+        anibridge::seed_mappings_for_tests(include_str!(
+            "fixtures/anibridge_tmdb_only_seasons.json"
+        ))
+        .await;
+        let mock = mock_anilist_detail_by_id().await;
+        point_providers_at(&mock);
+        let db = in_memory_pool().await;
+        seed_sonarr_state(&db).await;
+        let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+
+        let (listed, status, body) = request_season_as_seerr(&app, tvdb_id, season).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            tracked_anilist_ids(&db).await,
+            vec![anilist_id],
+            "the requested season of {tvdb_id} and no other"
+        );
+        assert_eq!(listed, all_seasons, "{tvdb_id}");
+        let row = series::get_by_anilist_id(&db, anilist_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.monitor_mode, "all");
+        assert_eq!(
+            series::tvdb_ids(&db, row.id).await.unwrap(),
+            Some((tvdb_id, season as i32)),
+            "listed to Seerr under the season it asked for"
+        );
+    }
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
 async fn a_request_for_a_series_already_here_keeps_its_monitor_choices() {
     // A series under Missing Episodes with an episode turned off by hand:
     // a Seerr request for its season keeps the mode and the rows.
