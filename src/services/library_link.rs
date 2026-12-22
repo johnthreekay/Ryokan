@@ -563,7 +563,7 @@ async fn outgrows(
     let anchors = series.anchors().clone();
     // Several parses a file, and a pack can hold hundreds.
     let Ok(read) = tokio::task::spawn_blocking(move || {
-        single_entry::read(&videos_read, &anchors, Some(&franchise))
+        single_entry::read_for_a_match(&videos_read, &anchors, Some(&franchise))
     })
     .await
     else {

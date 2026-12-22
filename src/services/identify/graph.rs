@@ -14,6 +14,7 @@ use super::reading;
 use super::shared::{self, Span};
 use crate::models::local_metadata::aired_later;
 use crate::services::anime_relations;
+use crate::services::auto_search::numbered_show;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FranchiseGraph {
@@ -269,6 +270,12 @@ pub struct EntryCard {
     pub(super) final_season: Option<bool>,
     /// A movie series' part number (`Kizumonogatari II`).
     pub(super) sequence: Option<i32>,
+    /// The part numbers its romaji and English titles write, each with the
+    /// words of the show before it.
+    pub(super) counted: Vec<(Vec<String>, i32)>,
+    /// The same of its synonyms, which can count other films than the titles
+    /// do (`Naruto Movie 4` is the first `Naruto Shippuuden` one).
+    pub(super) counted_by_synonyms: Vec<(Vec<String>, i32)>,
     pub(super) frames: Frames,
     /// Reached from the target through `PREQUEL` / `SEQUEL` / `PARENT`
     /// edges alone (the target included).
@@ -545,6 +552,12 @@ impl FranchiseGraph {
         if !apart.is_empty() {
             for form in entries.iter_mut().flat_map(|e| e.names.all_mut()) {
                 form.respell(|said| reading::split(&apart, said));
+            }
+            for (show, _) in entries
+                .iter_mut()
+                .flat_map(|e| e.counted.iter_mut().chain(&mut e.counted_by_synonyms))
+            {
+                *show = reading::split(&apart, &*show);
             }
         }
         Some(Franchise {
@@ -828,6 +841,12 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         .collect();
     short_names.sort();
     short_names.dedup();
+    let counted = |titles: &mut dyn Iterator<Item = &String>| {
+        titles
+            .filter_map(|title| numbered_show(title))
+            .map(|(show, number)| (NameForm::of(&show).latin, number))
+            .collect()
+    };
     EntryCard {
         id: node.id,
         mal_id: node.mal_id,
@@ -842,6 +861,8 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         parts,
         final_season: Some(final_season),
         sequence,
+        counted: counted(&mut [&node.title_romaji, &node.title_english].into_iter()),
+        counted_by_synonyms: counted(&mut node.synonyms.iter()),
         frames: Frames {
             absolute,
             ..Frames::default()

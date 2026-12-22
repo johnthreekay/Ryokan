@@ -1971,3 +1971,51 @@ async fn a_short_the_other_special_leaves_does_not_replace_the_film() {
         assert_eq!(deleted, Vec::<String>::new(), "{hash}");
     }
 }
+
+/// A pack of films under a shorter name, grabbed whole for the second
+/// (AniList 2408). The later films are other entries, not its episodes 2
+/// to 4.
+#[tokio::test]
+async fn a_pack_of_films_gives_the_picked_one_its_own_file_alone() {
+    const FILMS: [(i64, &str, &str); 3] = [
+        (
+            2407,
+            "Keroro Gunsou Movie 1",
+            "Sergeant Keroro: The Super Duper Movie",
+        ),
+        (
+            2408,
+            "Keroro Gunsou Movie 2: Shinkai no Princess de Arimasu!",
+            "Sergeant Keroro: The Super Duper Movie 2",
+        ),
+        (
+            5290,
+            "Keroro Gunsou Movie 3: Tenkuu Daikessen de Arimasu!",
+            "Sergeant Keroro: The Super Duper Movie 3",
+        ),
+    ];
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files: Vec<String> = (1..=5)
+        .map(|n| format!("Keroro Super Duper Movie {n} [1080p] [NETFLIX].mkv"))
+        .collect();
+    let files = names(&files);
+    for (hash, episodes) in [("filmsbatch", &[][..]), ("filmsbatchlist", &[1][..])] {
+        let pack = "Keroro Super Duper Movie 1-5 [1080p] [NETFLIX]";
+        let fx = seed_import_fixture(hash, pack, episodes, true, &files).await;
+        let (id, romaji, english) = FILMS[1];
+        let others = vec![
+            relation(FILMS[0].0, FILMS[0].1, FILMS[0].2, "MOVIE", "PREQUEL"),
+            relation(FILMS[2].0, FILMS[2].1, FILMS[2].2, "MOVIE", "SEQUEL"),
+        ];
+        let titles = (romaji, english);
+        become_entry(&fx, fx.series_id, id, titles, "MOVIE", 1, 2007, others).await;
+        write_sources(&fx, &files);
+
+        let deleted = import(&fx, hash, &files).await;
+
+        let folder = english.replace(':', "");
+        assert_eq!(videos_in(&fx, &folder), [files[1]], "{hash}");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+        assert_eq!(deleted, Vec::<String>::new(), "{hash}");
+    }
+}

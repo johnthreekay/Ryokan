@@ -75,6 +75,50 @@ pub fn part_number_of_titles(titles: &[&str]) -> Option<i32> {
     None
 }
 
+/// The number a title gives its film, and the show before it, normalized:
+/// `("kizumonogatari", 2)`. Besides a part number, one that ends the title or
+/// stands before its subtitle (`Broken Blade 2`, `Boukoku no Akito 2 - ...`),
+/// and a numeral with a full stop (`[Heaven's Feel] II. lost butterfly`).
+/// The show is written without its apostrophes, as `identify` reads names.
+pub(crate) fn numbered_show(title: &str) -> Option<(String, i32)> {
+    static RE_LAST_NUMBER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[\s#](\d{1,2})(?:\s*:|\s+-\s|\s*$)").unwrap());
+    let title = title.replace(". ", " ").replace(['\'', '\u{2019}'], "");
+    if let Some(part) = part_number_of_titles(&[&title]) {
+        let mark = part_marks(&title, part).into_iter().next()?;
+        return Some((show_before_mark(&mark.before), part));
+    }
+    let number = RE_PART_N
+        .captures(&title)
+        .or_else(|| RE_LAST_NUMBER.captures(&title))?
+        .get(1)?;
+    let before = normalize_subtitle(&title[..number.start()]);
+    let show = show_before_mark(&before);
+    let value = number.as_str().parse().ok()?;
+    // `Movie 24` is a count, `Show 24` can be the show's name.
+    let most = if ends_in_part_word(&before) { 99 } else { 20 };
+    (!show.is_empty() && (1..=most).contains(&value)).then_some((show, value))
+}
+
+/// The show in a file's title with the number cut out of it: `Show the Movie
+/// - Chapter` is `show`.
+pub(crate) fn show_without_part_words(title: &str) -> String {
+    let words = normalize_subtitle(&title.replace(['\'', '\u{2019}'], ""));
+    if ends_in_part_word(&words) {
+        show_before_mark(&words)
+    } else {
+        title.to_string()
+    }
+}
+
+/// Whether the number is a film's by the word before it: `Movie 2`. `Part 2`
+/// can be half of one, and so can the second file of `Movie - 02`.
+pub(crate) fn numbers_a_film(title: &str) -> bool {
+    static RE_FILM_N: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:movie|film)[\s#]*(?:\d{1,2}|[ivx]+)\b").unwrap());
+    RE_FILM_N.is_match(title)
+}
+
 /// The indices of a pack's files that belong to the target, or `None`
 /// when it can't be narrowed (keeping everything beats skipping the one
 /// file wanted).
@@ -254,7 +298,30 @@ impl<'a> PartInPack<'a> {
 
     fn is_the_show(&self, mark: &PartMark) -> bool {
         let show = show_before_mark(&mark.before);
-        self.shows.iter().any(|(name, _)| *name == show)
+        self.shows
+            .iter()
+            .any(|(name, _)| *name == show || self.goes_by(name, &show))
+    }
+
+    /// Whether `show` is the target's show `name` with words left out before
+    /// it (`Keroro Super Duper Movie 2` of `Sergeant Keroro: The Super Duper
+    /// Movie 2`), or with some of the target's other title there (`Gundam
+    /// Reconguista in G`). What stands right before the number tells the
+    /// shows of a franchise apart (`Zeta Gundam: A New Translation II`), so
+    /// that is the same in both, and more than one word.
+    fn goes_by(&self, name: &str, show: &str) -> bool {
+        let words = |text: &str| -> Vec<String> {
+            text.split(' ')
+                .filter(|word| !matches!(*word, "the" | "and" | "und"))
+                .map(str::to_string)
+                .collect()
+        };
+        let (name, show) = (words(name), words(show));
+        name.len().min(show.len()) > 1
+            && (name.ends_with(&show) || show.ends_with(&name))
+            && show
+                .iter()
+                .all(|word| self.titles.contains(&format!(" {word} ")))
     }
 
     fn matched(&self, mark: &PartMark) -> Option<PartMatch> {
@@ -380,8 +447,9 @@ impl PartFile {
 /// The show each of the target's titles names before its part
 /// (`Kizumonogatari II: Nekketsu-hen`), and whether a bare number after it
 /// counts the parts. A title that writes no part gives its text before the
-/// last subtitle, unless the part is a bare numeral: `Lupin the 3rd` beside
-/// `Lupin III` is the show's name.
+/// bare number it ends in (`Girls und Panzer: Saishuushou 2`), else before
+/// the last subtitle, unless the part is a bare numeral: `Lupin the 3rd`
+/// beside `Lupin III` is the show's name.
 fn shows_of_the_part(titles: &[&String; 2], part: i32) -> Vec<(String, bool)> {
     let marks: Vec<Vec<PartMark>> = titles.iter().map(|t| part_marks(t, part)).collect();
     let worded = marks.iter().flatten().any(|mark| mark.worded);
@@ -392,6 +460,11 @@ fn shows_of_the_part(titles: &[&String; 2], part: i32) -> Vec<(String, bool)> {
             shows.push((show_before_mark(&mark.before), !of_a_film));
         }
         if marks.is_empty() && worded {
+            let whole = normalize_subtitle(title);
+            if let Some(show) = whole.strip_suffix(&format!(" {part}")) {
+                shows.push((show.to_string(), true));
+                continue;
+            }
             let last = split_subtitles(title)
                 .rsplit_once('|')
                 .map(|(rest, _)| rest.to_string());
@@ -1061,6 +1134,97 @@ mod tests {
             pick_wanted_file_indices(&another_show, &kizu_part_two()),
             None
         );
+    }
+
+    /// Files that write less of the show's name than its titles do, or
+    /// part of the other title.
+    #[test]
+    fn a_part_is_picked_under_a_shorter_name_of_its_show() {
+        let numbered = |name: &str| {
+            [1, 2, 3]
+                .map(|n| name.replace("{}", &n.to_string()))
+                .to_vec()
+        };
+        for (english, romaji, files) in [
+            (
+                "Sergeant Keroro: The Super Duper Movie 2",
+                "Keroro Gunsou Movie 2: Shinkai no Princess de Arimasu!",
+                numbered("Keroro Super Duper Movie {} [1080p] [NETFLIX].mkv"),
+            ),
+            (
+                "Berserk: The Golden Age Arc II - The Battle for Doldrey",
+                "Berserk: Ougon Jidai-hen II - Doldrey Kouryaku",
+                strings(&[
+                    "Berserk Golden Age Arc I (2012) BD 1080p.mkv",
+                    "Berserk Golden Age Arc II (2013) BD 1080p.mkv",
+                    "Berserk Golden Age Arc III (2013) BD 1080p.mkv",
+                ]),
+            ),
+            (
+                "Girls und Panzer das Finale - Part 2",
+                "Girls und Panzer: Saishuushou 2",
+                numbered(
+                    "[Group] Girls & Panzer: Saishuushou Part {} (BD 1920x1080 x264 FLAC).mkv",
+                ),
+            ),
+            (
+                "Reconguista in G the Movie II Bellri\u{2019}s Fierce Charge",
+                "Gundam: G no Reconguista II - Bellri Gekishin",
+                numbered("[Group] Gundam Reconguista in G Movie 0{} (BDRip 1080p HEVC EAC3).mkv"),
+            ),
+        ] {
+            assert_eq!(
+                pick_wanted_file_indices(&files, &detail_with_titles(english, romaji)),
+                Some(vec![1]),
+                "{english}"
+            );
+        }
+    }
+
+    /// `Mobile Suit Gundam II` is not `Zeta Gundam II`, though the longer
+    /// title has all of its words.
+    #[test]
+    fn another_shows_part_is_not_picked_under_a_shorter_name() {
+        let detail = detail_with_titles(
+            "Mobile Suit Zeta Gundam: A New Translation II - Lovers",
+            "Kidou Senshi Z Gundam II: Koibito-tachi",
+        );
+        let films = strings(&[
+            "[EG]Mobile_Suit_Gundam_Movie_I_BD(Triple-Audio)[0E19323C].mkv",
+            "[EG]Mobile_Suit_Gundam_Movie_II_BD(Triple-Audio)[B9F6FD65].mkv",
+            "[EG]Mobile_Suit_Gundam_Movie_III_BD(Triple-Audio)[47A4AA14].mkv",
+        ]);
+        assert_eq!(pick_wanted_file_indices(&films, &detail), None);
+    }
+
+    #[test]
+    fn a_title_gives_its_films_number_and_the_show_before_it() {
+        for (title, numbered) in [
+            (
+                "Kizumonogatari II: Nekketsu-hen",
+                Some(("kizumonogatari", 2)),
+            ),
+            ("Broken Blade 2", Some(("broken blade", 2))),
+            (
+                "Crayon Shin-chan Movie 24: Bakusui! Yumemi World Dai Totsugeki",
+                Some(("crayon shin chan", 24)),
+            ),
+            ("Show Title 24", None),
+            (
+                "Code Geass: Boukoku no Akito 2 - Hikisakareshi Yokuryuu",
+                Some(("code geass boukoku no akito", 2)),
+            ),
+            (
+                "Fate/stay night [Heaven's Feel] II. lost butterfly",
+                Some(("fate stay night heavens feel", 2)),
+            ),
+            ("Made in Abyss: Tabidachi no Yoake", None),
+            ("Show Title 1000", None),
+        ] {
+            let read = numbered_show(title);
+            let read = read.as_ref().map(|(show, number)| (show.as_str(), *number));
+            assert_eq!(read, numbered, "{title}");
+        }
     }
 
     #[test]

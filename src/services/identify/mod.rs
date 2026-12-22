@@ -1195,6 +1195,10 @@ fn film_part(entry: &EntryCard) -> Option<i32> {
     part.filter(|_| entry.is_single_entry())
 }
 
+pub fn part_of_the_target(franchise: &Franchise) -> Option<i32> {
+    film_part(franchise.target())
+}
+
 /// Whether one of the entry's names has the word.
 fn names_hold(entry: &EntryCard, word: &str) -> bool {
     NameFields::ALL
@@ -1325,14 +1329,21 @@ pub fn has_another_films_number(franchise: &Franchise, parsed: &ParsedTitle) -> 
     film_number(parsed).is_some_and(|number| is_another_films(franchise, number))
 }
 
+/// The name's words as the entries' names have them: one the franchise also
+/// writes apart is in its pieces.
+fn form_in(franchise: &Franchise, name: &str) -> NameForm {
+    let mut form = NameForm::of(name);
+    form.respell(|said| reading::split(&franchise.apart, said));
+    form
+}
+
 /// Whether what the words of a name leave out says it is not the target's:
 /// how often it has one (`Bocchi the Rock! Re` and `Re Re` are two films), or
 /// the number of another film.
 fn is_told_apart_by_count(franchise: &Franchise, view: &TitleView, parsed: &ParsedTitle) -> bool {
     let target = franchise.target();
     parsed.name_zones().names.iter().any(|name| {
-        let mut form = NameForm::of(name);
-        form.respell(|said| reading::split(&franchise.apart, said));
+        let form = form_in(franchise, name);
         let said_otherwise = form.latin.iter().any(|word| {
             let own: Vec<usize> = target.names.all().map(|own| own.times(word)).collect();
             own.iter().any(|n| *n > 0) && !own.contains(&form.times(word))
@@ -1361,6 +1372,234 @@ fn is_two_names(target: &EntryCard, view: &TitleView, form: &NameForm) -> bool {
                 .all(|word| form.times(word) == a.times(word) + b.times(word))
     };
     own.iter().any(|a| own.iter().any(|b| is_both(a, b)))
+}
+
+/// What a run of numbered files is to a target that is one release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOfFilms {
+    /// Nothing says it counts films. It can be the target cut in pieces.
+    No,
+    /// It counts films, and this is the target's number.
+    Counts(i32),
+    /// It counts films, and which one is the target is not known.
+    TargetUnknown,
+}
+
+/// The other entries of the franchise that are one release.
+fn other_single_entries(franchise: &Franchise) -> impl Iterator<Item = &EntryCard> {
+    let target = franchise.target().id;
+    let entries = franchise.entries.iter();
+    entries.filter(move |entry| entry.id != target && entry.is_single_entry())
+}
+
+/// The word with its long vowels written short. Titles do both, within one
+/// franchise too (`Tenchi Muyou!`, `Tenchi Muyo!`).
+fn without_long_vowels(word: &str) -> Vec<u8> {
+    let mut last = 0;
+    word.bytes()
+        .filter(|b| {
+            let long = matches!((last, b), (b'o', b'o' | b'u') | (b'u', b'u'));
+            last = *b;
+            !long
+        })
+        .collect()
+}
+
+/// [`names_hold`], long vowels written short.
+fn has_word(entry: &EntryCard, word: &str) -> bool {
+    let word = without_long_vowels(word);
+    NameFields::ALL
+        .iter()
+        .flat_map(|field| entry.names.get(*field))
+        .flat_map(|form| &form.latin)
+        .any(|written| without_long_vowels(written) == word)
+}
+
+fn has_letter(entry: &EntryCard, letter: &String) -> bool {
+    NameFields::ALL
+        .iter()
+        .flat_map(|field| entry.names.get(*field))
+        .any(|form| form.letters.contains(letter))
+}
+
+/// Whether the words stand together in one of the entry's names.
+fn has_phrase(entry: &EntryCard, words: &[String]) -> bool {
+    let words: Vec<Vec<u8>> = words.iter().map(|w| without_long_vowels(w)).collect();
+    NameFields::ALL
+        .iter()
+        .flat_map(|field| entry.names.get(*field))
+        .any(|form| {
+            let name: Vec<Vec<u8>> = form.latin.iter().map(|w| without_long_vowels(w)).collect();
+            !words.is_empty() && name.windows(words.len()).any(|part| part == words)
+        })
+}
+
+/// The words of a name by whose they are, the target's or another entry's.
+/// Bare numbers are not counted.
+#[derive(Default)]
+struct FilmWords {
+    ours: Vec<String>,
+    theirs: usize,
+    shared: usize,
+    unknown: usize,
+}
+
+impl FilmWords {
+    fn of(franchise: &Franchise, others: &[&EntryCard], name: &str) -> Self {
+        let target = franchise.target();
+        let mut words = Self::default();
+        for word in form_in(franchise, name).latin {
+            // A synonym's `Movie 4` counts other films than `Shippuuden
+            // Movie 4` does.
+            if word.len() < 3 && word.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let another = others.iter().any(|entry| has_word(entry, &word));
+            match (has_word(target, &word), another) {
+                (true, false) => words.ours.push(word),
+                (false, true) => words.theirs += 1,
+                (true, true) => words.shared += 1,
+                (false, false) => words.unknown += 1,
+            }
+        }
+        words
+    }
+}
+
+/// Whether the name of a film's file has the target's own words (`Movie 1 -
+/// Journey's Dawn`), or another film's. `None` when it says neither. One
+/// word of a longer subtitle is no sign: `Love That Cries Out in Battle` is
+/// not `Love Is the Pulse of the Stars`.
+pub fn names_the_target_film(franchise: &Franchise, name: &str) -> Option<bool> {
+    let target = franchise.target();
+    let (films, rest): (Vec<_>, Vec<_>) =
+        other_single_entries(franchise).partition(|entry| entry.format == target.format);
+    // With no other film known every word would be the target's own.
+    if films.is_empty() {
+        return None;
+    }
+    let words = FilmWords::of(franchise, &films, name);
+    let ours = words.ours.len();
+    if ours == 0 {
+        return (words.theirs > 0).then_some(false);
+    }
+    // A special made for a film has that film's name in its own.
+    let is_that_film = |entry: &&EntryCard| {
+        entry.format == "MOVIE" && words.ours.iter().all(|word| has_word(entry, word))
+    };
+    let told = words.unknown == 0 || ours > 1 && words.unknown <= ours + words.shared;
+    (told && words.theirs == 0 && !rest.iter().any(is_that_film)).then_some(true)
+}
+
+/// Reads a run of numbered files named `show`, which no series can claim
+/// (`may_be_a_series_episode`), against the films the target is one of.
+/// `counts_films` when the files say so themselves (`Movie 2`). Otherwise a
+/// run beside no other film, or under the target's own name, is the target
+/// in pieces.
+///
+/// The target's number is the one its titles write, in the count named most
+/// like the run: 2 is `Mobile Suit Gundam II` to a run named so, not `Zeta
+/// Gundam: A New Translation II`. A number another entry has in a name as
+/// near is the show's own (`Lupin III`), or one of two counts. With no
+/// number in its titles only the franchise's oldest film is known: the
+/// first.
+pub fn read_run_of_films(franchise: &Franchise, show: &str, counts_films: bool) -> RunOfFilms {
+    let target = franchise.target();
+    let run = form_in(franchise, show);
+    let others: Vec<&EntryCard> = franchise
+        .entries
+        .iter()
+        .filter(|entry| entry.id != target.id)
+        .collect();
+    let words = FilmWords::of(franchise, &others, show);
+    let films: Vec<&EntryCard> = other_single_entries(franchise)
+        .filter(|entry| entry.format == target.format)
+        .collect();
+    let in_pieces = films.is_empty() || !words.ours.is_empty() && words.theirs == 0;
+    if in_pieces && !counts_films {
+        return RunOfFilms::No;
+    }
+
+    // How many words the run's name and a counted show's do not share.
+    let apart = |words: &[String]| {
+        let missing =
+            |from: &[String], of: &[String]| of.iter().filter(|word| !from.contains(word)).count();
+        missing(words, &run.latin) + missing(&run.latin, words)
+    };
+    // After words that no other film has, a number counts something else
+    // (`Narutimate Hero 3`).
+    let shared = |words: &[String]| {
+        words
+            .iter()
+            .all(|word| films.iter().any(|film| has_word(film, word)))
+    };
+    let own = target
+        .counted
+        .iter()
+        .filter(|(words, _)| films.is_empty() || shared(words))
+        .map(|(words, number)| (apart(words), *number))
+        .min()
+        .filter(|(near, number)| {
+            !others
+                .iter()
+                .flat_map(|entry| &entry.counted)
+                .any(|(words, theirs)| theirs == number && apart(words) <= *near)
+        });
+    let year = |entry: &EntryCard| entry.season_year.or(entry.end_year);
+    let is_known_older = |film: &EntryCard, or_as_old: bool| {
+        year(film)
+            .zip(year(target))
+            .is_some_and(|(theirs, ours)| theirs < ours || or_as_old && theirs == ours)
+    };
+    if let Some((_, number)) = own
+        && [run.part, run.sequence].contains(&Some(number))
+    {
+        return RunOfFilms::No;
+    }
+    // Another show's: `Naruto Shippuuden Movie 1` for a film of `Naruto`,
+    // `Mobile Suit Gundam Movie II` for one of `Mobile Suit Zeta Gundam`.
+    let letter_at_its_end = show
+        .split_whitespace()
+        .last()
+        .and_then(|word| run.letters.iter().find(|l| l.eq_ignore_ascii_case(word)));
+    if !has_phrase(target, &run.latin)
+        || letter_at_its_end.is_some_and(|letter| !has_letter(target, letter))
+    {
+        return RunOfFilms::TargetUnknown;
+    }
+    let mut named_so = films
+        .iter()
+        .filter(|film| run.latin.iter().all(|word| has_word(film, word)));
+    match own {
+        Some((near, number)) => {
+            // Under a wider name the run can count more films than the
+            // titles do: `Sailor Moon Movie 2` is not `Sailor Moon Eternal
+            // Part 2`.
+            let before_it = named_so.filter(|film| is_known_older(film, false)).count();
+            if near > 0 && usize::try_from(number).is_ok_and(|n| before_it >= n) {
+                RunOfFilms::TargetUnknown
+            } else {
+                RunOfFilms::Counts(number)
+            }
+        }
+        None => {
+            let is_later = |film: &EntryCard| {
+                film_part(film).is_some_and(|part| part > 1)
+                    || film.counted_by_synonyms.iter().any(|(words, number)| {
+                        *number > 1 && run.latin.iter().all(|word| words.contains(word))
+                    })
+            };
+            let may_come_first = |film: &EntryCard| {
+                is_known_older(film, !is_later(film))
+                    && film.counted.iter().all(|(_, number)| *number <= 1)
+            };
+            if films.is_empty() || is_later(target) || named_so.any(|film| may_come_first(film)) {
+                RunOfFilms::TargetUnknown
+            } else {
+                RunOfFilms::Counts(1)
+            }
+        }
+    }
 }
 
 /// Whether a file's name is the target's, said in full with nothing

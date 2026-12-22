@@ -5,7 +5,8 @@
 //! at the wrong file: `Show - S01E01` reads as the film's episode 1, and
 //! the film's own file as no episode. Here the file's name decides: the one
 //! that is named as the entry takes the slot, and a run of numbered files is
-//! the entry's only when no series of the franchise can claim it.
+//! read for it only when no series of the franchise can claim it. Such a run
+//! is of films, and one file of it is the entry's.
 //!
 //! The whole list is read, the files left unticked too: `Show - S01E01`
 //! ticked alone looks like a film's one file until the rest is seen.
@@ -27,14 +28,28 @@
 //! it (`identify::special_of`). An entry's only special is its episode 1
 //! whatever it is called (`cour_tags::own_specials`).
 //!
-//! A run of films (`01` to `08`, each its own entry) keeps its numbers, one
-//! tagged as a TVDB season under another name included
-//! (`may_count_its_parts`: `Monogatari - S09E02 - Kizumonogatari` of
-//! three), and a film AniList gives several episodes is not read this way
-//! at all. Over the corpus's 761 multi-file packs and every one-episode
-//! entry of their franchises, a file numbered 1 was some such entry's in
-//! 3,344 pairs and is in 232; the 59 files found by name were all the right
-//! ones.
+//! A run of films (`01` to `08`, each its own entry) gives the entry one
+//! file, and the rest are never its episodes 2 and 3
+//! (`identify::read_run_of_films`). It is the file with the film's own words
+//! in its name (`names_the_target_film`), else the one with the number the
+//! film's titles write in the count named most like the run: 1 for the
+//! franchise's oldest film, or its part in a run tagged as a TVDB season
+//! under another name (`may_count_its_parts`: `Monogatari - S09E02 -
+//! Kizumonogatari` of three). Nothing is read from a wider count (`Sailor
+//! Moon Movie 2` for `Eternal Part 2`), another show's name (`Dragon Ball Z
+//! Movie 1` for a `Dragon Ball` film), or for a later film that has neither a
+//! number nor a subtitle. A run under a name that is this film's alone is the
+//! film in pieces and keeps its numbers, unless the files say `Movie 2`.
+//!
+//! One file of a run ticked alone is the film, except one with another film's
+//! number where no episode is read (`Movie II`, `Part 1`). That holds for an
+//! entry a person picked, not for a match of the Search page
+//! ([`read_for_a_match`]).
+//!
+//! A film AniList gives several episodes is not read this way at all. Over the
+//! corpus's 761 multi-file packs and every one-episode entry of their
+//! franchises, a file numbered 1 was some such entry's in 3,344 pairs and is
+//! in 232; the 59 files found by name were all the right ones.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
@@ -43,7 +58,10 @@ use regex_lite::Regex;
 use sqlx::SqlitePool;
 
 use crate::models::{metadata_cache, series::Series};
-use crate::services::identify::{self, Franchise, SpecialOf};
+use crate::services::auto_search::{
+    normalize_title, numbered_show, numbers_a_film, show_without_part_words,
+};
+use crate::services::identify::{self, Franchise, RunOfFilms, SpecialOf};
 use crate::services::manual_import::parse;
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
 use crate::services::{grab_commit, media};
@@ -97,9 +115,10 @@ pub(crate) struct SingleEntryFiles {
     /// A file is named as the entry and none such is wanted: its own file is
     /// in the download, unticked.
     pub(crate) left_out: bool,
-    /// Numbered files that are not the entry's, and wanted ones that have
-    /// another film's number (`Movie II`). The import adds the unnumbered
-    /// ones beside it (`film::complete`).
+    /// Numbered files that are not the entry's, the other films of a run
+    /// included, and wanted ones that have another film's number (`Movie
+    /// II`). The import adds the unnumbered ones beside it
+    /// (`film::complete`).
     pub(crate) others: HashSet<usize>,
 }
 
@@ -159,6 +178,52 @@ pub(crate) async fn read_for_series(
     )
 }
 
+/// A video that is no extra or sample, and what its name says.
+struct Video<'a> {
+    idx: usize,
+    wanted: bool,
+    /// The file's own name, its folders left out, and the folders.
+    file: &'a str,
+    folder: &'a str,
+    parsed: ParsedTitle,
+    span: Option<media::EpisodeSpan>,
+    /// The show the file names, by which a run is told from files that
+    /// only share a folder (another job's, in a usenet client's).
+    show: (String, bool),
+    /// The name begins at the number, with no show before it.
+    nameless: bool,
+}
+
+impl Video<'_> {
+    fn title(&self) -> &str {
+        self.parsed.series_title.as_deref().unwrap_or_default()
+    }
+
+    /// The file's number and the show before it. A title can say `Movie 2`
+    /// where the name has no episode.
+    fn place_in_a_run(&self) -> Option<(String, i32)> {
+        if let Some((show, number)) = numbered_show(self.title())
+            && self.span.map_or_else(
+                // `Show Season 1 - Part 2` is no film.
+                || release_title::parse(&show).seasons.numbers.is_empty(),
+                |span| span.first == number,
+            )
+        {
+            return Some((show, number));
+        }
+        let number = self.span?.first;
+        // The title of `Show - 5.0 - Subtitle` is `Show - Subtitle`.
+        let file = normalize_title(self.file);
+        let mut show = self.title();
+        while !file.contains(&normalize_title(show))
+            && let Some((before, _)) = show.rsplit_once(" - ")
+        {
+            show = before;
+        }
+        Some((show_without_part_words(show), number))
+    }
+}
+
 /// `files` are the download's videos for this entry. With no `franchise`
 /// to ask, no file is known to be the entry's by name, and a run is never
 /// taken for it.
@@ -167,20 +232,26 @@ pub(crate) fn read(
     anchors: &SeriesAnchors,
     franchise: Option<&Franchise>,
 ) -> SingleEntryFiles {
-    struct Video<'a> {
-        idx: usize,
-        wanted: bool,
-        /// The file's own name, its folders left out, and the folders.
-        file: &'a str,
-        folder: &'a str,
-        parsed: ParsedTitle,
-        span: Option<media::EpisodeSpan>,
-        /// The show the file names, by which a run is told from files that
-        /// only share a folder (another job's, in a usenet client's).
-        show: (String, bool),
-        /// The name begins at the number, with no show before it.
-        nameless: bool,
-    }
+    read_files(files, anchors, franchise, true)
+}
+
+/// [`read`] for an entry nobody picked, the closest match to a release: a
+/// run of films is left undecided. The film ticked in it may be another than
+/// the match, and is not to be filed as it.
+pub(crate) fn read_for_a_match(
+    files: &[PackFile],
+    anchors: &SeriesAnchors,
+    franchise: Option<&Franchise>,
+) -> SingleEntryFiles {
+    read_files(files, anchors, franchise, false)
+}
+
+fn read_files(
+    files: &[PackFile],
+    anchors: &SeriesAnchors,
+    franchise: Option<&Franchise>,
+    reads_runs: bool,
+) -> SingleEntryFiles {
     let videos: Vec<Video> = files
         .iter()
         .filter(|f| {
@@ -197,10 +268,7 @@ pub(crate) fn read(
             let begins_at_its_number = FIRST_NUMBER
                 .captures(base)
                 .is_some_and(|c| span.is_some_and(|s| c[1].parse() == Ok(s.first)));
-            let show = (
-                crate::services::auto_search::normalize_title(show),
-                span.is_some_and(|s| s.special),
-            );
+            let show = (normalize_title(show), span.is_some_and(|s| s.special));
             Video {
                 idx: f.idx,
                 wanted: f.wanted,
@@ -334,14 +402,20 @@ pub(crate) fn read(
         .collect();
     if runs_of_a_series.is_empty() {
         let a_season = ticked_alone.filter(|v| of_a_nameless_season(v));
-        return SingleEntryFiles {
-            others: a_season
-                .into_iter()
-                .chain(other_films)
-                .map(|v| v.idx)
-                .collect(),
-            ..Default::default()
+        let mut read = match a_season {
+            Some(episode) => SingleEntryFiles {
+                others: HashSet::from([episode.idx]),
+                ..Default::default()
+            },
+            None if reads_runs => read_run_of_films(&videos, franchise),
+            None => SingleEntryFiles::default(),
         };
+        // Ticked alone or not, another film's number is not the entry's.
+        for film in other_films {
+            read.entry = read.entry.filter(|entry| *entry != film.idx);
+            read.others.insert(film.idx);
+        }
+        return read;
     }
     // Beside a series, a file that names neither is the entry's only when
     // it is the one such file and says episode 1. Of two (a pack's films,
@@ -369,6 +443,105 @@ pub(crate) fn read(
         .chain(other_films.map(|v| v.idx))
         .collect();
     SingleEntryFiles {
+        others,
+        ..Default::default()
+    }
+}
+
+/// Reads a pack in which every run can be of films (`Movie 1` to `Movie 5`).
+/// The entry is the file with its own number or its own words, or the one
+/// file ticked. The rest are other entries', never its episodes 2 and 3.
+fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleEntryFiles {
+    let undecided = SingleEntryFiles::default();
+    let Some(franchise) = franchise else {
+        return undecided;
+    };
+    let mut runs: HashMap<String, (String, Vec<(i32, &Video)>)> = HashMap::new();
+    for v in videos.iter().filter(|v| !v.show.1) {
+        if let Some((show, number)) = v.place_in_a_run() {
+            runs.entry(normalize_title(&show))
+                .or_insert_with(|| (show, Vec::new()))
+                .1
+                .push((number, v));
+        }
+    }
+    runs.retain(|_, (_, run)| run.iter().any(|(number, _)| *number != run[0].0));
+    if runs.is_empty() {
+        return undecided;
+    }
+
+    let mut films: Vec<(i32, &Video)> = Vec::new();
+    for (show, run) in runs.values() {
+        let highest = run.iter().map(|(number, _)| *number).max().unwrap_or(0);
+        // `Monogatari - S09E02 - Kizumonogatari` has a series' name, and is
+        // here because it counts the film's parts.
+        let counts_its_parts = run.iter().all(|(_, v)| {
+            identify::may_be_a_series_episode(franchise, &v.parsed)
+                && identify::may_count_its_parts(franchise, v.file, &v.parsed, highest)
+        });
+        let counts_films = run.iter().all(|(_, v)| numbers_a_film(v.title()));
+        let part =
+            identify::part_of_the_target(franchise).filter(|_| counts_its_parts && !counts_films);
+        let count = part.map_or_else(
+            || identify::read_run_of_films(franchise, show, counts_films),
+            RunOfFilms::Counts,
+        );
+        match count {
+            RunOfFilms::No => return undecided,
+            // `Movie 3` and `Finale Part 3` count no OVAs or specials.
+            RunOfFilms::Counts(_)
+                if franchise.target().format != "MOVIE"
+                    && run.iter().any(|(_, v)| v.parsed.movie || v.span.is_none()) => {}
+            RunOfFilms::Counts(number) => {
+                films.extend(run.iter().filter(|(theirs, _)| *theirs == number));
+            }
+            RunOfFilms::TargetUnknown => {}
+        }
+    }
+    // The film's own words in a file's name go before its number.
+    let named = |v: &Video| identify::names_the_target_film(franchise, v.title());
+    let in_runs = || runs.values().flat_map(|(_, run)| run);
+    let told: Vec<(i32, &Video)> = in_runs()
+        .filter(|(_, v)| named(v) == Some(true))
+        .copied()
+        .collect();
+    if !told.is_empty() && told.iter().all(|(number, _)| *number == told[0].0) {
+        films = told;
+    }
+    films.retain(|(_, v)| {
+        !v.parsed.half_episode
+            && v.span.is_none_or(|s| s.first == s.last)
+            && named(v) != Some(false)
+    });
+
+    let mut ticked = videos.iter().filter(|v| v.wanted);
+    if let (Some(only), None) = (ticked.next(), ticked.next()) {
+        let Some(place) = in_runs().find(|(_, v)| v.idx == only.idx) else {
+            return undecided;
+        };
+        films = vec![*place];
+    }
+    let mut wanted = films.iter().filter(|(_, v)| v.wanted);
+    let entry = match (wanted.next(), wanted.next()) {
+        (Some((_, only)), None) => Some(only.idx),
+        _ => None,
+    };
+    // Two copies of the first film are both its episode 1. Two of film 2
+    // are no episode 2.
+    let is_the_film = |v: &Video| {
+        films
+            .iter()
+            .any(|(number, film)| *number == 1 && film.idx == v.idx)
+    };
+    let in_a_run: HashSet<usize> = in_runs().map(|(_, v)| v.idx).collect();
+    let others = videos
+        .iter()
+        .filter(|v| v.span.is_some() || in_a_run.contains(&v.idx))
+        .filter(|v| Some(v.idx) != entry && !is_the_film(v))
+        .map(|v| v.idx)
+        .collect();
+    SingleEntryFiles {
+        entry,
         others,
         ..Default::default()
     }
@@ -453,7 +626,8 @@ mod tests {
     }
 
     /// `[smol] Monogatari (Season 9)`: the three films as one TVDB season,
-    /// under a name that is not theirs. Their numbers stand.
+    /// under a name that is not theirs. Each film has the file with its
+    /// number.
     #[test]
     fn a_run_of_the_films_own_parts_is_no_series() {
         let graph: FranchiseGraph = serde_json::from_str(include_str!(
@@ -465,14 +639,18 @@ mod tests {
                 .map(|n| format!("[smol] Monogatari - S{season:02}E{n:02}{after} (BD 1080p).mkv"))
                 .collect()
         };
-        for (id, title) in [
+        for (film, (id, title)) in [
             (9260, "Kizumonogatari I: Tekketsu-hen"),
             (21399, "Kizumonogatari II: Nekketsu-hen"),
             (21400, "Kizumonogatari III: Reiketsu-hen"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let franchise = graph.build(id, &[]).unwrap();
             let read = |names: &[String]| read_names(names, title, Some(&franchise));
-            assert!(!read(&run(9, 3, " - Kizumonogatari")).decided(), "{title}");
+            let films = read(&run(9, 3, " - Kizumonogatari"));
+            assert_eq!(films, only_film(film, 3), "{title}");
             // More files than there are parts are a season's, and so are
             // files of a season some entry has or that name no film.
             for (season, last, after) in [(9, 12, " - Kizumonogatari"), (2, 3, ""), (9, 3, "")] {
@@ -595,10 +773,59 @@ mod tests {
         }
     }
 
-    /// Films numbered through, each its own entry: `01` is still the first
-    /// film's, also when the films follow a series with another name.
+    /// The file at `film` is the entry's, and no other of the `files` is.
+    fn only_film(film: usize, files: usize) -> SingleEntryFiles {
+        SingleEntryFiles {
+            entry: Some(film),
+            others: (0..files).filter(|idx| *idx != film).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn none_of(files: usize) -> SingleEntryFiles {
+        SingleEntryFiles {
+            entry: None,
+            others: (0..files).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// `(id, romaji, english, year)` of the films of one franchise.
+    fn films_of(target: i64, films: &[(i64, &str, &str, i32)]) -> Franchise {
+        graph_of(films).build(target, &[]).unwrap()
+    }
+
+    fn graph_of(films: &[(i64, &str, &str, i32)]) -> FranchiseGraph {
+        FranchiseGraph {
+            nodes: films
+                .iter()
+                .map(|(id, romaji, english, year)| GraphNode {
+                    id: *id,
+                    title_romaji: romaji.to_string(),
+                    title_english: english.to_string(),
+                    format: "MOVIE".to_string(),
+                    episodes: Some(1),
+                    season_year: Some(*year),
+                    ..GraphNode::default()
+                })
+                .collect(),
+            edges: films
+                .windows(2)
+                .map(|pair| GraphEdge {
+                    from: pair[1].0,
+                    to: pair[0].0,
+                    relation: "PREQUEL".to_string(),
+                })
+                .collect(),
+            ..FranchiseGraph::default()
+        }
+    }
+
+    /// Films numbered through, each its own entry: `01` is the first film's,
+    /// also when the films follow a series with another name, and the later
+    /// ones are not its episodes.
     #[test]
-    fn a_run_of_films_keeps_its_numbers() {
+    fn a_run_of_films_has_one_file_for_the_first() {
         let run = |show: &str| -> Vec<String> {
             (1..=4)
                 .map(|n| format!("[Group] {show} - {n:02} [1080p].mkv"))
@@ -613,7 +840,7 @@ mod tests {
             ],
         );
         let read = read_names(&run("Film Saga"), "Film Saga: Dawn", Some(&films));
-        assert_eq!(read, SingleEntryFiles::default());
+        assert_eq!(read, only_film(0, 4));
 
         let after_a_series = franchise(
             1,
@@ -628,7 +855,7 @@ mod tests {
             "Tank Club Finale Part 1",
             Some(&after_a_series),
         );
-        assert_eq!(read, SingleEntryFiles::default());
+        assert_eq!(read, only_film(0, 4));
         // The series' own run is not the first film's.
         let read = read_names(
             &run("Tank Club"),
@@ -636,6 +863,455 @@ mod tests {
             Some(&after_a_series),
         );
         assert_eq!(read.others, (0..4).collect());
+        // Cut in pieces, under a name that is this film's alone.
+        let read = read_names(&run("Film Saga Dawn"), "Film Saga: Dawn", Some(&films));
+        assert_eq!(read, SingleEntryFiles::default());
+    }
+
+    /// Of a pack of numbered films a later one has its own file, whatever
+    /// place its titles and the files give the number.
+    #[test]
+    fn a_later_film_has_the_file_with_its_number() {
+        let keroro = [
+            (
+                2407,
+                "Keroro Gunsou Movie 1",
+                "Sergeant Keroro: The Super Duper Movie",
+                2006,
+            ),
+            (
+                2408,
+                "Keroro Gunsou Movie 2: Shinkai no Princess de Arimasu!",
+                "Sergeant Keroro: The Super Duper Movie 2",
+                2007,
+            ),
+            (
+                5290,
+                "Keroro Gunsou Movie 3: Tenkuu Daikessen de Arimasu!",
+                "Sergeant Keroro: The Super Duper Movie 3",
+                2008,
+            ),
+        ];
+        let broken_blade = [
+            (6772, "Break Blade 1: Kakusei no Toki", "Broken Blade", 2010),
+            (
+                8514,
+                "Break Blade 2: Ketsubetsu no Michi",
+                "Broken Blade 2",
+                2010,
+            ),
+            (
+                9252,
+                "Break Blade 3: Kyoujin no Ato",
+                "Broken Blade 3",
+                2010,
+            ),
+        ];
+        let heavens_feel = [
+            (
+                20791,
+                "Fate/stay night [Heaven's Feel] I. presage flower",
+                "Fate/stay night [Heaven's Feel] I. presage flower",
+                2017,
+            ),
+            (
+                21718,
+                "Fate/stay night [Heaven's Feel] II. lost butterfly",
+                "Fate/stay night [Heaven's Feel] II. lost butterfly",
+                2019,
+            ),
+            (
+                21719,
+                "Fate/stay night [Heaven's Feel] III. spring song",
+                "Fate/stay night [Heaven\u{2019}s Feel] III. spring song",
+                2020,
+            ),
+        ];
+        let numbered = |name: &str| -> Vec<String> {
+            (1..=3)
+                .map(|n| name.replace("{}", &n.to_string()))
+                .collect()
+        };
+        let garden_of_sinners = [
+            (
+                2593,
+                "Kara no Kyoukai: Fukan Fuukei",
+                "the Garden of sinners Chapter 1: Thanatos. (Overlooking View)",
+                2007,
+            ),
+            (
+                3782,
+                "Kara no Kyoukai: Satsujin Kousatsu (Zen)",
+                "the Garden of sinners Chapter 2: \u{2026}and nothing heart. (Murder Speculation Part A)",
+                2008,
+            ),
+            (
+                3783,
+                "Kara no Kyoukai: Tsuukaku Zanryuu",
+                "the Garden of sinners Chapter 3: ever cry, never life. (Remaining Sense of Pain)",
+                2008,
+            ),
+        ];
+        for (films, files) in [
+            (
+                &keroro,
+                numbered("Keroro Super Duper Movie {} [1080p] [NETFLIX].mkv"),
+            ),
+            (
+                &garden_of_sinners,
+                [
+                    "1.0 - Overlooking View",
+                    "2.0 - Murder Speculation (Part 1)",
+                    "3.0 - Remaining Sense of Pain",
+                ]
+                .map(|film| format!("[Fortissimo] Kara no Kyoukai - {film}.mkv"))
+                .to_vec(),
+            ),
+            (
+                &broken_blade,
+                numbered("[youshikibi] Broken Blade - Movie {} (BD 1280x720 h264 AC3).mp4"),
+            ),
+            (
+                &heavens_feel,
+                numbered("[naiyas] Fate Stay Night Heaven's Feel - 0{} [BD 1080P].mkv"),
+            ),
+        ] {
+            for (idx, (id, title, ..)) in films.iter().enumerate() {
+                let read = read_names(&files, title, Some(&films_of(*id, films)));
+                assert_eq!(read, only_film(idx, 3), "{title}");
+            }
+        }
+        // Two files with its number: neither is known to be it, and neither
+        // is its episode 2.
+        let mut files = numbered("Keroro Super Duper Movie {} [1080p] [NETFLIX].mkv");
+        files.push("Keroro Super Duper Movie 2 [720p] [NETFLIX].mkv".to_string());
+        let film_2 = films_of(2408, &keroro);
+        let read = read_names(&files, keroro[1].1, Some(&film_2));
+        assert_eq!(read, none_of(4));
+        // The one file ticked is the person's answer.
+        let read = one_ticked(&files, 2, keroro[1].1, &film_2);
+        assert_eq!(read, only_film(2, 4));
+    }
+
+    /// A film with no number of its own is told by its subtitle, and its
+    /// file is not known without one.
+    #[test]
+    fn a_film_without_a_number_is_told_by_its_subtitle_or_not_at_all() {
+        let made_in_abyss = [
+            (
+                101343,
+                "Made in Abyss: Tabidachi no Yoake",
+                "Made in Abyss: Journey's Dawn",
+                2019,
+            ),
+            (
+                101344,
+                "Made in Abyss: Hourou Suru Tasogare",
+                "Made in Abyss: Wandering Twilight",
+                2019,
+            ),
+            (
+                100643,
+                "Made in Abyss: Fukaki Tamashii no Reimei",
+                "Made in Abyss: Dawn of the Deep Soul",
+                2020,
+            ),
+        ];
+        let named: Vec<String> = [
+            "Movie 1 - Tabidachi no Yoake",
+            "Movie 2 - Hourou Suru Tasogare",
+            "Movie 3 - Fukaki Tamashii no Reimei",
+        ]
+        .iter()
+        .map(|film| format!("Made in Abyss {film} - ENG 720p WEB x264 -ReUpload (HIDIVE).mkv"))
+        .collect();
+        let bare: Vec<String> = (1..=3)
+            .map(|n| format!("[Group] Made in Abyss Movie {n} [1080p].mkv"))
+            .collect();
+        for (idx, (id, title, ..)) in made_in_abyss.iter().enumerate() {
+            let films = films_of(*id, &made_in_abyss);
+            let read = read_names(&named, title, Some(&films));
+            assert_eq!(read, only_film(idx, 3), "{title}");
+            let read = read_names(&bare, title, Some(&films));
+            assert_eq!(read, none_of(3), "{title}");
+        }
+    }
+
+    /// `Movie 2` in a file's title counts films, also where the name has no
+    /// episode, the franchise has no other film or the count is long.
+    #[test]
+    fn a_title_that_says_movie_counts_films() {
+        let bleach = [
+            (
+                1686,
+                "BLEACH: MEMORIES OF NOBODY",
+                "Bleach the Movie: Memories of Nobody",
+                2006,
+            ),
+            (
+                2889,
+                "BLEACH: The DiamondDust Rebellion - Mou Hitotsu no Hyourinmaru",
+                "Bleach the Movie: The DiamondDust Rebellion",
+                2007,
+            ),
+            (
+                4835,
+                "BLEACH: Fade to Black - Kimi no Na wo Yobu",
+                "Bleach the Movie: Fade to Black",
+                2008,
+            ),
+        ];
+        let files = [
+            "01: Memories of Nobody",
+            "02: The DiamondDust Rebellion",
+            "03: Fade to Black",
+        ]
+        .map(|film| format!("[NP-Complete] Bleach Movie {film}.mkv"));
+        for (idx, (id, title, ..)) in bleach.iter().enumerate() {
+            let read = read_names(&files, title, Some(&films_of(*id, &bleach)));
+            assert_eq!(read, only_film(idx, 3), "{title}");
+        }
+
+        let keroro = [
+            "Keroro Super Duper Movie 1 [1080p] [NETFLIX].mkv",
+            "Keroro Super Duper Movie 2 [1080p] [NETFLIX].mkv",
+            "Keroro Super Duper Movie 3 [1080p] [NETFLIX].mkv",
+        ];
+        let crayon = [
+            "[BuriBuri] Crayon Shin-chan - Movie 10 [1080p].mkv",
+            "[BuriBuri] Crayon Shin-chan - Movie 24 [1080p].mkv",
+            "[BuriBuri] Crayon Shin-chan - Movie 25 [1080p].mkv",
+        ];
+        for (films, files, film) in [
+            (
+                &[(
+                    2407,
+                    "Keroro Gunsou Movie 1",
+                    "Sergeant Keroro: The Super Duper Movie",
+                    2006,
+                )][..],
+                &keroro[..],
+                0,
+            ),
+            (
+                &[(
+                    100289,
+                    "Crayon Shin-chan: Bakusui! Yumemi World Dai Totsugeki",
+                    "Crayon Shin-chan Movie 24: Bakusui! Yumemi World Dai Totsugeki",
+                    2016,
+                )],
+                &crayon,
+                1,
+            ),
+        ] {
+            let (id, romaji, english, _) = films[0];
+            let names = with(Vec::new(), files);
+            let read = read_names(&names, romaji, Some(&films_of(id, films)));
+            assert_eq!(read, only_film(film, files.len()), "{english}");
+        }
+
+        // The name before the number ends in what is counted.
+        let mut love_live = graph_of(&[
+            (
+                166476,
+                "Love Live! Nijigasaki Gakuen School Idol Doukoukai: Kanketsu-hen 1",
+                "Love Live! Nijigasaki High School Idol Club The Movie \u{2013} Finale \u{2013} Chapter 1",
+                2024,
+            ),
+            (
+                183384,
+                "Love Live! Nijigasaki Gakuen School Idol Doukoukai: Kanketsu-hen 2",
+                "",
+                2025,
+            ),
+        ]);
+        love_live.nodes.push(GraphNode {
+            id: 113970,
+            title_romaji: "Love Live! Nijigasaki Gakuen School Idol Doukoukai".to_string(),
+            title_english: "Love Live! Nijigasaki High School Idol Club".to_string(),
+            format: "TV".to_string(),
+            episodes: Some(13),
+            season_year: Some(2020),
+            ..GraphNode::default()
+        });
+        love_live.edges.push(GraphEdge {
+            from: 166476,
+            to: 113970,
+            relation: "PREQUEL".to_string(),
+        });
+        let files = ["1 [1080p h.265]", "2 (1080p)"].map(|chapter| {
+            format!("Love Live! Nijigasaki High School Idol Club the Movie - Chapter {chapter}.mkv")
+        });
+        let title = love_live.nodes[0].title_romaji.clone();
+        let read = read_names(&files, &title, love_live.build(166476, &[]).as_ref());
+        assert_eq!(read, only_film(0, 2));
+    }
+
+    /// Another show's films, a later film known as one by a synonym alone,
+    /// and a season in parts: no file is known to be the film.
+    #[test]
+    fn a_run_that_is_not_of_the_films_show_gives_it_nothing() {
+        let dragon_ball = [
+            (
+                502,
+                "Dragon Ball: Shen Long no Densetsu",
+                "Dragon Ball: Curse of the Blood Rubies",
+                1986,
+            ),
+            (
+                894,
+                "Dragon Ball Z: Ora no Gohan wo Kaese!!",
+                "Dragon Ball Z: Dead Zone",
+                1989,
+            ),
+        ];
+        let files = [
+            "Dragon Ball Z - Movie 01 - Dead Zone [720p-BDRip][Unison Fansub].mkv",
+            "Dragon Ball Z - Movie 15 - Resurrection 'F' [DragonTeam&CF&B][remux][720p][1676C2FE].mkv",
+        ]
+        .map(String::from);
+        let read =
+            |id: i64, title: &str| read_names(&files, title, Some(&films_of(id, &dragon_ball)));
+        assert_eq!(read(502, dragon_ball[0].1), none_of(2));
+        assert_eq!(read(894, dragon_ball[1].1), only_film(0, 2));
+
+        let gundam = [
+            (
+                1091,
+                "Kidou Senshi Gundam II: Ai Senshi-hen",
+                "Mobile Suit Gundam II: Soldiers of Sorrow",
+                1981,
+            ),
+            (
+                1092,
+                "Kidou Senshi Gundam III: Meguriai Sora-hen",
+                "Mobile Suit Gundam III: Encounters in Space",
+                1982,
+            ),
+        ];
+        let reconguista = [
+            (
+                114334,
+                "Gundam: G no Reconguista II - Bellri Gekishin",
+                "Reconguista in G the Movie II Bellri\u{2019}s Fierce Charge",
+                2020,
+            ),
+            (
+                132324,
+                "Gundam: G no Reconguista III - Uchuu kara no Isan",
+                "Reconguista in G the Movie III Legacy from Space",
+                2021,
+            ),
+        ];
+        let files = [
+            "[EG]Mobile_Suit_Gundam_Movie_II_BD(Triple-Audio)[B9F6FD65].mkv",
+            "[EG]Mobile_Suit_Gundam_Movie_III_BD(Triple-Audio)[47A4AA14].mkv",
+        ]
+        .map(String::from);
+        for idx in 0..2 {
+            let (id, title, ..) = gundam[idx];
+            let read = read_names(&files, title, Some(&films_of(id, &gundam)));
+            assert_eq!(read, only_film(idx, 2), "{title}");
+            let (id, title, ..) = reconguista[idx];
+            let read = read_names(&files, title, Some(&films_of(id, &reconguista)));
+            assert_eq!(read, none_of(2), "{title}");
+        }
+
+        let mut mygo = graph_of(&[
+            (
+                173174,
+                "BanG Dream! It's MyGO!!!!!: Haru no Hidamari, Mayoi Neko",
+                "",
+                2024,
+            ),
+            (
+                182241,
+                "BanG Dream! It's MyGO!!!!!: Utau, Bokura ni Nareru Uta & FILM LIVE",
+                "",
+                2024,
+            ),
+        ]);
+        for (node, n) in mygo.nodes.iter_mut().zip(1..) {
+            node.synonyms = vec![format!("BanG Dream! It's MyGO!!!!! Movie {n}")];
+        }
+        let files = [
+            "Part 1 Spring Sunshine, Lost Cat",
+            "Part 2 Sing, Songs That Become Us & Film Live",
+        ]
+        .map(|film| {
+            format!("[DBD-Raws][MyGO!!!!! The Movie - {film}][1080P][BDRip][HEVC-10bit][FLAC].mkv")
+        });
+        for (id, title, wanted) in [
+            (173174, mygo.nodes[0].title_romaji.clone(), only_film(0, 2)),
+            (182241, mygo.nodes[1].title_romaji.clone(), none_of(2)),
+        ] {
+            let films = mygo.build(id, &[]).unwrap();
+            assert_eq!(read_names(&files, &title, Some(&films)), wanted, "{title}");
+        }
+
+        let one_piece = films_of(
+            459,
+            &[
+                (459, "ONE PIECE (Movie)", "ONE PIECE: The Movie", 2000),
+                (
+                    460,
+                    "ONE PIECE: Nejimaki-jima no Bouken",
+                    "One Piece: Clockwork Island Adventure",
+                    2001,
+                ),
+            ],
+        );
+        let files: Vec<String> = (1..=3)
+            .map(|n| format!("[df68] One Piece Season 01 - Part {n} [1080p][x264][JPN][SUB].mkv"))
+            .collect();
+        let read = read_names(&files, "ONE PIECE (Movie)", Some(&one_piece));
+        // `Part 2` and `Part 3` have another film's number.
+        assert_eq!((read.entry, read.others), (None, HashSet::from([1, 2])));
+    }
+
+    /// The films of a franchise counted through give a later pair of films
+    /// no number: `Sailor Moon Movie 2` is the film of 1994.
+    #[test]
+    fn a_wider_count_is_not_the_films_own() {
+        let films = films_of(
+            103712,
+            &[
+                (
+                    531,
+                    "Bishoujo Senshi Sailor Moon R: THE MOVIE",
+                    "Sailor Moon R: The Movie",
+                    1993,
+                ),
+                (
+                    997,
+                    "Bishoujo Senshi Sailor Moon S: Kaguya Hime no Koibito",
+                    "Sailor Moon S Movie: Hearts in Ice",
+                    1994,
+                ),
+                (
+                    103713,
+                    "Bishoujo Senshi Sailor Moon: Eternal - Zenpen",
+                    "Pretty Guardian Sailor Moon Eternal The Movie Part 1",
+                    2021,
+                ),
+                (
+                    103712,
+                    "Bishoujo Senshi Sailor Moon: Eternal - Kouhen",
+                    "Pretty Guardian Sailor Moon Eternal The Movie Part 2",
+                    2021,
+                ),
+            ],
+        );
+        let title = "Pretty Guardian Sailor Moon Eternal The Movie Part 2";
+        let run = |show: &str, last: i32| -> Vec<String> {
+            (1..=last)
+                .map(|n| format!("[Group] {show} Movie {n} [1080p].mkv"))
+                .collect()
+        };
+        let read = read_names(&run("Sailor Moon", 3), title, Some(&films));
+        assert_eq!(read, none_of(3));
+        let read = read_names(&run("Sailor Moon Eternal", 2), title, Some(&films));
+        assert_eq!(read, only_film(1, 2));
     }
 
     /// Nothing cached to tell by: a run is not taken for the film.
@@ -767,9 +1443,10 @@ mod tests {
             let show = franchise(*film, &gundam);
             for ticked in 1..files.len() {
                 let read = one_ticked(&files, ticked, title, &show);
-                let refused = if ticked == own { None } else { Some(ticked) };
-                assert_eq!(read.entry, None, "{title}: {ticked}");
-                assert_eq!(read.others, refused.into_iter().collect(), "{title}");
+                let entry = Some(ticked).filter(|_| ticked == own);
+                let refused = (1..files.len()).filter(|idx| Some(*idx) != entry);
+                assert_eq!(read.entry, entry, "{title}: {ticked}");
+                assert_eq!(read.others, refused.collect(), "{title}: {ticked}");
             }
         }
         // What is left out is no reason to refuse the one ticked.
@@ -912,7 +1589,8 @@ mod tests {
         );
         let ticked = |names: &[String]| {
             let read = one_ticked(names, 0, "Show Title: A Quiet Day", &show);
-            assert_eq!(read.entry, None, "{names:?}");
+            // Of a run of films it is the entry.
+            assert!(read.entry.is_none_or(|entry| entry == 0), "{names:?}");
             !read.others.contains(&0)
         };
         let run = |before: &str, last: i32| -> Vec<String> {

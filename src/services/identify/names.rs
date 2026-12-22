@@ -61,6 +61,9 @@ pub(super) struct NameForm {
     /// The ones of `latin` the name says again, once for each time: `re`
     /// for `Re:Re:`.
     pub repeated: Vec<String>,
+    /// Lone letters. Too weak to match by, but `Dragon Ball Z` is another
+    /// show than `Dragon Ball`.
+    pub letters: Vec<String>,
     /// CJK runs, matched by containment.
     pub cjk: Vec<String>,
     /// A four-digit year the name carries (`Fruits Basket (2019)`).
@@ -129,8 +132,11 @@ impl NameForm {
                 form.year.get_or_insert(year);
                 continue;
             }
-            let lone_letter = t.chars().count() == 1 && t.chars().all(|c| c.is_alphabetic());
-            if lone_letter || is_generic_title_token(&t) || IDENTIFY_GENERIC.contains(&t.as_str()) {
+            if t.chars().count() == 1 && t.chars().all(|c| c.is_alphabetic()) {
+                form.letters.push(t);
+                continue;
+            }
+            if is_generic_title_token(&t) || IDENTIFY_GENERIC.contains(&t.as_str()) {
                 continue;
             }
             form.say(t);

@@ -49,7 +49,10 @@ pub use provenance::{
     AliasMatch, IdentityNote, IdentityVerdict, MatchKind, MatchPhase, MatchProvenance,
     history_summary,
 };
-pub(crate) use release_parse::{extract_part_number, is_media_filename, names_a_non_video_file};
+pub(crate) use release_parse::{
+    extract_part_number, is_media_filename, names_a_non_video_file, numbered_show, numbers_a_film,
+    show_without_part_words,
+};
 pub use release_parse::{
     film_part_number, has_selective_discriminator, infer_season_from_detail, part_number_of_titles,
     pick_wanted_file_indices,
