@@ -642,8 +642,7 @@ fn rollback(moved: &[(PathBuf, PathBuf, Placed)], entry_dir: &Path) {
     }
 }
 
-/// `Some` says why part of a folder is still there: `remove_dir_all` stops
-/// at the first thing it can't remove, with what came before it gone.
+/// `Some` says what of a folder is still there and why.
 fn permanent_delete(kind: RecycleKind, path: &Path) -> io::Result<Option<String>> {
     match kind {
         RecycleKind::Episode => {
@@ -652,16 +651,7 @@ fn permanent_delete(kind: RecycleKind, path: &Path) -> io::Result<Option<String>
             }
             fs::remove_file(path).map(|()| None)
         }
-        RecycleKind::SeriesFolder => {
-            let size = helpers::path_size(path);
-            match fs::remove_dir_all(path) {
-                Ok(()) => Ok(None),
-                Err(e) if helpers::path_size(path) < size => {
-                    Ok(Some(format!("{}: {e}", path.display())))
-                }
-                Err(e) => Err(e),
-            }
-        }
+        RecycleKind::SeriesFolder => helpers::remove_for_good(path).map_err(io::Error::other),
     }
 }
 
@@ -895,7 +885,7 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
         moved.push((src.clone(), dst.clone()));
     }
 
-    let _ = fs::remove_dir_all(&entry.dir);
+    let _ = helpers::remove_for_good(&entry.dir);
     if let Some(date_dir) = entry.dir.parent() {
         helpers::remove_dir_if_empty(date_dir);
     }

@@ -1198,6 +1198,43 @@ async fn a_permanent_delete_that_stops_half_way_says_so() {
     );
 }
 
+/// One folder that refuses to go keeps nothing else. `fs::remove_dir_all`
+/// stops there, with the episodes it had not come to yet still on disk.
+#[tokio::test]
+async fn a_permanent_delete_goes_on_past_a_folder_it_cannot_empty() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let series = tmp.path().join("media").join("A Certain Dark Item");
+    let mut episodes = Vec::new();
+    let mut tiles = Vec::new();
+    for season in ["Season 01", "Season 02"] {
+        for name in ITEM_EPISODES {
+            let episode = series.join(season).join(name);
+            write(&episode, b"episode");
+            tiles.push(episode.with_extension("trickplay"));
+            write(&tiles.last().unwrap().join("0.jpg"), b"jpg");
+            episodes.push(episode);
+        }
+    }
+    let tiles: Vec<&Path> = tiles.iter().map(PathBuf::as_path).collect();
+    let Some(_locked) = LockedFolders::new(&tiles) else {
+        return;
+    };
+
+    let out = recycle(&db, "", RecycleKind::SeriesFolder, None, "Item", &series)
+        .await
+        .unwrap();
+
+    for episode in &episodes {
+        assert!(!episode.exists(), "{}", episode.display());
+    }
+    let RecycleOutcome::DeletedPartly { left } = out else {
+        panic!("expected DeletedPartly, got {out:?}");
+    };
+    assert!(left.contains("Permission denied"), "{left}");
+    assert!(left.ends_with(", and 5 more"), "{left}");
+}
+
 /// A recycled series folder with a folder in it that another user made.
 /// Returns the folder that can't be emptied.
 fn seed_stuck_entry(bin: &Path, date: &str, id: &str) -> PathBuf {

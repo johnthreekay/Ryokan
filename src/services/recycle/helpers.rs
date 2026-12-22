@@ -139,6 +139,15 @@ pub(super) fn remove_copied(src: &Path, copy: &Path) -> Result<Option<String>, S
     removal.outcome()
 }
 
+/// Delete `path` for good, with the same answer as [`remove_copied`].
+/// `fs::remove_dir_all` stops at the first thing it can't remove, and what
+/// it reaches before that depends on the order the folder is listed in.
+pub(super) fn remove_for_good(path: &Path) -> Result<Option<String>, String> {
+    let mut removal = Removal::default();
+    removal.remove(path, None);
+    removal.outcome()
+}
+
 /// A removal that goes on past what it can't remove.
 #[derive(Default)]
 pub(super) struct Removal {
