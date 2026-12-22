@@ -111,6 +111,11 @@ pub struct Numbering {
     /// parts the way a bare number does. Every other tag counts within
     /// its own season.
     pub tag_season: Option<i32>,
+    /// How many episodes the series has, when known. Under
+    /// [`Reading::Either`] a number that is one of them is that episode
+    /// and never also an earlier one counted on (see
+    /// [`Numbering::accepts`]).
+    pub own_count: Option<i32>,
 }
 
 impl Default for Numbering {
@@ -172,6 +177,7 @@ impl Numbering {
             offset: 0,
             reading: Reading::Relative,
             tag_season: None,
+            own_count: None,
         }
     }
 
@@ -198,6 +204,16 @@ impl Numbering {
             offset,
             reading,
             tag_season: None,
+            own_count: None,
+        }
+    }
+
+    /// The same rule knowing the series has `count` episodes.
+    pub fn with_own_count(self, count: Option<i32>) -> Self {
+        Numbering {
+            own_count: count
+                .and_then(|c| crate::services::anilist::plausible_episode_count(c.into())),
+            ..self
         }
     }
 
@@ -242,14 +258,20 @@ impl Numbering {
     /// Under [`Reading::Absolute`] every number has to be past the
     /// offset: a run reaching back into an earlier part (`- 01-02` for
     /// Steel Ball Run 2nd - 3rd STAGE) is no release of this one, which is
-    /// how the import and RSS read it too.
+    /// how the import and RSS read it too. Under [`Reading::Either`] the
+    /// counted-on number is read only past the series' own count: in a
+    /// sequel longer than what came before it (Mob Psycho 100 II, 13
+    /// episodes after 12) `- 13` is its finale, and taken as episode 1
+    /// an upgrade replaced the real episode 1 with it.
     pub fn accepts(&self, parsed: &HashSet<i32>, episode: i32) -> bool {
+        let counted_on = episode.saturating_add(self.offset);
         let relative = || parsed.contains(&episode);
-        let absolute = || self.offset > 0 && parsed.contains(&episode.saturating_add(self.offset));
+        let absolute = || self.offset > 0 && parsed.contains(&counted_on);
+        let own = || self.own_count.is_some_and(|count| counted_on <= count);
         match self.reading {
             Reading::Relative => relative(),
             Reading::Absolute => absolute() && parsed.iter().all(|n| *n > self.offset),
-            Reading::Either => relative() || absolute(),
+            Reading::Either => relative() || absolute() && !own(),
         }
     }
 
@@ -488,5 +510,28 @@ mod tests {
             NumberingSetting::from_str("tvdb"),
             NumberingSetting::Automatic
         );
+    }
+
+    /// A sequel longer than what came before it: its own later numbers
+    /// are its own episodes, never earlier ones counted on. Past its
+    /// count the counted-on reading stands, and with no count both do.
+    #[test]
+    fn a_number_that_is_one_of_the_series_own_episodes_is_that_episode() {
+        let mob2 = Numbering::either(12).with_own_count(Some(13));
+        assert!(mob2.accepts(&set(&[13]), 13));
+        assert!(!mob2.accepts(&set(&[13]), 1), "the finale is not episode 1");
+        assert!(mob2.accepts(&set(&[1]), 1));
+        let jjk2 = Numbering::either(24).with_own_count(Some(23));
+        assert!(
+            jjk2.accepts(&set(&[25]), 1),
+            "past the count it is counted on"
+        );
+        assert!(jjk2.accepts(&set(&[47]), 23));
+        let unknown = Numbering::either(12);
+        assert!(unknown.accepts(&set(&[13]), 1));
+        // Under a split the counted-on number is the only reading.
+        let split = Numbering::resolve(12, OffsetSource::Split, NumberingSetting::Automatic)
+            .with_own_count(Some(13));
+        assert!(split.accepts(&set(&[13]), 1));
     }
 }

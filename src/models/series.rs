@@ -95,6 +95,7 @@ impl Series {
             NumberingSetting::from_str(&self.episode_numbering),
         )
         .with_tag_season(self.cumulative_offset_season)
+        .with_own_count(self.episodes)
     }
 
     /// The "You: X" badge in the account's `score_format`, or `None` when

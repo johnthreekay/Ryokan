@@ -1783,6 +1783,55 @@ mod tests {
         ));
     }
 
+    /// A sequel longer than everything before it (13 episodes after 12)
+    /// has numbers that read both ways: 13 is its own finale and, counted
+    /// on from the first season, its episode 1. Knowing the count, it is
+    /// the finale, however the title writes the season.
+    #[test]
+    fn a_sequels_own_episode_number_is_not_an_earlier_episode() {
+        use crate::services::numbering::Numbering;
+        let own: Vec<String> = [
+            "Mob Psycho 100 II",
+            "Kagami Tower Season 2",
+            "Kagami Tower S2",
+            "Kagami Tower S02",
+        ]
+        .map(String::from)
+        .to_vec();
+        let gate = GatePrecompute::build(&own);
+        let numbering = Numbering::either(12).with_own_count(Some(13));
+        for title in [
+            "[Group] Kagami Tower - S02E13 [WEB 1080p]",
+            "[Group] Kagami Tower S2 - 13 [1080p]",
+            "[Group] Mob Psycho 100 II - 13 (BD 1080p HEVC FLAC) [ABCD1234].mkv",
+        ] {
+            let matches = |episode| {
+                matches_target(
+                    title,
+                    &own,
+                    &gate,
+                    &SearchTarget::Episode(episode),
+                    2,
+                    false,
+                    numbering,
+                )
+            };
+            assert!(matches(13), "{title} is episode 13");
+            assert!(!matches(1), "{title} is not episode 1");
+        }
+        // Past the count the number is counted on.
+        let longer = Numbering::either(12).with_own_count(Some(12));
+        assert!(matches_target(
+            "[Group] Mob Psycho 100 II - 13 [1080p]",
+            &own,
+            &gate,
+            &SearchTarget::Episode(1),
+            2,
+            false,
+            longer,
+        ));
+    }
+
     /// Steel Ball Run 2nd - 3rd STAGE, offset 1 from its split,
     /// reads one number per episode. Every group numbers it from 1st
     /// STAGE, so `- 07` is episode 6 and `- 06` is episode 5.
