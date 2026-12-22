@@ -146,7 +146,7 @@ Linking the account again doesn't help, because linking counts against the same 
 
 ### Episode or series deleted by accident
 
-If you have a recycle bin set under Settings → General, click **Library** in the sidebar, then **Recycle Bin** under it. Each deleted episode or series folder has a **Restore** button. A season deleted from a folder it shares with other seasons is listed as separate episodes.
+If you have a recycle bin set under Settings → General, click **Library** in the sidebar, then **Recycle Bin** under it. Each deleted episode or series folder has a **Restore** button. A season deleted from a folder it shares with other seasons is listed as separate episodes, with what was left in its season folder beside them.
 
 Restoring a series folder brings back the files but not the library entry. Add the series again and Ryokan finds the files.
 

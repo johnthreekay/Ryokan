@@ -5,6 +5,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::services::media::is_video_file;
+
 /// Suffix of an in-flight cross-filesystem copy, so a partial file never
 /// sits at the final name. The same suffix post-processing uses.
 pub(super) const TMP_SUFFIX: &str = ".ryokan-tmp";
@@ -18,21 +20,6 @@ pub(super) fn new_entry_id() -> String {
 /// [`new_entry_id`] mints is accepted, so a crafted id can't walk the tree.
 pub fn is_valid_entry_id(id: &str) -> bool {
     id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// A file the library scan counts as an episode by its extension
-/// (`media::is_library_file`'s list): a video, or a `.strm` stub.
-fn is_episode_file(name: &str) -> bool {
-    Path::new(name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            [
-                "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "strm",
-            ]
-            .iter()
-            .any(|v| ext.eq_ignore_ascii_case(v))
-        })
 }
 
 /// A regular file, or a symlink standing in for one. The library scan
@@ -82,7 +69,8 @@ pub fn companions(main: &Path) -> Vec<PathBuf> {
             };
             match name.strip_prefix(stem) {
                 Some(rest) => {
-                    (rest.starts_with('.') || rest.starts_with('-')) && !is_episode_file(name)
+                    (rest.starts_with('.') || rest.starts_with('-'))
+                        && !is_video_file(Path::new(name))
                 }
                 None => false,
             }
@@ -352,6 +340,28 @@ pub(super) fn path_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Remove a folder that holds nothing but empty folders. `false`, with
+/// nothing touched, when there is a file or a link in it or it can't all be
+/// read.
+pub fn remove_empty_folders(root: &Path) -> bool {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> bool {
+        out.push(dir.to_path_buf());
+        fs::read_dir(dir).is_ok_and(|entries| {
+            entries.into_iter().all(|entry| {
+                entry.is_ok_and(|e| {
+                    e.file_type().is_ok_and(|ty| ty.is_dir()) && collect(&e.path(), out)
+                })
+            })
+        })
+    }
+    let is_folder = fs::symlink_metadata(root).is_ok_and(|m| m.is_dir());
+    let mut folders = Vec::new();
+    // `remove_dir` refuses one that something was put into meanwhile.
+    is_folder
+        && collect(root, &mut folders)
+        && folders.iter().rev().all(|dir| fs::remove_dir(dir).is_ok())
 }
 
 /// Remove a directory if empty, ignoring every failure.

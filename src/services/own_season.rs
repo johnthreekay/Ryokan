@@ -62,6 +62,7 @@
 //! library kept under season folders keeps its files on the pages.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 
 use sqlx::SqlitePool;
 
@@ -70,7 +71,7 @@ use crate::services::anilist::AnimeEntry;
 use crate::services::anime_relations::{self, EpisodeRange};
 use crate::services::grab_commit::series_anchors;
 use crate::services::identify::{self, Franchise, SeasonName};
-use crate::services::media::{self, EpisodeFile, folder_names_season};
+use crate::services::media::{self, EpisodeFile, folder_names_season, is_library_file};
 use crate::services::numbering::Reading;
 use crate::services::post_processing::{ReleaseNames, franchise_of};
 use crate::services::{anibridge, monitoring, release_title};
@@ -1000,20 +1001,39 @@ fn names_a_later_part(name: &str) -> bool {
         .is_some_and(|part| part > 1)
 }
 
-/// The episode files of a series folder that go when the series is deleted
-/// with its files, and how many stay.
+/// What a delete of a series with its files takes from its folder.
+pub struct ToDelete {
+    /// The episode files that go.
+    pub files: Vec<EpisodeFile>,
+    /// How many episode files stay.
+    pub stay: usize,
+    /// A video that no page lists is another season's.
+    pub foreign_others: bool,
+}
+
+/// Reads a series folder's episode files and `others`, the videos in it no
+/// page lists (`media::FolderScan::others`).
 pub async fn files_to_delete(
     db: &SqlitePool,
     series_id: i64,
     files: Vec<EpisodeFile>,
-) -> (Vec<EpisodeFile>, usize) {
+    others: &[EpisodeFile],
+) -> ToDelete {
     let (mut files, another_entrys) = split_by_folder_name(db, series_id, files).await;
     let mut stay = another_entrys.len();
-    if !files
+    let (others, theirs) = split_by_folder_name(db, series_id, others.to_vec()).await;
+    let mut foreign_others = !theirs.is_empty();
+    let named_later = files
         .iter()
-        .any(|f| season_of_name(f).is_some_and(|s| s > 1))
-    {
-        return (files, stay);
+        .map(season_of_name)
+        .chain(others.iter().map(season_of_other))
+        .any(|season| season.is_some_and(|s| s > 1));
+    if !named_later {
+        return ToDelete {
+            files,
+            stay,
+            foreign_others,
+        };
     }
     read_by_names(db, series_id, &mut files).await;
     let season = OwnSeason::load(db, series_id).await;
@@ -1027,7 +1047,31 @@ pub async fn files_to_delete(
             stay += 1;
         }
     }
-    (go, stay)
+    let whose = season.whose(&others);
+    foreign_others |= others.iter().zip(&whose).any(|(file, whose)| {
+        let of = season_of_other(file);
+        // A season's NCOP goes where its episodes go.
+        let beside_own = file.episode_number <= 0 && go.iter().any(|f| season_of_name(f) == of);
+        of.is_some() && !beside_own && !season.deletes(file, whose, &names)
+    });
+    ToDelete {
+        files: go,
+        stay,
+        foreign_others,
+    }
+}
+
+/// The season of a video no page lists, `None` for one that says nothing:
+/// a special, or an extra outside a season's folder. A disc image is a
+/// season or a volume and has no number (`Show S2.iso`), so its name counts.
+fn season_of_other(file: &EpisodeFile) -> Option<i32> {
+    if file.is_special {
+        None
+    } else if is_library_file(Path::new(&file.filename)) {
+        file.season_number
+    } else {
+        season_of_name(file)
+    }
 }
 
 /// [`read_files`] for a batch scan (`media::scan_series_folders_batch`),
@@ -1386,7 +1430,7 @@ mod tests {
 
     async fn deleted(db: &SqlitePool, id: i64, files: &[(Option<i32>, i32)]) -> Vec<String> {
         let files = files.iter().map(|(s, e)| file(*s, *e, *e)).collect();
-        let (go, _) = files_to_delete(db, id, files).await;
+        let go = files_to_delete(db, id, files, &[]).await.files;
         go.into_iter()
             .map(|f| format!("{}x{}", f.season_number.unwrap_or(0), f.episode_number))
             .collect()
@@ -1421,7 +1465,7 @@ mod tests {
             for (id, takes) in [first, second, part].into_iter().zip(takes_it) {
                 let mut file = file(None, 5, 5);
                 file.filename = name.to_string();
-                let (go, _) = files_to_delete(&db, id, vec![file]).await;
+                let go = files_to_delete(&db, id, vec![file], &[]).await.files;
                 assert_eq!(go.len() == 1, takes, "{name}");
             }
         }
@@ -1618,13 +1662,20 @@ mod tests {
                 "Season 02/Kusuriya no Hitorigoto - S02E07.mkv",
             ])
         };
-        let (go, stay) = files_to_delete(&db, id, folder(ASW[0])).await;
+        let ToDelete {
+            files: go, stay, ..
+        } = files_to_delete(&db, id, folder(ASW[0]), &[]).await;
         assert_eq!(go.len(), 1);
         assert_eq!(go[0].filename, ASW[0]);
         assert_eq!(stay, 2);
         // The one number after the last episode may be an OVA's.
         let ova = "[Disc] Kusuriya no Hitorigoto - 13.mkv";
-        assert!(files_to_delete(&db, id, folder(ova)).await.0.is_empty());
+        assert!(
+            files_to_delete(&db, id, folder(ova), &[])
+                .await
+                .files
+                .is_empty()
+        );
         anibridge::clear_cache_for_tests().await;
     }
 
@@ -2081,10 +2132,23 @@ mod tests {
         let id = seed_series(&db, 5680, "K-ON!").await;
         crate::test_support::make_k_on(&db, id).await;
         let at = |path: &str| EpisodeFile::at(path).unwrap();
-        let (go, stay) =
-            files_to_delete(&db, id, vec![at("K-On!/Ep 05.mkv"), at("K-On!!/Ep 05.mkv")]).await;
+        let both = vec![at("K-On!/Ep 05.mkv"), at("K-On!!/Ep 05.mkv")];
+        let ToDelete {
+            files: go, stay, ..
+        } = files_to_delete(&db, id, both, &[]).await;
         assert_eq!((go.len(), stay), (1, 1));
         assert_eq!(go[0].filename, "K-On!/Ep 05.mkv");
+
+        // The videos no page lists go by the same names.
+        for (other, foreign) in [("K-On!/Disc 1.iso", false), ("K-On!!/Disc 1.iso", true)] {
+            let other = EpisodeFile {
+                filename: other.to_string(),
+                ..file(None, 0, 0)
+            };
+            let read = files_to_delete(&db, id, vec![at("K-On!/Ep 05.mkv")], &[other]).await;
+            assert_eq!((read.files.len(), read.stay), (1, 0));
+            assert_eq!(read.foreign_others, foreign);
+        }
 
         set(
             &db,
@@ -2093,15 +2157,13 @@ mod tests {
              title_english = 'K-ON! Season 2', episodes = 26",
         )
         .await;
-        let (go, stay) = files_to_delete(
-            &db,
-            id,
-            vec![
-                at("K-ON! Season 2 (2010)/Ep 05.mkv"),
-                at("K-ON! Season 3/Ep 05.mkv"),
-            ],
-        )
-        .await;
+        let both = vec![
+            at("K-ON! Season 2 (2010)/Ep 05.mkv"),
+            at("K-ON! Season 3/Ep 05.mkv"),
+        ];
+        let ToDelete {
+            files: go, stay, ..
+        } = files_to_delete(&db, id, both, &[]).await;
         assert_eq!((go.len(), stay), (1, 1), "{go:?}");
         assert_eq!(go[0].filename, "K-ON! Season 2 (2010)/Ep 05.mkv");
     }

@@ -36,6 +36,10 @@ pub struct BulkFailure {
     /// than keep it selected for a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// Bulk delete that keeps the series: its files went, all or in part,
+    /// and `reason` says what was left behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_deleted: bool,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -81,6 +85,7 @@ pub async fn bulk_monitor(
                 series_id: *series_id,
                 reason,
                 removed: false,
+                files_deleted: false,
             }),
         }
     }
@@ -371,6 +376,7 @@ async fn delete_all(state: AppState, req: BulkDeleteRequest, stop: &Shutdown) ->
                 series_id: *series_id,
                 reason: "Ryokan is shutting down".to_string(),
                 removed: false,
+                files_deleted: false,
             });
             continue;
         }
@@ -412,13 +418,17 @@ async fn delete_all(state: AppState, req: BulkDeleteRequest, stop: &Shutdown) ->
                     series_id: *series_id,
                     reason: failure.reason,
                     removed: failure.removed,
+                    files_deleted: failure.files_deleted,
                 })
             }
         }
     }
 
     let failed_ids: Vec<i64> = failed.iter().map(|f| f.series_id).collect();
-    let leftovers = failed.iter().filter(|f| f.removed).count();
+    let leftovers = failed
+        .iter()
+        .filter(|f| f.removed || f.files_deleted)
+        .count();
     logger::info(
         &state.db,
         LogCategory::Library,
@@ -428,7 +438,7 @@ async fn delete_all(state: AppState, req: BulkDeleteRequest, stop: &Shutdown) ->
             failed.len()
         ),
         &format!(
-            "action=delete remove_series={} delete_files={} failed_ids={:?} removed_with_leftovers={}",
+            "action=delete remove_series={} delete_files={} failed_ids={:?} deleted_with_leftovers={}",
             req.remove_series, req.delete_files, failed_ids, leftovers
         ),
     )
@@ -438,10 +448,11 @@ async fn delete_all(state: AppState, req: BulkDeleteRequest, stop: &Shutdown) ->
 }
 
 /// Why a series sits in `BulkOutcome.failed` after a bulk delete, and
-/// whether its row went anyway (`BulkFailure.removed`).
+/// whether its row or its files went anyway (`BulkFailure`'s flags).
 struct DeleteFailure {
     reason: String,
     removed: bool,
+    files_deleted: bool,
 }
 
 impl DeleteFailure {
@@ -450,6 +461,7 @@ impl DeleteFailure {
         Self {
             reason,
             removed: false,
+            files_deleted: false,
         }
     }
 }
@@ -499,7 +511,8 @@ async fn delete_one_series_files(
     // refused by the path guard, failed delete) still holds them, and one
     // that is gone in part can hold some.
     let partly = matches!(report.folder_status, "recycled_partly" | "removed_partly");
-    if partly || report.own_files_gone() {
+    let files_deleted = partly || report.own_files_gone();
+    if files_deleted {
         // Tags are keyed by the series' own numbers, which a split part's
         // file names don't use, and a merged season's file is not its own.
         let still_there = if partly {
@@ -536,7 +549,11 @@ async fn delete_one_series_files(
     if report.is_clean() || (report.torrent_failures.is_empty() && report.own_files_gone()) {
         Ok(())
     } else {
-        Err(DeleteFailure::kept(report.partial_failure_reason()))
+        Err(DeleteFailure {
+            reason: report.partial_failure_reason(),
+            removed: false,
+            files_deleted,
+        })
     }
 }
 
@@ -587,6 +604,7 @@ async fn delete_one_series(
             return Err(DeleteFailure {
                 reason,
                 removed: true,
+                files_deleted: false,
             });
         }
     }
@@ -976,6 +994,7 @@ mod tests {
             .await;
 
             assert!(outcome.succeeded.is_empty());
+            assert!(outcome.failed[0].files_deleted);
             assert!(!went.exists());
             assert!(stuck.is_file());
             let episodes = async |sql: &'static str| -> Vec<i32> {

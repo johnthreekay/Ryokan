@@ -216,3 +216,38 @@ test('the_monitor_dialog_offers_the_seven_modes_and_sends_the_one_picked', async
   expect(sent.mode).toBe('future_seasons');
   expect([...sent.series_ids].sort((a, b) => a - b)).toEqual([keep, go].sort((a, b) => a - b));
 });
+
+// "Delete files" with one file left behind: the rest is in the recycle bin,
+// so the page says the files were deleted and where they are.
+test('a_files_only_delete_with_leftovers_is_not_called_failed', async ({ app, page }) => {
+  const { go } = await openLibrary(app, page);
+  const toasts = page.locator('#ryokan-toast-stack');
+  const answer = (failure) =>
+    page.route('**/api/library/bulk/delete', (route) =>
+      route.fulfill({ json: { succeeded: [], failed: [{ series_id: go, ...failure }] } }),
+    );
+  const deleteFiles = async () => {
+    await page.locator('#bulk-select-toggle').click();
+    await page.locator(`#series-${go}`).click();
+    await page.locator('#bulk-action-delete-btn').click();
+    await page.locator('#bulk-delete-remove').uncheck();
+    await page.locator('#bulk-delete-files').check();
+    await page.locator('#bulk-delete-confirm-btn').click();
+    await expect(page.locator('#bulk-delete-modal')).toBeHidden();
+  };
+
+  await answer({ reason: 'part of the folder could not be deleted: tiles', files_deleted: true });
+  await deleteFiles();
+  await expect(toasts).toContainText('Files deleted, but not everything was cleaned up');
+  await expect(toasts).toContainText('part of the folder could not be deleted: tiles');
+  await expect(toasts).not.toContainText('failed');
+  await expect(page.locator(`#series-${go}`), 'the series stays').toHaveCount(1);
+
+  // Nothing went: that is the failure.
+  await page.unroute('**/api/library/bulk/delete');
+  await answer({ reason: 'nothing was deleted from the series folder: 10 other videos' });
+  await page.goto('/');
+  await deleteFiles();
+  await expect(toasts).toContainText('Delete files failed');
+  await expect(toasts).toContainText('nothing was deleted from the series folder');
+});

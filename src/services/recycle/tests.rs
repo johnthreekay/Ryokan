@@ -51,6 +51,12 @@ fn companions_match_stem_plus_separator_only() {
     assert!(season.join("Show - S01E070.mkv").exists());
     assert!(!found.iter().any(|f| f.contains("E070")));
     assert!(!found.iter().any(|f| f.contains("E08")));
+
+    // The same episode in a container the library doesn't list is a video
+    // of its own.
+    write(&season.join("Show - S01E07.m2ts"), b"disc");
+    write(&season.join("Show - S01E07.iso"), b"disc");
+    assert_eq!(companions(&video).len(), 3);
 }
 
 #[test]
@@ -494,7 +500,7 @@ async fn restore_series_folder_round_trips() {
     .unwrap() else {
         panic!("expected Recycled");
     };
-    fs::create_dir_all(&series_root).unwrap();
+    write(&series_root.join("tvshow.nfo"), b"<new/>");
     assert_eq!(
         restore(bin_s, &entry_id, media_root.to_str().unwrap())
             .await
@@ -1319,6 +1325,99 @@ async fn an_entry_nothing_can_be_deleted_from_stays_listed_and_whole() {
     assert!(report.left.is_some());
     assert!(!entry.join("x.mkv").exists());
     assert!(list_entries(bin_s).await.unwrap().is_empty());
+}
+
+/// What a series folder that only went in part leaves behind once its last
+/// files are gone too.
+#[tokio::test]
+async fn empty_folders_are_not_in_the_way_of_a_restore() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join("media");
+    let (series, season, images) = seed_trickplay(&media);
+    let bin = tmp.path().join("recycle");
+    let bin_s = bin.to_str().unwrap();
+    let out = recycle(
+        &db,
+        bin_s,
+        RecycleKind::SeriesFolder,
+        Some(1),
+        "Item",
+        &series,
+    )
+    .await
+    .unwrap();
+    let RecycleOutcome::Recycled { entry_id } = out else {
+        panic!("expected Recycled, got {out:?}");
+    };
+    fs::create_dir_all(&images).unwrap();
+    let in_the_way = images.join("0.jpg");
+    write(&in_the_way, b"still here");
+    let restore = || restore(bin_s, &entry_id, media.to_str().unwrap());
+
+    assert_eq!(restore().await.unwrap(), RestoreOutcome::ConflictAtTarget);
+    assert_eq!(fs::read(&in_the_way).unwrap(), b"still here");
+
+    fs::remove_file(&in_the_way).unwrap();
+    assert!(matches!(
+        restore().await.unwrap(),
+        RestoreOutcome::Restored { .. }
+    ));
+    for name in ITEM_EPISODES {
+        assert!(season.join(name).is_file(), "{name}");
+    }
+    assert_eq!(fs::read(&in_the_way).unwrap(), b"jpg");
+}
+
+/// A season's episodes and the rest of its folder are entries of their own,
+/// and either can be put back first.
+#[tokio::test]
+async fn the_rest_of_a_season_folder_goes_back_before_or_after_its_episodes() {
+    let db = test_support::in_memory_pool().await;
+    for episode_first in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let media = tmp.path().join("media");
+        let (_, season, images) = seed_trickplay(&media);
+        for name in &ITEM_EPISODES[1..] {
+            fs::remove_file(season.join(name)).unwrap();
+        }
+        write(&season.join("season.nfo"), b"<season/>");
+        let bin = tmp.path().join("recycle");
+        let bin_s = bin.to_str().unwrap();
+        let episode = season.join(ITEM_EPISODES[0]);
+        let mut entries = Vec::new();
+        for (kind, path) in [
+            (RecycleKind::Episode, &episode),
+            (RecycleKind::SeasonFolder, &season),
+        ] {
+            let out = recycle(&db, bin_s, kind, Some(1), "Item", path)
+                .await
+                .unwrap();
+            let RecycleOutcome::Recycled { entry_id } = out else {
+                panic!("expected Recycled, got {out:?}");
+            };
+            entries.push(entry_id);
+        }
+        assert!(!season.exists());
+        if !episode_first {
+            entries.reverse();
+        }
+
+        for entry in &entries {
+            let out = restore(bin_s, entry, media.to_str().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, RestoreOutcome::Restored { .. }),
+                "episode_first={episode_first}: {out:?}"
+            );
+        }
+        assert!(episode.is_file());
+        assert!(season.join("season.nfo").is_file());
+        assert!(images.join("1.jpg").is_file());
+        assert!(list_entries(bin_s).await.unwrap().is_empty());
+        assert!(fs::read_dir(&bin).unwrap().next().is_none());
+    }
 }
 
 /// Two volume lines of one disk in Docker are two bind mounts. The test

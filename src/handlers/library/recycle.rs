@@ -52,7 +52,7 @@ struct DateGroup {
 struct EntryView {
     entry_id: String,
     series_title: String,
-    /// `S01E07` for an episode, or "Entire series folder".
+    /// `S01E07` for an episode, or what kind of folder it is.
     label: String,
     kind_is_folder: bool,
     original_path: String,
@@ -76,6 +76,7 @@ pub struct RecycleQuery {
 fn entry_label(entry: &RecycleEntry) -> String {
     match entry.manifest.kind {
         RecycleKind::SeriesFolder => "Entire series folder".to_string(),
+        RecycleKind::SeasonFolder => "Rest of a season folder".to_string(),
         RecycleKind::Episode => {
             let name = std::path::Path::new(&entry.manifest.original_path)
                 .file_name()
@@ -175,7 +176,7 @@ pub async fn page(State(state): State<AppState>, Query(q): Query<RecycleQuery>) 
                 entry.manifest.series_title.clone()
             },
             label: entry_label(entry),
-            kind_is_folder: entry.manifest.kind == RecycleKind::SeriesFolder,
+            kind_is_folder: entry.manifest.kind != RecycleKind::Episode,
             original_path: entry.manifest.original_path.clone(),
             recycled_at: entry.manifest.recycled_at,
             size: recycle::human_bytes(entry.manifest.size_bytes),
@@ -414,7 +415,7 @@ async fn restore_entry(state: AppState, entry_id: String) -> Response {
             }
             (entry.manifest.series_id, None)
         }
-        // A series folder: its series, if still in the library ("Delete
+        // A folder: its series, if still in the library ("Delete
         // files" keeps it), is scanned below.
         Ok(Some(entry)) => (None, entry.manifest.series_id),
         Ok(None) => (None, None),

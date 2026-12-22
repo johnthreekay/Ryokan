@@ -39,7 +39,7 @@ use crate::models::log::LogCategory;
 use crate::services::{datetime, logger};
 
 use helpers::Placed;
-pub use helpers::is_valid_entry_id;
+pub use helpers::{is_valid_entry_id, remove_empty_folders};
 pub use manifest::{MANIFEST_FILE, RecycleKind, RecycleManifest};
 
 /// Set when a delete was refused because the bin is unwritable. Cleared by
@@ -461,7 +461,7 @@ fn recycle_blocking(
                 return Ok(Inner::Missing);
             }
         }
-        RecycleKind::SeriesFolder => match fs::symlink_metadata(path) {
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => match fs::symlink_metadata(path) {
             Ok(m) if m.is_dir() => {}
             Ok(_) => {
                 return Err(InnerErr::Io(format!(
@@ -550,7 +550,7 @@ fn recycle_blocking(
     // Main payload last, so a mid-way failure more likely left it alone.
     let mut sources: Vec<PathBuf> = match kind {
         RecycleKind::Episode => helpers::companions(path),
-        RecycleKind::SeriesFolder => Vec::new(),
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => Vec::new(),
     };
     sources.push(path.to_path_buf());
 
@@ -651,7 +651,9 @@ fn permanent_delete(kind: RecycleKind, path: &Path) -> io::Result<Option<String>
             }
             fs::remove_file(path).map(|()| None)
         }
-        RecycleKind::SeriesFolder => helpers::remove_for_good(path).map_err(io::Error::other),
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => {
+            helpers::remove_for_good(path).map_err(io::Error::other)
+        }
     }
 }
 
@@ -847,7 +849,7 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
                 .map(|f| (entry.dir.join(f), parent.join(f)))
                 .collect()
         }
-        RecycleKind::SeriesFolder => {
+        RecycleKind::SeriesFolder | RecycleKind::SeasonFolder => {
             let Some(parent) = original.parent() else {
                 return Err("manifest original_path has no parent".to_string());
             };
@@ -857,7 +859,24 @@ fn restore_blocking(entry: &RecycleEntry, media_root: &str) -> Result<RestoreOut
             let Some(folder) = entry.manifest.files.first() else {
                 return Err("manifest lists no folder".to_string());
             };
-            vec![(entry.dir.join(folder), original.clone())]
+            let folder = entry.dir.join(folder);
+            // A folder with nothing but empty folders in it is what a
+            // delete that only went in part leaves once its last files are
+            // gone, and is not in the way.
+            helpers::remove_empty_folders(&original);
+            // The season's episodes have entries of their own, and may be
+            // back already: what goes with them joins them.
+            let is_back = fs::symlink_metadata(&original).is_ok_and(|m| m.is_dir());
+            if entry.manifest.kind == RecycleKind::SeasonFolder && is_back {
+                fs::read_dir(&folder)
+                    .and_then(Iterator::collect::<io::Result<Vec<_>>>)
+                    .map_err(|e| format!("read {}: {e}", folder.display()))?
+                    .iter()
+                    .map(|child| (child.path(), original.join(child.file_name())))
+                    .collect()
+            } else {
+                vec![(folder, original.clone())]
+            }
         }
     };
 

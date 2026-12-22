@@ -113,7 +113,7 @@ How the recycle bin behaves:
 - Put the bin on the same filesystem as the media root, so the move is instant and keeps hardlinks to seeding torrents. In Docker, that means a folder under the same volume line as the media root, for example `/srv/media/recycle` next to `/srv/media/anime`. With a volume line of its own, the bin gets a full copy of every file, even on the same disk.
 - If Ryokan can't write to the path, it refuses deletes until you fix or clear it.
 - If an episode in your library is a symlink, only the link is moved or deleted. The file it points to stays where it is, and so does its download.
-- If part of a series folder can't be deleted, such as a folder your media server made as another user, everything else still goes to the bin and Ryokan tells you what stayed. Delete what stayed before you restore the series folder.
+- If part of a series folder can't be deleted, such as a folder your media server made as another user, everything else still goes to the bin and Ryokan tells you what stayed. Delete the files that stayed before you restore the series folder.
 - An item that can't be deleted from the bin doesn't stop the others from being purged. The **Cleanup** task on the System page names it.
 - Restoring puts the files back. It doesn't re-add a torrent that was removed from the download client.
 
@@ -248,7 +248,7 @@ For the requests the search and library scopes allow, see [Can I use the API dir
 
 ## Reset or wipe
 
-- **Remove one series**: open its series page, click **Delete** in the toolbar, and confirm with **Remove from library**. Its files stay where they are unless you tick **Delete files**. Then its folder goes to the recycle bin if you have one, or is deleted if you don't, and its downloads are removed from the download client. If the folder also holds other seasons of the show, only this season's episodes go and the rest stays. The dialog says which before you confirm. For several at once, click **Select** on the Library page and tick the series (**Select all** appears beside it). **Delete** then asks whether to remove them from Ryokan, delete their files, or both, and can add them to your sync exclusions so a linked account doesn't add them back.
+- **Remove one series**: open its series page, click **Delete** in the toolbar, and confirm with **Remove from library**. Its files stay where they are unless you tick **Delete files**. Then its folder goes to the recycle bin if you have one, or is deleted if you don't, and its downloads are removed from the download client. If the folder also holds other seasons of the show, only this season's episodes go, with the artwork and trickplay images left in its season folder, and the rest stays. The dialog says which before you confirm. For several at once, click **Select** on the Library page and tick the series (**Select all** appears beside it). **Delete** then asks whether to remove them from Ryokan, delete their files, or both, and can add them to your sync exclusions so a linked account doesn't add them back.
 - **Wipe everything**: stop Ryokan, delete its data folder (`/srv/docker/ryokan` in the [quick start](quick-start.md)), and start it again. First-run setup runs again.
 - **Forgot your password**: see [Reset auth](docker.md#reset-auth), or [the steps without Docker](from-source.md#reset-auth). Your library and linked accounts are kept.
 

@@ -190,10 +190,10 @@ fn scan_split(
 pub struct FolderScan {
     pub episodes: Vec<EpisodeFile>,
     pub specials: Vec<EpisodeFile>,
-    /// Videos that are no episode by their name or place
-    /// (`Show - OVA.mkv`, `Extras/`), and their size.
-    pub unnumbered: usize,
-    pub unnumbered_bytes: u64,
+    /// The videos no page lists: the ones that are no episode by their
+    /// name or place (`Show - OVA.mkv`, `Extras/`), numbered 0, and the
+    /// ones in a container the library doesn't take (`S02E01.m2ts`).
+    pub others: Vec<EpisodeFile>,
     /// Every folder was listed down to the last, or there is no folder.
     /// Without it there may be videos this scan does not know of.
     pub read_whole: bool,
@@ -255,8 +255,7 @@ fn scan_videos(media_root: &str, folder_name: &str, stat_files: bool) -> FolderS
     FolderScan {
         episodes,
         specials,
-        unnumbered: found.unnumbered,
-        unnumbered_bytes: found.unnumbered_bytes,
+        others: found.others,
         read_whole: !found.missed,
     }
 }
@@ -358,8 +357,7 @@ impl ScanDir {
 #[derive(Default)]
 struct Found {
     files: Vec<EpisodeFile>,
-    unnumbered: usize,
-    unnumbered_bytes: u64,
+    others: Vec<EpisodeFile>,
     /// Something could not be read, or lies past [`MAX_SCAN_DEPTH`].
     missed: bool,
 }
@@ -373,10 +371,12 @@ impl Found {
         stat: impl Fn() -> Option<std::fs::Metadata>,
     ) {
         match parse_episode_file(name, at, &stat) {
-            Some(ep) => self.files.push(ep),
+            Some(ep) if is_library_file(Path::new(name)) => self.files.push(ep),
+            Some(ep) => self.others.push(ep),
             None => {
-                self.unnumbered += 1;
-                self.unnumbered_bytes += stat().map_or(0, |m| m.len());
+                let span = EpisodeSpan::single(None, 0);
+                let ep = episode_file(&name.to_string_lossy(), at, span, String::new(), stat());
+                self.others.push(ep);
             }
         }
     }
@@ -470,7 +470,7 @@ fn scan_dir_recursive(
                         None
                     }
                 };
-                if is_library_file(Path::new(&name)) {
+                if is_video_file(Path::new(&name)) {
                     found.video(&name, at, stat);
                 }
             }
@@ -498,7 +498,7 @@ fn scan_dir_recursive(
                         }
                     }
                     target => {
-                        if is_library_file(Path::new(&name)) {
+                        if is_video_file(Path::new(&name)) {
                             found.video(&name, at, || target.clone().filter(|_| stat_files));
                         } else if target.is_none() {
                             // A link that leads nowhere may be a season on
@@ -514,16 +514,35 @@ fn scan_dir_recursive(
 
 /// A file the scan counts as an episode: a video, or a `.strm` stub
 /// standing in for one.
-fn is_library_file(path: &Path) -> bool {
+pub(crate) fn is_library_file(path: &Path) -> bool {
+    has_extension(
+        path,
+        &[
+            "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "strm",
+        ],
+    )
+}
+
+/// A video in any container, the ones the library doesn't take included:
+/// a disc image, a Blu-ray's `.m2ts`, an old `.ogm`. It is no episode on
+/// the pages, but it is one to whoever put it there, so a delete has to
+/// know of it.
+pub fn is_video_file(path: &Path) -> bool {
+    is_library_file(path)
+        || has_extension(
+            path,
+            &[
+                "3gp", "asf", "divx", "dv", "dvr-ms", "evo", "f4v", "img", "iso", "m2t", "m2ts",
+                "m2v", "mk3d", "mov", "mpe", "mpeg", "mpg", "mts", "nrg", "ogm", "ogv", "qt", "rm",
+                "rmvb", "tp", "trp", "vob", "wtv", "xvid",
+            ],
+        )
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            [
-                "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "strm",
-            ]
-            .iter()
-            .any(|v| ext.eq_ignore_ascii_case(v))
-        })
+        .is_some_and(|ext| extensions.iter().any(|v| ext.eq_ignore_ascii_case(v)))
 }
 
 /// True for a `.strm` stub: a small text file holding a stream URL, which
@@ -620,8 +639,17 @@ fn parse_episode_file(
     }
 
     let (span, quality, _) = cached_reading(&lower, read_file_name)?;
+    Some(episode_file(basename, at, span, quality, stat()))
+}
 
-    let metadata = stat();
+/// The file `basename` of the folder `at`, holding `span`.
+fn episode_file(
+    basename: &str,
+    at: &ScanDir,
+    span: EpisodeSpan,
+    quality: String,
+    metadata: Option<std::fs::Metadata>,
+) -> EpisodeFile {
     let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
     // A `.strm` stub's size says nothing about the episode ("0 MiB" reads
     // like a broken file).
@@ -644,7 +672,7 @@ fn parse_episode_file(
     // A tag in the name wins over the folder's season.
     let season = span.season.or(at.season);
     let is_special = season == Some(0) || at.specials;
-    Some(EpisodeFile {
+    EpisodeFile {
         filename,
         episode_number: span.first,
         episode_last: span.last,
@@ -654,7 +682,7 @@ fn parse_episode_file(
         size_display,
         modified_secs,
         is_special,
-    })
+    }
 }
 
 /// True when a path inside a download or series folder has a `Specials`
@@ -960,6 +988,39 @@ mod scan_tests {
         put(&show.join("Extras\\Show - 20.mkv"), 10);
         put(&show.join("Season 02").join("x\\Show - 21.mkv"), 2121);
         (tmp, root.to_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn the_videos_no_page_lists_are_told_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let show = tmp.path().join("Show");
+        for (rel, size) in [
+            ("Show - 01.mkv", 1000),
+            ("Season 02/Show - S02E05.M2TS", 2000),
+            ("Season 02/Show - NCOP.mkv", 300),
+            ("Season 02/disc.iso", 400),
+            ("Extras/Show - 11.mkv", 50),
+            ("Season 02/Show - S02E05.nfo", 10),
+        ] {
+            put(&show.join(rel), size);
+        }
+
+        let scan = scan_series_videos(tmp.path().to_str().unwrap(), "Show").await;
+
+        assert!(scan.read_whole && scan.specials.is_empty());
+        assert_eq!(scan.episodes.len(), 1);
+        let row = |name: &str, number, season, size| -> Row {
+            (name.to_string(), number, number, season, false, size)
+        };
+        assert_eq!(
+            rows(&scan.others),
+            [
+                row("Extras/Show - 11.mkv", 0, None, 50),
+                row("Season 02/Show - NCOP.mkv", 0, Some(2), 300),
+                row("Season 02/Show - S02E05.M2TS", 5, Some(2), 2000),
+                row("Season 02/disc.iso", 0, Some(2), 400),
+            ]
+        );
     }
 
     #[test]
