@@ -21,7 +21,7 @@ use sqlx::SqlitePool;
 use std::sync::LazyLock;
 use tokio::sync::Mutex;
 use tower::ServiceExt;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{body_string_contains, method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SONARR_KEY: &str = "test-sonarr-key-arr-e2e-1";
@@ -634,6 +634,60 @@ async fn a_specials_only_request_adds_the_specials_and_nothing_else() {
         series::tvdb_ids(&db, row.id).await.unwrap(),
         Some((4300, 0)),
         "stored as the show's season 0"
+    );
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_specials_only_request_adds_the_specials_only_mal_lists() {
+    // Tensei Shitara Slime Datta Ken's real mappings: nine entries under
+    // Specials, five of them shorts AniList has no entry for.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    anibridge::seed_mappings_for_tests(include_str!("fixtures/anibridge_records.json")).await;
+    let mock = mock_anilist_detail_by_id().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/anime/\d+/full$"))
+        .respond_with(|req: &wiremock::Request| {
+            let id = req.url.path().split('/').nth(2).unwrap_or_default();
+            ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "mal_id": id.parse::<i64>().unwrap_or(0),
+                "title": format!("Fan Short {id}"),
+                "type": "Special",
+                "status": "Finished Airing",
+                "episodes": 1,
+            }}))
+        })
+        .mount(&mock)
+        .await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let (status, body) = post_json(
+        app,
+        "/api/v3/series",
+        SONARR_KEY,
+        seerr_request(352408, &[0]),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        tracked_anilist_ids(&db).await,
+        vec![
+            -59493, -58592, -49318, -45753, -39607, 106509, 108511, 139498, 161802
+        ]
+    );
+    let short = series::get_by_mal_id(&db, 58592).await.unwrap().unwrap();
+    assert_eq!(short.monitor_mode, "all");
+    assert_eq!(
+        series::tvdb_ids(&db, short.id).await.unwrap(),
+        Some((352408, 0))
     );
 
     anilist::reset_state_for_tests();

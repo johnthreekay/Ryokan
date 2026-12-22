@@ -1356,6 +1356,8 @@ struct CacheBuilder {
     own_pairs: HashSet<(i64, i64)>,
     season_pairs: HashSet<(i64, i64)>,
     lone_pairs: HashSet<(i64, i64)>,
+    // (TVDB show, MAL id): see `mal_ids_on_own_episodes`.
+    mal_specials: HashSet<(i64, i64)>,
     tmdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
     anilist_to_tvdb: HashMap<i64, (i64, i32)>,
     mal_to_tvdb: HashMap<i64, (i64, i32)>,
@@ -1510,6 +1512,7 @@ impl IdPairs {
     fn tvdb_seasons(
         &self,
         listed: HashMap<(i64, i32), Vec<(i64, Standing)>>,
+        mal_specials: &HashSet<(i64, i64)>,
     ) -> HashMap<(i64, i32), Vec<AnimeIds>> {
         let in_show: HashSet<(i64, i64)> = listed
             .iter()
@@ -1529,9 +1532,13 @@ impl IdPairs {
                 entries.retain(belongs);
             }
             // Beside an AniList entry, a MAL id nothing pairs is most likely
-            // that same show, and would be added a second time.
+            // that same show, and would be added a second time. Not among
+            // the Specials when it has episodes to itself: MAL lists many
+            // shorts and bonus episodes that AniList doesn't.
             if entries.iter().any(|(entry, _)| *entry > 0) {
-                entries.retain(|(entry, _)| *entry > 0);
+                entries.retain(|(entry, _)| {
+                    *entry > 0 || (season == 0 && mal_specials.contains(&(show, -entry)))
+                });
             }
             if !entries.is_empty() {
                 let ids = entries.iter().map(|(entry, _)| self.ids(*entry)).collect();
@@ -1559,6 +1566,29 @@ fn pairs_on_same_episodes(targets: &serde_json::Map<String, serde_json::Value>) 
         .collect()
 }
 
+/// The MAL ids a TVDB season's record puts on episodes it puts no AniList
+/// entry on. One without an episode there is not among them: it could be
+/// any of the entries.
+fn mal_ids_on_own_episodes(targets: &serde_json::Map<String, serde_json::Value>) -> Vec<i64> {
+    let ranges = |provider: &str| -> Vec<(i64, Vec<(i32, i32)>)> {
+        targets
+            .iter()
+            .filter_map(|(key, episodes)| {
+                let id = parse_provider_id(key, provider)?;
+                let on = episodes.as_object()?.keys();
+                Some((id, on.filter_map(|r| parse_episode_range(r)).collect()))
+            })
+            .collect()
+    };
+    let taken: Vec<(i32, i32)> = ranges("anilist").into_iter().flat_map(|(_, r)| r).collect();
+    let free = |(first, last): &(i32, i32)| !taken.iter().any(|(a, b)| a <= last && first <= b);
+    ranges("mal")
+        .into_iter()
+        .filter(|(_, on)| !on.is_empty() && on.iter().all(free))
+        .map(|(mal, _)| mal)
+        .collect()
+}
+
 impl CacheBuilder {
     /// One top-level entry: its key and its targets object.
     fn add_entry(
@@ -1574,6 +1604,7 @@ impl CacheBuilder {
             own_pairs,
             season_pairs,
             lone_pairs,
+            mal_specials,
             tmdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
@@ -1693,8 +1724,12 @@ impl CacheBuilder {
         } else if let ([al], [mal]) = (anilist_ids.as_slice(), mal_ids.as_slice()) {
             lone_pairs.insert((*mal, *al));
         }
-        if parse_show_id(source_key, "tvdb_show").is_some() {
+        if let Some((show, season)) = parse_show_id(source_key, "tvdb_show") {
             season_pairs.extend(pairs_on_same_episodes(target_obj));
+            if season == 0 {
+                let alone = mal_ids_on_own_episodes(target_obj);
+                mal_specials.extend(alone.into_iter().map(|mal| (show, mal)));
+            }
         }
 
         let entries: Vec<i64> = anilist_ids
@@ -1818,6 +1853,7 @@ impl CacheBuilder {
             own_pairs,
             season_pairs,
             lone_pairs,
+            mal_specials,
             mut tmdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
@@ -1832,7 +1868,7 @@ impl CacheBuilder {
         } = self;
 
         let pairs = IdPairs::new(own_pairs, season_pairs, lone_pairs);
-        let tvdb_to_anime = pairs.tvdb_seasons(tvdb_to_anime);
+        let tvdb_to_anime = pairs.tvdb_seasons(tvdb_to_anime, &mal_specials);
         let tmdb_to_anime = tmdb_to_anime
             .into_iter()
             .map(|(season, listed)| (season, pairs.entries(listed)))
@@ -2543,6 +2579,52 @@ mod tests {
         let cache = build_cache(&raw);
         assert_eq!(season(&cache, 81, 1), [-71]);
         assert_eq!(season(&cache, 81, 2), [5]);
+    }
+
+    #[test]
+    fn the_specials_keep_what_only_mal_lists() {
+        let cache = parse_bytes(REAL_RECORDS.as_bytes()).unwrap();
+        let specials = |tvdb_id| {
+            let mut entries = season(&cache, tvdb_id, 0);
+            entries.sort_unstable();
+            entries
+        };
+        // Tensei Shitara Slime Datta Ken: AniList has no entry for the five
+        // MAL ids, each on a special of its own.
+        assert_eq!(
+            specials(352408),
+            [
+                -59493, -58592, -49318, -45753, -39607, 106509, 108511, 139498, 161802
+            ]
+        );
+        // Re:Zero: two of those, but not MAL 42364, which is AniList 120700,
+        // nor 38414, on the same special as 100049.
+        assert_eq!(
+            specials(305089),
+            [-41590, -39921, 21780, 21891, 100049, 120700, 128306, 182417]
+        );
+    }
+
+    #[test]
+    fn a_mal_only_special_needs_an_episode_to_itself() {
+        let raw = json!({
+            "mal:74": {"tvdb_show:82:s0": {}},
+            "tvdb_show:82:s0": {
+                "anilist:6": {"1-4": "1-4"},
+                "mal:72": {"2": "1"},
+                "mal:73": {"5": "1"},
+                "mal:75": {"4-5": "1-2"}
+            },
+            // A regular season's is the show itself, numbered differently.
+            "tvdb_show:82:s1": {
+                "anilist:7": {"1-12": "1-12"},
+                "mal:73": {"13": "1"},
+                "mal:76": {"14": "1"}
+            }
+        });
+        let cache = build_cache(&raw);
+        assert_eq!(season(&cache, 82, 0), [6, -73]);
+        assert_eq!(season(&cache, 82, 1), [7]);
     }
 
     #[test]
