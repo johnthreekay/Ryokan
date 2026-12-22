@@ -613,7 +613,15 @@ async fn a_pack_that_waits_names_each_file_once() {
     }
 
     assert_eq!(grab_state(&fx, fx.grab_id).await, "pending", "it waits");
-    assert_eq!(count_logs(&fx, "Failed to load series context%").await, 2);
+    assert_eq!(
+        count_logs(
+            &fx,
+            "Import waiting for '[G] Show Title 01-02': the library%"
+        )
+        .await,
+        1,
+        "the folder keeps the whole pack waiting, and is named once"
+    );
     assert_eq!(count_logs(&fx, "Auto-expand: finished batch%").await, 1);
 
     let extras = ["[G] Show Title - NCOP1.mkv", "[G] Show Title - NCED1.mkv"];

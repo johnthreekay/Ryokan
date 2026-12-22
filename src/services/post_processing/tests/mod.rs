@@ -18,6 +18,8 @@ mod import_guards;
 mod import_places;
 mod library_names;
 #[cfg(unix)]
+mod library_refuses;
+#[cfg(unix)]
 mod linked_library;
 mod lone_video;
 mod media_server_files;

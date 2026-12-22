@@ -21,6 +21,7 @@ mod client_paths;
 pub mod extras;
 mod film;
 mod hashless;
+mod library_refuses;
 pub(crate) mod retried;
 mod seed_rules;
 pub(crate) mod single_entry;
@@ -1317,7 +1318,8 @@ fn files_same_content(a: &Path, b: &Path) -> bool {
 /// folder as `S00Exx`. No tag row, no history row, no notification:
 /// the file is not an episode of the series. Two specials of one pass
 /// that render the same name (`OVA 01` and `SP 01`) get the second
-/// suffixed with its source stem, tracked in `taken`.
+/// suffixed with its source stem, tracked in `taken`. An error comes with
+/// where the file was to go.
 async fn import_special_file(
     state: &AppState,
     cfg: &config::Config,
@@ -1326,7 +1328,7 @@ async fn import_special_file(
     filename_only: &str,
     span: media::EpisodeSpan,
     taken: &mut HashSet<PathBuf>,
-) -> Result<SpecialOutcome, String> {
+) -> Result<SpecialOutcome, (PathBuf, std::io::Error)> {
     let media_root = PathBuf::from(&cfg.media_root);
     let specials_dir = media_root.join(&ctx.folder_name).join(SPECIALS_FOLDER);
     {
@@ -1334,8 +1336,14 @@ async fn import_special_file(
         let root = media_root.clone();
         tokio::task::spawn_blocking(move || create_dirs_below(&root, &dir))
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| format!("could not create {}: {e}", specials_dir.display()))?;
+            .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            .map_err(|e| {
+                let said = format!("could not create {}: {e}", specials_dir.display());
+                (
+                    specials_dir.join(filename_only),
+                    std::io::Error::new(e.kind(), said),
+                )
+            })?;
     }
     let ext = Path::new(filename_only)
         .extension()
@@ -1400,7 +1408,7 @@ async fn import_special_file(
     }
     do_file_op_below(&media_root, &cfg.post_processing_mode, src, &dest)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| (dest.clone(), e))?;
     taken.insert(dest.clone());
     logger::info(
         &state.db,
@@ -1768,6 +1776,29 @@ async fn media_root_is_there(media_root: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Why [`load_series_import_ctx`] has no context.
+#[derive(Debug)]
+enum CtxError {
+    /// The season folder could not be made in the library.
+    Library(library_refuses::Refusal),
+    Other(String),
+}
+
+impl From<String> for CtxError {
+    fn from(e: String) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl std::fmt::Display for CtxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Library(refusal) => write!(f, "create season dir: {}", refusal.reason),
+            Self::Other(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Load the [`SeriesImportCtx`] for `series_id`: the row, its folder name
 /// and season folder (created), and the cached metadata. Built once per
 /// series of a routed batch.
@@ -1775,7 +1806,7 @@ async fn load_series_import_ctx(
     state: &AppState,
     cfg: &config::Config,
     series_id: i64,
-) -> Result<SeriesImportCtx, String> {
+) -> Result<SeriesImportCtx, CtxError> {
     let series = series::get_by_id(&state.db, series_id)
         .await
         .map_err(|e| e.to_string())?
@@ -1785,10 +1816,10 @@ async fn load_series_import_ctx(
     // from the template, which can produce neither.
     let folder_name = if !media::usable_folder_name(&series.folder_name) {
         if nfo::best_title(&series).trim().is_empty() {
-            return Err(format!(
+            return Err(CtxError::Other(format!(
                 "series '{}' has no usable title for folder name",
                 series.title
-            ));
+            )));
         }
         let generated = naming::series_folder(
             &cfg.series_folder_format,
@@ -1821,7 +1852,7 @@ async fn load_series_import_ctx(
         ));
 
     {
-        let season_dir = season_dir.clone();
+        let folder = season_dir.clone();
         let media_root = PathBuf::from(&cfg.media_root);
         tokio::task::spawn_blocking(move || {
             // Only folders below the media root are this import's to make.
@@ -1831,11 +1862,11 @@ async fn load_series_import_ctx(
                     format!("the media root {} is not there", media_root.display()),
                 ));
             }
-            create_dirs_below(&media_root, &season_dir)
+            create_dirs_below(&media_root, &folder)
         })
         .await
         .map_err(|e| format!("create season dir join: {}", e))?
-        .map_err(|e| format!("create season dir: {}", e))?;
+        .map_err(|e| CtxError::Library(library_refuses::Refusal::of_folder(&season_dir, &e)))?;
     }
 
     let ep_meta = local_metadata::get_episode_map_for_series(&state.db, series.id)
@@ -1911,6 +1942,9 @@ pub(crate) enum ImportOutcome {
     ScriptAtWork {
         file: PathBuf,
     },
+    /// The library can't take a file now (a full disk, a folder Ryokan may
+    /// not write to), and nothing has landed. The grab waits.
+    LibraryRefuses(library_refuses::Refusal),
 }
 
 /// Why [`import_torrent`] has no outcome.
@@ -2684,6 +2718,11 @@ async fn import_torrent(
             std::collections::hash_map::Entry::Vacant(entry) => {
                 match load_series_import_ctx(state, cfg, target_series_id).await {
                     Ok(ctx) => entry.insert(ctx),
+                    // The whole download waits: a file left out of an
+                    // import is never come back for.
+                    Err(CtxError::Library(refusal)) if imported_count + specials_imported == 0 => {
+                        return Ok(ImportOutcome::LibraryRefuses(refusal));
+                    }
                     Err(e) => {
                         // Not settled: the file counts as left behind.
                         if first_said(*file_idx) {
@@ -2694,7 +2733,7 @@ async fn import_torrent(
                                     "Failed to load series context for id={}",
                                     target_series_id
                                 ),
-                                &e,
+                                &e.to_string(),
                             )
                             .await;
                         }
@@ -2871,7 +2910,14 @@ async fn import_torrent(
                 Ok(SpecialOutcome::Occupied) => {
                     specials_refused.push(filename_only.to_string());
                 }
-                Err(e) => {
+                Err((dest, e)) => {
+                    if imported_count + specials_imported == 0
+                        && let Some(refusal) =
+                            library_refuses::Refusal::of_file(&src, &dest, &e, &cfg.media_root)
+                                .await
+                    {
+                        return Ok(ImportOutcome::LibraryRefuses(refusal));
+                    }
                     specials_refused.push(filename_only.to_string());
                     logger::warn(
                         &state.db,
@@ -3252,24 +3298,26 @@ async fn import_torrent(
                 wider_span.label(),
                 slot
             );
-            logger::warn(
-                &state.db,
-                LogCategory::PostProcess,
-                &format!(
-                    "Import of '{}' for '{}' skipped: {}",
-                    filename_only, ctx.series.title, reason
-                ),
-                &format!("existing={}", wider.display()),
-            )
-            .await;
-            crate::services::notifications::emit_import_failed(
-                state,
-                target_series_id,
-                Some(ep_num),
-                &src.display().to_string(),
-                &reason,
-            )
-            .await;
+            if first_said(*file_idx) {
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Import of '{}' for '{}' skipped: {}",
+                        filename_only, ctx.series.title, reason
+                    ),
+                    &format!("existing={}", wider.display()),
+                )
+                .await;
+                crate::services::notifications::emit_import_failed(
+                    state,
+                    target_series_id,
+                    Some(ep_num),
+                    &src.display().to_string(),
+                    &reason,
+                )
+                .await;
+            }
             // Fail only the refused episodes' grab-time rows (a batch's
             // other files land in this pass, and `mark_completed` promotes
             // `grabbed` rows only), then rebuild their tags from the file
@@ -3375,28 +3423,30 @@ async fn import_torrent(
                 continue;
             }
             let reason = format!("{} is not replaced. {}", slot, rejection.message());
-            logger::warn(
-                &state.db,
-                LogCategory::PostProcess,
-                &format!(
-                    "Import of '{}' for '{}' skipped: {}",
-                    filename_only, ctx.series.title, reason
-                ),
-                &format!(
-                    "existing={} grab_id={}",
-                    existing_for_ep[0].0.display(),
-                    grab.id
-                ),
-            )
-            .await;
-            crate::services::notifications::emit_import_failed(
-                state,
-                target_series_id,
-                Some(ep_num),
-                &src.display().to_string(),
-                &reason,
-            )
-            .await;
+            if first_said(*file_idx) {
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Import of '{}' for '{}' skipped: {}",
+                        filename_only, ctx.series.title, reason
+                    ),
+                    &format!(
+                        "existing={} grab_id={}",
+                        existing_for_ep[0].0.display(),
+                        grab.id
+                    ),
+                )
+                .await;
+                crate::services::notifications::emit_import_failed(
+                    state,
+                    target_series_id,
+                    Some(ep_num),
+                    &src.display().to_string(),
+                    &reason,
+                )
+                .await;
+            }
             // As in the same-episodes refusal above. A `completed` row
             // still describes the file on disk and a pinned one was never
             // taken over; both stay.
@@ -3843,6 +3893,12 @@ async fn import_torrent(
                 .await;
             }
             Err(e) => {
+                if imported_count + specials_imported == 0
+                    && let Some(refusal) =
+                        library_refuses::Refusal::of_file(&src, &landing, &e, &cfg.media_root).await
+                {
+                    return Ok(ImportOutcome::LibraryRefuses(refusal));
+                }
                 logger::error(
                     &state.db,
                     LogCategory::PostProcess,
@@ -4954,8 +5010,11 @@ async fn import_pending(
         let outcome = if grabbed_torrents::is_narrowing_owed(&state.db, grab.id).await {
             // Which of the pack's files are the series' is not settled.
             Ok(ImportOutcome::NotReady)
+        } else if let Some(refusal) = library_refuses::still_refuses(grab.id, &cfg.media_root).await
+        {
+            Ok(ImportOutcome::LibraryRefuses(refusal))
         } else {
-            import_torrent(
+            let outcome = import_torrent(
                 state,
                 &cfg,
                 grab,
@@ -4964,11 +5023,15 @@ async fn import_pending(
                 &client,
                 &mut filing,
             )
-            .await
+            .await;
+            if let Ok(ImportOutcome::LibraryRefuses(refusal)) = &outcome {
+                library_refuses::remember(grab.id, refusal, &cfg.media_root).await;
+            }
+            outcome
         };
         // The library going away before anything landed is a wait too.
         let outcome = match outcome {
-            Ok(ImportOutcome::AllFailed { .. }) | Err(_)
+            Ok(ImportOutcome::AllFailed { .. } | ImportOutcome::LibraryRefuses(_)) | Err(_)
                 if !media_root_is_there(&cfg.media_root).await =>
             {
                 Ok(ImportOutcome::NotReady)
@@ -5125,6 +5188,44 @@ async fn import_pending(
                             "file={}; it is imported once the script has ended. hash={}",
                             file.display(),
                             grab.hash
+                        ),
+                    )
+                    .await;
+                }
+            }
+            Ok(ImportOutcome::LibraryRefuses(refusal)) => {
+                // The library's side, so no stall. A person has to see to
+                // it, so it is told, once a day.
+                let _ = grabbed_torrents::restart_stall_clock(&state.db, grab.id).await;
+                if logger::first_in_window(
+                    &format!(
+                        "import-library-refuses:{}:{}:{}",
+                        grab.id, grab.hash, grab.grabbed_at
+                    ),
+                    std::time::Duration::from_secs(24 * 3600),
+                ) {
+                    let folder = refusal.folder.display();
+                    logger::warn(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Import waiting for '{}': the library can't take it",
+                            grab.torrent_name
+                        ),
+                        &format!(
+                            "{folder}: {}; it is imported once that works. hash={}",
+                            refusal.reason, grab.hash
+                        ),
+                    )
+                    .await;
+                    crate::services::notifications::emit_import_failed(
+                        state,
+                        grab.series_id,
+                        grab.episode_numbers.first().copied(),
+                        &grab.torrent_name,
+                        &format!(
+                            "the library folder {folder} can't take it ({}). The import waits and is tried again until it can",
+                            refusal.reason
                         ),
                     )
                     .await;
