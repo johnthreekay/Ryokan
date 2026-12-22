@@ -280,7 +280,10 @@ pub struct Release {
     /// 0 when missing/unparseable.
     pub publish_date: i64,
     pub size_bytes: u64,
-    pub seeders: i32,
+    /// `None` when the indexer reports no count, which is not a count of 0:
+    /// Prowlarr and Jackett leave the attribute out for a tracker whose
+    /// listing has none.
+    pub seeders: Option<i32>,
     pub leechers: i32,
     /// Lowercase hex. Empty when the indexer omits it (some private
     /// trackers) and for every newznab row, even when the item names the
@@ -643,7 +646,7 @@ impl Release {
             torrent: self.link,
             size: format_bytes_human(self.size_bytes),
             size_bytes: self.size_bytes as i64,
-            seeders: self.seeders,
+            seeders: self.seeders.unwrap_or(0),
             leechers: self.leechers,
             downloads: 0,
             group,
@@ -752,7 +755,7 @@ mod tests {
             usenet: false,
             publish_date: 0,
             size_bytes: 1_000_000_000,
-            seeders,
+            seeders: Some(seeders),
             leechers: 0,
             info_hash: info_hash.to_string(),
             categories: vec![TORZNAB_CAT_ANIME],
@@ -865,7 +868,7 @@ mod tests {
         let out = dedup_for_auto_search(input);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].info_hash, "abc123");
-        assert_eq!(out[0].seeders, 10);
+        assert_eq!(out[0].seeders, Some(10));
     }
 
     #[test]
@@ -888,7 +891,7 @@ mod tests {
         ];
         let out = dedup_for_auto_search(input);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].seeders, 42, "max seeders across reporters");
+        assert_eq!(out[0].seeders, Some(42), "max seeders across reporters");
     }
 
     #[test]

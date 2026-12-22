@@ -36,7 +36,7 @@ When adding new release sources: add an `Indexer` impl. Don't refactor Nyaa.
 
 `info_hash` may be empty (some private trackers omit it) — dedup falls back to `guid` (the `<guid>` element). With no `infohash` attribute it is read from the item's magnet (`magneturl`, the enclosure or the link): a magnet-only result used to be grabbed with an empty hash and then looked for in the client by title. `link` is a Prowlarr-proxied URL with the apikey appended; **stale on Prowlarr restart, so don't cache across days**.
 
-A converted result (`into_search_result`) has no score. Both collectors give it the base score a Nyaa row gets (`auto_search::scored_indexer_result`, `scoring::score_indexer_result`: seeders, preferred group and resolution, revision, audio), without the seeder line for a newznab result, which has no peers.
+A converted result (`into_search_result`) has no score. Both collectors give it the base score a Nyaa row gets (`auto_search::scored_indexer_result`, `scoring::score_indexer_result`: seeders, preferred group and resolution, revision, audio), without the seeder line for a newznab result, which has no peers, or a torrent with no seeder count.
 
 `extra: HashMap<String, String>` is inspector-friendly only — the scoring path **must not** key off these fields. New first-class fields go on the struct.
 
@@ -50,7 +50,7 @@ The Nyaa-description-body signal is unavailable here; classification degrades to
 
 ## What only a torrent has
 
-`min_seeders`, `seed_ratio`, `seed_time_minutes` and `is_private_tracker` mean nothing for a newznab row, and the indexer dialog hides their rows while the type is newznab (`data-indexer-torrent-only`; the fields are still posted). `apply_min_seeders` therefore skips a newznab row: a usenet item has no seeders attribute and parses as 0, and a blank field saves as 1, so any floor dropped every result. `priority` is not a search order or a score: when two indexers list the same release (`dedup`), the lower number's copy is kept.
+`min_seeders`, `seed_ratio`, `seed_time_minutes` and `is_private_tracker` mean nothing for a newznab row, and the indexer dialog hides their rows while the type is newznab (`data-indexer-torrent-only`; the fields are still posted). `apply_min_seeders` therefore skips a newznab row: a usenet item has no seeders attribute and a blank field saves as 1. A torrent whose indexer states no count (`Release::seeders` is `None`) passes the floor and takes no "no seeders" penalty: not known is not none. The lists show it as 0. `priority` is not a search order or a score: when two indexers list the same release (`dedup`), the lower number's copy is kept.
 
 **`is_private_tracker` is asked through `indexers::private_tracker_ids`, by every automatic upgrade path**: the daily upgrade search, the series and Wanted searches' upgrade targets (`UpgradeContext.allow_pt_upgrades` in the search handler) and RSS (`UpgradeGate.private_tracker_blocked`). Each skips a find from a private tracker unless the series has `allow_pt_upgrades` (`UpgradeRejection::PrivateTracker`); the chosen release is judged, with no fall-back to the next one. Only the daily search asked until 2026-12. A missing episode's first grab and anything picked by hand are not upgrades and are never asked about.
 

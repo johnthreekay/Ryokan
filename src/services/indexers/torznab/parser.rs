@@ -108,15 +108,13 @@ fn parse_item_block(
     let size_bytes = attr("size")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(size_from_enclosure);
-    let seeders = attr("seeders")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(0);
+    let seeders = attr("seeders").and_then(|s| s.parse::<i32>().ok());
     let leechers = attr("leechers")
         .or_else(|| {
             attr("peers").and_then(|p| {
                 // Some send only `peers` (seeders + leechers).
                 let peers = p.parse::<i32>().ok()?;
-                Some((peers - seeders).max(0).to_string())
+                Some((peers - seeders.unwrap_or(0)).max(0).to_string())
             })
         })
         .and_then(|s| s.parse::<i32>().ok())

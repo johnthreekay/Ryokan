@@ -45,7 +45,7 @@ async fn search_sends_tvsearch_with_anime_category_default() {
     let releases = client.search(&query).await.expect("search must succeed");
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].title, "Synthetic.Show.S01E01");
-    assert_eq!(releases[0].seeders, 20);
+    assert_eq!(releases[0].seeders, Some(20));
     assert_eq!(releases[0].indexer_id, client.id(), "stamps caller's id");
     assert_eq!(
         releases[0].indexer_name, "Wiremock",
@@ -158,6 +158,49 @@ async fn search_empty_q_omits_q_param() {
     let query = SearchQuery::default();
     let releases = client.search(&query).await.expect("must succeed");
     assert!(releases.is_empty());
+}
+
+/// A tracker that reports no seeder counts is not one whose releases have
+/// no seeders: the default minimum of 1 keeps the first and drops the
+/// second.
+#[tokio::test]
+async fn the_minimum_leaves_a_release_with_no_seeder_count_alone() {
+    use super::fixture::new_fixture_with_row;
+    let item = |group: &str, attrs: &str| {
+        format!(
+            r#"<item>
+  <title>[{group}] Death Note - 05 (BD 1080p).mkv</title>
+  <guid>{group}</guid>
+  <enclosure url="https://server/dl/{group}" length="1000000000" type="application/x-bittorrent"/>
+  <torznab:attr name="category" value="5070"/>
+  {attrs}
+</item>"#
+        )
+    };
+    let body = format!(
+        r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>{}{}{}</channel></rss>"#,
+        item("GroupA", ""),
+        item(
+            "GroupB",
+            r#"<torznab:attr name="seeders" value="0"/><torznab:attr name="peers" value="3"/>"#
+        ),
+        item(
+            "GroupC",
+            r#"<torznab:attr name="seeders" value="12"/><torznab:attr name="peers" value="15"/>"#
+        ),
+    );
+    let (server, client) = new_fixture_with_row(|row| row.min_seeders = 1).await;
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&server)
+        .await;
+    let releases = client.search(&SearchQuery::default()).await.unwrap();
+    let kept: Vec<_> = releases
+        .iter()
+        .map(|r| (r.guid.as_str(), r.seeders, r.leechers))
+        .collect();
+    assert_eq!(kept, [("GroupA", None, 0), ("GroupC", Some(12), 3)]);
 }
 
 /// The per-indexer categories override is sent as written, whatever

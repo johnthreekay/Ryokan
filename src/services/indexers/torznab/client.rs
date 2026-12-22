@@ -140,16 +140,17 @@ impl TorznabIndexer {
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
-    /// Drop releases below `min_seeders`. Never on a newznab row: Usenet
-    /// items read as 0 seeders and a blank field saves as 1, so any floor
-    /// would drop them all (the dialog hides the field for newznab).
+    /// Drop releases known to have fewer than `min_seeders`. One whose
+    /// count the indexer doesn't report is kept, as Sonarr does: a blank
+    /// field saves as 1, and such an indexer would look empty. Never on a
+    /// newznab row (the dialog hides the field for newznab).
     fn apply_min_seeders(&self, releases: Vec<Release>) -> Vec<Release> {
         if self.min_seeders <= 0 || self.kind == crate::models::indexers::KIND_NEWZNAB {
             return releases;
         }
         releases
             .into_iter()
-            .filter(|r| r.seeders >= self.min_seeders)
+            .filter(|r| r.seeders.is_none_or(|n| n >= self.min_seeders))
             .collect()
     }
 }
@@ -433,12 +434,12 @@ mod tests {
         ];
         let filtered = idx.apply_min_seeders(releases);
         assert_eq!(filtered.len(), 2);
-        assert!(filtered.iter().all(|r| r.seeders >= 5));
+        assert!(filtered.iter().all(|r| r.seeders >= Some(5)));
     }
 
     #[test]
     fn apply_min_seeders_leaves_usenet_alone() {
-        // A newznab item has no seeders to count (it parses as 0), and
+        // A newznab item has no seeders to count, whatever it says, and
         // the floor a blank field saves is 1.
         let mut row = sample_row();
         row.kind = crate::models::indexers::KIND_NEWZNAB.to_string();
@@ -452,7 +453,7 @@ mod tests {
         let idx = TorznabIndexer::from_row(&row).unwrap();
         let kept = idx.apply_min_seeders(vec![sample_release(0), sample_release(3)]);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].seeders, 3);
+        assert_eq!(kept[0].seeders, Some(3));
     }
 
     #[test]
@@ -477,7 +478,7 @@ mod tests {
             magnet: String::new(),
             publish_date: 0,
             size_bytes: 0,
-            seeders,
+            seeders: Some(seeders),
             leechers: 0,
             info_hash: String::new(),
             categories: Vec::new(),

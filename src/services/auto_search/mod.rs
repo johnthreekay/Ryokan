@@ -2411,9 +2411,20 @@ async fn run_queries_interactive(
         .collect::<Vec<_>>();
 
     // The indexers get the queries as built, not `nyaa_queries`.
+    let indexer_opts = indexer_score_options(
+        ctx.preferred_groups,
+        ctx.preferred_resolution,
+        ctx.prefer_subs,
+        ctx.prefer_revisions,
+    );
     let (responses, indexer_responses): (Vec<_>, Vec<SearchResult>) = tokio::join!(
         nyaa_half,
-        fan_out_indexers_for_interactive(queries, ctx.indexers, ctx.indexer_categories)
+        fan_out_indexers_for_interactive(
+            queries,
+            ctx.indexers,
+            ctx.indexer_categories,
+            &indexer_opts
+        )
     );
 
     for resp in responses {
@@ -2427,18 +2438,7 @@ async fn run_queries_interactive(
     }
 
     // Indexer results take the same gate as Nyaa's.
-    let indexer_opts = indexer_score_options(
-        ctx.preferred_groups,
-        ctx.preferred_resolution,
-        ctx.prefer_subs,
-        ctx.prefer_revisions,
-    );
-    for mut result in indexer_responses {
-        let usenet = is_usenet_indexer(ctx.indexers, result.indexer_id);
-        let (score, breakdown) =
-            crate::services::scoring::score_indexer_result(&result, &indexer_opts, !usenet);
-        result.score = score;
-        result.score_breakdown = breakdown;
+    for result in indexer_responses {
         apply_interactive_filter_and_push(result, &ctx, seen, candidates);
     }
 }
@@ -2480,9 +2480,12 @@ fn scored_indexer_result(
     opts: &SearchOptions,
     indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
 ) -> SearchResult {
+    // A count the indexer doesn't report is no "no seeders" either.
+    let has_peers =
+        release.seeders.is_some() && !is_usenet_indexer(indexers, Some(release.indexer_id));
     let mut result = release.into_search_result();
-    let usenet = is_usenet_indexer(indexers, result.indexer_id);
-    let (score, breakdown) = crate::services::scoring::score_indexer_result(&result, opts, !usenet);
+    let (score, breakdown) =
+        crate::services::scoring::score_indexer_result(&result, opts, has_peers);
     result.score = score;
     result.score_breakdown = breakdown;
     result
@@ -2561,12 +2564,13 @@ fn is_another_of_its_season(
 }
 
 /// Fan interactive-search queries out to the indexers, dedup the releases
-/// and convert them to `SearchResult`s for the caller's gate. Separate so
-/// it can be tested against a mock indexer without mocking Nyaa.
+/// and convert them to scored `SearchResult`s for the caller's gate. Separate
+/// so it can be tested against a mock indexer without mocking Nyaa.
 async fn fan_out_indexers_for_interactive(
     queries: &[String],
     indexers: &[std::sync::Arc<dyn crate::services::indexers::Indexer>],
     indexer_categories: &[i32],
+    opts: &SearchOptions,
 ) -> Vec<SearchResult> {
     if indexers.is_empty() {
         return Vec::new();
@@ -2602,7 +2606,7 @@ async fn fan_out_indexers_for_interactive(
     }
     crate::services::indexers::dedup_for_auto_search(releases)
         .into_iter()
-        .map(|r| r.into_search_result())
+        .map(|r| scored_indexer_result(r, opts, indexers))
         .collect()
 }
 
@@ -3208,6 +3212,7 @@ mod tests {
             &["any query".to_string()],
             &[], // no indexers configured,
             &[],
+            &SearchOptions::default(),
         )
         .await;
         assert!(
@@ -3278,9 +3283,13 @@ mod tests {
         let indexers: Vec<Arc<dyn crate::services::indexers::Indexer>> = vec![indexer];
 
         let categories = crate::services::indexers::search_categories("OVA", true);
-        let results =
-            fan_out_indexers_for_interactive(&["Adult Show".to_string()], &indexers, &categories)
-                .await;
+        let results = fan_out_indexers_for_interactive(
+            &["Adult Show".to_string()],
+            &indexers,
+            &categories,
+            &SearchOptions::default(),
+        )
+        .await;
         assert_eq!(results.len(), 1, "the XXX-tagged release comes back");
         assert_eq!(results[0].title, "[sukebei] Adult Show - 01");
     }
@@ -3341,8 +3350,13 @@ mod tests {
         let indexer = TorznabIndexer::from_row_arc(&row).expect("indexer must build");
         let indexers: Vec<Arc<dyn crate::services::indexers::Indexer>> = vec![indexer];
 
-        let results =
-            fan_out_indexers_for_interactive(&["Test Show".to_string()], &indexers, &[]).await;
+        let results = fan_out_indexers_for_interactive(
+            &["Test Show".to_string()],
+            &indexers,
+            &[],
+            &SearchOptions::default(),
+        )
+        .await;
         assert_eq!(
             results.len(),
             1,
@@ -3571,8 +3585,13 @@ mod tests {
         let indexer = TorznabIndexer::from_row_arc(&row).expect("indexer must build");
         let indexers: Vec<Arc<dyn crate::services::indexers::Indexer>> = vec![indexer];
 
-        let results =
-            fan_out_indexers_for_interactive(&["Test Show".to_string()], &indexers, &[]).await;
+        let results = fan_out_indexers_for_interactive(
+            &["Test Show".to_string()],
+            &indexers,
+            &[],
+            &SearchOptions::default(),
+        )
+        .await;
         assert_eq!(
             results.len(),
             1,

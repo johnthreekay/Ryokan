@@ -85,7 +85,7 @@ fn search_response_extracts_basic_release_fields() {
     assert_eq!(r.guid, "https://indexer.test/release/abc");
     assert_eq!(r.link, "https://indexer.test/dl/abc?apikey=KEY");
     assert_eq!(r.size_bytes, 1_460_985_071);
-    assert_eq!(r.seeders, 42);
+    assert_eq!(r.seeders, Some(42));
     assert_eq!(r.leechers, 3);
     assert_eq!(
         r.info_hash, "ec039a525a6feac4b15889323f4f443de381e7cc",
@@ -493,7 +493,7 @@ fn attribute_names_never_match_inside_another_name() {
         .unwrap();
     assert_eq!(releases[0].link, "https://ix/dl/3");
     assert_eq!(releases[0].size_bytes, 7);
-    assert_eq!(releases[0].seeders, 9);
+    assert_eq!(releases[0].seeders, Some(9));
 }
 
 #[test]
