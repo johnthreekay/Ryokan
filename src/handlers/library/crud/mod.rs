@@ -814,14 +814,18 @@ pub(crate) struct ChoiceOutcome {
     pub manual_override: bool,
 }
 
-/// True when a search may follow a monitor choice: a download client
-/// exists, and either the caller asked for one and "auto-grab on add"
-/// is on, or "search on monitoring change" is.
+/// True when a search may follow a monitor choice: what it finds has a
+/// download client to go to, of either protocol, and either the caller
+/// asked for one and "auto-grab on add" is on, or "search on monitoring
+/// change" is.
 async fn search_follows_choice(state: &AppState, auto_grab: bool) -> bool {
-    if state.default_download_client().await.is_none() {
+    let cfg = config::get_config(&state.db).await.ok().flatten();
+    if crate::services::upgrade::grab_routes(state, &cfg.clone().unwrap_or_default())
+        .await
+        .is_err()
+    {
         return false;
     }
-    let cfg = config::get_config(&state.db).await.ok().flatten();
     let auto_grab_on_add = cfg.as_ref().map(|c| c.auto_grab_on_add).unwrap_or(true);
     let search_on_change = cfg
         .as_ref()

@@ -516,6 +516,49 @@ mod crud_ci {
         assert_eq!(row.monitor_mode, "all");
     }
 
+    /// A search follows a monitor choice when what it finds has a client to
+    /// go to: a setup with SABnzbd alone has one for its Usenet indexers,
+    /// and a torrent client nothing is routed to makes no difference.
+    #[tokio::test]
+    async fn a_monitor_choice_is_searched_on_a_usenet_only_setup() {
+        use crate::handlers::library::crud::search_follows_choice;
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let cfg = crate::models::config::Config {
+            auto_grab_on_add: true,
+            ..Default::default()
+        };
+        crate::models::config::save_config(&db, &cfg).await.unwrap();
+        assert!(!search_follows_choice(&state, true).await, "no client");
+
+        sqlx::query(
+            "INSERT INTO download_clients (id, name, kind, url, is_default) \
+             VALUES (1, 'SABnzbd', 'sabnzbd', 'http://sab', 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::services::download_client::rebuild_clients_cache(&state.download_clients, &db).await;
+        assert!(
+            !search_follows_choice(&state, true).await,
+            "Nyaa alone finds nothing SABnzbd can take"
+        );
+
+        sqlx::query(
+            "INSERT INTO indexers (name, kind, url, api_key) \
+             VALUES ('Usenet', 'newznab', 'http://usenet/api', 'k')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::services::indexers::refresh_cache_in_place(&state.indexers, &db).await;
+        assert!(search_follows_choice(&state, true).await);
+        assert!(
+            !search_follows_choice(&state, false).await,
+            "the two settings still decide"
+        );
+    }
+
     // ─── apply_monitor_choice (the pickers' shared write) ────
 
     #[tokio::test]
