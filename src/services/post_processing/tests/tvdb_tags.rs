@@ -378,7 +378,9 @@ async fn a_season_pack_counts_from_the_seasons_start_not_the_shows() {
     .await;
     make_rezero_part_2(&fx).await;
     write_tagged_sources(&fx, &names);
-    write_library_episode(&fx, 1);
+    let old = write_library_episode(&fx, 1);
+    let named = old.with_file_name("Re Zero 2nd Season Part 2 - S01E01.mkv");
+    std::fs::rename(&old, named).unwrap();
 
     import_offline(&fx).await;
 

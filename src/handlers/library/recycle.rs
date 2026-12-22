@@ -13,6 +13,7 @@ use time::Date;
 
 use crate::AppState;
 use crate::models::{config, log::LogCategory};
+use crate::services::grab_commit::series_anchors;
 use crate::services::recycle::{self, RecycleEntry, RecycleKind, RestoreOutcome};
 use crate::services::{logger, media};
 
@@ -257,7 +258,12 @@ async fn retag_restored_episode(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let Some(span) = media::parse_episode_span(&name.to_lowercase()) else {
+    let lower = name.to_lowercase();
+    let read = match crate::models::series::get_by_id(&state.db, series_id).await {
+        Ok(Some(row)) => media::library_span(&lower, &series_anchors(&row)),
+        _ => media::parse_episode_span(&lower),
+    };
+    let Some(span) = read else {
         return;
     };
     // The number is the series' own as its folder is read (`- 55` can be
@@ -333,6 +339,7 @@ async fn file_holding_its_episode(
     use crate::services::own_season::{OwnSeason, Owner};
     let mut files = media::scan_series_folder(media_root, &row.folder_name).await;
     files.push(restored);
+    media::read_by_names(&mut files, &series_anchors(&row));
     let whose = OwnSeason::load(&state.db, row.id).await.whose(&files);
     let of = |w: &crate::services::own_season::Whose| match w.owner {
         Owner::Series { .. } => None,

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::services::media;
+use crate::services::release_title::SeriesAnchors;
 
 /// The default for `config.extra_file_extensions`: SubRip and the
 /// ASS/SSA styled subtitles fansub groups ship.
@@ -170,7 +171,12 @@ pub fn walk_extras(dir: &Path, extensions: &[String]) -> Vec<PathBuf> {
 /// it is the video's stem or starts with it followed by a separator
 /// (`.en`, ` [CC]`), or parses to the same span. A bare prefix would let
 /// `Show - 01` claim `Show - 010.en.ass`.
-fn names_video(name: &str, video_stem: &str, video_span: Option<media::EpisodeSpan>) -> bool {
+fn names_video(
+    name: &str,
+    video_stem: &str,
+    video_span: Option<media::EpisodeSpan>,
+    anchors: &SeriesAnchors,
+) -> bool {
     let lower = name.to_ascii_lowercase();
     if !video_stem.is_empty()
         && let Some(rest) = lower.strip_prefix(video_stem)
@@ -178,7 +184,7 @@ fn names_video(name: &str, video_stem: &str, video_span: Option<media::EpisodeSp
     {
         return true;
     }
-    match (video_span, media::parse_episode_span(&lower)) {
+    match (video_span, media::library_span(&lower, anchors)) {
         (Some(v), Some(s)) => {
             s.first == v.first && s.last == v.last && s.season.unwrap_or(1) == v.season.unwrap_or(1)
         }
@@ -190,10 +196,12 @@ fn names_video(name: &str, video_stem: &str, video_span: Option<media::EpisodeSp
 /// with a wanted extension) that belong to `video_src`: by the file's
 /// name, by its parent folder's name (a pack's `Subs/<episode>/`), or,
 /// when nothing matched and the download holds at most one video, all
-/// of them. `video_span` is the span the video's own name parsed to.
+/// of them. `video_span` is the span the video's own name parsed to with
+/// the series' names, `anchors`.
 pub fn find_subtitles(
     video_src: &Path,
     video_span: Option<media::EpisodeSpan>,
+    anchors: &SeriesAnchors,
     candidates: &[PathBuf],
     videos_in_download: usize,
 ) -> Vec<PathBuf> {
@@ -207,7 +215,7 @@ pub fn find_subtitles(
         .iter()
         .filter(|p| {
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
-            if names_video(stem, &video_stem, video_span) {
+            if names_video(stem, &video_stem, video_span, anchors) {
                 return true;
             }
             // The parent folder names the episode (Erai-raws' Subs/
@@ -216,7 +224,7 @@ pub fn find_subtitles(
                 .filter(|dir| Some(*dir) != video_dir)
                 .and_then(|dir| dir.file_name())
                 .and_then(|n| n.to_str())
-                .is_some_and(|folder| names_video(folder, &video_stem, video_span))
+                .is_some_and(|folder| names_video(folder, &video_stem, video_span, anchors))
         })
         .cloned()
         .collect();
@@ -236,6 +244,7 @@ pub async fn import_subtitles(
     video_src: &Path,
     video_dest: &Path,
     video_span: Option<media::EpisodeSpan>,
+    anchors: &SeriesAnchors,
     candidates: &[PathBuf],
     videos_in_download: usize,
 ) -> ExtrasReport {
@@ -243,7 +252,13 @@ pub async fn import_subtitles(
     if candidates.is_empty() {
         return report;
     }
-    let found = find_subtitles(video_src, video_span, candidates, videos_in_download);
+    let found = find_subtitles(
+        video_src,
+        video_span,
+        anchors,
+        candidates,
+        videos_in_download,
+    );
     if found.is_empty() {
         return report;
     }
@@ -327,6 +342,10 @@ pub async fn import_subtitles(
 mod tests {
     use super::*;
 
+    fn no_names() -> SeriesAnchors {
+        SeriesAnchors::default()
+    }
+
     #[test]
     fn extensions_parse_lowercase_and_dedupe() {
         assert_eq!(
@@ -374,10 +393,34 @@ mod tests {
             .iter()
             .map(|n| root.join(n))
             .collect();
-        let found = find_subtitles(&video, span, &candidates, 3);
+        let found = find_subtitles(&video, span, &no_names(), &candidates, 3);
         assert_eq!(
             found,
             vec![root.join("Show - 01.en.ass"), root.join("Show - 01v2.ass")]
+        );
+    }
+
+    /// The video's name is read with the series' names, and so is the
+    /// subtitle's: `One Piece 151 - 100 Million Man!` is 151 in both.
+    #[test]
+    fn a_number_in_the_episode_title_keeps_the_subtitle_with_its_video() {
+        let root = Path::new("/downloads/pack");
+        let anchors = SeriesAnchors::new(&["ONE PIECE"]);
+        let video = root.join("[Group] One Piece 151 - 100 Million Man! (1080p).mkv");
+        let span = media::parse_episode_span_for(
+            "[group] one piece 151 - 100 million man! (1080p).mkv",
+            &anchors,
+        );
+        let candidates: Vec<PathBuf> = [
+            "Subs/One Piece 151 - 100 Million Man!.ass",
+            "Subs/One Piece 100 - Rebel Warrior Kohza!.ass",
+        ]
+        .iter()
+        .map(|n| root.join(n))
+        .collect();
+        assert_eq!(
+            find_subtitles(&video, span, &anchors, &candidates, 3),
+            [root.join("Subs/One Piece 151 - 100 Million Man!.ass")]
         );
     }
 
@@ -400,7 +443,7 @@ mod tests {
         .map(|n| root.join(n))
         .collect();
         // Two videos in the download: only the matching ones.
-        let found = find_subtitles(&video, span, &candidates, 2);
+        let found = find_subtitles(&video, span, &no_names(), &candidates, 2);
         let names: Vec<String> = found
             .iter()
             .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().to_string())
@@ -419,7 +462,14 @@ mod tests {
         let v = lone.join("Show - 01.mkv");
         let cands = vec![lone.join("english.srt")];
         assert_eq!(
-            find_subtitles(&v, media::parse_episode_span("show - 01.mkv"), &cands, 1).len(),
+            find_subtitles(
+                &v,
+                media::parse_episode_span("show - 01.mkv"),
+                &no_names(),
+                &cands,
+                1
+            )
+            .len(),
             1
         );
         // The walk never follows a symlink.
@@ -447,7 +497,8 @@ mod tests {
         let candidates = walk_extras(src_dir.path(), &parse_extensions("ass"));
         let span = media::parse_episode_span("[group] show - 01 (1080p).mkv");
         for mode in ["hardlink", "copy", "move"] {
-            let report = import_subtitles(mode, &video, &dest, span, &candidates, 1).await;
+            let report =
+                import_subtitles(mode, &video, &dest, span, &no_names(), &candidates, 1).await;
             assert_eq!((report.imported.len(), report.skipped), (0, 1), "{mode}");
             assert!(link.is_symlink(), "{mode}");
         }
@@ -471,7 +522,8 @@ mod tests {
         std::fs::write(&dest, b"v").unwrap();
         let candidates = walk_extras(src_dir.path(), &parse_extensions("ass"));
         let span = media::parse_episode_span("[group] show - 01 (1080p).mkv");
-        let report = import_subtitles("copy", &video, &dest, span, &candidates, 1).await;
+        let report =
+            import_subtitles("copy", &video, &dest, span, &no_names(), &candidates, 1).await;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let mut names: Vec<String> = report
             .imported
@@ -489,7 +541,8 @@ mod tests {
             ]
         );
         // A second pass leaves the existing files alone.
-        let again = import_subtitles("copy", &video, &dest, span, &candidates, 1).await;
+        let again =
+            import_subtitles("copy", &video, &dest, span, &no_names(), &candidates, 1).await;
         assert!(again.imported.is_empty());
         assert_eq!(again.skipped, 4);
     }

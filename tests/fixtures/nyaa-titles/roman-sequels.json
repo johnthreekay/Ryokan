@@ -531,6 +531,22 @@
       },
       "verified": "hand",
       "note": "A Roman numeral followed by more title text is part of the name"
+    },
+    {
+      "title": "[JIGGYSUBS] Lupin III - Part 6 - ep08  PG-13 subs the way they were meant to be",
+      "url": "https://nyaa.si/view/1512928",
+      "expect": {
+        "group": "JIGGYSUBS",
+        "batch": false,
+        "seasons": [
+          6
+        ],
+        "episodes": [
+          8
+        ]
+      },
+      "verified": "hand",
+      "note": "Past an episode mark a dash's number is title text: PG-13 is no episode 13"
     }
   ]
 }

@@ -711,13 +711,13 @@ fn library_name_reading(
     use crate::services::release_title::{self, ClaimRule};
     let base = rel_path.rsplit(['/', '\\']).next().unwrap_or(rel_path);
     let lower = base.to_lowercase();
-    let plain = media::parse_episode_span(&lower)?;
-    if (plain.special && !specials_are_episodes) || name_is_an_extra(rel_path, anchors) {
+    let scanned = media::library_span(&lower, anchors)?;
+    if (scanned.special && !specials_are_episodes) || name_is_an_extra(rel_path, anchors) {
         return None;
     }
     // A number the series' name holds (`Kaiju No. 8 - Mission Recon`).
     let named = media::parse_episode_span_for(&lower, anchors)?;
-    if (named.first, named.last) != (plain.first, plain.last) {
+    if (named.first, named.last) != (scanned.first, scanned.last) {
         return None;
     }
     // The name as written: a Roman season marker is upper case.
@@ -727,17 +727,22 @@ fn library_name_reading(
         Some(claim) if claim.rule == ClaimRule::Tag => return Some(None),
         Some(_) => {}
         // An unmarked number counts only right after the series' name.
-        None if parsed.name_reading(anchors, plain.first) != Some(Some(plain.first)) => {
+        None if parsed.name_reading(anchors, scanned.first) != Some(Some(scanned.first)) => {
             return None;
         }
         None => {}
     }
     // Another entry's name around the same number (`Code Geass R2 - 01`
-    // in Code Geass's folder).
+    // in Code Geass's folder), or a number before it that may be the
+    // episode (`Show - 23 The Origin of Blind Obedience - 2`). `One Piece
+    // 151 - 100 Million Man!` stays beside its upgrade for it: `Digimon
+    // Adventure 02 - 5 Title` is the same shape, and there 02 is another
+    // show's name.
     if parsed
         .series_title
         .as_deref()
         .is_some_and(|name| !anchors.knows_every_word_of(name))
+        || parsed.may_be_another_episode(anchors)
     {
         return None;
     }
@@ -824,6 +829,7 @@ async fn split_by_own_name(
     files: Vec<media::EpisodeFile>,
 ) -> (Vec<media::EpisodeFile>, Vec<media::EpisodeFile>) {
     use crate::services::own_season::{OwnSeason, Owner};
+    let base_of = |path: &str| path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
     let anchors = crate::services::grab_commit::series_anchors(row);
     // An unknown format is not taken for an OVA entry's here.
     let specials_are_episodes = !row.format.trim().is_empty() && !media::is_tv_format(&row.format);
@@ -849,7 +855,7 @@ async fn split_by_own_name(
             // Counted on from the earlier entries: `own_season` has judged
             // the name and its marker with the number.
             Some(_)
-                if media::parse_file_path(&f.filename)
+                if media::library_span(&base_of(&f.filename).to_lowercase(), &anchors)
                     .is_some_and(|name| name.first != f.episode_number) =>
             {
                 true
@@ -3828,6 +3834,7 @@ async fn import_torrent(
                         &src,
                         &dest_video,
                         name_span,
+                        &series_anchors,
                         &candidates,
                         videos_in_download,
                     )
@@ -5483,7 +5490,11 @@ async fn fail_grab_tags_not_on_disk(
         let Ok(Some(series_row)) = series::get_by_id(&state.db, series_id).await else {
             continue;
         };
-        let files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
+        let mut files = media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await;
+        media::read_by_names(
+            &mut files,
+            &crate::services::grab_commit::series_anchors(&series_row),
+        );
         // An empty scan proves nothing: the read may have failed. The
         // library scan, which checks the folder was read whole, settles it.
         if files.is_empty() {

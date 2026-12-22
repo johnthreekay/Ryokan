@@ -60,7 +60,8 @@ use sqlx::SqlitePool;
 use crate::models::{local_metadata, series};
 use crate::services::anilist::AnimeEntry;
 use crate::services::anime_relations::{self, EpisodeRange};
-use crate::services::media::EpisodeFile;
+use crate::services::grab_commit::series_anchors;
+use crate::services::media::{self, EpisodeFile};
 use crate::services::numbering::Reading;
 use crate::services::post_processing::ReleaseNames;
 use crate::services::{anibridge, monitoring, release_title};
@@ -833,15 +834,26 @@ fn episodes<'a>(files: impl Iterator<Item = &'a EpisodeFile>) -> HashSet<i32> {
         .collect()
 }
 
+/// The files whose episode the series' names settle, read again with them.
+async fn read_by_names(db: &SqlitePool, series_id: i64, files: &mut [EpisodeFile]) {
+    if files.iter().any(media::names_settle)
+        && let Ok(Some(row)) = series::get_by_id(db, series_id).await
+    {
+        media::read_by_names(files, &series_anchors(&row));
+    }
+}
+
 /// A series' folder scan, read by its season. What the season is only
 /// matters, and is only looked up, when a file is tagged with a later one
-/// or numbered past the series' last episode.
+/// or numbered past the series' last episode, and so are the series' names
+/// for a file whose episode they settle (`media::read_by_names`).
 pub async fn read_files(
     db: &SqlitePool,
     series_id: i64,
     known_total: i64,
-    files: Vec<EpisodeFile>,
+    mut files: Vec<EpisodeFile>,
 ) -> SeriesFiles {
+    read_by_names(db, series_id, &mut files).await;
     let needs_season = files
         .iter()
         .any(|f| f.season_number.is_some_and(|s| s > 1) || i64::from(f.episode_last) > known_total);
@@ -878,7 +890,7 @@ fn names_a_later_part(name: &str) -> bool {
 pub async fn files_to_delete(
     db: &SqlitePool,
     series_id: i64,
-    files: Vec<EpisodeFile>,
+    mut files: Vec<EpisodeFile>,
 ) -> (Vec<EpisodeFile>, usize) {
     if !files
         .iter()
@@ -886,6 +898,7 @@ pub async fn files_to_delete(
     {
         return (files, 0);
     }
+    read_by_names(db, series_id, &mut files).await;
     let season = OwnSeason::load(db, series_id).await;
     let names = ReleaseNames::load(db, series_id).await;
     let whose = season.whose(&files);
@@ -961,6 +974,60 @@ mod tests {
 
     async fn fifth_of(db: &SqlitePool, id: i64, season: i32) -> Owner {
         OwnSeason::load(db, id).await.owner(Some(season), 5, 5)
+    }
+
+    /// A folder scan knows no series: `One Piece 151 - 100 Million Man!` is
+    /// 100 to it, and `Mob Psycho 100 - 12 Title`, the same shape, is 12.
+    #[tokio::test]
+    async fn the_series_names_settle_which_number_is_the_episode() {
+        let db = in_memory_pool().await;
+        let named = |series: i64, name: &'static str| {
+            let db = db.clone();
+            async move {
+                let (_, read) = {
+                    let tmp = tempfile::tempdir().unwrap();
+                    let dir = tmp.path().join("Show/Season 01");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(name), b"video").unwrap();
+                    let root = tmp.path().to_string_lossy().to_string();
+                    let files = media::scan_series_folder(&root, "Show").await;
+                    (tmp, read_files(&db, series, 2000, files).await)
+                };
+                let mut shown: Vec<i32> = read.shown_episodes().into_iter().collect();
+                shown.sort_unstable();
+                shown
+            }
+        };
+        let one_piece = seed_series(&db, 7_100_051, "ONE PIECE").await;
+        let jjk = seed_series(&db, 7_100_052, "JUJUTSU KAISEN").await;
+        let mob = seed_series(&db, 7_100_053, "Mob Psycho 100").await;
+        let digimon = seed_series(&db, 7_100_054, "Digimon Adventure").await;
+        for (series, name, want) in [
+            (one_piece, "One Piece 151 - 100 Million Man!.mkv", 151),
+            (
+                one_piece,
+                "1075 - 20 Years Worth of Prayers! Take Back the Land of Wano.mkv",
+                1075,
+            ),
+            (
+                jjk,
+                "Jujutsu Kaisen 23 - The Origin of Blind Obedience - 2.mkv",
+                23,
+            ),
+            (
+                jjk,
+                "Jujutsu Kaisen - Episode 23 - The Origin of Blind Obedience - 2.mkv",
+                23,
+            ),
+            (mob, "Mob Psycho 100 - 12 Some Title.mkv", 12),
+            (
+                digimon,
+                "Digimon Adventure 02 - 13 His Master's Voice.mkv",
+                13,
+            ),
+        ] {
+            assert_eq!(named(series, name).await, [want], "{name}");
+        }
     }
 
     #[tokio::test]

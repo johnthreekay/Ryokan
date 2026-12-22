@@ -123,6 +123,134 @@ async fn an_automatic_upgrade_retires_only_the_episode_s_own_file() {
     );
 }
 
+/// JUJUTSU KAISEN 23 is titled "The Origin of Blind Obedience: 2". Kept by
+/// hand under a name that puts the episode first, its file read as episode
+/// 2, and importing episode 2 deleted it.
+#[tokio::test]
+async fn a_number_in_an_episode_title_does_not_retire_the_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let others = [
+        "Jujutsu Kaisen - Episode 23 - The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen E23 - The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen 23 - The Origin of Blind Obedience - 2.mkv",
+        "23 - The Origin of Blind Obedience - 2.mkv",
+        "23. The Origin of Blind Obedience - 2.mkv",
+        // These read as episode 2 still, and the import leaves them alone.
+        "Jujutsu Kaisen - 23 The Origin of Blind Obedience - 2.mkv",
+        "[EMBER] Jujutsu Kaisen - 23 The Origin of Blind Obedience - 2 [1080p].mkv",
+        "Jujutsu Kaisen - 23. The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen - [23] The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen [23] - The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen (23) - The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen 07 The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen 23, The Origin of Blind Obedience - 2.mkv",
+        "Jujutsu Kaisen - 23 Fortress Battle, Round #2!.mkv",
+        "Jujutsu Kaisen - 23 The Origin of Blind Obedience [2].mkv",
+    ];
+    let own = [
+        "Jujutsu Kaisen - Episode 02 - For Myself.mkv",
+        "Jujutsu Kaisen - 02 For Myself.mkv",
+        "[Old] Jujutsu Kaisen - 02 [720p].mkv",
+    ];
+    let files = ["[Judas] Jujutsu Kaisen - S01E02.mkv"];
+    let fx = seed_import_fixture("eptitle", files[0], &[2], false, &files).await;
+    sqlx::query(
+        "UPDATE series SET format = 'TV', episodes = 24, title = 'JUJUTSU KAISEN' WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    std::fs::write(fx.source_dir.join(files[0]), b"video content").unwrap();
+    let dir = fx.media_root.path().join("Show Title");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in others.iter().chain(&own) {
+        std::fs::write(dir.join(name), format!("another video: {name}")).unwrap();
+    }
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let gone = left_behind(&dir, &others);
+    assert!(gone.is_empty(), "deleted with episode 2: {gone:#?}");
+    assert_eq!(left_behind(&dir, &own), own, "episode 2's old files");
+}
+
+const MARGINAL_4: &str = "MARGINAL#4: KISS kara Tsukuru Big Bang";
+
+/// Files of the same folder that are not the imported episode: a show whose
+/// own name holds an episode mark, and a sequel named by the first show's
+/// name and a number.
+#[tokio::test]
+async fn a_number_in_a_show_s_name_does_not_retire_its_other_files() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let marginal = |n: i32, res: &str| {
+        format!("[HorribleSubs] Marginal#4 - Kiss kara Tsukuru Big Bang - {n:02} [{res}].mkv")
+    };
+    let owned = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    for (tag, series, episode, download, old, others) in [
+        (
+            "marginal4",
+            MARGINAL_4,
+            4,
+            marginal(4, "1080p"),
+            marginal(4, "720p"),
+            (5..=12).map(|n| marginal(n, "720p")).collect::<Vec<_>>(),
+        ),
+        (
+            "digimon02",
+            "Digimon Adventure",
+            2,
+            "Digimon Adventure - S01E02.mkv".to_string(),
+            "Digimon Adventure - 02 - The Birth of Greymon.mkv".to_string(),
+            owned(&[
+                "Digimon Adventure 02 - 10 The Captive Digimon.mkv",
+                "Digimon Adventure 02 - 13 His Master's Voice.mkv",
+                "Digimon Adventure 02/Digimon Adventure 02 - 14 The Samurai of Sincerity.mkv",
+            ]),
+        ),
+        (
+            "blackjack21",
+            "Black Jack",
+            21,
+            "Black Jack - S01E21.mkv".to_string(),
+            "Black Jack - 21 - Some Title.mkv".to_string(),
+            owned(&[
+                "Black Jack 21 - 5 Some Title.mkv",
+                "Black Jack 21 - 10 Some Title.mkv",
+            ]),
+        ),
+    ] {
+        let files: [&'static str; 1] = [Box::leak(download.into_boxed_str())];
+        let fx = seed_import_fixture(tag, files[0], &[episode], false, &files).await;
+        sqlx::query(
+            "UPDATE series SET format = 'TV', episodes = 54, title = ?, title_romaji = ? WHERE id = ?",
+        )
+        .bind(series)
+        .bind(series)
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        std::fs::create_dir_all(&fx.source_dir).unwrap();
+        std::fs::write(fx.source_dir.join(files[0]), b"video content").unwrap();
+        let dir = fx.media_root.path().join("Show Title");
+        for file in others.iter().chain([&old]) {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, format!("{file} body")).unwrap();
+        }
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        let gone: Vec<_> = others.iter().filter(|f| !dir.join(f).exists()).collect();
+        assert!(gone.is_empty(), "{tag}: deleted {gone:?}");
+        assert!(!dir.join(&old).exists(), "{tag}: the old file was replaced");
+    }
+}
+
 const CODE_GEASS: [&str; 2] = [
     "Code Geass: Hangyaku no Lelouch",
     "Code Geass: Lelouch of the Rebellion",
@@ -147,6 +275,49 @@ fn names_that_say_they_are_the_episode() {
         "Show Title - S01E01.strm",
     ] {
         assert_eq!(reading(name, &["Show Title"], false), Some(None), "{name}");
+    }
+    // The episode's own title may hold a number, and the show's own name an
+    // episode mark.
+    for (name, show) in [
+        (
+            "Show Title - Episode 23 - The Origin of Blind Obedience - 2.mkv",
+            "Show Title",
+        ),
+        (
+            "Marginal#4 - Kiss kara Tsukuru Big Bang - 05.mkv",
+            MARGINAL_4,
+        ),
+        (
+            "Marginal#4 - Kiss kara Tsukuru Big Bang - 5.mkv",
+            MARGINAL_4,
+        ),
+        ("Marginal#4 - 05.mkv", MARGINAL_4),
+        ("Marginal#4 - Episode 04 - The Road.mkv", MARGINAL_4),
+        ("Persona 4 - Episode 4 - The Road.mkv", "Persona 4"),
+        // A number before the episode that is the show's, a season's or a
+        // year.
+        ("Mob Psycho 100 - 05 Some Title.mkv", "Mob Psycho 100"),
+        ("3-gatsu no Lion - 05.mkv", "3-gatsu no Lion"),
+        (
+            "Fairy Tail - 100 Years Quest - 05.mkv",
+            "Fairy Tail: 100 Years Quest",
+        ),
+        ("Show Title - Season 1 - 05.mkv", "Show Title"),
+        (
+            "Serial Experiments Lain [VHSRip] Vol.2 Knights - E07 Society.mkv",
+            "Serial Experiments Lain",
+        ),
+        (
+            "Serial Experiments Lain [VHSRip] Vol.2 Knights - 07.mkv",
+            "Serial Experiments Lain",
+        ),
+        ("Cyborg 009 (1979) - 01.mkv", "Cyborg 009"),
+        ("Show Title (2020) - 05 Some Title.mkv", "Show Title"),
+        // Numbers after it are its title's.
+        ("Show Title - 05 - 100 Years Later.mkv", "Show Title"),
+        ("Show Title [05] The Plan 2.mkv", "Show Title"),
+    ] {
+        assert_eq!(reading(name, &[show], false), Some(None), "{name}");
     }
     // An OVA entry's `OVA 01` is its episode 1.
     assert_eq!(
@@ -191,6 +362,51 @@ fn names_that_do_not() {
         "[Old] Show Title - NCOP1v2 [DVD].mkv",
     ] {
         assert_eq!(reading(name, &["Show Title"], false), None, "{name}");
+    }
+    for name in [
+        // No show's name.
+        "23 - The Origin of Blind Obedience - 2.mkv",
+        // The first number may be a sequel's (`Digimon Adventure 02 - 5
+        // Title`).
+        "Show Title 23 - The Origin of Blind Obedience - 2.mkv",
+        "Show Title 151 - 100 Million Man!.mkv",
+        // Marked as episode 5, and written like episode 10.
+        "Show Title - Episode 5 - The Road - 10.mkv",
+        "Show Title E5 - The Road - 10.mkv",
+        // Another number before the one read: 23 may be the episode, and
+        // 2 its title's.
+        "Show Title - 23 The Road - 2.mkv",
+        "Show Title - 23v2 The Road - 2.mkv",
+        "Show Title - (23) The Road - 2.mkv",
+        "Show Title 23_ The Road (Part One) - 2.mkv",
+        "Show Title (2020) 23 The Road - 2.mkv",
+        "Show Title S1 - 7 The Road - 2.mkv",
+        "Show Title - 23 The Road, Round #2!.mkv",
+        "Show Title - 23 The Road [2].mkv",
+        "Show Title - 23 The Road, 2 of 3.mkv",
+        // The same shape, title first: it stays beside its upgrade.
+        "Show Title - 800 Million - 05.mkv",
+    ] {
+        assert_eq!(reading(name, &["Show Title"], false), None, "{name}");
+    }
+    // The show writes the number once, and not zero-padded.
+    for name in [
+        "3-gatsu no Lion - 03 Akari - 2.mkv",
+        "3-gatsu no Lion - 3 Akari - 2.mkv",
+        "Monster #8 - 8 The Road - 5.mkv",
+        "Monster #8 - 23 The Road - 5.mkv",
+    ] {
+        let names = ["3-gatsu no Lion", "Monster #8"];
+        assert_eq!(reading(name, &names, false), None, "{name}");
+    }
+    // The mark is the show's own, and the file's number is another.
+    for name in [
+        "Marginal#4 - 07 The Road.mkv",
+        "Marginal#4 #7 - The Road.mkv",
+        "Marginal#4 - Episode 07 - The Road - 2.mkv",
+        "E7 AO - Ep 05 The Road.mkv",
+    ] {
+        assert_eq!(reading(name, &[MARGINAL_4, "E7 AO"], false), None, "{name}");
     }
     // Another entry's name.
     for name in [

@@ -149,11 +149,38 @@ pub const MAX_FILE_SPAN: i32 = 6;
 /// `OVA 01`, `[05]`, a bare number after the title (`[EA]Title_05_`), a
 /// dash episode before episode-title words, a dot-delimited scene name.
 pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
-    let mut parsed = file_reading(lower)?;
-    if !parsed.special && (parsed.season == Some(0) || has_special_marker(lower)) {
-        parsed.special = true;
+    marked_reading(&super::parse(lower), lower)
+}
+
+/// [`parse_episode_span`], and whether it rests on a number that may be
+/// the show's (`One Piece 151 - 100 Million Man!`), so that the series'
+/// names settle it: for the library scan, which knows no series.
+pub fn parse_library_name(lower: &str) -> Option<(EpisodeSpan, bool)> {
+    let title = super::parse(lower);
+    Some((marked_reading(&title, lower)?, title.names_settle_it()))
+}
+
+/// What a file already in the series' folder holds: the scan's own reading,
+/// or the one with the series' names where they settle it
+/// ([`parse_library_name`]). Not [`parse_episode_span_for`] for every file:
+/// one whose only number is the name's keeps the scan's reading, because a
+/// file that counts for no episode is downloaded again.
+pub fn library_span(lower: &str, anchors: &super::SeriesAnchors) -> Option<EpisodeSpan> {
+    let (plain, names_settle_it) = parse_library_name(lower)?;
+    if names_settle_it {
+        parse_episode_span_for(lower, anchors).or(Some(plain))
+    } else {
+        Some(plain)
     }
-    Some(parsed)
+}
+
+/// [`file_reading`] with the special markers' flag.
+fn marked_reading(title: &super::ParsedTitle, lower: &str) -> Option<EpisodeSpan> {
+    let mut span = file_reading(title, lower)?;
+    if !span.special && (span.season == Some(0) || has_special_marker(lower)) {
+        span.special = true;
+    }
+    Some(span)
 }
 
 /// [`parse_episode_span`] for a file whose series is known: a number its
@@ -163,8 +190,8 @@ pub fn parse_episode_span(lower: &str) -> Option<EpisodeSpan> {
 /// the show's name in the file (`Shingeki no Kyojin OAD - 08`) and not the
 /// series' own is a special's, which the name alone can't say.
 pub fn parse_episode_span_for(lower: &str, anchors: &super::SeriesAnchors) -> Option<EpisodeSpan> {
-    let mut span = parse_episode_span(lower)?;
-    let title = super::parse(lower);
+    let title = super::parse(lower).read_for(anchors);
+    let mut span = marked_reading(&title, lower)?;
     span.special |=
         !anchors.is_empty() && !anchors.specials_are_episodes() && title.is_special_for(anchors);
     match title.name_reading(anchors, span.first) {
@@ -315,10 +342,9 @@ static RE_DASH_SINGLE: LazyLock<Regex> = LazyLock::new(|| {
 /// pack) come the two shapes the title rules leave open: a dash episode
 /// before episode-title words (`- 39 Fanart Corner`) and a dot-delimited
 /// scene name (`Series.103.hdtv-lol`).
-fn file_reading(lower: &str) -> Option<EpisodeSpan> {
+fn file_reading(title: &super::ParsedTitle, lower: &str) -> Option<EpisodeSpan> {
     // The two shapes read the raw name, where `10.bits` is still a number.
     let lower = &*super::normalize::join_bit_depth(lower);
-    let title = super::parse(lower);
     if let Some(span) = title.file_span() {
         return Some(span);
     }
@@ -921,5 +947,290 @@ mod tests {
                 .episodes,
             HashSet::from([6])
         );
+    }
+
+    /// A person's own library names a file by its episode and then its
+    /// title, and the title holds a number of its own. The titles are real:
+    /// JUJUTSU KAISEN 23 is "The Origin of Blind Obedience: 2" (a colon
+    /// written ` - `), ONE PIECE 1075 "20 Years Worth of Prayers! ...".
+    #[test]
+    fn a_number_in_the_episode_title_is_not_the_episode() {
+        let plain = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+        let jjk = ["Jujutsu Kaisen"];
+        let one_piece = ["ONE PIECE"];
+        let jellyfish = ["Yoru no Kurage wa Oyogenai"];
+        let mob = ["Mob Psycho 100 III"];
+        let cases: &[(&str, &[&str], i32)] = &[
+            // After an episode mark.
+            (
+                "Jujutsu Kaisen - Episode 23 - The Origin of Blind Obedience - 2.mkv",
+                &jjk,
+                23,
+            ),
+            (
+                "Episode 23 - The Origin of Blind Obedience - 2.mkv",
+                &jjk,
+                23,
+            ),
+            (
+                "Jujutsu Kaisen E23 - The Origin of Blind Obedience - 2.mkv",
+                &jjk,
+                23,
+            ),
+            (
+                "Jujutsu Kaisen #23 - The Origin of Blind Obedience - 2.mkv",
+                &jjk,
+                23,
+            ),
+            (
+                "Yoru no Kurage wa Oyogenai - E06 - 31 (Thirty-One).mkv",
+                &jellyfish,
+                6,
+            ),
+            (
+                "Mob Psycho 100 III - Episode 03 - Getting Carried Away - 100%.mkv",
+                &mob,
+                3,
+            ),
+            // The episode number opens the name.
+            ("23 - The Origin of Blind Obedience - 2.mkv", &jjk, 23),
+            ("23. The Origin of Blind Obedience - 2.mkv", &jjk, 23),
+            ("23_-_The_Origin_of_Blind_Obedience_-_2.mkv", &jjk, 23),
+            (
+                "1075 - 20 Years Worth of Prayers! Take Back the Land of Wano.mkv",
+                &one_piece,
+                1075,
+            ),
+            (
+                "151 - 100 Million Man! World's Greatest Power and Pirate Black Beard!.mkv",
+                &one_piece,
+                151,
+            ),
+            (
+                "160 - 10% Survival Rate! Satori, the Mantra Master!.mkv",
+                &one_piece,
+                160,
+            ),
+            (
+                "203 - The Pirate Ship Disappears! Fortress Battle, Round #2!.mkv",
+                &one_piece,
+                203,
+            ),
+            (
+                "207 - 12th Division's New Captain, Kisuke Urahara.mkv",
+                &["BLEACH"],
+                207,
+            ),
+            (
+                "233 - 100,000,000 Yen Scramble! Giant Athletic Tournament.mkv",
+                &["Gintama"],
+                233,
+            ),
+            (
+                "23 - Piccolo's Assault! The Missing #20 and the Future Gone Eschew.mkv",
+                &["Dragon Ball Kai"],
+                23,
+            ),
+            (
+                "One Piece 160 - 10% Survival Rate! Satori, the Mantra Master!.mkv",
+                &one_piece,
+                160,
+            ),
+            ("12. Level 6 (Absolute Ability).mkv", &[], 12),
+            ("08. Transmission 2 - Encountering the Unknown.mkv", &[], 8),
+            (
+                "1071. Luffy's Peak - Attained! Gear Five.mkv",
+                &one_piece,
+                1071,
+            ),
+            // From the AnimeTosho corpus: a title's comma and number.
+            (
+                "06 - One Room, 100 Square Feet, Demon Lord Included!.mkv",
+                &["Endro!"],
+                6,
+            ),
+        ];
+        for (name, aliases, want) in cases {
+            assert_eq!(plain(name), Some(*want), "{name}");
+            assert_eq!(first(name, aliases), Some(*want), "{name} with its names");
+        }
+        // Read right before too: the mark is the dash's own number.
+        assert_eq!(
+            first(
+                "Jujutsu Kaisen - 23 - The Origin of Blind Obedience - 2.mkv",
+                &jjk
+            ),
+            Some(23)
+        );
+        // Nyaa 1512928: `PG-13` is glued to its word like `Title-01`.
+        assert_eq!(
+            plain(
+                "[JIGGYSUBS] Lupin III - Part 6 - ep08  PG-13 subs the way they were meant to be"
+            ),
+            Some(8)
+        );
+    }
+
+    /// A mark in the show's own name: MARGINAL#4 (nyaa 1849835 is a batch
+    /// of it) and `Monster #8`, a name of Kaiju No. 8. Past one, a number
+    /// written like an episode is the episode, with the names or without.
+    #[test]
+    fn a_mark_in_the_show_s_name_is_not_every_episode() {
+        let plain = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+        let marginal = ["MARGINAL#4: KISS kara Tsukuru Big Bang"];
+        for (name, aliases, want) in [
+            (
+                "[HorribleSubs] Marginal#4 - Kiss kara Tsukuru Big Bang - 05 [1080p].mkv",
+                &marginal[..],
+                5,
+            ),
+            (
+                "[HorribleSubs] Marginal#4 - Kiss kara Tsukuru Big Bang - 12 [1080p].mkv",
+                &marginal,
+                12,
+            ),
+            ("[HorribleSubs] Marginal#4 - 05 [1080p].mkv", &marginal, 5),
+            ("Monster #8 - 05.mkv", &["Kaiju No. 8", "Monster #8"], 5),
+            ("E7 AO - 05.mkv", &["Eureka Seven AO", "E7 AO"], 5),
+            // Same width: `#28` runs on into the name.
+            (
+                "Super Electric Robot Iron Man #28 FX - 12.mkv",
+                &["Super Electric Robot Iron Man #28 FX"],
+                12,
+            ),
+            // A title in front, the episode at the end.
+            (
+                "Dragon Ball Kai - #17 and #18 the Androids - 64.mkv",
+                &["Dragon Ball Kai"],
+                64,
+            ),
+        ] {
+            assert_eq!(plain(name), Some(want), "{name}");
+            assert_eq!(first(name, aliases), Some(want), "{name} with its names");
+        }
+    }
+
+    /// `Show 151 - 100 Million Man!` and `Mob Psycho 100 - 12 Title` are one
+    /// shape: only the series' names say whose the first number is.
+    #[test]
+    fn the_series_names_tell_its_number_from_the_episode_before_a_dash() {
+        use super::{library_span, parse_library_name};
+        let library = |name: &str, aliases: &[&str]| {
+            library_span(&name.to_lowercase(), &SeriesAnchors::new(aliases)).map(|s| s.first)
+        };
+        let one_piece = ["ONE PIECE", "One Piece"];
+        let mob = ["Mob Psycho 100", "Mob Psycho"];
+        let eighty_six = ["86", "86 EIGHTY-SIX"];
+        let cases: &[(&str, &[&str], i32)] = &[
+            (
+                "One Piece 151 - 100 Million Man! World's Greatest Power and Pirate Black Beard!.mkv",
+                &one_piece,
+                151,
+            ),
+            (
+                "ONE PIECE 1075 - 20 Years Worth of Prayers! Take Back the Land of Wano.mkv",
+                &one_piece,
+                1075,
+            ),
+            (
+                "Jujutsu Kaisen 23 - The Origin of Blind Obedience - 2.mkv",
+                &["Jujutsu Kaisen"],
+                23,
+            ),
+            ("Mob Psycho 100 - 12 Some Title.mkv", &mob, 12),
+            ("Mob Psycho 100 - Some Title - 5.mkv", &mob, 5),
+            // An episode mark in the show's own name.
+            ("Monster #8 - 5.mkv", &["Kaiju No. 8", "Monster #8"], 5),
+            (
+                "Marginal#4 - Kiss kara Tsukuru Big Bang - 5.mkv",
+                &["MARGINAL#4: KISS kara Tsukuru Big Bang"],
+                5,
+            ),
+            ("E7 AO - 5.mkv", &["Eureka Seven AO", "E7 AO"], 5),
+            (
+                "Persona 4 - Episode 4 - Some Title - 2.mkv",
+                &["Persona 4"],
+                4,
+            ),
+            (
+                "Marginal#4 - E07 - Some Title - 2.mkv",
+                &["MARGINAL#4: KISS kara Tsukuru Big Bang"],
+                7,
+            ),
+            ("Eyeshield 21 - 7 Some Title.mkv", &["Eyeshield 21"], 7),
+            ("86 - Eighty Six - 5.mkv", &eighty_six, 5),
+            // The show's name after the number: an index, not the episode.
+            ("02 - Show Title - 5.mkv", &["Show Title"], 5),
+        ];
+        for (name, aliases, want) in cases {
+            assert_eq!(library(name, aliases), Some(*want), "{name}");
+            assert_eq!(first(name, aliases), Some(*want), "{name}");
+            assert!(
+                parse_library_name(&name.to_lowercase()).is_some_and(|(_, settle)| settle),
+                "{name} is read again with the names"
+            );
+        }
+        // Without a name found, the dash's number stands.
+        assert_eq!(
+            library("Mob Psycho 100 - 12 Some Title.mkv", &["Other Show"]),
+            Some(12)
+        );
+        // The names have no say in these.
+        for name in [
+            "[Group] Show Title - 05 (1080p).mkv",
+            "Show Title - S01E05 - 100 Years Later.mkv",
+            "Show Title - 05 - 100 Years Later.mkv",
+            "Mob Psycho 100 - 05 Some Title.mkv",
+            "05 - Some Title.mkv",
+            "Fruits Basket 2019 - 5 Some Title.mkv",
+            // A number no wider than the later one may be a season's or a
+            // sequel's.
+            "2 - 5 Some Title.mkv",
+            "Chihayafuru 2 - 5 Some Title.mkv",
+        ] {
+            let read = parse_library_name(&name.to_lowercase());
+            assert_eq!(
+                read.map(|(s, settle)| (s.first, settle)),
+                Some((5, false)),
+                "{name}"
+            );
+        }
+        // A file whose only number is the name's keeps the scan's reading.
+        assert_eq!(library("Mob Psycho 100 (BD).mkv", &mob), Some(100));
+    }
+
+    /// A later number written like an episode is one: zero-padded, or as
+    /// wide as the first.
+    #[test]
+    fn a_number_that_opens_the_name_yields_to_one_written_as_an_episode() {
+        let plain = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+        for (name, want) in [
+            ("86 - Eighty Six - 05.mkv", 5),
+            ("86 - Eighty Six - 12.mkv", 12),
+            ("86 - 05 Some Title.mkv", 5),
+            ("86 - 12.mkv", 12),
+            (
+                "86 - Eighty-Six - S01E05 - MULTi 480p WEB x264 -NanDesuKa (CR).mkv",
+                5,
+            ),
+            ("02 - Show Title - Episode 5.mkv", 5),
+            ("[Group] 86 - Eighty Six - 5 [1080p].mkv", 5),
+            ("91 Days - 5.mkv", 5),
+            // A season, or a sequel named by its number.
+            ("02 - 10 The Captive Digimon.mkv", 10),
+            ("Digimon Adventure 02 - 13 His Master's Voice.mkv", 13),
+            ("86 - 12 Some Title.mkv", 12),
+        ] {
+            assert_eq!(plain(name), Some(want), "{name}");
+        }
+        // A half episode, an extra and a special name none, whatever opens
+        // the name.
+        for name in [
+            "86 - Eighty Six - 7.5.mkv",
+            "01 - Preview 2.mkv",
+            "01 - Some Title - OVA.mkv",
+        ] {
+            assert_eq!(plain(name), None, "{name}");
+        }
     }
 }

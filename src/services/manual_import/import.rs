@@ -2058,6 +2058,33 @@ mod tests {
         assert_eq!(tags[&2].quality_tag, "BD-1080p");
     }
 
+    /// The scan reads both files as episode 2, and the second is episode 23,
+    /// "The Origin of Blind Obedience: 2".
+    #[tokio::test]
+    async fn a_replace_leaves_a_file_with_an_earlier_number() {
+        const SHOW: (i64, &str) = (113415, "Jujutsu Kaisen");
+        const OLD: &str = "Jujutsu Kaisen - 02 [480p].mkv";
+        const OTHER: &str = "Jujutsu Kaisen - 23 The Origin of Blind Obedience - 2.mkv";
+        let f = fixture("hardlink", false).await;
+        let (_, folder) = library_from_before(&f, SHOW, 2, &[OLD, OTHER]).await;
+
+        let report = import_one(
+            &f,
+            SHOW,
+            2,
+            "JJK/[Group] Jujutsu Kaisen - 02 [BD 1080p].mkv",
+        )
+        .await;
+
+        assert_eq!(
+            (report.files_replaced, report.files_failed),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(!folder.join(OLD).exists());
+        assert!(folder.join(OTHER).exists(), "episode 23 was deleted");
+    }
+
     /// A franchise in one folder, as its pack ships: the Picture Dramas
     /// and the sequel's episode 1 are not the first season's.
     #[tokio::test]
@@ -2310,8 +2337,10 @@ mod tests {
         use crate::services::anibridge;
         use crate::test_support::YOUJO_SENKI_2;
         const OLD: &str = "Season 01/[Erai-raws] Youjo Senki II - 02 [480p].mkv";
-        const FIRST_SEASON: [&str; 3] = [
+        const FIRST_SEASON: [&str; 4] = [
             "[HorribleSubs] Youjo Senki - 02 [1080p].mkv",
+            // Episode 5 to a scan that knows no series, 2 by its name.
+            "Youjo Senki - Episode 02 - Prologue - 5.mkv",
             "[Judas] Youjo Senki - S01E02.mkv",
             "Season 01/Saga of Tanya the Evil - S01E02.mkv",
         ];

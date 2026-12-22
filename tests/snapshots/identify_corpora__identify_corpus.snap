@@ -1300,8 +1300,10 @@ wrong [20832] [20832: rival 98874 (structure)] relatives [98874: target] x3
     [Erai-raws] Overlord - Shikkoku no Senshi - Movie [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA]
 wrong [20884, 21120, 21244, 21348, 98884, 98885, 107263, 107351, 111790, 153658, 174871, 187261] [107351: rival 20464 (names_fully)] relatives [20464: target] x1
     [Poopoo] Haikyu S00E05 (WEB 1080p HEVC AC3) | HAIKYU!!: Special Feature! The Spring Tournament of Their Youth | Haikyuu!! Tokushuu! Haru-kou Volley ni Kaketa Seishun
-wrong [20906, 21822] [] relatives [1412: rival 134623 (names_fully), 134623: target] x36
+wrong [20906, 21822] [] relatives [1412: rival 134623 (names_fully), 134623: target] x35
     Lupin III - Part 6 - 00 - ENG 1080p WEB x264 -NanDesuKa (HIDIVE).mkv
+wrong [20906, 21822] [] relatives [1412: rival 134623 (structure), 134623: target] x1
+    [JIGGYSUBS] Lupin III - Part 6 - ep24 (END) PG-13 subs the way they were meant to be
 wrong [20906, 21822] [] relatives [1412: rival 1425 (structure), 1425: target] x12
     Lupin III - Part II - 145 - 1080p WEB x264 -NanDesuKa (HIDIVE).mkv
 wrong [20906, 21822] [] relatives [1412: target] x1

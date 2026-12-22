@@ -190,6 +190,22 @@ pub struct ParsedTitle {
     /// name: a TV series alone reads this, through
     /// [`ParsedTitle::is_special_for`].
     tagged_special: bool,
+
+    /// The number that opens the name, where it reads as a library file's
+    /// episode (`1075 - 20 Years Worth of Prayers!`, `rules::episode_slot`).
+    /// Only a file name's reading uses it, and only when the series' names
+    /// don't say the number is theirs (`86 - Eighty Six`).
+    leading_number: Option<i32>,
+    /// The dash's episode where `episodes` is an episode mark before it
+    /// (2 in `Episode 23 - The Origin of Blind Obedience - 2`): the one to
+    /// read where the mark is part of the show's name (`Monster #8 - 5`).
+    dash_past_mark: Option<EpisodeClaim>,
+    /// The other numbers written before the one `episodes` reads (23 in
+    /// `Show - 23 The Origin of Blind Obedience - 2`,
+    /// `rules::numbers_before`).
+    earlier_numbers: Vec<i32>,
+    /// The same for `dash_past_mark`.
+    numbers_before_dash: Vec<i32>,
     anchor_words: Vec<anchors::Word>,
     /// Alternate names written beside the main one (see
     /// [`ParsedTitle::name_zones`]).
@@ -401,10 +417,16 @@ impl ParsedTitle {
     /// claim (a loose range keeps its first number, a run longer than
     /// [`file_mode::MAX_FILE_SPAN`] is no file), else a bare number right
     /// after the title (a file name has no series context to doubt it),
-    /// never an extra, a half episode or a bare special.
+    /// never an extra, a half episode or a bare special. A number that
+    /// opens the name comes before both (`leading_number`).
     pub fn file_span(&self) -> Option<file_mode::EpisodeSpan> {
         if self.extra || self.half_episode {
             return None;
+        }
+        if let Some(n) = self.leading_number
+            && !self.special
+        {
+            return Some(file_mode::EpisodeSpan::single(None, n));
         }
         if let Some(claim) = &self.episodes {
             if claim.opens_before_dash {
@@ -468,7 +490,8 @@ impl ParsedTitle {
     /// `None` when they say nothing (no name found, the episode came from
     /// a marked claim such as a dash or a tag, or nothing readable follows
     /// the name), `Some(Some(n))` for the number right after the name
-    /// (`[EA]Kaiju_No_8_08_` is 8), `Some(None)` when the number is the
+    /// (`[EA]Kaiju_No_8_08_` is 8; `One Piece 151 - 100 Million Man!` is
+    /// 151, whatever the dash's number), `Some(None)` when the number is the
     /// name's own (`Mob Psycho 100 (BD)`, a bare range or marker number
     /// written only inside the name).
     pub fn name_reading(&self, anchors: &SeriesAnchors, plain: i32) -> Option<Option<i32>> {
@@ -482,9 +505,14 @@ impl ParsedTitle {
             {
                 Some(None)
             }
-            Some(_) => None,
+            Some(_) => anchors
+                .contested_slot_after_name(&self.anchor_words)
+                .map(Some),
             None => {
-                if let Some(n) = anchors.episode_after_name(&self.anchor_words) {
+                if let Some(n) = anchors
+                    .episode_after_name(&self.anchor_words)
+                    .or_else(|| anchors.contested_slot_after_name(&self.anchor_words))
+                {
                     return Some(Some(n));
                 }
                 // `[EA]Fruits_Basket_2019_05_`, `K Project 05`: the name is
@@ -524,6 +552,71 @@ impl ParsedTitle {
     /// in it (`Interview 04.mkv`).
     pub fn names_only_an_extra(&self) -> bool {
         anchors::opens_on_extra_label(&self.anchor_words)
+    }
+
+    /// Whether a file name's episode is one of two numbers, and the series'
+    /// names say which (`One Piece 151 - 100 Million Man!`, `Mob Psycho 100
+    /// - 12 Title`, `Monster #8 - 5`).
+    fn names_settle_it(&self) -> bool {
+        self.dash_past_mark.is_some() || self.anchor_words.iter().any(|w| w.contested_slot)
+    }
+
+    /// The episode claim for a series: the dash's where every episode mark
+    /// before it is part of the series' name.
+    fn claim_for(&self, anchors: &SeriesAnchors) -> Option<&EpisodeClaim> {
+        self.dash_past_mark
+            .as_ref()
+            .filter(|_| anchors.hold_the_marks(&self.anchor_words))
+            .or(self.episodes.as_ref())
+    }
+
+    /// Whether the number read may not be the file's episode, for a caller
+    /// about to delete the file. An earlier number that is no part of the
+    /// series' name can be the episode instead: an episode mark before a
+    /// dash's number (`Show E5 - Title - 10`), or any other number (`Show -
+    /// 23 The Origin of Blind Obedience - 2`, `Show (23) Title #2`). Which of
+    /// the two it is, the name does not say: `Show - 800 Million - 05` is the
+    /// same shape. And a mark that is part of the series' name says nothing
+    /// (`Marginal#4 - 07 Title`).
+    pub fn may_be_another_episode(&self, anchors: &SeriesAnchors) -> bool {
+        let words = &self.anchor_words;
+        let name_holds_marks = anchors.hold_the_marks(words);
+        let others = if self.dash_past_mark.is_some() && name_holds_marks {
+            &self.numbers_before_dash
+        } else {
+            let by_dash = self
+                .episodes
+                .as_ref()
+                .is_some_and(|c| c.rule == ClaimRule::Dash);
+            let read_off_the_name = (0..words.len())
+                .any(|at| words[at].claimed_mark && anchors.holds_the_mark(words, at));
+            if by_dash && !name_holds_marks || read_off_the_name {
+                return true;
+            }
+            &self.earlier_numbers
+        };
+        // The show's own, unless the file writes it more often than the name
+        // does (`3-gatsu no Lion - 03 Title - 2`, where `3-gatsu` is a word).
+        others.iter().any(|n| {
+            let text = n.to_string();
+            let in_words = words.iter().filter(|w| w.num.is_none() && w.text == text);
+            let alone = others.iter().filter(|other| *other == n);
+            alone.count() + in_words.count() > anchors.times_written(*n)
+        })
+    }
+
+    /// The same title for a known series: its claim ([`Self::claim_for`]),
+    /// and no leading number where the series' names say that number is the
+    /// show's, or that the show's name comes after it (`02 - Show - 5`).
+    fn read_for(mut self, anchors: &SeriesAnchors) -> Self {
+        self.episodes = self.claim_for(anchors).cloned();
+        if self
+            .leading_number
+            .is_some_and(|n| anchors.write_number(n) || anchors.are_written_in(&self.anchor_words))
+        {
+            self.leading_number = None;
+        }
+        self
     }
 
     /// A file name's special flag: a marker that is part of the title
@@ -596,7 +689,7 @@ impl ParsedTitle {
     }
 
     /// The episodes for a known series: the title's own claim (unless a
-    /// bare range or marker number belongs to the name), else a bare
+    /// bare range, marker number or episode mark belongs to the name), else a bare
     /// number right after the longest alias found word for word. A
     /// special names no episode of a TV series; for any other format
     /// its number is the episode.
@@ -610,7 +703,7 @@ impl ParsedTitle {
         }
         // A bare range or marker number in the title text can be the
         // series' own (`Tatsuki Fujimoto 17-26`); the name vetoes it.
-        if let Some(claim) = &self.episodes
+        if let Some(claim) = self.claim_for(anchors)
             && !(matches!(claim.rule, ClaimRule::BareRange | ClaimRule::MarkerNumber)
                 && anchors.name_holds_numbers(&self.anchor_words, &[claim.first, claim.last]))
         {

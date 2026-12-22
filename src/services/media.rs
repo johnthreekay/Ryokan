@@ -10,6 +10,7 @@ pub use crate::services::release_title::file_mode::{
     parse_file_path, parse_file_path_for, parse_release_revision, parse_release_version,
     path_names_extras,
 };
+pub(crate) use crate::services::release_title::file_mode::{library_span, parse_library_name};
 
 /// A string made safe as a folder name: unsafe characters replaced, leading
 /// and trailing dots and whitespace trimmed.
@@ -92,7 +93,7 @@ impl EpisodeFile {
             .next()
             .unwrap_or(&self.filename)
             .to_lowercase();
-        cached_reading(&base, read_file_name).and_then(|(span, _)| span.season)
+        cached_reading(&base, read_file_name).and_then(|(span, ..)| span.season)
     }
 
     /// The file the scan of a series folder reads at `rel`, a path below
@@ -509,8 +510,9 @@ pub fn is_stream_stub(name: &str) -> bool {
 }
 
 /// What a library scan reads off a file's lower-cased name (and nothing
-/// else): its span and its quality label.
-type FileNameReading = Option<(EpisodeSpan, String)>;
+/// else): its span, its quality label, and whether the series' names settle
+/// the span ([`read_by_names`]).
+type FileNameReading = Option<(EpisodeSpan, String, bool)>;
 
 /// Scan readings by lower-cased file name, so library-wide pages don't
 /// parse every file on every view. The name is the whole input of
@@ -524,8 +526,36 @@ static READING_CACHE: std::sync::LazyLock<
 const READING_CACHE_CAP: usize = 65_536;
 
 fn read_file_name(lower: &str) -> FileNameReading {
-    let span = parse_episode_span(lower)?;
-    Some((span, parse_quality(lower)))
+    let (span, names_settle_it) = parse_library_name(lower)?;
+    Some((span, parse_quality(lower), names_settle_it))
+}
+
+/// Whether the scan read one of two numbers off this file's name, which the
+/// series' names tell apart (`One Piece 151 - 100 Million Man!`).
+pub(crate) fn names_settle(file: &EpisodeFile) -> bool {
+    cached_reading(&base_name(&file.filename), read_file_name).is_some_and(|(.., settle)| settle)
+}
+
+/// Reads those files' episodes again with the series' names.
+pub(crate) fn read_by_names(
+    files: &mut [EpisodeFile],
+    anchors: &crate::services::release_title::SeriesAnchors,
+) {
+    for file in files.iter_mut().filter(|f| names_settle(f)) {
+        if let Some(span) = library_span(&base_name(&file.filename), anchors) {
+            file.episode_number = span.first;
+            file.episode_last = span.last;
+        }
+    }
+}
+
+/// The scanned file's own name, lower-cased, as the scan read it.
+fn base_name(filename: &str) -> String {
+    filename
+        .rsplit('/')
+        .next()
+        .unwrap_or(filename)
+        .to_lowercase()
 }
 
 /// `read(lower)`, memoized in [`READING_CACHE`]. The parser runs outside
@@ -560,7 +590,7 @@ fn parse_episode_file(
         return None;
     }
 
-    let (span, quality) = cached_reading(&lower, read_file_name)?;
+    let (span, quality, _) = cached_reading(&lower, read_file_name)?;
 
     let metadata = stat();
     let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -765,7 +795,7 @@ mod scan_tests {
             if relative.is_some_and(path_names_extras) {
                 return None;
             }
-            let (span, quality) = cached_reading(&lower, read_file_name)?;
+            let (span, quality, _) = cached_reading(&lower, read_file_name)?;
             let metadata = std::fs::metadata(path).ok();
             let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
             let size_display = if is_stream_stub(&basename) {
@@ -1605,7 +1635,7 @@ mod tests {
         assert_eq!(runs.get(), 1, "the second call is a cache hit");
         assert_eq!(first, second);
         assert_eq!(first, read_file_name(name));
-        let (span, quality) = first.expect("an episode name");
+        let (span, quality, _) = first.expect("an episode name");
         assert_eq!((span.first, span.last), (5, 5));
         assert_eq!(quality, read_file_name(name).unwrap().1);
     }
@@ -1636,7 +1666,7 @@ mod tests {
                 "{name}"
             );
         }
-        let read = |n: &str| read_file_name(n).map(|(s, q)| (s.season, s.first, s.last, q));
+        let read = |n: &str| read_file_name(n).map(|(s, q, _)| (s.season, s.first, s.last, q));
         let readings: Vec<_> = names[..5].iter().map(|n| read(n)).collect();
         for (i, a) in readings.iter().enumerate() {
             for b in &readings[i + 1..] {

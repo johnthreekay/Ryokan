@@ -7,7 +7,9 @@
 //! 2. The number after a ` - ` / `_-_`, when what follows it is a
 //!    boundary (bracket, metadata, another dash, the end), never title
 //!    text: `Series - 100 Years Quest - 05` is episode 5. A season marker
-//!    right before the dash binds the season (`S2 - 04`, `IV - 13`).
+//!    right before the dash binds the season (`S2 - 04`, `IV - 13`). Past
+//!    a mark of rules 3 and 4 only a number written like an episode
+//!    counts: `Episode 23 - ... - 2` is 23, `Marginal#4 - ... - 05` is 5.
 //! 3. `E05` / `EP05` / `Ep 05`.
 //! 4. `Episode 05`, `#05`, `第05话`, `04 of 12`.
 //! 5. `OVA 01` / `SP01` (a special).
@@ -24,6 +26,14 @@ use super::lexer::{Group, Kind, Sep, Tok, lex};
 use super::normalize::normalize;
 use super::vocab::{Class, classify, is_cjk_final_season, is_crc, word_ordinal};
 use super::{ClaimRule, EpisodeClaim, ParsedTitle, Seasons};
+
+/// An episode mark's number ([`Ctx::episode_marks`]).
+struct Mark {
+    /// The token holding the number.
+    at: usize,
+    value: i32,
+    digits: usize,
+}
 
 struct Ctx<'a> {
     text: &'a [char],
@@ -119,6 +129,68 @@ impl Ctx<'_> {
         self.episode_num(k)
     }
 
+    /// The episode marks with a number before token `end`: `E23`, `Episode
+    /// 23`, `#23`, `第23話`. A `#17` in running text (`#17 and #18`) is none,
+    /// and neither is an `Episode 0`, which films are named.
+    fn episode_marks(&self, end: usize) -> impl Iterator<Item = Mark> {
+        (0..end).filter_map(|i| {
+            if self.skip[i] || self.toks[i].depth > 0 || bonus_episode(self, i) {
+                return None;
+            }
+            let (at, value) = if self.class[i] == Class::CjkOrdinal {
+                let k = self.next(i)?;
+                let counter = self.next(k)?;
+                (self.class[counter] == Class::CjkEpisode).then_some(())?;
+                (k, self.episode_num(k)?)
+            } else {
+                let value = self.number_after_mark(i)?;
+                let at = match self.class[i] {
+                    Class::EpPrefix(..) => i,
+                    _ => self.next(i)?,
+                };
+                (at, value)
+            };
+            if value == 0 || self.toks[i].kind == Kind::Hash && !self.boundary_after(at) {
+                return None;
+            }
+            let digits = self.toks[at].text.chars().filter(char::is_ascii_digit);
+            Some(Mark {
+                at,
+                value: value as i32,
+                digits: digits.count(),
+            })
+        })
+    }
+
+    /// Whether the number `k`, after a dash, is written like an episode for
+    /// all that `mark` stands before it: zero-padded, or wider than the
+    /// mark's. The mark is then likely the show's (`Marginal#4 - Kiss kara
+    /// Tsukuru Big Bang - 05`, `- 12`).
+    fn outweighs(&self, k: usize, mark: &Mark) -> bool {
+        self.num(k)
+            .is_some_and(|(_, digits, _)| usize::from(digits) > mark.digits || self.zero_padded(k))
+    }
+
+    fn zero_padded(&self, k: usize) -> bool {
+        self.num(k)
+            .is_some_and(|(_, digits, _)| digits >= 2 && self.toks[k].text.starts_with('0'))
+    }
+
+    /// Whether the number `k` is a figure in a title (`10% Survival Rate`,
+    /// `100,000,000 Yen`), never an episode.
+    fn is_figure(&self, k: usize) -> bool {
+        let glued = |j: &usize| self.toks[*j].sep == Sep::None;
+        self.num(k).is_some()
+            && self.next(k).filter(glued).is_some_and(|j| {
+                self.toks[j].text == "%"
+                    || self.toks[j].kind == Kind::Comma
+                        && self
+                            .next(j)
+                            .filter(glued)
+                            .is_some_and(|m| self.toks[m].text == "000")
+            })
+    }
+
     /// Whether what follows token `i` ends an episode number: the end,
     /// a bracket, a dash, a separator, or a non-title word (metadata, end
     /// / special / extra / batch markers). A plain word is title text.
@@ -128,6 +200,7 @@ impl Ctx<'_> {
         };
         match self.toks[j].kind {
             Kind::Num { .. } | Kind::Decimal { .. } | Kind::RangeOp => false,
+            _ if self.is_figure(i) => false,
             Kind::Word => !matches!(
                 self.class[j],
                 Class::Plain
@@ -411,14 +484,45 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         .next_back();
 
     out.half_episode = half_episode(&ctx);
+    // `Episode 23 - The Origin of Blind Obedience - 2`: past an episode mark
+    // a dash's number is the episode title's, unless it is written like an
+    // episode.
+    let mut by_dash = dash_claim(&ctx);
+    let dash_number = by_dash.as_ref().map(|(_, k)| *k);
+    let mut past_mark = None;
+    let mut marks = Vec::new();
+    if let Some((claim, k)) = &by_dash {
+        marks.extend(
+            ctx.episode_marks(*k)
+                .filter(|m| m.at < *k && m.value != claim.first),
+        );
+        if marks.iter().any(|m| !ctx.outweighs(*k, m)) {
+            past_mark = by_dash.take();
+        }
+    }
     out.episodes = if out.half_episode {
         None
     } else {
-        episode_claim(&ctx)
+        episode_claim(&ctx, by_dash.map(|(claim, _)| claim))
     };
     out.extra = extra(&ctx);
     if out.extra {
         out.episodes = None;
+    }
+    let marked = out
+        .episodes
+        .as_ref()
+        .is_some_and(|c| matches!(c.rule, ClaimRule::EpisodePrefix | ClaimRule::EpisodeWord));
+    out.dash_past_mark = past_mark.filter(|_| marked).map(|(claim, _)| claim);
+    let claimed = out
+        .episodes
+        .as_ref()
+        .and_then(|claim| claimed_number(&ctx, claim, dash_number));
+    if let (Some(claim), Some(k)) = (&out.episodes, claimed) {
+        out.earlier_numbers = numbers_before(&ctx, k, claim);
+    }
+    if let (Some(claim), Some(k)) = (&out.dash_past_mark, dash_number) {
+        out.numbers_before_dash = numbers_before(&ctx, k, claim);
     }
     out.seasons = seasons(&ctx);
     (out.final_season, out.final_season_part) = final_season(&ctx);
@@ -452,7 +556,18 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         out.carried_on.as_deref(),
     );
     out.series_title = main.map(|zone| zone.text);
-    out.anchor_words = title_words(ctx.toks, &ctx.skip, &ctx.class);
+    let slot = |k| episode_slot(&ctx, k, out.episodes.as_ref(), out.ambiguous_number);
+    let leading = slot(0).and_then(|_| ctx.num(0));
+    let words = title_words(
+        ctx.toks,
+        &ctx.skip,
+        &ctx.class,
+        |k| marks.iter().any(|m| m.at == k),
+        claimed.filter(|_| marked),
+        |k| slot(k) == Some(Slot::Contested),
+    );
+    out.leading_number = leading.map(|(value, ..)| value as i32);
+    out.anchor_words = words;
     out
 }
 
@@ -917,9 +1032,9 @@ pub(super) fn classify_word(lower: &str) -> Class {
 
 // ── Episode claim ──────────────────────────────────────────────────────
 
-fn episode_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
+fn episode_claim(ctx: &Ctx, by_dash: Option<EpisodeClaim>) -> Option<EpisodeClaim> {
     tag_claim(ctx)
-        .or_else(|| dash_claim(ctx))
+        .or(by_dash)
         .or_else(|| prefix_claim(ctx))
         .or_else(|| episode_word_claim(ctx))
         .or_else(|| special_number_claim(ctx))
@@ -997,7 +1112,8 @@ fn tag_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
     None
 }
 
-fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
+/// The dash's episode and the token its number is.
+fn dash_claim(ctx: &Ctx) -> Option<(EpisodeClaim, usize)> {
     for d in 0..ctx.toks.len() {
         // `Hunter X hunter 1999 -02- Encounter`: a number between two glued
         // dashes is the dash's episode.
@@ -1012,7 +1128,10 @@ fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
             && ctx.toks[c].sep == Sep::None
             && ctx.next(c).is_none_or(|w| ctx.toks[w].sep != Sep::None)
         {
-            return Some(ctx.claim(a, a, ctx.season_marker_before(d), ClaimRule::Dash));
+            return Some((
+                ctx.claim(a, a, ctx.season_marker_before(d), ClaimRule::Dash),
+                k,
+            ));
         }
         if ctx.skip[d] || ctx.toks[d].kind != Kind::SegDash || ctx.toks[d].depth > 0 {
             continue;
@@ -1050,11 +1169,11 @@ fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
                 })
                 .and_then(|e| ctx.episode_num(e));
             if let Some(e) = later_episode {
-                return Some(ctx.claim(e, e, season, ClaimRule::Dash));
+                return Some((ctx.claim(e, e, season, ClaimRule::Dash), k));
             }
             // `- 05-06 The Title`: a range written tight is one even
             // before episode-title words.
-            return Some(ctx.range_claim(k, a, b, season, ClaimRule::Dash));
+            return Some((ctx.range_claim(k, a, b, season, ClaimRule::Dash), k));
         }
         // `Vol 01 - 06`: volumes, not an episode.
         if ctx
@@ -1092,9 +1211,9 @@ fn dash_claim(ctx: &Ctx) -> Option<EpisodeClaim> {
                 claim.tight = false;
                 claim.glued = false;
                 claim.opens_before_dash = true;
-                return Some(claim);
+                return Some((claim, k));
             }
-            return Some(ctx.claim(a, a, season, ClaimRule::Dash));
+            return Some((ctx.claim(a, a, season, ClaimRule::Dash), k));
         }
     }
     None
@@ -2472,11 +2591,18 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
                 Kind::Open(_) => true,
                 // `Stand By Me Doraemon 2 - Movie`: the number is the title's,
                 // and so it is before an episode written with a mark
-                // (`Steins;Gate 0 - 23β`).
+                // (`Steins;Gate 0 - 23β`). `Bleach 207 - 12th Division's New
+                // Captain` and `One Piece 160 - 10% Survival Rate!` are
+                // episode titles, `Gundam 00 - 2nd Season` a season.
                 Kind::SegDash => ctx.next(j).is_some_and(|w| {
-                    ctx.toks[w].is_word()
-                        && ctx.class[w] != Class::Movie
-                        && !ctx.toks[w].text.starts_with(|c: char| c.is_ascii_digit())
+                    ctx.is_figure(w)
+                        || ctx.toks[w].is_word()
+                            && ctx.class[w] != Class::Movie
+                            && (!ctx.toks[w].text.starts_with(|c: char| c.is_ascii_digit())
+                                || digits >= 2
+                                    && value > 0
+                                    && matches!(ctx.class[w], Class::Ordinal(1..))
+                                    && ctx.next(w).is_some_and(|t| ctx.class[t] == Class::Plain))
                 }),
                 // Scene names put metadata right after it:
                 // `Dragon.Ball.043.V2.480p.DBox`; an episode title follows a
@@ -2522,6 +2648,131 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
         }
     }
     found
+}
+
+/// A number where a library file's name writes its episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// The rules read another number, or could.
+    Contested,
+    /// No other number is in question.
+    Alone,
+}
+
+/// Whether number `k` stands where a person's own library writes the
+/// episode, and any other number is its title's: before a dash (`1075 - 20
+/// Years Worth of Prayers!`, `Show 23 - The Origin of Blind Obedience -
+/// 2`) or, opening the name, before a dot (`23. Title`). A later number is
+/// the episode after all when it is zero-padded (`86 - Eighty Six - 05`), or
+/// follows a dash or ends its part of the name and is as wide as this one:
+/// this one may be the show's (`86 - Eighty Six - 12`), a season's or a
+/// sequel's (`02 - 10 Title`, `Digimon Adventure 02 - 13 His Master's
+/// Voice`). No season or sequel has three digits, so before a title that
+/// goes on such a number stands (`151 - 100 Million Man!`). Whether a number
+/// that opens the name or follows the show's is itself the show's, only the
+/// series' names can say.
+fn episode_slot(
+    ctx: &Ctx,
+    k: usize,
+    claim: Option<&EpisodeClaim>,
+    ambiguous: Option<i32>,
+) -> Option<Slot> {
+    ctx.episode_num(k)?;
+    let (_, digits, _) = ctx.num(k)?;
+    if ctx.skip[k] || ctx.toks[k].depth > 0 {
+        return None;
+    }
+    let n = ctx.next(k)?;
+    let dashed = ctx.toks[n].kind == Kind::SegDash && ctx.toks[n].sep != Sep::None;
+    let end = ctx.toks[k].end;
+    let dotted = k == 0
+        && ctx.text.get(end) == Some(&'.')
+        && ctx.text.get(end + 1).is_some_and(|c| c.is_whitespace());
+    if !dashed && !dotted {
+        return None;
+    }
+    // The number the rules read: a dash's or `#2`, a bare one, or none (a
+    // dash's number before more title words, which a file name still reads).
+    let after = |kinds: &[Kind], value: Option<i32>| {
+        (k + 1..ctx.toks.len()).find(|&j| {
+            !ctx.skip[j]
+                && ctx.toks[j].depth == 0
+                && ctx
+                    .num(j)
+                    .is_some_and(|(v, ..)| value.is_none_or(|value| v as i32 == value))
+                && (kinds.is_empty()
+                    || ctx
+                        .prev(j)
+                        .is_some_and(|p| kinds.contains(&ctx.toks[p].kind)))
+        })
+    };
+    let other = match (claim, ambiguous) {
+        (Some(c), _) => {
+            let one_number = c.first == c.last && c.list.is_empty();
+            let unmarked = matches!(c.rule, ClaimRule::Dash | ClaimRule::EpisodeWord);
+            if !one_number || !unmarked {
+                return None;
+            }
+            Some(after(&[Kind::SegDash, Kind::Hash], Some(c.first))?)
+        }
+        (None, Some(bare)) => Some(after(&[], Some(bare))?),
+        (None, None) => after(&[Kind::SegDash], None),
+    };
+    let first_title_token = if dashed { ctx.next(n) } else { Some(n) };
+    let Some(j) = other else {
+        let named = first_title_token.is_some_and(|w| ctx.class[w] != Class::Movie);
+        return (k == 0 && named && (dashed || digits >= 2)).then_some(Slot::Alone);
+    };
+    let (_, other_digits, _) = ctx.num(j)?;
+    let title_goes_on = !ctx.boundary_after(j);
+    // `86 - 5`: two numbers and nothing else say nothing about which.
+    let has_title = title_goes_on || first_title_token != Some(j);
+    let after_dash = ctx
+        .prev(j)
+        .is_some_and(|p| ctx.toks[p].kind == Kind::SegDash);
+    let wins = has_title && other_digits < digits || title_goes_on && (digits >= 3 || !after_dash);
+    (wins && !ctx.zero_padded(j)).then_some(Slot::Contested)
+}
+
+/// The numbers other than the claim's written before token `end`, where its
+/// own is: each may be the episode, and the claim's its title's. In the open
+/// or alone in a bracket. A year is none, and neither is a season's, a part's
+/// or a volume's number.
+fn numbers_before(ctx: &Ctx, end: usize, claim: &EpisodeClaim) -> Vec<i32> {
+    let class_before = |i: usize| ctx.prev(i).map(|p| ctx.class[p]);
+    let alone = |i: usize| {
+        ctx.prev(i)
+            .is_some_and(|p| matches!(ctx.toks[p].kind, Kind::Open(_)))
+            && ctx
+                .next(i)
+                .is_some_and(|n| matches!(ctx.toks[n].kind, Kind::Close(_)))
+    };
+    (0..end)
+        .filter(|&i| !ctx.skip[i] && (ctx.toks[i].depth == 0 || alone(i)))
+        .filter(|&i| {
+            !matches!(
+                class_before(i),
+                Some(Class::SeasonWord | Class::PartWord | Class::VolWord)
+            )
+        })
+        .filter_map(|i| ctx.episode_num(i))
+        .map(|v| v as i32)
+        .filter(|v| *v > 0 && !(claim.first..=claim.last).contains(v))
+        .collect()
+}
+
+/// The token of the number `claim` reads. Where several tokens write it, the
+/// last: a wrong one only finds more numbers before it.
+fn claimed_number(ctx: &Ctx, claim: &EpisodeClaim, by_dash: Option<usize>) -> Option<usize> {
+    if claim.rule == ClaimRule::Dash {
+        return by_dash;
+    }
+    let first = claim.first as u32;
+    (0..ctx.toks.len()).rev().find(|&i| {
+        !ctx.skip[i]
+            && (ctx.num(i).is_some_and(|(v, ..)| v == first)
+                || matches!(ctx.class[i], Class::EpPrefix(v, _) if v == first))
+    })
 }
 
 /// Whether the tokens strictly between `from` and `to` are bracketed years
