@@ -389,13 +389,46 @@ impl OffsetSource {
     }
 
     /// The TVDB season whose tags count in the offset's numbering, stored
-    /// as `series.cumulative_offset_season`: a split's, else none.
-    pub fn tag_season(&self) -> Option<i32> {
+    /// as `series.cumulative_offset_season`: a split's, else the season the
+    /// mappings place the entry exactly `offset` episodes into. TVDB keeps
+    /// Spy x Family Part 2 in season 1 as `S01E13` to `S01E25`, the rule's
+    /// offset of 12, and every group tagging it TVDB's way numbers it so.
+    /// `None` while the mappings are not loaded.
+    pub async fn tag_season(&self, anilist_id: i64, offset: i32) -> Option<Option<i32>> {
         match self {
-            OffsetSource::Split { tvdb_season } => Some(*tvdb_season),
-            OffsetSource::Rule(_) | OffsetSource::Walk => None,
+            OffsetSource::Split { tvdb_season } => Some(Some(*tvdb_season)),
+            OffsetSource::Rule(_) | OffsetSource::Walk => {
+                season_counted_on(anilist_id, offset).await
+            }
         }
     }
+
+    /// [`OffsetSource::tag_season`] for a writer replacing `row`'s offset:
+    /// while the mappings are not loaded the stored season stays as long as
+    /// the offset does, so a refresh in the first seconds after a start does
+    /// not undo it.
+    pub async fn tag_season_to_store(
+        &self,
+        row: &crate::models::series::Series,
+        anilist_id: i64,
+        offset: i32,
+    ) -> Option<i32> {
+        match self.tag_season(anilist_id, offset).await {
+            Some(season) => season,
+            None if offset == row.cumulative_prior_episodes => row.cumulative_offset_season,
+            None => None,
+        }
+    }
+}
+
+/// The TVDB season the mappings place `anilist_id` exactly `offset`
+/// episodes into, for a rule's or walk's offset
+/// ([`OffsetSource::tag_season`]). `None` while the mappings are not loaded.
+pub async fn season_counted_on(anilist_id: i64, offset: i32) -> Option<Option<i32>> {
+    if offset <= 0 || anilist_id <= 0 {
+        return Some(None);
+    }
+    anibridge::season_at_offset(anilist_id, offset).await
 }
 
 /// The offset to store on `series.cumulative_prior_episodes` and its source.

@@ -3497,14 +3497,11 @@ fn match_against(
     let canonical_abs_eps = canonical_absolute_numbers(meta, &siblings, &resolved_eps);
     let family_key = canonical_family_key(&siblings);
 
-    // A split part's own season is also the TVDB season its offset
-    // counts in (`S06E07` for Steel Ball Run 2nd - 3rd STAGE).
+    // The TVDB season the offset counts on in is the series' own too
+    // (`S06E07` for Steel Ball Run 2nd - 3rd STAGE).
     let numbering = meta.series.numbering();
-    let own_season = |season: i32| {
-        meta.season_num == Some(season)
-            || (numbering.reading == numbering::Reading::Absolute
-                && numbering.tag_season == Some(season))
-    };
+    let own_season =
+        |season: i32| meta.season_num == Some(season) || numbering.tag_counts_on(season);
     let mut score = alias_score;
     if let Some(item_season) = parsed.season_hint {
         match meta.season_num {
@@ -4009,11 +4006,14 @@ fn resolve_episode_numbers(
     // Under a single absolute reading (a split part) every number
     // counts on from the earlier parts, the TVDB season the split counts
     // in included (`S06E07`); only a tag of another season counts within
-    // it.
+    // it. A tag of the TVDB season any offset counts on in reads the same
+    // way (`S01E13` is Spy x Family Part 2's episode 1).
     let numbering = meta.series.numbering();
-    let absolute = numbering.reading == numbering::Reading::Absolute
-        && meta.series.cumulative_prior_episodes > 0;
     let tag = numbering::season_tag(&parsed.title);
+    let tag_counts_on = tag.is_some_and(|season| numbering.tag_counts_on(season));
+    let absolute = (numbering.reading == numbering::Reading::Absolute
+        && meta.series.cumulative_prior_episodes > 0)
+        || tag_counts_on;
     if let Some(item_season) = parsed.season_hint {
         match meta.season_num {
             _ if absolute && numbering.tag_season == Some(item_season) => {}
@@ -4076,7 +4076,7 @@ fn resolve_episode_numbers(
         match numbering.reading {
             numbering::Reading::Relative => (0, false),
             numbering::Reading::Absolute => (numbering.offset, true),
-            numbering::Reading::Either => (numbering.offset, false),
+            numbering::Reading::Either => (numbering.offset, tag_counts_on),
         }
     } else {
         (family_offset_for(meta, family), false)

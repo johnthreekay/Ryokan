@@ -19,6 +19,7 @@ mod lone_video;
 mod media_server_files;
 mod own_season;
 mod run_once;
+mod tvdb_tags;
 mod walk_video_files;
 
 /// Serializes every test that takes the production `POST_PROC_LOCK`,

@@ -812,13 +812,57 @@ pub async fn apply_split_offsets(db: &SqlitePool) -> usize {
             row.id,
             split,
             source.stored(),
-            source.tag_season(),
+            Some(tvdb_season),
             true,
         )
         .await
         .is_ok()
         {
             log_split_offset(db, &row, split).await;
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// Stores the TVDB season a rule's or walk's offset counts on in
+/// (`anime_relations::OffsetSource::tag_season`) for every library series
+/// whose stored one differs: a cache-only pass run at boot once the TVDB
+/// mappings load, beside [`apply_split_offsets`], so a series whose offset
+/// was written before the season was stored reads its TVDB tags right
+/// before its next refresh. Returns how many rows changed.
+pub async fn apply_offset_seasons(db: &SqlitePool) -> usize {
+    let Ok(rows) = series::get_all(db).await else {
+        return 0;
+    };
+    let mut changed = 0;
+    for row in rows {
+        let source = numbering::OffsetSource::from_str(&row.cumulative_offset_source);
+        if !matches!(
+            source,
+            numbering::OffsetSource::Rule | numbering::OffsetSource::Walk
+        ) {
+            continue;
+        }
+        let Some(season) =
+            anime_relations::season_counted_on(row.anilist_id, row.cumulative_prior_episodes).await
+        else {
+            continue;
+        };
+        if season == row.cumulative_offset_season {
+            continue;
+        }
+        if series::update_cumulative_prior_episodes(
+            db,
+            row.id,
+            row.cumulative_prior_episodes,
+            source,
+            season,
+            false,
+        )
+        .await
+        .is_ok()
+        {
             changed += 1;
         }
     }
@@ -1290,12 +1334,15 @@ async fn refresh_series_metadata_inner(
         if let Some((cumulative, offset_source)) = write {
             let offset_known = matches!(offset_source, anime_relations::OffsetSource::Rule(_))
                 || offset_authoritative;
+            let tag_season = offset_source
+                .tag_season_to_store(tracked, stored_anilist_id, cumulative)
+                .await;
             if let Err(err) = series::update_cumulative_prior_episodes(
                 db,
                 tracked.id,
                 cumulative,
                 offset_source.stored(),
-                offset_source.tag_season(),
+                tag_season,
                 offset_known,
             )
             .await
@@ -1834,6 +1881,70 @@ mod tests {
         assert_eq!(row.cumulative_prior_episodes, 0);
         // A second pass has nothing left to do.
         assert_eq!(apply_split_offsets(&db).await, 0);
+    }
+
+    /// The boot pass stores the TVDB season a rule's offset counts on in
+    /// where the mappings place the entry exactly that far into it, and
+    /// clears one they no longer bear out. A writer keeps the stored
+    /// season while the mappings are not loaded, unless the offset moved.
+    #[tokio::test]
+    async fn apply_offset_seasons_stores_the_season_the_mappings_place_the_offset_in() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let cour = crate::test_support::seed_series(&db, 142838, "Show Part 2").await;
+        let first = crate::test_support::seed_series(&db, 20474, "Show Second Season").await;
+        let stale = crate::test_support::seed_series(&db, 20799, "Show Third Cour").await;
+        for (id, offset, source, season) in [
+            (cour, 12, "rule", None),
+            (first, 26, "walk", None),
+            (stale, 24, "rule", Some(3)),
+        ] {
+            sqlx::query(
+                "UPDATE series SET cumulative_prior_episodes = ?, cumulative_offset_source = ?, \
+                 cumulative_offset_season = ? WHERE id = ?",
+            )
+            .bind(offset)
+            .bind(source)
+            .bind(season)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        crate::services::anibridge::seed_tvdb_placements_for_tests(&[
+            (142838, 405920, 1, Some(12)),
+            (20474, 262954, 2, Some(0)),
+            (20799, 262954, 2, Some(25)),
+        ])
+        .await;
+
+        assert_eq!(apply_offset_seasons(&db).await, 2);
+        let season = |id| {
+            let db = db.clone();
+            async move {
+                series::get_by_id(&db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .cumulative_offset_season
+            }
+        };
+        assert_eq!(season(cour).await, Some(1));
+        assert_eq!(
+            season(first).await,
+            None,
+            "TVDB starts it at the season's top"
+        );
+        assert_eq!(season(stale).await, None);
+        let row = series::get_by_id(&db, cour).await.unwrap().unwrap();
+        assert_eq!(row.cumulative_offset_source, "rule");
+        assert_eq!(row.numbering().file_offset(Some(1), 13), 12);
+        assert_eq!(apply_offset_seasons(&db).await, 0);
+
+        crate::services::anibridge::clear_cache_for_tests().await;
+        let walk = anime_relations::OffsetSource::Walk;
+        assert_eq!(walk.tag_season_to_store(&row, 142838, 12).await, Some(1));
+        assert_eq!(walk.tag_season_to_store(&row, 142838, 13).await, None);
     }
 
     /// A split part stores its MAL entry's romaji and English

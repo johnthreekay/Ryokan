@@ -155,7 +155,7 @@ fn resolve_episode(
 ) -> Result<ResolvedEpisode, String> {
     let episode_offset = route_offset.unwrap_or_else(|| match span.season {
         // A tag counts within its season, unless it names the TVDB season
-        // a split part counts in (`S06E07` is its episode 6).
+        // the entry sits `offset` episodes into (`Numbering::tag_season`).
         Some(season) => numbering.file_offset(Some(season), span.first),
         None => claimed_ep_offset(span.first, numbering, claimed, episode_count),
     });

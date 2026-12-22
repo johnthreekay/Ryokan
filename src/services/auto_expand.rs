@@ -91,7 +91,10 @@ pub async fn expand_from_files_at_import(
 /// How many earlier episodes a pack's files count the parent's own on from:
 /// the parent's offset when every number is past it and no file has a season
 /// tag (`Mob Psycho 100 - 13` to `- 37` for the second season), else 0. A
-/// split part counts on whatever else the pack holds.
+/// split part counts on whatever else the pack holds, and a tag of the TVDB
+/// season the parent sits in (`Numbering::tag_season`) always counts on:
+/// Spy x Family Part 2's `S01E13` to `S01E25` are its own 1 to 13, not a
+/// run past its end.
 fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAnchors) -> i32 {
     if numbering.offset <= 0 || numbering.reading == Reading::Relative {
         return 0;
@@ -107,9 +110,13 @@ fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAn
         if span.special && !anchors.specials_are_episodes() {
             continue;
         }
-        let an_own_number = numbering.reading == Reading::Either && span.first <= numbering.offset;
-        if span.season.is_some() || an_own_number {
-            return 0;
+        match span.season {
+            Some(season) if numbering.tag_counts_on(season) => {}
+            Some(_) => return 0,
+            None if numbering.reading == Reading::Either && span.first <= numbering.offset => {
+                return 0;
+            }
+            None => {}
         }
         numbered = true;
     }
@@ -879,6 +886,81 @@ mod tests {
             ..either
         };
         assert_eq!(on(&files(&["01", "13"]), split), 12);
+        // A tag of the TVDB season the parent sits in counts on, a tag of
+        // any other season within it.
+        let placed = either.with_tag_season(Some(1));
+        assert_eq!(on(&files(&["S01E13", "S01E25"]), placed), 12);
+        assert_eq!(on(&files(&["S01E01", "S01E25"]), placed), 12);
+        assert_eq!(on(&files(&["S02E13", "S02E14"]), placed), 0);
+        let anilist = Numbering {
+            reading: Reading::Relative,
+            ..placed
+        };
+        assert_eq!(on(&files(&["S01E13"]), anilist), 0);
+    }
+
+    /// A later cour's own pack tagged the TVDB way (13 episodes after
+    /// twelve in one TVDB season, `S01E13` to `S01E25`): nothing in it is
+    /// past the cour's end, so no file goes to the next season, and the
+    /// grab covers the cour's 13 episodes.
+    #[tokio::test]
+    async fn a_tvdb_tagged_pack_of_a_later_cour_stays_with_it() {
+        // The neighbor fetch goes to a dead address.
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        let db = crate::test_support::in_memory_pool().await;
+        let cour = crate::test_support::seed_series(&db, 142838, "Show Title Part 2").await;
+        let next = crate::test_support::seed_series(&db, 158927, "Show Title Season 2").await;
+        sqlx::query(
+            "UPDATE series SET format = 'TV', episodes = 13, cumulative_prior_episodes = 12, \
+             cumulative_offset_source = 'rule', cumulative_offset_season = 1 WHERE id = ?",
+        )
+        .bind(cour)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut detail = empty_anime_detail(142838, "Show Title Part 2", Some(13));
+        let mut sequel = related_entry(158927, "Show Title Season 2", Some(12));
+        sequel.relation_type = "SEQUEL".to_string();
+        detail.relations.push(sequel);
+        let title = "[Group] Show Title Part 2 (BD 1080p) (Batch)";
+        let grab_id = grabbed_torrents::record_grab(&db, "courpack", title, cour, &[], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = (13..=25)
+            .map(|n| format!("[Group] Show Title - S01E{n:02} (BD 1080p).mkv"))
+            .collect();
+
+        let added = expand_from_files_at_import(
+            &db,
+            &files,
+            &detail,
+            cour,
+            &[],
+            grab_id,
+            title,
+            &AutoExpandGrabContext {
+                classification: ClassificationResult::unknown(),
+                release_group: String::new(),
+                size_bytes: 0,
+            },
+        )
+        .await;
+        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
+
+        assert_eq!(added, 0);
+        let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+            .await
+            .unwrap();
+        assert!(
+            routes.iter().all(|r| r.series_id != next),
+            "the cour's files were routed to the next season: {routes:?}"
+        );
+        let grab = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, (1..=13).collect::<Vec<_>>());
     }
 
     /// The whole way for a II + III pack numbered through: the routes

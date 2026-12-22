@@ -452,7 +452,8 @@ pub(crate) fn relative_title_episodes(
 }
 
 /// [`relative_title_episodes`] over an already parsed title. A real tag
-/// (`S02E05`) is relative, as the import reads it; so, for a single
+/// (`S02E05`) is relative, as the import reads it, unless it names the
+/// TVDB season the entry sits in (`Numbering::tag_season`); so, for a single
 /// release, is a season-bound run (`S2 - 05`) that fits the series'
 /// episode count (the import's `claimed_ep_offset`). A pack's files are
 /// read with no claim, so for a pack only the tag counts. Otherwise a run
@@ -486,10 +487,12 @@ fn relative_episodes(
     let offset = match series.numbering.reading {
         Reading::Relative => 0,
         // A tag counts within its season, unless it names the TVDB season
-        // the split counts in (`S06E07`).
+        // the offset counts on in (`S06E07`).
         Reading::Absolute => series.numbering.file_offset(tag, first),
         Reading::Either => match searched {
-            _ if tag.is_some() || bound_and_fits => 0,
+            // A tag of the TVDB season the entry sits in counts on.
+            _ if tag.is_some() => series.numbering.file_offset(tag, first),
+            _ if bound_and_fits => 0,
             Some(ep) if raw.contains(&ep) => 0,
             Some(ep) if cumulative > 0 && raw.contains(&(ep + cumulative)) => cumulative,
             _ => post_processing::fallback_ep_offset(first, cumulative),
@@ -499,7 +502,9 @@ fn relative_episodes(
     // for a split part) is one file the import refuses
     // (`resolve_episode`: its first episode is no slot), so it records
     // nothing; a pack only loses the earlier part's numbers.
-    if series.numbering.reading == Reading::Absolute && !pack && first - offset <= 0 {
+    let counts_on = series.numbering.reading == Reading::Absolute
+        || tag.is_some_and(|season| series.numbering.tag_counts_on(season));
+    if counts_on && !pack && first - offset <= 0 {
         return Vec::new();
     }
     raw.into_iter()
@@ -1170,6 +1175,60 @@ mod tests {
             )
             .collect::<Vec<_>>(),
             vec![6]
+        );
+    }
+
+    /// A later cour with a rule's offset that TVDB keeps in the earlier
+    /// cour's season (12 before it, TVDB season 1) records a tag of that
+    /// season counting on, as the import files it.
+    #[test]
+    fn a_later_cour_records_its_tvdb_season_tags_counting_on() {
+        let cour = GrabSeries {
+            anchors: SeriesAnchors::new(&["Show Title"]),
+            numbering: Numbering::resolve(
+                12,
+                numbering::OffsetSource::Rule,
+                numbering::NumberingSetting::Automatic,
+            )
+            .with_tag_season(Some(1)),
+            episode_count: Some(13),
+        };
+        let list = |title: &str, grab_for, pack| grab_episode_list(title, &cour, grab_for, pack);
+        assert_eq!(
+            list(
+                "[Group] Show Title - S01E14 [1080p]",
+                GrabFor::Episode(2),
+                false
+            ),
+            vec![2]
+        );
+        assert_eq!(
+            list("[Group] Show Title - S01E13 [1080p]", GrabFor::Whole, false),
+            vec![1]
+        );
+        assert!(list("[Group] Show Title - S01E05 [1080p]", GrabFor::Whole, false).is_empty());
+        assert_eq!(
+            list(
+                "[Group] Show Title - S01E13-E25 [BD 1080p]",
+                GrabFor::Whole,
+                true
+            ),
+            (1..=13).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            list("[Group] Show Title - S02E05 [1080p]", GrabFor::Whole, false),
+            vec![5],
+            "another season's tag counts within it"
+        );
+        let span = |season, n| crate::services::media::EpisodeSpan::single(season, n);
+        assert_eq!(
+            file_slot_episodes(span(Some(1), 25), cour.numbering).collect::<Vec<_>>(),
+            vec![13]
+        );
+        assert!(
+            file_slot_episodes(span(Some(1), 12), cour.numbering)
+                .next()
+                .is_none()
         );
     }
 

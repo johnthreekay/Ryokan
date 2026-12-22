@@ -1901,6 +1901,40 @@ mod tests {
         ));
     }
 
+    /// A later cour with a rule's offset that TVDB keeps inside the
+    /// earlier cour's season (12 episodes before it, TVDB season 1): a tag
+    /// of that season is read counting on, so `S01E13` is episode 1 and
+    /// never episode 13, and `S01E05` is the earlier cour's.
+    #[test]
+    fn a_tag_of_the_season_a_rule_offset_counts_in_reads_absolute() {
+        use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+        let own = vec!["Show Title".to_string()];
+        let gate = GatePrecompute::build(&own).with_series_format("TV");
+        let cour = Numbering::resolve(12, OffsetSource::Rule, NumberingSetting::Automatic)
+            .with_tag_season(Some(1));
+        let accepts = |title: &str, episode: i32, numbering: Numbering| {
+            matches_target(
+                title,
+                &own,
+                &gate,
+                &SearchTarget::Episode(episode),
+                1,
+                false,
+                numbering,
+            )
+        };
+        let s01e13 = "[Group] Show Title - S01E13 [1080p]";
+        assert!(accepts(s01e13, 1, cour));
+        assert!(!accepts(s01e13, 13, cour), "S01E13 is episode 1");
+        assert!(!accepts("[Group] Show Title - S01E05 [1080p]", 5, cour));
+        assert!(accepts("[Group] Show Title - S01E25 [1080p]", 13, cour));
+        // Bare numbers read both ways, as before.
+        assert!(accepts("[Group] Show Title - 13 [1080p]", 1, cour));
+        assert!(accepts("[Group] Show Title - 05 [1080p]", 5, cour));
+        // With no season stored, a tag reads both ways as before.
+        assert!(accepts(s01e13, 13, Numbering::either(12)));
+    }
+
     /// The upgrade sweep matches packs to episode targets. A pack's
     /// run reaching into 1st STAGE (`01-12`, `S06E01-S06E12`) still holds
     /// 2nd - 3rd STAGE's episodes: the import skips the `01` file.

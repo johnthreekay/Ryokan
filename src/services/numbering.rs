@@ -104,12 +104,13 @@ pub enum Reading {
 pub struct Numbering {
     pub offset: i32,
     pub reading: Reading,
-    /// The TVDB season a split offset was confirmed in
-    /// (`series.cumulative_offset_season`): under [`Reading::Absolute`] a
-    /// tag naming it (`S06E07` for Steel Ball Run 2nd - 3rd STAGE, TVDB
-    /// season 6 with 1st STAGE as `S06E01`) counts on from the earlier
-    /// parts the way a bare number does. Every other tag counts within
-    /// its own season.
+    /// The TVDB season the mappings place the entry `offset` episodes
+    /// into (`series.cumulative_offset_season`): a tag naming it counts on
+    /// from the earlier entries, unless AniList numbering is chosen.
+    /// `S06E07` is Steel Ball Run 2nd - 3rd STAGE's episode 6 (a split),
+    /// and `S01E13` is Spy x Family Part 2's episode 1 (a rule: TVDB keeps
+    /// both cours in season 1). Every other tag counts within its own
+    /// season.
     pub tag_season: Option<i32>,
     /// How many episodes the series has, when known. Under
     /// [`Reading::Either`] a number that is one of them is that episode
@@ -235,21 +236,28 @@ impl Numbering {
         }
     }
 
+    /// True when a tag of `season` counts on from the earlier entries
+    /// ([`Numbering::tag_season`]).
+    pub fn tag_counts_on(&self, season: i32) -> bool {
+        self.reading != Reading::Relative && self.offset > 0 && self.tag_season == Some(season)
+    }
+
     /// The reading for the numbers of a release whose claim is a real
     /// season tag of season `tag_season` (`S01E07`), `None` for every
-    /// other claim. A tag counts within its season, so under
-    /// [`Reading::Absolute`] it reads relative, except a tag of the TVDB
-    /// season the split was confirmed in ([`Numbering::tag_season`]).
+    /// other claim. A tag of [`Numbering::tag_season`] reads absolute
+    /// only (`S01E13` is no episode 13 of Spy x Family Part 2). Any other
+    /// tag counts within its season, so under [`Reading::Absolute`] it
+    /// reads relative.
     pub fn for_tag(self, tag_season: Option<i32>) -> Self {
         match tag_season {
-            Some(season)
-                if self.reading == Reading::Absolute && self.tag_season != Some(season) =>
-            {
-                Numbering {
-                    reading: Reading::Relative,
-                    ..self
-                }
-            }
+            Some(season) if self.tag_counts_on(season) => Numbering {
+                reading: Reading::Absolute,
+                ..self
+            },
+            Some(_) if self.reading == Reading::Absolute => Numbering {
+                reading: Reading::Relative,
+                ..self
+            },
             _ => self,
         }
     }
@@ -290,7 +298,7 @@ impl Numbering {
 
     /// True when a release whose seasons `parsed` reads may be this
     /// series under the season gate: its own `expected` season, or the
-    /// TVDB season its split counts in (`S06E07` for Steel Ball Run 2nd -
+    /// TVDB season its tags count on in (`S06E07` for Steel Ball Run 2nd -
     /// 3rd STAGE, whose own name names no season).
     pub fn season_allowed(
         &self,
@@ -298,21 +306,18 @@ impl Numbering {
         expected: i32,
     ) -> bool {
         !parsed.conflicts_with_season(expected)
-            || (self.reading == Reading::Absolute
-                && self
-                    .tag_season
-                    .is_some_and(|season| !parsed.conflicts_with_season(season)))
+            || self.tag_season.is_some_and(|season| {
+                self.tag_counts_on(season) && !parsed.conflicts_with_season(season)
+            })
     }
 
     /// The offset a file name's span (`season` set only for a real tag)
     /// starting at `first` is read with: a tag counts within its season
-    /// (offset 0) unless it names [`Numbering::tag_season`] under
-    /// [`Reading::Absolute`]; a bare number per [`Numbering::run_offset`].
+    /// (offset 0) unless it names [`Numbering::tag_season`]; a bare number
+    /// per [`Numbering::run_offset`].
     pub fn file_offset(&self, season: Option<i32>, first: i32) -> i32 {
         match season {
-            Some(s) if self.reading == Reading::Absolute && self.tag_season == Some(s) => {
-                self.offset
-            }
+            Some(s) if self.tag_counts_on(s) => self.offset,
             Some(_) => 0,
             None => self.run_offset(first),
         }
@@ -444,13 +449,37 @@ mod tests {
         assert_eq!(n.file_offset(Some(1), 7), 0);
         assert_eq!(n.file_offset(None, 7), 1);
         let either = Numbering::either(47).with_tag_season(Some(3));
-        assert_eq!(
-            either.for_tag(Some(3)),
-            either,
-            "today's tag reading is unchanged"
-        );
-        assert_eq!(either.file_offset(Some(3), 52), 0);
+        assert_eq!(either.for_tag(Some(1)), either);
+        assert_eq!(either.file_offset(Some(1), 52), 0);
         assert_eq!(either.file_offset(None, 52), 47);
+        assert_eq!(Numbering::either(47).file_offset(Some(3), 52), 0);
+    }
+
+    /// A rule's entry that TVDB keeps inside an earlier entry's season
+    /// (Spy x Family Part 2, offset 12, TVDB `S01E13` to `S01E25`): a tag
+    /// of that season counts on, any other within its season.
+    #[test]
+    fn a_tag_of_the_season_a_rule_sits_in_counts_on() {
+        let n = Numbering::resolve(12, OffsetSource::Rule, NumberingSetting::Automatic)
+            .with_tag_season(Some(1));
+        assert_eq!(n.reading, Reading::Either);
+        assert_eq!(n.file_offset(Some(1), 13), 12, "S01E13 is episode 1");
+        assert_eq!(n.file_offset(Some(1), 25), 12);
+        assert_eq!(n.file_offset(Some(2), 5), 0, "S02E05 counts within S02");
+        assert_eq!(n.file_offset(None, 13), 12);
+        assert_eq!(n.file_offset(None, 5), 0);
+        let tagged = n.for_tag(Some(1));
+        assert_eq!(tagged.reading, Reading::Absolute);
+        assert!(tagged.accepts(&set(&[13]), 1));
+        assert!(!tagged.accepts(&set(&[13]), 13), "S01E13 is no episode 13");
+        assert!(!tagged.accepts(&set(&[1]), 1), "S01E01 is the first cour's");
+        assert_eq!(n.for_tag(Some(2)), n);
+        assert_eq!(n.for_tag(None), n);
+        // AniList numbering chosen: every tag counts within its season.
+        let relative = Numbering::resolve(12, OffsetSource::Rule, NumberingSetting::AniList)
+            .with_tag_season(Some(1));
+        assert_eq!(relative.file_offset(Some(1), 13), 0);
+        assert_eq!(relative.for_tag(Some(1)), relative);
     }
 
     #[test]

@@ -176,12 +176,15 @@ pub(super) async fn maybe_hydrate_cumulative_offset(
     // even when AniList lists no TV prequel (the gap the rules fill). The
     // rule's source entry is cached so the search can read its aliases.
     if let Some(rule) = anime_relations::offset_for_entry(db, t.anilist_id, t.mal_id).await {
+        let tag_season = anime_relations::OffsetSource::Rule(rule)
+            .tag_season_to_store(&t, t.anilist_id, rule.episodes)
+            .await;
         return match series::update_cumulative_prior_episodes(
             db,
             t.id,
             rule.episodes,
             crate::services::numbering::OffsetSource::Rule,
-            None,
+            tag_season,
             true,
         )
         .await

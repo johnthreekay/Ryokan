@@ -179,6 +179,30 @@ fn a_bracket_only_item_matches_no_series_by_its_empty_name() {
     );
 }
 
+/// A later cour with a rule's offset that TVDB keeps in the earlier
+/// cour's season (12 before it, TVDB season 1): a feed item tagged with
+/// that season counts on, so `S01E14` is its episode 2, never episode 14,
+/// and the earlier cour's `S01E05` is none of its episodes.
+#[test]
+fn a_later_cour_reads_its_tvdb_season_tags_counting_on() {
+    let mut cour = series(2, "Show Title Part 2", 13, 12);
+    cour.cumulative_offset_source = "rule".to_string();
+    cour.cumulative_offset_season = Some(1);
+    let alone = [SeriesMeta::from_series(&cour)];
+    let title = |tag: &str| format!("[Group] Show Title Part 2 - {tag} [1080p]");
+
+    let found = best_series_match(&item(&title("S01E14")), &alone).expect("S01E14 matches");
+    assert_eq!(resolved(&found), vec![2]);
+    let found = best_series_match(&item(&title("S01E13")), &alone).expect("S01E13 matches");
+    assert_eq!(resolved(&found), vec![1]);
+    let earlier = best_series_match(&item(&title("S01E05")), &alone);
+    assert!(
+        earlier.as_ref().is_none_or(|m| m.resolved_eps.is_empty()),
+        "{:?}",
+        earlier.as_ref().map(|m| (m.resolution_mode, resolved(m)))
+    );
+}
+
 /// Steel Ball Run 2nd - 3rd STAGE (offset 1 from its split) reads
 /// every bare number absolute only, and 1st STAGE takes its own `- 01`.
 #[test]
