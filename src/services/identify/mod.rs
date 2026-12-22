@@ -155,6 +155,55 @@ pub fn identify_parsed(franchise: &Franchise, parsed: &ParsedTitle) -> Verdict {
     identify_prepared(franchise, &PreparedTitle::of(parsed))
 }
 
+/// Whether `name`, the show's name off a numbered file kept in the target's
+/// own folder, is another series' of the franchise: `JoJo no Kimyou na
+/// Bouken - Diamond wa Kudakenai` in Stardust Crusaders' folder.
+///
+/// Where the file is kept says it is the target's, so [`identify`]'s answer
+/// is not enough: a season's files often go by the franchise's bare name,
+/// a synonym AniList has under one season, or a romanization no entry has
+/// (`Maken-ki Two` for `Maken-Ki! Tsuu`). The name has to say some of the
+/// target's words and, past them, one of the other's own titles that no
+/// name of the target holds. No number does, however it is written (`Ranma
+/// ½` for `Ranma 1/2 (2024)`, `Lupin the 3rd` for `Lupin III: PART 6`), and
+/// what a name leaves out ([`Tier::Marker`]) proves nothing. A film's or a special's files go by too many short
+/// names, so only a series asks and only a series answers.
+pub fn is_another_series_name(franchise: &Franchise, name: &str) -> bool {
+    let target = franchise.target();
+    if !target.is_series() {
+        return false;
+    }
+    let title = PreparedTitle::of(&release_title::parse(name));
+    let Verdict::Rival(Rival {
+        entry: Some(rival),
+        tier: Tier::NamesMore | Tier::NamesFully,
+        ..
+    }) = identify_prepared(franchise, &title)
+    else {
+        return false;
+    };
+    let view = &title.view;
+    let words = |entry: &EntryCard, fields: &[Field]| -> HashSet<String> {
+        fields
+            .iter()
+            .filter(|field| target.names.has(**field))
+            .flat_map(|field| entry.names.get(*field))
+            .flat_map(|form| form.latin.iter().cloned())
+            .filter(|word| view.latin.contains(word))
+            .collect()
+    };
+    let ours = words(target, &NameFields::ALL);
+    !ours.is_empty()
+        && franchise.entry(rival).is_some_and(|rival| {
+            !rival.is_single_entry()
+                && words(rival, &NameFields::CANONICAL).iter().any(|word| {
+                    !ours.contains(word)
+                        && !names::says_no_entry(word)
+                        && word.chars().all(char::is_alphabetic)
+                })
+        })
+}
+
 /// A title read once for judging against many franchises (reading its
 /// names runs the release-title parser on each).
 pub struct PreparedTitle {

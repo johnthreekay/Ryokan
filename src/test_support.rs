@@ -211,6 +211,47 @@ pub const YOUJO_SENKI_2: Sequel = Sequel {
     prequel_episodes: 12,
 };
 
+/// Cache the AniList detail of the library row `series_id` as the metadata
+/// sync leaves it, with `(id, romaji, english, episodes)` as its TV sequel,
+/// which is cached too and not in the library.
+pub async fn cache_sequel(db: &SqlitePool, series_id: i64, next: (i64, &str, &str, i32)) {
+    let row = crate::models::series::get_by_id(db, series_id)
+        .await
+        .expect("read the series row")
+        .expect("the series row");
+    let sequel = finished_detail(next.0, next.1, next.2, next.3);
+    let mut own = finished_detail(
+        row.anilist_id,
+        &row.title_romaji,
+        &row.title_english,
+        row.episodes.unwrap_or(12),
+    );
+    own.relations = vec![crate::services::anilist::RelatedEntry {
+        id: sequel.id,
+        id_mal: None,
+        title_romaji: sequel.title_romaji.clone(),
+        title_english: sequel.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: sequel.episodes,
+        relation_type: "SEQUEL".to_string(),
+        season_year: None,
+        media_type: "ANIME".to_string(),
+    }];
+    crate::models::local_metadata::replace_relations_for_provider(db, own.id, &own)
+        .await
+        .expect("cache the relations");
+    crate::models::metadata_cache::upsert_provider(db, sequel.id, None, &sequel)
+        .await
+        .expect("cache the sequel's detail");
+    crate::models::metadata_cache::upsert(db, series_id, own.id, None, &own)
+        .await
+        .expect("cache the series' detail");
+}
+
 /// Seed `sequel` as the metadata sync leaves it: its detail cached, the
 /// offset from the PREQUEL walk and the prequel in the provider caches.
 /// Returns its id.

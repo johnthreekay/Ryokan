@@ -1,18 +1,23 @@
 //! Files whose own name says they are not the series' episode.
 //!
 //! The scan reads a number off a name and knows nothing of the series, so
-//! in a flat folder `Special 01` and `Picture Drama 01` are episode 1 as
-//! much as `- 01` is. This is that reading's second half, with the series'
-//! names and format in hand. It only takes a file away on what the name
-//! says itself: a name it cannot place is still the series'.
+//! in a flat folder `Special 01`, `Picture Drama 01` and another show's
+//! `- 01` are episode 1 as much as the series' own is. This is that
+//! reading's second half, with the series' names, format and franchise in
+//! hand. It only takes a file away on what the name says itself: a name it
+//! cannot place (an odd romanization, a short form) is still the series'.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
+
+use sqlx::SqlitePool;
 
 use crate::models::series::Series;
 use crate::services::grab_commit::{series_anchors, series_names};
+use crate::services::identify;
 use crate::services::media::{self, EpisodeFile};
+use crate::services::post_processing::franchise_of;
 use crate::services::release_title::{self, ExtraNumber, SeriesAnchors};
 
 /// What a file's own name says about the number the scan read off it.
@@ -22,6 +27,9 @@ enum Says {
     Episode,
     /// It counts a TV series' specials or a disc's extras.
     Extra,
+    /// It goes by words that are none of the series' own, for the
+    /// franchise to judge.
+    GoesBy(Arc<str>),
 }
 
 /// Readings by the series' names and format and the file's name, which are
@@ -46,7 +54,18 @@ fn says(base: &str, anchors: &SeriesAnchors, tv: bool) -> Says {
     if special || parsed.extra_number(anchors) == ExtraNumber::Certain {
         return Says::Extra;
     }
-    Says::Episode
+    // Under a later season's marker the name is that season's, whatever
+    // else it says, and the season may be the series' own.
+    if parsed.seasons.numbers.iter().any(|season| *season != 1) {
+        return Says::Episode;
+    }
+    let names = parsed.name_zones().names;
+    match names.first() {
+        Some(first) if !names.iter().any(|n| anchors.knows_every_word_of(n)) => {
+            Says::GoesBy(first.as_str().into())
+        }
+        _ => Says::Episode,
+    }
 }
 
 /// What each of `files` says, in their order.
@@ -84,17 +103,47 @@ fn read(row: &Series, files: &[EpisodeFile]) -> Vec<Says> {
         .collect()
 }
 
-/// The files that are not the series' episodes by their own name taken out
-/// of `files`, and those files.
-pub(super) fn split(row: &Series, files: Vec<EpisodeFile>) -> (Vec<EpisodeFile>, Vec<EpisodeFile>) {
-    let mut own = Vec::with_capacity(files.len());
-    let mut otherwise = Vec::new();
+/// The names in `read` that are another series' of the franchise. With no
+/// cached metadata there is no other to know of.
+async fn others(db: &SqlitePool, row: &Series, read: &[Says]) -> HashSet<Arc<str>> {
+    let mut names: HashSet<Arc<str>> = read
+        .iter()
+        .filter_map(|says| match says {
+            Says::GoesBy(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return names;
+    }
+    let Some(franchise) = franchise_of(db, row).await else {
+        return HashSet::new();
+    };
+    names.retain(|name| identify::is_another_series_name(&franchise, name));
+    names
+}
+
+/// A scan by what the files' own names say.
+#[derive(Default)]
+pub(super) struct ByName {
+    /// Nothing against their being the series' episodes.
+    pub episodes: Vec<EpisodeFile>,
+    /// Specials and extras, numbered on their own.
+    pub extras: Vec<EpisodeFile>,
+    /// Another series' of the franchise.
+    pub others: Vec<EpisodeFile>,
+}
+
+pub(super) async fn split(db: &SqlitePool, row: &Series, files: Vec<EpisodeFile>) -> ByName {
     let read = read(row, &files);
+    let others = others(db, row, &read).await;
+    let mut by_name = ByName::default();
     for (file, says) in files.into_iter().zip(read) {
         match says {
-            Says::Episode => own.push(file),
-            Says::Extra => otherwise.push(file),
+            Says::Extra => by_name.extras.push(file),
+            Says::GoesBy(name) if others.contains(&name) => by_name.others.push(file),
+            Says::Episode | Says::GoesBy(_) => by_name.episodes.push(file),
         }
     }
-    (own, otherwise)
+    by_name
 }

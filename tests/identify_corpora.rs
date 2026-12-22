@@ -567,6 +567,74 @@ fn a_packs_files_go_to_the_entries_their_names_say() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The names the corpus' own files and titles go by, asked about as files
+/// in the folder of each entry they are labeled with
+/// (`identify::is_another_series_name`, behind `own_season`). A hit takes
+/// the file off that entry's page. The snapshot lists every one: each is
+/// the other entry's name, where AniDB's grain (one anime for several
+/// AniList entries) or a wrong label put it with this one.
+#[test]
+fn a_file_s_own_name_is_not_another_series_name() {
+    let vendored = vendored();
+    let mut by_aid: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let mut add = |aid: i64, file: &str| {
+        let parsed = release_title::parse(file);
+        if let Some(name) = parsed.name_zones().names.first()
+            && parsed.seasons.numbers.iter().all(|season| *season == 1)
+            && vendored.labels.contains_key(&aid)
+        {
+            by_aid.entry(aid).or_default().insert(name.clone());
+        }
+    };
+    for (title, aid) in labeled_titles() {
+        add(aid, &title);
+    }
+    let packs = std::fs::File::open(corpus_dir().join("file-lists.jsonl.gz")).expect("file lists");
+    for line in std::io::BufReader::new(flate2::read::GzDecoder::new(packs)).lines() {
+        let row: Value = serde_json::from_str(&line.expect("read line")).expect("JSON line");
+        let Some(aid) = row["anidb_aid"].as_i64() else {
+            continue;
+        };
+        for file in row["files"].as_array().into_iter().flatten() {
+            let path = file[0].as_str().unwrap_or_default();
+            let name = path.rsplit('/').next().unwrap_or(path);
+            if name.ends_with(".mkv") || name.ends_with(".mp4") || name.ends_with(".avi") {
+                add(aid, name);
+            }
+        }
+    }
+    let asked: usize = by_aid.values().map(BTreeSet::len).sum();
+    assert!(asked >= 7_600, "{asked} names");
+
+    let mut hits: Vec<String> = in_parallel(
+        &vendored.graph,
+        by_aid.into_iter().collect(),
+        |index, _: &mut (), (aid, names): (i64, BTreeSet<String>)| {
+            let mut hits = Vec::new();
+            for id in &vendored.labels[&aid] {
+                let Some(franchise) = index.franchise(*id) else {
+                    continue;
+                };
+                for name in &names {
+                    if identify::is_another_series_name(&franchise, name) {
+                        let Verdict::Rival(rival) = identify::identify(&franchise, name) else {
+                            unreachable!("only a rival's name is another's");
+                        };
+                        let own = &franchise.target().title;
+                        hits.push(format!("{id} {own}\n    {name}\n    {}", rival.title));
+                    }
+                }
+            }
+            hits
+        },
+    )
+    .into_iter()
+    .flatten()
+    .collect();
+    hits.sort();
+    insta::assert_snapshot!("another_series_names", hits.join("\n"));
+}
+
 /// The 1997 Pocket Monsters series as AniList has it: the 2023 one is in
 /// no reach of its franchise walk, and only the year in the title tells
 /// the two apart. (Titles from Nyaa, December 2026.)

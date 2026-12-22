@@ -1634,6 +1634,38 @@ async fn a_delete_never_takes_a_special_numbered_like_the_episode() {
     assert_eq!(left, others);
 }
 
+/// The next show of the franchise kept in the folder. Delete takes the
+/// series' own file or none.
+#[tokio::test]
+async fn a_delete_never_takes_another_series_file() {
+    let lib = library(20799).await;
+    let own =
+        "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders Egypt Arc - 01 [720p].mkv";
+    let theirs = [
+        "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 01 [720p].mkv",
+        "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 02 [720p].mkv",
+    ];
+    let english = "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt";
+    lib.becomes(english, 24, &[own, theirs[0], theirs[1]]).await;
+    let next = (
+        21450,
+        "JoJo no Kimyou na Bouken: Diamond wa Kudakenai",
+        "JoJo's Bizarre Adventure: Diamond is Unbreakable",
+        39,
+    );
+    crate::test_support::cache_sequel(&lib.db, lib.series_id, next).await;
+
+    for (episode, answer) in [
+        (2, StatusCode::NOT_FOUND),
+        (1, StatusCode::OK),
+        (1, StatusCode::NOT_FOUND),
+    ] {
+        let (status, left) = lib.delete(episode).await;
+        assert_eq!(status, answer, "episode {episode}");
+        assert!(theirs.iter().all(|name| left.contains(&name.to_string())));
+    }
+}
+
 // ─── Plex's match file ──────────────────────────────────────────────
 
 /// Plex's `.plexmatch` lists the series' episode files, so a delete

@@ -29,8 +29,8 @@
 //! ([`SeriesFiles::another_entrys`]).
 //!
 //! Before all that, a file with no tag is read by its own name ([`names`]): in
-//! a flat folder `Special 01` and `Picture Drama 01` carry episode 1's
-//! number too ([`SeriesFiles::named_otherwise`]).
+//! a flat folder `Special 01`, `Picture Drama 01` and another series' `- 01`
+//! carry episode 1's number too ([`SeriesFiles::named_otherwise`]).
 //!
 //! The pages show the own files ([`SeriesFiles::shown_episodes`]). What
 //! Ryokan does by itself counts an unclear file, one in another entry's
@@ -842,9 +842,10 @@ pub struct SeriesFiles {
     /// episodes again. Never deleted and never replaced.
     pub another_entrys: Vec<EpisodeFile>,
     /// Files whose own name says they are something else: a special or an
-    /// extra numbered beside the episodes. Never shown as the episode,
-    /// deleted for it or replaced. They count as on disk: a name read
-    /// wrongly must not download the episode again.
+    /// extra numbered beside the episodes, another series' of the
+    /// franchise. Never shown as the episode, deleted for it or replaced.
+    /// They count as on disk: a name read wrongly must not download the
+    /// episode again.
     pub named_otherwise: Vec<EpisodeFile>,
     /// The unclear files that are the series' own by its names or stored
     /// ids, read while the mappings were not loaded: shown as before.
@@ -1080,7 +1081,9 @@ async fn read_for(
     let (mut named_otherwise, mut another_entrys) = (Vec::new(), Vec::new());
     if let Some(row) = row {
         read_by_names(row, &mut files);
-        (files, named_otherwise) = names::split(row, files);
+        let by_name = names::split(db, row, files).await;
+        named_otherwise = [by_name.extras, by_name.others].concat();
+        files = by_name.episodes;
         (files, another_entrys) = split_by_folder_name(db, row, files).await;
     }
     let needs_season = files
@@ -1264,7 +1267,8 @@ pub struct ToDelete {
 /// Ryokan numbers every import from 1 in the series' own numbering, so a
 /// folder is the series' alone unless something in it is numbered by the
 /// show: a later season's tag, or for an entry in season 1 a number past
-/// its own last episode.
+/// its own last episode. A file under another series' name stays whatever
+/// its number, and a special goes only with everything else.
 pub async fn files_to_delete(
     db: &SqlitePool,
     series_id: i64,
@@ -1273,22 +1277,46 @@ pub async fn files_to_delete(
 ) -> ToDelete {
     let row = series::get_by_id(db, series_id).await.ok().flatten();
     let mut others = others.to_vec();
-    let (mut another_entrys, mut theirs) = (Vec::new(), Vec::new());
+    let mut extras = Vec::new();
+    let mut another_entrys = 0;
+    let mut foreign_others = false;
     if let Some(row) = &row {
         read_by_names(row, &mut files);
-        (files, another_entrys) = split_by_folder_name(db, row, files).await;
-        (others, theirs) = split_by_folder_name(db, row, others).await;
+        let by_name = names::split(db, row, files).await;
+        extras = by_name.extras;
+        let (kept, in_their_folder) = split_by_folder_name(db, row, by_name.episodes).await;
+        files = kept;
+        another_entrys = by_name.others.len() + in_their_folder.len();
+        let (kept, in_their_folder) = split_by_folder_name(db, row, others).await;
+        others = kept;
+        foreign_others = !in_their_folder.is_empty();
     }
-    let mut stay = another_entrys.len();
-    let mut foreign_others = !theirs.is_empty();
-    let others = seasons_of_others(&others);
+    let mut left = episodes_to_delete(db, series_id, row.as_ref(), files, &others).await;
+    left.stay += another_entrys;
+    left.foreign_others |= foreign_others;
+    if left.stay > 0 || left.foreign_others {
+        left.stay += extras.len();
+    } else {
+        left.files.extend(extras);
+    }
+    left
+}
+
+async fn episodes_to_delete(
+    db: &SqlitePool,
+    series_id: i64,
+    row: Option<&series::Series>,
+    files: Vec<EpisodeFile>,
+    others: &[EpisodeFile],
+) -> ToDelete {
+    let others = seasons_of_others(others);
     let seasons: BTreeSet<i32> = files
         .iter()
         .map(|file| season_of_name(file).unwrap_or(1))
         .chain(others.iter().map(|other| other.season))
         .collect();
-    let shares = Shares::load(row.as_ref().map_or(0, |row| row.anilist_id), &seasons).await;
-    let count = row.as_ref().and_then(|row| row.episodes);
+    let shares = Shares::load(row.map_or(0, |row| row.anilist_id), &seasons).await;
+    let count = row.and_then(|row| row.episodes);
     let last = match shares.starts_after() {
         None if !shares.unknown => None,
         start => count.filter(|count| *count > 0).or(start),
@@ -1300,14 +1328,14 @@ pub async fn files_to_delete(
     if !by_the_show {
         return ToDelete {
             files,
-            stay,
-            foreign_others,
+            stay: 0,
+            foreign_others: false,
         };
     }
     let season = OwnSeason::load(db, series_id).await;
     let names = ReleaseNames::load(db, series_id).await;
     let whose = season.whose(&files);
-    let mut go = Vec::new();
+    let (mut go, mut stay) = (Vec::new(), 0);
     for (file, whose) in files.into_iter().zip(&whose) {
         if season.deletes(&file, whose, &shares, &names) {
             go.push(file);
@@ -1315,7 +1343,7 @@ pub async fn files_to_delete(
             stay += 1;
         }
     }
-    foreign_others |= others.iter().any(|other| {
+    let foreign_others = others.iter().any(|other| {
         let OtherSeason {
             file,
             season: of,
@@ -2056,6 +2084,42 @@ mod tests {
         assert_eq!(deleted(&db, pilot, &files).await, Vec::<String>::new());
         assert_eq!(deleted(&db, show, &files).await, tags_for(1, 2..=13));
         anibridge::clear_cache_for_tests().await;
+    }
+
+    /// Diamond is Unbreakable kept in Egypt Arc's folder, with a special
+    /// beside them.
+    #[tokio::test]
+    async fn a_delete_leaves_another_series_files_and_a_special_beside_them() {
+        let db = in_memory_pool().await;
+        let title = "JoJo no Kimyou na Bouken: Stardust Crusaders - Egypt-hen";
+        let id = seed_counted(&db, 20799, title, 24).await;
+        set(&db, id, "format = 'TV'").await;
+        let next = (
+            21450,
+            "JoJo no Kimyou na Bouken: Diamond wa Kudakenai",
+            "JoJo's Bizarre Adventure: Diamond is Unbreakable",
+            39,
+        );
+        crate::test_support::cache_sequel(&db, id, next).await;
+        let own = "JoJo no Kimyou na Bouken - Stardust Crusaders Egypt-hen - 05.mkv";
+        let special = "JoJo no Kimyou na Bouken - Stardust Crusaders - Special 01.mkv";
+        let other = "JoJo no Kimyou na Bouken - Diamond wa Kudakenai - 30.mkv";
+        let delete = |names: Vec<&str>| {
+            let (db, files) = (db.clone(), named(&names));
+            async move {
+                let left = files_to_delete(&db, id, files, &[]).await;
+                let go: Vec<String> = left.files.into_iter().map(|file| file.filename).collect();
+                (go, left.stay)
+            }
+        };
+        assert_eq!(
+            delete(vec![own, special, other]).await,
+            (vec![own.to_string()], 2)
+        );
+        assert_eq!(
+            delete(vec![own, special]).await,
+            (vec![own.to_string(), special.to_string()], 0)
+        );
     }
 
     #[test]
@@ -2897,6 +2961,78 @@ mod tests {
         for format in ["OVA", "ONA", "SPECIAL"] {
             set(&db, id, &format!("format = '{format}'")).await;
             assert_eq!(split(&db, id, &files).await[0].len(), 2, "{format}");
+        }
+    }
+
+    /// Fate/Zero 2nd Season's and Egypt Arc's folders with the next show's
+    /// files in them. The names are the ones their releases carry.
+    #[tokio::test]
+    async fn another_series_of_the_franchise_is_not_the_one_whose_folder_it_is_in() {
+        let db = in_memory_pool().await;
+        for (id, romaji, english, episodes, next, theirs, ours) in [
+            (
+                20799,
+                "JoJo no Kimyou na Bouken: Stardust Crusaders - Egypt-hen",
+                "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+                24,
+                (
+                    21450,
+                    "JoJo no Kimyou na Bouken: Diamond wa Kudakenai",
+                    "JoJo's Bizarre Adventure: Diamond is Unbreakable",
+                    39,
+                ),
+                [
+                    "[HorribleSubs] JoJo's Bizarre Adventure - Diamond is Unbreakable - 05 [720p].mkv",
+                    "JoJo no Kimyou na Bouken - Diamond wa Kudakenai - 05.mkv",
+                ],
+                [
+                    "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders Egypt Arc - 05 [720p].mkv",
+                    "JoJo no Kimyou na Bouken - 05.mkv",
+                    "JJBA Stardust - 05.mkv",
+                    "05.mkv",
+                ],
+            ),
+            (
+                11741,
+                "Fate/Zero 2nd Season",
+                "Fate/Zero Season 2",
+                12,
+                (
+                    19603,
+                    "Fate/stay night: Unlimited Blade Works",
+                    "Fate/stay night: Unlimited Blade Works",
+                    13,
+                ),
+                [
+                    "Fate Stay Night - Unlimited Blade Works - 05.mkv",
+                    "[Group] Fate stay night [Unlimited Blade Works] - 05 [1080p].mkv",
+                ],
+                [
+                    "Fate Zero - 05.mkv",
+                    "[Group] Fate Zero 2nd Season - 05 [1080p].mkv",
+                    "Fate Zero S2 - 05.mkv",
+                    "FZ - 05.mkv",
+                ],
+            ),
+        ] {
+            let row = seed_series(&db, id, romaji).await;
+            set(
+                &db,
+                row,
+                &format!(
+                    "title_english = '{}', format = 'TV', episodes = {episodes}",
+                    english.replace('\'', "''")
+                ),
+            )
+            .await;
+            // Nothing cached says there is another show.
+            assert_eq!(split(&db, row, &theirs).await[0].len(), theirs.len());
+
+            crate::test_support::cache_sequel(&db, row, next).await;
+            let [own, unclear, otherwise] = split(&db, row, &theirs).await;
+            assert!(own.is_empty() && unclear.is_empty(), "{own:?}");
+            assert_eq!(otherwise, theirs);
+            assert_eq!(split(&db, row, &ours).await[0], ours);
         }
     }
 }
