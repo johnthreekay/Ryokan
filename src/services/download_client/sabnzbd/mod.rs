@@ -1281,13 +1281,17 @@ pub(crate) enum Reported {
 /// for an import: a wrong one finds nothing, or files that are judged. Here
 /// it would be someone else's folder gone, so two folders of the job's name
 /// on the path (a job `anime` in the category folder `anime`), or a job
-/// named like its category, are not told apart.
+/// named like its category, are not told apart. Nor is anything of a job
+/// with no name.
 pub(crate) fn reported_output<'a>(
     storage: &'a str,
     title: &str,
     category: &str,
 ) -> (Reported, &'a std::path::Path) {
     let storage = std::path::Path::new(storage.trim_end_matches('/'));
+    if title.trim().is_empty() {
+        return (Reported::Unclear, storage);
+    }
     let name = |path: &std::path::Path| {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1495,7 +1499,7 @@ mod tests {
     fn reported_output_is_only_what_is_surely_the_jobs() {
         use Reported::*;
         let video = "[Group] Show - 05.mkv";
-        let cases: [(&str, &str, Reported, &str); 11] = [
+        let cases: [(&str, &str, Reported, &str); 13] = [
             ("/c/anime/Job", "Job", Folder, "/c/anime/Job"),
             ("/c/anime/Job/", "Job", Folder, "/c/anime/Job"),
             ("/c/anime/Job.1/a.mkv", "Job", Folder, "/c/anime/Job.1"),
@@ -1524,6 +1528,9 @@ mod tests {
             // The category makes no job folders.
             ("/c/anime/a.mkv", "anime", Unclear, "/c/anime"),
             ("/c/anime/Job/Job", "Job", Unclear, "/c/anime/Job"),
+            // A job with no name.
+            ("/c/anime/", "", Unclear, "/c/anime"),
+            ("/c/anime/a.mkv", " ", Unclear, "/c/anime/a.mkv"),
         ];
         for (storage, title, reported, path) in cases {
             assert_eq!(
