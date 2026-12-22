@@ -342,17 +342,8 @@ impl EntryName {
     fn qualifying(segment: &str) -> Option<Self> {
         let normalized = auto_search::normalize_title(segment);
         let words: Vec<String> = normalized.split_whitespace().map(str::to_string).collect();
-        let distinctive: HashSet<&str> = words
-            .iter()
-            .map(String::as_str)
-            .filter(|w| {
-                w.chars().count() > 1
-                    && !auto_search::is_generic_title_token(w)
-                    && !auto_search::is_season_marker_token(w)
-                    && !w.chars().all(|c| c.is_ascii_digit())
-            })
-            .collect();
-        (distinctive.len() >= 2).then_some(Self { normalized, words })
+        let distinctive = auto_search::distinctive_words(&normalized).len();
+        (distinctive >= 2).then_some(Self { normalized, words })
     }
 }
 

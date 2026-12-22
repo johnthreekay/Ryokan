@@ -9665,3 +9665,328 @@ async fn the_sweep_takes_no_bluray_by_guess_over_known_web_files() {
     }
     unset_nyaa_base();
 }
+
+// ─── A film no release names ───────────────────────────────────────
+
+/// Relation, AniList id, romaji and English title, format, episodes.
+type Relative = (
+    &'static str,
+    i64,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<i32>,
+);
+
+/// A missing, monitored one-episode entry with these titles and relations.
+async fn single_entry(
+    anilist_id: i64,
+    romaji: &str,
+    synonyms: &[&str],
+    relations: &[Relative],
+) -> (
+    AppState,
+    i64,
+    std::sync::Arc<AutoSearchRecordingClient>,
+    tempfile::TempDir,
+) {
+    let (state, series_id, client, root) =
+        series_on_disk(anilist_id, "Film", &[], default_config()).await;
+    make_film(&state, series_id, anilist_id, romaji).await;
+    let related = |&(relation, id, romaji, english, format, episodes): &Relative| {
+        ryokan::services::anilist::RelatedEntry {
+            id,
+            id_mal: None,
+            title_romaji: romaji.into(),
+            title_english: english.into(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: format.into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes,
+            relation_type: relation.into(),
+            season_year: None,
+            media_type: "ANIME".into(),
+        }
+    };
+    let detail = AnimeDetail {
+        format: "MOVIE".into(),
+        episodes: Some(1),
+        title_english: String::new(),
+        synonyms: synonyms.iter().map(|s| s.to_string()).collect(),
+        relations: relations.iter().map(related).collect(),
+        ..detail_for(anilist_id, romaji)
+    };
+    ryokan::models::metadata_cache::upsert(&state.db, series_id, anilist_id, None, &detail)
+        .await
+        .unwrap();
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 1, true)
+        .await
+        .unwrap();
+    (state, series_id, client, root)
+}
+
+const CONAN_OVA: &str = "Detective Conan OVA 1 - Conan vs Kid vs Yaiba";
+const CONAN_FILM: &str = "[GroupB] Meitantei Conan - Shikkoku no Sniper [1080p]";
+
+/// No release names the film, so the search goes on to pieces of its titles,
+/// and "Conan vs. Kid" is in an OVA's name too. The film's own subtitle
+/// still finds it.
+#[tokio::test]
+async fn a_piece_of_a_films_title_takes_no_other_entrys_release() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        9786,
+        "Meitantei Conan: Conan vs. Kid - Shikkoku no Sniper",
+        &["Detective Conan: Conan vs. Kid - Jet Black Sniper"],
+        &[("PARENT", 235, "Meitantei Conan", "Case Closed", "TV", None)],
+    )
+    .await;
+
+    let _nyaa = nyaa_listing(&[(CONAN_OVA, 0x9201)]).await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+
+    let _nyaa = nyaa_listing(&[(CONAN_OVA, 0x9201), (CONAN_FILM, 0x9202)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [CONAN_FILM],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+const DBZ_SPECIALS: &str = "[Anime Time] Dragon Ball Z SP 1 & 2 (Colour Corrected) V2 [SoM] [BD] [Dual Audio] [1080p][HEVC 10bit x265][AAC,AC3][Eng Sub] [Batch]";
+
+/// The special's parent on AniList is Dragon Ball Super, so nothing says
+/// "Dragon Ball Z" is a show's name.
+#[tokio::test]
+async fn a_specials_show_name_takes_no_other_release_of_the_show() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        9787,
+        "Dragon Ball Z: The Real 4-D at Super Tenkaichi Budokai",
+        &[],
+        &[(
+            "PARENT",
+            21175,
+            "Dragon Ball Super",
+            "Dragon Ball Super",
+            "TV",
+            None,
+        )],
+    )
+    .await;
+    let _nyaa = nyaa_listing(&[
+        (DBZ_SPECIALS, 0x9301),
+        (
+            "Dragon Ball Z Movie 13 Remaster [Colors Corrected V1] (Bluray 1080p x265 10Bit Opus 2.0 Multi)",
+            0x9302,
+        ),
+    ])
+    .await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+/// A film cut from a series has the series' subtitle, so its other pieces
+/// are the show's names: they took its weekly episodes and season packs.
+#[tokio::test]
+async fn a_film_takes_no_episode_of_the_show_it_was_cut_from() {
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        176299,
+        "Uma Musume: Pretty Derby - ROAD TO THE TOP Movie",
+        &[
+            "Uma Musume: Pretty Derby RTTT",
+            "Umamusume: Pretty Derby - Road to the Top Theatrical Cut",
+        ],
+        &[
+            (
+                "ALTERNATIVE",
+                148370,
+                "Uma Musume: Pretty Derby - ROAD TO THE TOP",
+                "Umamusume: Pretty Derby - Road to the Top",
+                "ONA",
+                Some(4),
+            ),
+            (
+                "SEQUEL",
+                172420,
+                "Uma Musume: Pretty Derby - Shin Jidai no Tobira",
+                "Umamusume: Pretty Derby - Beginning of a New Era",
+                "MOVIE",
+                Some(1),
+            ),
+        ],
+    )
+    .await;
+    for title in [
+        "[SubsPlease] Uma Musume - Pretty Derby S3 - 09 (1080p) [54FFFDCB].mkv",
+        // The number is one the film could have.
+        "[Group] Uma Musume - Pretty Derby S3 - 01 (1080p)",
+        "[Okay-Subs] Uma Musume Pretty Derby S3 (BD 1080p) | Umamusume",
+    ] {
+        let _nyaa = nyaa_listing(&[(title, 0x9401)]).await;
+        let report = search_series(&state, series_id).await;
+        assert!(
+            report.grabbed.is_empty() && client.add_calls().is_empty(),
+            "{title}\n{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// Groups leave "1st STAGE" out, so "Steel Ball Run" does name the first
+/// part, which is one episode. The numbers after it are the second part's.
+#[tokio::test]
+async fn a_one_episode_part_takes_no_later_episode() {
+    const FIRST: &str = "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E01 [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly]";
+    const FIFTH: &str =
+        "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 05 (1080p) [A96A9DB2]";
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, client, _root) = single_entry(
+        190327,
+        "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+        &["JoJo's Bizarre Adventure: Part 7–Steel Ball Run"],
+        &[
+            (
+                "PREQUEL",
+                146722,
+                "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+                "JoJo's Bizarre Adventure: STONE OCEAN Part 2",
+                "ONA",
+                Some(26),
+            ),
+            (
+                "SEQUEL",
+                210482,
+                "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE",
+                "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+                "ONA",
+                Some(11),
+            ),
+        ],
+    )
+    .await;
+
+    let _nyaa = nyaa_listing(&[(FIFTH, 0x9501)]).await;
+    let report = search_series(&state, series_id).await;
+    assert!(
+        report.grabbed.is_empty() && client.add_calls().is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+
+    let _nyaa = nyaa_listing(&[(FIFTH, 0x9501), (FIRST, 0x9502)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [FIRST],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}
+
+/// Groups number a set of films. The number is then the film's place in the
+/// set, not a later episode's: beside its own name, or in the alternate
+/// title a user gives it.
+#[tokio::test]
+async fn a_film_of_a_numbered_set_is_found_by_its_number() {
+    const BY_NAME: &str = "[Group] Kara no Kyoukai - 05 - Mujun Rasen [BD 1080p FLAC 5.1]";
+    const BY_NUMBER: &str = "[Group] Kara no Kyoukai - 05 [BD 1080p]";
+    const THE_NEXT: &str = "[Group] Kara no Kyoukai - 06 [BD 1080p]";
+    let _gate = ENV_LOCK.lock().await;
+    for (alternate, listed, taken) in [
+        ("", BY_NAME, Some(BY_NAME)),
+        ("", BY_NUMBER, None),
+        ("Kara no Kyoukai - 05", BY_NUMBER, Some(BY_NUMBER)),
+        ("Kara no Kyoukai - 05", THE_NEXT, None),
+    ] {
+        let (state, series_id, _client, _root) = single_entry(
+            4282,
+            "Kara no Kyoukai: Mujun Rasen",
+            &[],
+            &[
+                (
+                    "PREQUEL",
+                    4280,
+                    "Kara no Kyoukai: Garan no Dou",
+                    "the Garden of sinners Chapter 4: garan-no-dou. (The Hollow Shrine)",
+                    "MOVIE",
+                    Some(1),
+                ),
+                (
+                    "SEQUEL",
+                    5204,
+                    "Kara no Kyoukai: Boukyaku Rokuon",
+                    "the Garden of sinners Chapter 6: Fairy Tale. (Oblivion Recording)",
+                    "MOVIE",
+                    Some(1),
+                ),
+            ],
+        )
+        .await;
+        sqlx::query("UPDATE series SET alternate_titles = ? WHERE id = ?")
+            .bind(alternate)
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let _nyaa = nyaa_listing(&[(listed, 0x9601)]).await;
+        let report = search_series(&state, series_id).await;
+        assert_eq!(
+            grabbed_titles(&report),
+            Vec::from_iter(taken),
+            "{alternate:?} and {listed}\n{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// An extra episode that is an entry of its own. The number is its place in
+/// the show, and its own name says which it is.
+#[tokio::test]
+async fn an_extra_episode_is_found_by_its_own_name() {
+    const RELEASE: &str =
+        "[Arid] Steins;Gate 0 - 24 - Valentine`s of Crystal Polymorphism - Bittersweet Intermedio";
+    let _gate = ENV_LOCK.lock().await;
+    let (state, series_id, _client, _root) = single_entry(
+        104174,
+        "Steins;Gate 0: Kesshou Takei no Valentine - Bittersweet Day",
+        &["Steins;Gate 0: Valentine's of Crystal Polymorphism -Bittersweet Intermedio-"],
+        &[(
+            "PARENT",
+            21127,
+            "Steins;Gate 0",
+            "Steins;Gate 0",
+            "TV",
+            Some(23),
+        )],
+    )
+    .await;
+    let _nyaa = nyaa_listing(&[(RELEASE, 0x9701)]).await;
+    let report = search_series(&state, series_id).await;
+    assert_eq!(
+        grabbed_titles(&report),
+        [RELEASE],
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    unset_nyaa_base();
+}

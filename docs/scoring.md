@@ -111,6 +111,8 @@ For a film or another one-episode entry, automatic search, RSS and autobrr leave
 
 The same goes for a series that has ended and been remade under the same name. "Keroro Gunsou - S01E11" could be the 2004 series or the 2026 one, because some groups leave the year out. Once the remake has started, automatic search, the daily upgrade search, RSS and autobrr leave such a release alone for the original, so the new show doesn't replace your old episodes. The toast lists these releases as well. If one of them is a new release of the original, grab it from interactive search.
 
+When automatic search finds nothing under the full titles of a film or another one-episode entry, it looks for shorter names. The release then has to carry a name that says which entry it is. For "Conan vs. Kid - Shikkoku no Sniper", a release named only "Conan vs. Kid" isn't enough, because other entries share that part. A release numbered as a later episode, such as "Steel Ball Run - 05" for the one-episode "1st STAGE", isn't taken by a shorter name either. If a group shortens the name, add the short form under **Alternate titles**.
+
 Interactive search shows near matches too.
 
 ### Only grabbing from certain groups

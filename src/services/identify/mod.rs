@@ -772,6 +772,12 @@ pub fn takes_season_zero(
         || franchise.is_some_and(|f| f.among_specials)
 }
 
+/// The target's place among one-release specials in a row
+/// (`Franchise::place_in_run`), 1 for any other entry.
+pub fn place_in_run(franchise: &Franchise) -> i32 {
+    franchise.place_in_run
+}
+
 /// Whether a title that counts the episodes `first` to `last` counts past
 /// a target that is one release: they are in none of its numberings, nor
 /// its place among one-release entries in a row (`The Final Season Part 3

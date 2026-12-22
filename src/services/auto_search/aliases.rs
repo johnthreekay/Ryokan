@@ -9,10 +9,10 @@ use std::sync::{Arc, LazyLock};
 
 use regex_lite::Regex;
 
-use crate::services::anilist::AnimeDetail;
+use crate::services::anilist::{AnimeDetail, RelatedEntry};
 use crate::services::identify::{self, Franchise};
 use crate::services::media;
-use crate::services::numbering::Numbering;
+use crate::services::numbering::{Numbering, season_tag};
 use crate::services::release_title::{self, SeriesAnchors};
 use crate::services::rss;
 
@@ -632,6 +632,46 @@ impl GatePrecompute {
             })
     }
 
+    /// The number of `title`, matched by `name`, a piece of the entry's
+    /// titles, when it is a later episode than the first, which a film or
+    /// one-episode entry does not have. `None` for every other search, as
+    /// [`Self::whole_entry_refusal`], which knows the entry's own numbers and
+    /// lets them pass. On a piece they are not enough.
+    ///
+    /// Not every number is an episode's. A special's is its place among the
+    /// franchise's (`S00E03`, `OVA 02`). A film's in its set is part of `name`
+    /// (a synonym) or stands alone before it (`Kara no Kyoukai - 05 - Mujun
+    /// Rasen`). And the second of two specials in a row is `02`
+    /// (`identify::place_in_run`).
+    pub fn names_a_later_episode(
+        &self,
+        title: &str,
+        name: &str,
+        target: &SearchTarget,
+    ) -> Option<i32> {
+        if self.whole_entry.is_none() || !matches!(target, SearchTarget::Single) {
+            return None;
+        }
+        let episodes_of = |text: &str| {
+            release_title::parse(text)
+                .for_series(&self.anchors)
+                .episodes
+        };
+        let parsed = release_title::parse(title);
+        let episodes = parsed.for_series(&self.anchors).episodes;
+        let first = episodes.iter().min().copied().filter(|n| *n > 1)?;
+        if parsed.special {
+            return None;
+        }
+        let place_in_run = self.franchise.as_deref().map(identify::place_in_run);
+        let place_in_a_set = episodes == episodes_of(name)
+            || episodes.len() == 1
+                && season_tag(&parsed).is_none()
+                && (place_in_run == Some(first)
+                    || from_name_on(title, name).is_some_and(|rest| episodes_of(rest).is_empty()));
+        (!place_in_a_set).then_some(first)
+    }
+
     pub fn anchors(&self) -> &SeriesAnchors {
         &self.anchors
     }
@@ -665,6 +705,187 @@ pub fn collect_extended_aliases(detail: &AnimeDetail) -> Vec<String> {
         .into_iter()
         .filter(|s| !primary_lower.contains(&s.to_lowercase()))
         .collect()
+}
+
+/// Names of the show for the episode check of the extended pass
+/// ([`GatePrecompute::build_with_anchors`]): the franchise's, and the pieces
+/// [`collect_extended_aliases_for_single`] leaves out. No release is matched
+/// by those, but a number after one is an episode's: the 06 of `Steel Ball
+/// Run - JoJo's Bizarre Adventure 06`.
+pub fn names_before_a_number(detail: &AnimeDetail) -> Vec<String> {
+    [franchise_names(detail), collect_extended_aliases(detail)].concat()
+}
+
+/// [`collect_extended_aliases`] for an automatic search for a film or a
+/// one-episode entry (`SearchTarget::Single`), without the pieces of a title
+/// that name less than the entry ([`EntryPieces::names_the_entry`]).
+///
+/// An episode target can use such a piece, because the release has to carry
+/// the episode's number too. One release has none to check, so the piece
+/// alone would decide: "Dragon Ball Z" out of "Dragon Ball Z: The Real 4-D
+/// at Super Tenkaichi Budokai" takes any Dragon Ball Z release.
+pub fn collect_extended_aliases_for_single(detail: &AnimeDetail) -> Vec<String> {
+    let synonyms: HashSet<String> = detail.synonyms.iter().map(|s| normalize_title(s)).collect();
+    let pieces = EntryPieces::of(detail);
+    collect_extended_aliases(detail)
+        .into_iter()
+        .filter(|alias| {
+            let alias = normalize_title(alias);
+            synonyms.contains(&alias) || pieces.names_the_entry(&alias)
+        })
+        .collect()
+}
+
+/// An entry's titles beside its related entries', to tell a piece that is
+/// the entry's own name from one it shares. Each title is its
+/// [`title_parts`], normalized.
+struct EntryPieces {
+    own: Vec<Vec<String>>,
+    related: Vec<Vec<String>>,
+    /// Those of the entries this one follows from.
+    earlier: Vec<Vec<String>>,
+}
+
+impl EntryPieces {
+    fn of(detail: &AnimeDetail) -> Self {
+        fn parts(title: &str) -> Vec<String> {
+            title_parts(title)
+                .iter()
+                .map(|part| normalize_title(part))
+                .collect()
+        }
+        let related = related_anime_titles(detail);
+        Self {
+            own: collect_aliases(detail)
+                .iter()
+                .chain(&detail.synonyms)
+                .filter(|title| !related.contains(&normalize_title(title)))
+                .map(|title| parts(title))
+                .collect(),
+            related: related_anime(detail)
+                .flat_map(titles_of)
+                .map(|title| parts(title))
+                .collect(),
+            earlier: earlier_entries(detail)
+                .flat_map(titles_of)
+                .map(|title| parts(title))
+                .collect(),
+        }
+    }
+
+    /// Whether `piece` (normalized) says which entry it is. It does when one
+    /// of the entry's titles ends on it, or goes on with nothing that says
+    /// more: "Space Travelers" of "Space Travelers: The Animation", not
+    /// "Conan vs. Kid" of "Conan vs. Kid - Shikkoku no Sniper". One of a
+    /// numbered set does as well ("Sinners of the System Case 1").
+    ///
+    /// Not when an earlier entry has the piece in the same place: "Crown
+    /// Handler" of "Crown Handler - Chapter 5" is chapter 4's too. Nor when
+    /// it has fewer than two words of its own: "The Beginning" of the Tiger
+    /// & Bunny film is in "B: The Beginning".
+    fn names_the_entry(&self, piece: &str) -> bool {
+        if distinctive_words(piece).len() < 2 {
+            return false;
+        }
+        let earlier_ends_on_it = || {
+            self.earlier
+                .iter()
+                .any(|parts| parts.last().is_some_and(|last| last == piece))
+        };
+        let earlier_goes_on_from_it = || {
+            self.earlier.iter().flatten().any(|part| {
+                part.strip_prefix(piece)
+                    .is_some_and(|more| more.is_empty() || more.starts_with(' '))
+            })
+        };
+        self.own.iter().any(|parts| {
+            let Some(at) = parts.iter().position(|part| part == piece) else {
+                return false;
+            };
+            let rest = &parts[at + 1..];
+            if rest.is_empty() {
+                return !earlier_ends_on_it();
+            }
+            // Words a related entry has too still say more than the piece:
+            // the film cut from "Uma Musume: Pretty Derby - ROAD TO THE TOP"
+            // ends on the same subtitle, and "Pretty Derby" is the show.
+            rest.iter()
+                .all(|part| !says_more(part) || self.is_a_shared_label(part))
+                && !earlier_goes_on_from_it()
+        }) || self.is_one_of_a_numbered_set(piece)
+    }
+
+    /// Whether a related entry has `part`, a numbered label, under another
+    /// number: "1st STAGE" beside "2nd & 3rd STAGE". Groups leave the first
+    /// one's out.
+    fn is_a_shared_label(&self, part: &str) -> bool {
+        numbered_label(part).is_some_and(|(label, number)| {
+            self.related
+                .iter()
+                .flatten()
+                .filter_map(|other| numbered_label(other))
+                .any(|(other, n)| other == label && n != number)
+        })
+    }
+
+    /// Whether a related entry's title holds `piece` under another number.
+    fn is_one_of_a_numbered_set(&self, piece: &str) -> bool {
+        fn numbered(part: &str) -> Option<(&str, u32)> {
+            let (name, number) = part.rsplit_once(' ')?;
+            Some((name, number.parse().ok()?))
+        }
+        numbered(piece).is_some_and(|(name, number)| {
+            self.related
+                .iter()
+                .flatten()
+                .filter_map(|part| numbered(part))
+                .any(|(other, n)| other == name && n != number)
+        })
+    }
+}
+
+/// The words of a normalized name that can tell it from another: not
+/// generic (`the`, `no`, `movie`), a season or part marker (`season`, `2nd`,
+/// `ii`), a number or a single letter.
+pub(crate) fn distinctive_words(name: &str) -> HashSet<&str> {
+    name.split_whitespace()
+        .filter(|word| {
+            word.chars().count() > 1
+                && !is_generic_title_token(word)
+                && !is_season_marker_token(word)
+                && !word.chars().all(|c| c.is_ascii_digit())
+        })
+        .collect()
+}
+
+/// Whether the rest of a title (normalized) says anything a piece before it
+/// does not. A number does ("Movie 2").
+fn says_more(part: &str) -> bool {
+    part.split_whitespace()
+        .any(|word| !is_generic_title_token(word) && !is_season_marker_token(word))
+}
+
+/// The raw `title` from where it first says `name`.
+fn from_name_on<'t>(title: &'t str, name: &str) -> Option<&'t str> {
+    let name = format!("{} ", normalize_title(name));
+    title
+        .char_indices()
+        .filter(|(at, c)| {
+            c.is_alphanumeric() && !title[..*at].ends_with(|before: char| before.is_alphanumeric())
+        })
+        .map(|(at, _)| &title[at..])
+        .find(|rest| format!("{} ", normalize_title(rest)).starts_with(&name))
+}
+
+/// A title part's words and its numbers apart: `stage` and `2nd 3rd` for
+/// "2nd & 3rd STAGE". `None` with no number, or with only a marker beside
+/// it ("Chapter 1").
+fn numbered_label(part: &str) -> Option<(String, String)> {
+    let (numbers, label): (Vec<&str>, Vec<&str>) = part
+        .split_whitespace()
+        .partition(|word| word.starts_with(|c: char| c.is_ascii_digit()));
+    let label = label.join(" ");
+    (!numbers.is_empty() && says_more(&label)).then(|| (label, numbers.join(" ")))
 }
 
 /// The entry's own names inside its compound primary titles (never the
@@ -735,23 +956,10 @@ fn own_name_segments(
 /// A segment that is one of the series' own full titles or synonyms is not
 /// returned.
 pub fn franchise_names(detail: &AnimeDetail) -> Vec<String> {
-    let earlier: Vec<&crate::services::anilist::RelatedEntry> = detail
-        .relations
-        .iter()
-        .filter(|rel| {
-            rel.media_type.eq_ignore_ascii_case("ANIME")
-                && ["PREQUEL", "PARENT", "PARENT_STORY"]
-                    .iter()
-                    .any(|t| rel.relation_type.eq_ignore_ascii_case(t))
-        })
-        .collect();
-    if earlier.is_empty() {
+    let earlier_titles: Vec<&String> = earlier_entries(detail).flat_map(titles_of).collect();
+    if earlier_titles.is_empty() {
         return Vec::new();
     }
-    let earlier_titles: Vec<&String> = earlier
-        .iter()
-        .flat_map(|rel| [&rel.title_romaji, &rel.title_english, &rel.title_native])
-        .collect();
     // The first segment of each earlier entry's compound titles. A title
     // with no delimiter counts only whole: it may start with the entry's own
     // name ("STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE").
@@ -862,13 +1070,32 @@ fn title_parts(title: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every related anime entry's titles, normalized.
-fn related_anime_titles(detail: &AnimeDetail) -> HashSet<String> {
+/// Every related anime entry.
+fn related_anime(detail: &AnimeDetail) -> impl Iterator<Item = &RelatedEntry> {
     detail
         .relations
         .iter()
         .filter(|rel| rel.media_type.eq_ignore_ascii_case("ANIME"))
-        .flat_map(|rel| [&rel.title_romaji, &rel.title_english, &rel.title_native])
+}
+
+/// The entries this one follows from: its prequels and parents (AniList
+/// `PARENT`, MAL `PARENT_STORY`).
+fn earlier_entries(detail: &AnimeDetail) -> impl Iterator<Item = &RelatedEntry> {
+    related_anime(detail).filter(|rel| {
+        ["PREQUEL", "PARENT", "PARENT_STORY"]
+            .iter()
+            .any(|t| rel.relation_type.eq_ignore_ascii_case(t))
+    })
+}
+
+fn titles_of(rel: &RelatedEntry) -> [&String; 3] {
+    [&rel.title_romaji, &rel.title_english, &rel.title_native]
+}
+
+/// Every related anime entry's titles, normalized.
+fn related_anime_titles(detail: &AnimeDetail) -> HashSet<String> {
+    related_anime(detail)
+        .flat_map(titles_of)
         .map(|title| normalize_title(title))
         .filter(|title| !title.is_empty())
         .collect()

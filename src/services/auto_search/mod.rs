@@ -26,16 +26,17 @@ mod scoring;
 mod seadex_lookup;
 mod search_target;
 
-use aliases::GatePrecompute;
-pub(crate) use aliases::is_season_marker_token;
+use aliases::{GatePrecompute, names_before_a_number};
 pub use aliases::{
     MatchOutcome, classify_match, classify_match_detailed, collect_aliases,
-    collect_extended_aliases, collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio,
-    entry_name_segments, franchise_names, is_generic_title_token, matches_target, name_words,
-    names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
-    sequel_variant_aliases, series_title_names_more, sole_bracket_group, token_overlap_ratio,
-    token_set, with_alternate_titles,
+    collect_extended_aliases, collect_extended_aliases_for_single, collect_sibling_aliases,
+    dedupe_strings, distinctive_overlap_ratio, entry_name_segments, franchise_names,
+    is_generic_title_token, matches_target, name_words, names_more_than_the_series,
+    normalize_title, season_variant_aliases, sequel_base, sequel_variant_aliases,
+    series_title_names_more, sole_bracket_group, token_overlap_ratio, token_set,
+    with_alternate_titles,
 };
+pub(crate) use aliases::{distinctive_words, is_season_marker_token};
 pub use pack_detection::{
     PackFacts, TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
     detect_siblings_by_subtitle, detect_siblings_numbered_from,
@@ -1523,7 +1524,10 @@ async fn collect_scored_for_target(
     // Phase 1.5: extended aliases (synonyms, sub-phrases), with the gate
     // rebuilt so the episode check reads them as the series' names.
     if !candidates.iter().any(admitted) {
-        let extended = collect_extended_aliases(detail);
+        let extended = match target {
+            SearchTarget::Single => collect_extended_aliases_for_single(detail),
+            SearchTarget::Episode(_) => collect_extended_aliases(detail),
+        };
         if !extended.is_empty() {
             let ext_queries = append_custom_tokens(
                 build_queries_from_aliases(
@@ -1535,7 +1539,7 @@ async fn collect_scored_for_target(
             );
             let all_aliases = [aliases.clone(), extended].concat();
             let ext_precompute =
-                GatePrecompute::build_with_anchors(&all_aliases, &franchise_names(detail))
+                GatePrecompute::build_with_anchors(&all_aliases, &names_before_a_number(detail))
                     .with_series_format(&detail.format)
                     .with_franchise(franchise.clone())
                     .with_tracked(tracked.clone())
@@ -1867,6 +1871,22 @@ impl AutoQueryCtx<'_> {
                 return None;
             }
             note_claim(&mut identity, refusal);
+        }
+        // Matched by such a looser name, a number has to be the entry's place
+        // in a set. That it is one of the entry's own is not enough: Steel
+        // Ball Run is Part 7, and `Steel Ball Run - 07` the show's episode.
+        if self.require_verbatim
+            && alias_match.kind == MatchKind::Verbatim
+            && !self.own_aliases.contains(&alias_match.alias)
+            && let Some(number) =
+                self.gate
+                    .names_a_later_episode(&result.title, &alias_match.alias, self.target)
+        {
+            self.fuzzy_rejected.lock().unwrap().note_past_the_entry(
+                &result.title,
+                rss::WholeEntryRefusal::PastTheEntry(number).reason(),
+            );
+            return None;
         }
         // Posted since a remake of the same name began, and the title
         // doesn't say which of the two it is.
@@ -4218,6 +4238,265 @@ mod tests {
     }
 
     #[test]
+    fn a_number_is_a_later_episode_unless_it_is_the_films_place_in_a_set() {
+        const PART_7: &str = "JoJo's Bizarre Adventure: Part 7\u{2013}Steel Ball Run";
+        for (name, title, later) in [
+            (
+                "Steel Ball Run",
+                "[Group] Steel Ball Run - 05 [1080p]",
+                true,
+            ),
+            (
+                "Steel Ball Run",
+                "[Group] Steel Ball Run - 01 [1080p]",
+                false,
+            ),
+            (
+                "Steel Ball Run",
+                "[Group] Steel Ball Run - S07E03 [1080p]",
+                true,
+            ),
+            // The name's own number is not the episode's.
+            (
+                PART_7,
+                "[Group] JoJo's Bizarre Adventure Part 7 - Steel Ball Run - 07 [1080p]",
+                true,
+            ),
+            (
+                "Mujun Rasen",
+                "[Group] Kara no Kyoukai 5 - Mujun Rasen [BD 1080p]",
+                false,
+            ),
+            (
+                "Mujun Rasen",
+                "[Group] Kara no Kyoukai - 05 - Mujun Rasen [BD 1080p FLAC 5.1]",
+                false,
+            ),
+            (
+                "Kara no Kyoukai - 05",
+                "[Group] Kara no Kyoukai - 05 [BD 1080p]",
+                false,
+            ),
+            (
+                "Kara no Kyoukai",
+                "[Group] Kara no Kyoukai - 05 [BD 1080p]",
+                true,
+            ),
+            (
+                "Valentine's of Crystal Polymorphism",
+                "[Arid] Steins;Gate 0 - 24 - Valentine`s of Crystal Polymorphism - Bittersweet Intermedio",
+                false,
+            ),
+            // A season's episode, or a range, is the show's wherever it stands.
+            (
+                "Kusuriya no Hitorigoto",
+                "[LostYears] The Apothecary Diaries - S01E23 (WEB 1080p x264 E-AC-3 AAC) [Dual-Audio] | Kusuriya no Hitorigoto",
+                true,
+            ),
+            (
+                "One Piece",
+                "0051-0090 One Piece (Kaizoku Fansubs) BATCH",
+                true,
+            ),
+        ] {
+            let film = AnimeDetail {
+                format: "MOVIE".into(),
+                episodes: Some(1),
+                ..detail(1, name, "", "")
+            };
+            let gate = GatePrecompute::build(&[name.to_string()]).with_whole_entry(Some(
+                std::sync::Arc::new(rss::WholeEntry::for_tests(&film, None, &[])),
+            ));
+            assert_eq!(
+                gate.names_a_later_episode(title, name, &SearchTarget::Single)
+                    .is_some(),
+                later,
+                "{name:?} in {title}"
+            );
+        }
+    }
+
+    /// AniList titles and relations: the entry's romaji title, its other
+    /// titles, its relations, the pieces that name it and the ones that
+    /// don't.
+    #[test]
+    fn a_single_release_is_not_searched_by_a_piece_that_leaves_the_entry_out() {
+        type Relation = (&'static str, &'static str, &'static str);
+        type Case = (
+            &'static str,
+            &'static [&'static str],
+            &'static [Relation],
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let cases: &[Case] = &[
+            (
+                "Meitantei Conan: Conan vs. Kid - Shikkoku no Sniper",
+                &["Detective Conan: Conan vs. Kid - Jet Black Sniper"],
+                &[("PARENT", "Meitantei Conan", "Case Closed")],
+                &["Shikkoku no Sniper"],
+                &["Conan vs. Kid", "Detective Conan"],
+            ),
+            (
+                "Dragon Ball Z: The Real 4-D at Super Tenkaichi Budokai",
+                &[],
+                &[("PARENT", "Dragon Ball Super", "Dragon Ball Super")],
+                &["The Real 4-D at Super Tenkaichi Budokai"],
+                &["Dragon Ball Z"],
+            ),
+            (
+                "Kusuriya no Hitorigoto: Bouhi no Hihou",
+                &[
+                    "The Apothecary Diaries Movie",
+                    "The Apothecary Diaries: The Late Lady\u{2019}s Treasure",
+                ],
+                &[],
+                &["Bouhi no Hihou", "The Apothecary Diaries Movie"],
+                &["Kusuriya no Hitorigoto", "The Apothecary Diaries"],
+            ),
+            // A piece with no word of its own.
+            (
+                "Uchuu no Tabibito",
+                &["Space Travelers: The Animation"],
+                &[],
+                &["Space Travelers"],
+                &["The Animation"],
+            ),
+            // Chapter 4 has the piece too, and "Love is War" is every
+            // earlier season's.
+            (
+                "Princess Principal: Crown Handler - Chapter 5",
+                &[],
+                &[(
+                    "PREQUEL",
+                    "Princess Principal: Crown Handler - Chapter 4",
+                    "",
+                )],
+                &[],
+                &["Crown Handler"],
+            ),
+            (
+                "Kaguya-sama wa Kokurasetai: Kanketsu-hen",
+                &["Kaguya-sama: Love is War - Final Chapter"],
+                &[(
+                    "PREQUEL",
+                    "Kaguya-sama wa Kokurasetai: Otona e no Kaidan",
+                    "Kaguya-sama: Love Is War -Stairway to Adulthood-",
+                )],
+                &[],
+                &["Love is War"],
+            ),
+            // Only a later entry has the piece too, or an earlier one whose
+            // title goes on from it.
+            (
+                "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE",
+                &[],
+                &[
+                    (
+                        "PREQUEL",
+                        "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+                        "",
+                    ),
+                    (
+                        "SEQUEL",
+                        "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE",
+                        "",
+                    ),
+                ],
+                &["Steel Ball Run"],
+                &["JoJo no Kimyou na Bouken"],
+            ),
+            (
+                "ONE PIECE FILM: STRONG WORLD",
+                &[],
+                &[("PREQUEL", "ONE PIECE FILM: STRONG WORLD - EPISODE:0", "")],
+                &["STRONG WORLD"],
+                &[],
+            ),
+            // The film cut from a series has the series' subtitle, and the
+            // show's name still leaves it out.
+            (
+                "Uma Musume: Pretty Derby - ROAD TO THE TOP Movie",
+                &[
+                    "Uma Musume: Pretty Derby RTTT",
+                    "Umamusume: Pretty Derby - Road to the Top Theatrical Cut",
+                ],
+                &[(
+                    "ALTERNATIVE",
+                    "Uma Musume: Pretty Derby - ROAD TO THE TOP",
+                    "Umamusume: Pretty Derby - Road to the Top",
+                )],
+                &["Uma Musume: Pretty Derby RTTT"],
+                &["Uma Musume", "Pretty Derby"],
+            ),
+            (
+                "Soukyuu no Fafner: Dead Aggressor - THE BEYOND",
+                &[],
+                &[
+                    ("PREQUEL", "Soukyuu no Fafner: EXODUS 2", "Fafner Exodus 2"),
+                    (
+                        "SEQUEL",
+                        "Soukyuu no Fafner: Dead Aggressor - THE BEYOND Part 2",
+                        "Fafner THE BEYOND Part 2",
+                    ),
+                ],
+                &[],
+                &["Dead Aggressor"],
+            ),
+            // Every part of the set is titled "das Finale".
+            (
+                "Girls und Panzer: Saishuushou 1",
+                &["Girls und Panzer das Finale: Part 1"],
+                &[(
+                    "SEQUEL",
+                    "Girls und Panzer: Saishuushou 2",
+                    "Girls und Panzer das Finale: Part 2",
+                )],
+                &[],
+                &["Girls und Panzer das Finale"],
+            ),
+            // One word of its own, and another show is "B: The Beginning".
+            (
+                "TIGER & BUNNY: The Beginning",
+                &[],
+                &[("ALTERNATIVE", "TIGER & BUNNY", "Tiger & Bunny")],
+                &[],
+                &["The Beginning"],
+            ),
+            // The number tells the films of the set apart.
+            (
+                "PSYCHO-PASS Sinners of the System Case 1: Tsumi to Batsu",
+                &[],
+                &[(
+                    "SEQUEL",
+                    "PSYCHO-PASS Sinners of the System Case 2: First Guardian",
+                    "",
+                )],
+                &["PSYCHO-PASS Sinners of the System Case 1"],
+                &[],
+            ),
+        ];
+        for (romaji, synonyms, relations, kept, dropped) in cases {
+            let mut entry = detail(1, romaji, "", "");
+            entry.synonyms = synonyms.iter().map(|s| s.to_string()).collect();
+            entry.relations = relations
+                .iter()
+                .map(|(relation, romaji, english)| related_anime(relation, romaji, english))
+                .collect();
+            let single = collect_extended_aliases_for_single(&entry);
+            for piece in *kept {
+                assert!(single.iter().any(|a| a == piece), "{piece}: {single:?}");
+            }
+            for piece in *dropped {
+                assert!(!single.iter().any(|a| a == piece), "{piece}: {single:?}");
+            }
+            // It only ever leaves names out.
+            let all = collect_extended_aliases(&entry);
+            assert!(single.iter().all(|a| all.contains(a)), "{romaji}");
+        }
+    }
+
+    #[test]
     fn a_franchise_name_is_no_alias_of_a_later_entry() {
         // "JoJo no Kimyou na Bouken" (the head of a synonym) would match
         // the 2012 series' "01-03" pack verbatim for Steel Ball Run's
@@ -5404,17 +5683,17 @@ mod one_episode_entry_tests {
             }
         }
 
-        /// The extended pass of the same search: the synonyms and title
-        /// segments beside the titles, and the franchise's names for the
-        /// episode check.
+        /// The extended pass of the same search: the synonyms and the title
+        /// segments that name the entry, and every name for the episode
+        /// check.
         fn extended(entry: &AnimeDetail, target: &SearchTarget) -> Self {
             let mut search = Self::of(entry, target, &[]);
             search
                 .aliases
-                .extend(aliases::collect_extended_aliases(entry));
+                .extend(aliases::collect_extended_aliases_for_single(entry));
             let franchise = search.gate.franchise().unwrap().clone();
             search.gate =
-                GatePrecompute::build_with_anchors(&search.aliases, &franchise_names(entry))
+                GatePrecompute::build_with_anchors(&search.aliases, &names_before_a_number(entry))
                     .with_series_format(&entry.format)
                     .with_whole_entry(Some(Arc::new(rss::WholeEntry::for_tests(
                         entry,
