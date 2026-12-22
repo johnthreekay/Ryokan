@@ -94,12 +94,10 @@ missed [11597] [11597: rival 17074 (names_more)] relatives [5081: rival 17074 (s
     [smol] Monogatari (Season 2) v2 (BD 1080p HEVC Opus) | Nisemonogatari | Monogatari Series | Impostory | Falstory
 missed [116674, 159322, 169755, 185874] [116674: rival by year] relatives [269: rival 169755 (names_fully)] x1
     [EMBER] Bleach: Sennen Kessen-hen (2024) (Season 3) [1080p] [HEVC WEBRip DDP] (Bleach: Sennen Kessen Hen - Soukoku-tan | Bleach: Thousand-Year Blood War - The Conflict) (Batch)
-missed [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: rival 108759 (names_more), 108759: target] x1
-    [Unofficial HorribleSubs Batch] Sword Art Online - Alicization - War of Underworld [with chapters] [Complete][1080p]
+missed [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: rival 108759 (names_more), 108759: target] x3
+    [HorribleSubs] Sword Art Online - Alicization - War of Underworld (00-12) [1080p] (Unofficial Batch)
 missed [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: target] x1
     [DmonHiro] Sword Art Online - Alicization (BD, 720p)
-missed [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 108759 (structure)] relatives [100182: rival 108759 (structure), 108759: spans] x2
-    [HorribleSubs] Sword Art Online - Alicization - War of Underworld (00-12) [1080p] (Unofficial Batch)
 missed [118103] [118103: rival 142914 (structure)] relatives [] x12
     [Anime Chap] Kyuuketsuki Sugu Shinu S02E01 [WEB 1080p] {OP & ED Lyrics} The Vampire Dies in No Time - Episode 1
 missed [120120, 142853, 163329] [120120: rival 178083 (structure)] relatives [178083: target] x4
@@ -990,8 +988,8 @@ wrong [11531, 12411] [] relatives [10798: target] x1
     [Yousei-raws] UN-GO [BDrip 1920x1080 x264 FLAC]
 wrong [116674, 159322, 169755, 185874] [] relatives [269: target] x2
     [BlackRabbit] Bleach (2004) - S04 [DVD-576p][Opus 2.0][Dual Audio][AV1]
-wrong [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: rival 108759 (names_more), 108759: target] x1
-    [Unofficial HorribleSubs Batch] Sword Art Online - Alicization - War of Underworld [with chapters] [Complete][1080p]
+wrong [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: rival 108759 (names_more), 108759: target] x3
+    [HorribleSubs] Sword Art Online - Alicization - War of Underworld (00-12) [1080p] (Unofficial Batch)
 wrong [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: target] x1
     [DmonHiro] Sword Art Online - Alicization (BD, 720p)
 wrong [11977, 11979, 11981, 133007] [] relatives [9756: target] x1
@@ -1056,8 +1054,8 @@ wrong [139093] [] relatives [125038: target] x1
     [neoHEVC] Shadow House [Season 2] [BD 1080p x265 HEVC AAC] [Dual Audio]
 wrong [140960, 142838] [140960: rival 177937 (structure)] relatives [177937: target] x5
     [Trix] SPY×FAMILY - S03E10 (1080p AV1 AAC) [Multi Subs] | Spy x Family Season 3 (VOSTFR) (Weekly)
-wrong [1412] [1412: target] relatives [134623: target] x21
-    [Yameii] Lupin Sansei - Part 6 - 04 | Lupin the 3rd - Part 6 [English Dub] [WEB-DL 1080p] [DF6C4C24]
+wrong [1412] [1412: target] relatives [134623: target] x22
+    [Yameii] Lupin Sansei - Part 6 - 00-03 | Lupin the 3rd - Part 6 [English Dub] [WEB-DL 1080p]
 wrong [1413, 1414, 1415, 1416, 1417, 1418, 1419, 1420, 1421, 1422, 1423, 1424, 1427, 1429, 1430, 1432, 1433, 1434, 1435, 1436, 1437, 1438, 1439, 3019, 4320, 4851, 5019, 5225, 8097, 11777, 13247, 13249, 15783, 20141, 20914, 20978, 21821, 21822, 97619, 101497, 104257, 105655, 107313, 110413, 112658, 134623, 154924, 191884] [1430: rival 1412 (names_fully), 107313: rival 1412 (names_fully)] relatives [1412: target, 13203: rival 1412 (names_fully)] x1
     [Lain32] Lupin III (Lupin the 3rd): The Castle Of Cagliostro (Streamline Dub RAW LD 480i)
 wrong [141950] [141950: rival 141953 (structure)] relatives [141953: target] x4
@@ -1288,7 +1286,7 @@ wrong [20884, 21120, 21244, 21348, 98884, 98885, 107263, 107351, 111790, 153658,
     [Poopoo] Haikyu S00E05 (WEB 1080p HEVC AC3) | HAIKYU!!: Special Feature! The Spring Tournament of Their Youth | Haikyuu!! Tokushuu! Haru-kou Volley ni Kaketa Seishun
 wrong [20906, 21822] [] relatives [1412: rival 134623 (names_fully), 134623: target] x35
     Lupin III - Part 6 - 00 - ENG 1080p WEB x264 -NanDesuKa (HIDIVE).mkv
-wrong [20906, 21822] [] relatives [1412: rival 134623 (structure), 134623: target] x1
+wrong [20906, 21822] [] relatives [1412: rival 134623 (structure), 134623: target] x4
     [JIGGYSUBS] Lupin III - Part 6 - ep24 (END) PG-13 subs the way they were meant to be
 wrong [20906, 21822] [] relatives [1412: rival 1425 (structure), 1425: target] x12
     Lupin III - Part II - 145 - 1080p WEB x264 -NanDesuKa (HIDIVE).mkv

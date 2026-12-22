@@ -912,10 +912,20 @@ fn an_alias_may_hold_its_franchise_words_beyond_the_title() {
 /// `series_metas` builds them from their cached details: `(library id,
 /// AniList id)` pairs.
 fn fixture_metas(graph: &FranchiseGraph, rows: &[(i64, i64)]) -> Vec<SeriesMeta> {
+    titled_metas(graph, rows, |node| &node.title_romaji)
+}
+
+/// [`fixture_metas`] with the series' own title picked by `title`.
+fn titled_metas(
+    graph: &FranchiseGraph,
+    rows: &[(i64, i64)],
+    title: fn(&GraphNode) -> &str,
+) -> Vec<SeriesMeta> {
     rows.iter()
         .map(|&(id, anilist_id)| {
             let node = graph_node(graph, anilist_id);
-            let mut row = series(id, &node.title_romaji, node.episodes.unwrap_or(0), 0);
+            let mut row = series(id, title(node), node.episodes.unwrap_or(0), 0);
+            row.title_romaji = node.title_romaji.clone();
             row.anilist_id = anilist_id;
             row.mal_id = node.mal_id;
             row.title_english = node.title_english.clone();
@@ -2795,6 +2805,104 @@ fn an_announced_cour_takes_no_weekly_from_the_season_before_it() {
     for rows in [[(1, 195516), (2, 200927)], [(1, 200927), (2, 195516)]] {
         assert_eq!(taken(&graph, rows, Some(0)), first_cour, "{rows:?}");
         assert_eq!(taken(&graph, rows, None), [None, None, None], "{rows:?}");
+    }
+}
+
+/// A pack that brings an episode 0 is the season's, as the same pack without
+/// it is. AniList has no count for an announced part, so the 0 is outside the
+/// season's episodes and not the part's.
+/// https://nyaa.si/view/2084806
+#[test]
+fn a_pack_with_an_episode_zero_is_the_seasons_not_the_next_parts() {
+    const SEASON: i64 = 153800;
+    const PART_TWO: i64 = 204747;
+    let graph = franchise_graph("one-punch-man");
+    let taken = |title: &str, rows: &[(i64, i64)], out: Option<i64>| {
+        let mut metas = titled_metas(&graph, rows, |node| &node.title_english);
+        for meta in metas.iter_mut().filter(|m| m.series.anilist_id == PART_TWO) {
+            meta.out_before_start = out;
+        }
+        identified_series_match(&item(title), &metas)
+            .found()
+            .map(|m| (m.series.anilist_id, resolved(&m)))
+    };
+    let season_first = [(1, SEASON), (2, PART_TWO)];
+    let part_first = [(1, PART_TWO), (2, SEASON)];
+    let mut wrong = Vec::new();
+    for (title, first) in [
+        ("[SubsPlease] One-Punch Man S3 (00-12) (1080p) [Batch]", 0),
+        ("[Group] One-Punch Man S3 (01-12) (1080p) [Batch]", 1),
+    ] {
+        let season = Some((SEASON, (first..=12).collect::<Vec<i32>>()));
+        for (rows, out, expected) in [
+            (season_first, Some(0), &season),
+            (part_first, Some(0), &season),
+            // Once the part is out and still has no count, a pack of its
+            // first twelve would read the same: never the part's alone.
+            (season_first, None, &season),
+            (part_first, None, &None),
+        ] {
+            let got = taken(title, &rows, out);
+            if got != *expected {
+                wrong.push(format!("{title} {rows:?} {out:?}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `(Season 01 Part 2)` is the second cour's, which TVDB files in the first
+/// season. https://nyaa.si/view/2104757
+#[test]
+fn a_cour_noted_behind_its_season_is_not_the_first_cours() {
+    const FIRST: i64 = 180516;
+    const SECOND: i64 = 195240;
+    let mut graph = small_graph(
+        &[
+            (
+                FIRST,
+                "Uma Musume: Cinderella Gray",
+                "Umamusume: Cinderella Gray",
+                "TV",
+                13,
+                2025,
+            ),
+            (
+                SECOND,
+                "Uma Musume: Cinderella Gray Part 2",
+                "Umamusume: Cinderella Gray 2nd Cour",
+                "TV",
+                10,
+                2025,
+            ),
+        ],
+        &[(FIRST, SECOND, "SEQUEL"), (SECOND, FIRST, "PREQUEL")],
+    );
+    graph.tvdb = [(FIRST, 0), (SECOND, 13)]
+        .map(|(id, before)| crate::services::identify::TvdbRow {
+            id,
+            tvdb_id: 453673,
+            season: 1,
+            episode_offset: Some(before),
+        })
+        .to_vec();
+    let title = "[torta] Umamusume Cinderella Gray (Season 01 Part 2) [1080p][HEVC x265 10bit]";
+    for (rows, expected) in [
+        (&[(1, FIRST), (2, SECOND)][..], Some(SECOND)),
+        (&[(1, SECOND), (2, FIRST)], Some(SECOND)),
+        (&[(1, SECOND)], Some(SECOND)),
+        (&[(1, FIRST)], None),
+    ] {
+        let mut metas = fixture_metas(&graph, rows);
+        for meta in metas.iter_mut().filter(|m| m.series.anilist_id == SECOND) {
+            meta.series.cumulative_prior_episodes = 13;
+            meta.series.cumulative_offset_source = "rule".to_string();
+            meta.series.cumulative_offset_season = Some(1);
+        }
+        let taken = identified_series_match(&item(title), &metas)
+            .found()
+            .map(|m| m.series.anilist_id);
+        assert_eq!(taken, expected, "{rows:?}");
     }
 }
 

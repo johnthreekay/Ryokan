@@ -8516,19 +8516,22 @@ async fn the_batch_button_does_not_ask_what_a_films_pack_holds() {
 }
 
 /// Groups count a first part's twelve as `00-12` or `01-13` with a prologue
-/// or a recap. No entry has thirteen, so the button took one unread.
+/// or a recap. The episode 0 is left out, so the name alone gives the first
+/// to the first part. No entry has thirteen: only its files tell the second.
 #[tokio::test]
 async fn the_batch_button_reads_a_first_parts_range_that_is_one_off() {
     let _gate = ENV_LOCK.lock().await;
     let show = "Tensei Shitara Slime Datta Ken";
-    for (title, numbers) in [
+    for (title, numbers, read) in [
         (
             "[Group] Tensei Shitara Slime Datta Ken S2 (00-12) [BD 1080p]",
             0..=12,
+            vec![],
         ),
         (
             "[Group] Tensei Shitara Slime Datta Ken S2 (01-13) [BD 1080p]",
             1..=13,
+            vec![0],
         ),
     ] {
         let packs = [Pack {
@@ -8538,7 +8541,7 @@ async fn the_batch_button_reads_a_first_parts_range_that_is_one_off() {
         }];
         let pressed = press_search_batch(&SLIME, 2, &packs).await;
         assert_eq!(pressed.grabbed, Vec::<usize>::new(), "{title}");
-        assert_eq!(pressed.read, [0], "{title}");
+        assert_eq!(pressed.read, read, "{title}");
     }
     // It names the second part.
     let packs = [Pack {
@@ -8571,12 +8574,13 @@ async fn a_search_over_files_leaves_a_first_parts_pack_for_the_second_part() {
     };
     let packs = [
         first_part("[Group] Tensei Shitara Slime Datta Ken S2 Part 1 (01-12) [BD 1080p]"),
-        // Only its files tell this one apart.
         first_part("[Group] Tensei Shitara Slime Datta Ken S2 (00-12) [BD 1080p]"),
+        // Only its files tell this one apart.
+        first_part("[Group] Tensei Shitara Slime Datta Ken S2 (01-13) [BD 1080p]"),
         second_part,
     ];
     for search in [OverFiles::Sweep, OverFiles::Series] {
-        for (packs, grabbed) in [(&packs[..2], vec![]), (&packs[..], vec![2])] {
+        for (packs, grabbed) in [(&packs[..3], vec![]), (&packs[..], vec![3])] {
             let state = build_state().await;
             let series_id = part_in_library(&state, &SLIME, 2).await;
             install_recording_default_torrent_client(&state).await;
@@ -8585,7 +8589,7 @@ async fn a_search_over_files_leaves_a_first_parts_pack_for_the_second_part() {
             let logs = dump_logs(&state.db).await;
             let pressed = pressed(&state, nyaa, packs, None).await;
             assert_eq!(pressed.grabbed, grabbed, "{search:?}\n{logs}");
-            assert!(pressed.read.contains(&1), "{search:?}\n{logs}");
+            assert!(pressed.read.contains(&2), "{search:?}\n{logs}");
         }
     }
 }

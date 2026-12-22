@@ -59,7 +59,8 @@ pub(super) struct Claims {
     pub final_season: bool,
     /// `part` comes from a note, not from the name (`(Season 1 Part 2)`).
     pub part_noted: bool,
-    /// First and last episode the title names.
+    /// First and last episode the title names, an episode 0 before others
+    /// left out.
     pub episodes: Option<(i32, i32)>,
     /// The number is marked as the last one (`13 END`).
     pub finale: bool,
@@ -109,6 +110,9 @@ impl Claims {
             parsed.episodes.as_ref().map(|c| {
                 let first = c.list.iter().copied().min().unwrap_or(c.first);
                 let last = c.list.iter().copied().max().unwrap_or(c.last).max(first);
+                // An episode 0 a pack brings along is outside every entry's
+                // count: `S3 (00-12)` is the season `S3 (01-12)` is.
+                let first = if last > 0 { first.max(1) } else { first };
                 (first, last)
             })
         };

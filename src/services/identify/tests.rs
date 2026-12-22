@@ -829,7 +829,7 @@ fn a_pack_spans_only_the_entries_it_runs_through() {
     // An episode 0 beside the season, whose own number it is.
     let with_zero = "[Group] Example Show S2 (00-12) [1080p]";
     assert_rival(verdict(&g, 1, with_zero), 2, Tier::Structure);
-    assert_eq!(verdict(&g, 2, with_zero), Verdict::Spans);
+    assert_eq!(verdict(&g, 2, with_zero), Verdict::Target);
 }
 
 #[test]

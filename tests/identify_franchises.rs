@@ -264,6 +264,27 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[GJM-Kaleido] Spy x Family - 05 (WEB 1080p) [EFCDA5AA].mkv",
         Rival(Structure, 140960),
     ),
+    // An episode 0 a pack brings along is outside every entry's count. The
+    // rest is the season's, and an announced part's only as much as the same
+    // pack from 1 is. (The first two: Nyaa.)
+    (
+        "one-punch-man",
+        153800,
+        "[SubsPlease] One-Punch Man S3 (00-12) (1080p) [Batch]",
+        Target,
+    ),
+    (
+        "one-punch-man",
+        204747,
+        "[SubsPlease] One-Punch Man S3 (00-12) (1080p) [Batch]",
+        Ambiguous(153800),
+    ),
+    (
+        "fate-zero",
+        19603,
+        "[UTW]_Fate_stay_night_Unlimited_Blade_Works_-_00-12_[BD][h264-1080p][FLAC]",
+        Target,
+    ),
     // A note names the pack's cour behind its season: the second cour's
     // pack is not the first's, whose name says no part. (Nyaa.)
     (
@@ -1427,6 +1448,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("aoashi", &[134732]),
     ("digimon-adventure", &[552]),
     ("naruto", &[20]),
+    ("one-punch-man", &[21087]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request

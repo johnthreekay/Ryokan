@@ -8,7 +8,8 @@
 //! entries a layout goes through.
 //!
 //! - The numberings are the seasons along `SEQUEL` edges, a TVDB season or
-//!   curated rule the entries share, and one entry's own beside an episode 0.
+//!   curated rule the entries share, and the own one of an entry with no
+//!   count yet, when the title names it in full.
 //! - A target in a layout is vetoed too when every entry of another says
 //!   more of the title (the 2012 JoJo series, whose 26 the range overlaps).
 //! - A layout through two entries or more counts as far as it goes:
@@ -127,8 +128,9 @@ pub(super) fn of<'a>(
 
 /// Every way to lay the range out over entries that follow each other in
 /// one numbering, by the entries' places in the franchise: counted on
-/// through the seasons, in a numbering entries share (`shared.rs`), or one
-/// entry's own beside an episode 0.
+/// through the seasons, in a numbering entries share (`shared.rs`), or the
+/// own one of an entry with no count, named in full. A range within an
+/// entry's count never gets here.
 fn runs(
     franchise: &Franchise,
     view: &TitleView,
@@ -136,8 +138,6 @@ fn runs(
     (first, last): (i32, i32),
 ) -> Vec<Vec<usize>> {
     let entries = franchise.entries();
-    // An episode 0 comes before any entry's first.
-    let first = first.max(1);
     let mut out = Vec::new();
 
     for (i, start) in entries.iter().enumerate() {
@@ -184,10 +184,7 @@ fn runs(
         }
     }
 
-    let own = |i: &usize| match entries[*i].episodes {
-        Some(n) => last <= n,
-        None => all[*i].unsaid_marked == Some(0),
-    };
+    let own = |i: &usize| entries[*i].episodes.is_none() && all[*i].unsaid_marked == Some(0);
     out.extend((0..entries.len()).filter(own).map(|i| vec![i]));
     out
 }

@@ -1058,8 +1058,8 @@ impl SeriesMeta {
 
     /// Whether the title's range starts among the episodes before the row
     /// and ends before the row's last. The groups count a first part's 12 as
-    /// `00-12` or `01-13` with a prologue or a recap, a range no entry has
-    /// the count for.
+    /// `01-13` with a prologue or a recap, a range no entry has the count
+    /// for. (`identify` leaves the episode 0 of a `00-12` out.)
     fn stops_short_of_the_part(&self, parsed: &ParsedRelease) -> bool {
         let named = parsed.title.for_series(&self.anchors).episodes;
         let end = self
@@ -4620,11 +4620,13 @@ fn match_against(
     // shares the alias and holds that episode wins the tie. Before the
     // oldest row, one with something out: an announced cour that was
     // added first would hold back every weekly of the cour on the air.
+    // An episode 0 is no number past the count. Else `S3 (00-12)` is the
+    // announced cour's, which has no count to be past.
     let placed = !resolved_eps.is_empty()
         && meta
             .series
             .episodes
-            .is_none_or(|total| resolved_eps.iter().all(|n| (1..=total).contains(n)));
+            .is_none_or(|total| resolved_eps.iter().all(|n| (0..=total).contains(n)));
     let tie = (
         exact_alias,
         in_pack.map_or_else(

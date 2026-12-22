@@ -457,10 +457,10 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 /// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
-    const RECOGNIZED_MIN: usize = 16_093;
+    const RECOGNIZED_MIN: usize = 16_100;
     const MISSED_MAX: usize = 1_260;
     const BLOCKED_MIN: usize = 6_626;
-    const WRONG_TARGET_MAX: usize = 1_164;
+    const WRONG_TARGET_MAX: usize = 1_170;
     const WRONG_TIE_MAX: usize = 270;
 
     let judged = judge_corpus();
@@ -1498,6 +1498,7 @@ fn a_pack_is_refused_for_an_entry_it_has_no_episode_of() {
         (
             "[UTW]_Fate_stay_night_Unlimited_Blade_Works_-_00-12_[BD][h264-1080p][FLAC]",
             19603,
+            // Alone: the episode 0 is in no entry's count.
             &[19603][..],
             // The 2006 series and the film of the same name.
             &[356, 6922][..],
@@ -1518,7 +1519,12 @@ fn a_pack_is_refused_for_an_entry_it_has_no_episode_of() {
         for &id in inside {
             let franchise = index.franchise(id).expect("an entry of the graph");
             let verdict = identify::identify(&franchise, title);
-            assert_eq!(verdict, Verdict::Spans, "{id}: {title}");
+            let holds = if inside.len() == 1 {
+                Verdict::Target
+            } else {
+                Verdict::Spans
+            };
+            assert_eq!(verdict, holds, "{id}: {title}");
         }
         for &id in outside {
             let franchise = index.franchise(id).expect("an entry of the graph");

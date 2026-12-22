@@ -3481,7 +3481,7 @@ async fn a_pack_of_more_than_the_season_or_of_another_part_is_not_taken() {
     }
 }
 
-/// The first part and an episode more, a count no entry has.
+/// The first part and its episode 0, which no entry's count has.
 #[tokio::test]
 async fn a_first_part_counted_from_zero_is_not_the_second_parts_pack() {
     let title = "[Group] Tensei Shitara Slime Datta Ken S2 (00-12) [BD 1080p]";
