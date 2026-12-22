@@ -93,7 +93,8 @@ pub(crate) fn provider_category_for_detail(
 /// `true` when `detail` may be written to the row (core metadata,
 /// relations, episode cache). Looser than `is_authoritative_detail`: a
 /// MAL detail (`id = -mal_id`) is an exact lookup by id, so the refresh
-/// writes it through during an AniList outage. Kitsu's title-fuzz result
+/// writes it through during an AniList outage, unless AniList split the MAL
+/// entry (`split_part_own_copy`). Kitsu's title-fuzz result
 /// carries a positive Kitsu id that won't equal `tracked.anilist_id`, so
 /// it is still refused (the sequel-mismatch defense).
 fn is_trustworthy_write(tracked: &series::Series, detail: &anilist::AnimeDetail) -> bool {
@@ -101,6 +102,47 @@ fn is_trustworthy_write(tracked: &series::Series, detail: &anilist::AnimeDetail)
         return true;
     }
     detail.id < 0
+}
+
+/// AniList's last answer for `tracked`, when AniList split its MAL entry in
+/// several. A refresh MAL or Kitsu answered keeps this: they know only the
+/// whole MAL entry, whose title, count and status are no part's own, and
+/// written onto each part they make the parts the same series to RSS.
+///
+/// `None` when the entry is not known to be split, or no copy of AniList's
+/// is cached (there is nothing to keep).
+async fn split_part_own_copy(
+    db: &SqlitePool,
+    tracked: &series::Series,
+) -> Option<anilist::AnimeDetail> {
+    let mal_id = tracked.mal_id.filter(|m| *m > 0)?;
+    if tracked.anilist_id <= 0 {
+        return None;
+    }
+    // The relations name the other part unless an earlier fallback replaced
+    // them. The library's own rows and the stored MAL titles still tell then.
+    let split = mal_entry_titles::is_split_member(db, tracked.anilist_id, Some(mal_id)).await
+        || mal_entry_titles::age_secs(db, mal_id).await.is_some()
+        || series::other_anilist_entry_on_mal_id(db, tracked.anilist_id, mal_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    if !split {
+        return None;
+    }
+    let own = |row: Option<metadata_cache::CachedSeriesMetadata>| {
+        row.map(|row| row.detail)
+            .filter(|detail| detail.id == tracked.anilist_id)
+    };
+    let of_series = metadata_cache::get_by_series_id(db, tracked.id).await;
+    if let Some(copy) = own(of_series.ok().flatten()) {
+        return Some(copy);
+    }
+    // A row just added has none yet; a sibling's relation walk may have
+    // cached the entry.
+    let of_entry = metadata_cache::get_by_provider_id(db, tracked.anilist_id).await;
+    own(of_entry.ok().flatten())
 }
 
 fn title_candidates_for_series(tracked: &series::Series) -> Vec<String> {
@@ -1327,8 +1369,14 @@ async fn refresh_series_metadata_inner(
     // Never a Kitsu answer for an AniList series, the one its MAL id finds
     // included. Kitsu's details name no relations, and written here they
     // would delete the links to the other seasons, which are what lets a
-    // search turn another season's release away.
-    if trustworthy_write {
+    // search turn another season's release away. Nor MAL's whole entry onto
+    // a part AniList split off it.
+    let split_part = if authoritative_detail {
+        None
+    } else {
+        split_part_own_copy(db, tracked).await
+    };
+    if split_part.is_none() && trustworthy_write {
         let primary_title = if !detail.title_english.trim().is_empty() {
             &detail.title_english
         } else {
@@ -1565,24 +1613,44 @@ async fn refresh_series_metadata_inner(
         logger::info(
             db,
             LogCategory::AniList,
-            &format!("Preserving cached AniList relations for {}", tracked.title),
+            &if split_part.is_some() {
+                format!(
+                    "Keeping AniList's data for {}: AniList splits its MyAnimeList entry",
+                    tracked.title
+                )
+            } else {
+                format!("Preserving cached AniList relations for {}", tracked.title)
+            },
             &format!(
                 "degraded provider detail id={} anilist_id={}",
                 detail.id, tracked.anilist_id
             ),
         )
         .await;
+        // The MAL entry's titles are what its releases go by.
+        if split_part.is_some() {
+            store_split_mal_entry_titles(
+                db,
+                stored_anilist_id,
+                detail.id_mal.or(tracked.mal_id),
+                &detail,
+                false,
+            )
+            .await;
+        }
         // Rebuild the episode list only from the series' own entry under
         // another provider. A title match's list is some other entry's,
-        // and Missing / Future Episodes are decided from its dates.
+        // and Missing / Future Episodes are decided from its dates. A split
+        // part's list has the part's own length.
         if answers_for_mal_id(tracked, &detail) {
+            let counted = split_part.as_ref().unwrap_or(&detail);
             let (mut merged, answered) =
-                build_episode_cache(db, stored_anilist_id, &detail, force_kitsu_fallback).await;
+                build_episode_cache(db, stored_anilist_id, counted, force_kitsu_fallback).await;
             if !answered.all() {
                 let stored = local_metadata::get_episode_map_for_series(db, tracked.id)
                     .await
                     .map_err(|e| e.to_string())?;
-                keep_stored_episodes(&mut merged, answered, stored, &detail);
+                keep_stored_episodes(&mut merged, answered, stored, counted);
             }
             // Kitsu keeps as one entry what AniList splits, and the series
             // page shows every episode listed here: end the list at the
@@ -1590,7 +1658,7 @@ async fn refresh_series_metadata_inner(
             if let Some(count) = tracked.episodes.filter(|n| *n > 0) {
                 merged.retain(|ep| ep.episode_number <= count);
             }
-            if !(merged.is_empty() && count_unknown(&detail)) {
+            if !(merged.is_empty() && count_unknown(counted)) {
                 local_metadata::replace_episode_metadata(db, tracked.id, &merged)
                     .await
                     .map_err(|e| e.to_string())?;
