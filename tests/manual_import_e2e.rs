@@ -780,6 +780,25 @@ const MEDIA: &[Media] = &[
         2016,
         None,
     ),
+    (
+        113415,
+        "Jujutsu Kaisen",
+        "JUJUTSU KAISEN",
+        "TV",
+        24,
+        2020,
+        None,
+    ),
+    (
+        131573,
+        "Jujutsu Kaisen 0",
+        "JUJUTSU KAISEN 0",
+        "MOVIE",
+        1,
+        2021,
+        None,
+    ),
+    (1535, "Death Note", "Death Note", "TV", 37, 2006, None),
     // Not out yet, so AniList has no count: 0 reads as unknown.
     (
         206874,
@@ -1067,6 +1086,8 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Tensei Shitara Ken Deshita season 2", &[159042]),
     ("Durarara!!", &[6746, 20652]),
     ("SPY x FAMILY", &[140960, 142838]),
+    ("Jujutsu Kaisen", &[113415, 131573]),
+    ("Death Note", &[1535]),
     ("Made in Abyss Movie 3 - Dawn of the Deep Soul", &[100643]),
     ("Saint Seiya", &[1254]),
     ("Saint Seiya The Hades Chapter - Inferno", &[1253]),
@@ -1512,6 +1533,34 @@ async fn a_number_just_past_the_season_is_not_the_sequels() {
             (6746, Some(25), true),
             (6746, Some(25), false),
             (100643, Some(3), false),
+        ]
+    );
+    stop_franchises().await;
+}
+
+/// A film whose name ends in a number, beside the series of the name before
+/// it, and a hand-kept season whose files have only their episodes' titles.
+#[tokio::test]
+async fn a_name_and_its_number_go_to_the_entry_they_are() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let got = proposed(&[
+        "Movies/Jujutsu Kaisen 0 (2021)/Jujutsu Kaisen 0 (2021) [v3] [BD 1080p HEVC Dual-Audio] [Vodes].mkv",
+        "Jujutsu Kaisen - 01 [1080p].mkv",
+        "Death Note/Season 01/01 - Rebirth.mkv",
+        "Death Note/Season 01/02 - Confrontation.mkv",
+        "Death Note/Season 01/03 - Dealings.mkv",
+    ])
+    .await;
+    assert_eq!(
+        got,
+        [
+            (131573, None, false),
+            (113415, Some(1), false),
+            (1535, Some(1), false),
+            (1535, Some(2), false),
+            (1535, Some(3), false),
         ]
     );
     stop_franchises().await;

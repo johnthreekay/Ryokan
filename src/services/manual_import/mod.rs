@@ -856,18 +856,25 @@ pub async fn match_groups(
         titles[i].push(g);
     }
     let mut results = stream::iter(titles.into_iter().enumerate())
-        .map(|(i, mut of_title)| async move {
+        .map(|(i, of_title)| async move {
             let size = of_title.len();
-            for g in &mut of_title {
+            let mut searched = Vec::with_capacity(size);
+            let mut left = of_title.into_iter();
+            while let Some(mut g) = left.next() {
                 if canceled() {
-                    return (i, size, of_title);
+                    searched.push(g);
+                    searched.extend(left);
+                    return (i, size, searched);
                 }
-                search_and_rank(g, true).await;
-                reread_with_pick(g).await;
+                search_and_rank(&mut g, true).await;
+                for mut g in split_off_numbered_names(g) {
+                    reread_with_pick(&mut g).await;
+                    searched.push(g);
+                }
             }
             // The resolvers may split a group into several.
             let mut resolved = Vec::new();
-            for g in mapping::apply_season_mapping(db, join_spellings(of_title)).await {
+            for g in mapping::apply_season_mapping(db, join_spellings(searched)).await {
                 resolved.extend(mapping::apply_absolute_numbering(g).await);
             }
             // After the resolvers, which vouch for what they map: a
@@ -894,6 +901,98 @@ pub async fn match_groups(
     }
     finished.sort_by_key(|(i, _)| *i);
     *groups = finished.into_iter().flat_map(|(_, gs)| gs).collect();
+}
+
+/// Give each file whose bare number ends another candidate's name a group of
+/// its own, matched to that candidate. `Jujutsu Kaisen 0 (2021).mkv` is the
+/// film of that name, but its title is read as "Jujutsu Kaisen" with a 0
+/// that could be an episode, and the search puts the TV series first.
+///
+/// Only a film or another one-episode entry takes files this way, and only
+/// one called exactly that. A number beside others in the same folder is
+/// counting episodes (`Show 1.mkv`, `Show 2.mkv`), and so is any under a
+/// season. A lone 0 that is no candidate's is flagged and unticked: a series
+/// has an episode 0 far less often than a name ends in one.
+fn split_off_numbered_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
+    let Some(pick) = g.pick else {
+        return vec![g];
+    };
+    let folder = |f: &CandidateFile| {
+        let path = f.rel_path.rsplit_once('/');
+        path.map_or(String::new(), |(folder, _)| folder.to_string())
+    };
+    let bare: Vec<(String, Option<i32>)> = g
+        .files
+        .iter()
+        .map(|f| {
+            let title = release_title::parse(&f.file_name);
+            let number = title
+                .ambiguous_number
+                .filter(|_| title.episodes.is_none() && f.season.is_none() && !f.special);
+            (folder(f), number)
+        })
+        .collect();
+    let alone = |at: usize| {
+        bare.iter()
+            .all(|(folder, n)| *folder != bare[at].0 || n.is_none() || *n == bare[at].1)
+    };
+
+    let mut named: Vec<(usize, i32, Vec<CandidateFile>)> = Vec::new();
+    let mut rest: Vec<CandidateFile> = Vec::new();
+    let entry = g.candidates[pick].clone();
+    let mut a_lone_zero = false;
+    for (at, mut f) in std::mem::take(&mut g.files).into_iter().enumerate() {
+        let Some(number) = bare[at].1.filter(|_| alone(at)) else {
+            rest.push(f);
+            continue;
+        };
+        let name = format!("{} {number}", g.parsed_title);
+        let called = g.candidates.iter().position(|c| {
+            (c.format == "MOVIE" || c.episodes == Some(1))
+                && matching::is_called(&name, matching::title_slots(c))
+        });
+        match called {
+            Some(called) if called != pick => {
+                match named.iter_mut().find(|(c, _, _)| *c == called) {
+                    Some((_, _, files)) => files.push(f),
+                    None => named.push((called, number, vec![f])),
+                }
+            }
+            _ => {
+                let reads_zero = number == 0
+                    && media::parse_file_path_for(&f.rel_path, &entry_anchors(&entry))
+                        .is_some_and(|span| span.first == 0);
+                if reads_zero {
+                    a_lone_zero = true;
+                    f.untick_for(&entry);
+                }
+                rest.push(f);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (called, number, files) in named {
+        let title = format!("{} {number}", g.parsed_title);
+        out.push(SeriesGroup {
+            key: matching::group_key(&title, None),
+            query: title.clone(),
+            parsed_title: title,
+            season: None,
+            tmdb_season: None,
+            year: files.iter().find_map(|f| f.year),
+            files,
+            pick: Some(called),
+            low_confidence: false,
+            ..g.clone()
+        });
+    }
+    if !rest.is_empty() {
+        g.files = rest;
+        g.low_confidence |= a_lone_zero;
+        out.insert(0, g);
+    }
+    out
 }
 
 /// Whether a group's files name something its pick's names do not hold: a
@@ -1656,6 +1755,121 @@ mod tests {
         let sure = sure_episodes(&groups);
         groups.iter_mut().for_each(|g| untick_unsure(g, &sure));
         assert_eq!(ticks(&groups), [(vec![true, true], false)]);
+    }
+
+    /// Files as the scan reads them, matched to the first of `candidates`.
+    fn scanned_group(paths: &[&str], candidates: Vec<AnimeEntry>) -> SeriesGroup {
+        let files = paths
+            .iter()
+            .map(|rel| {
+                let parsed = parse::parse_file(Path::new(rel));
+                let mut f = cf(
+                    rel,
+                    parsed.title.as_deref(),
+                    parsed.season,
+                    parsed.episode,
+                    parsed.year,
+                );
+                f.special = parsed.special;
+                f
+            })
+            .collect();
+        let (mut groups, _) = group_files(files);
+        assert_eq!(groups.len(), 1, "{paths:?}");
+        let mut g = groups.remove(0);
+        g.candidates = candidates;
+        g.pick = Some(0);
+        g
+    }
+
+    /// Real releases of the film, whose name ends in the number its series'
+    /// episodes would have there.
+    #[tokio::test]
+    async fn a_film_named_with_a_number_is_not_its_series_episode_0() {
+        let films = [
+            "Jujutsu Kaisen 0 (2021)/Jujutsu Kaisen 0 (2021) [v3] [BD 1080p HEVC Dual-Audio] [Vodes].mkv",
+            "Rurōni/[Rurōni] Jujutsu Kaisen 0 (BD 1080p HEVC Opus).mkv",
+            "Yameii/[Yameii] Jujutsu Kaisen 0 [English Dub] [CR WEB-RIP 1080p HEVC-10 AAC] [08BA28BB].mkv",
+            "[Beatrice-Raws] Jujutsu Kaisen 0 [BDRip 1920x804 HEVC FLAC].mkv",
+        ];
+        let episode = "Season 01/Jujutsu Kaisen - 01 [1080p].mkv";
+        let show = || {
+            let mut show = tv(113415, "Jujutsu Kaisen");
+            show.episodes = Some(24);
+            show
+        };
+        let film = || {
+            let mut film = tv(131573, "Jujutsu Kaisen 0");
+            film.format = "MOVIE".into();
+            film.episodes = Some(1);
+            film
+        };
+        let paths: Vec<&str> = films.iter().copied().chain([episode]).collect();
+        let mut groups = split_off_numbered_names(scanned_group(&paths, vec![show(), film()]));
+        for g in &mut groups {
+            reread_with_pick(g).await;
+        }
+        let read: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                let numbers: Vec<_> = g.files.iter().map(|f| (f.episode, f.selected)).collect();
+                (g.picked().unwrap().id, g.parsed_title.as_str(), numbers)
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (113415, "Jujutsu Kaisen", vec![(Some(1), true)]),
+                (131573, "Jujutsu Kaisen 0", vec![(None, true); 4]),
+            ]
+        );
+        assert!(groups.iter().all(|g| !g.low_confidence));
+
+        // The film alone leaves no empty card for the series.
+        let groups = split_off_numbered_names(scanned_group(&films[..1], vec![show(), film()]));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].picked().map(|e| e.id), Some(131573));
+
+        // The search did not find the film: the 0 is the user's to judge.
+        let groups = split_off_numbered_names(scanned_group(&films[..1], vec![show()]));
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].low_confidence);
+        assert!(!groups[0].files[0].selected);
+    }
+
+    #[test]
+    fn a_number_counting_episodes_is_not_a_films_name() {
+        let film = |title: &str| {
+            let mut film = tv(2, title);
+            film.format = "MOVIE".into();
+            film.episodes = Some(1);
+            film
+        };
+        for (paths, name) in [
+            // A run of bare numbers in one folder.
+            (&["Show/Show 00.mkv", "Show/Show 01.mkv"][..], "Show 0"),
+            (
+                &["Show/Show 1.mkv", "Show/Show 2.mkv", "Show/Show 3.mkv"],
+                "Show 2",
+            ),
+            // Under a season, or marked as an episode.
+            (&["Show/Season 01/Show 2.mkv"], "Show 2"),
+            (&["Show/Show - 2.mkv"], "Show 2"),
+            (&["Show/Show - 00.mkv"], "Show 0"),
+        ] {
+            let g = scanned_group(paths, vec![tv(1, "Show"), film(name)]);
+            let groups = split_off_numbered_names(g);
+            assert_eq!(groups.len(), 1, "{paths:?}");
+            let g = &groups[0];
+            assert_eq!(g.picked().map(|e| e.id), Some(1), "{paths:?}");
+            assert!(
+                g.files.iter().all(|f| f.selected) && !g.low_confidence,
+                "{paths:?}"
+            );
+        }
+        // A series of several episodes takes no file by its name's number.
+        let g = scanned_group(&["Show/Show 2.mkv"], vec![tv(1, "Show"), tv(2, "Show 2")]);
+        assert_eq!(split_off_numbered_names(g).len(), 1);
     }
 
     #[test]
