@@ -121,6 +121,8 @@ Fill in a client's **Download path** when Ryokan and the client see the download
 
 Ryokan replaces the start of each path the client reports with this value.
 
+Use the folder that holds unfinished downloads as well as finished ones. The rTorrent image above keeps them in `temp` and `complete`, so use the folder with both in it. With only `complete`, imports work, but removing an unfinished download leaves its files on disk.
+
 Leave it empty when both use the same path, as in the [quick start](quick-start.md).
 
 ## Routing grabs to clients

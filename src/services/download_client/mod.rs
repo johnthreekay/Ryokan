@@ -574,12 +574,11 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
                     &row.label,
                 )))
             }
-            "rtorrent" if !row.url.is_empty() => Some(Arc::new(rtorrent::RtorrentClient::new(
-                &row.url,
-                &row.username,
-                &row.password,
-                &row.label,
-            ))),
+            // The one client whose files Ryokan deletes itself.
+            "rtorrent" if !row.url.is_empty() => Some(Arc::new(
+                rtorrent::RtorrentClient::new(&row.url, &row.username, &row.password, &row.label)
+                    .with_download_path(&row.download_path),
+            )),
             "qbittorrent" if !row.url.is_empty() => Some(Arc::new(qbittorrent::QbitClient::new(
                 &row.url,
                 &row.username,

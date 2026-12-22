@@ -22,6 +22,9 @@ pub(crate) struct ClientPathMap {
     remote_root: String,
     /// The client row's Download path. Empty: nothing is rewritten.
     local: String,
+    /// Nothing of the item was found below the Download path, and its save
+    /// path is only taken for the folder itself.
+    guessed: bool,
 }
 
 impl ClientPathMap {
@@ -29,7 +32,26 @@ impl ClientPathMap {
         Self {
             remote_root: String::new(),
             local: String::new(),
+            guessed: false,
         }
+    }
+
+    /// Blocking. The map for one folder of the client's, by whether Ryokan
+    /// sees that folder. For a delete: [`resolve`] goes by where the item
+    /// is, and an item an import moved away could settle on one of the same
+    /// name further up, which is another download's.
+    pub(crate) fn of_folder(folder: &str, download_path: &str) -> Self {
+        choose(folder, "", download_path, false, |p| p.exists())
+    }
+
+    pub(crate) fn guessed(&self) -> bool {
+        self.guessed
+    }
+
+    /// Whether both take the same folder of the client's for the Download
+    /// path. It is only ever one, so of two that differ one is wrong.
+    pub(crate) fn same_root(&self, other: &Self) -> bool {
+        self.remote_root == other.remote_root
     }
 
     /// `path` as Ryokan sees it. A path that is not inside the
@@ -130,12 +152,14 @@ fn choose(
             return ClientPathMap {
                 remote_root: root_keeping(kept),
                 local: local.to_string(),
+                guessed: false,
             };
         }
     }
     ClientPathMap {
         remote_root: root_keeping(fewest),
         local: local.to_string(),
+        guessed: true,
     }
 }
 
@@ -263,6 +287,28 @@ mod tests {
         assert_eq!(m.apply("/elsewhere/x.mkv"), "/elsewhere/x.mkv");
         // A sibling folder that only shares the prefix's letters.
         assert_eq!(m.apply("/downloads2/x.mkv"), "/downloads2/x.mkv");
+    }
+
+    #[test]
+    fn a_map_says_when_the_folder_is_only_a_guess() {
+        // The save folder itself is there, or the item in it is.
+        let m = map("/downloads/anime", "", "/mnt/dl", false, &["/mnt/dl/anime"]);
+        assert!(!m.guessed());
+        let m = map(
+            "/downloads",
+            "/downloads/x.mkv",
+            "/mnt/dl",
+            false,
+            &["/mnt/dl/x.mkv"],
+        );
+        assert!(!m.guessed());
+        // Neither: right only if `/downloads/temp` is the Download path.
+        let temp = map("/downloads/temp", "", "/mnt/dl", false, &["/mnt/dl"]);
+        assert!(temp.guessed());
+        let done = map("/downloads/done", "", "/mnt/dl", false, &["/mnt/dl"]);
+        assert!(!temp.same_root(&done));
+        // No Download path, nothing to guess.
+        assert!(!map("/downloads", "", "", false, &[]).guessed());
     }
 
     #[test]
