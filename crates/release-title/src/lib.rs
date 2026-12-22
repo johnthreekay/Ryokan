@@ -345,6 +345,9 @@ pub fn named_season(name: &str) -> Option<i32> {
 /// 2`) and a disc tag's (`Show.S02D01`). For a reader that must not miss
 /// one. A release's title is not read so: one disc is no season pack.
 pub fn disc_seasons(name: &str) -> BTreeSet<i32> {
+    // In a release's title `{...}` is a note nothing is read from. A box can
+    // say its seasons there: `[BDMV] El-Hazard {Season 1-2} (US)`.
+    let name = &name.replace('{', "(").replace('}', ")");
     let mut seasons = parse(name).seasons;
     if seasons.hint_only {
         seasons.numbers.clear();

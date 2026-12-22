@@ -1374,10 +1374,14 @@ async fn episodes_to_delete(
             .iter()
             .any(|file| last.is_some_and(|last| file.episode_last > last));
     if !by_the_show {
+        // `Show S1 [BDMV]` beside a later season's own files, which Ryokan
+        // tags `S01` as well.
+        let names_the_first = others.iter().any(|other| other.named);
+        let foreign_others = names_the_first && OwnSeason::load(db, series_id).await.later;
         return ToDelete {
             files,
             stay: 0,
-            foreign_others: false,
+            foreign_others,
         };
     }
     let season = OwnSeason::load(db, series_id).await;
@@ -1396,6 +1400,7 @@ async fn episodes_to_delete(
             file,
             season: of,
             folder,
+            named,
         } = *other;
         let release = !folder.is_empty();
         let within = if release {
@@ -1405,7 +1410,7 @@ async fn episodes_to_delete(
         };
         // A season's NCOP goes where its episodes go.
         let beside_own = file.episode_number <= 0
-            && !(release && season.is_the_first_ones(of))
+            && !(named && season.is_the_first_ones(of))
             && go
                 .iter()
                 .any(|f| season_of_name(f) == Some(of) && f.filename.starts_with(within));
@@ -1444,6 +1449,9 @@ struct OtherSeason<'a> {
     /// The path of the release folder that names it, with its `/`. Empty
     /// when the file or a `Season N` folder does.
     folder: &'a str,
+    /// The name of a release folder or a disc image says the season, not a
+    /// `Season N` folder, which every series of Ryokan's has (`Season 01`).
+    named: bool,
 }
 
 /// The seasons the videos no page lists are of. The files of a disc are
@@ -1458,10 +1466,11 @@ fn seasons_of_others(others: &[EpisodeFile]) -> Vec<OtherSeason<'_>> {
     let mut found = Vec::new();
     for file in others.iter().filter(|file| !file.is_special) {
         let path = file.filename.as_str();
-        let of = |season, folder| OtherSeason {
+        let of = |season, folder, named| OtherSeason {
             file,
             season,
             folder,
+            named,
         };
         let tagged = file.tag_season().is_some();
         for (slash, _) in path.match_indices('/') {
@@ -1474,15 +1483,20 @@ fn seasons_of_others(others: &[EpisodeFile]) -> Vec<OtherSeason<'_>> {
             let seasons = read
                 .entry(folder)
                 .or_insert_with(|| seasons_of_folder(last_segment(folder)));
-            found.extend(seasons.iter().map(|&season| of(season, folder)));
+            found.extend(seasons.iter().map(|&season| of(season, folder, true)));
         }
-        let mut own = BTreeSet::from_iter(file.season_number);
         // An extra's own name is not asked. A disc image is a season or a
         // volume and has no number (`Show S2.iso`), so its name counts.
-        if !is_library_file(Path::new(path)) {
-            own.extend(release_title::disc_seasons(base_name(file)));
+        let image = if is_library_file(Path::new(path)) {
+            BTreeSet::new()
+        } else {
+            release_title::disc_seasons(base_name(file))
+        };
+        if let Some(season) = file.season_number.filter(|season| !image.contains(season)) {
+            found.push(of(season, "", false));
         }
-        found.extend(own.into_iter().map(|season| of(season, "")));
+        let numbered = file.episode_number > 0;
+        found.extend(image.into_iter().map(|season| of(season, "", !numbered)));
     }
     found
 }
@@ -1937,6 +1951,52 @@ mod tests {
             "Show S2 [BDMV]/VIDEO_TS/VTS_01_1.VOB",
         ];
         assert!(goes_whole(&db, id, &[own], &others).await);
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// Ryokan tags a later season's files `S01` too, so nothing else in the
+    /// folder need be named for a later season.
+    #[tokio::test]
+    async fn a_later_season_leaves_a_disc_named_for_the_first() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(1, 900, 1, Some(0)), (2, 900, 2, Some(0))])
+            .await;
+        let db = in_memory_pool().await;
+        let second = seed_series(&db, 2, "Show II").await;
+        let own = ["Season 01/Show II - S01E03.mkv"];
+        for disc in [
+            "Show S1 [BDMV]/BDMV/STREAM/00001.m2ts",
+            "Show S01D01/BDMV/STREAM/00001.m2ts",
+            "Season 01/Show S1 [BDMV]/BDMV/STREAM/00001.m2ts",
+            "Show S1.iso",
+            "Show S1+S2.iso",
+            "Discs/Show S1 Disc 2.iso",
+        ] {
+            assert!(!goes_whole(&db, second, &own, &[disc]).await, "{disc}");
+        }
+        for disc in [
+            "Show S2 [BDMV]/BDMV/STREAM/00001.m2ts",
+            "Season 01/Show S02D01/BDMV/STREAM/00001.m2ts",
+            "Season 01/BDMV/STREAM/00001.m2ts",
+            "Season 01/Show II Vol.1.iso",
+            "Show [BDMV]/BDMV/STREAM/00001.m2ts",
+            "Show II Vol.1.iso",
+            "Season 01/Show II - S01E04.m2ts",
+        ] {
+            assert!(goes_whole(&db, second, &own, &[disc]).await, "{disc}");
+        }
+        let first = seed_series(&db, 1, "Show").await;
+        set(&db, first, "cumulative_offset_known = 1").await;
+        let own = ["Season 01/Show - S01E03.mkv"];
+        for disc in ["Show S1 [BDMV]/BDMV/STREAM/00001.m2ts", "Show S1.iso"] {
+            assert!(goes_whole(&db, first, &own, &[disc]).await, "{disc}");
+        }
+        for disc in [
+            "[BDMV] Show {Season 1-2} (US)/Disc 4/BDMV/STREAM/00001.m2ts",
+            "[DVD_ISO] Show {Season 1-3} (US)/Show Vol. 9.iso",
+        ] {
+            assert!(!goes_whole(&db, first, &own, &[disc]).await, "{disc}");
+        }
         anibridge::clear_cache_for_tests().await;
     }
 

@@ -730,6 +730,12 @@ fn the_seasons_a_disc_or_box_holds() {
             "[/a/nonymous] Strawberry Marshmallow (2005) S01+ 2 OVAs (480p DVD Remux 2.0 AC-3)",
             &[1],
         ),
+        // A note in braces, which a release's title is not read from.
+        ("[BDMV] El-Hazard {Season 1-2} (US, Nozomi Ent.)", &[1, 2]),
+        (
+            "[BDMV] Galaxy Angel {Z, A, AA, S, X, Season 1-4} (US, Nozomi Ent.)",
+            &[1, 2, 3, 4],
+        ),
         ("Mob.Psycho.100.S01D02.COMPLETE.BLURAY", &[1]),
         ("MOB_PSYCHO_100_D2", &[]),
         ("Mob Psycho 100 Disc 2", &[]),
