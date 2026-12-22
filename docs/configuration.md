@@ -80,6 +80,8 @@ Ryokan renders names by these rules:
 
 Ryokan leaves a download alone when the client only flags it with a warning, such as qBittorrent's "missing files" or a SABnzbd job that ran out of disk space. It stays in **Activity → Queue**.
 
+When SABnzbd couldn't get a release's NZB file, for example because you reached the indexer's daily limit, Ryokan searches for another release but doesn't blocklist this one.
+
 For the first 15 minutes after a restart, Ryokan doesn't mark anything failed or give up on it.
 
 Ryokan doesn't retry a failed *import*. Check the logs for what went wrong.

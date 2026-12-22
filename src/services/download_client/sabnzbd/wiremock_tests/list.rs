@@ -709,6 +709,39 @@ async fn list_scoped_a_failed_move_to_the_completed_folder_is_a_warning() {
     assert_eq!(states, [DownloadItemState::Warning; 2]);
 }
 
+/// SABnzbd fetches the NZB itself, and gives up on an indexer at its daily
+/// grab limit. Nothing was downloaded, so nothing says the release is bad.
+#[tokio::test]
+async fn list_scoped_a_job_that_never_got_its_nzb_is_not_a_failed_download() {
+    let slot = |report: &str, message: &str| {
+        let link = "http://prowlarr:9696/3/download?apikey=k&link=x";
+        serde_json::json!({
+            "name": link,
+            "category": "ryokan-test",
+            "status": "Failed",
+            "report": report,
+            "fail_message": message,
+            "stage_log": [],
+            "path": "",
+            "storage": "",
+            "bytes": 0,
+            "url": link,
+        })
+    };
+    let states = history_states(serde_json::json!([
+        slot("future", "URL Fetching failed; Maximum retries"),
+        slot("future", "URL Fetching failed; Empty NZB file 18.nzb"),
+        // Another interface language, and a job SABnzbd has yet to file.
+        slot(
+            "future",
+            "Abrufen der URL fehlgeschlagen; Maximum an Versuchen"
+        ),
+        slot("", "URL Fetching failed; Maximum retries"),
+    ]))
+    .await;
+    assert_eq!(states, [DownloadItemState::NotFetched; 4]);
+}
+
 /// Everything else SABnzbd fails is still the release's failure, one with
 /// no message and no failed move included.
 #[tokio::test]

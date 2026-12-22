@@ -1,5 +1,6 @@
-//! What a pass does with a job SABnzbd files as failed because it had no
-//! room to finish it. The real `SabClient` against a scripted SABnzbd.
+//! What a pass does with the jobs SABnzbd files as failed when nothing is
+//! wrong with the release: no room to finish one, or no NZB from the
+//! indexer. The real `SabClient` against a scripted SABnzbd.
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::landed;
@@ -183,6 +184,41 @@ async fn a_job_whose_folder_could_not_be_made_is_not_a_failed_download() {
 
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
     assert_eq!(sab.deleted(), Vec::<String>::new());
+}
+
+/// The indexer's daily grab limit is reached, so SABnzbd never gets the
+/// NZB and files the job under its link. The grab ends and the episode is
+/// wanted again, but nobody has tried the release: it is not blocklisted.
+#[tokio::test]
+async fn a_job_that_never_got_its_nzb_blocklists_nothing() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let sab = Sab::default();
+    let (fx, _server) = grab_in(&sab).await;
+    let link = "http://prowlarr:9696/3/download?apikey=k&link=x";
+    sab.set(
+        vec![],
+        vec![json!({
+            "nzo_id": JOB, "name": link, "category": "anime", "status": "Failed",
+            "report": "future", "fail_message": "URL Fetching failed; Maximum retries",
+            "path": "", "storage": "", "bytes": 0, "url": link, "stage_log": [],
+        })],
+    );
+
+    post_processing::run_once(&fx.state).await;
+
+    let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("removed", grabbed_torrents::NOT_FETCHED)
+    );
+    let blocked =
+        grabbed_torrents::is_blocklisted_release(&fx.db, fx.series_id, JOB, RELEASE).await;
+    assert!(!blocked);
+    assert_eq!(fx.tag_states().await, vec![(5, "failed".to_string())]);
+    assert_eq!(sab.deleted(), [JOB], "the job is of no more use");
+    // An indexer that refuses everything must not be asked without end.
+    let failures = grabbed_torrents::count_recent_failed(&fx.db, fx.series_id, 24).await;
+    assert_eq!(failures.unwrap(), 1);
 }
 
 /// A listed job is the grab's own run again only when nothing else can be

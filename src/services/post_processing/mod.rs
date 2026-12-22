@@ -4569,7 +4569,10 @@ async fn import_pending(
 
         retried::remember(&state.db, grab, torrent).await;
 
-        if torrent.state_kind.is_errored() {
+        // Ended the same way as a failed download, but off the blocklist.
+        let not_fetched =
+            torrent.state_kind == crate::services::download_client::DownloadItemState::NotFetched;
+        if torrent.state_kind.is_errored() || not_fetched {
             // The client's own failure report: the grab fails with a
             // reason and, unlike an import failure, a replacement is
             // searched for. The item is removed with its data, so the
@@ -4592,21 +4595,38 @@ async fn import_pending(
                 .await;
                 continue;
             }
+            let ended = if not_fetched {
+                grabbed_torrents::mark_not_fetched_if_pending(&state.db, grab.id).await
+            } else {
+                grabbed_torrents::mark_failed_if_pending(
+                    &state.db,
+                    grab.id,
+                    crate::services::redownload::CLIENT_ERROR_REASON,
+                )
+                .await
+            };
             // What follows happens only when this write landed.
-            if !grabbed_torrents::mark_failed_if_pending(
-                &state.db,
-                grab.id,
-                crate::services::redownload::CLIENT_ERROR_REASON,
-            )
-            .await
-            .unwrap_or(false)
-            {
+            if !ended.unwrap_or(false) {
                 continue;
             }
+            let (message, reason) = if not_fetched {
+                (
+                    format!(
+                        "The download client could not get '{}' from the indexer",
+                        grab.torrent_name
+                    ),
+                    "the download client could not get it from the indexer".to_string(),
+                )
+            } else {
+                (
+                    format!("Item in error state: '{}'", grab.torrent_name),
+                    format!("the download client reported an error ({})", torrent.state),
+                )
+            };
             logger::warn(
                 &state.db,
                 LogCategory::PostProcess,
-                &format!("Item in error state: '{}'", grab.torrent_name),
+                &message,
                 &format!("state={} kind={:?}", torrent.state, torrent.state_kind),
             )
             .await;
@@ -4616,7 +4636,7 @@ async fn import_pending(
                 grab.series_id,
                 grab.episode_numbers.first().copied(),
                 &grab.torrent_name,
-                &format!("the download client reported an error ({})", torrent.state),
+                &reason,
             )
             .await;
             crate::services::redownload::remove_failed_from_client(state, grab).await;

@@ -324,7 +324,7 @@ function setStatusCell(cell, state) {
 // to the user both mean the client isn't moving it.
 function clientStateLabel(item) {
     const kind = item.state_kind || '';
-    if (kind === 'errored') return { key: 'error', text: 'Error' };
+    if (kind === 'errored' || kind === 'not-fetched') return { key: 'error', text: 'Error' };
     if (kind === 'warning') return { key: 'warning', text: 'Warning' };
     if (kind === 'paused' || kind === 'paused-complete' || item.seeding_done) return { key: 'paused', text: 'Paused' };
     if (kind.startsWith('seeding') || kind === 'checking-seed') return { key: 'seeding', text: 'Seeding' };

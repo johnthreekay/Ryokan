@@ -1364,7 +1364,7 @@ use async_trait::async_trait;
 use ryokan::DownloadClientPool;
 use ryokan::handlers::library::search::{AutoSearchQuery, auto_search_episode, auto_search_series};
 use ryokan::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
+    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
 use std::sync::Mutex as StdMutex;
 
@@ -1374,6 +1374,8 @@ struct AutoSearchRecordingClient {
     add_calls: StdMutex<Vec<(String, String)>>, // (url, info_hash)
     /// Info hashes whose add is answered with an error.
     refused: StdMutex<std::collections::HashMap<String, String>>,
+    /// What `list_scoped` answers.
+    listed: StdMutex<Vec<DownloadItem>>,
 }
 
 impl AutoSearchRecordingClient {
@@ -1381,6 +1383,7 @@ impl AutoSearchRecordingClient {
         Self {
             add_calls: StdMutex::new(Vec::new()),
             refused: StdMutex::default(),
+            listed: StdMutex::default(),
         }
     }
     fn add_calls(&self) -> Vec<(String, String)> {
@@ -1418,7 +1421,7 @@ impl DownloadClient for AutoSearchRecordingClient {
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![])
+        Ok(self.listed.lock().unwrap().clone())
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(vec![])
@@ -2240,6 +2243,108 @@ async fn misgrab_sweep_re_searches_the_whole_series_for_a_batch_grab() {
         .await,
         1
     );
+
+    unset_nyaa_base();
+}
+
+/// SABnzbd could not get a release's NZB (the indexer's daily grab limit).
+/// The re-search takes the next best release, not the refused one again;
+/// a later search, with the limit reset, takes the best one.
+#[tokio::test]
+async fn a_release_the_client_never_got_is_skipped_by_its_re_search_only() {
+    let _gate = ENV_LOCK.lock().await;
+    // SABnzbd waits as long as the indexer says, which can be over a day.
+    for grabbed in ["-1 hour", "-30 hours"] {
+        a_refused_release_is_replaced_once(grabbed).await;
+    }
+}
+
+async fn a_refused_release_is_replaced_once(grabbed: &str) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(research_results_page()))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let anilist_id: i64 = 9012;
+    let state = build_state().await;
+    let media_root = tempfile::tempdir().unwrap();
+    sqlx::query(
+        "INSERT INTO config (id, post_processing_enabled, media_root, auto_redownload_failed) \
+         VALUES (1, 1, ?1, 1) ON CONFLICT(id) DO UPDATE SET \
+         post_processing_enabled = 1, media_root = ?1, auto_redownload_failed = 1",
+    )
+    .bind(media_root.path().to_string_lossy().into_owned())
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let series_id = seed_series_with_cache(&state, anilist_id, "Research Show").await;
+    let best = "[Wrong] Research Show - 03 (1080p) [WEB].mkv";
+    let job = "8961b021-0358-40cd-b4a7-3ba5fd41d23e";
+    let grab_id =
+        ryokan::test_support::seed_grabbed_torrent(&state.db, series_id, job, best, &[3]).await;
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', ?)")
+        .bind(grabbed)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let client = install_recording_default_torrent_client(&state).await;
+    client.listed.lock().unwrap().push(DownloadItem {
+        hash: job.to_string(),
+        name: "http://indexer/3".to_string(),
+        size: 0,
+        progress: 1.0,
+        dlspeed: 0,
+        state: "Failed".to_string(),
+        category: "anime".to_string(),
+        eta: 0,
+        save_path: String::new(),
+        content_path: String::new(),
+        state_kind: DownloadItemState::NotFetched,
+        seeding_done: false,
+    });
+
+    ryokan::services::post_processing::run_once(&state).await;
+
+    assert_eq!(
+        wait_for_log_like(
+            &state.db,
+            "Re-search after a failed download for '[Wrong] Research Show%grabbed 1 release(s)"
+        )
+        .await,
+        1,
+        "{}",
+        dump_logs(&state.db).await
+    );
+    let calls = client.add_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, RIGHT_HASH, "{grabbed}");
+    let old = ryokan::models::grabbed_torrents::get_by_id(&state.db, grab_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.state, "removed");
+
+    // The next day, with the replacement given up on.
+    for sql in [
+        "DELETE FROM grabbed_torrents WHERE state = 'pending'",
+        "DELETE FROM episode_quality_tags",
+    ] {
+        sqlx::query(sql).execute(&state.db).await.unwrap();
+    }
+    let report = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((anilist_id, 3_i32)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .expect("auto-search must succeed")
+    .0;
+    assert_eq!(report.grabbed.len(), 1, "{report:?}");
+    assert_eq!(client.add_calls()[1].1, WRONG_HASH);
 
     unset_nyaa_base();
 }

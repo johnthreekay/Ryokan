@@ -1041,6 +1041,9 @@ struct HistorySlot {
     url: String,
     #[serde(default)]
     fail_message: Option<String>,
+    /// `future` on a job that never got past fetching its NZB.
+    #[serde(default)]
+    report: Option<String>,
     /// The job's folder in SAB's incomplete dir.
     #[serde(default)]
     path: Option<String>,
@@ -1055,6 +1058,11 @@ impl HistorySlot {
     /// itself is `Errored`, which blocklists it and deletes its data.
     fn failure(&self) -> DownloadItemState {
         let message = self.fail_message.as_deref().unwrap_or_default().trim();
+        // The message covers the moment before SAB files the job, when
+        // `report` is still empty.
+        if self.report.as_deref() == Some("future") || message.starts_with("URL Fetching failed") {
+            return DownloadItemState::NotFetched;
+        }
         let lower = message.to_lowercase();
         let not_the_release = NOT_THE_RELEASE.iter().any(|said| lower.contains(said));
         if not_the_release || (message.is_empty() && self.move_failed()) {

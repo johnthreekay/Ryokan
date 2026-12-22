@@ -1919,3 +1919,67 @@ async fn a_grab_joined_by_hand_is_no_longer_automatic() {
     join_pending_grab(&db, "bare", series, &[2], false).await;
     assert!(is_automatic(&db, bare).await);
 }
+
+/// A release the client never got from the indexer is off the blocklist,
+/// except while its replacement is searched for. A restart ends that too.
+#[tokio::test]
+async fn a_release_that_was_never_fetched_is_blocked_only_during_the_re_search() {
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+    let other_series = crate::test_support::seed_series(&db, 2, "Other Show").await;
+    let release = "[Group] Show Title - 05 (1080p)";
+    let bad_release = "[Bad] Show Title - 05 (1080p)";
+    let mut refused = Vec::new();
+    for sid in [series_id, other_series] {
+        let id = record_grab(&db, &format!("nzo-{sid}"), release, sid, &[5], false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(mark_not_fetched_if_pending(&db, id).await.unwrap());
+        assert!(!mark_not_fetched_if_pending(&db, id).await.unwrap());
+        refused.push(id);
+    }
+    let bad = record_grab(&db, "nzo-bad", bad_release, series_id, &[5], false)
+        .await
+        .unwrap()
+        .unwrap();
+    mark_failed_if_pending(&db, bad, "client_error")
+        .await
+        .unwrap();
+    let blocked = async || {
+        let snapshot = blocklist_snapshot(&db, 1).await;
+        let mut titles: Vec<String> = snapshot.titles.into_iter().collect();
+        titles.sort();
+        titles
+    };
+    let only_bad = vec![bad_release.to_lowercase()];
+    let both = vec![bad_release.to_lowercase(), release.to_lowercase()];
+
+    // Searching for another grab's replacement: a fresh refusal is passed
+    // over too.
+    assert_eq!(blocked().await, only_bad);
+    block_not_fetched(&db, series_id, bad, 24).await.unwrap();
+    assert_eq!(blocked().await, both);
+    assert!(!is_blocklisted_release(&db, other_series, "", release).await);
+    unblock_not_fetched(&db, Some(series_id)).await.unwrap();
+    assert_eq!(blocked().await, only_bad);
+
+    block_not_fetched(&db, series_id, refused[0], 24)
+        .await
+        .unwrap();
+    crate::models::migrate(&db).await.unwrap();
+    assert_eq!(blocked().await, only_bad);
+
+    // Refused yesterday: worth another try, but not in the search for its
+    // own replacement. The client can wait a day before it gives up.
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-25 hours')")
+        .execute(&db)
+        .await
+        .unwrap();
+    block_not_fetched(&db, series_id, bad, 24).await.unwrap();
+    assert_eq!(blocked().await, only_bad);
+    block_not_fetched(&db, series_id, refused[0], 24)
+        .await
+        .unwrap();
+    assert_eq!(blocked().await, both);
+}

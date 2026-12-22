@@ -404,6 +404,11 @@ pub enum DownloadItemState {
     /// Post-processing waits on it, so a dropped mount never becomes a
     /// blocklisted grab whose data is deleted.
     Warning,
+    /// The client never got the download's file from the indexer (only
+    /// SABnzbd, which fetches the NZB itself): a daily grab limit, an
+    /// indexer that is down. Ends the grab like [`Self::Errored`], but
+    /// says nothing about the release, which stays off the blocklist.
+    NotFetched,
     /// The client's own failed-download verdict (only SABnzbd `Failed`):
     /// the grab fails, the release is blocklisted, the item is removed
     /// with its data, and a replacement is searched for. A state Sonarr
@@ -1022,6 +1027,7 @@ mod tests {
         assert!(!DownloadingQueued.is_complete());
         assert!(!CheckingDownload.is_complete());
         assert!(!Paused.is_complete());
+        assert!(!NotFetched.is_complete());
         assert!(!Errored.is_complete());
     }
 
@@ -1041,6 +1047,7 @@ mod tests {
             Paused,
             PausedComplete,
             Warning,
+            NotFetched,
         ] {
             assert!(!v.is_errored(), "{v:?} should not be errored");
         }
@@ -1062,6 +1069,7 @@ mod tests {
                 DownloadItemState::Paused => "paused",
                 DownloadItemState::PausedComplete => "paused-complete",
                 DownloadItemState::Warning => "warning",
+                DownloadItemState::NotFetched => "not-fetched",
                 DownloadItemState::Errored => "errored",
             }
         }
@@ -1078,6 +1086,7 @@ mod tests {
             Paused,
             PausedComplete,
             Warning,
+            NotFetched,
             Errored,
         ];
         list.into_iter().map(|v| (v, _slug(v))).collect()

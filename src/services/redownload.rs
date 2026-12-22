@@ -6,7 +6,9 @@
 //! misgrab sweep has its own gate and shares only the search.
 //!
 //! The failed row is the blocklist entry, so the search can't pick the same
-//! release again. [`LOOP_BREAKER`] stops a series whose every grab fails.
+//! release again. A release the client never got from the indexer is
+//! blocklisted for that search only. [`LOOP_BREAKER`] stops a series whose
+//! every grab fails.
 
 use crate::AppState;
 use crate::models::log::LogCategory;
@@ -185,6 +187,7 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
         .await;
         return;
     }
+    let grab_id = grab.id;
     let title = grab.torrent_name.clone();
     let why = why.to_string();
     let state = state.clone();
@@ -192,6 +195,8 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
         use crate::handlers::library::search::{
             AutoSearchQuery, auto_search_series, run_auto_search_targets,
         };
+        let _ =
+            grabbed_torrents::block_not_fetched(&state.db, series_id, grab_id, WINDOW_HOURS).await;
         let outcome = match single_episode {
             Some(ep) => {
                 let target = match metadata_cache::get_by_series_id(&state.db, series_id).await {
@@ -217,6 +222,7 @@ pub async fn search_replacement(state: &AppState, grab: &GrabbedTorrent, why: &s
             .await
             .map(|json| json.0.grabbed.len()),
         };
+        let _ = grabbed_torrents::unblock_not_fetched(&state.db, Some(series_id)).await;
         match outcome {
             Ok(n) => {
                 logger::info(

@@ -286,7 +286,7 @@ impl QueueStatus {
                 tracked_state: "downloading",
                 error_message: Some("The download client reports a problem with this download"),
             },
-            S::Errored => Self {
+            S::NotFetched | S::Errored => Self {
                 status: "failed",
                 tracked_status: "error",
                 tracked_state: "failedPending",
@@ -815,7 +815,9 @@ mod tests {
             ("warning", "warning", "downloading")
         );
         assert_eq!(status(S::Warning), ("warning", "warning", "downloading"));
-        assert_eq!(status(S::Errored), ("failed", "error", "failedPending"));
+        for over in [S::Errored, S::NotFetched] {
+            assert_eq!(status(over), ("failed", "error", "failedPending"));
+        }
         for done in [
             S::Seeding,
             S::SeedingStalled,

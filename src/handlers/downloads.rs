@@ -92,7 +92,7 @@ fn state_label(kind: DownloadItemState) -> &'static str {
         DownloadItemState::CheckingSeed => "Checking",
         DownloadItemState::Paused | DownloadItemState::PausedComplete => "Paused",
         DownloadItemState::Warning => "Warning",
-        DownloadItemState::Errored => "Error",
+        DownloadItemState::NotFetched | DownloadItemState::Errored => "Error",
     }
 }
 
@@ -107,7 +107,7 @@ fn state_badge_class(kind: DownloadItemState) -> &'static str {
         DownloadItemState::Seeding
         | DownloadItemState::SeedingStalled
         | DownloadItemState::PausedComplete => "log-badge-info",
-        DownloadItemState::Errored => "log-badge-error",
+        DownloadItemState::NotFetched | DownloadItemState::Errored => "log-badge-error",
         DownloadItemState::CheckingDownload | DownloadItemState::CheckingSeed => "",
     }
 }
@@ -1192,7 +1192,7 @@ mod tests {
                 Downloading | DownloadingStalled | DownloadingQueued | CheckingDownload => {}
                 Seeding | SeedingStalled | SeedingQueued | CheckingSeed => {}
                 Paused | PausedComplete => {}
-                Warning | Errored => {}
+                Warning | NotFetched | Errored => {}
             }
         }
         vec![
@@ -1207,6 +1207,7 @@ mod tests {
             (Paused, "Paused", "log-badge-warn", true),
             (PausedComplete, "Paused", "log-badge-info", true),
             (Warning, "Warning", "log-badge-warn", false),
+            (NotFetched, "Error", "log-badge-error", false),
             (Errored, "Error", "log-badge-error", false),
         ]
     }

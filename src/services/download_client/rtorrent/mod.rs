@@ -811,6 +811,7 @@ fn state_label(s: DownloadItemState) -> &'static str {
         Paused => "Paused",
         PausedComplete => "Paused (complete)",
         Warning => "Warning",
+        NotFetched => "Not fetched",
         Errored => "Errored",
     }
 }

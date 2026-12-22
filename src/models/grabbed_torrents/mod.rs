@@ -1531,6 +1531,68 @@ pub async fn release_failed_to_removed(db: &SqlitePool, id: i64) -> Result<(), s
 /// was left in the client ([`release_failed_to_removed`]).
 const GIVEN_UP: &str = "given_up";
 
+/// `grabbed_torrents.failure_reason` of a grab whose file the client
+/// never got from the indexer (`DownloadItemState::NotFetched`). Nothing
+/// was downloaded, so the row is `removed`: `failed` would keep a release
+/// nobody has tried off every later search. It does count as a failure
+/// for the re-search's loop breaker ([`count_recent_failed`]).
+pub const NOT_FETCHED: &str = "not_fetched";
+
+/// End a pending grab as [`NOT_FETCHED`]; `true` when it did.
+pub async fn mark_not_fetched_if_pending(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed', failure_reason = ? \
+         WHERE id = ? AND state = 'pending'",
+    )
+    .bind(NOT_FETCHED)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Blocklist the series' [`NOT_FETCHED`] releases while a replacement for
+/// `grab_id` is searched for, or the search takes the best of them again
+/// from the same indexer: that grab's, and those grabbed in the last
+/// `hours`. A client can wait out a daily limit for longer than that
+/// before it gives up. [`unblock_not_fetched`] ends it.
+pub async fn block_not_fetched(
+    db: &SqlitePool,
+    series_id: i64,
+    grab_id: i64,
+    hours: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'failed' \
+         WHERE series_id = ? AND state = 'removed' AND failure_reason = ? \
+           AND (id = ? OR grabbed_at >= datetime('now', ? || ' hours'))",
+    )
+    .bind(series_id)
+    .bind(NOT_FETCHED)
+    .bind(grab_id)
+    .bind(format!("-{hours}"))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Take [`NOT_FETCHED`] releases off the blocklist: one series' after its
+/// search, or all of them at start (a search cut by a restart).
+pub async fn unblock_not_fetched(
+    db: &SqlitePool,
+    series_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed' \
+         WHERE state = 'failed' AND failure_reason = ? AND series_id = COALESCE(?, series_id)",
+    )
+    .bind(NOT_FETCHED)
+    .bind(series_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// What a grab's import read from its download folder, and whether it
 /// can still be there ([`import_sources_for_series`]).
 #[derive(Debug, Clone)]
@@ -2285,6 +2347,7 @@ impl GrabbedTorrentWithSeries {
             crate::services::post_processing::IMPORT_STALLED_REASON => "Import stalled",
             crate::services::redownload::CLIENT_ERROR_REASON => "Download failed",
             crate::services::post_processing::NOT_AN_UPGRADE_REASON => "Not an upgrade",
+            NOT_FETCHED => "Not fetched",
             other => other,
         }
     }
@@ -2680,10 +2743,11 @@ pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSn
     snapshot
 }
 
-/// Failed grabs of a series grabbed within the last `hours`, the loop
-/// breaker for the re-search after a failed download. Windowed on grab
-/// time on purpose: the loop is quick re-grabs that keep failing, while
-/// one old download failing after days is a single failure.
+/// Failed grabs of a series grabbed within the last `hours`
+/// ([`NOT_FETCHED`] ones too), the loop breaker for the re-search after a
+/// failed download. Windowed on grab time on purpose: the loop is quick
+/// re-grabs that keep failing, while one old download failing after days
+/// is a single failure.
 pub async fn count_recent_failed(
     db: &SqlitePool,
     series_id: i64,
@@ -2691,10 +2755,12 @@ pub async fn count_recent_failed(
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM grabbed_torrents \
-         WHERE series_id = ? AND state = 'failed' \
+         WHERE series_id = ? \
+           AND (state = 'failed' OR (state = 'removed' AND failure_reason = ?)) \
            AND grabbed_at >= datetime('now', ? || ' hours')",
     )
     .bind(series_id)
+    .bind(NOT_FETCHED)
     .bind(format!("-{hours}"))
     .fetch_one(db)
     .await

@@ -2396,6 +2396,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .await
         .ok();
 
+    // Every start: a release blocklisted only while its replacement was
+    // searched for, when a restart cut that search.
+    crate::models::grabbed_torrents::unblock_not_fetched(db, None)
+        .await
+        .ok();
+
     // `completed_seen_at`: the first tick that saw the client report the
     // grab complete, so the stall timer measures the stuck time, not the
     // download. `import_stall_hours` is the limit; 0 turns it off.
