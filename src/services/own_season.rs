@@ -1974,25 +1974,36 @@ mod tests {
         ] {
             assert!(!goes_whole(&db, second, &own, &[disc]).await, "{disc}");
         }
-        // With a season 2 in it the folder is numbered by the show, where
-        // `S01E03` is the first season's unless the history says otherwise.
-        for disc in [
-            "Show S2 [BDMV]/BDMV/STREAM/00001.m2ts",
-            "Season 01/Show S02D01/BDMV/STREAM/00001.m2ts",
-        ] {
-            assert!(!goes_whole(&db, second, &own, &[disc]).await, "{disc}");
-        }
-        let own_disc = ["Show S2 [BDMV]/BDMV/STREAM/00001.m2ts"];
-        assert!(goes_whole(&db, second, &[], &own_disc).await);
         for disc in [
             "Season 01/BDMV/STREAM/00001.m2ts",
-            "Season 01/Show II Vol.1.iso",
             "Show [BDMV]/BDMV/STREAM/00001.m2ts",
-            "Show II Vol.1.iso",
             "Season 01/Show II - S01E04.m2ts",
         ] {
             assert!(goes_whole(&db, second, &own, &[disc]).await, "{disc}");
         }
+        // With a season 2 in it the folder is numbered by the show, where
+        // `S01E03` is the first season's until the history says otherwise.
+        let own_discs = [
+            "Show S2 [BDMV]/BDMV/STREAM/00001.m2ts",
+            "Season 01/Show S02D01/BDMV/STREAM/00001.m2ts",
+            "Season 01/Show II Vol.1.iso",
+            "Show II Vol.1.iso",
+        ];
+        for disc in own_discs {
+            assert!(!goes_whole(&db, second, &own, &[disc]).await, "{disc}");
+        }
+        let unknown = crate::services::source::ClassificationResult::unknown();
+        let release = "[Group] Show S2 - 03 [1080p]";
+        crate::models::episode_tags::record_grab(&db, second, 3, &unknown, release, "", 1, false)
+            .await
+            .unwrap();
+        crate::models::episode_tags::mark_grab_history_completed(&db, second, 3, own[0], 1)
+            .await
+            .unwrap();
+        for disc in own_discs {
+            assert!(goes_whole(&db, second, &own, &[disc]).await, "{disc}");
+        }
+        assert!(!goes_whole(&db, second, &own, &["Show S1.iso"]).await);
         let first = seed_series(&db, 1, "Show").await;
         set(&db, first, "cumulative_offset_known = 1").await;
         let own = ["Season 01/Show - S01E03.mkv"];
