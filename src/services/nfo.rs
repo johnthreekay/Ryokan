@@ -647,6 +647,7 @@ mod tests {
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,
+            cumulative_offset_season_prior: None,
             episode_numbering: String::new(),
             monitor_mode_manual_override: false,
             user_score: None,

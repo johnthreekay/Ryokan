@@ -4,6 +4,8 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::services::numbering::TagSeason;
+
 /// The zstd copy of the JSON (1.7 MB against 9.4 MB; it changes almost
 /// daily). `v3` is the schema `parse_bytes` reads.
 const MAPPINGS_URL_DEFAULT: &str =
@@ -251,6 +253,12 @@ pub struct EpisodeSpan {
 }
 
 impl EpisodeSpan {
+    /// Whether the mappings give the run no end: it says where the entry
+    /// starts in the season, not which episodes it holds.
+    fn is_open(&self) -> bool {
+        self.tmdb_end - self.tmdb_start > 10_000
+    }
+
     /// AniList episode for TMDB episode `ep`, when this span covers it.
     pub fn anilist_episode(&self, ep: i32) -> Option<i32> {
         (self.tmdb_start..=self.tmdb_end)
@@ -550,6 +558,34 @@ pub async fn season_at_offset(anilist_id: i64, offset: i32) -> Option<Option<i32
             })
             .map(|p| p.season),
     )
+}
+
+/// The TVDB season `anilist_id` starts part-way into: the one the mappings
+/// place it `offset` episodes into, else the only one they place it in.
+/// `Some(None)` when that is the season's own start, or with several to
+/// choose from. `None` when the mappings aren't loaded.
+pub async fn tag_season(anilist_id: i64, offset: i32) -> Option<Option<TagSeason>> {
+    let cache = CACHE.read().await;
+    let data = &cache.as_ref()?.data;
+    let placed: Vec<TvdbPlacement> = data
+        .anilist_tvdb_placements
+        .get(&anilist_id)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.season > 0)
+        .copied()
+        .collect();
+    let at_the_offset = placed.iter().find(|p| p.episode_offset == Some(offset));
+    let only = match placed.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    };
+    Some(at_the_offset.or(only).and_then(|p| {
+        Some(TagSeason {
+            season: p.season,
+            prior: p.episode_offset.filter(|prior| *prior > 0)?,
+        })
+    }))
 }
 
 /// The AniList entries the mappings pair AniDB anime `aid` with,
@@ -1270,6 +1306,9 @@ impl CacheBuilder {
         } = self;
 
         for (season, (tmdb, span)) in compose_episode_spans(source_key, target_obj, "tmdb_show") {
+            if span.is_open() {
+                continue;
+            }
             tmdb_episode_spans
                 .entry((tmdb, season))
                 .or_default()
@@ -1543,11 +1582,16 @@ impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
     }
 }
 
-/// `"62-77"` → `(62, 77)`; `"5"` → `(5, 5)`. `None` for anything else
-/// (the mappings use plain ranges only).
+/// The end of a range with none: an identity pivot's, or that of an entry
+/// whose last episode the mappings don't know (`"41-"`).
+const OPEN_END: i32 = i32::MAX / 2;
+
+/// `"62-77"` → `(62, 77)`; `"5"` → `(5, 5)`; `"41-"` → `(41, OPEN_END)`.
+/// `None` for anything else.
 fn parse_episode_range(s: &str) -> Option<(i32, i32)> {
     let s = s.trim();
     let (a, b) = match s.split_once('-') {
+        Some((a, b)) if b.trim().is_empty() => (a.trim().parse::<i32>().ok()?, OPEN_END),
         Some((a, b)) => (a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?),
         None => {
             let n = s.parse::<i32>().ok()?;
@@ -1584,7 +1628,9 @@ fn range_pairs(value: &serde_json::Value) -> Vec<(i32, i32, i32)> {
 /// source key's numbering is the pivot: an `anidb:` or `mal:` entry maps
 /// pivot→anilist and pivot→show separately and the two compose over their
 /// overlap. An `anilist:` entry's pivot is AniList's numbering, a show
-/// entry's that season's.
+/// entry's that season's. A pair of open ranges (`{"1-": "41-"}`, an entry
+/// whose end isn't known yet) says where the entry starts and gives an open
+/// span ([`EpisodeSpan::is_open`]).
 fn compose_episode_spans(
     source_key: &str,
     targets: &serde_json::Map<String, serde_json::Value>,
@@ -1592,17 +1638,16 @@ fn compose_episode_spans(
 ) -> Vec<(i32, (i64, EpisodeSpan))> {
     // Identity pivots are unbounded on their own side; the other
     // side's declared ranges bound the overlap.
-    const OPEN: i32 = i32::MAX / 2;
     // pivot → anilist: (pivot_start, pivot_end, anilist_id, anilist_start)
     let mut to_anilist: Vec<(i32, i32, i64, i32)> = Vec::new();
     // pivot → tmdb: (pivot_start, pivot_end, tmdb_id, season, tmdb_start)
     let mut to_tmdb: Vec<(i32, i32, i64, i32, i32)> = Vec::new();
 
     if let Some(al) = parse_provider_id(source_key, "anilist") {
-        to_anilist.push((1, OPEN, al, 1));
+        to_anilist.push((1, OPEN_END, al, 1));
     }
     if let Some((tmdb, season)) = parse_show_id(source_key, show_prefix) {
-        to_tmdb.push((1, OPEN, tmdb, season, 1));
+        to_tmdb.push((1, OPEN_END, tmdb, season, 1));
     }
     for (key, value) in targets {
         if let Some(al) = parse_provider_id(key, "anilist") {
@@ -1621,9 +1666,7 @@ fn compose_episode_spans(
         for &(b1, b2, tmdb, season, tmdb_start) in &to_tmdb {
             let lo = a1.max(b1);
             let hi = a2.min(b2);
-            if lo > hi || hi - lo > 10_000 {
-                // Two open pivots (no ranges on either side) carry no
-                // episode information; skip rather than invent one.
+            if lo > hi {
                 continue;
             }
             out.push((
@@ -2830,6 +2873,37 @@ mod episode_span_tests {
         assert_eq!(placements(145064), [placed(2)]);
     }
 
+    /// An entry whose last episode the mappings don't know yet has open
+    /// ranges on both sides. TVDB still places it, at its offset, and its
+    /// TMDB season has no span, as before.
+    #[test]
+    fn an_open_range_places_an_entry_on_tvdb_only() {
+        let data = json!({
+            "anilist:185874": {
+                "tmdb_show:30984:s2": {"1-": "41-"},
+                "tvdb_show:74796:s17": {"1-": "41-"}
+            },
+            "tvdb_show:355774:s4": {
+                "anilist:199221": {"25-": "1-"}
+            }
+        });
+        let cache = build_cache(&data);
+        let placed = |tvdb_id, season, offset| TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: Some(offset),
+        };
+        assert_eq!(
+            cache.anilist_tvdb_placements.get(&185874),
+            Some(&vec![placed(74796, 17, 40)])
+        );
+        assert_eq!(
+            cache.anilist_tvdb_placements.get(&199221),
+            Some(&vec![placed(355774, 4, 24)])
+        );
+        assert!(spans(&cache, 30984, 2).is_empty());
+    }
+
     #[test]
     fn split_cour_season_yields_two_spans_in_order() {
         // One TMDB season, two AniList entries (Part 1 / Part 2).
@@ -2886,6 +2960,8 @@ mod episode_span_tests {
     fn single_episode_and_malformed_ranges() {
         assert_eq!(parse_episode_range("5"), Some((5, 5)));
         assert_eq!(parse_episode_range("62-77"), Some((62, 77)));
+        assert_eq!(parse_episode_range("41-"), Some((41, OPEN_END)));
+        assert_eq!(parse_episode_range("-41"), None);
         assert_eq!(parse_episode_range("0"), None);
         assert_eq!(parse_episode_range("7-3"), None);
         assert_eq!(parse_episode_range("x"), None);

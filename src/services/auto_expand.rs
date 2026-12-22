@@ -20,7 +20,7 @@ use crate::services::numbering::{Numbering, Reading};
 use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
-use crate::services::{anilist, auto_search, logger, media, metadata_sync};
+use crate::services::{anilist, auto_search, cour_tags, logger, media, metadata_sync};
 
 /// What each sibling's `episode_quality_tags` / `episode_grab_history` rows
 /// are written with, so its page shows the download before the import.
@@ -126,15 +126,15 @@ pub async fn expand_from_files_at_import(
 /// How many earlier episodes a pack's files count the parent's own on from:
 /// the parent's offset when every number is past it and no file has a season
 /// tag (`Mob Psycho 100 - 13` to `- 37` for the second season), else 0. A
-/// split part counts on whatever else the pack holds, and a tag of the TVDB
-/// season the parent sits in (`Numbering::tag_season`) always counts on:
-/// Spy x Family Part 2's `S01E13` to `S01E25` are its own 1 to 13, not a
-/// run past its end.
+/// split part counts on whatever else the pack holds.
+///
+/// Tags of the TVDB season the parent starts part-way into count on from
+/// the episodes before it there (`Numbering::tag_season`): Spy x Family Part
+/// 2's `S01E13` to `S01E25` are its own 1 to 13, not a run past its end.
+/// They settle a pack that also holds bare numbers.
 fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAnchors) -> i32 {
-    if numbering.offset <= 0 || numbering.reading == Reading::Relative {
-        return 0;
-    }
-    let mut numbered = false;
+    let mut bare = None;
+    let mut tagged = None;
     for name in filenames
         .iter()
         .filter(|name| auto_search::is_media_filename(name))
@@ -146,16 +146,18 @@ fn counts_on_from(filenames: &[String], numbering: Numbering, anchors: &SeriesAn
             continue;
         }
         match span.season {
-            Some(season) if numbering.tag_counts_on(season) => {}
-            Some(_) => return 0,
-            None if numbering.reading == Reading::Either && span.first <= numbering.offset => {
-                return 0;
+            Some(season) => match numbering.tag_prior(season) {
+                Some(prior) => tagged = Some(prior),
+                None => return 0,
+            },
+            // Every bare number has to count on for the run to.
+            None => {
+                let offset = numbering.run_offset(span.first);
+                bare = Some(bare.map_or(offset, |least: i32| least.min(offset)));
             }
-            None => {}
         }
-        numbered = true;
     }
-    if numbered { numbering.offset } else { 0 }
+    tagged.or(bare).unwrap_or(0)
 }
 
 /// Which of the two call sites is asking.
@@ -329,10 +331,38 @@ async fn expand(
     let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
     let (parent_numbering, parent_anchors) = match &parent_row {
         Some(row) => {
-            let parent = GrabSeries::of(db, row).await;
-            let numbering = parent_numbering.unwrap_or_else(|| {
-                parent.numbering_of(torrent_title, filenames.iter().map(String::as_str))
-            });
+            let release = cour_tags::Release {
+                title: torrent_title,
+                files: filenames,
+                claimed: parent_episode_numbers,
+                is_batch: filenames
+                    .iter()
+                    .filter(|name| auto_search::is_media_filename(name))
+                    .count()
+                    > 1,
+            };
+            let Some(tags) = cour_tags::numbering_for(db, row, Some(parent_detail), &release).await
+            else {
+                logger::info(
+                    db,
+                    LogCategory::Library,
+                    &format!(
+                        "Auto-expand: skipping '{}', its season tags can't be read for '{}'",
+                        torrent_title, parent_title
+                    ),
+                    "it runs past the series' last episode under a season number TVDB doesn't give it",
+                )
+                .await;
+                return 0;
+            };
+            let parent = GrabSeries::of(db, row).await.with_numbering(tags);
+            let numbering = match parent_numbering {
+                Some(whole_pack) => Numbering {
+                    reading: whole_pack.reading,
+                    ..tags
+                },
+                None => parent.numbering_of(torrent_title, filenames.iter().map(String::as_str)),
+            };
             (numbering, parent.anchors().clone())
         }
         None => (
@@ -756,6 +786,7 @@ async fn expand(
 mod tests {
     use super::*;
     use crate::services::anilist::RelatedEntry;
+    use crate::services::numbering::TagSeason;
 
     fn empty_anime_detail(id: i64, title_english: &str, episodes: Option<i32>) -> AnimeDetail {
         AnimeDetail {
@@ -944,15 +975,25 @@ mod tests {
         assert_eq!(on(&files(&["01", "13"]), split), 12);
         // A tag of the TVDB season the parent sits in counts on, a tag of
         // any other season within it.
-        let placed = either.with_tag_season(Some(1));
+        let placed = either.with_tag_season(Some(TagSeason {
+            season: 1,
+            prior: 12,
+        }));
         assert_eq!(on(&files(&["S01E13", "S01E25"]), placed), 12);
         assert_eq!(on(&files(&["S01E01", "S01E25"]), placed), 12);
         assert_eq!(on(&files(&["S02E13", "S02E14"]), placed), 0);
-        let anilist = Numbering {
-            reading: Reading::Relative,
-            ..placed
-        };
-        assert_eq!(on(&files(&["S01E13"]), anilist), 0);
+        // Its season holds fewer episodes before it than the show does.
+        let later = Numbering::either(38).with_tag_season(Some(TagSeason {
+            season: 2,
+            prior: 13,
+        }));
+        assert_eq!(on(&files(&["S02E01", "S02E25"]), later), 13);
+        assert_eq!(on(&files(&["39", "50"]), later), 38);
+        assert_eq!(on(&files(&["S02E14", "S02E25", "01"]), later), 13);
+        // Or nothing before it counts but in its season.
+        let ona = Numbering::relative().with_tag_season(later.tag_season);
+        assert_eq!(on(&files(&["S02E14", "S02E25"]), ona), 13);
+        assert_eq!(on(&files(&["14", "25"]), ona), 0);
     }
 
     /// A later cour's own pack tagged the TVDB way (13 episodes after
@@ -1000,7 +1041,10 @@ mod tests {
                 release_group: String::new(),
                 size_bytes: 0,
             },
-            Numbering::either(12).with_tag_season(Some(1)),
+            Numbering::either(12).with_tag_season(Some(TagSeason {
+                season: 1,
+                prior: 12,
+            })),
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -1018,6 +1062,76 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(grab.episode_numbers, (1..=13).collect::<Vec<_>>());
+    }
+
+    /// The second cour's own pack under the season's name, with TVDB's
+    /// season 17 and with a rip's season 1 (`S01E14` to `S01E26`): it stays
+    /// with the cour. The first, whose subtitle that name is, isn't added
+    /// for it, nor the third.
+    #[tokio::test]
+    async fn a_later_cours_pack_under_the_seasons_name_stays_with_it() {
+        use crate::services::cour_tags::fixtures::{
+            SEPARATION, detail, make_series, seed_franchise,
+        };
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        // The neighbor fetch goes to a dead address.
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        let db = crate::test_support::in_memory_pool().await;
+        let cour = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        make_series(&db, cour, SEPARATION).await;
+        seed_franchise(&db).await;
+        let title = "[Group] BLEACH Thousand-Year Blood War - The Separation (BD 1080p)";
+        let row = series::get_by_id(&db, cour).await.unwrap().unwrap();
+        let numbering = row.numbering();
+        for (hash, season) in [("tvdbpack", 17), ("rippack", 1)] {
+            let grab_id = grabbed_torrents::record_grab(&db, hash, title, cour, &[], true)
+                .await
+                .unwrap()
+                .unwrap();
+            let files: Vec<String> = (14..=26)
+                .map(|n| {
+                    format!(
+                        "[Group] BLEACH Thousand-Year Blood War - S{season:02}E{n:02} (BD 1080p).mkv"
+                    )
+                })
+                .collect();
+
+            let added = expand_from_files_at_import(
+                &db,
+                &files,
+                &detail(SEPARATION),
+                cour,
+                &[],
+                grab_id,
+                title,
+                &AutoExpandGrabContext {
+                    classification: ClassificationResult::unknown(),
+                    release_group: String::new(),
+                    size_bytes: 0,
+                },
+                numbering,
+            )
+            .await;
+
+            assert_eq!(added, 0, "season {season}");
+            let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+                .await
+                .unwrap();
+            assert!(
+                routes.iter().all(|route| route.series_id == cour),
+                "season {season}: {routes:?}"
+            );
+            let grab = grabbed_torrents::get_by_id(&db, grab_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                grab.episode_numbers,
+                (1..=13).collect::<Vec<_>>(),
+                "season {season}"
+            );
+        }
+        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
     }
 
     /// The whole way for a II + III pack numbered through: the routes

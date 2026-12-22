@@ -164,8 +164,8 @@ impl OwnSeason {
         let numbering = row.numbering();
         let split = numbering
             .tag_season
-            .filter(|season| *season > 1 && numbering.reading == Reading::Absolute)
-            .map(|season| (season, numbering.offset));
+            .filter(|tag| tag.season > 1 && numbering.reading == Reading::Absolute)
+            .map(|tag| (tag.season, tag.prior));
         let later = split.is_some() || !own.is_empty() || !unclear.is_empty();
         // The mappings only take certainty away: an entry they place in a
         // later season (Suzumiya Haruhi (2009) is in two) may well have

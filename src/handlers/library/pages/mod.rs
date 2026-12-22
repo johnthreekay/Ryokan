@@ -799,6 +799,7 @@ pub async fn series_detail(
                 s.cumulative_prior_episodes,
                 OffsetSource::from_str(&s.cumulative_offset_source),
                 NumberingSetting::from_str(&s.episode_numbering),
+                s.tag_season(),
             )
         })
         .unwrap_or_default();

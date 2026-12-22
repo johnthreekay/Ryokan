@@ -2,6 +2,7 @@ pub mod airing_refresh;
 pub mod anilist;
 pub mod anime_relations;
 pub mod calendar;
+pub mod cour_tags;
 pub mod crypto;
 pub mod datetime;
 pub mod download_client;

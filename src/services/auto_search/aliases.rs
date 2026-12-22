@@ -1936,11 +1936,14 @@ mod tests {
     /// STAGE, so `- 07` is episode 6 and `- 06` is episode 5.
     #[test]
     fn a_split_part_accepts_only_the_absolute_number() {
-        use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+        use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource, TagSeason};
         let own = vec!["Steel Ball Run".to_string()];
         let gate = GatePrecompute::build(&own).with_series_format("ONA");
         let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-            .with_tag_season(Some(6));
+            .with_tag_season(Some(TagSeason {
+                season: 6,
+                prior: 1,
+            }));
         let accepts = |title: &str, episode: i32| {
             matches_target(
                 title,
@@ -2006,11 +2009,14 @@ mod tests {
     /// never episode 13, and `S01E05` is the earlier cour's.
     #[test]
     fn a_tag_of_the_season_a_rule_offset_counts_in_reads_absolute() {
-        use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+        use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource, TagSeason};
         let own = vec!["Show Title".to_string()];
         let gate = GatePrecompute::build(&own).with_series_format("TV");
         let cour = Numbering::resolve(12, OffsetSource::Rule, NumberingSetting::Automatic)
-            .with_tag_season(Some(1));
+            .with_tag_season(Some(TagSeason {
+                season: 1,
+                prior: 12,
+            }));
         let accepts = |title: &str, episode: i32, numbering: Numbering| {
             matches_target(
                 title,
@@ -2032,6 +2038,43 @@ mod tests {
         assert!(accepts("[Group] Show Title - 05 [1080p]", 5, cour));
         // With no season stored, a tag reads both ways as before.
         assert!(accepts(s01e13, 13, Numbering::either(12)));
+        // Fewer episodes come before it in the season than in the show.
+        let later = Numbering::either(38).with_tag_season(Some(TagSeason {
+            season: 1,
+            prior: 13,
+        }));
+        assert!(accepts("[Group] Show Title - S01E15 [1080p]", 2, later));
+        assert!(!accepts("[Group] Show Title - S01E02 [1080p]", 2, later));
+        assert!(accepts("[Group] Show Title - 40 [1080p]", 2, later));
+    }
+
+    /// A fifth season TVDB keeps inside its third: only TVDB's own tag
+    /// passes the season gate, never the third season's name.
+    #[test]
+    fn tvdbs_season_passes_the_gate_by_its_tag_only() {
+        use crate::services::numbering::{Numbering, TagSeason};
+        let own = vec!["Show Title".to_string()];
+        let gate = GatePrecompute::build(&own).with_series_format("TV");
+        let fifth = Numbering::either(50).with_tag_season(Some(TagSeason {
+            season: 3,
+            prior: 13,
+        }));
+        let accepts = |title: &str, episode: i32| {
+            matches_target(
+                title,
+                &own,
+                &gate,
+                &SearchTarget::Episode(episode),
+                5,
+                false,
+                fifth,
+            )
+        };
+        assert!(accepts("[Group] Show Title - S03E18 [1080p]", 5));
+        assert!(accepts("[Group] Show Title - S05E05 [1080p]", 5));
+        assert!(!accepts("[Group] Show Title - S03E05 [1080p]", 5));
+        assert!(!accepts("[Group] Show Title 3rd Season - 05 [1080p]", 5));
+        assert!(!accepts("[Group] Show Title S3 - 05 [1080p]", 5));
     }
 
     /// The upgrade sweep matches packs to episode targets. A pack's
@@ -2039,11 +2082,14 @@ mod tests {
     /// 2nd - 3rd STAGE's episodes: the import skips the `01` file.
     #[test]
     fn a_split_parts_pack_matches_its_episodes_in_the_upgrade_sweep() {
-        use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+        use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource, TagSeason};
         let own = vec!["Steel Ball Run".to_string()];
         let gate = GatePrecompute::build(&own).with_series_format("ONA");
         let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-            .with_tag_season(Some(6));
+            .with_tag_season(Some(TagSeason {
+                season: 6,
+                prior: 1,
+            }));
         let sweep = |title: &str, episode: i32| {
             matches_target(
                 title,

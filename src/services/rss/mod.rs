@@ -510,8 +510,8 @@ impl SeriesMeta {
     fn own_season_words_for(&self, season_hint: Option<i32>) -> Option<&HashSet<String>> {
         let season = season_hint?;
         let numbering = self.series.numbering();
-        let split_season = numbering.reading == numbering::Reading::Absolute
-            && numbering.tag_season == Some(season);
+        let split_season =
+            numbering.reading == numbering::Reading::Absolute && numbering.tag_counts_on(season);
         (self.named_season == Some(season) || split_season).then_some(&self.own_season_words)
     }
 
@@ -1106,6 +1106,7 @@ fn unlisted_row(detail: &AnimeDetail) -> series::Series {
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,
+        cumulative_offset_season_prior: None,
         episode_numbering: String::new(),
         monitor_mode_manual_override: false,
         user_score: None,
@@ -3575,7 +3576,7 @@ fn match_against(
     let canonical_abs_eps = canonical_absolute_numbers(meta, &siblings, &resolved_eps);
     let family_key = canonical_family_key(&siblings);
 
-    // The TVDB season the offset counts on in is the series' own too
+    // The TVDB season it starts part-way into is the series' own too
     // (`S06E07` for Steel Ball Run 2nd - 3rd STAGE).
     let numbering = meta.series.numbering();
     let own_season =
@@ -4093,19 +4094,19 @@ fn resolve_episode_numbers(
     nothing_else_claims: &dyn Fn() -> bool,
 ) -> (HashSet<i32>, &'static str) {
     // Under a single absolute reading (a split part) every number
-    // counts on from the earlier parts, the TVDB season the split counts
-    // in included (`S06E07`); only a tag of another season counts within
-    // it. A tag of the TVDB season any offset counts on in reads the same
-    // way (`S01E13` is Spy x Family Part 2's episode 1).
+    // counts on from the earlier parts; only a tag of another season
+    // counts within it. A tag of the TVDB season the series starts
+    // part-way into counts on under any reading (`S01E13` is Spy x Family
+    // Part 2's episode 1).
     let numbering = meta.series.numbering();
     let tag = numbering::season_tag(&parsed.title);
-    let tag_counts_on = tag.is_some_and(|season| numbering.tag_counts_on(season));
+    let tag_prior = tag.and_then(|season| numbering.tag_prior(season));
     let absolute = (numbering.reading == numbering::Reading::Absolute
         && meta.series.cumulative_prior_episodes > 0)
-        || tag_counts_on;
+        || tag_prior.is_some();
     if let Some(item_season) = parsed.season_hint {
         match meta.season_num {
-            _ if absolute && numbering.tag_season == Some(item_season) => {}
+            _ if absolute && numbering.tag_counts_on(item_season) => {}
             Some(season) if season != item_season => {
                 return (HashSet::new(), "season_hint_miss");
             }
@@ -4143,7 +4144,7 @@ fn resolve_episode_numbers(
             .unwrap_or(true)
     };
     if absolute {
-        if tag.is_some() && tag != numbering.tag_season {
+        if tag.is_some() && tag_prior.is_none() {
             return (reading.clone(), "explicit_season");
         }
     } else {
@@ -4167,11 +4168,13 @@ fn resolve_episode_numbers(
     // The series' own offset reads the way its numbering says: AniList
     // numbering never maps, and a split part (absolute only) takes no bare
     // number at or below its offset, as a season-named sequel doesn't.
-    let (offset, absolute_only) = if meta.series.cumulative_prior_episodes > 0 {
+    let (offset, absolute_only) = if let Some(prior) = tag_prior {
+        (prior, true)
+    } else if meta.series.cumulative_prior_episodes > 0 {
         match numbering.reading {
             numbering::Reading::Relative => (0, false),
             numbering::Reading::Absolute => (numbering.offset, true),
-            numbering::Reading::Either => (numbering.offset, tag_counts_on),
+            numbering::Reading::Either => (numbering.offset, false),
         }
     } else {
         (family_offset_for(meta, family), false)
@@ -4179,7 +4182,7 @@ fn resolve_episode_numbers(
     if offset > 0 && first > offset {
         // Past the offset and still the series' own, as the grab's list and
         // the import read it: `Naruto Shippuuden (427-500)`.
-        if !tag_counts_on
+        if tag_prior.is_none()
             && meta
                 .grab_series
                 .numbers_are_own(&parsed.title, reading.iter().copied())

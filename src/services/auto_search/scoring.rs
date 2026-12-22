@@ -627,9 +627,12 @@ mod tests {
     /// as a Season Mismatch. A tag of any other season still is.
     #[test]
     fn rescore_does_not_dock_the_split_seasons_tag() {
-        use crate::services::numbering::{NumberingSetting, OffsetSource};
+        use crate::services::numbering::{NumberingSetting, OffsetSource, TagSeason};
         let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-            .with_tag_season(Some(6));
+            .with_tag_season(Some(TagSeason {
+                season: 6,
+                prior: 1,
+            }));
         let c = cls(Source::Web, Resolution::R1080p);
         let labels = |title: &str, numbering: Numbering| -> Vec<String> {
             let mut r = candidate(title, "h1");

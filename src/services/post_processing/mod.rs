@@ -160,7 +160,7 @@ fn resolve_episode(
 ) -> Result<ResolvedEpisode, String> {
     let episode_offset = route_offset.unwrap_or_else(|| match span.season {
         // A tag counts within its season, unless it names the TVDB season
-        // the entry sits `offset` episodes into (`Numbering::tag_season`).
+        // the entry starts part-way into (`Numbering::tag_season`).
         Some(season) => numbering.file_offset(Some(season), span.first),
         None => claimed_ep_offset(span.first, numbering, claimed, episode_count),
     });
@@ -282,6 +282,9 @@ pub(crate) struct PackSeries {
     /// The pack's files as a film or one-episode entry's; `None` for a
     /// series with numbered episodes.
     pub(crate) single: Option<single_entry::SingleEntryFiles>,
+    /// Its season tags can't be read for this series
+    /// (`cour_tags::numbering_for`), so no tagged file is filed.
+    pub(crate) unread_tags: bool,
 }
 
 /// How many files past a series' last episode a pack may hold before
@@ -291,6 +294,7 @@ pub(crate) struct PackSeries {
 pub(crate) const OVERFLOW_ALLOWANCE: usize = 3;
 
 const SKIP_OTHER_SEASON: &str = "its name gives a later season, and this series is a first season";
+const SKIP_UNREAD_TAG: &str = "the pack runs past the series' last episode under a season number TVDB doesn't give it, so its episodes can't be told from an earlier season's";
 const SKIP_PAST_THE_END: &str =
     "it is one of a run numbered past the series' last episode, another entry's";
 const SKIP_APART_FROM_RELEASE: &str =
@@ -323,7 +327,7 @@ const SKIP_NOT_THE_SINGLE_ENTRY: &str =
 /// The offset alone is not enough: it counts TV seasons, and a season can
 /// follow a film (Made in Abyss: Retsujitsu no Ougonkyou is TVDB season 2).
 async fn first_season_only(db: &sqlx::SqlitePool, row: &series::Series) -> bool {
-    if row.cumulative_prior_episodes > 0 || row.cumulative_offset_season.is_some() {
+    if row.cumulative_prior_episodes > 0 || row.tag_season().is_some_and(|tag| tag.season > 1) {
         return false;
     }
     if !matches!(
@@ -468,6 +472,13 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             && facts.get(series_id).is_some_and(|f| f.first_season_only)
         {
             skipped.insert(*file_idx, SKIP_OTHER_SEASON);
+            continue;
+        }
+        if span.season.is_some()
+            && route_offset.is_none()
+            && facts.get(series_id).is_some_and(|f| f.unread_tags)
+        {
+            skipped.insert(*file_idx, SKIP_UNREAD_TAG);
             continue;
         }
         named.push(Named {
@@ -2287,6 +2298,28 @@ async fn import_torrent(
         }
     }
 
+    // How this download's files are numbered for the grab's own series: as
+    // the series is, unless the release numbers a later cour's season its
+    // own way. `None` when a pack's tags can't be read for it.
+    let own_numbering = match series::get_by_id(&state.db, grab.series_id).await {
+        Ok(Some(row)) => {
+            let names: Vec<String> = video_files.iter().map(|(_, f)| f.name.clone()).collect();
+            let release = crate::services::cour_tags::Release {
+                title: &grab.torrent_name,
+                files: &names,
+                claimed: &grab.episode_numbers,
+                is_batch: grab.is_batch,
+            };
+            crate::services::cour_tags::numbering_for(&state.db, &row, None, &release).await
+        }
+        // The series gone or unreadable: said where the row is needed.
+        _ => Some(Numbering::relative()),
+    };
+    let numbering_of = |series: &series::Series| match own_numbering {
+        Some(numbering) if series.id == grab.series_id => numbering,
+        _ => series.numbering(),
+    };
+
     // Resolve the whole batch before anything is changed
     // (`validate_batch_episode_map`). Decided by the files received, not
     // the stored batch flag: a multi-video download through the
@@ -2386,10 +2419,16 @@ async fn import_torrent(
                                 .then(|| release_title_span(&grab.torrent_name, &row))
                                 .flatten(),
                             single,
+                            unread_tags: row.id == grab.series_id && own_numbering.is_none(),
                         },
                     );
                     let value = if target_series_id == grab.series_id {
-                        pack_numbering
+                        // The tags as this download reads them, the bare
+                        // numbers as the whole pack does.
+                        own_numbering.map_or(pack_numbering, |tags| Numbering {
+                            reading: pack_numbering.reading,
+                            ..tags
+                        })
                     } else {
                         row.numbering()
                     };
@@ -2558,7 +2597,7 @@ async fn import_torrent(
             grab_list_numbering(
                 &grab.torrent_name,
                 &grab.episode_numbers,
-                &GrabSeries::from_row(series),
+                &GrabSeries::from_row(series).with_numbering(numbering_of(series)),
                 grab.is_batch,
             )
         })
@@ -2837,7 +2876,7 @@ async fn import_torrent(
             let from_grab_list = the_film
                 || parsed.is_none()
                     && fallback.is_some()
-                    && ctx.series.numbering().reading
+                    && numbering_of(&ctx.series).reading
                         == crate::services::numbering::Reading::Absolute
                     && grab_list_numbering(&ctx.series)
                         != crate::services::grab_commit::ListNumbering::TitlesOwn;
@@ -2886,13 +2925,13 @@ async fn import_torrent(
                 route_offset_for(
                     routes_by_file.get(file_idx).copied(),
                     grab.series_id,
-                    ctx.series.numbering(),
+                    numbering_of(&ctx.series),
                 )
             };
             match resolve_episode(
                 span,
                 route_offset,
-                ctx.series.numbering(),
+                numbering_of(&ctx.series),
                 claimed,
                 ctx.known_episode_count(),
             ) {
@@ -2933,7 +2972,7 @@ async fn import_torrent(
         let (raw_counts, resolved_counts) = {
             use crate::services::grab_commit::ListNumbering;
             let absolute_only =
-                ctx.series.numbering().reading == crate::services::numbering::Reading::Absolute;
+                numbering_of(&ctx.series).reading == crate::services::numbering::Reading::Absolute;
             match grab_list_numbering(&ctx.series) {
                 ListNumbering::TitlesOwn => (true, false),
                 ListNumbering::Undecided if video_files.len() == 1 => (true, true),

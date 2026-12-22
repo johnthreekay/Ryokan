@@ -774,13 +774,30 @@ pub async fn grab_preview_status(
             .flatten(),
         None => None,
     };
-    let series = match &series_row {
-        Some(series_row) => {
-            crate::services::grab_commit::GrabSeries::of(&state.db, series_row).await
-        }
-        None => Default::default(),
-    };
     let release_title = extract_release_title(&row.release_metadata_json).unwrap_or_default();
+    // Season tags first (`cour_tags`), the bare numbers by the whole pack
+    // after (`GrabSeries::numbering_of`).
+    let (series, tags_are_read) = match &series_row {
+        Some(series_row) => {
+            let names: Vec<String> = file_list.iter().map(|f| f.name.clone()).collect();
+            let release = crate::services::cour_tags::Release {
+                title: &release_title,
+                files: &names,
+                claimed: &[],
+                is_batch: extract_release_is_batch(&row.release_metadata_json)
+                    .unwrap_or(names.len() > 1),
+            };
+            let numbering =
+                crate::services::cour_tags::numbering_for(&state.db, series_row, None, &release)
+                    .await;
+            let series = crate::services::grab_commit::GrabSeries::of(&state.db, series_row).await;
+            match numbering {
+                Some(numbering) => (series.with_numbering(numbering), true),
+                None => (series, false),
+            }
+        }
+        None => (Default::default(), true),
+    };
     // For a film or one-episode entry, the files as the import reads them:
     // in a pack with its series the numbers are the series', and the file
     // named as the film is the one to pick.
@@ -800,6 +817,8 @@ pub async fn grab_preview_status(
             f.episodes = match &single {
                 Some(single) if single.entry == Some(idx) => vec![1],
                 Some(single) if single.others.contains(&idx) => Vec::new(),
+                // The import leaves the pack's files.
+                _ if !tags_are_read => Vec::new(),
                 _ => file_episodes_for(&f.name, numbering, anchors),
             };
             f.extra = file_extra_tags(&f.name, anchors)

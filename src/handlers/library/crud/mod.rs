@@ -1409,6 +1409,7 @@ pub async fn set_search_overrides(
                         crate::services::numbering::NumberingSetting::from_str(
                             &row.episode_numbering,
                         ),
+                        row.tag_season(),
                     ),
                     oob: true,
                 }

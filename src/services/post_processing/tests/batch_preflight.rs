@@ -656,9 +656,12 @@ fn a_split_part_pack_skips_the_earlier_part_and_imports_the_rest() {
 /// from 1st STAGE. A tag of another season counts within it.
 #[test]
 fn a_split_part_reads_its_tvdb_season_tags_absolute() {
-    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource, TagSeason};
     let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-        .with_tag_season(Some(6));
+        .with_tag_season(Some(TagSeason {
+            season: 6,
+            prior: 1,
+        }));
     let files: Vec<(usize, i64, Option<i32>, Numbering, String)> = (1..=12)
         .map(|n| {
             (
@@ -692,10 +695,13 @@ fn a_split_part_reads_its_tvdb_season_tags_absolute() {
 /// parent's.
 #[test]
 fn a_split_parts_own_route_reads_tags_like_its_coverage() {
-    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource, TagSeason};
     use crate::services::post_processing::route_offset_for;
     let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-        .with_tag_season(Some(6));
+        .with_tag_season(Some(TagSeason {
+            season: 6,
+            prior: 1,
+        }));
     assert_eq!(route_offset_for(Some((7, 1)), 7, sbr), None);
     assert_eq!(route_offset_for(Some((8, 3)), 7, sbr), Some(3));
     assert_eq!(route_offset_for(None, 7, sbr), None);

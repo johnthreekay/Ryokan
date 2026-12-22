@@ -2582,9 +2582,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // `services::numbering`.
         "ALTER TABLE series ADD COLUMN cumulative_offset_source TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE series ADD COLUMN episode_numbering TEXT NOT NULL DEFAULT ''",
-        // The TVDB season a split offset was confirmed in. Its tags
-        // (`S06E07`) count on from the earlier parts.
+        // The TVDB season the entry starts part-way into, and how many of
+        // its episodes come before the entry (NULL: as many as
+        // `cumulative_prior_episodes`). Its tags (`S06E07`) count on.
         "ALTER TABLE series ADD COLUMN cumulative_offset_season INTEGER",
+        "ALTER TABLE series ADD COLUMN cumulative_offset_season_prior INTEGER",
         // Monitor rows a mode wrote without knowing enough, decided again
         // later (`monitoring::settle_provisional`): why, as bits
         // (`monitoring::AIRED_UNKNOWN`, `SEASON_UNKNOWN`).

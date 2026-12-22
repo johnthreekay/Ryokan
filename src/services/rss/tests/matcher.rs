@@ -34,6 +34,7 @@ fn series(id: i64, title: &str, episodes: i32, cumulative_prior_episodes: i32) -
         cumulative_prior_episodes,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,
+        cumulative_offset_season_prior: None,
         episode_numbering: String::new(),
         monitor_mode_manual_override: false,
         user_score: None,
@@ -262,6 +263,35 @@ fn a_later_cour_reads_its_tvdb_season_tags_counting_on() {
         "{:?}",
         earlier.as_ref().map(|m| (m.resolution_mode, resolved(m)))
     );
+}
+
+/// A tag counts from the start of TVDB's season and a bare number from the
+/// start of the show, where the two differ: 38 episodes before the cour, 13
+/// of them in TVDB's season 2. The same with no TV season on record before
+/// it (offset 0).
+#[test]
+fn a_tag_counts_on_from_its_own_season_not_from_the_show() {
+    let mut cour = series(2, "Show Title Season 2 Part 2", 12, 38);
+    cour.cumulative_offset_source = "rule".to_string();
+    cour.cumulative_offset_season = Some(2);
+    cour.cumulative_offset_season_prior = Some(13);
+    let read = |series: &crate::models::series::Series, number: &str| {
+        let alone = [SeriesMeta::from_series(series)];
+        let title = format!("[Group] Show Title - {number} [1080p]");
+        best_series_match(&item(&title), &alone).map(|found| resolved(&found))
+    };
+
+    assert_eq!(read(&cour, "S02E15"), Some(vec![2]));
+    assert_eq!(read(&cour, "40"), Some(vec![2]));
+    assert!(read(&cour, "S02E02").is_none_or(|eps| eps.is_empty()));
+
+    cour.cumulative_prior_episodes = 0;
+    cour.cumulative_offset_source = "walk".to_string();
+    assert_eq!(read(&cour, "S02E15"), Some(vec![2]));
+    assert!(read(&cour, "S02E02").is_none_or(|eps| eps.is_empty()));
+
+    cour.episode_numbering = "anilist".to_string();
+    assert_eq!(read(&cour, "S02E02"), Some(vec![2]));
 }
 
 /// Steel Ball Run 2nd - 3rd STAGE (offset 1 from its split) reads
@@ -993,7 +1023,7 @@ fn a_part_is_no_season_the_series_names_and_a_split_season_tag_is() {
     // Steel Ball Run 2nd - 3rd STAGE counts in TVDB's season 6, which
     // its names never say. The tag opens the rule for that part alone.
     let metas = sbr_metas(&jojo_graph(), true);
-    assert_eq!(metas[1].series.numbering().tag_season, Some(6));
+    assert!(metas[1].series.numbering().tag_counts_on(6));
     assert_eq!(metas[1].named_season, None);
     let tagged = "[Group] JoJos Bizarre Adventure S06E08 [NF WebRip 1080p H265]";
     assert!(alias_score(tagged, &metas[1]) >= 1.0);

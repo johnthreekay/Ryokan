@@ -1227,3 +1227,49 @@ fn a_run_of_films_is_split_between_them() {
     assert_eq!(siblings[0].file_indices, vec![1]);
     assert_eq!(siblings[0].episode_offset, 1);
 }
+
+/// The second cour of Thousand-Year Blood War: the season's name in its
+/// files is also the first cour's subtitle.
+#[test]
+fn a_seasons_name_routes_no_file_to_the_first_cour() {
+    let mut parent = detail_with_titles(
+        "BLEACH: Thousand-Year Blood War - The Separation",
+        "BLEACH: Sennen Kessen-hen - Ketsubetsu-tan",
+    );
+    parent.id = 159322;
+    parent.format = "TV".to_string();
+    parent.episodes = Some(13);
+    parent.relations = vec![
+        related(
+            116674,
+            "BLEACH: Thousand-Year Blood War",
+            "BLEACH: Sennen Kessen-hen",
+            "PREQUEL",
+            Some(13),
+        ),
+        related(
+            169755,
+            "BLEACH: Thousand-Year Blood War - The Conflict",
+            "BLEACH: Sennen Kessen-hen - Soukoku-tan",
+            "SEQUEL",
+            Some(14),
+        ),
+    ];
+    let found = |numbers: std::ops::RangeInclusive<i32>, offset: i32| {
+        let files: Vec<String> = numbers
+            .map(|n| format!("[Group] BLEACH Thousand-Year Blood War - S17E{n:02}.mkv"))
+            .collect();
+        detect_siblings_numbered_from(&files, &parent, offset)
+            .into_iter()
+            .map(|m| (m.anilist_id, m.file_indices.len(), m.episode_offset))
+            .collect::<Vec<_>>()
+    };
+    // The cour's own run, alone and with the next cour's behind it.
+    assert_eq!(found(14..=26, 13), []);
+    assert_eq!(found(14..=40, 13), [(169755, 14, 26)]);
+    assert_eq!(found(1..=40, 13), [(169755, 14, 26)]);
+    // Nor do low numbers make the name the first cour's: the parent's own
+    // names hold it, so it routes no file.
+    assert_eq!(found(1..=13, 13), []);
+    assert_eq!(found(1..=13, 0), []);
+}

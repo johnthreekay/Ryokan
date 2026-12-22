@@ -17,6 +17,7 @@ use crate::models::series::Series;
 use crate::services::anilist;
 use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::auto_search;
+use crate::services::cour_tags;
 use crate::services::logger;
 use crate::services::notifications;
 use crate::services::numbering::{self, Numbering, Reading};
@@ -92,9 +93,30 @@ pub async fn commit_grab_and_expand(
     // numbered `25..48` records episodes 1..24, as the Wanted page and the
     // import number them.
     //
-    // Read by the whole pack, not the ticked files alone: the pending row
-    // keeps the client's list.
-    let mut series = GrabSeries::load(&state.db, series_id).await;
+    // Season tags first (`cour_tags`), the bare numbers after, by the whole
+    // pack and not the ticked files alone: the pending row keeps the
+    // client's list.
+    let row_series = crate::models::series::get_by_id(&state.db, series_id)
+        .await
+        .ok()
+        .flatten();
+    let (mut series, tags_are_read) = match &row_series {
+        Some(row) => {
+            let release = cour_tags::Release {
+                title: release_title,
+                files: &filenames,
+                claimed: &[],
+                is_batch,
+            };
+            let numbering = cour_tags::numbering_for(&state.db, row, None, &release).await;
+            let series = GrabSeries::of(&state.db, row).await;
+            match numbering {
+                Some(numbering) => (series.with_numbering(numbering), true),
+                None => (series, false),
+            }
+        }
+        None => (GrabSeries::default(), true),
+    };
     let listed: Vec<crate::handlers::grab::PreviewFile> =
         serde_json::from_str(&row.file_list_json).unwrap_or_default();
     series.numbering = series.numbering_of(
@@ -105,8 +127,12 @@ pub async fn commit_grab_and_expand(
             .chain(filenames.iter().map(String::as_str)),
     );
     let numbering = series.numbering;
-    let ep_nums =
-        committed_episodes(&state.db, series_id, release_title, &filenames, &series).await;
+    let ep_nums = if tags_are_read {
+        committed_episodes(&state.db, series_id, release_title, &filenames, &series).await
+    } else {
+        // The import leaves these files, so nothing is on its way.
+        Vec::new()
+    };
 
     // Set when the pick joined this series' existing grab of the release.
     let mut joined = false;
@@ -546,6 +572,13 @@ impl GrabSeries {
         self
     }
 
+    /// Read with `numbering` instead of the row's own: how one release
+    /// numbers the series (`cour_tags::numbering_for`).
+    pub(crate) fn with_numbering(mut self, numbering: Numbering) -> Self {
+        self.numbering = numbering;
+        self
+    }
+
     /// The AniList detail's episode count, when it has one: the row's
     /// count can lag a metadata refresh.
     pub(crate) fn with_episode_count(mut self, count: Option<i32>) -> Self {
@@ -828,13 +861,12 @@ fn relative_episodes(
         && claim.is_some_and(|c| c.season.is_some())
         && series.episode_count.is_some_and(|n| last <= n);
     let offset = match series.numbering.reading {
-        Reading::Relative => 0,
         // A tag counts within its season, unless it names the TVDB season
-        // the offset counts on in (`S06E07`).
-        Reading::Absolute => series.numbering.file_offset(tag, first),
+        // the entry starts part-way into (`S06E07`).
+        _ if tag.is_some() => series.numbering.file_offset(tag, first),
+        Reading::Relative => 0,
+        Reading::Absolute => series.numbering.file_offset(None, first),
         Reading::Either => match searched {
-            // A tag of the TVDB season the entry sits in counts on.
-            _ if tag.is_some() => series.numbering.file_offset(tag, first),
             _ if bound_and_fits => 0,
             Some(ep) if raw.contains(&ep) => 0,
             Some(ep) if cumulative > 0 && raw.contains(&(ep + cumulative)) => cumulative,
@@ -1078,6 +1110,7 @@ async fn run_auto_expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::numbering::TagSeason;
 
     /// A series known only by its absolute-numbering offset.
     fn offset(cumulative_prior_episodes: i32) -> GrabSeries {
@@ -1472,7 +1505,10 @@ mod tests {
                 numbering::OffsetSource::Split,
                 numbering::NumberingSetting::Automatic,
             )
-            .with_tag_season(Some(6)),
+            .with_tag_season(Some(TagSeason {
+                season: 6,
+                prior: 1,
+            })),
             episode_count: Some(11),
             ..GrabSeries::default()
         }
@@ -1541,7 +1577,10 @@ mod tests {
                 numbering::OffsetSource::Rule,
                 numbering::NumberingSetting::Automatic,
             )
-            .with_tag_season(Some(1)),
+            .with_tag_season(Some(TagSeason {
+                season: 1,
+                prior: 12,
+            })),
             episode_count: Some(13),
             ..GrabSeries::default()
         };

@@ -1,0 +1,746 @@
+//! Season tags that number a later cour's season under another number than
+//! TVDB's.
+//!
+//! TVDB keeps the four cours of BLEACH: Thousand-Year Blood War in season
+//! 17, so `S17E42` is The Calamity's episode 2 (`Numbering::tag_season`).
+//! Crunchyroll rips number the same run as season 1, `S01E42`.
+//! By its numbers alone that tag could as well be the show's first season,
+//! so it counts on only when they can't be the cour's own and `identify`
+//! says the name is the cour's.
+
+use sqlx::SqlitePool;
+
+use crate::models::metadata_cache;
+use crate::models::series::Series;
+use crate::services::anilist::{AnimeDetail, plausible_episode_count};
+use crate::services::identify::{self, Franchise, Verdict};
+use crate::services::media::{self, EpisodeSpan};
+use crate::services::numbering::{Numbering, TagSeason};
+use crate::services::{auto_search, grab_commit};
+
+/// How far past a series' last known episode a number may be and still be
+/// its own: a bundled OVA numbered on, or a count that lags what has aired.
+const NEAR_THE_END: i32 = 3;
+
+/// A download, as it was grabbed for a series.
+pub struct Release<'a> {
+    pub title: &'a str,
+    /// Its files' names. One that is no video is passed over.
+    pub files: &'a [String],
+    /// The episodes the grab is for. Read for a single release only.
+    pub claimed: &'a [i32],
+    pub is_batch: bool,
+}
+
+/// How many episodes the series has.
+#[derive(Clone, Copy)]
+struct Count {
+    known: i32,
+    /// False for the episodes aired so far.
+    is_final: bool,
+}
+
+impl Count {
+    fn of(row: &Series, detail: Option<&AnimeDetail>) -> Option<Self> {
+        let plausible = |n: i32| plausible_episode_count(n.into());
+        if let Some(known) = row
+            .episodes
+            .and_then(plausible)
+            .or_else(|| detail.and_then(|d| d.episodes).and_then(plausible))
+        {
+            return Some(Self {
+                known,
+                is_final: true,
+            });
+        }
+        detail
+            .and_then(|d| plausible(d.effective_episode_count()))
+            .map(|known| Self {
+                known,
+                is_final: false,
+            })
+    }
+}
+
+/// The numbering `row`'s files in `release` are read with: the series' own,
+/// or the one where the release's season tags count on from the earlier
+/// cours. `None` for a pack whose tagged run goes past the series' last
+/// episode under a season nothing explains: its first files are an earlier
+/// entry's as likely as the series' own, so none may be filed.
+///
+/// `detail` is the series' cached detail when the caller has it.
+pub async fn numbering_for(
+    db: &SqlitePool,
+    row: &Series,
+    detail: Option<&AnimeDetail>,
+    release: &Release<'_>,
+) -> Option<Numbering> {
+    let numbering = row.numbering();
+    let anchors = grab_commit::series_anchors(row);
+    let files: Vec<(&String, EpisodeSpan)> = release
+        .files
+        .iter()
+        .filter(|name| auto_search::is_media_filename(name) && !media::path_names_extras(name))
+        .filter_map(|name| Some((name, media::parse_file_path_for(name, &anchors)?)))
+        .filter(|(_, span)| !span.special || anchors.specials_are_episodes())
+        .collect();
+    let spans: Vec<EpisodeSpan> = files.iter().map(|(_, span)| *span).collect();
+    let Some(tags) = earlier_season(numbering, &spans) else {
+        return Some(numbering);
+    };
+
+    let cached = match detail {
+        Some(_) => None,
+        None => metadata_cache::get_by_series_id(db, row.id)
+            .await
+            .ok()
+            .flatten()
+            .map(|cached| cached.detail),
+    };
+    let detail = detail.or(cached.as_ref());
+    let Some(count) = Count::of(row, detail) else {
+        return Some(numbering);
+    };
+    if !runs_past_the_end(tags.prior, &spans, count, release) {
+        return Some(numbering);
+    }
+
+    let own: Vec<String> = files
+        .iter()
+        .filter(|(_, span)| counted_on(tags.prior, span, count, release))
+        .map(|(name, _)| name.rsplit(['/', '\\']).next().unwrap_or(name).to_string())
+        .collect();
+    if !own.is_empty()
+        && own_run_or_whole_season(tags.prior, &spans, count)
+        && let Some(detail) = detail
+    {
+        let named = auto_search::with_alternate_titles(detail.clone(), &row.alternate_titles);
+        let franchise =
+            identify::load_franchise(db, &named, numbering.offset, &row.alternate_title_list())
+                .await;
+        let title = release.title.to_string();
+        // Each file name is parsed once more: kept off the Tokio workers.
+        let is_the_cours = tokio::task::spawn_blocking(move || {
+            names_the_target(&franchise, tags.season, &title, &own)
+        })
+        .await
+        .unwrap_or(false);
+        if is_the_cours {
+            return Some(numbering.with_tag_season(Some(tags)));
+        }
+    }
+    (!(release.is_batch && count.is_final)).then_some(numbering)
+}
+
+/// The one season every file is tagged with, when it comes before the TVDB
+/// season the series starts part-way into, and the episodes that would come
+/// before the series in it: as many as in TVDB's. That one is read by the
+/// numbering, and a later one counts within itself.
+fn earlier_season(numbering: Numbering, spans: &[EpisodeSpan]) -> Option<TagSeason> {
+    let own = numbering.tag_season?;
+    let season = spans.first()?.season?;
+    ((1..own.season).contains(&season) && spans.iter().all(|span| span.season == Some(season)))
+        .then_some(TagSeason {
+            season,
+            prior: own.prior,
+        })
+}
+
+/// Whether the numbers can't be the series' own. A number just past the
+/// end counts only when the grab says which episode it is.
+fn runs_past_the_end(
+    prior: i32,
+    spans: &[EpisodeSpan],
+    count: Count,
+    release: &Release<'_>,
+) -> bool {
+    let far = |span: &EpisodeSpan| span.last > count.known.saturating_add(NEAR_THE_END);
+    if release.is_batch && count.is_final {
+        return spans.iter().any(far);
+    }
+    spans.iter().all(far)
+        || (count.is_final
+            && spans
+                .iter()
+                .all(|span| span.first > count.known && claims_counted_on(prior, span, release)))
+}
+
+/// Whether the grab is for the episode the file holds counting on, and not
+/// for the number it is tagged with.
+fn claims_counted_on(prior: i32, span: &EpisodeSpan, release: &Release<'_>) -> bool {
+    !release.is_batch
+        && release.claimed.contains(&(span.first - prior))
+        && !release.claimed.contains(&span.first)
+}
+
+/// Whether the file is one of the series' episodes counting on.
+fn counted_on(prior: i32, span: &EpisodeSpan, count: Count, release: &Release<'_>) -> bool {
+    let last = if count.is_final {
+        count.known
+    } else {
+        count.known.saturating_add(NEAR_THE_END)
+    };
+    span.first > prior && (span.last - prior <= last || claims_counted_on(prior, span, release))
+}
+
+/// Whether the run holds nothing of the earlier cours, or all of this one.
+/// A pack that starts among the earlier numbers and stops inside the cour
+/// is more likely numbered some other way.
+fn own_run_or_whole_season(prior: i32, spans: &[EpisodeSpan], count: Count) -> bool {
+    spans.iter().all(|span| span.first > prior)
+        || spans
+            .iter()
+            .any(|span| span.last >= prior.saturating_add(count.known))
+}
+
+/// Whether every file (or the release, where the files name no show) is the
+/// target's by name. `identify` presumes the target, so its word counts only
+/// when the entry TVDB keeps in `season` is there to be told apart from it.
+fn names_the_target(franchise: &Franchise, season: i32, title: &str, files: &[String]) -> bool {
+    if !franchise.knows_another_in_season(season) {
+        return false;
+    }
+    let mut unnamed = false;
+    for file in files {
+        match identify::identify(franchise, file) {
+            Verdict::Target => {}
+            Verdict::Neither => unnamed = true,
+            Verdict::Rival(_) | Verdict::Ambiguous { .. } | Verdict::Spans => return false,
+        }
+    }
+    !unnamed
+        || matches!(
+            identify::identify(franchise, title),
+            Verdict::Target | Verdict::Spans
+        )
+}
+
+/// The Thousand-Year Blood War cours as the caches hold them after an add:
+/// TVDB keeps them all in season 17, and the 2004 series in the seasons
+/// before.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+
+    pub(crate) const TYBW: i64 = 116674;
+    pub(crate) const SEPARATION: i64 = 159322;
+    pub(crate) const CONFLICT: i64 = 169755;
+    pub(crate) const CALAMITY: i64 = 185874;
+
+    /// `(AniList id, romaji, English, episodes, year, earlier cours'
+    /// episodes)`, in order.
+    const ENTRIES: [(i64, &str, &str, i32, i32, i32); 5] = [
+        (269, "BLEACH", "Bleach", 366, 2004, 0),
+        (
+            TYBW,
+            "BLEACH: Sennen Kessen-hen",
+            "BLEACH: Thousand-Year Blood War",
+            13,
+            2022,
+            0,
+        ),
+        (
+            SEPARATION,
+            "BLEACH: Sennen Kessen-hen - Ketsubetsu-tan",
+            "BLEACH: Thousand-Year Blood War - The Separation",
+            13,
+            2023,
+            13,
+        ),
+        (
+            CONFLICT,
+            "BLEACH: Sennen Kessen-hen - Soukoku-tan",
+            "BLEACH: Thousand-Year Blood War - The Conflict",
+            14,
+            2024,
+            26,
+        ),
+        (
+            CALAMITY,
+            "BLEACH: Sennen Kessen-hen - Kashin-tan",
+            "BLEACH: Thousand-Year Blood War - The Calamity",
+            10,
+            2026,
+            40,
+        ),
+    ];
+
+    /// The entry's detail as AniList gives it: its own relations are the
+    /// cours beside it.
+    pub(crate) fn detail(id: i64) -> AnimeDetail {
+        let (at, entry) = ENTRIES
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.0 == id)
+            .unwrap();
+        let beside = [(at.checked_sub(1), "PREQUEL"), (Some(at + 1), "SEQUEL")];
+        let relations = beside
+            .into_iter()
+            .filter_map(|(at, relation)| Some((ENTRIES.get(at?)?, relation)))
+            .map(|(entry, relation)| crate::services::anilist::RelatedEntry {
+                id: entry.0,
+                id_mal: None,
+                title_romaji: entry.1.to_string(),
+                title_english: entry.2.to_string(),
+                title_native: String::new(),
+                cover_url: String::new(),
+                format: "TV".to_string(),
+                status: "FINISHED".to_string(),
+                status_display: "Finished".to_string(),
+                episodes: Some(entry.3),
+                relation_type: relation.to_string(),
+                season_year: Some(entry.4),
+                media_type: "ANIME".to_string(),
+            })
+            .collect();
+        AnimeDetail {
+            is_adult: false,
+            id,
+            id_mal: None,
+            title_romaji: entry.1.to_string(),
+            title_english: entry.2.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            banner_url: String::new(),
+            format: "TV".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(entry.3),
+            duration: Some(24),
+            season: String::new(),
+            season_year: Some(entry.4),
+            end_year: Some(entry.4),
+            description: String::new(),
+            genres: Vec::new(),
+            average_score: None,
+            average_score_display: None,
+            score_is_ten_point: false,
+            score_class: String::new(),
+            next_airing_episode: None,
+            next_airing_at: None,
+            synonyms: Vec::new(),
+            streaming_episodes: Vec::new(),
+            relations,
+        }
+    }
+
+    /// The relation rows and TVDB placements of the whole franchise.
+    pub(crate) async fn seed_franchise(db: &SqlitePool) {
+        for pair in ENTRIES.windows(2) {
+            for (from, to, relation) in [
+                (&pair[0], &pair[1], "SEQUEL"),
+                (&pair[1], &pair[0], "PREQUEL"),
+            ] {
+                sqlx::query(
+                    "INSERT INTO provider_relations_cache \
+                     (provider_id, related_provider_id, title_romaji, title_english, format, \
+                      status, episodes, relation_type, season_year, media_type) \
+                     VALUES (?, ?, ?, ?, 'TV', 'FINISHED', ?, ?, ?, 'ANIME')",
+                )
+                .bind(from.0)
+                .bind(to.0)
+                .bind(to.1)
+                .bind(to.2)
+                .bind(to.3)
+                .bind(relation)
+                .bind(to.4)
+                .execute(db)
+                .await
+                .unwrap();
+            }
+        }
+        crate::services::anibridge::seed_tvdb_placements_for_tests(&[
+            (269, 74796, 1, Some(0)),
+            (269, 74796, 2, Some(-20)),
+            (TYBW, 74796, 17, Some(0)),
+            (SEPARATION, 74796, 17, Some(13)),
+            (CONFLICT, 74796, 17, Some(26)),
+            (CALAMITY, 74796, 17, Some(40)),
+        ])
+        .await;
+    }
+
+    /// Makes `series_id` the cour `id` as a refresh stores it: its offset
+    /// from the rule and TVDB's season 17, with its detail cached.
+    pub(crate) async fn make_series(db: &SqlitePool, series_id: i64, id: i64) {
+        let detail = detail(id);
+        let offset = ENTRIES.iter().find(|entry| entry.0 == id).unwrap().5;
+        sqlx::query(
+            "UPDATE series SET anilist_id = ?, title_romaji = ?, title_english = ?, \
+             format = 'TV', status = 'FINISHED', episodes = ?, cumulative_prior_episodes = ?, \
+             cumulative_offset_source = 'rule', cumulative_offset_season = 17 WHERE id = ?",
+        )
+        .bind(id)
+        .bind(&detail.title_romaji)
+        .bind(&detail.title_english)
+        .bind(detail.episodes)
+        .bind(offset)
+        .bind(series_id)
+        .execute(db)
+        .await
+        .unwrap();
+        metadata_cache::upsert(db, series_id, id, None, &detail)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{CALAMITY, CONFLICT, SEPARATION, make_series, seed_franchise};
+    use super::*;
+    use crate::models::series;
+
+    const VARYG: &str = "BLEACH Thousand Year Blood War S01E42 SON OF DARKNESS REPACK 1080p CR WEB-DL AAC2.0 H.264-VARYG";
+
+    /// The TVDB season `release`'s tags count on in for the cour `id`, or
+    /// `None` when its files can't be read.
+    async fn season(id: i64, title: &str, files: &[String], grab: Grab<'_>) -> Option<i32> {
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        make_series(&db, series_id, id).await;
+        seed_franchise(&db).await;
+        season_in(&db, series_id, title, files, grab).await
+    }
+
+    async fn season_in(
+        db: &SqlitePool,
+        series_id: i64,
+        title: &str,
+        files: &[String],
+        grab: Grab<'_>,
+    ) -> Option<i32> {
+        let numbering = numbering_in(db, series_id, title, files, grab).await?;
+        Some(numbering.tag_season.unwrap().season)
+    }
+
+    enum Grab<'a> {
+        One(&'a [i32]),
+        Pack,
+    }
+
+    async fn numbering_in(
+        db: &SqlitePool,
+        series_id: i64,
+        title: &str,
+        files: &[String],
+        grab: Grab<'_>,
+    ) -> Option<Numbering> {
+        let row = series::get_by_id(db, series_id).await.unwrap().unwrap();
+        let (claimed, is_batch) = match grab {
+            Grab::One(claimed) => (claimed, false),
+            Grab::Pack => (&[][..], true),
+        };
+        let release = Release {
+            title,
+            files,
+            claimed,
+            is_batch,
+        };
+        numbering_for(db, &row, None, &release).await
+    }
+
+    fn pack(show: &str, numbers: std::ops::RangeInclusive<i32>) -> Vec<String> {
+        numbers
+            .map(|n| format!("[Group] {show} - S01E{n:02} (BD 1080p).mkv"))
+            .collect()
+    }
+
+    fn one(title: &str) -> Vec<String> {
+        vec![format!("{title}.mkv")]
+    }
+
+    const TYBW_NAME: &str = "BLEACH Thousand-Year Blood War";
+
+    #[tokio::test]
+    async fn a_web_rip_that_numbers_the_cours_as_season_one_counts_on() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        assert_eq!(
+            season(CALAMITY, VARYG, &one(VARYG), Grab::One(&[2])).await,
+            Some(1)
+        );
+        // Recorded under the title's own number (a Search page grab).
+        assert_eq!(
+            season(CALAMITY, VARYG, &one(VARYG), Grab::One(&[42])).await,
+            Some(1)
+        );
+        // TVDB's own season is read without any of this.
+        let tvdb = "[Group] BLEACH Thousand-Year Blood War - S17E42 (1080p)";
+        assert_eq!(
+            season(CALAMITY, tvdb, &one(tvdb), Grab::One(&[2])).await,
+            Some(17)
+        );
+    }
+
+    /// One past a 13-episode cour's end may be a bundled extra: only the
+    /// grab's own episode says it is the next cour's numbering.
+    #[tokio::test]
+    async fn a_number_just_past_the_end_needs_the_grab_to_say_so() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let title = "[Group] BLEACH Thousand-Year Blood War - S01E14 (1080p)";
+        let files = one(title);
+        assert_eq!(
+            season(SEPARATION, title, &files, Grab::One(&[1])).await,
+            Some(1)
+        );
+        for claimed in [&[14][..], &[], &[1, 14], &[5]] {
+            assert_eq!(
+                season(SEPARATION, title, &files, Grab::One(claimed)).await,
+                Some(17),
+                "{claimed:?}"
+            );
+        }
+    }
+
+    /// The first season's own `S01E14` is never the second cour's episode
+    /// 1, whoever picked it and whatever the arithmetic says.
+    #[tokio::test]
+    async fn another_entrys_first_season_never_counts_on() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        for (id, title, claimed) in [
+            (SEPARATION, "[Group] Bleach - S01E14 (DVD 480p)", 1),
+            (SEPARATION, "[Group] Bleach - S01E20 (DVD 480p)", 7),
+            (CALAMITY, "[Group] Bleach - S01E42 (DVD 480p)", 2),
+        ] {
+            assert_eq!(
+                season(id, title, &one(title), Grab::One(&[claimed])).await,
+                Some(17),
+                "{title}"
+            );
+        }
+        // The same as a pack: neither reading files it.
+        assert_eq!(
+            season(
+                SEPARATION,
+                "[Group] Bleach S01 (DVD 480p)",
+                &pack("Bleach", 1..=20),
+                Grab::Pack
+            )
+            .await,
+            None
+        );
+    }
+
+    /// Three entries that share one name and differ by season alone: the
+    /// first season's own files are never the second season's second cour.
+    #[tokio::test]
+    async fn a_name_every_season_shares_never_counts_on() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        // (id, title, episodes, year), the target last.
+        let entries = [
+            (501, "Show Title", 25, 2016),
+            (502, "Show Title Season 2", 13, 2020),
+            (503, "Show Title Season 2 Part 2", 12, 2021),
+        ];
+        let related = |at: usize, relation: &str| {
+            let mut entry = fixtures::detail(SEPARATION).relations.remove(0);
+            (entry.id, entry.episodes) = (entries[at].0, Some(entries[at].2));
+            entry.title_romaji = entries[at].1.to_string();
+            entry.title_english = entries[at].1.to_string();
+            entry.season_year = Some(entries[at].3);
+            entry.relation_type = relation.to_string();
+            entry
+        };
+        for (from, to, relation) in [
+            (0, 1, "SEQUEL"),
+            (1, 0, "PREQUEL"),
+            (1, 2, "SEQUEL"),
+            (2, 1, "PREQUEL"),
+        ] {
+            sqlx::query(
+                "INSERT INTO provider_relations_cache \
+                 (provider_id, related_provider_id, title_romaji, title_english, format, \
+                  status, episodes, relation_type, season_year, media_type) \
+                 VALUES (?, ?, ?, ?, 'TV', 'FINISHED', ?, ?, ?, 'ANIME')",
+            )
+            .bind(entries[from].0)
+            .bind(entries[to].0)
+            .bind(entries[to].1)
+            .bind(entries[to].1)
+            .bind(entries[to].2)
+            .bind(relation)
+            .bind(entries[to].3)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        crate::services::anibridge::seed_tvdb_placements_for_tests(&[
+            (501, 900, 1, Some(0)),
+            (502, 900, 2, Some(0)),
+            (503, 900, 2, Some(13)),
+        ])
+        .await;
+        let mut target = fixtures::detail(SEPARATION);
+        (target.id, target.episodes) = (503, Some(12));
+        target.title_romaji = entries[2].1.to_string();
+        target.title_english = entries[2].1.to_string();
+        target.relations = vec![related(1, "PREQUEL")];
+        sqlx::query(
+            "UPDATE series SET anilist_id = 503, title_romaji = ?, title_english = ?, \
+             format = 'TV', status = 'FINISHED', episodes = 12, cumulative_prior_episodes = 38, \
+             cumulative_offset_source = 'rule', cumulative_offset_season = 2, \
+             cumulative_offset_season_prior = 13 WHERE id = ?",
+        )
+        .bind(entries[2].1)
+        .bind(entries[2].1)
+        .bind(series_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        metadata_cache::upsert(&db, series_id, 503, None, &target)
+            .await
+            .unwrap();
+
+        for (number, claimed) in [(14, 1), (20, 7), (25, 12)] {
+            let title = format!("[Group] Show Title - S01E{number} (1080p)");
+            assert_eq!(
+                season_in(&db, series_id, &title, &one(&title), Grab::One(&[claimed])).await,
+                Some(2),
+                "{title}"
+            );
+        }
+        for numbers in [1..=25, 14..=25] {
+            let title = "[Group] Show Title S01 (BD 1080p)";
+            let files = pack("Show Title", numbers.clone());
+            assert_eq!(
+                season_in(&db, series_id, title, &files, Grab::Pack).await,
+                None,
+                "{numbers:?}"
+            );
+        }
+    }
+
+    /// `identify` presumes the target, so without the entries to compare
+    /// it with its word is worth nothing.
+    #[tokio::test]
+    async fn nothing_counts_on_until_the_franchise_is_known() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        make_series(&db, series_id, CALAMITY).await;
+        let grab = || Grab::One(&[2]);
+        assert_eq!(
+            season_in(&db, series_id, VARYG, &one(VARYG), grab()).await,
+            Some(17)
+        );
+        seed_franchise(&db).await;
+        assert_eq!(
+            season_in(&db, series_id, VARYG, &one(VARYG), grab()).await,
+            Some(1)
+        );
+        // AniList numbering chosen: every tag counts within its season.
+        sqlx::query("UPDATE series SET episode_numbering = 'anilist' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            numbering_in(&db, series_id, VARYG, &one(VARYG), grab()).await,
+            Some(Numbering {
+                offset: 40,
+                own_count: Some(10),
+                ..Numbering::relative()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn packs_count_on_whole_and_a_cour_numbered_from_one_does_not() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        // The cour's own run, and the whole season.
+        for (id, numbers) in [
+            (SEPARATION, 14..=26),
+            (SEPARATION, 1..=40),
+            (CONFLICT, 1..=40),
+            (CONFLICT, 27..=40),
+        ] {
+            assert_eq!(
+                season(
+                    id,
+                    "[Group] BLEACH Thousand-Year Blood War (BD 1080p)",
+                    &pack(TYBW_NAME, numbers.clone()),
+                    Grab::Pack
+                )
+                .await,
+                Some(1),
+                "{numbers:?}"
+            );
+        }
+        // Numbered from 1 for the cour, with a bundled extra numbered on.
+        for last in [13, 14, 16] {
+            assert_eq!(
+                season(
+                    SEPARATION,
+                    "[Group] BLEACH Thousand-Year Blood War - The Separation (BD 1080p)",
+                    &pack("BLEACH Thousand-Year Blood War - The Separation", 1..=last),
+                    Grab::Pack
+                )
+                .await,
+                Some(17),
+                "{last}"
+            );
+        }
+        // Past the end by more than extras, and not to the cour's own end.
+        assert_eq!(
+            season(
+                SEPARATION,
+                "[Group] BLEACH Thousand-Year Blood War (BD 1080p)",
+                &pack(TYBW_NAME, 1..=20),
+                Grab::Pack
+            )
+            .await,
+            None
+        );
+    }
+
+    /// While the cour airs AniList may give no count, only the next
+    /// episode. A pack is then never refused for running past what has
+    /// aired, and a number has to be well past it.
+    #[tokio::test]
+    async fn a_count_that_only_says_what_aired_proves_less() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        make_series(&db, series_id, SEPARATION).await;
+        seed_franchise(&db).await;
+        sqlx::query("UPDATE series SET episodes = NULL WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut airing = fixtures::detail(SEPARATION);
+        airing.episodes = None;
+        airing.next_airing_episode = Some(9);
+        metadata_cache::upsert(&db, series_id, SEPARATION, None, &airing)
+            .await
+            .unwrap();
+        let tag = |n: i32| format!("[Group] BLEACH Thousand-Year Blood War - S01E{n:02} (1080p)");
+        for (n, claimed, expected) in [(22, 9, 1), (15, 2, 1), (9, 9, 17), (11, 11, 17)] {
+            assert_eq!(
+                season_in(
+                    &db,
+                    series_id,
+                    &tag(n),
+                    &one(&tag(n)),
+                    Grab::One(&[claimed])
+                )
+                .await,
+                Some(expected),
+                "S01E{n}"
+            );
+        }
+        assert_eq!(
+            season_in(
+                &db,
+                series_id,
+                "[Group] BLEACH Thousand-Year Blood War (1080p)",
+                &pack(TYBW_NAME, 1..=13),
+                Grab::Pack
+            )
+            .await,
+            Some(17)
+        );
+    }
+}

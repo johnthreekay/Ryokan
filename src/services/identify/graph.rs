@@ -264,6 +264,17 @@ impl Franchise {
     pub fn entry(&self, id: i64) -> Option<&EntryCard> {
         self.entries.iter().find(|e| e.id == id)
     }
+
+    /// Whether an entry of the target's main chain besides it is known to
+    /// sit in TVDB season `season`, so a title tagged with that season can
+    /// be told apart from the target's.
+    pub fn knows_another_in_season(&self, season: i32) -> bool {
+        self.entries.iter().enumerate().any(|(i, entry)| {
+            i != self.target
+                && entry.on_chain
+                && entry.frames.tvdb.iter().any(|(s, _)| *s == season)
+        })
+    }
 }
 
 impl FranchiseGraph {
