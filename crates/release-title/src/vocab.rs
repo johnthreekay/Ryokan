@@ -794,7 +794,7 @@ pub(super) fn name_says_sequel(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::release_title::lexer::lex;
+    use crate::lexer::lex;
 
     fn class_of(word: &str) -> Class {
         classify(&lex(word).toks[0])

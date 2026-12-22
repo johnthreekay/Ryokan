@@ -412,7 +412,7 @@ pub fn parse_release_revision(name: &str) -> ReleaseRevision {
 #[cfg(test)]
 mod tests {
     use super::{parse_episode_span, parse_episode_span_for};
-    use crate::services::release_title::SeriesAnchors;
+    use crate::SeriesAnchors;
 
     fn first(name: &str, aliases: &[&str]) -> Option<i32> {
         parse_episode_span_for(&name.to_lowercase(), &SeriesAnchors::new(aliases)).map(|s| s.first)
@@ -844,7 +844,7 @@ mod tests {
     /// 1546657, 2088594).
     #[test]
     fn a_special_word_beside_the_episode_word_names_no_tv_episode() {
-        use crate::services::release_title::parse;
+        use crate::parse;
         use std::collections::HashSet;
         let cases: &[(&str, &[&str])] = &[
             (

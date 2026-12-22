@@ -12,14 +12,12 @@
 //!   number right after the series' own name counts here, and a number
 //!   inside that name (`Mob Psycho 100`) never does.
 //!
-//! The rule order is load-bearing; see `AGENTS.md` in this directory.
+//! The rule order is load-bearing; see this crate's `AGENTS.md`.
 
 mod anchors;
 #[cfg(test)]
-mod bench;
-#[cfg(test)]
 mod corpus;
-pub(crate) mod file_mode;
+pub mod file_mode;
 #[cfg(test)]
 mod fixed;
 mod lexer;
@@ -31,6 +29,7 @@ use std::collections::HashSet;
 
 pub use anchors::{ExtraNumber, SeriesAnchors};
 pub use file_mode::ReleaseRevision;
+pub use normalize::fold;
 pub use vocab::roman_value;
 
 /// Ranges wider than this name no slots (`1-1000` mega-batches); the

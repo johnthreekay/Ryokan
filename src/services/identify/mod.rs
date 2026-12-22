@@ -66,10 +66,9 @@ pub use load::{
 };
 
 use crate::services::misgrab::verdict::content_tokens;
-use crate::services::release_title::{self, ParsedTitle};
+use crate::services::release_title::{self, ParsedTitle, fold};
 use graph::{Field, NameFields};
 use names::NameForm;
-pub(crate) use names::fold;
 use structure::{Claims, Fit, Fits};
 
 /// Which tier a rival's veto rests on.
@@ -825,10 +824,10 @@ impl TitleView {
         Self {
             name: zones.names.first().cloned().unwrap_or_default(),
             latin,
-            cjk_text: names::fold(&zones.names.join(" ")),
+            cjk_text: fold(&zones.names.join(" ")),
             numbers,
             notes_latin: notes.iter().flat_map(|f| f.latin.iter().cloned()).collect(),
-            notes_text: names::fold(&zones.notes.join(" ")),
+            notes_text: fold(&zones.notes.join(" ")),
             notes,
             continued,
             claims: Claims::of(parsed, mains.iter().find_map(|f| f.part)),

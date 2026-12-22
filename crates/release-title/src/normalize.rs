@@ -55,6 +55,46 @@ pub(super) fn normalize(input: &str) -> Normalized {
     }
 }
 
+/// Lowercase, apostrophes deleted, diacritics folded.
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\'' | '\u{2018}' | '\u{2019}' | '`' | '\u{02BC}' | '\u{00B4}' => {}
+            _ => {
+                for lower in c.to_lowercase() {
+                    out.push(fold_char(lower));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fold_char(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' => 'i',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ś' | 'š' => 's',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ł' => 'l',
+        'ř' => 'r',
+        'ť' => 't',
+        'ď' => 'd',
+        // Full-width forms (`ＳＰＹ`) fold onto ASCII.
+        '\u{FF10}'..='\u{FF19}' | '\u{FF41}'..='\u{FF5A}' => {
+            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+        }
+        _ => c,
+    }
+}
+
 /// `BDRip.10.bits.DD`, `HEVC 10 bit`: joined into the word the vocabulary
 /// knows (`10bits`), so that no rule reads the number as an episode.
 /// `10 Bit by Bit` is an episode and its title: words that go on as a

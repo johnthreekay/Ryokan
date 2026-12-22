@@ -714,9 +714,9 @@ fn animetosho_labels() -> Vec<Value> {
         .collect()
 }
 
-/// Every title in every corpus, including the unverified listing sample
-/// and the AnimeTosho corpus.
-fn all_titles() -> Vec<String> {
+/// Every title in the repo's own corpora, the unverified listing sample
+/// included.
+fn in_repo_titles() -> Vec<String> {
     let mut titles = Vec::new();
     for path in json_files(&fixture_dir("nyaa-titles")) {
         for case in cases(&load(&path), &path) {
@@ -737,6 +737,13 @@ fn all_titles() -> Vec<String> {
             }
         }
     }
+    titles
+}
+
+/// Every title in every corpus, including the unverified listing sample
+/// and the AnimeTosho corpus.
+fn all_titles() -> Vec<String> {
+    let mut titles = in_repo_titles();
     titles.extend(
         animetosho("titles.jsonl.gz")
             .iter()
@@ -779,6 +786,109 @@ fn readings_are_consistent_on_every_corpus_title() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Ryokan's default episode name, rendered for every corpus title's show
+/// name (extras releases skipped), reads back as written whatever the
+/// episode is called: the library scanner reads these names with no series
+/// knowledge (`... - S01E24 - 2.5 Dimensional Ririsa.mkv` is not a half
+/// episode).
+#[test]
+fn default_episode_names_read_back() {
+    use ryokan::services::naming::{self, NameContext, TemplateKind};
+    const EPISODE_TITLES: &[&str] = &[
+        "",
+        "2.5 Dimensional Ririsa",
+        "Episode 10.5",
+        "The Final Battle",
+        "Final",
+        "Part 2",
+        "100 Years Later",
+        "Opening Night",
+        "Preview",
+        "Ending",
+        "Special Training",
+        "Season 2",
+        "(2023)",
+    ];
+    let mut names: Vec<String> = in_repo_titles()
+        .iter()
+        .map(|t| release_title::parse(t))
+        .filter(|p| !p.extra)
+        .filter_map(|p| p.series_title)
+        .collect();
+    names.sort();
+    names.dedup();
+    let mut failures = Vec::new();
+    for series in &names {
+        for title in EPISODE_TITLES {
+            for (season, first, last) in [(1, 5, 5), (2, 12, 13), (0, 3, 3)] {
+                let ctx = NameContext {
+                    series_title: series.clone(),
+                    season_number: season,
+                    episode_number: first,
+                    episode_last: last,
+                    episode_title: title.to_string(),
+                    ext: "mkv".to_string(),
+                    ..Default::default()
+                };
+                let Ok(rendered) = naming::render(
+                    TemplateKind::EpisodeFile,
+                    naming::DEFAULT_EPISODE_FILE_FORMAT,
+                    &ctx,
+                ) else {
+                    continue;
+                };
+                let span =
+                    ryokan::services::media::parse_episode_span(&rendered.name.to_lowercase());
+                if !span
+                    .is_some_and(|s| s.season == Some(season) && s.first == first && s.last == last)
+                {
+                    failures.push(format!("{} -> {span:?}", rendered.name));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {} show names write a file name that does not read back:\n{}",
+        failures.len(),
+        names.len(),
+        failures[..failures.len().min(30)].join("\n")
+    );
+}
+
+/// `cargo t --test release_title_corpora classify_dump --run-ignored only
+/// --no-capture` prints `classify_filename`'s answer for every corpus
+/// title as JSON lines, for diffing a source-classification change.
+#[test]
+#[ignore]
+fn classify_dump() {
+    use ryokan::services::source_filename::classify_filename;
+    let mut titles = in_repo_titles();
+    titles.sort();
+    titles.dedup();
+    for title in titles {
+        let fc = classify_filename(&title);
+        let mut evidence: Vec<String> = fc
+            .evidence
+            .iter()
+            .map(|e| format!("{:?}:{:.2}:{}", e.source, e.confidence, e.detail))
+            .collect();
+        evidence.sort();
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "title": title,
+                "evidence": evidence,
+                "resolution": format!("{:?}", fc.resolution),
+                "remux": fc.is_remux,
+                "bdmv": fc.is_bdmv,
+                "web": format!("{:?}", fc.web_kind),
+                "group": fc.release_group,
+            })
+        );
+    }
 }
 
 // ── The AnimeTosho corpus ────────────────────────────────────────────

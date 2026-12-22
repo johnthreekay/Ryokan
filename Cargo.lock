@@ -2354,6 +2354,7 @@ dependencies = [
  "reqwest",
  "rstest",
  "ruzstd",
+ "ryokan-release-title",
  "scraper",
  "serde",
  "serde_json",
@@ -2375,6 +2376,17 @@ dependencies = [
  "utoipa-swagger-ui",
  "walkdir 3.1.1",
  "wiremock",
+]
+
+[[package]]
+name = "ryokan-release-title"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "insta",
+ "regex-lite",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

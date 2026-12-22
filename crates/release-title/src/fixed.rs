@@ -427,7 +427,7 @@ fn a_bracketed_name_that_opens_with_its_number_is_no_episode() {
 /// importing episode 2 retired the whole series' files.
 #[test]
 fn an_audio_layout_count_is_no_tag() {
-    use crate::services::media;
+    use crate::file_mode as media;
     // Real files of https://nyaa.si/view/1227493 (sxales, Gundam 0083 BD pack).
     for (name, ep) in [
         (

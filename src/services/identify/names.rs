@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use regex_lite::Regex;
 
 use crate::services::auto_search::{is_generic_title_token, sole_bracket_group};
-use crate::services::release_title;
+use crate::services::release_title::{self, fold};
 
 /// Words that say what kind of thing a name is, not which one; on top of
 /// the auto-search's generic list.
@@ -233,46 +233,6 @@ pub(super) fn same_but_for_kind_words(a: &str, b: &str) -> bool {
         rest = after;
     }
     true
-}
-
-/// Lowercase, apostrophes deleted, diacritics folded.
-pub(crate) fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\'' | '\u{2018}' | '\u{2019}' | '`' | '\u{02BC}' | '\u{00B4}' => {}
-            _ => {
-                for lower in c.to_lowercase() {
-                    out.push(fold_char(lower));
-                }
-            }
-        }
-    }
-    out
-}
-
-fn fold_char(c: char) -> char {
-    match c {
-        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-        'ç' | 'ć' | 'č' => 'c',
-        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
-        'ì' | 'í' | 'î' | 'ï' | 'ī' | 'į' => 'i',
-        'ñ' | 'ń' | 'ň' => 'n',
-        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => 'o',
-        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => 'u',
-        'ý' | 'ÿ' => 'y',
-        'ś' | 'š' => 's',
-        'ź' | 'ż' | 'ž' => 'z',
-        'ł' => 'l',
-        'ř' => 'r',
-        'ť' => 't',
-        'ď' => 'd',
-        // Full-width forms (`ＳＰＹ`) fold onto ASCII.
-        '\u{FF10}'..='\u{FF19}' | '\u{FF41}'..='\u{FF5A}' => {
-            char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
-        }
-        _ => c,
-    }
 }
 
 enum Token {

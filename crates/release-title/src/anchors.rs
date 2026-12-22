@@ -11,9 +11,8 @@
 //! lone `.5` / `_5`, is not an episode.
 
 use super::lexer::{Kind, lex};
-use super::normalize::normalize;
+use super::normalize::{fold, normalize};
 use super::vocab::{Class, EXTRA_LABELS, classify, name_says_sequel};
-use crate::services::identify::fold;
 
 /// One word of the title text the anchors are matched against.
 #[derive(Debug, Clone)]
@@ -389,7 +388,7 @@ pub(super) fn title_words(toks: &[super::lexer::Tok], skip: &[bool], class: &[Cl
 
 #[cfg(test)]
 mod tests {
-    use crate::services::release_title::{ExtraNumber, SeriesAnchors, parse};
+    use crate::{ExtraNumber, SeriesAnchors, parse};
 
     fn read(title: &str, aliases: &[&str]) -> Vec<i32> {
         let mut eps: Vec<i32> = parse(title)

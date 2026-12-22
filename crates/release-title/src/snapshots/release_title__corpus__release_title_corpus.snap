@@ -1,5 +1,5 @@
 ---
-source: src/services/release_title/corpus.rs
+source: crates/release-title/src/corpus.rs
 expression: "lines.join(\"\\n\")"
 ---
 (OVA) BOUNTY DOG -月面のイブ- (LD 640x480)

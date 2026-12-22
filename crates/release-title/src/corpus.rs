@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::parse;
 
 pub(super) fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 
 pub(super) fn load(path: &Path) -> Value {
@@ -94,8 +94,8 @@ fn snapshot_line(title: &str) -> String {
 }
 
 /// Every corpus title's reading. A change here is a behavior change:
-/// review the diff (`INSTA_UPDATE=always cargo t release_title::corpus`
-/// rewrites it) and pin anything deliberate with a corpus case.
+/// review the diff (`INSTA_UPDATE=always cargo nextest run -p
+/// ryokan-release-title corpus::` rewrites it) and pin anything deliberate with a corpus case.
 #[test]
 fn every_corpus_title_reads_as_snapshotted() {
     let mut titles: Vec<String> = verified_titles().into_iter().collect();
@@ -106,80 +106,9 @@ fn every_corpus_title_reads_as_snapshotted() {
     insta::assert_snapshot!("release_title_corpus", lines.join("\n"));
 }
 
-/// Ryokan's default episode name, rendered for every corpus title's show
-/// name (extras releases skipped), reads back as written whatever the
-/// episode is called: the library scanner reads these names with no series
-/// knowledge (`... - S01E24 - 2.5 Dimensional Ririsa.mkv` is not a half
-/// episode).
-#[test]
-fn default_episode_names_read_back() {
-    use crate::services::naming::{self, NameContext, TemplateKind};
-    const EPISODE_TITLES: &[&str] = &[
-        "",
-        "2.5 Dimensional Ririsa",
-        "Episode 10.5",
-        "The Final Battle",
-        "Final",
-        "Part 2",
-        "100 Years Later",
-        "Opening Night",
-        "Preview",
-        "Ending",
-        "Special Training",
-        "Season 2",
-        "(2023)",
-    ];
-    let mut names: Vec<String> = verified_titles()
-        .into_iter()
-        .chain(sample_titles())
-        .map(|t| parse(&t))
-        .filter(|p| !p.extra)
-        .filter_map(|p| p.series_title)
-        .collect();
-    names.sort();
-    names.dedup();
-    let mut failures = Vec::new();
-    for series in &names {
-        for title in EPISODE_TITLES {
-            for (season, first, last) in [(1, 5, 5), (2, 12, 13), (0, 3, 3)] {
-                let ctx = NameContext {
-                    series_title: series.clone(),
-                    season_number: season,
-                    episode_number: first,
-                    episode_last: last,
-                    episode_title: title.to_string(),
-                    ext: "mkv".to_string(),
-                    ..Default::default()
-                };
-                let Ok(rendered) = naming::render(
-                    TemplateKind::EpisodeFile,
-                    naming::DEFAULT_EPISODE_FILE_FORMAT,
-                    &ctx,
-                ) else {
-                    continue;
-                };
-                let span =
-                    crate::services::media::parse_episode_span(&rendered.name.to_lowercase());
-                if !span
-                    .is_some_and(|s| s.season == Some(season) && s.first == first && s.last == last)
-                {
-                    failures.push(format!("{} -> {span:?}", rendered.name));
-                }
-            }
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "{} of {} show names write a file name that does not read back:\n{}",
-        failures.len(),
-        names.len(),
-        failures[..failures.len().min(30)].join("\n")
-    );
-}
-
-/// `RT_TITLES=$'title one\ntitle two' cargo nextest run --features
-/// test-support --lib release_title::corpus::dump --run-ignored only
-/// --no-capture` prints each title's parse; a line `title<TAB>alias|alias`
+/// `RT_TITLES=$'title one\ntitle two' cargo nextest run -p
+/// ryokan-release-title corpus::dump --run-ignored only --no-capture`
+/// prints each title's parse; a line `title<TAB>alias|alias`
 /// adds the series-aware reading (`for_series`).
 #[test]
 #[ignore = "debugging aid: RT_TITLES"]
@@ -228,12 +157,12 @@ fn file_dump() {
     for line in files.lines().filter(|t| !t.trim().is_empty()) {
         let (name, aliases) = line.split_once('\t').unwrap_or((line, ""));
         let lower = name.to_lowercase();
-        let new = crate::services::media::parse_episode_span(&lower);
+        let new = super::file_mode::parse_episode_span(&lower);
         eprintln!("== {name}\n   new={new:?}");
         if !aliases.is_empty() {
             let aliases: Vec<&str> = aliases.split('|').collect();
             let anchors = super::SeriesAnchors::new(&aliases);
-            let named = crate::services::media::parse_episode_span_for(&lower, &anchors);
+            let named = super::file_mode::parse_episode_span_for(&lower, &anchors);
             eprintln!("   for={named:?}");
         }
     }
@@ -299,8 +228,8 @@ fn big_corpus_dump() {
         let anchors = super::SeriesAnchors::new(&[name.as_str()]);
         for f in d["files"].as_array().into_iter().flatten() {
             let file = f[0].as_str().unwrap_or_default();
-            let span = crate::services::media::parse_file_path(file);
-            let named = crate::services::media::parse_file_path_for(file, &anchors);
+            let span = super::file_mode::parse_file_path(file);
+            let named = super::file_mode::parse_file_path_for(file, &anchors);
             writeln!(
                 out,
                 "{}",

@@ -531,7 +531,7 @@ fn name_year(ctx: &Ctx) -> Option<i32> {
 /// The shared revision grammar (`media::parse_release_revision`), plus a
 /// `v2` glued to a closing bracket (`[Eng-Subs]v2`), which it misses.
 fn revision(title: &str) -> super::ReleaseRevision {
-    let mut rev = crate::services::media::parse_release_revision(title);
+    let mut rev = super::file_mode::parse_release_revision(title);
     if rev.version == 1 {
         let lower = title.to_lowercase();
         // Every `]v` / `)v`, not just the first: `[Group]Vinland ... [1080p]v2`.

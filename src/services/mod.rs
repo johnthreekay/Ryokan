@@ -44,7 +44,7 @@ pub mod manual_import;
 pub mod progress;
 pub mod quality;
 pub mod relative_time;
-pub mod release_title;
+pub use ::release_title;
 pub mod task_registry;
 
 pub mod rss;
