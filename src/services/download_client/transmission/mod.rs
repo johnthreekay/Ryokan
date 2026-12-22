@@ -7,8 +7,11 @@
 //!   id rotates on a daemon restart, so a 409 mid-stream means re-capture
 //!   and retry once ([`send`](TransmissionClient::send) does both).
 //! - Auth is HTTP Basic; bad credentials are a 401, not an RPC error.
-//! - 4.x has native `labels`, but no server-side label filter: scoping
-//!   filters `labels` here.
+//! - Labels came in two steps: 3.00 (rpc-version 16) reads and writes
+//!   them on `torrent-get` / `torrent-set` but silently ignores them on
+//!   `torrent-add`, which takes them from 4.0 (rpc-version 17). 2.94 has
+//!   none. There is no server-side label filter: scoping filters `labels`
+//!   here.
 //! - File selection is wanted/unwanted through the parallel
 //!   `files-wanted` / `files-unwanted` index arrays. Priority is a
 //!   separate axis left alone.
@@ -35,6 +38,11 @@ use super::{
 };
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
+
+/// The first `rpc-version` with labels at all (Transmission 3.00).
+const RPC_WITH_LABELS: i64 = 16;
+/// The first `rpc-version` whose `torrent-add` takes them (4.0).
+const RPC_WITH_LABELS_ON_ADD: i64 = 17;
 
 /// Same 10s budget as qBit and Deluge.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -225,6 +233,48 @@ impl TransmissionClient {
             .ok_or_else(|| format!("Transmission: torrent {} not found", info_hash))
     }
 
+    /// The daemon's version string and `rpc-version`. An `Err` for one
+    /// with no labels: `list_scoped` would never show a torrent added
+    /// there, so its grab would read as removed from the client.
+    async fn session_version(&self) -> Result<(String, Option<i64>), String> {
+        let args = self
+            .send("session-get", json!({"fields": ["version", "rpc-version"]}))
+            .await?;
+        let version = args
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let rpc_version = args.get("rpc-version").and_then(|v| v.as_i64());
+        if rpc_version.is_some_and(|v| v < RPC_WITH_LABELS) {
+            return Err(format!(
+                "Transmission {version} has no labels, so Ryokan can't tell its downloads from your others. Update Transmission to 3.00 or later."
+            ));
+        }
+        Ok((version, rpc_version))
+    }
+
+    /// Label a torrent this client just added, for a daemon that ignored
+    /// the label on the add. One that can't be labeled is taken back out,
+    /// so a failed grab leaves no download nobody follows. Its files stay:
+    /// they may have been in the folder before the add.
+    async fn label_added(&self, hash: &str) -> Result<(), String> {
+        let Err(e) = self
+            .send(
+                "torrent-set",
+                json!({"ids": [hash], "labels": [self.label]}),
+            )
+            .await
+        else {
+            return Ok(());
+        };
+        let _ = self.delete(hash, false).await;
+        Err(format!(
+            "Transmission did not take the label \"{}\": {e}",
+            self.label
+        ))
+    }
+
     /// `torrent-add`, natively paused or not.
     async fn add_torrent_inner(
         &self,
@@ -232,6 +282,7 @@ impl TransmissionClient {
         info_hash: &str,
         paused: bool,
     ) -> Result<AddOutcome, String> {
+        let (_, rpc_version) = self.session_version().await?;
         let args = self
             .send(
                 "torrent-add",
@@ -259,6 +310,14 @@ impl TransmissionClient {
             }
             return Ok(AddOutcome::AlreadyPresent);
         }
+        if rpc_version.is_some_and(|v| v < RPC_WITH_LABELS_ON_ADD) {
+            // The answer's own hash: the caller's may be empty.
+            let hash = args
+                .pointer("/torrent-added/hashString")
+                .and_then(|v| v.as_str())
+                .unwrap_or(info_hash);
+            self.label_added(hash).await?;
+        }
         Ok(AddOutcome::Added)
     }
 }
@@ -266,15 +325,7 @@ impl TransmissionClient {
 #[async_trait]
 impl DownloadClient for TransmissionClient {
     async fn test(&self) -> Result<String, String> {
-        let args = self
-            .send("session-get", json!({"fields": ["version", "rpc-version"]}))
-            .await?;
-        let version = args
-            .get("version")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-        Ok(version)
+        Ok(self.session_version().await?.0)
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {

@@ -47,7 +47,7 @@ Every impl has a distinct "things Ryokan added" filter so `list_scoped` never re
 
 - **qBit**: `?category=<config.qbit_category>` (default `anime`)
 - **Deluge**: Label plugin (auto-enabled on first connect; see Deluge quirks)
-- **Transmission**: native labels on 4.x, save-path prefix fallback on older
+- **Transmission**: native labels, 3.00 or later (see Transmission quirks). There is no save-path fallback
 - **rtorrent**: `custom1` field (the ruTorrent label convention)
 - **SAB**: `cat=<label>` — same field doubles as the post-processing target directory selector; mirrors the qBit category convention
 
@@ -143,7 +143,7 @@ What each impl can honor:
 
 - **CSRF session handshake.** Every first request returns 409 + `X-Transmission-Session-Id` header that must echo on every subsequent request. Session ID rotates on daemon restart; mid-stream 409 means re-capture and retry once. The `send` helper handles both transparently.
 - Auth is **HTTP Basic**, not RPC-level — wrong creds surface as 401, not an RPC envelope error.
-- Native labels in 4.x; Ryokan filters `labels.contains(self.label)` client-side (RPC has no server-side label filter).
+- **Labels came in two steps.** 3.00 (rpc-version 16, still Debian 12's and Ubuntu 22.04's package) has them on `torrent-get` / `torrent-set` but silently drops them from `torrent-add`; 4.0 (17) takes them there too. An add asks `session-get` first and, below 17, labels the new torrent itself; a torrent that can't be labeled is taken back out (files kept) and the add fails. 2.94 and older have no labels, so Test and every add refuse them before anything is sent. Ryokan filters `labels.contains(self.label)` client-side (RPC has no server-side label filter).
 - File-selection is **0/1 (unwanted/wanted)** via parallel `files-wanted: [idx]` / `files-unwanted: [idx]` arrays. Priority high/normal/low is a *separate* axis Ryokan deliberately doesn't touch.
 - Duplicate-add surfaces as `torrent-duplicate` key inside `result: "success"` envelope (not as an error). No message parsing.
 - **Completion is `percentDone >= 1.0`**, NOT `isFinished`. `isFinished` means "hit seed ratio/time target" (user-defined stop condition), not "download complete." It feeds `DownloadItem::seeding_done` together with the ratio fields (#228); `list_scoped` also makes a best-effort `session-get` for the daemon's global ratio limit.

@@ -43,7 +43,7 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
     - **Username** / **Password**: your `USER` and `PASS`
     - **Label**: `ryokan-anime`
 
-    Labels need Transmission 4.x. On 3.x and earlier, Ryokan tells its torrents apart by their save folder instead.
+    Ryokan needs Transmission 3.00 or later. Older versions have no labels, so Ryokan can't tell its own torrents from your others.
 
     !!! note "Session IDs"
         Ryokan handles Transmission's session IDs itself, so you don't need to do anything when Transmission restarts.

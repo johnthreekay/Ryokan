@@ -1,0 +1,236 @@
+//! The label across Transmission versions, against a small stateful daemon:
+//! a torrent Ryokan adds has to be in its own list afterwards, or its grab
+//! is marked removed from the client and never imported.
+//!
+//! 3.00 (rpc-version 16) ignores `labels` on `torrent-add` and takes them on
+//! `torrent-set`; 4.x takes both; 2.94 (rpc-version 15) has none.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+use super::fixture::{TEST_SESSION_ID, install_session_handshake};
+use crate::services::download_client::transmission::TransmissionClient;
+use crate::services::download_client::{AddOutcome, DownloadClient};
+
+const URL: &str = "https://nyaa.si/download/2090644.torrent";
+const NAME: &str = "[SubsPlease] Sousou no Frieren S2 - 10 (480p) [E441F1A4].mkv";
+const HASH: &str = "4cb540c1e333616f203a899488b8ab6b3cc0d512";
+
+/// What the daemon holds and was asked, for one torrent.
+#[derive(Default)]
+struct Held {
+    added: bool,
+    labels: Vec<String>,
+    calls: Vec<(String, Value)>,
+}
+
+impl Held {
+    fn calls_to(&self, name: &str) -> Vec<Value> {
+        self.calls
+            .iter()
+            .filter(|(method, _)| method == name)
+            .map(|(_, args)| args.clone())
+            .collect()
+    }
+}
+
+struct Daemon {
+    version: &'static str,
+    rpc_version: i64,
+    held: Arc<Mutex<Held>>,
+}
+
+fn label_list(args: &Value) -> Option<Vec<String>> {
+    let labels = args["labels"].as_array()?;
+    Some(
+        labels
+            .iter()
+            .filter_map(|l| l.as_str().map(String::from))
+            .collect(),
+    )
+}
+
+impl Respond for Daemon {
+    fn respond(&self, req: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let name = body["method"].as_str().unwrap().to_string();
+        let args = body["arguments"].clone();
+        let mut held = self.held.lock().unwrap();
+        held.calls.push((name.clone(), args.clone()));
+        let mut result = "success";
+        let answer = match name.as_str() {
+            "session-get" => json!({"version": self.version, "rpc-version": self.rpc_version}),
+            "torrent-add" => {
+                let key = if held.added {
+                    "torrent-duplicate"
+                } else {
+                    held.added = true;
+                    if self.rpc_version >= 17 {
+                        held.labels = label_list(&args).unwrap_or_default();
+                    }
+                    "torrent-added"
+                };
+                json!({key: {"hashString": HASH, "id": 1, "name": NAME}})
+            }
+            "torrent-set" => {
+                match label_list(&args) {
+                    // The daemon's own answer to a comma in a label.
+                    Some(labels) if labels.iter().any(|l| l.contains(',')) => {
+                        result = "labels cannot contain comma (,) character";
+                    }
+                    Some(labels) if self.rpc_version >= 16 => held.labels = labels,
+                    _ => {}
+                }
+                json!({})
+            }
+            "torrent-remove" => {
+                held.added = false;
+                json!({})
+            }
+            "torrent-get" => {
+                let torrents = if held.added {
+                    json!([{
+                        "id": 1, "hashString": HASH, "name": NAME,
+                        "totalSize": 387_239_526, "percentDone": 0.17, "status": 4,
+                        "downloadDir": "/downloads", "labels": held.labels,
+                        "files": [{"name": NAME, "length": 387_239_526, "bytesCompleted": 0}],
+                        "fileStats": [{"wanted": true}],
+                    }])
+                } else {
+                    json!([])
+                };
+                json!({"torrents": torrents})
+            }
+            _ => json!({}),
+        };
+        ResponseTemplate::new(200).set_body_json(json!({"result": result, "arguments": answer}))
+    }
+}
+
+async fn daemon(
+    version: &'static str,
+    rpc_version: i64,
+    label: &str,
+) -> (MockServer, TransmissionClient, Arc<Mutex<Held>>) {
+    let server = MockServer::start().await;
+    install_session_handshake(&server).await;
+    let held = Arc::new(Mutex::new(Held::default()));
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("x-transmission-session-id", TEST_SESSION_ID))
+        .respond_with(Daemon {
+            version,
+            rpc_version,
+            held: held.clone(),
+        })
+        .mount(&server)
+        .await;
+    let client = TransmissionClient::new(&server.uri(), "", "", label);
+    (server, client, held)
+}
+
+async fn listed(client: &TransmissionClient) -> Vec<String> {
+    client
+        .list_scoped()
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|item| item.hash)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_torrent_added_on_3_00_is_in_ryokans_list() {
+    let (_server, client, _) = daemon("3.00 (bb6b5a062e)", 16, "ryokan-anime").await;
+    let outcome = client.add_torrent(URL, HASH).await.expect("add");
+    assert_eq!(outcome, AddOutcome::Added);
+    assert_eq!(listed(&client).await, [HASH]);
+}
+
+/// The file picker's add and the narrowed one go through the same labeling.
+#[tokio::test]
+async fn the_other_adds_are_in_the_list_on_3_00_too() {
+    let (_server, client, _) = daemon("3.00 (bb6b5a062e)", 16, "ryokan-anime").await;
+    client.add_torrent_paused(URL, HASH).await.expect("paused");
+    assert_eq!(listed(&client).await, [HASH]);
+
+    let (_server, client, _) = daemon("3.00 (bb6b5a062e)", 16, "ryokan-anime").await;
+    client
+        .add_torrent_with_file_filter(URL, HASH, &mut |_| None)
+        .await
+        .expect("narrowed");
+    assert_eq!(listed(&client).await, [HASH]);
+}
+
+/// A release whose hash no source gave is labeled by the hash in the answer.
+#[tokio::test]
+async fn an_add_with_no_known_hash_is_labeled_on_3_00() {
+    let (_server, client, _) = daemon("3.00 (bb6b5a062e)", 16, "ryokan-anime").await;
+    client.add_torrent(URL, "").await.expect("add");
+    assert_eq!(listed(&client).await, [HASH]);
+}
+
+/// 4.x has the label from the add. Writing it again would drop any label the
+/// user's own torrent-added script put beside it.
+#[tokio::test]
+async fn a_torrent_added_on_4_x_is_not_labeled_twice() {
+    let (_server, client, held) = daemon("4.0.5 (a6fe2a64aa)", 17, "ryokan-anime").await;
+    client.add_torrent(URL, HASH).await.expect("add");
+    assert_eq!(listed(&client).await, [HASH]);
+    assert!(held.lock().unwrap().calls_to("torrent-set").is_empty());
+}
+
+/// Left in Transmission, it would download with no grab behind it, once for
+/// every release a search tries next.
+#[tokio::test]
+async fn a_new_torrent_3_00_will_not_label_is_taken_back_out_and_the_add_fails() {
+    let (_server, client, held) = daemon("3.00 (bb6b5a062e)", 16, "anime,ryokan").await;
+    let err = client.add_torrent(URL, HASH).await.unwrap_err();
+    assert!(err.contains("labels cannot contain comma"), "{err}");
+    assert_eq!(
+        held.lock().unwrap().calls_to("torrent-remove"),
+        [json!({"ids": [HASH], "delete-local-data": false})]
+    );
+}
+
+/// One already in Transmission is somebody's: never taken out.
+#[tokio::test]
+async fn a_torrent_already_there_is_never_taken_out_over_its_label() {
+    let (_server, client, held) = daemon("3.00 (bb6b5a062e)", 16, "anime,ryokan").await;
+    held.lock().unwrap().added = true;
+    let outcome = client.add_torrent(URL, HASH).await.expect("add");
+    assert_eq!(outcome, AddOutcome::AlreadyPresent);
+    assert!(held.lock().unwrap().calls_to("torrent-remove").is_empty());
+}
+
+#[tokio::test]
+async fn a_version_with_no_labels_is_refused_by_test_and_before_any_add() {
+    let (_server, client, held) = daemon("2.94 (d8e60ee44f)", 15, "ryokan-anime").await;
+    let refusal = client.test().await.unwrap_err();
+    assert!(
+        refusal.contains("2.94") && refusal.contains("3.00 or later"),
+        "{refusal}"
+    );
+    assert_eq!(client.add_torrent(URL, HASH).await.unwrap_err(), refusal);
+    assert_eq!(
+        client.add_torrent_paused(URL, HASH).await.unwrap_err(),
+        refusal
+    );
+    assert_eq!(
+        client
+            .add_torrent_with_file_filter(URL, HASH, &mut |_| None)
+            .await
+            .unwrap_err(),
+        refusal
+    );
+    assert!(held.lock().unwrap().calls_to("torrent-add").is_empty());
+}
+
+#[tokio::test]
+async fn test_answers_the_version_on_3_00() {
+    let (_server, client, _) = daemon("3.00 (bb6b5a062e)", 16, "ryokan-anime").await;
+    assert_eq!(client.test().await.as_deref(), Ok("3.00 (bb6b5a062e)"));
+}

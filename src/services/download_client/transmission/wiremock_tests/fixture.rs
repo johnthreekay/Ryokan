@@ -59,9 +59,23 @@ pub(super) async fn install_rpc_error(server: &MockServer, method_name: &str, re
 }
 
 /// A mock server with the handshake installed and a client pointed at it.
+/// `session-get`, which every add asks first, answers as a current daemon;
+/// a test's own `session-get` mock wins over it.
 pub(super) async fn new_fixture() -> (MockServer, TransmissionClient) {
     let server = MockServer::start().await;
     install_session_handshake(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("x-transmission-session-id", TEST_SESSION_ID))
+        .and(body_partial_json(json!({"method": "session-get"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": {"version": "4.1.1", "rpc-version": 19},
+            "tag": 0,
+        })))
+        .with_priority(u8::MAX)
+        .mount(&server)
+        .await;
     let client = TransmissionClient::new(&server.uri(), "", "", "ryokan-test");
     (server, client)
 }

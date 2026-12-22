@@ -130,8 +130,8 @@ pub trait DownloadClient: Send + Sync {
     ) -> Result<SelectiveOutcome, String>;
 
     /// Only the items Ryokan added: qBit by category, Deluge by label,
-    /// Transmission by label (4.x) or save-path prefix, rTorrent by
-    /// `custom1`, SABnzbd by category.
+    /// Transmission by label (3.00 or later), rTorrent by `custom1`,
+    /// SABnzbd by category.
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
 
     /// Files inside a torrent; empty while metadata isn't in yet (qBit
