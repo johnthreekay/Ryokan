@@ -33,13 +33,13 @@ The preview has one row per series. The checkbox at its left controls whether th
 - **New series** (green): found on AniList and not in your library. Importing adds it.
 - **Already in library** (blue): matches a series you already have.
 - **No match** (gray): AniList found nothing for the name Ryokan read. You can't tick its checkbox until it has a match.
-- **Skipped**: you unticked the series.
+- **Skipped**: the series isn't ticked.
 
 Under the title, **From "..."** is the name Ryokan read from your files.
 
 Two badges are worth checking:
 
-- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, or Ryokan isn't sure which season the files belong to. Files that would take the place of an episode you already have start unticked here. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
+- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, or the files could belong to another show or season. Files that would take the place of an episode you already have start unticked here. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
 - **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
 ### The file table
@@ -127,4 +127,4 @@ You can scan the same folder again. Episodes that were imported show as **Alread
 
 ---
 
-*Page last edited: 2026-12-21.*
+*Page last edited: 2026-12-22.*

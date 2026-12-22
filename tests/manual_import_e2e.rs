@@ -548,6 +548,40 @@ const MEDIA: &[Media] = &[
         2022,
         None,
     ),
+    (
+        1254,
+        "Saint Seiya",
+        "Saint Seiya: Knights of the Zodiac",
+        "TV",
+        114,
+        1986,
+        None,
+    ),
+    (
+        1253,
+        "Saint Seiya: Meiou Hades Meikai-hen",
+        "Saint Seiya: The Hades Chapter - Inferno",
+        "OVA",
+        12,
+        2005,
+        None,
+    ),
+    (101425, "Duel Masters!", "", "TV", 51, 2018, Some(113242)),
+    (113242, "Duel Masters!!", "", "TV", 51, 2019, None),
+    (1685, "Duel Masters", "", "TV", 26, 2002, None),
+    (10526, "Duel Masters Zero", "", "TV_SHORT", 25, 2007, None),
+    (3444, "The☆Ultraman", "", "TV", 50, 1979, None),
+    (3154, "GATCHAMAN", "GATCHAMAN", "OVA", 3, 1994, None),
+    (
+        2389,
+        "Kagaku Ninja-Tai Gatchaman",
+        "Gatchaman",
+        "TV",
+        105,
+        1972,
+        None,
+    ),
+    (100663, "ULTRAMAN", "ULTRAMAN", "ONA", 13, 2019, None),
 ];
 
 /// What AniList's search returns for each query, in its order. Any other
@@ -587,6 +621,12 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Durarara!!", &[6746, 20652]),
     ("SPY x FAMILY", &[140960, 142838]),
     ("Made in Abyss Movie 3 - Dawn of the Deep Soul", &[100643]),
+    ("Saint Seiya", &[1254]),
+    ("Saint Seiya The Hades Chapter - Inferno", &[1253]),
+    ("Duel Masters!", &[101425, 113242, 1685]),
+    ("Duel Masters", &[1685, 101425, 113242]),
+    ("The Ultraman", &[100663, 3444]),
+    ("Gatchaman", &[3154, 2389]),
 ];
 
 fn media_json(m: &Media) -> serde_json::Value {
@@ -712,6 +752,15 @@ async fn start_franchises() -> MockServer {
         (120089, 1, 1, 12, 140960, 1),
         (120089, 1, 13, 25, 142838, 1),
         (30983, 1, 1, i32::MAX, 235, 1),
+        // Two entries of a show can hold the same episodes.
+        (42444, 1, 1, 12, 1253, 1),
+        (42444, 1, 1, 114, 1254, 1),
+        (13549, 1, 1, 105, 2389, 1),
+        (13549, 1, 1, 3, 3154, 1),
+        // Nothing holds `Duel Masters!` or `The☆Ultraman`.
+        (46392, 1, 1, 26, 1685, 1),
+        (46392, 4, 1, 25, 10526, 1),
+        (80795, 1, 1, 13, 100663, 1),
     ])
     .await;
     mock
@@ -1041,6 +1090,55 @@ async fn an_unknown_sequel_s_offset_is_walked_from_anilist() {
             "{id}"
         );
     }
+}
+
+/// `S01` files whose TMDB season 1 is, or looks like, another entry's: the
+/// mappings file an OVA over the same episodes, or don't know the show and
+/// the search lists a namesake they do know.
+#[tokio::test]
+async fn a_season_one_stays_with_the_show_it_names() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    assert_proposed(&[
+        (
+            "[DragsterPS] Saint Seiya S01 [1080p] [Multi-Audio] [Multi-Subs]/[DragsterPS] Saint Seiya S01E03 [1080p] [Multi-Audio] [Multi-Subs] [33D82B70].mkv",
+            1254,
+            3,
+        ),
+        (
+            "Duel Masters! (2018)/Season 01/[YES] Duel Masters! (2018) - 01 (AniTV 1280x720 AVC AAC).mkv",
+            101425,
+            1,
+        ),
+        (
+            "The Ultraman (1979)/Season 01/The Ultraman (1979) - S01E05.mkv",
+            3444,
+            5,
+        ),
+        // The search picks the OVA, which holds 3 of the series' 105.
+        ("Gatchaman/Season 01/Gatchaman - S01E05.mkv", 2389, 5),
+    ])
+    .await;
+    stop_franchises().await;
+}
+
+/// `Duel Masters` and `Duel Masters!` are one name, so a season only the
+/// first has may be either's.
+#[tokio::test]
+async fn a_season_of_a_namesake_is_flagged_and_unticked() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let path = "Duel Masters! (2018)/Season 04/Duel Masters! (2018) - S04E05.mkv";
+    let (mut groups, _) = manual_import::group_files(vec![scanned(path)]);
+    let db = ryokan::test_support::in_memory_pool().await;
+    manual_import::match_groups(&db, &mut groups, &|| false).await;
+    let [g] = &groups[..] else {
+        panic!("{} groups", groups.len())
+    };
+    assert_eq!(g.picked().map(|e| e.id), Some(10526));
+    assert!(g.low_confidence && g.skipped);
     stop_franchises().await;
 }
 
@@ -1219,6 +1317,102 @@ mod imports {
         assert_eq!(report.files_replaced, 0, "{report:?}");
         assert_eq!(videos(&l.media.join("Durarara!! X2")), [kept]);
         assert_eq!(videos(&l.media.join("Durarara!!")), pack);
+        stop_franchises().await;
+    }
+
+    /// The 2018 show beside a library that holds the 2002 one at a lower
+    /// quality, with no recycle bin to bring an episode back from.
+    #[tokio::test]
+    async fn a_show_the_mappings_lack_replaces_nothing_of_its_namesake() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        let old = "[Eng Sub] Duel Masters (2002) - 01 [DVD x265 10bit AC3] v3.mkv";
+        let new = "[YES] Duel Masters! (2018) - 01 (AniTV 1280x720 AVC AAC).mkv";
+        put(&l.src.join(old));
+        let id = scan(&l, ImportMode::Move).await;
+        assert_eq!(confirm(&l, id).await.files_written, 1);
+        put(&l.src.join("Duel Masters! (2018)/Season 01").join(new));
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let report = confirm(&l, id).await;
+
+        assert_eq!(
+            (report.files_written, report.files_replaced),
+            (1, 0),
+            "{report:?}"
+        );
+        assert_eq!(videos(&l.media), [old, new]);
+        for (id, title) in [(1685, old), (101425, new)] {
+            let row = series::get_by_anilist_id(&l.state.db, id).await.unwrap();
+            let row = row.unwrap_or_else(|| panic!("{id} has no series"));
+            assert_eq!(videos(&l.media.join(&row.folder_name)), [title]);
+        }
+        stop_franchises().await;
+    }
+
+    /// AniList turns the scan's search away, and MAL answers it. The OVA's
+    /// detail is still cached from its own import, so a mapping through the
+    /// MAL id would find it.
+    #[tokio::test]
+    async fn a_match_from_mal_replaces_nothing_of_the_ova_on_its_episodes() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let anilist_mock = start_franchises().await;
+        anibridge::seed_mal_ids_for_tests(&[(1253, 1253), (1254, 1254)]).await;
+        let l = library().await;
+        let ova = "Saint Seiya_ The Hades Chapter - Inferno - S01E03 [DVD].mkv";
+        let new =
+            "[DragsterPS] Saint Seiya S01E03 [1080p] [Multi-Audio] [Multi-Subs] [33D82B70].mkv";
+        put(&l.src.join(ova));
+        let id = scan(&l, ImportMode::Move).await;
+        assert_eq!(confirm(&l, id).await.files_written, 1);
+        anilist::get_anime_detail(1253).await.unwrap();
+
+        Mock::given(body_string_contains("SEARCH_MATCH"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(&anilist_mock)
+            .await;
+        let mal_mock = MockServer::start().await;
+        unsafe {
+            std::env::set_var("JIKAN_API_BASE", mal_mock.uri());
+        }
+        Mock::given(method("GET"))
+            .and(path("/anime"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [{
+                "mal_id": 1254,
+                "title": "Saint Seiya",
+                "title_english": "Saint Seiya: Knights of the Zodiac",
+                "type": "TV",
+                "status": "Finished Airing",
+                "episodes": 114,
+                "year": 1986,
+            }]})))
+            .mount(&mal_mock)
+            .await;
+        put(&l
+            .src
+            .join("[DragsterPS] Saint Seiya S01 [1080p] [Multi-Audio] [Multi-Subs]")
+            .join(new));
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        let picked: Vec<_> = s.groups.iter().map(|g| g.picked().map(|e| e.id)).collect();
+        assert_eq!(picked, [Some(-1254)]);
+        assert!(!s.groups[0].low_confidence, "MAL's match is no guess");
+        let report = confirm(&l, id).await;
+
+        assert_eq!(
+            (report.files_written, report.files_replaced),
+            (1, 0),
+            "{report:?}"
+        );
+        assert_eq!(videos(&l.media), [ova, new]);
+        unsafe {
+            std::env::remove_var("JIKAN_API_BASE");
+        }
         stop_franchises().await;
     }
 }

@@ -37,12 +37,13 @@ use sqlx::SqlitePool;
 
 use super::{CandidateFile, SeriesGroup, matching};
 use crate::models::{local_metadata, series};
+use crate::services::anibridge::{self, EpisodeSpan};
 use crate::services::anilist::{self, AnimeDetail, AnimeEntry};
+use crate::services::anime_relations;
 use crate::services::media::EpisodeFile;
 use crate::services::own_season::{OwnSeason, Owner};
 use crate::services::post_processing::OVERFLOW_ALLOWANCE;
 use crate::services::source::{self, Source};
-use crate::services::{anibridge, anime_relations};
 
 /// A search-style entry from a by-id detail fetch, for a mapped
 /// AniList id the title search didn't return.
@@ -64,15 +65,71 @@ pub fn entry_from_detail(d: &AnimeDetail) -> AnimeEntry {
     }
 }
 
-/// TMDB show for the group: the first ranked candidate the mappings
-/// know. Any entry of a franchise resolves to the same show.
-async fn tmdb_show_for(group: &SeriesGroup) -> Option<i64> {
-    for e in group.candidates.iter().filter(|e| e.id > 0) {
-        if let Some(tmdb) = anibridge::lookup_tmdb_by_anilist(e.id).await {
-            return Some(tmdb);
+/// The entry a TMDB show starts with.
+async fn first_entry(show: i64, season: i32) -> Option<i64> {
+    for season in [1, season] {
+        if let Some(span) = anibridge::tmdb_episode_spans(show, season).await.first() {
+            return Some(span.anilist_id);
         }
     }
     None
+}
+
+/// The TMDB show the group's season counts in, and whether that is a guess.
+///
+/// It is the pick's show. The mappings place no episodes of many entries,
+/// and another candidate's show then stands in only if the title is that
+/// show's name: a title search lists namesakes too (`Duel Masters` of 2002
+/// beside `Duel Masters!` of 2018), and each has a season 1 that would take
+/// the pick's files.
+///
+/// A later season is a guess when both are called that, or when neither is
+/// and the pick is an earlier season, whose episodes have the same numbers.
+///
+/// A match from the MAL fallback has none. Its id is no AniList entry's, so
+/// an entry over the same episodes would take its files.
+///
+/// `Err` is the entry that could not be looked up.
+async fn tmdb_show_for(
+    group: &SeriesGroup,
+    season: i32,
+) -> Result<(Option<i64>, bool), (i64, String)> {
+    let Some(pick) = group.picked().filter(|e| e.id > 0) else {
+        return Ok((None, false));
+    };
+    // Not `lookup_tmdb_by_anilist`: it also names shows that hold none of
+    // the entry's episodes.
+    if let Some(place) = anibridge::tmdb_place(pick.id, pick.id_mal).await.flatten() {
+        return Ok((Some(place.show), false));
+    }
+    let title = &group.parsed_title;
+    let asked = matching::build_query(title, Some(season));
+    if matching::is_called(&asked, matching::title_slots(pick)) {
+        return Ok((None, false));
+    }
+
+    let mut shows: Vec<i64> = Vec::new();
+    for e in group.candidates.iter().filter(|e| e.id > 0) {
+        let Some(show) = anibridge::lookup_tmdb_by_anilist(e.id).await else {
+            continue;
+        };
+        if shows.contains(&show) {
+            continue;
+        }
+        shows.push(show);
+        let Some(first) = first_entry(show, season).await else {
+            continue;
+        };
+        let detail = anilist::get_anime_detail(first)
+            .await
+            .map_err(|e| (first, e))?;
+        if matching::is_called(title, every_name(&detail)) {
+            let picks_too = matching::is_called(title, matching::title_slots(pick));
+            return Ok((Some(show), picks_too));
+        }
+    }
+    let guess = !shows.is_empty() && matching::lacks_stated_season(&asked, pick);
+    Ok((None, guess))
 }
 
 /// An entry's titles and synonyms.
@@ -85,8 +142,10 @@ fn every_name(d: &AnimeDetail) -> Vec<&str> {
         .collect()
 }
 
-/// The group as it was, noting the mapped entry that could not be looked up.
+/// The group as it was, flagged, noting the mapped entry that could not be
+/// looked up.
 fn left_as_parsed(mut group: SeriesGroup, al: i64, season: i32, error: &str) -> SeriesGroup {
+    group.low_confidence = true;
     group.mapping_note = Some(format!(
         "TMDB mapping names AniList entry {al} for season {season}, but the lookup failed: {error}"
     ));
@@ -97,16 +156,54 @@ fn left_as_parsed(mut group: SeriesGroup, al: i64, season: i32, error: &str) -> 
 /// it: one per AniList entry its files map to, then the uncovered files
 /// under the search's pick. A group the mapping can't help (no season,
 /// show unknown, nothing covered) comes back as it was.
-pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
+///
+/// A guess is flagged and unticked.
+pub async fn apply_season_mapping(mut group: SeriesGroup) -> Vec<SeriesGroup> {
     let Some(season) = group.tmdb_season else {
         return vec![group];
     };
-    let Some(tmdb) = tmdb_show_for(&group).await else {
+    let (show, guess) = match tmdb_show_for(&group, season).await {
+        Ok(found) => found,
+        Err((al, e)) => return vec![left_as_parsed(group, al, season, &e)],
+    };
+    if guess {
+        group.low_confidence = true;
+        group.skipped = true;
+    }
+    let Some(show) = show else {
         return vec![group];
     };
-    let spans = anibridge::tmdb_episode_spans(tmdb, season).await;
+    let mut spans = anibridge::tmdb_episode_spans(show, season).await;
     if spans.is_empty() {
         return vec![group];
+    }
+
+    // Only a file of the group's own season takes its numbering. A special
+    // or another season's file shares the group key (season 0, 1 and none
+    // are one key) but a special's `13` is no episode 13.
+    let number = |f: &CandidateFile| {
+        f.episode
+            .filter(|_| !f.special && f.season.is_none_or(|s| s == season))
+    };
+
+    // Two entries can hold the same TMDB episodes: Saint Seiya's 114 and
+    // its Hades OVA's 12 both start at `S01E01`. The pick's own row wins if
+    // it holds every file the season does.
+    if let Some(pick) = group.picked() {
+        let own: Vec<_> = spans
+            .iter()
+            .filter(|s| s.anilist_id == pick.id)
+            .cloned()
+            .collect();
+        let held = |spans: &[EpisodeSpan]| {
+            let numbers = group.files.iter().filter_map(number);
+            numbers
+                .filter(|e| anibridge::map_tmdb_episode(spans, *e).is_some())
+                .count()
+        };
+        if held(&own) == held(&spans) {
+            spans = own;
+        }
     }
 
     // Bucket files by the AniList entry their TMDB episode maps to,
@@ -120,15 +217,7 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
     let mut mapped: BTreeMap<usize, Vec<CandidateFile>> = BTreeMap::new();
     let mut unmapped: Vec<CandidateFile> = Vec::new();
     for f in &group.files {
-        // Only a file of the group's own season takes its numbering. A
-        // special or another season's file shares the group key (season 0,
-        // 1 and none are one key) but a special's `13` is no episode 13.
-        let of_this_season = !f.special && f.season.is_none_or(|s| s == season);
-        match f
-            .episode
-            .filter(|_| of_this_season)
-            .and_then(|e| anibridge::map_tmdb_episode(&spans, e).map(|m| (e, m)))
-        {
+        match number(f).and_then(|e| anibridge::map_tmdb_episode(&spans, e).map(|m| (e, m))) {
             Some((e, (al, al_ep))) => {
                 let mut nf = f.clone();
                 nf.episode = Some(al_ep);
@@ -195,9 +284,9 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
         g.pick = pick;
         // A mapped pick is not a guess, unless the title says a season the
         // entry is not.
-        g.low_confidence = g
-            .picked()
-            .is_some_and(|e| matching::lacks_stated_season(&g.parsed_title, e));
+        g.low_confidence = guess
+            || g.picked()
+                .is_some_and(|e| matching::lacks_stated_season(&g.parsed_title, e));
         g.search_error = None;
         g.resolved_by_id = true;
         g.mapping_note = Some(if split && lo <= hi {
@@ -222,7 +311,9 @@ pub async fn apply_season_mapping(group: SeriesGroup) -> Vec<SeriesGroup> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::anibridge::{clear_cache_for_tests, seed_tmdb_episode_spans_for_tests};
+    use crate::services::anibridge::{
+        clear_cache_for_tests, seed_mal_ids_for_tests, seed_tmdb_episode_spans_for_tests,
+    };
     use crate::services::manual_import::parse::TitleSource;
     use std::path::PathBuf;
 
@@ -305,6 +396,82 @@ mod tests {
             g.mapping_note.as_deref(),
             Some("Season 2 through the TMDB mapping")
         );
+        clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn an_overlapped_season_is_the_picks_where_it_holds_every_file() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        // An OVA's 1-3 over the show's 1-12, whichever id sorts first.
+        for (show, ova) in [(55, 56), (56, 55)] {
+            seed_tmdb_episode_spans_for_tests(&[(9, 2, 1, 12, show, 1), (9, 2, 1, 3, ova, 1)])
+                .await;
+            let picks = |pick: i64, eps: &[i32]| {
+                let files = eps.iter().map(|e| file(Some(*e))).collect();
+                group(files, vec![entry(pick, "Show"), entry(111 - pick, "Show")])
+            };
+            for (g, want) in [
+                (picks(show, &[2, 9]), show),
+                (picks(ova, &[2, 3]), ova),
+                // Past every row, as a file no entry holds is.
+                (picks(show, &[2, 30]), show),
+            ] {
+                let out = apply_season_mapping(g).await;
+                assert_eq!(out[0].picked().map(|e| e.id), Some(want), "{show} {ova}");
+            }
+        }
+        // The OVA does not hold 9, so the show has both files.
+        seed_tmdb_episode_spans_for_tests(&[(9, 2, 1, 12, 55, 1), (9, 2, 1, 3, 56, 1)]).await;
+        let files = vec![file(Some(2)), file(Some(9))];
+        let g = group(files, vec![entry(56, "Show"), entry(55, "Show")]);
+        let out = apply_season_mapping(g).await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].picked().map(|e| e.id), Some(55));
+        clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn a_mal_pick_stays_as_the_search_left_it() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        // The mappings know the pick by its MAL id. Entry 55 holds the same
+        // episodes, sorts first, and needs no lookup.
+        seed_tmdb_episode_spans_for_tests(&[(9, 2, 1, 12, 55, 1), (9, 2, 1, 114, 56, 1)]).await;
+        seed_mal_ids_for_tests(&[(7, 56)]).await;
+        let mut pick = entry(-7, "Show");
+        pick.id_mal = Some(7);
+        let mut g = group(vec![file(Some(3))], vec![pick, entry(55, "Show OVA")]);
+        g.low_confidence = false;
+
+        let out = apply_season_mapping(g).await;
+
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].picked().map(|e| e.id), Some(-7));
+        assert_eq!(out[0].files[0].episode, Some(3));
+        assert!(!out[0].low_confidence && !out[0].skipped);
+        assert_eq!(out[0].mapping_note, None);
+        clear_cache_for_tests().await;
+    }
+
+    #[tokio::test]
+    async fn a_later_season_no_name_settles_is_flagged_and_unticked() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        // The mappings know another candidate's show and not the pick's.
+        seed_tmdb_episode_spans_for_tests(&[(9, 3, 1, 12, 2, 1)]).await;
+        for (pick, open) in [
+            ("Show", true),
+            ("Show 2nd Season", false),
+            ("Show: The Journey Season 2", false),
+        ] {
+            let mut g = group(vec![file(Some(5))], vec![entry(1, pick), entry(2, "Shows")]);
+            g.low_confidence = false;
+            let out = apply_season_mapping(g).await;
+            assert_eq!(out[0].picked().map(|e| e.id), Some(1), "{pick}");
+            assert_eq!(
+                (out[0].low_confidence, out[0].skipped),
+                (open, open),
+                "{pick}"
+            );
+        }
         clear_cache_for_tests().await;
     }
 

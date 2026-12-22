@@ -954,6 +954,25 @@ pub async fn seed_tmdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64
     *w = Some(CacheState { data });
 }
 
+/// Test-only: add the MAL ids of seeded entries, each `(mal_id,
+/// anilist_id)`, with the TMDB show the entry has. Like
+/// [`seed_tmdb_movies_for_tests`] it adds to whatever is seeded.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_mal_ids_for_tests(pairs: &[(i64, i64)]) {
+    let mut w = CACHE.write().await;
+    let data = &mut w
+        .get_or_insert_with(|| CacheState {
+            data: MappingCache::default(),
+        })
+        .data;
+    for &(mal, al) in pairs {
+        data.mal_to_anilist.insert(mal, al);
+        if let Some(&show) = data.anilist_to_tmdb.get(&al) {
+            data.mal_to_tmdb.insert(mal, show);
+        }
+    }
+}
+
 /// Serializes tests that replace the process-wide cache under plain
 /// `cargo test` (threads, not nextest's processes). Hold it from the seed
 /// to the last read.

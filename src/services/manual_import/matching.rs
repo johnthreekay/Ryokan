@@ -259,7 +259,7 @@ pub fn is_low_confidence(title: &str, entry: &AnimeEntry) -> bool {
     !shares || best_slot_similarity(title, entry) < 0.45
 }
 
-fn title_slots(entry: &AnimeEntry) -> impl Iterator<Item = &str> {
+pub(super) fn title_slots(entry: &AnimeEntry) -> impl Iterator<Item = &str> {
     [
         entry.title_romaji.as_str(),
         entry.title_english.as_str(),
@@ -286,6 +286,12 @@ fn name_words(title: &str) -> HashSet<String> {
         .map(str::to_string)
         .chain(season.map(|n| format!("season {n}")))
         .collect()
+}
+
+/// True when `title` is one of `names`, word for word.
+pub fn is_called<'a>(title: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
+    let said = name_words(title);
+    names.into_iter().any(|name| name_words(name) == said)
 }
 
 /// How far `said` is from the nearest of `names`: the fewest words of it
@@ -780,6 +786,29 @@ mod tests {
             ("Case Closed", &suspects, conan, false),
         ] {
             assert_eq!(names_over(title, pick, first), want, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_title_is_a_name_only_word_for_word() {
+        for (title, name) in [
+            ("The Ultraman", "The☆Ultraman"),
+            ("Duel Masters!", "Duel Masters!"),
+            (
+                "Re ZERO Starting Life in Another World",
+                "Re:ZERO -Starting Life in Another World-",
+            ),
+            ("Overlord season 4", "Overlord IV"),
+        ] {
+            assert!(is_called(title, ["x", name]), "{title} / {name}");
+        }
+        for (title, name) in [
+            ("The Ultraman", "ULTRAMAN"),
+            ("Saint Seiya", "Saint Seiya: The Hades Chapter - Inferno"),
+            ("Shaman King", "SHAMAN KING (2021)"),
+            ("Overlord", "Overlord IV"),
+        ] {
+            assert!(!is_called(title, [name]), "{title} / {name}");
         }
     }
 
