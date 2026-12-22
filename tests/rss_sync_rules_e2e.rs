@@ -672,6 +672,104 @@ async fn a_release_the_client_refuses_leaves_its_episode_to_the_next_candidate()
     );
 }
 
+/// An rTorrent that takes `.torrent` files and lists what it was given.
+async fn rtorrent_server() -> MockServer {
+    let server = MockServer::start().await;
+    let given: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    Mock::given(method("POST"))
+        .and(path("/RPC2"))
+        .respond_with(move |request: &wiremock::Request| {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let body = String::from_utf8_lossy(&request.body);
+            let mut given = given.lock().unwrap();
+            let answer = if body.contains("<methodName>load.") {
+                let (_, rest) = body.split_once("<base64>").expect("a file");
+                let (file, _) = rest.split_once("</base64>").unwrap();
+                let file = STANDARD.decode(file).unwrap();
+                given.extend(ryokan::services::torrent_file::torrent_info_hash(&file));
+                "<i4>0</i4>".to_string()
+            } else {
+                let rows: String = given
+                    .iter()
+                    .map(|hash| {
+                        format!(
+                            "<value><array><data><value><string>{}</string></value></data></array></value>",
+                            hash.to_uppercase()
+                        )
+                    })
+                    .collect();
+                format!("<array><data>{rows}</data></array>")
+            };
+            ResponseTemplate::new(200).set_body_string(format!(
+                "<?xml version=\"1.0\"?><methodResponse><params><param><value>{answer}</value>\
+                 </param></params></methodResponse>"
+            ))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_dead_link_does_not_keep_the_rest_of_the_sync_from_rtorrent() {
+    // rTorrent's add reads the release's link itself. One that refuses
+    // connections says nothing about rTorrent, which has to be sent the
+    // releases after it.
+    let rig = Rig::new().await;
+    rig.series(9223, "Yoru no Kurage wa Oyogenai", 12, "RELEASING")
+        .await;
+    let rtorrent = rtorrent_server().await;
+    let client = ryokan::services::download_client::rtorrent::RtorrentClient::new(
+        &rtorrent.uri(),
+        "",
+        "",
+        "ryokan",
+    );
+    *rig.state.download_clients.write().await = Arc::new(ryokan::DownloadClientPool {
+        clients: std::collections::HashMap::from([(
+            1,
+            Arc::new(client) as Arc<dyn DownloadClient>,
+        )]),
+        default_torrent_id: Some(1),
+        default_usenet_id: None,
+    });
+
+    let torrent = b"d4:infod6:lengthi5e4:name5:b.mkv12:piece lengthi16384e6:pieces0:ee";
+    let good = ryokan::services::torrent_file::torrent_info_hash(torrent).expect("a torrent");
+    let linked = |episode: &str, url: &str, info_hash: &str| {
+        format!(
+            "<item><title>[BHX] Yoru no Kurage wa Oyogenai - {episode} (1080p)</title>\
+             <link>https://feed.example/view/{info_hash}</link><guid>guid-{info_hash}</guid>\
+             <nyaa:downloadurl>{url}</nyaa:downloadurl>\
+             <nyaa:infohash>{info_hash}</nyaa:infohash></item>"
+        )
+    };
+    rig.serve(&[
+        linked("08", "http://127.0.0.1:9/8.torrent", &hash(0x67)),
+        linked("09", &format!("{}/t/9.torrent", rig.mock.uri()), &good),
+    ])
+    .await;
+    Mock::given(method("GET"))
+        .and(path("/t/9.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(torrent.to_vec()))
+        .mount(&rig.mock)
+        .await;
+
+    let summary = rig.sync().await;
+    let decisions = rig.decisions().await;
+    let grabs: Vec<String> = sqlx::query_scalar("SELECT hash FROM grabbed_torrents")
+        .fetch_all(&rig.db)
+        .await
+        .unwrap();
+    assert_eq!(grabs, vec![good], "{summary:?}\n{decisions:#?}");
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("- 08") && d.contains("error: The release's download link")),
+        "{decisions:#?}"
+    );
+}
+
 // ── The search's eligibility rules ───────────────────────────────────
 
 #[tokio::test]

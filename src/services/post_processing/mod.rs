@@ -17,7 +17,7 @@ use crate::services::{grab_narrowing, logger, media, naming, nfo, plexmatch};
 
 mod artwork_copy;
 pub mod client_cleanup;
-mod client_paths;
+pub(crate) mod client_paths;
 pub mod extras;
 mod film;
 mod hashless;

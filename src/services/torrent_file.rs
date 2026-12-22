@@ -3,6 +3,9 @@
 //! `{{.InfoHash}}`). Without a hash the grab can only be found in the
 //! client by name, which a single-file torrent named after its file never
 //! matches, so post-processing would mark it removed mid-download.
+//!
+//! [`fetch_release`] reads a link for a client that cannot be trusted to
+//! read it itself (rTorrent).
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -158,7 +161,21 @@ pub(crate) async fn follow_link(url: &str, timeout: Duration) -> Result<LinkTarg
             .timeout(timeout + Duration::from_secs(5))
             .send()
             .await
-            .map_err(|_| LinkError::Failed("it could not be reached".to_string()))?;
+            .map_err(|e| {
+                // In words of its own. reqwest's are how
+                // `upgrade::client_unreachable` tells that the download
+                // client is down, and here it is the release's server.
+                let why = if e.is_connect() {
+                    "no connection to its server"
+                } else if e.is_redirect() {
+                    "it redirects too often"
+                } else {
+                    "its server broke off"
+                };
+                // The cause (a refused connection, a certificate, DNS).
+                tracing::debug!(error = ?e.without_url(), "a release's link could not be read");
+                LinkError::Failed(why.to_string())
+            })?;
         // reqwest follows http redirects and hands back any other.
         if resp.status().is_redirection()
             && let Some(target) = resp.headers().get(reqwest::header::LOCATION)
@@ -181,6 +198,48 @@ pub(crate) async fn follow_link(url: &str, timeout: Duration) -> Result<LinkTarg
     tokio::time::timeout(timeout, read)
         .await
         .unwrap_or(Err(LinkError::TooSlow))
+}
+
+/// How long [`fetch_release`] waits. An indexer proxy fetches from the
+/// tracker on the way, some through a challenge solver.
+const RELEASE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A release, read from its http(s) link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchedRelease {
+    /// The `.torrent` itself and its info-hash.
+    Torrent { info_hash: String, bytes: Vec<u8> },
+    /// The magnet the link redirected to.
+    Magnet(String),
+}
+
+/// [`follow_link`] for a client that is only handed the release itself. An
+/// error says why there is no release to be had from the link, and never
+/// holds the link: an indexer's carries its key.
+pub async fn fetch_release(url: &str) -> Result<FetchedRelease, String> {
+    let bytes = match follow_link(url, RELEASE_FETCH_TIMEOUT).await {
+        Ok(LinkTarget::Body(bytes)) => bytes,
+        Ok(LinkTarget::Magnet(uri)) => return Ok(FetchedRelease::Magnet(uri)),
+        Err(LinkError::TooSlow) => {
+            return Err(format!(
+                "The release's download link did not answer within {} seconds.",
+                RELEASE_FETCH_TIMEOUT.as_secs()
+            ));
+        }
+        Err(LinkError::Failed(why)) => {
+            return Err(format!(
+                "The release's download link could not be read: {why}."
+            ));
+        }
+    };
+    // A bencode walk and a SHA-1 over up to the cap: off the runtime.
+    let (hash, bytes) = tokio::task::spawn_blocking(move || (torrent_info_hash(&bytes), bytes))
+        .await
+        .map_err(|e| format!("The release's .torrent file could not be read: {e}"))?;
+    match hash {
+        Some(info_hash) => Ok(FetchedRelease::Torrent { info_hash, bytes }),
+        None => Err("The release's download link did not lead to a .torrent file.".to_string()),
+    }
 }
 
 /// What a release's http(s) link answered with.
@@ -347,5 +406,65 @@ mod tests {
             read_release_link(&link).await,
             ReleaseLink::Torrent(hash.to_string())
         );
+    }
+
+    const MAGNET: &str = "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=A%20B";
+
+    async fn answering(response: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_link_that_redirects_to_a_magnet_gives_the_magnet() {
+        for status in [301, 302, 307] {
+            let server = answering(
+                wiremock::ResponseTemplate::new(status).insert_header("Location", MAGNET),
+            )
+            .await;
+            assert_eq!(
+                fetch_release(&format!("{}/dl?apikey=secret", server.uri())).await,
+                Ok(FetchedRelease::Magnet(MAGNET.to_string())),
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_gives_the_torrent_it_leads_to() {
+        let torrent = b"d4:infod6:lengthi5e4:name5:a.mkvee".to_vec();
+        let file = answering(wiremock::ResponseTemplate::new(200).set_body_bytes(torrent.clone()));
+        let file = file.await;
+        let hop = answering(
+            wiremock::ResponseTemplate::new(302)
+                .insert_header("Location", format!("{}/a.torrent", file.uri())),
+        )
+        .await;
+        assert_eq!(
+            fetch_release(&hop.uri()).await,
+            Ok(FetchedRelease::Torrent {
+                info_hash: torrent_info_hash(&torrent).unwrap(),
+                bytes: torrent,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_without_a_release_is_an_error_that_hides_the_link() {
+        let gone = answering(wiremock::ResponseTemplate::new(404)).await;
+        let page = answering(
+            wiremock::ResponseTemplate::new(200).set_body_string("<!doctype html><html></html>"),
+        )
+        .await;
+        for base in [gone.uri(), page.uri(), "http://127.0.0.1:9".to_string()] {
+            let err = fetch_release(&format!("{base}/dl?apikey=secret"))
+                .await
+                .unwrap_err();
+            assert!(!err.contains("secret"), "{err}");
+        }
     }
 }

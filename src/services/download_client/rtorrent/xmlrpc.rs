@@ -9,9 +9,7 @@ pub(super) enum XmlValue {
     Int(i64),
     Bool(bool),
     Array(Vec<XmlValue>),
-    /// `<base64>`, for handing a whole `.torrent` to
-    /// `load.raw_start_verbose` in the live smokes. Test-only.
-    #[cfg(test)]
+    /// `<base64>`, for handing a whole `.torrent` to `load.raw`.
     Base64(Vec<u8>),
 }
 
@@ -75,7 +73,6 @@ pub(super) fn encode_value(v: &XmlValue, out: &mut String) {
             }
             out.push_str("</data></array>");
         }
-        #[cfg(test)]
         XmlValue::Base64(bytes) => {
             use base64::{Engine, engine::general_purpose};
             out.push_str("<base64>");

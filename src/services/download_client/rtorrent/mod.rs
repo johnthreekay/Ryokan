@@ -7,8 +7,11 @@
 //!   uppercases.
 //! - Every method takes a target: the hash for `d.*`, `"<HASH>:f<index>"`
 //!   for `f.*`, an empty string for `d.multicall2`.
-//! - Duplicate add is silent: `load.start_verbose` returns `0` for a fresh
-//!   add and a duplicate alike, so the add pre-checks the hash list.
+//! - `load.*` returns `0` whatever comes of the load, a duplicate and a
+//!   refused file included, so the add checks the hash list before and after.
+//! - A link given to `load.start_verbose` is fetched after the call answers.
+//!   A redirect to a magnet, an error or a slow link then loses the release
+//!   without a word, so the add reads the link itself and hands over the file.
 //! - File priority is 0/1, and nothing takes effect until
 //!   `d.update_priorities(<hash>)` runs.
 //! - `d.erase` leaves the data on disk; the delete removes it itself.
@@ -28,6 +31,7 @@ use std::time::{Duration, Instant};
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use crate::services::torrent_file::{self, FetchedRelease};
 
 mod xmlrpc;
 
@@ -36,6 +40,14 @@ use xmlrpc::{XmlValue, decode_response, encode_request, xml_attr_escape};
 /// Longer than the other clients' 10s: cold DHT on a fresh rtorrent takes
 /// longer, and falling back to a full download is worse than waiting.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a load has to show in the list. A file and a magnet are there
+/// on the next turn of rtorrent's loop; the rest is for a busy one.
+const LISTED_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
 
 /// Base URL to XML-RPC endpoint: trims trailing slashes and appends `/RPC2`
 /// unless it already ends in it (any case). Empty stays empty. Done here,
@@ -209,6 +221,155 @@ impl RtorrentClient {
         );
         Ok(pack_save_path(directory, name, true).map(|_| name.to_string()))
     }
+
+    /// `add_torrent`, with the hash the torrent has in rtorrent.
+    async fn add(&self, url: &str, info_hash: &str) -> Result<(AddOutcome, String), String> {
+        super::check_release_url(url)?;
+
+        // rtorrent accepts duplicate adds silently, so check first. This
+        // lists every torrent in the daemon; a seedbox with thousands pays
+        // that per add.
+        let already = if info_hash.is_empty() {
+            false
+        } else {
+            match self.hash_exists(info_hash).await {
+                Ok(b) => b,
+                Err(e) => {
+                    // Fall through: a duplicate add is harmless, and a
+                    // lasting network or auth problem fails the load below
+                    // with a clearer error.
+                    tracing::debug!(
+                        target: "ryokan::download_client::rtorrent",
+                        error = %e,
+                        "hash_exists pre-check failed; falling through to the load"
+                    );
+                    false
+                }
+            }
+        };
+        if already {
+            self.adopt(info_hash).await;
+            return Ok((AddOutcome::AlreadyPresent, info_hash.to_string()));
+        }
+        match self.load(url, info_hash).await? {
+            Loaded::Fresh { hash } => Ok((AddOutcome::Added, hash)),
+            Loaded::Held { hash } => {
+                self.adopt(&hash).await;
+                Ok((AddOutcome::AlreadyPresent, hash))
+            }
+        }
+    }
+
+    /// Adopt an existing torrent: stamp the label so list_scoped sees it, as
+    /// Deluge and Transmission do.
+    async fn adopt(&self, info_hash: &str) {
+        let _ = self
+            .call_on_torrent(
+                "d.custom1.set",
+                info_hash,
+                &[XmlValue::String(self.label.clone())],
+            )
+            .await;
+    }
+
+    /// Load a release the pre-check did not find, and see it listed.
+    async fn load(&self, url: &str, info_hash: &str) -> Result<Loaded, String> {
+        let url = url.trim();
+        let is_magnet = url
+            .get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"));
+        let release = if is_magnet {
+            FetchedRelease::Magnet(url.to_string())
+        } else {
+            torrent_file::fetch_release(url).await?
+        };
+        let hash = match &release {
+            FetchedRelease::Torrent { info_hash, .. } => info_hash.clone(),
+            FetchedRelease::Magnet(uri) => torrent_file::magnet_info_hash(uri)
+                .unwrap_or_else(|| info_hash.to_ascii_lowercase()),
+        };
+        // An indexer can list a release under no hash or a wrong one.
+        if !hash.eq_ignore_ascii_case(info_hash) && self.hash_exists(&hash).await? {
+            return Ok(Loaded::Held { hash });
+        }
+        match release {
+            FetchedRelease::Magnet(uri) => {
+                self.call_load("load.start_verbose", XmlValue::String(uri))
+                    .await?;
+            }
+            FetchedRelease::Torrent { bytes, .. } => {
+                self.call_load("load.raw_start", XmlValue::Base64(bytes))
+                    .await?;
+            }
+        }
+        self.expect_listed(&hash, LISTED_WAIT).await?;
+        Ok(Loaded::Fresh { hash })
+    }
+
+    /// `load.*` takes (target, source, commands...). The commands run before
+    /// the torrent starts, so the label is there from its first appearance
+    /// in `main`.
+    async fn call_load(&self, method: &str, source: XmlValue) -> Result<(), String> {
+        let label_cmd = format!("d.custom1.set=\"{}\"", xml_attr_escape(&self.label));
+        self.call(
+            method,
+            &[
+                XmlValue::String(String::new()),
+                source,
+                XmlValue::String(label_cmd),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Wait for rtorrent to list what was just loaded, and fail when it does
+    /// not. A list that can't be read says nothing about the load, so then
+    /// the add counts as done.
+    async fn expect_listed(&self, info_hash: &str, budget: Duration) -> Result<(), String> {
+        if info_hash.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(100);
+        loop {
+            let last_look = start.elapsed() >= budget;
+            match self.hash_exists(info_hash).await {
+                Ok(true) => return Ok(()),
+                Ok(false) if last_look => {
+                    return Err(
+                        "rTorrent did not add the release. rTorrent's own log may say why."
+                            .to_string(),
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        target: "ryokan::download_client::rtorrent",
+                        error = %e,
+                        "could not list torrents after a load"
+                    );
+                    if last_look {
+                        return Ok(());
+                    }
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
+    }
+}
+
+/// What came of [`RtorrentClient::load`], with the torrent's own hash.
+enum Loaded {
+    Fresh {
+        hash: String,
+    },
+    /// Nothing was loaded: rtorrent has it, under another hash than the one
+    /// the caller knew.
+    Held {
+        hash: String,
+    },
 }
 
 struct FileRow {
@@ -230,60 +391,20 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
-        // Also the only check on a malformed URL: `load.start_verbose`
-        // returns 0 for a garbage string without creating a torrent.
-        super::check_release_url(url)?;
+        Ok(self.add(url, info_hash).await?.0)
+    }
 
-        // rtorrent accepts duplicate adds silently, so check first. This
-        // lists every torrent in the daemon; a seedbox with thousands pays
-        // that per add.
-        let already = if info_hash.is_empty() {
-            false
-        } else {
-            match self.hash_exists(info_hash).await {
-                Ok(b) => b,
-                Err(e) => {
-                    // Fall through: a duplicate add is harmless, and a
-                    // lasting network or auth problem fails the load below
-                    // with a clearer error.
-                    tracing::debug!(
-                        target: "ryokan::download_client::rtorrent",
-                        error = %e,
-                        "hash_exists pre-check failed; falling through to load.start_verbose"
-                    );
-                    false
-                }
-            }
-        };
-        if already {
-            // Adopt an existing torrent: stamp the label so list_scoped
-            // sees it, as Deluge and Transmission do.
-            if !self.label.is_empty() {
-                let _ = self
-                    .call_on_torrent(
-                        "d.custom1.set",
-                        info_hash,
-                        &[XmlValue::String(self.label.clone())],
-                    )
-                    .await;
-            }
-            return Ok(AddOutcome::AlreadyPresent);
+    /// The torrent's own hash when the caller knew none, or another.
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        info_hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        let (outcome, hash) = self.add(url, info_hash).await?;
+        if hash.eq_ignore_ascii_case(info_hash) {
+            return Ok((outcome, info_hash.to_string()));
         }
-
-        // load.start_verbose takes (target, uri, commands...). The commands
-        // run before the torrent starts, so the label is there from its
-        // first appearance in `main`.
-        let label_cmd = format!("d.custom1.set=\"{}\"", xml_attr_escape(&self.label));
-        self.call(
-            "load.start_verbose",
-            &[
-                XmlValue::String(String::new()),
-                XmlValue::String(url.to_string()),
-                XmlValue::String(label_cmd),
-            ],
-        )
-        .await?;
-        Ok(AddOutcome::Added)
+        Ok((outcome, hash))
     }
 
     /// Add for the interactive file picker. `d.pause` is soft (peers keep

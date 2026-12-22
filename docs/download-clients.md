@@ -62,6 +62,8 @@ Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks
 
     A magnet link without trackers can take up to a minute to start in rTorrent.
 
+    Ryokan downloads the `.torrent` file itself and hands it to rTorrent, so Ryokan has to be able to open your indexers' download links.
+
 === "SABnzbd"
 
     1. Copy the API key from **Config → General → Security**. Use the full API key, not the NZB key.

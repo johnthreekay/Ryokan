@@ -1,11 +1,15 @@
-//! `add_torrent`. `load.start_verbose` returns 0 for junk, fresh adds and
-//! duplicates alike, so the impl checks the URL and the hash list first,
-//! and stamps the label through the load's post-load command.
+//! `add_torrent`. `load.*` returns 0 for junk, fresh adds and duplicates
+//! alike, so the impl checks the URL and the hash list first, reads a link
+//! itself, looks for the hash afterwards, and stamps the label through the
+//! load's post-load command.
 
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::{array_response, install_xmlrpc, int_response, new_fixture};
+use super::fixture::{
+    array_response, calls, hash_row, install_load, install_xmlrpc, int_response, link_server,
+    new_fixture, torrent_file,
+};
 use crate::services::download_client::AddOutcome;
 use crate::services::download_client::DownloadClient;
 
@@ -16,8 +20,7 @@ const HASH_UC: &str = "AABBCCDDEEFF00112233445566778899AABBCCDD";
 #[tokio::test]
 async fn happy_path_returns_added_when_hash_absent_pre_check() {
     let (server, client) = new_fixture().await;
-    install_xmlrpc(&server, "d.multicall2", array_response(&[])).await;
-    install_xmlrpc(&server, "load.start_verbose", int_response(0)).await;
+    install_load(&server, "load.start_verbose", vec![hash_row(HASH_LC)]).await;
     let outcome = client.add_torrent(MAGNET, HASH_LC).await.expect("add");
     assert_eq!(outcome, AddOutcome::Added);
 }
@@ -64,10 +67,12 @@ async fn schemes_are_matched_case_insensitively() {
     // Schemes are case-insensitive (RFC 3986); some indexers send
     // uppercase.
     let (server, client) = new_fixture().await;
-    install_xmlrpc(&server, "d.multicall2", array_response(&[])).await;
-    install_xmlrpc(&server, "load.start_verbose", int_response(0)).await;
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+    install_load(&server, "load.raw_start", vec![hash_row(&hash)]).await;
+    let url = link.uri().replacen("http://", "HTTP://", 1);
     let outcome = client
-        .add_torrent("HTTP://example.com/file.torrent", HASH_LC)
+        .add_torrent(&format!("{url}/file.torrent"), &hash)
         .await
         .expect("add uppercase http");
     assert_eq!(outcome, AddOutcome::Added);
@@ -183,19 +188,92 @@ async fn label_command_appears_in_load_start_verbose_body() {
     // The post-load command runs before the torrent starts, so it is
     // never listed unlabeled.
     let (server, client) = new_fixture().await;
-    install_xmlrpc(&server, "d.multicall2", array_response(&[])).await;
-    Mock::given(method("POST"))
-        .and(path("/RPC2"))
-        .and(body_string_contains(
-            "<methodName>load.start_verbose</methodName>",
-        ))
-        .and(body_string_contains("d.custom1.set"))
-        .and(body_string_contains("ryokan-test"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(int_response(0)))
-        .expect(1)
-        .mount(&server)
-        .await;
+    install_load(&server, "load.start_verbose", vec![hash_row(HASH_LC)]).await;
     client.add_torrent(MAGNET, HASH_LC).await.expect("add");
+    let loads = calls(&server, "load.start_verbose").await;
+    assert_eq!(loads.len(), 1);
+    assert!(loads[0].contains("d.custom1.set"), "{}", loads[0]);
+    assert!(loads[0].contains("ryokan-test"), "{}", loads[0]);
+}
+
+/// The link an indexer proxy serves for a release its tracker has only a
+/// magnet for. rtorrent answers 0 to such a link and adds nothing.
+#[tokio::test]
+async fn a_link_that_redirects_to_a_magnet_adds_the_magnet() {
+    let (server, client) = new_fixture().await;
+    let link = link_server(ResponseTemplate::new(302).insert_header("Location", MAGNET)).await;
+    install_load(&server, "load.start_verbose", vec![hash_row(HASH_LC)]).await;
+    let outcome = client
+        .add_torrent(&format!("{}/dl?file=a", link.uri()), HASH_LC)
+        .await
+        .expect("add");
+    assert_eq!(outcome, AddOutcome::Added);
+    let loads = calls(&server, "load.start_verbose").await;
+    assert_eq!(loads.len(), 1);
+    assert!(loads[0].contains(MAGNET), "{}", loads[0]);
+}
+
+/// The answer to a load says nothing, so a release that never shows in the
+/// list is a failed add: recorded as a grab, it would be marked removed and
+/// taken again by the next search.
+#[tokio::test]
+async fn a_load_that_never_shows_in_the_list_is_an_error() {
+    let (server, client) = new_fixture().await;
+    install_load(&server, "load.start_verbose", vec![]).await;
+    let err = client.add_torrent(MAGNET, HASH_LC).await.unwrap_err();
+    assert!(err.contains("did not add the release"), "{err}");
+}
+
+/// A list that can't be read proves nothing: the download may be under way.
+#[tokio::test]
+async fn a_list_that_cannot_be_read_after_the_load_is_not_a_failed_add() {
+    let (server, client) = new_fixture().await;
+    install_xmlrpc(&server, "load.start_verbose", int_response(0)).await;
+    let outcome = client.add_torrent(MAGNET, HASH_LC).await.expect("add");
+    assert_eq!(outcome, AddOutcome::Added);
+}
+
+#[tokio::test]
+async fn a_link_with_no_release_behind_it_is_never_loaded() {
+    let (server, client) = new_fixture().await;
+    let link = link_server(ResponseTemplate::new(404)).await;
+    install_load(&server, "load.start_verbose", vec![]).await;
+    let err = client
+        .add_torrent(&format!("{}/dl?file=a", link.uri()), HASH_LC)
+        .await
+        .unwrap_err();
+    assert!(err.contains("404"), "{err}");
+    assert!(calls(&server, "load.start_verbose").await.is_empty());
+}
+
+/// A release listed with no hash is followed by the hash its file has.
+#[tokio::test]
+async fn the_files_own_hash_is_the_id_of_a_release_listed_without_one() {
+    let (server, client) = new_fixture().await;
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+    install_load(&server, "load.raw_start", vec![hash_row(&hash)]).await;
+    let added = client
+        .add_torrent_returning_id(&link.uri(), "")
+        .await
+        .expect("add");
+    assert_eq!(added, (AddOutcome::Added, hash));
+}
+
+/// A release listed under a wrong hash, already in rtorrent under its own:
+/// "added" would let a cancelled picker delete it.
+#[tokio::test]
+async fn a_release_held_under_its_real_hash_is_not_loaded_again() {
+    let (server, client) = new_fixture().await;
+    let (file, hash) = torrent_file("a.mkv");
+    let link = link_server(ResponseTemplate::new(200).set_body_bytes(file)).await;
+    install_xmlrpc(&server, "d.multicall2", array_response(&[hash_row(&hash)])).await;
+    install_xmlrpc(&server, "d.custom1.set", int_response(0)).await;
+    let added = client
+        .add_torrent_returning_id(&link.uri(), HASH_LC)
+        .await
+        .expect("add");
+    assert_eq!(added, (AddOutcome::AlreadyPresent, hash));
 }
 
 #[tokio::test]
