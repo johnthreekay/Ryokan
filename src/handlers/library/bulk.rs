@@ -466,11 +466,35 @@ async fn delete_one_series_files(
     .map_err(DeleteFailure::kept)?;
 
     // The tags go only when the folder did. A kept folder (shared, refused
-    // by the path guard, failed delete) still holds the files.
-    if matches!(report.folder_status, "recycled" | "removed" | "missing") {
+    // by the path guard, failed delete) still holds the files, and one that
+    // is gone in part can hold some.
+    let partly = matches!(report.folder_status, "recycled_partly" | "removed_partly");
+    if partly || matches!(report.folder_status, "recycled" | "removed" | "missing") {
+        // Tags are keyed by the series' own numbers, which a split part's
+        // file names don't use, and a merged season's file is not its own.
+        let still_there = if partly {
+            crate::services::own_season::read_files(
+                &state.db,
+                series_id,
+                i64::from(tracked.episodes.unwrap_or(0)),
+                crate::services::media::scan_series_folder(
+                    media_root.unwrap_or_default(),
+                    &tracked.folder_name,
+                )
+                .await,
+            )
+            .await
+            .present_episodes()
+        } else {
+            Default::default()
+        };
         let tagged: Vec<i32> = crate::models::episode_tags::get_for_series(&state.db, series_id)
             .await
-            .map(|tags| tags.into_keys().collect())
+            .map(|tags| {
+                tags.into_keys()
+                    .filter(|episode| !still_there.contains(episode))
+                    .collect()
+            })
             .map_err(|e| DeleteFailure::kept(format!("read episode tags: {e}")))?;
         if let Err(e) =
             crate::models::episode_tags::clear_tags_for_removal(&state.db, series_id, &tagged).await
@@ -849,6 +873,170 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exclusions, 0);
+    }
+
+    /// A files-only bulk delete of a series folder whose `stuck` file sits in
+    /// a folder that can't be changed, with the bin on another mount: `went`
+    /// goes to the bin and `stuck` stays. Every episode in `tagged` has a
+    /// tag and a history row that says imported.
+    struct PartialDelete {
+        folder: &'static str,
+        /// `SET` list for the series row.
+        series: &'static str,
+        went: &'static str,
+        stuck: &'static str,
+        tagged: &'static [i32],
+    }
+
+    impl PartialDelete {
+        /// The reason shown, the episodes still tagged, and the ones whose
+        /// history still says imported. `None` where the machine has no
+        /// second filesystem or the test runs as root.
+        async fn run(self) -> Option<(String, Vec<i32>, Vec<i32>)> {
+            use std::os::unix::fs::MetadataExt;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let bin = tempfile::TempDir::new_in("/dev/shm").ok()?;
+            let device = |dir: &tempfile::TempDir| std::fs::metadata(dir.path()).unwrap().dev();
+            if device(&bin) == device(&tmp) {
+                return None;
+            }
+            let media_root = tmp.path().join("media");
+            let went = media_root.join(self.folder).join(self.went);
+            let stuck = media_root.join(self.folder).join(self.stuck);
+            for file in [&went, &stuck] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"video").unwrap();
+            }
+            let _locked = crate::test_support::LockedFolders::new(&[stuck.parent().unwrap()])?;
+
+            let pool = in_memory_pool().await;
+            let id = crate::test_support::seed_series(&pool, 1001, self.folder).await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE series SET {} WHERE id = {id}",
+                self.series
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+            for episode in self.tagged {
+                for sql in [
+                    "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state) \
+                     VALUES (?, ?, 'WEB-1080p', 'completed')",
+                    "INSERT INTO episode_grab_history (series_id, episode_number, quality_tag, state) \
+                     VALUES (?, ?, 'WEB-1080p', 'completed')",
+                ] {
+                    sqlx::query(sql)
+                        .bind(id)
+                        .bind(episode)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            let cfg = crate::models::config::Config {
+                media_root: media_root.to_str().unwrap().to_string(),
+                recycle_bin_path: bin.path().to_str().unwrap().to_string(),
+                ..Default::default()
+            };
+            crate::models::config::save_config(&pool, &cfg)
+                .await
+                .unwrap();
+            let state = crate::test_support::build_test_app_state(pool.clone(), None);
+
+            let Json(outcome) = bulk_delete(
+                axum::extract::State(state),
+                Json(BulkDeleteRequest {
+                    series_ids: vec![id],
+                    delete_files: true,
+                    remove_series: false,
+                    add_exclusion: false,
+                }),
+            )
+            .await;
+
+            assert!(outcome.succeeded.is_empty());
+            assert!(!went.exists());
+            assert!(stuck.is_file());
+            let episodes = async |sql: &'static str| -> Vec<i32> {
+                sqlx::query_scalar(sql)
+                    .bind(id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            };
+            Some((
+                outcome.failed[0].reason.clone(),
+                episodes("SELECT episode_number FROM episode_quality_tags WHERE series_id = ?")
+                    .await,
+                episodes(
+                    "SELECT episode_number FROM episode_grab_history \
+                     WHERE series_id = ? AND state = 'completed'",
+                )
+                .await,
+            ))
+        }
+    }
+
+    /// The episodes that went read as missing, and one that could not be
+    /// deleted is still on disk and keeps its tag.
+    #[tokio::test]
+    async fn bulk_delete_files_only_keeps_the_tags_of_files_that_stayed() {
+        let Some((reason, tagged, imported)) = (PartialDelete {
+            folder: "Show",
+            series: "episodes = 12",
+            went: "Show - S01E01.mkv",
+            stuck: "Season 01/Show - S01E02.mkv",
+            tagged: &[1, 2],
+        })
+        .run()
+        .await
+        else {
+            return;
+        };
+        assert!(reason.contains("in the recycle bin"), "{reason}");
+        assert!(reason.contains("Show - S01E02.mkv"), "{reason}");
+        assert_eq!(tagged, vec![2]);
+        assert_eq!(imported, vec![2]);
+    }
+
+    /// The second part of a season counts on in its file names: `S06E07` is
+    /// its episode 6, the number its tag is under.
+    #[tokio::test]
+    async fn bulk_delete_files_only_reads_a_split_parts_files_by_its_own_numbers() {
+        let Some((_, tagged, imported)) = (PartialDelete {
+            folder: "Steel Ball Run 2nd - 3rd STAGE",
+            series: "episodes = 12, cumulative_prior_episodes = 1, \
+                     cumulative_offset_source = 'split', cumulative_offset_season = 6",
+            went: "Show - S06E08.mkv",
+            stuck: "Season 06/Show - S06E07.mkv",
+            tagged: &[6, 7],
+        })
+        .run()
+        .await
+        else {
+            return;
+        };
+        assert_eq!(tagged, vec![6]);
+        assert_eq!(imported, vec![6]);
+    }
+
+    /// `S02E05` in a first season's folder is not its episode 5.
+    #[tokio::test]
+    async fn bulk_delete_files_only_takes_no_other_seasons_file_for_its_own() {
+        let Some((_, tagged, imported)) = (PartialDelete {
+            folder: "Show",
+            series: "episodes = 12, cumulative_offset_known = 1",
+            went: "Show - S01E05.mkv",
+            stuck: "Season 02/Show - S02E05.mkv",
+            tagged: &[5],
+        })
+        .run()
+        .await
+        else {
+            return;
+        };
+        assert_eq!(tagged, Vec::<i32>::new());
+        assert_eq!(imported, Vec::<i32>::new());
     }
 
     /// The answer comes at once and the outcome is the terminal progress

@@ -127,9 +127,15 @@ function performRemoveSeries(dbId) {
         // deleted, a download the client wouldn't drop) is toasted on the
         // library page (one queued toast, as the queue holds one).
         const leftovers = [];
-        const folderFailed = !!data && (data.folder === 'error' || data.folder === 'refused');
+        const folderPartly = !!data && (data.folder === 'recycled_partly' || data.folder === 'removed_partly');
+        const folderFailed = folderPartly || (!!data && (data.folder === 'error' || data.folder === 'refused'));
         if (data && data.folder === 'shared') {
             leftovers.push(`The files were left in place because ${data.folder_detail || 'another series'} uses the same folder.`);
+        } else if (folderPartly) {
+            const went = data.folder === 'recycled_partly'
+                ? 'The series folder is in the recycle bin, but part of it could not be removed from the library'
+                : 'Part of the series folder could not be deleted';
+            leftovers.push(`${went}: ${data.folder_detail || 'unknown error'}.`);
         } else if (folderFailed) {
             leftovers.push(`The series folder was not deleted: ${data.folder_detail || 'unknown error'}. Its files are still on disk.`);
         }

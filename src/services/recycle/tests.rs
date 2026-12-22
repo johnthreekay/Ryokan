@@ -1,9 +1,11 @@
 //! Recycle-bin tests against a `TempDir`. The cross-filesystem path runs
 //! through the `force_copy` seam, since CI has no second filesystem.
 
-use super::helpers::{companions, is_valid_entry_id, move_path, verify_size, verify_tree_size};
+use super::helpers::{
+    companions, is_valid_entry_id, move_path, remove_copied, verify_size, verify_tree_size,
+};
 use super::*;
-use crate::test_support;
+use crate::test_support::{self, LockedFolders};
 use std::fs;
 use std::path::Path;
 
@@ -906,14 +908,17 @@ fn a_link_crosses_filesystems_as_a_link() {
     let (_media, link, target) = seed_linked_episode(tmp.path());
     let bin = tmp.path().join("recycle");
 
-    let Ok(Inner::Recycled { entry_id, manifest }) = recycle_blocking(
+    let Ok(Inner::Recycled {
+        entry_id, manifest, ..
+    }) = recycle_blocking(
         bin.to_str().unwrap(),
         RecycleKind::Episode,
         None,
         "Show",
         &link,
         true,
-    ) else {
+    )
+    else {
         panic!("expected Recycled");
     };
 
@@ -1002,5 +1007,192 @@ async fn a_set_of_episode_files_is_retired_whole_or_not_at_all() {
             "Show - S01E070.nfo",
             "Show - S01E09.mkv"
         ]
+    );
+}
+
+const ITEM_EPISODES: [&str; 3] = [
+    "[SubsPlease] Toaru Anbu no Item - 01 (1080p) [80C4B32D].mkv",
+    "[SubsPlease] Toaru Anbu no Item - 02 (1080p) [1E91703F].mkv",
+    "[SubsPlease] Toaru Anbu no Item - 03 (1080p) [60F29250].mkv",
+];
+
+/// A season with a trickplay folder beside its first episode, made before
+/// the later episodes came. Returns the series folder, the season folder
+/// and the folder that holds the images.
+fn seed_trickplay(media: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let series = media.join("A Certain Dark Item");
+    let season = series.join("Season 01");
+    let images = season
+        .join(ITEM_EPISODES[0].replace(".mkv", ".trickplay"))
+        .join("320 - 10x10");
+    write(&series.join("tvshow.nfo"), b"<tvshow/>");
+    write(&season.join(ITEM_EPISODES[0]), b"episode 1");
+    write(&images.join("0.jpg"), b"jpg");
+    write(&images.join("1.jpg"), b"jpg");
+    write(&season.join(ITEM_EPISODES[1]), b"episode 2");
+    write(&season.join(ITEM_EPISODES[2]), b"episode 3");
+    (series, season, images)
+}
+
+#[tokio::test]
+async fn a_folder_that_only_goes_in_part_keeps_its_copy_in_the_bin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let media = tmp.path().join("media");
+    let (series, season, images) = seed_trickplay(&media);
+    let Some(_locked) = LockedFolders::new(&[&images]) else {
+        return;
+    };
+    let bin = tmp.path().join("recycle");
+    let bin_s = bin.to_str().unwrap();
+
+    let out = recycle_blocking(
+        bin_s,
+        RecycleKind::SeriesFolder,
+        Some(1),
+        "A Certain Dark Item",
+        &series,
+        true,
+    );
+
+    let entries = list_entries(bin_s).await.unwrap();
+    assert_eq!(entries.len(), 1, "the entry is on the Recycle Bin page");
+    let copy = entries[0].dir.join("A Certain Dark Item");
+    for name in ITEM_EPISODES {
+        assert!(copy.join("Season 01").join(name).is_file(), "{name}");
+        assert!(
+            !season.join(name).exists(),
+            "{name}: one folder that stays must not keep the rest"
+        );
+    }
+    assert!(copy.join("tvshow.nfo").is_file());
+    assert!(images.join("0.jpg").is_file());
+
+    let Ok(Inner::Recycled { left, .. }) = out else {
+        panic!("expected Recycled");
+    };
+    let left = left.expect("the outcome says what stayed");
+    assert!(left.contains(images.to_str().unwrap()), "{left}");
+    assert!(left.contains("Permission denied"), "{left}");
+    assert!(left.ends_with(", and 1 more"), "{left}");
+
+    // What stayed is in the way of a restore, which touches neither side.
+    assert_eq!(
+        restore(bin_s, &entries[0].entry_id, media.to_str().unwrap())
+            .await
+            .unwrap(),
+        RestoreOutcome::ConflictAtTarget
+    );
+    assert!(copy.join("Season 01").join(ITEM_EPISODES[2]).is_file());
+    assert!(images.join("0.jpg").is_file());
+}
+
+#[test]
+fn a_folder_nothing_can_be_removed_from_stays_whole_and_leaves_no_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (series, season, images) = seed_trickplay(&tmp.path().join("media"));
+    let trickplay = images.parent().unwrap();
+    let Some(_locked) = LockedFolders::new(&[&images, trickplay, &season, &series]) else {
+        return;
+    };
+    let bin = tmp.path().join("recycle");
+
+    let out = recycle_blocking(
+        bin.to_str().unwrap(),
+        RecycleKind::SeriesFolder,
+        Some(1),
+        "A Certain Dark Item",
+        &series,
+        true,
+    );
+
+    let Err(InnerErr::Io(error)) = out else {
+        panic!("expected the recycle to be refused");
+    };
+    assert!(error.contains("Permission denied"), "{error}");
+    for name in ITEM_EPISODES {
+        assert!(season.join(name).is_file(), "{name}");
+    }
+    assert!(
+        fs::read_dir(&bin).unwrap().next().is_none(),
+        "no second copy stays in the bin"
+    );
+}
+
+#[test]
+fn an_episode_that_cannot_be_removed_keeps_its_companions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (season, video) = seed_series(tmp.path());
+    let Some(_locked) = LockedFolders::new(&[&season]) else {
+        return;
+    };
+    let bin = tmp.path().join("recycle");
+
+    let out = recycle_blocking(
+        bin.to_str().unwrap(),
+        RecycleKind::Episode,
+        Some(1),
+        "Show",
+        &video,
+        true,
+    );
+
+    assert!(matches!(out, Err(InnerErr::Io(_))));
+    assert!(video.is_file());
+    assert!(season.join("Show - S01E07.nfo").is_file());
+    assert!(season.join("Show - S01E07.en.srt").is_file());
+    assert!(fs::read_dir(&bin).unwrap().next().is_none());
+}
+
+#[test]
+fn a_file_written_after_the_copy_is_not_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Show");
+    let copy = tmp.path().join("bin").join("Show");
+    for root in [&src, &copy] {
+        write(&root.join("Season 01").join("ep1.mkv"), b"one");
+        write(&root.join("Season 01").join("ep2.mkv"), b"two");
+    }
+    let new = src.join("Season 01").join("ep3.mkv");
+    write(&new, b"three");
+    let grown = src.join("Season 01").join("ep2.mkv");
+    write(&grown, b"two, and more of it");
+
+    let left = remove_copied(&src, &copy).unwrap().expect("two files stay");
+
+    assert!(left.contains("changed after it was copied"), "{left}");
+    assert!(left.ends_with(", and 1 more"), "{left}");
+    assert!(new.is_file() && grown.is_file());
+    assert!(!src.join("Season 01").join("ep1.mkv").exists());
+}
+
+#[tokio::test]
+async fn a_permanent_delete_that_stops_half_way_says_so() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (series, season, images) = seed_trickplay(&tmp.path().join("media"));
+    let trickplay = images.parent().unwrap().to_path_buf();
+    // The images can go and their folder can't, so something is always
+    // gone by the time the delete stops, whatever order it reads in.
+    let Some(_locked) = LockedFolders::new(&[&trickplay]) else {
+        return;
+    };
+    let delete = || recycle(&db, "", RecycleKind::SeriesFolder, None, "Item", &series);
+
+    let out = delete().await.unwrap();
+
+    let RecycleOutcome::DeletedPartly { left } = out else {
+        panic!("expected DeletedPartly, got {out:?}");
+    };
+    assert!(left.contains("Permission denied"), "{left}");
+    assert!(!images.join("0.jpg").exists());
+    assert!(trickplay.is_dir());
+
+    for name in ITEM_EPISODES {
+        let _ = fs::remove_file(season.join(name));
+    }
+    let _ = fs::remove_file(series.join("tvshow.nfo"));
+    assert!(
+        delete().await.is_err(),
+        "nothing more could go, so nothing did"
     );
 }

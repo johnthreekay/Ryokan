@@ -93,14 +93,23 @@ pub fn companions(main: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Move `src` to `dst` by rename. On `CrossesDevices` (or `force_copy`, for
-/// tests) copy through a `.ryokan-tmp` sibling and then unlink, so an
-/// interrupted copy leaves nothing at `dst`. A symlink moves as the link:
-/// its target is never read, copied or removed.
-pub(super) fn move_path(src: &Path, dst: &Path, force_copy: bool) -> io::Result<()> {
+/// How [`place`] put a file or folder at its destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Placed {
+    /// Moved. The source is gone.
+    Renamed,
+    /// Copied and checked. The source is still whole, for [`remove_copied`].
+    Copied,
+}
+
+/// The first half of a move: rename `src` to `dst`. On `CrossesDevices` (or
+/// `force_copy`, for tests) copy through a `.ryokan-tmp` sibling and leave
+/// `src` alone. An error leaves nothing at `dst`. A symlink moves as the
+/// link: its target is never read, copied or removed.
+pub(super) fn place(src: &Path, dst: &Path, force_copy: bool) -> io::Result<Placed> {
     if !force_copy {
         match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(Placed::Renamed),
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
             Err(e) => return Err(e),
         }
@@ -108,18 +117,97 @@ pub(super) fn move_path(src: &Path, dst: &Path, force_copy: bool) -> io::Result<
     let meta = fs::symlink_metadata(src)?;
     if meta.is_symlink() {
         copy_link(src, dst)?;
-        fs::remove_file(src)
     } else if meta.is_dir() {
         copy_dir_via_tmp(src, dst)?;
         if let Err(e) = verify_tree_size(src, dst) {
             let _ = fs::remove_dir_all(dst);
             return Err(e);
         }
-        fs::remove_dir_all(src)
     } else {
         copy_file_via_tmp(src, dst)?;
-        fs::remove_file(src)
     }
+    Ok(Placed::Copied)
+}
+
+/// The second half: remove `src`, which `copy` holds in full, and go on past
+/// what can't be removed (a folder another user made). `Ok(Some(..))` names
+/// what stayed. `Err` means nothing went, so `src` is still whole. Only then
+/// may the copy be dropped: after a partial removal it is the only one.
+pub(super) fn remove_copied(src: &Path, copy: &Path) -> Result<Option<String>, String> {
+    let mut removal = Removal::default();
+    removal.remove(src, copy);
+    let Some(mut left) = removal.first_left else {
+        return Ok(None);
+    };
+    if removal.left > 1 {
+        left.push_str(&format!(", and {} more", removal.left - 1));
+    }
+    if removal.removed == 0 {
+        Err(left)
+    } else {
+        Ok(Some(left))
+    }
+}
+
+#[derive(Default)]
+struct Removal {
+    removed: usize,
+    left: usize,
+    first_left: Option<String>,
+}
+
+impl Removal {
+    /// `true` when nothing is at `path` any more.
+    fn remove(&mut self, path: &Path, copy: &Path) -> bool {
+        match self.try_remove(path, copy) {
+            Ok(gone) => {
+                self.removed += usize::from(gone);
+                gone
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.removed += 1;
+                true
+            }
+            Err(e) => {
+                self.left += 1;
+                self.first_left
+                    .get_or_insert_with(|| format!("{}: {e}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// `Ok(false)` for a folder that something inside keeps.
+    fn try_remove(&mut self, path: &Path, copy: &Path) -> io::Result<bool> {
+        let ty = fs::symlink_metadata(path)?.file_type();
+        if ty.is_dir() {
+            let entries = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+            let mut emptied = true;
+            for entry in entries {
+                let name = entry.file_name();
+                emptied &= self.remove(&path.join(&name), &copy.join(&name));
+            }
+            if emptied {
+                fs::remove_dir(path)?;
+            }
+            return Ok(emptied);
+        }
+        // Another program can write into the folder while it is copied.
+        if ty.is_file() && verify_size(path, copy).is_err() {
+            return Err(io::Error::other("changed after it was copied"));
+        }
+        fs::remove_file(path)?;
+        Ok(true)
+    }
+}
+
+/// Move `src` to `dst`, for a restore. With `dst` complete the move is done,
+/// even when a source on another mount can't all be removed.
+pub(super) fn move_path(src: &Path, dst: &Path, force_copy: bool) -> io::Result<()> {
+    if place(src, dst, force_copy)? == Placed::Copied {
+        let _ = remove_copied(src, dst);
+    }
+    Ok(())
 }
 
 /// The same link at `dst`, its target text as it stands: a relative one

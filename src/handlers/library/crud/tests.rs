@@ -2092,6 +2092,68 @@ mod remove_series_safety {
         assert!(media_root.exists(), "media_root must survive");
     }
 
+    /// The recycle bin on another mount, and a trickplay folder that a
+    /// media server running as root left beside an episode.
+    #[tokio::test]
+    async fn a_folder_gone_in_part_is_in_the_bin_and_not_called_still_on_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().expect("tempdir");
+        // Skip where `/dev/shm` is missing or shares the temp dir's device.
+        let Ok(bin) = TempDir::new_in("/dev/shm") else {
+            return;
+        };
+        let device = |dir: &TempDir| std::fs::metadata(dir.path()).unwrap().dev();
+        if device(&bin) == device(&tmp) {
+            return;
+        }
+        let series_dir = tmp.path().join("A Certain Dark Item");
+        let images =
+            series_dir.join("Season 01/[SubsPlease] Toaru Anbu no Item - 01 (1080p) [80C4B32D].trickplay/320 - 10x10");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("0.jpg"), b"jpg").unwrap();
+        let episode = "Season 01/[SubsPlease] Toaru Anbu no Item - 01 (1080p) [80C4B32D].mkv";
+        std::fs::write(series_dir.join(episode), b"video").unwrap();
+        let Some(_locked) = crate::test_support::LockedFolders::new(&[&images]) else {
+            return;
+        };
+
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 1006, "A Certain Dark Item").await;
+        let cfg = Config {
+            media_root: tmp.path().to_str().unwrap().to_string(),
+            recycle_bin_path: bin.path().to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        save_config(&db, &cfg).await.expect("save config");
+        let state = build_test_app_state(db.clone(), None);
+
+        let form = super::super::RemoveSeriesForm {
+            id: series_id,
+            delete_files: Some(true),
+            add_exclusion: None,
+        };
+        let resp = remove_series(State(state), AxumJson(form))
+            .await
+            .expect("handler ok");
+
+        assert_eq!(folder_status(&resp), "recycled_partly");
+        let detail = resp["folder_detail"].as_str().unwrap();
+        assert!(detail.contains(images.to_str().unwrap()), "{detail}");
+        assert!(!series_dir.join(episode).exists());
+        let entries = crate::services::recycle::list_entries(&cfg.recycle_bin_path)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]
+                .dir
+                .join("A Certain Dark Item")
+                .join(episode)
+                .is_file(),
+            "the episode is in the bin"
+        );
+    }
+
     #[tokio::test]
     async fn reports_missing_when_under_root_path_does_not_exist() {
         // A folder that isn't there is "missing", not "error".

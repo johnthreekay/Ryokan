@@ -18,6 +18,34 @@ use crate::services::custom_formats::CompiledCfCache;
 use crate::services::download_client::DownloadClient;
 use crate::services::progress::ProgressRegistry;
 
+/// Folders nothing can be removed from, as a media server that runs as
+/// root leaves in a library. Writable again on drop, so a temp dir can go.
+pub struct LockedFolders(Vec<std::path::PathBuf>);
+
+impl LockedFolders {
+    /// `None` when they refuse nothing (root ignores the mode): the caller
+    /// passes without running.
+    pub fn new(folders: &[&std::path::Path]) -> Option<Self> {
+        let locked = Self(folders.iter().map(|f| f.to_path_buf()).collect());
+        locked.set_mode(0o555);
+        let refused = std::fs::write(locked.0.first()?.join("probe"), b"").is_err();
+        refused.then_some(locked)
+    }
+
+    fn set_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        for folder in &self.0 {
+            let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
+impl Drop for LockedFolders {
+    fn drop(&mut self) {
+        self.set_mode(0o755);
+    }
+}
+
 /// A fresh, isolated in-memory pool with the production migrations applied.
 pub async fn in_memory_pool() -> SqlitePool {
     let pool = SqlitePool::connect(":memory:")

@@ -206,11 +206,11 @@ pub async fn sweep_orphaned_temp_files(
         let bytes = reclaimable_bytes(&path);
         match recycle::recycle(db, &bin, RecycleKind::Episode, None, &series_folder, &path).await {
             // The bytes moved with the file: nothing was freed.
-            Ok(RecycleOutcome::Recycled { .. }) => {
+            Ok(RecycleOutcome::Recycled { .. } | RecycleOutcome::RecycledPartly { .. }) => {
                 report.recycled += 1;
                 report.removed.push(path);
             }
-            Ok(RecycleOutcome::DirectDeleted) => {
+            Ok(RecycleOutcome::DirectDeleted | RecycleOutcome::DeletedPartly { .. }) => {
                 report.bytes += bytes;
                 report.removed.push(path);
             }

@@ -21,10 +21,12 @@ pub struct SeriesCleanupReport {
     /// `"skipped"` (no media root or folder name), `"recycled"`,
     /// `"removed"`, `"missing"` (already gone), `"refused"` (resolves
     /// outside the media root, or a bad name), `"shared"` (another series
-    /// names the same folder, so it is kept) or `"error"`.
+    /// names the same folder, so it is kept) or `"error"`. The page words
+    /// `"error"` as "still on disk", so a folder that is gone in part is
+    /// `"recycled_partly"` (the bin has all of it) or `"removed_partly"`.
     pub folder_status: &'static str,
     /// Detail for `folder_status`: the path, the other series' title for
-    /// `"shared"`, or the error.
+    /// `"shared"`, what stayed for the `_partly` ones, or the error.
     pub folder_detail: String,
     /// `"skipped"` (no media server), `"refreshed"` or `"error"`.
     pub jellyfin_status: &'static str,
@@ -50,6 +52,14 @@ impl SeriesCleanupReport {
             "refused" => parts.push("folder refused (resolves outside media root)".to_string()),
             "shared" => parts.push(format!(
                 "files kept because {} uses the same folder",
+                self.folder_detail
+            )),
+            "recycled_partly" => parts.push(format!(
+                "the folder is in the recycle bin, but part of it could not be removed from the library: {}",
+                self.folder_detail
+            )),
+            "removed_partly" => parts.push(format!(
+                "part of the folder could not be deleted: {}",
                 self.folder_detail
             )),
             "error" => parts.push(format!("folder error: {}", self.folder_detail)),
@@ -401,6 +411,14 @@ async fn cleanup_files(
                             report.folder_status = "recycled";
                             report.folder_detail =
                                 format!("{} (recycle entry {})", series_canon.display(), entry_id);
+                        }
+                        Ok(RecycleOutcome::RecycledPartly { left, .. }) => {
+                            report.folder_status = "recycled_partly";
+                            report.folder_detail = left;
+                        }
+                        Ok(RecycleOutcome::DeletedPartly { left }) => {
+                            report.folder_status = "removed_partly";
+                            report.folder_detail = left;
                         }
                         Ok(RecycleOutcome::DirectDeleted) => {
                             report.folder_status = "removed";

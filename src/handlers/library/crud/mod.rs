@@ -533,7 +533,11 @@ pub async fn remove_series(
     );
     // The row goes even after a partial cleanup, so log what stayed
     // behind (the page's toast reads the fields below).
-    if matches!(folder_status, "error" | "refused") || !torrent_failures.is_empty() {
+    if matches!(
+        folder_status,
+        "error" | "refused" | "recycled_partly" | "removed_partly"
+    ) || !torrent_failures.is_empty()
+    {
         logger::warn(
             &state.db,
             LogCategory::Library,

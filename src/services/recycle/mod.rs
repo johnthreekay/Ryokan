@@ -10,9 +10,12 @@
 //! mount is when the safety net is needed), logs a `System` warn and
 //! raises [`RECYCLE_UNWRITABLE`] for the page banners.
 //!
-//! Same-filesystem recycle is a rename, which keeps hardlinks to the
-//! seeding copy. Across filesystems it copies through a `.ryokan-tmp`
-//! sibling, then unlinks.
+//! Recycling within one mount is a rename, which keeps hardlinks to the
+//! seeding copy. Across mounts it copies through a `.ryokan-tmp` sibling,
+//! writes the manifest, and only then removes the originals. A folder can
+//! refuse to go in part (a subfolder another user made): the entry stays,
+//! since it can hold the only copy of what went, and the outcome says what
+//! is left.
 //!
 //! An episode file can be a symlink. The link is what is recycled, deleted
 //! and restored. The file it names isn't the library's, and stays.
@@ -35,6 +38,7 @@ use time::Date;
 use crate::models::log::LogCategory;
 use crate::services::{datetime, logger};
 
+use helpers::Placed;
 pub use helpers::is_valid_entry_id;
 pub use manifest::{MANIFEST_FILE, RecycleKind, RecycleManifest};
 
@@ -113,8 +117,14 @@ pub fn invalidate_probe_cache() {
 pub enum RecycleOutcome {
     /// Moved into the bin under `entry_id`.
     Recycled { entry_id: String },
+    /// All of it is in the bin under `entry_id`, but `left` names something
+    /// that could not be removed from where it was.
+    RecycledPartly { entry_id: String, left: String },
     /// The bin is off: permanently deleted.
     DirectDeleted,
+    /// The bin is off: some of a folder is permanently deleted, and `left`
+    /// says why the rest is not.
+    DeletedPartly { left: String },
     /// Nothing at `path`.
     Missing,
 }
@@ -181,27 +191,47 @@ pub async fn recycle(
     .map_err(|e| format!("recycle task panicked: {e}"))?;
 
     match inner {
-        Ok(Inner::Recycled { entry_id, manifest }) => {
+        Ok(Inner::Recycled {
+            entry_id,
+            manifest,
+            left,
+        }) => {
             RECYCLE_UNWRITABLE.store(false, Ordering::Relaxed);
             invalidate_entry_count();
-            logger::info(
+            let message = format!(
+                "Recycled {} for '{}'",
+                kind.as_str().replace('_', " "),
+                manifest.series_title
+            );
+            let detail = format!(
+                "entry={} files={} bytes={} from={}",
+                entry_id,
+                manifest.files.len(),
+                manifest.size_bytes,
+                manifest.original_path
+            );
+            let Some(left) = left else {
+                logger::info(db, LogCategory::Library, &message, &detail).await;
+                return Ok(RecycleOutcome::Recycled { entry_id });
+            };
+            logger::warn(
                 db,
                 LogCategory::Library,
-                &format!(
-                    "Recycled {} for '{}'",
-                    kind.as_str().replace('_', " "),
-                    manifest.series_title
-                ),
-                &format!(
-                    "entry={} files={} bytes={} from={}",
-                    entry_id,
-                    manifest.files.len(),
-                    manifest.size_bytes,
-                    manifest.original_path
-                ),
+                &format!("{message}, but part of it could not be removed from the library"),
+                &format!("{detail} left={left}"),
             )
             .await;
-            Ok(RecycleOutcome::Recycled { entry_id })
+            Ok(RecycleOutcome::RecycledPartly { entry_id, left })
+        }
+        Ok(Inner::DeletedPartly { left }) => {
+            logger::warn(
+                db,
+                LogCategory::Library,
+                "Recycle bin not configured. Part of a folder was deleted permanently.",
+                &format!("path={} left={left}", path_owned.display()),
+            )
+            .await;
+            Ok(RecycleOutcome::DeletedPartly { left })
         }
         Ok(Inner::DirectDeleted) => {
             log_direct_delete(db, &path_owned).await;
@@ -284,8 +314,16 @@ pub async fn recycle_episode_files(
         )
         .await
         {
-            Ok(RecycleOutcome::Recycled { entry_id }) => recycled.push((path, entry_id)),
-            Ok(RecycleOutcome::DirectDeleted | RecycleOutcome::Missing) => {}
+            // In part: the video went, and a companion of it stayed.
+            Ok(
+                RecycleOutcome::Recycled { entry_id }
+                | RecycleOutcome::RecycledPartly { entry_id, .. },
+            ) => recycled.push((path, entry_id)),
+            Ok(
+                RecycleOutcome::DirectDeleted
+                | RecycleOutcome::DeletedPartly { .. }
+                | RecycleOutcome::Missing,
+            ) => {}
             Err(e) => {
                 for (path, entry_id) in recycled.iter().rev() {
                     put_back(db, bin_path, path, entry_id).await;
@@ -387,16 +425,20 @@ enum Inner {
     Recycled {
         entry_id: String,
         manifest: RecycleManifest,
+        left: Option<String>,
     },
     DirectDeleted,
+    DeletedPartly {
+        left: String,
+    },
     Missing,
 }
 
 enum InnerErr {
     /// The bin couldn't be prepared. The delete is refused.
     Unwritable(String),
-    /// The move failed. The original stays and moved companions are rolled
-    /// back, best effort.
+    /// The move failed. The original is still whole, and so are its
+    /// companions.
     Io(String),
 }
 
@@ -432,13 +474,16 @@ fn recycle_blocking(
     }
 
     if bin.is_empty() {
-        permanent_delete(kind, path).map_err(|e| {
+        let left = permanent_delete(kind, path).map_err(|e| {
             InnerErr::Io(format!(
                 "permanent delete of {} failed: {e}",
                 path.display()
             ))
         })?;
-        return Ok(Inner::DirectDeleted);
+        return Ok(match left {
+            Some(left) => Inner::DeletedPartly { left },
+            None => Inner::DirectDeleted,
+        });
     }
     let bin = Path::new(bin);
 
@@ -506,30 +551,34 @@ fn recycle_blocking(
     };
     sources.push(path.to_path_buf());
 
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let move_failed = |src: &Path, dst: &Path, e: &dyn std::fmt::Display| {
+        InnerErr::Io(format!(
+            "recycle move {} -> {} failed: {e}",
+            src.display(),
+            dst.display()
+        ))
+    };
+    let mut moved: Vec<(PathBuf, PathBuf, Placed)> = Vec::new();
     for src in &sources {
         let Some(name) = src.file_name() else {
             continue;
         };
         let dst = entry_dir.join(name);
-        if let Err(e) = helpers::move_path(src, &dst, force_copy) {
-            rollback(&moved, &entry_dir);
-            helpers::remove_dir_if_empty(&date_dir);
-            return Err(InnerErr::Io(format!(
-                "recycle move {} -> {} failed: {e}",
-                src.display(),
-                dst.display()
-            )));
+        match helpers::place(src, &dst, force_copy) {
+            Ok(placed) => moved.push((src.clone(), dst, placed)),
+            Err(e) => {
+                rollback(&moved, &entry_dir);
+                return Err(move_failed(src, &dst, &e));
+            }
         }
-        moved.push((src.clone(), dst));
     }
 
-    let size_bytes = moved.iter().map(|(_, d)| helpers::path_size(d)).sum();
+    let size_bytes = moved.iter().map(|(_, d, _)| helpers::path_size(d)).sum();
     let names = |only_links: bool| -> Vec<String> {
         moved
             .iter()
-            .filter(|(_, d)| !only_links || d.is_symlink())
-            .filter_map(|(_, d)| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|(_, d, _)| !only_links || d.is_symlink())
+            .filter_map(|(_, d, _)| d.file_name().map(|n| n.to_string_lossy().into_owned()))
             .collect()
     };
     let manifest = RecycleManifest {
@@ -544,31 +593,72 @@ fn recycle_blocking(
     };
     if let Err(e) = write_manifest(&entry_dir, &manifest) {
         rollback(&moved, &entry_dir);
-        helpers::remove_dir_if_empty(&date_dir);
         return Err(InnerErr::Io(format!("write manifest failed: {e}")));
     }
 
-    Ok(Inner::Recycled { entry_id, manifest })
-}
-
-/// Best-effort undo of a partial recycle: move what landed in the entry
-/// back, then drop the entry directory.
-fn rollback(moved: &[(PathBuf, PathBuf)], entry_dir: &Path) {
-    for (src, dst) in moved.iter().rev() {
-        let _ = helpers::move_path(dst, src, false);
+    // Copied originals go only now that the entry is complete, the payload
+    // first: while it is whole nothing is gone, and the recycle can still
+    // be refused.
+    let mut left = None;
+    for (src, dst, placed) in moved.iter().rev() {
+        if *placed != Placed::Copied {
+            continue;
+        }
+        match helpers::remove_copied(src, dst) {
+            Ok(stayed) => left = left.or(stayed),
+            Err(e) if src == path => {
+                rollback(&moved, &entry_dir);
+                return Err(move_failed(src, dst, &e));
+            }
+            Err(e) => left = left.or(Some(e)),
+        }
     }
-    let _ = fs::remove_dir_all(entry_dir);
+
+    Ok(Inner::Recycled {
+        entry_id,
+        manifest,
+        left,
+    })
 }
 
-fn permanent_delete(kind: RecycleKind, path: &Path) -> io::Result<()> {
+/// Undo a recycle whose originals are all whole still: renamed files go
+/// back, and the entry goes with its copies. A file that can't go back
+/// keeps the entry, which holds the only one.
+fn rollback(moved: &[(PathBuf, PathBuf, Placed)], entry_dir: &Path) {
+    let mut whole = true;
+    for (src, dst, placed) in moved.iter().rev() {
+        if *placed == Placed::Renamed {
+            whole &= fs::rename(dst, src).is_ok();
+        }
+    }
+    if whole {
+        let _ = fs::remove_dir_all(entry_dir);
+        if let Some(date_dir) = entry_dir.parent() {
+            helpers::remove_dir_if_empty(date_dir);
+        }
+    }
+}
+
+/// `Some` says why part of a folder is still there: `remove_dir_all` stops
+/// at the first thing it can't remove, with what came before it gone.
+fn permanent_delete(kind: RecycleKind, path: &Path) -> io::Result<Option<String>> {
     match kind {
         RecycleKind::Episode => {
             for c in helpers::companions(path) {
                 let _ = fs::remove_file(&c);
             }
-            fs::remove_file(path)
+            fs::remove_file(path).map(|()| None)
         }
-        RecycleKind::SeriesFolder => fs::remove_dir_all(path),
+        RecycleKind::SeriesFolder => {
+            let size = helpers::path_size(path);
+            match fs::remove_dir_all(path) {
+                Ok(()) => Ok(None),
+                Err(e) if helpers::path_size(path) < size => {
+                    Ok(Some(format!("{}: {e}", path.display())))
+                }
+                Err(e) => Err(e),
+            }
+        }
     }
 }
 

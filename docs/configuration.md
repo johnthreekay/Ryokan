@@ -113,6 +113,7 @@ How the recycle bin behaves:
 - Put the bin on the same filesystem as the media root, so the move is instant and keeps hardlinks to seeding torrents.
 - If Ryokan can't write to the path, it refuses deletes until you fix or clear it.
 - If an episode in your library is a symlink, only the link is moved or deleted. The file it points to stays where it is, and so does its download.
+- If part of a series folder can't be deleted, such as a folder your media server made as another user, everything else still goes to the bin and Ryokan tells you what stayed. Delete what stayed before you restore the series folder.
 - Restoring puts the files back. It doesn't re-add a torrent that was removed from the download client.
 
 ### About

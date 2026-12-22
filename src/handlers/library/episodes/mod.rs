@@ -385,8 +385,11 @@ pub async fn delete_episode_file(
             )
             .await
             {
-                Ok(RecycleOutcome::Recycled { entry_id }) => Some(entry_id),
-                Ok(RecycleOutcome::DirectDeleted) => None,
+                Ok(
+                    RecycleOutcome::Recycled { entry_id }
+                    | RecycleOutcome::RecycledPartly { entry_id, .. },
+                ) => Some(entry_id),
+                Ok(RecycleOutcome::DirectDeleted | RecycleOutcome::DeletedPartly { .. }) => None,
                 Ok(RecycleOutcome::Missing) => {
                     return json_err(
                         axum::http::StatusCode::NOT_FOUND,
