@@ -12,7 +12,7 @@
 
 use super::lexer::{Kind, lex};
 use super::normalize::{fold, normalize};
-use super::vocab::{Class, EXTRA_LABELS, classify, name_says_sequel};
+use super::vocab::{Class, EXTRA_LABELS, LABELS_AFTER_A_NUMBER, classify, name_says_sequel};
 
 /// One word of the title text the anchors are matched against.
 #[derive(Debug, Clone)]
@@ -105,6 +105,11 @@ impl SeriesAnchors {
 
     pub fn is_empty(&self) -> bool {
         self.seqs.is_empty()
+    }
+
+    /// Whether these are the names of a known series AniList lists as TV.
+    pub fn name_a_tv_series(&self) -> bool {
+        !self.is_empty() && !self.specials_are_episodes
     }
 
     pub(super) fn say_sequel(&self) -> bool {
@@ -430,6 +435,18 @@ pub(super) fn opens_on_extra_label(words: &[Word]) -> bool {
                 .iter()
                 .find(|w| !is_counter(&w.text))
                 .is_none_or(|w| w.num.is_some())
+    })
+}
+
+/// Whether the title ends on a number and a label for an extra of that
+/// episode ([`LABELS_AFTER_A_NUMBER`]).
+pub(super) fn ends_on_a_labeled_number(words: &[Word]) -> bool {
+    LABELS_AFTER_A_NUMBER.iter().any(|label| {
+        words.len() > label.len() && {
+            let (before, end) = words.split_at(words.len() - label.len());
+            before.last().is_some_and(|w| w.num.is_some())
+                && end.iter().zip(*label).all(|(w, l)| w.text == *l)
+        }
     })
 }
 
@@ -762,6 +779,9 @@ mod tests {
             "[Group] DAN DA DAN Omake [03][1080p].mkv",
             "Interview 07.mkv",
             "Bonus 01.mkv",
+            "[Group] DAN DA DAN - Clean Closing 1 [BD 1080p].mkv",
+            "[Group] DAN DA DAN - S01 Clean Closing 1 [BD 1080p].mkv",
+            "[Group] DAN DA DAN - Omake Short 01 [BD 1080p].mkv",
         ] {
             assert!(extra(title, &dandadan), "{title}");
         }
@@ -798,6 +818,24 @@ mod tests {
             "Kakegurui Picture Drama 01.mkv",
             &["Kakegurui", "Kakegurui Picture Drama"]
         ));
+    }
+
+    #[test]
+    fn a_label_after_the_number_ends_the_title() {
+        for title in [
+            "[RUBaDUB][1080p] City Hunter 2 - 18 Storyboards [BD x265 10bit SUB AC3][36DD8911].mkv",
+            "[IrizaRaws] RWBY Hyousetsu Teikoku - 03 NC Ver (BDRip 1920x1080 x264 10bit FLAC).mkv",
+        ] {
+            assert!(parse(title).label_follows_number(), "{title}");
+        }
+        for title in [
+            "[Group] City Hunter 2 - 18 [BD 1080p].mkv",
+            "[Group] City Hunter 2 - 18 - The Storyboards [BD 1080p].mkv",
+            "City Hunter 2 - S01E18 Storyboards.mkv",
+            "Storyboards.mkv",
+        ] {
+            assert!(!parse(title).label_follows_number(), "{title}");
+        }
     }
 
     #[test]

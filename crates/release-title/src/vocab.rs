@@ -326,6 +326,10 @@ pub(super) const EXTRA_LABELS: &[&[&str]] = &[
     &["interview"],
     &["interviews"],
     &["omake"],
+    &["omake", "short"],
+    &["omake", "shorts"],
+    &["closing"],
+    &["closings"],
     &["extra"],
     &["extras"],
     &["bonus"],
@@ -348,6 +352,13 @@ pub(super) const EXTRA_LABELS: &[&[&str]] = &[
     &["picture", "drama"],
     &["picture", "dramas"],
 ];
+
+/// What releases write after an episode's number for an extra of that
+/// episode (`- 18 Storyboards` beside `- 18`, `- 03 NC Ver` beside `- 03`).
+/// It could be the episode's title too, so it only tells two files with one
+/// number apart (`ParsedTitle::label_follows_number`).
+pub(super) const LABELS_AFTER_A_NUMBER: &[&[&str]] =
+    &[&["storyboard"], &["storyboards"], &["nc", "ver"]];
 
 fn word_number(w: &str) -> Option<u32> {
     Some(match w {

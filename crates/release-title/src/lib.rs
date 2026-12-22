@@ -608,6 +608,29 @@ impl ParsedTitle {
         }
     }
 
+    /// Whether the number counts a disc's extras and is no episode of the TV
+    /// series `anchors` names. Never for an entry of another format, which
+    /// can be those extras under a name of its own, nor for a series with
+    /// no names to compare.
+    pub fn numbers_an_extra_of(&self, anchors: &SeriesAnchors) -> bool {
+        anchors.name_a_tv_series() && self.extra_number(anchors) == ExtraNumber::Certain
+    }
+
+    /// Whether the number is that of a film of the TV series `anchors` names
+    /// (`Show - Movie 01`): no episode by [`Self::numbers_an_extra_of`], but
+    /// no disc's extra either.
+    pub fn numbers_a_film_of(&self, anchors: &SeriesAnchors) -> bool {
+        let several = |w: &anchors::Word| w.text == "movies";
+        self.numbers_an_extra_of(anchors) && (self.movie || self.anchor_words.iter().any(several))
+    }
+
+    /// Whether an untagged episode number is followed by nothing but the
+    /// label of an extra made of that episode (`- 18 Storyboards`).
+    pub fn label_follows_number(&self) -> bool {
+        let tagged = matches!(&self.episodes, Some(claim) if claim.rule == ClaimRule::Tag);
+        !tagged && anchors::ends_on_a_labeled_number(&self.anchor_words)
+    }
+
     /// Whether the name is only an extra's label and number, with no show
     /// in it (`Interview 04.mkv`).
     pub fn names_only_an_extra(&self) -> bool {
@@ -1161,6 +1184,30 @@ mod tests {
                 .version,
             2
         );
+    }
+
+    #[test]
+    fn a_numbered_film_is_told_from_an_extra_and_an_episode() {
+        let film = |name: &str| {
+            let show = super::SeriesAnchors::new(&["Steins;Gate"]);
+            super::parse(name).numbers_a_film_of(&show)
+        };
+        for name in [
+            "[Judas] Steins;Gate - Movie 01 - Load Region of Deja Vu.mkv",
+            "[Group] Steins;Gate Movies 01.mkv",
+            "Movie 1 - Ephemeral Bond.mkv",
+        ] {
+            assert!(film(name), "{name}");
+        }
+        for name in [
+            "[Judas] Steins;Gate - S01E01.mkv",
+            "[Group] Steins;Gate - Interview 01.mkv",
+            "[Group] Steins;Gate - 07 - Movie Night.mkv",
+            // The release shortens another entry's name.
+            "[Group] Gate Movie - 01.mkv",
+        ] {
+            assert!(!film(name), "{name}");
+        }
     }
 
     #[test]

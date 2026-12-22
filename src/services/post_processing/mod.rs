@@ -349,6 +349,11 @@ pub(crate) fn release_title_span(title: &str, row: &series::Series) -> Option<(i
     let all = own.iter().chain(relative.iter()).filter(|n| **n > 0);
     Some((*all.clone().min()?, *all.max()?))
 }
+const SKIP_SIDE_SPECIAL: &str =
+    "it sits in the release's folder of shorts and specials, and its name doesn't say which it is";
+const SKIP_FILM: &str = "its name calls it a film of the show, not one of its episodes";
+const SKIP_LABELED_AS_AN_EXTRA: &str =
+    "its name calls it an extra, and another file is the episode it is numbered as";
 const SKIP_NOT_THE_SINGLE_ENTRY: &str =
     "its name does not say it is this film or single episode, and the download holds others";
 
@@ -394,12 +399,15 @@ pub(crate) async fn first_season_only(db: &sqlx::SqlitePool, row: &series::Serie
 /// and offset inputs, so validation and execution cannot drift apart.
 ///
 /// Unparseable and non-positive files (NCOP, NCED, PV, menus) are left out
-/// of the plan rather than failing it; the loop warns about them.
+/// of the plan rather than failing it; the loop warns about them. A numbered
+/// film beside a TV series' episodes is `skipped`, which keeps the download.
 ///
 /// Two files on one slot are compared by release version: `E05` + `E05v2`
 /// keeps the v2 and lists the v1 under `superseded`. A tie on version fails
 /// the whole batch before any mutation, since importing either could
-/// destroy the other.
+/// destroy the other. Except between an episode and a file whose name may
+/// call it an extra (`- 18` and `- 18 Storyboards`): the episode lands and
+/// the other is left where it is.
 ///
 /// A multi-episode file takes every slot in its span and is superseded
 /// whole when it loses any one, freeing its slots for lower-ranked files
@@ -432,6 +440,9 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         series_id: i64,
         version: u32,
         single: bool,
+        /// Its name may call it an extra of its episode (`- 18
+        /// Storyboards`), which another file for that episode settles.
+        labeled: bool,
         resolved: ResolvedEpisode,
         name: &'a str,
         folder: &'a Path,
@@ -499,8 +510,21 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             parsed
         };
         let Some(span) = parsed else {
+            // A film packed with the season is no extra of it: left out as
+            // one, its only copy would go with the finished download.
+            if tv_series.contains(series_id)
+                && single.is_none()
+                && numbers_a_film(name, anchors.get(series_id).unwrap_or(&no_anchors))
+            {
+                skipped.insert(*file_idx, SKIP_FILM);
+            }
             continue;
         };
+        // The numbers in a pack's `SP/` count its shorts.
+        if !the_entry && tv_series.contains(series_id) && media::path_names_side_specials(name) {
+            skipped.insert(*file_idx, SKIP_SIDE_SPECIAL);
+            continue;
+        }
         // A later season's tag for a series that can only be a first
         // season (`first_season_only`): another season's episode, not
         // this series' (`S02E01` is no episode 1 here).
@@ -575,11 +599,13 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         };
         // No version token reads as v1 so `E05` + `E05v2` compare 1 vs 2.
         let version = media::parse_release_version(&n.lower).unwrap_or(1);
+        let labeled = crate::services::release_title::parse(&n.lower).label_follows_number();
         entries.push(Entry {
             file_idx: n.file_idx,
             series_id: n.series_id,
             version,
             single: !resolved.is_multi(),
+            labeled,
             resolved,
             name: n.name,
             folder: n.folder,
@@ -708,15 +734,16 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         !another_entrys
     });
 
-    // Strongest claim first: highest version, then a single-episode file
-    // over a multi-episode one, then file order so the error below names
-    // the same pair on every run. Each file in turn takes every slot it
-    // covers, or is superseded by whichever earlier file already holds
-    // one of them; a superseded file holds nothing, so what it covered
-    // stays open for the files after it.
+    // Strongest claim first: a file with no extra's label, then the
+    // highest version, then a single-episode file over a multi-episode one,
+    // then file order so the error below names the same pair on every run.
+    // Each file in turn takes every slot it covers, or is superseded by
+    // whichever earlier file already holds one of them; a superseded file
+    // holds nothing, so what it covered stays open for the files after it.
     entries.sort_by(|a, b| {
-        b.version
-            .cmp(&a.version)
+        a.labeled
+            .cmp(&b.labeled)
+            .then(b.version.cmp(&a.version))
             .then(b.single.cmp(&a.single))
             .then(a.file_idx.cmp(&b.file_idx))
     });
@@ -742,6 +769,10 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             }
             Some((episode, holder)) => {
                 let h = &entries[holder];
+                if e.labeled && !h.labeled {
+                    plan.skipped.insert(e.file_idx, SKIP_LABELED_AS_AN_EXTRA);
+                    continue;
+                }
                 if h.version == e.version && h.single == e.single {
                     return Err(format!(
                         "batch preflight mapped both '{}' and '{}' to series {} episode {}; no files were changed",
@@ -784,6 +815,26 @@ fn name_is_an_extra(path: &str, anchors: &crate::services::release_title::Series
     crate::handlers::grab::file_extra_tags(path, anchors)
         .iter()
         .any(|tag| matches!(*tag, "credits" | "promo"))
+}
+
+/// Whether the number in a download's file name is that of a film of the TV
+/// series `anchors` names (`- Movie 01 - Title`), and the file no extra of
+/// the film (`- Movie 01 PV`).
+fn numbers_a_film(path: &str, anchors: &crate::services::release_title::SeriesAnchors) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    crate::services::release_title::parse(base).numbers_a_film_of(anchors)
+        && !name_is_an_extra(path, anchors)
+}
+
+/// Whether the number in a download's file name counts something else than
+/// the episodes of the TV series `anchors` names: a disc's extras (`-
+/// Interview 4`), or the shorts in the pack's `SP/` folder.
+fn numbers_an_extra(path: &str, anchors: &crate::services::release_title::SeriesAnchors) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    crate::services::release_title::parse(base).numbers_an_extra_of(anchors)
+        || (anchors.name_a_tv_series()
+            && media::path_names_side_specials(path)
+            && media::parse_file_path(path).is_some())
 }
 
 /// What the name of a library file the scan put in an episode's slot says
@@ -3302,9 +3353,10 @@ async fn import_torrent(
         // is left behind (keeping the download) unless it is a stranger.
         if let Some(reason) = batch_episode_plan.skipped.get(file_idx) {
             // A film's grab claims no number of the season packed with it,
-            // which is the download's all the same where the client lists
-            // what it holds.
-            let the_downloads_own = *reason == SKIP_NOT_THE_SINGLE_ENTRY && !files_from_walk;
+            // nor an episode's grab the film. Each is the download's all
+            // the same where the client lists what it holds.
+            let the_downloads_own =
+                matches!(*reason, SKIP_NOT_THE_SINGLE_ENTRY | SKIP_FILM) && !files_from_walk;
             if !the_downloads_own && !claims_by_name(*file_idx, name_span) {
                 settled.insert(*file_idx);
                 continue;
@@ -3355,13 +3407,15 @@ async fn import_torrent(
                 continue;
             }
             // A bare `- OVA` with no number is the show's one special.
-            let span = name_span.unwrap_or(media::EpisodeSpan {
-                season: None,
-                first: 1,
-                last: 1,
-                special: true,
-                marked_season: None,
-            });
+            let span = name_span
+                .or_else(|| media::parse_special_span_for(&lower_name, &series_anchors))
+                .unwrap_or(media::EpisodeSpan {
+                    season: None,
+                    first: 1,
+                    last: 1,
+                    special: true,
+                    marked_season: None,
+                });
             let refused = match import_special_file(
                 state,
                 cfg,
@@ -3458,13 +3512,15 @@ async fn import_torrent(
                 name_span
             };
             // An extra the client kept alone (the episode unticked) is
-            // still no episode. Nor is a half episode (`S01E13.5`), except
-            // for a one-episode entry: its own file can be numbered by its
-            // place in the parent series (`- 14.5 - Special`).
+            // still no episode, whatever its label. Nor is a half episode
+            // (`S01E13.5`), except for a one-episode entry: its own file can
+            // be numbered by its place in the parent series (`- 14.5 -
+            // Special`).
             let fallback = if video_files.len() == 1
                 && routes_by_file.is_empty()
                 && !name_is_an_extra(&file.name, &series_anchors)
                 && !media::path_names_extras(&file.name)
+                && !numbers_an_extra(&file.name, &series_anchors)
                 && (ctx.series.episodes == Some(1)
                     || !crate::services::release_title::parse(filename_only).half_episode)
             {

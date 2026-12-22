@@ -1224,3 +1224,241 @@ fn a_complete_pack_for_a_later_season_still_fails_whole() {
     ];
     assert!(plan_with(&files, count(13)).is_err());
 }
+
+/// The plan for a pack of `names` grabbed for the TV series `show`.
+fn plan_for_show(
+    show: &str,
+    names: &[&str],
+) -> Result<crate::services::post_processing::BatchPlan, String> {
+    let files: Vec<PackFile> = names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (idx, MOB, None, 0.into(), name.to_string()))
+        .collect();
+    validate_batch_episode_map_with_anchors(
+        &files,
+        &HashSet::from([MOB]),
+        &[(MOB, SeriesAnchors::new(&[show]))].into_iter().collect(),
+        &Default::default(),
+    )
+}
+
+/// Real disc packs whose extras are numbered from 1 beside the episodes. An
+/// extra read as an episode ties with the real one, which fails the whole
+/// pack and blocklists the release.
+#[test]
+fn a_disc_packs_numbered_extras_take_no_episode() {
+    // The show, its episodes, and what the pack holds beside them.
+    let packs: &[(&str, &[&str], &[&str])] = &[
+        (
+            "2.5 Dimensional Seduction",
+            &[
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - 01 [BD x265 10bit Dual Audio AC3][CF1401CD].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - 02 [BD x265 10bit Dual Audio AC3][E1179BCC].mkv",
+            ],
+            &[
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Clean Closing 1 [BD x265 10bit AC3][3E7BA672].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Clean Closing 2 [BD x265 10bit AC3][0FBD989E].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Clean Opening 1 [BD x265 10bit AC3][AED2BA09].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Menu 1 [BD x265 10bit AC3][60205F89].mkv",
+            ],
+        ),
+        (
+            "City Hunter 2",
+            &[
+                "[RUBaDUB][1080p] City Hunter 2 - 17 [BD x265 10bit SUB AC3][0B986E9D].mkv",
+                "[RUBaDUB][1080p] City Hunter 2 - 18 [BD x265 10bit SUB AC3][61BA425B].mkv",
+            ],
+            &[
+                "[RUBaDUB][1080p] City Hunter 2 - 18 Storyboards [BD x265 10bit SUB AC3][36DD8911].mkv",
+            ],
+        ),
+        (
+            "SK8 the Infinity",
+            &[
+                "[Commie] SK8 the Infinity - 01 [BD 720p AAC] [A10DC668].mkv",
+                "[Commie] SK8 the Infinity - 02 [BD 720p AAC] [E122E209].mkv",
+            ],
+            &[
+                "[Commie] SK8 the Infinity - Episode 1 Preview [BD 720p AAC] [7ED71CEE].mkv",
+                "[Commie] SK8 the Infinity - Eyecatch 1 [BD 720p AAC] [1B14C9F6].mkv",
+                "[Commie] SK8 the Infinity - Eyecatch 2 [BD 720p AAC] [427500F6].mkv",
+            ],
+        ),
+        (
+            "Togainu no Chi",
+            &["[izu & MiraiAnime] Togainu no Chi - 01 (DVD) [123C5597].mkv"],
+            &[
+                "[izu & MiraiAnime] Togainu no Chi - NCOP (DVD) [D2F50860].mkv",
+                "[izu & MiraiAnime] Togainu no Chi - Promotion Video 1 (DVD) [7037EB45].mkv",
+            ],
+        ),
+        (
+            "Yandere Dark Elf",
+            &[
+                "[RUBaDUB][1080p] Yandere Dark Elf - 01 [BD x265 10bit Dual Audio AC3][A7ADA000].mkv",
+            ],
+            &[
+                "[RUBaDUB][1080p] Yandere Dark Elf - Actor Interview 01 [BD x265 10bit Sub AC3][0E37E910].mkv",
+                "[RUBaDUB][1080p] Yandere Dark Elf - Omake Short 01 [BD x265 10bit Sub AC3][0B398985].mkv",
+            ],
+        ),
+        (
+            "RWBY Hyousetsu Teikoku",
+            &["[IrizaRaws] RWBY Hyousetsu Teikoku - 03 (BDRip 1920x1080 x264 10bit FLAC).mkv"],
+            &[
+                "NC Ver/[IrizaRaws] RWBY Hyousetsu Teikoku - 03 NC Ver (BDRip 1920x1080 x264 10bit FLAC).mkv",
+            ],
+        ),
+    ];
+    for (show, episodes, extras) in packs {
+        // The extras first: the order in the torrent must not matter.
+        let names: Vec<&str> = extras.iter().chain(*episodes).copied().collect();
+        let plan = plan_for_show(show, &names).unwrap_or_else(|e| panic!("{show}: {e}"));
+        let landed: HashSet<&str> = plan.slots.keys().map(|idx| names[*idx]).collect();
+        assert_eq!(landed, episodes.iter().copied().collect(), "{show}");
+        assert!(
+            plan.superseded.is_empty() && plan.specials.is_empty(),
+            "{show}"
+        );
+    }
+}
+
+/// The shorts in a real pack's `SP/` or `Special/` count on their own: `07`
+/// there is not the show's 7, nor is `01` its missing episode 1.
+#[test]
+fn a_packs_folder_of_shorts_takes_no_episode() {
+    let packs: &[(&str, &str, &[&str])] = &[
+        (
+            "Kusuriya no Hitorigoto",
+            "[Beatrice-Raws] Kusuriya no Hitorigoto 07 [BDRip 1920x1080 HEVC TrueHD].mkv",
+            &[
+                "SP/[Beatrice-Raws] Maomao no Hitorigoto 01 [BDRip 1920x1080 HEVC TrueHD].mkv",
+                "SP/[Beatrice-Raws] Maomao no Hitorigoto 07 [BDRip 1920x1080 HEVC TrueHD].mkv",
+            ],
+        ),
+        (
+            "Toaru Majutsu no Index",
+            "(Hi10)_To_Aru_Majutsu_no_Index_-_01_(BD_720p).mkv",
+            &["Special/(Hi10)_To_Aru_Majutsu_no_Index-tan_-_01_(480p)_(Eclipse).mkv"],
+        ),
+        (
+            "Fate/Zero",
+            "(Hi10)_Fate_Zero_-_01_(BD_720p)_(Baal).mkv",
+            &[
+                "Special/(Hi10)_Fate_Zero_Einzbern_Consultation_Room_Special_-_01_(BD_720p)_(UTW)_(FB5081A4).mkv",
+            ],
+        ),
+    ];
+    for (show, episode, shorts) in packs {
+        let names: Vec<&str> = shorts.iter().chain([episode]).copied().collect();
+        let plan = plan_for_show(show, &names).unwrap_or_else(|e| panic!("{show}: {e}"));
+        let landed: Vec<usize> = plan.slots.keys().copied().collect();
+        assert_eq!(landed, [shorts.len()], "{show}");
+        // Left behind and named in the log, not deleted with a finished pack.
+        assert_eq!(plan.skipped.len(), shorts.len(), "{show}");
+    }
+    // One whose name says it is a special is filed as one.
+    let plan = plan_for_show(
+        "Show Name",
+        &[
+            "[Group] Show Name - 01 [BD 1080p].mkv",
+            "SP/[Group] Show Name - OVA 01 [BD 1080p].mkv",
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.slots.keys().collect::<Vec<_>>(), [&0]);
+    assert_eq!(plan.specials, HashSet::from([1]));
+}
+
+/// A volume's extras have no episode of the same number beside them, so no
+/// tie keeps them from being filed as the season's first episodes.
+#[test]
+fn a_volumes_numbered_extras_are_not_the_first_episodes() {
+    let plan = plan_for_show(
+        "Yandere Dark Elf",
+        &[
+            "[RUBaDUB][1080p] Yandere Dark Elf - 11 [BD x265 10bit Dual Audio AC3].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - 12 [BD x265 10bit Dual Audio AC3].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - Omake Short 01 [BD x265 10bit Sub AC3][0B398985].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - Clean Closing 1 [BD x265 10bit AC3].mkv",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        plan.slots.keys().copied().collect::<HashSet<_>>(),
+        HashSet::from([0, 1])
+    );
+}
+
+/// `Movie 01` in a season's pack is no episode 1 and no extra either. It is
+/// `skipped`, which keeps the download.
+#[test]
+fn a_numbered_film_packed_with_its_season_is_left_and_not_dropped() {
+    let packs: &[(&str, &[&str], &[&str])] = &[
+        (
+            "Steins;Gate",
+            &[
+                "[Judas] Steins;Gate - S01E01.mkv",
+                "[Judas] Steins;Gate - S01E02.mkv",
+            ],
+            &["[Judas] Steins;Gate - Movie 01 - Load Region of Deja Vu.mkv"],
+        ),
+        (
+            "Natsume's Book of Friends",
+            &[
+                "S01/S01E01 - The Cat and the Book of Friends.mkv",
+                "S01/S01E02 - The Dew God's Small Shrine.mkv",
+            ],
+            &[
+                "Movie 1 - Ephemeral Bond.mkv",
+                "Movie 2 - The Waking Rock and the Strange Visitor.mkv",
+            ],
+        ),
+        (
+            "Show Name",
+            &["[Group] Show Name - 01.mkv"],
+            &["[Group] Show Name Movies 01.mkv"],
+        ),
+    ];
+    for (show, episodes, films) in packs {
+        let names: Vec<&str> = films.iter().chain(*episodes).copied().collect();
+        let plan = plan_for_show(show, &names).unwrap_or_else(|e| panic!("{show}: {e}"));
+        let landed: HashSet<&str> = plan.slots.keys().map(|idx| names[*idx]).collect();
+        assert_eq!(landed, episodes.iter().copied().collect(), "{show}");
+        let left: HashSet<&str> = plan.skipped.keys().map(|idx| names[*idx]).collect();
+        assert_eq!(left, films.iter().copied().collect(), "{show}");
+    }
+
+    // A film's own extras are extras, and an episode about one is an episode.
+    let plan = plan_for_show(
+        "Show Name",
+        &[
+            "[Group] Show Name - Movie 01 PV.mkv",
+            "[Group] Show Name The Movie - Trailer 1.mkv",
+            "[Group] Show Name - NCOP (Movie Version).mkv",
+            "Extras/[Group] Show Name Movie Greeting.mkv",
+            "[Group] Show Name - 07 - Movie Night.mkv",
+        ],
+    )
+    .unwrap();
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    assert_eq!(episode_of(&plan, 4), Some(7));
+}
+
+/// A label in an episode's own title, or in the show's name, is none.
+#[test]
+fn an_episode_titled_like_an_extra_still_lands() {
+    let names = [
+        "[Group] Show Name - 04 Storyboards [BD 1080p].mkv",
+        "[Group] Show Name - 05 - The Interview [BD 1080p].mkv",
+        "[Group] Show Name - 06 - Closing Time [BD 1080p].mkv",
+        "Show Name - S01E07 - Omake 1.mkv",
+    ];
+    let plan = plan_for_show("Show Name", &names).unwrap();
+    let landed: Vec<Option<i32>> = (0..names.len()).map(|i| episode_of(&plan, i)).collect();
+    assert_eq!(landed, [Some(4), Some(5), Some(6), Some(7)]);
+
+    let plan = plan_for_show("Love Live!", &["[Group] Love Live! 05 [BD 1080p].mkv"]).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(5));
+}

@@ -582,6 +582,97 @@ async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
     assert_eq!(deleted, Vec::<String>::new());
 }
 
+/// A TV season's grab whose files are in `files`, in a client that is told
+/// to remove what is imported.
+async fn season_grab(
+    hash: &str,
+    title: &str,
+    is_batch: bool,
+    files: &[&str],
+    mode: &str,
+) -> ImportFixture {
+    let fx = seed_import_fixture(hash, title, &[1, 2], is_batch, files).await;
+    for file in files {
+        std::fs::create_dir_all(fx.source_dir.join(file).parent().unwrap()).unwrap();
+    }
+    write_sources(&fx, files);
+    for sql in [
+        "UPDATE series SET format = 'TV', episodes = 2",
+        "UPDATE download_clients SET remove_completed = 1",
+    ] {
+        sqlx::query(sql).execute(&fx.db).await.unwrap();
+    }
+    sqlx::query("UPDATE config SET post_processing_mode = ? WHERE id = 1")
+        .bind(mode)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    fx
+}
+
+/// `Movie 01` comes with its season. Only the download holds the film, so the
+/// episodes land and the download stays, whether the pack was grabbed as one
+/// or for its episodes.
+#[tokio::test]
+async fn a_numbered_film_packed_with_its_season_stays_in_the_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let film = "[Group] Show Title - Movie 01 - Second Title.mkv";
+    let files = [
+        film,
+        "[Group] Show Title - S01E01.mkv",
+        "[Group] Show Title - S01E02.mkv",
+    ];
+    for (mode, is_batch) in [("move", true), ("move", false), ("hardlink", true)] {
+        let hash = format!("seasonfilm{mode}{is_batch}");
+        let title = "[Group] Show Title (Season 1 + Movie) [BD 1080p]";
+        let fx = season_grab(&hash, title, is_batch, &files, mode).await;
+
+        let deleted = run_recording_deletes(&fx, &hash, &files).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(
+            landed(&fx),
+            ["Show Title - S01E01.mkv", "Show Title - S01E02.mkv"],
+            "{hash}"
+        );
+        assert_eq!(
+            import_mode(&fx).await.as_deref(),
+            Some("partial"),
+            "{hash}: counted whole, the client's copy is removed later"
+        );
+        assert_eq!(deleted, Vec::<String>::new(), "{hash}");
+        assert!(fx.source_dir.join(film).is_file(), "{hash}");
+    }
+}
+
+/// A pack's `Specials/` holds what its folder says, each under its own
+/// number: an extra's label before the number does not make it number 1.
+#[tokio::test]
+async fn a_labeled_special_keeps_its_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[Group] Show Title - S01E01.mkv",
+        "[Group] Show Title - S01E02.mkv",
+        "Specials/[Group] Show Title - Mini Anime 02.mkv",
+        "Specials/[Group] Show Title - Mini Anime 03.mkv",
+    ];
+    let title = "[Group] Show Title (Season 1 + Specials) [BD 1080p]";
+    let fx = season_grab("labeledspecials", title, true, &files, "hardlink").await;
+
+    run_recording_deletes(&fx, "labeledspecials", &files).await;
+
+    let mut specials: Vec<String> = std::fs::read_dir(series_dir(&fx).join("Specials"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".mkv"))
+        .collect();
+    specials.sort();
+    assert_eq!(
+        specials,
+        ["Show Title - S00E02.mkv", "Show Title - S00E03.mkv"]
+    );
+}
+
 /// A partial import is recorded in the same statement that marks the grab
 /// imported. As two writes, a failure between them left `imported` with
 /// no mode, which the finished-seed sweep reads as whole.

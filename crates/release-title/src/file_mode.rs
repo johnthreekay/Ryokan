@@ -195,12 +195,29 @@ fn marked_reading(title: &super::ParsedTitle, lower: &str) -> Option<EpisodeSpan
 /// bare reading is the number right after the name. The extras rule and
 /// the special markers decide first. For a TV series a marker that ends
 /// the show's name in the file (`Shingeki no Kyojin OAD - 08`) and not the
-/// series' own is a special's, which the name alone can't say.
+/// series' own is a special's, which the name alone can't say, and the
+/// number of a disc's extra (`- Clean Closing 1`) is no episode.
 pub fn parse_episode_span_for(lower: &str, anchors: &super::SeriesAnchors) -> Option<EpisodeSpan> {
     let title = super::parse(lower).read_for(anchors);
-    let mut span = marked_reading(&title, lower)?;
-    span.special |=
-        !anchors.is_empty() && !anchors.specials_are_episodes() && title.is_special_for(anchors);
+    span_beside_the_name(lower, &title, anchors)
+        .filter(|span| span.special || !title.numbers_an_extra_of(anchors))
+}
+
+/// The number of a file its folder calls a special (`Specials/Mini Anime
+/// 02.mkv`). There an extra's label says which special it is, where
+/// [`parse_episode_span_for`] says it is no episode.
+pub fn parse_special_span_for(lower: &str, anchors: &super::SeriesAnchors) -> Option<EpisodeSpan> {
+    span_beside_the_name(lower, &super::parse(lower).read_for(anchors), anchors)
+}
+
+/// The number a file name gives beside the series' own name.
+fn span_beside_the_name(
+    lower: &str,
+    title: &super::ParsedTitle,
+    anchors: &super::SeriesAnchors,
+) -> Option<EpisodeSpan> {
+    let mut span = marked_reading(title, lower)?;
+    span.special |= anchors.name_a_tv_series() && title.is_special_for(anchors);
     match title.name_reading(anchors, span.first) {
         None => Some(span),
         Some(None) => None,
@@ -288,6 +305,25 @@ pub fn path_names_extras(path: &str) -> bool {
     })
 }
 
+/// Folders a disc pack keeps its shorts and specials in, beside the
+/// `Specials/` that `media::path_names_specials` knows. Nothing says which
+/// special a file in one is.
+const SIDE_FOLDERS: &[&str] = &["sp", "sps", "special"];
+
+/// Whether a file sits in a pack's folder of shorts and specials
+/// ([`SIDE_FOLDERS`]). They have numbers of their own (`SP/Maomao no
+/// Hitorigoto 07` beside `Kusuriya no Hitorigoto 07`), which are no
+/// episodes of a TV series.
+pub fn path_names_side_specials(path: &str) -> bool {
+    let mut dirs = path.split(['/', '\\']);
+    dirs.next_back();
+    dirs.any(|dir| {
+        SIDE_FOLDERS
+            .iter()
+            .any(|name| dir.trim().eq_ignore_ascii_case(name))
+    })
+}
+
 /// [`parse_episode_span`] given a path: only the file's own name is read
 /// (a folder's `01-12` is no file's), and a file under an extras folder
 /// holds no episode unless its name marks a special.
@@ -296,11 +332,16 @@ pub fn parse_file_path(path: &str) -> Option<EpisodeSpan> {
     parse_episode_span(&base.to_lowercase()).filter(|s| s.special || !path_names_extras(path))
 }
 
-/// [`parse_episode_span_for`] given a path, as [`parse_file_path`].
+/// [`parse_episode_span_for`] given a path, as [`parse_file_path`]. For a TV
+/// series a pack's folder of shorts ([`path_names_side_specials`]) holds no
+/// episode either.
 pub fn parse_file_path_for(path: &str, anchors: &super::SeriesAnchors) -> Option<EpisodeSpan> {
     let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    parse_episode_span_for(&base.to_lowercase(), anchors)
-        .filter(|s| s.special || !path_names_extras(path))
+    parse_episode_span_for(&base.to_lowercase(), anchors).filter(|s| {
+        s.special
+            || !path_names_extras(path)
+                && !(anchors.name_a_tv_series() && path_names_side_specials(path))
+    })
 }
 
 /// True when the name carries a special marker in a shape that doesn't
@@ -447,7 +488,9 @@ pub fn parse_release_revision(name: &str) -> ReleaseRevision {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_episode_span, parse_episode_span_for};
+    use super::{
+        parse_episode_span, parse_episode_span_for, parse_file_path_for, parse_special_span_for,
+    };
     use crate::SeriesAnchors;
 
     fn first(name: &str, aliases: &[&str]) -> Option<i32> {
@@ -471,6 +514,65 @@ mod tests {
             first("[Group] Kaiju No. 8 - 08 (1080p).mkv", &["Kaiju No. 8"]),
             Some(8)
         );
+    }
+
+    #[test]
+    fn a_labels_number_says_which_special_a_special_is() {
+        let special = |name: &str, aliases: &[&str]| {
+            parse_special_span_for(&name.to_lowercase(), &SeriesAnchors::new(aliases))
+                .map(|s| s.first)
+        };
+        for name in [
+            "[Group] Show Name - Mini Anime 02.mkv",
+            "[Group] Show Name - OVA 02.mkv",
+            "[Group] Show Name - 02.mkv",
+        ] {
+            assert_eq!(special(name, &["Show Name"]), Some(2), "{name}");
+        }
+        // The name's own number still says nothing.
+        assert_eq!(
+            special("Mob Psycho 100 (BD).mkv", &["Mob Psycho 100"]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_disc_extras_number_is_no_episode_of_a_tv_series() {
+        let read = |path: &str, anchors: &SeriesAnchors| {
+            parse_file_path_for(path, anchors).map(|s| s.first)
+        };
+        let show = SeriesAnchors::new(&["Yandere Dark Elf"]);
+        for path in [
+            "[RUBaDUB][1080p] Yandere Dark Elf - Clean Closing 1 [BD x265].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - Omake Short 01 [BD x265].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - Actor Interview 01 [BD x265].mkv",
+            "Pack/SP/[Group] Yandere Dark Elf 07 [BD x265].mkv",
+            "Pack/Special/[Group] Yandere Dark Elf 07 [BD x265].mkv",
+        ] {
+            assert_eq!(read(path, &show), None, "{path}");
+        }
+        for (path, episode) in [
+            (
+                "[Group] Yandere Dark Elf - 05 - Interview 2 [BD x265].mkv",
+                5,
+            ),
+            ("SP Collection/[Group] Yandere Dark Elf 07 [BD x265].mkv", 7),
+            // A special keeps its number, for the Specials folder.
+            ("Pack/SP/[Group] Yandere Dark Elf - OVA 02 [BD x265].mkv", 2),
+        ] {
+            assert_eq!(read(path, &show), Some(episode), "{path}");
+        }
+        // An entry of another format can be the extras themselves, and
+        // without its names nothing says the label is not one of them.
+        let ona = SeriesAnchors::new(&["Yandere Dark Elf"]).with_specials_as_episodes(true);
+        for anchors in [&ona, &SeriesAnchors::default()] {
+            for path in [
+                "[Group] Yandere Dark Elf - Omake Short 01 [BD x265].mkv",
+                "SP/[Group] Yandere Dark Elf 01 [BD x265].mkv",
+            ] {
+                assert_eq!(read(path, anchors), Some(1), "{path}");
+            }
+        }
     }
 
     #[test]
