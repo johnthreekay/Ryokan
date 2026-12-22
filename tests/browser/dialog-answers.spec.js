@@ -204,6 +204,34 @@ test('a_delete_closes_the_dialog_it_was_pressed_in', async ({ app, page }) => {
   await expect(page.locator('#ep-detail-modal')).toBeHidden();
 });
 
+// One file for two episodes: a delete takes it for both, and the dialog
+// says so. A file of its own is named by its one episode.
+test('a_delete_of_a_two_episode_file_names_both_episodes', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7316, title: 'Paired Files', episodes: 3 });
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+  const haveFiles = () =>
+    page.evaluate(() => {
+      const files = { 1: 'Paired Files - S01E01-E02.mkv', 2: 'Paired Files - S01E01-E02.mkv', 3: 'Paired Files - S01E03.mkv' };
+      document.querySelectorAll('.episode-table tbody tr').forEach((tr) => {
+        const n = parseInt(tr.querySelector('.ep-col-num').textContent.trim(), 10);
+        tr.classList.remove('ep-row-missing', 'ep-row-queued', 'ep-row-unaired');
+        tr.classList.add('ep-row-have');
+        tr.querySelector('.ep-col-file').setAttribute('title', files[n]);
+      });
+    });
+  for (const [episode, says] of [
+    [2, /^Episodes 1 and 2 are in one file\. Delete it from disk with all of them\?/],
+    [3, /^Delete the file for Episode 3 from disk\?/],
+  ]) {
+    await haveFiles();
+    await row(page, episode).locator('.ep-title-btn').click();
+    await expect(page.locator('#btn-delete-file')).toHaveAttribute('data-ryokan-confirm-body', says);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#ep-detail-modal')).toBeHidden();
+  }
+});
+
 // A delete answered after its page was left. htmx raises the event on
 // `document` once the asking button is gone, which a `<body>` listener
 // misses. The next page's rows are not this series', so it's a toast only.
