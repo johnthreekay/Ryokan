@@ -25,9 +25,10 @@ Keep this file under 40,000 characters (`wc -m`). `tests/agents_md_audit.rs` enf
 
 Built from live state, never from `rss_seen`: every pending grab that is not a flagged misgrab (`grabbed_torrents::get_all_pending`, whichever path made it), under its own series and episode list, what such a pack holds for another library series (`insert_route`: auto-expand's `grabbed_torrent_series` rows, in that series' own numbers; the grab's row names only the series it was grabbed for, and a single release of a routed episode was taken beside the pack), and the torrents in the queue client that no grab of any state accounts for (`models::rss::grab_identities`, by hash, or by title for a grab with no hash). It was every title RSS had grabbed in 30 days, so a failed, removed or misgrabbed grab kept every other release of its episode out, and an imported one kept out the upgrade of its own file. **A file on disk is the file gate's to judge** (`episode_is_upgradeable`), the queue only what is in flight.
 
+- **An item is a library series and its own episodes** (`series:<id>|3`), never a name. A show and its remake share a name and count alike, as do two cours of one season; keyed by name, the remake's `- 03` was "already queued" while the old show's episode 3 downloaded.
 - `queued`: the item at this revision or a later one is in flight (a `v1` posting after its `v2` was queued). `lower_revision` is still the queue check for a `v2` over a queued `v1` (`judge_queued_revision`).
 - `overlaps`: another item in flight holds some of the release's episodes (a single while the file holding it and its neighbor downloads, an episode while its pack does). Checked against the history when judging and again in the grab loop against what the sweep has sent, so `- 20`, `- 21` and `- 20-21` in one feed are two downloads.
-- A pack that names no range is its series' own item (`logical_episode_key`: `family|series:<id>|all`) and holds every episode of the series. Keyed by nothing, every such pack in the library shared one bucket, and none left a trace for the next sync.
+- A pack that names no range is its series' own item (`logical_episode_key`: `series:<id>|all`) and holds every episode of the series. Keyed by nothing, every such pack in the library shared one bucket, and none left a trace for the next sync.
 
 ## The grab loop
 

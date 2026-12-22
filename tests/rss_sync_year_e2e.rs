@@ -257,6 +257,55 @@ async fn the_later_show_in_the_library_takes_its_own_releases() {
     assert_eq!(pending[0].episode_numbers, [161]);
 }
 
+/// The 1994 show's episode 5 still downloading keeps none of the 2026
+/// show's out.
+#[tokio::test]
+async fn a_remakes_weekly_is_taken_while_the_original_downloads_the_same_number() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let original = seed_cached(
+        &db,
+        435,
+        ("Mahou Kishi Rayearth", "Magic Knight Rayearth"),
+        20,
+        (1994, 1995),
+    )
+    .await;
+    let remake = seed_cached(
+        &db,
+        178868,
+        (
+            "Mahou Kishi Rayearth (2026)",
+            "Magic Knight Rayearth (2026)",
+        ),
+        12,
+        (2026, 2026),
+    )
+    .await;
+    grabbed_torrents::record_grab(
+        &db,
+        &hash(0x99),
+        "[Mokona]_Mahou_Kishi_Rayearth_05[DVD]",
+        original,
+        &[5],
+        false,
+    )
+    .await
+    .unwrap()
+    .expect("recorded");
+
+    let weekly = "[SubsPlease] Magic Knight Rayearth (2026) - 05 (1080p) [D91F3830].mkv";
+    let (summary, hashes, decisions) = sync(&db, &[weekly]).await;
+
+    assert_eq!(hashes, [hash(1)], "{summary:?}\n{decisions:#?}");
+    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+    let grab = pending.iter().find(|g| g.hash == hash(1)).unwrap();
+    assert_eq!(
+        (grab.series_id, &grab.episode_numbers[..]),
+        (remake, &[5][..])
+    );
+}
+
 /// The cached relation of a series to its remake.
 async fn relate_remake(
     db: &sqlx::SqlitePool,

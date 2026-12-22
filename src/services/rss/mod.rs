@@ -202,8 +202,6 @@ struct MatchResult {
     series: series::Series,
     parsed: ParsedRelease,
     resolved_eps: HashSet<i32>,
-    canonical_abs_eps: HashSet<i32>,
-    family_key: String,
     alias_score: f32,
     resolution_mode: &'static str,
 }
@@ -2778,7 +2776,7 @@ async fn load_canonical_history(
         // series too, under its own numbering.
         for route in routes.remove(&grab.id).unwrap_or_default() {
             if route.series_id != grab.series_id {
-                history.insert_route(&route, &grab.torrent_name, all_meta);
+                history.insert_route(&route, &grab.torrent_name);
             }
         }
     }
@@ -2848,18 +2846,16 @@ struct HistoryRelease {
     pub group: String,
 }
 
-/// One release in flight and what it delivers.
+/// One release in flight for a series and what it delivers.
 #[derive(Debug)]
 struct HistoryEntry {
-    series_id: i64,
-    /// Its episodes, numbered across the family as `logical_episode_key`
-    /// numbers them. Empty for a pack that names no range, which holds
-    /// its whole series.
+    /// The series' own episodes. Empty for a pack that names no range,
+    /// which holds its whole series.
     episodes: HashSet<i32>,
     release: HistoryRelease,
 }
 
-/// What is downloading or waiting to be imported, by series family: the
+/// What is downloading or waiting to be imported, by library series: the
 /// grabs still pending (`load_canonical_history`), what the client holds
 /// that no grab accounts for, and what this sweep has sent. The revision
 /// lives on the entry, so a `v2` is not swallowed as "already queued" by
@@ -2871,32 +2867,25 @@ struct HistoryEntry {
 /// the file gate's to judge (`episode_is_upgradeable`).
 #[derive(Debug, Default)]
 struct CanonicalHistory {
-    /// By series family (`MatchResult::family_key`).
-    items: HashMap<String, Vec<HistoryEntry>>,
+    /// By library series id, never by name: a show and its remake, or two
+    /// cours of one season, share a name and count alike, and an episode
+    /// of the one is none of the other's.
+    items: HashMap<i64, Vec<HistoryEntry>>,
 }
 
 impl CanonicalHistory {
     fn insert(&mut self, found: &MatchResult, title: &str) {
-        self.push(
-            &found.family_key,
-            found.series.id,
-            logical_episodes(found).clone(),
-            title,
-        );
+        self.push(found.series.id, found.resolved_eps.clone(), title);
     }
 
-    fn push(&mut self, family_key: &str, series_id: i64, episodes: HashSet<i32>, title: &str) {
-        self.items
-            .entry(family_key.to_string())
-            .or_default()
-            .push(HistoryEntry {
-                series_id,
-                episodes,
-                release: HistoryRelease {
-                    revision: media::parse_release_revision(title).version,
-                    group: release_title::release_fields(title).group,
-                },
-            });
+    fn push(&mut self, series_id: i64, episodes: HashSet<i32>, title: &str) {
+        self.items.entry(series_id).or_default().push(HistoryEntry {
+            episodes,
+            release: HistoryRelease {
+                revision: media::parse_release_revision(title).version,
+                group: release_title::release_fields(title).group,
+            },
+        });
     }
 
     /// A title from the client's queue, matched against the library the
@@ -2918,9 +2907,6 @@ impl CanonicalHistory {
         grab: &crate::models::grabbed_torrents::GrabbedTorrent,
         all_meta: &[SeriesMeta],
     ) {
-        let Some(meta) = all_meta.iter().find(|m| m.series.id == grab.series_id) else {
-            return;
-        };
         let mut resolved: HashSet<i32> = grab.episode_numbers.iter().copied().collect();
         if resolved.is_empty()
             && let Some(found) =
@@ -2929,7 +2915,7 @@ impl CanonicalHistory {
         {
             resolved = found.resolved_eps;
         }
-        self.push_resolved(meta, resolved, &grab.torrent_name, all_meta);
+        self.push(grab.series_id, resolved, &grab.torrent_name);
     }
 
     /// The files of a pending pack that go to another library series
@@ -2942,54 +2928,18 @@ impl CanonicalHistory {
         &mut self,
         route: &crate::models::grabbed_torrents::GrabSeriesRoute,
         title: &str,
-        all_meta: &[SeriesMeta],
     ) {
-        let Some(meta) = all_meta.iter().find(|m| m.series.id == route.series_id) else {
-            return;
-        };
-        let resolved = route.episode_numbers.iter().copied().collect();
-        self.push_resolved(meta, resolved, title, all_meta);
-    }
-
-    /// `push` for a series' own (relative) episodes: under its family,
-    /// numbered across it.
-    fn push_resolved(
-        &mut self,
-        meta: &SeriesMeta,
-        resolved: HashSet<i32>,
-        title: &str,
-        all_meta: &[SeriesMeta],
-    ) {
-        let family = related_family(meta, all_meta);
-        let canonical = canonical_absolute_numbers(meta, &family, &resolved);
-        self.push(
-            &canonical_family_key(&family),
-            meta.series.id,
-            if canonical.is_empty() {
-                resolved
-            } else {
-                canonical
-            },
-            title,
-        );
+        let episodes = route.episode_numbers.iter().copied().collect();
+        self.push(route.series_id, episodes, title);
     }
 
     /// The entries that deliver exactly what `found` does.
     fn same_item(&self, found: &MatchResult) -> Vec<&HistoryEntry> {
-        let episodes = logical_episodes(found);
         self.items
-            .get(&found.family_key)
+            .get(&found.series.id)
             .into_iter()
             .flatten()
-            .filter(|held| {
-                if episodes.is_empty() || held.episodes.is_empty() {
-                    episodes.is_empty()
-                        && held.episodes.is_empty()
-                        && held.series_id == found.series.id
-                } else {
-                    held.episodes == *episodes
-                }
-            })
+            .filter(|held| held.episodes == found.resolved_eps)
             .collect()
     }
 
@@ -3026,18 +2976,16 @@ impl CanonicalHistory {
     /// its pack does (`- 20`, `- 21` and `- 20-21` are two downloads, not
     /// three). A pack that names no range holds every episode of its series.
     fn overlaps(&self, found: &MatchResult) -> bool {
-        let episodes = logical_episodes(found);
+        let episodes = &found.resolved_eps;
         self.items
-            .get(&found.family_key)
+            .get(&found.series.id)
             .into_iter()
             .flatten()
             .any(|held| {
-                if episodes.is_empty() || held.episodes.is_empty() {
-                    held.series_id == found.series.id
-                        && !(episodes.is_empty() && held.episodes.is_empty())
-                } else {
-                    held.episodes != *episodes && !held.episodes.is_disjoint(episodes)
-                }
+                held.episodes != *episodes
+                    && (episodes.is_empty()
+                        || held.episodes.is_empty()
+                        || !held.episodes.is_disjoint(episodes))
             })
     }
 }
@@ -3119,26 +3067,17 @@ fn logical_bucket_key(cand: &PendingCandidate) -> String {
     logical_episode_key(&cand.found)
 }
 
-/// The episodes a release delivers, numbered across its family. Empty
-/// when none resolved: a pack that names no range.
-fn logical_episodes(found: &MatchResult) -> &HashSet<i32> {
-    if found.canonical_abs_eps.is_empty() {
-        &found.resolved_eps
-    } else {
-        &found.canonical_abs_eps
-    }
-}
-
-/// The logical item a release delivers: series family and the episode
-/// set. A pack and a single file holding the same episodes are one item,
-/// so a sweep never grabs both. A pack that names no range is its
-/// series' own item, never one bucket shared by every such pack.
+/// The logical item a release delivers: the series and the episode set. A
+/// pack and a single file holding the same episodes are one item, so a
+/// sweep never grabs both. A pack that names no range is its series' own
+/// item, never one bucket shared by every such pack.
 fn logical_episode_key(found: &MatchResult) -> String {
-    let episodes = logical_episodes(found);
-    if episodes.is_empty() {
-        return format!("{}|series:{}|all", found.family_key, found.series.id);
-    }
-    format!("{}|{}", found.family_key, format_episode_set(episodes))
+    let episodes = if found.resolved_eps.is_empty() {
+        "all".to_string()
+    } else {
+        format_episode_set(&found.resolved_eps)
+    };
+    format!("series:{}|{episodes}", found.series.id)
 }
 
 /// The series' SeaDex picks for scoring one item: `hashes` feed the
@@ -3734,8 +3673,6 @@ fn match_against(
     if by_franchise && (resolution_mode != "absolute_mapped" || meta.tied_in_franchise(parsed)) {
         return None;
     }
-    let canonical_abs_eps = canonical_absolute_numbers(meta, &siblings, &resolved_eps);
-    let family_key = canonical_family_key(&siblings);
 
     // The TVDB season it starts part-way into is the series' own too
     // (`S06E07` for Steel Ball Run 2nd - 3rd STAGE).
@@ -3760,7 +3697,7 @@ fn match_against(
             score += 0.22;
         }
     }
-    if !canonical_abs_eps.is_empty() {
+    if !resolved_eps.is_empty() {
         score += 0.08;
     }
 
@@ -3796,8 +3733,6 @@ fn match_against(
         series: meta.series.clone(),
         parsed: matched,
         resolved_eps,
-        canonical_abs_eps,
-        family_key,
         alias_score,
         resolution_mode,
     };
@@ -3916,39 +3851,6 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
         Some(result) => SeriesMatch::Found(result),
         None => SeriesMatch::LooksLike { winner, rival },
     }
-}
-
-fn canonical_family_key(family: &[SeriesMeta]) -> String {
-    let mut keys: Vec<String> = family
-        .iter()
-        .flat_map(|meta| meta.collapsed_core_aliases.iter().cloned())
-        .filter(|value| !value.is_empty())
-        .collect();
-    keys.sort();
-    keys.dedup();
-    keys.into_iter()
-        .next()
-        .unwrap_or_else(|| "unknownfamily".to_string())
-}
-
-fn canonical_absolute_numbers(
-    meta: &SeriesMeta,
-    family: &[SeriesMeta],
-    resolved_eps: &HashSet<i32>,
-) -> HashSet<i32> {
-    if resolved_eps.is_empty() {
-        return HashSet::new();
-    }
-    // A split part names no season, so the family adds nothing;
-    // its own offset keeps its episode 1 apart from the earlier part's
-    // (Steel Ball Run 2nd - 3rd STAGE's `- 02` and 1st STAGE's `- 01`
-    // are two items, not one).
-    let split = match numbering::OffsetSource::from_str(&meta.series.cumulative_offset_source) {
-        numbering::OffsetSource::Split => meta.series.cumulative_prior_episodes.max(0),
-        _ => 0,
-    };
-    let offset = family_offset_for(meta, family) + split;
-    resolved_eps.iter().map(|ep| ep + offset).collect()
 }
 
 fn family_offset_for(meta: &SeriesMeta, family: &[SeriesMeta]) -> i32 {
@@ -4434,20 +4336,15 @@ fn build_match_diag(item: &RssItem, found: Option<&MatchResult>, score: i32) -> 
     let resolved_eps_str = found
         .map(|m| format_episode_set(&m.resolved_eps))
         .unwrap_or_else(|| "none".to_string());
-    let canonical_abs_str = found
-        .map(|m| format_episode_set(&m.canonical_abs_eps))
-        .unwrap_or_else(|| "none".to_string());
     let series_label = found.map(|m| m.series.title.as_str()).unwrap_or("none");
     let explicit_season = parsed
         .season_hint
         .map(|v| v.to_string())
         .unwrap_or_else(|| "none".to_string());
     let resolution_mode = found.map(|m| m.resolution_mode).unwrap_or("none");
-    let family_key = found.map(|m| m.family_key.as_str()).unwrap_or("none");
     format!(
-        "series={} | family={} | group={} | batch={} | season={} | rel={} | abs={} | resolved={} | canonical_abs={} | score={} | parse={} | mode={} | core={}",
+        "series={} | group={} | batch={} | season={} | rel={} | abs={} | resolved={} | score={} | parse={} | mode={} | core={}",
         series_label,
-        family_key,
         if item.group.trim().is_empty() {
             "none"
         } else {
@@ -4458,7 +4355,6 @@ fn build_match_diag(item: &RssItem, found: Option<&MatchResult>, score: i32) -> 
         season_numbers_str,
         raw_numbers_str,
         resolved_eps_str,
-        canonical_abs_str,
         score,
         parsed.parse_mode,
         resolution_mode,

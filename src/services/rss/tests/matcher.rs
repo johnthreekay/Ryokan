@@ -331,12 +331,11 @@ fn a_split_part_reads_feed_numbers_absolute_only() {
     assert_eq!(resolved(&found), vec![1]);
     // Its logical key is 1st STAGE's episode 1; 2nd - 3rd STAGE's `- 02`
     // (its episode 1) is another item, not a second copy of it.
-    let first_key: Vec<i32> = found.canonical_abs_eps.iter().copied().collect();
+    let first_key = logical_episode_key(&found);
     let found = best_series_match(&item(&title("02")), &both).expect("- 02 matches");
     assert_eq!(found.series.id, 2);
     assert_eq!(resolved(&found), vec![1]);
-    let second_key: Vec<i32> = found.canonical_abs_eps.iter().copied().collect();
-    assert_ne!(first_key, second_key);
+    assert_ne!(first_key, logical_episode_key(&found));
 
     // TVDB's season 6 tags count on from 1st STAGE; a season marker
     // before a bare number is a bare number; another season's tag counts
