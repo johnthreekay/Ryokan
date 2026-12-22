@@ -13,10 +13,11 @@ use crate::models::grabbed_torrents;
 use crate::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
 use crate::test_support::{
-    NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, build_test_app_state, in_memory_pool, seed_sequel,
-    seed_series,
+    NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, build_test_app_state, in_memory_pool,
+    record_notifications, seed_sequel, seed_series,
 };
 use async_trait::async_trait;
 
@@ -3263,6 +3264,7 @@ async fn run_once_files_a_tv_series_special_under_specials_instead_of_failing_th
         },
     ];
     let state = build_test_app_state(db.clone(), None);
+    let events = record_notifications(&state).await;
     let client = Arc::new(ImportingClient { torrent, files });
     install_pool(
         &state,
@@ -3302,6 +3304,43 @@ async fn run_once_files_a_tv_series_special_under_specials_instead_of_failing_th
             .await
             .unwrap();
     assert_eq!(rows, vec![1], "the special gets no episode row");
+
+    // Each file is announced, the special as one: it shares its number with
+    // the episode, whose quality is not its own.
+    let mut imported: Vec<(bool, i32, String, bool)> = events
+        .wait_for(2)
+        .await
+        .iter()
+        .map(|event| match event {
+            NotificationEvent::Imported {
+                episode_number,
+                special,
+                dest_path,
+                quality_tag,
+                ..
+            } => (
+                *special,
+                *episode_number,
+                dest_path.clone(),
+                quality_tag.is_empty(),
+            ),
+            other => panic!("not an import: {other:?}"),
+        })
+        .collect();
+    imported.sort();
+    let at = |folder: &str, name: &str| series_dir.join(folder).join(name).display().to_string();
+    assert_eq!(
+        imported,
+        vec![
+            (false, 1, at("Season 01", &season[0]), false),
+            (
+                true,
+                1,
+                at(post_processing::SPECIALS_FOLDER, &specials[0]),
+                true
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -3996,6 +4035,8 @@ struct SecondSpecial {
     state: String,
     download_kept: bool,
     client_removed_at: Option<i64>,
+    /// What the second grab's import told the notification providers.
+    events: Vec<NotificationEvent>,
 }
 
 /// Imports `[Group] Show Title - OVA 01` (body `ova`), then
@@ -4133,6 +4174,7 @@ async fn import_second_special_over_first(second_body: &[u8]) -> SecondSpecial {
         vec![(1, second_client as Arc<dyn DownloadClient>, true)],
     )
     .await;
+    let events = record_notifications(&state).await;
     post_processing::run_once(&state).await;
 
     assert_eq!(state_of(g1).await, "imported");
@@ -4153,6 +4195,8 @@ async fn import_second_special_over_first(second_body: &[u8]) -> SecondSpecial {
         state: state_of(g2).await,
         download_kept: second_dir.path().join(second_video).exists(),
         client_removed_at,
+        // One is expected at most, and `wait_for` gives a second one time.
+        events: events.wait_for(usize::from(second_body != b"ova")).await,
     }
 }
 
@@ -4171,6 +4215,19 @@ async fn run_once_fails_a_special_the_folder_already_holds_as_a_different_file()
         second.client_removed_at, None,
         "client cleanup never ran for the failed grab"
     );
+    let [
+        NotificationEvent::ImportFailed {
+            episode_number: None,
+            source_path,
+            reason,
+            ..
+        },
+    ] = &second.events[..]
+    else {
+        panic!("one failed import: {:?}", second.events);
+    };
+    assert!(source_path.contains("[Other] Show Title - OVA 01"));
+    assert!(reason.contains("S00E01"), "names the file there: {reason}");
 }
 
 #[tokio::test]
@@ -4195,6 +4252,7 @@ async fn run_once_counts_a_byte_identical_special_as_already_there() {
     // grab is done.
     let second = import_second_special_over_first(b"ova").await;
     assert_eq!(second.state, "imported");
+    assert_eq!(second.events.len(), 0, "{:?}", second.events);
 }
 
 /// One `- {raw}` release of "Long Sequel" (TV, `cumulative` prior

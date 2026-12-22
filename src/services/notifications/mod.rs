@@ -419,12 +419,14 @@ pub async fn emit_misgrabbed(
     );
 }
 
-/// Dispatches an `Imported` event for one imported file.
+/// Dispatches an `Imported` event for one imported file. `special`: it
+/// went to the Specials folder, and `episode_number` counts there.
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_imported(
     state: &crate::AppState,
     series_id: i64,
     episode_number: i32,
+    special: bool,
     source_path: &str,
     dest_path: &str,
 ) {
@@ -438,13 +440,15 @@ pub async fn emit_imported(
         );
         return;
     };
-    // Best effort: no tag row sends an empty tag, not no event.
+    // Best effort: no tag row sends an empty tag, not no event. A special
+    // has none, and the row of its number is an episode's.
     let quality_tag: String = sqlx::query_scalar::<_, String>(
         "SELECT COALESCE(quality_tag, '') FROM episode_quality_tags
-             WHERE series_id = ? AND episode_number = ?",
+             WHERE series_id = ? AND episode_number = ? AND NOT ?",
     )
     .bind(series_id)
     .bind(episode_number)
+    .bind(special)
     .fetch_optional(&state.db)
     .await
     .ok()
@@ -454,6 +458,7 @@ pub async fn emit_imported(
         series_id,
         series_title,
         episode_number,
+        special,
         source_path: source_path.to_string(),
         dest_path: dest_path.to_string(),
         quality_tag,
@@ -834,7 +839,7 @@ mod tests {
         let folder = library.path().join("Show");
         let file = folder.join("Season 01/Show - S01E05.mkv");
         let state = crate::test_support::build_test_app_state(db.clone(), None);
-        let import = || emit_imported(&state, series_id, 5, "", file.to_str().unwrap());
+        let import = || emit_imported(&state, series_id, 5, false, "", file.to_str().unwrap());
 
         let sent = Arc::new(AtomicUsize::new(0));
         let id = build_provider(&db, 1, "hook", true).await;
@@ -1172,6 +1177,7 @@ mod tests {
                 series_id: 1,
                 series_title: "Test".into(),
                 episode_number: 7,
+                special: false,
                 source_path: "/downloads/Test - 07.mkv".into(),
                 dest_path: "/media/Test/Test - S01E07.mkv".into(),
                 quality_tag: String::new(),

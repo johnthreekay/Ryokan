@@ -256,6 +256,12 @@ fn title_for(event: &NotificationEvent) -> String {
         NotificationEvent::Imported {
             series_title,
             episode_number,
+            special: true,
+            ..
+        } => format!("Imported: {series_title} Special {episode_number}"),
+        NotificationEvent::Imported {
+            series_title,
+            episode_number,
             ..
         } => format!("Imported: {series_title} E{:02}", episode_number),
         NotificationEvent::ImportFailed {
@@ -336,11 +342,16 @@ fn fields_for(event: &NotificationEvent) -> Vec<Value> {
             dest_path,
             quality_tag,
             ..
-        } => vec![
-            field("Quality", &code_wrap(quality_tag), true),
-            field("From", &code_wrap(source_path), false),
-            field("To", &code_wrap(dest_path), false),
-        ],
+        } => {
+            let mut fs = Vec::new();
+            // Discord refuses a whole message over one empty field.
+            if !quality_tag.is_empty() {
+                fs.push(field("Quality", &code_wrap(quality_tag), true));
+            }
+            fs.push(field("From", &code_wrap(source_path), false));
+            fs.push(field("To", &code_wrap(dest_path), false));
+            fs
+        }
         NotificationEvent::ImportFailed {
             source_path,
             reason,
@@ -467,6 +478,24 @@ mod tests {
             footer.starts_with("Ryokan v"),
             "footer must include Ryokan version, got {footer}"
         );
+    }
+
+    #[test]
+    fn a_special_is_named_one_and_sends_no_empty_field() {
+        let event = NotificationEvent::Imported {
+            series_id: 1,
+            series_title: "Mob Psycho 100 II".into(),
+            episode_number: 1,
+            special: true,
+            source_path: "/downloads/ova.mkv".into(),
+            dest_path: "/media/Mob Psycho 100 II/Specials/ova.mkv".into(),
+            quality_tag: String::new(),
+        };
+        let embed = &build_payload(&event, None)["embeds"][0];
+        assert_eq!(embed["title"], "Imported: Mob Psycho 100 II Special 1");
+        for field in embed["fields"].as_array().unwrap() {
+            assert_ne!(field["value"], "", "{field}");
+        }
     }
 
     #[test]

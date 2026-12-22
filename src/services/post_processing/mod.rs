@@ -1297,16 +1297,17 @@ pub const SPECIALS_FOLDER: &str = "Specials";
 
 /// What [`import_special_file`] did.
 enum SpecialOutcome {
-    Imported,
+    /// It landed here.
+    Imported(PathBuf),
     /// The destination already holds this file (the same inode, or a
     /// byte-identical copy from an earlier pass). Counts as done for
     /// the grab.
     AlreadyThere,
-    /// The destination holds a different file. A special is never
-    /// replaced (no quality row to judge an upgrade by), and the grab is
-    /// not done: counting it imported would let client cleanup delete a
-    /// download that never landed.
-    Occupied,
+    /// The destination, given here, holds a different file. A special is
+    /// never replaced (no quality row to judge an upgrade by), and the
+    /// grab is not done: counting it imported would let client cleanup
+    /// delete a download that never landed.
+    Occupied(PathBuf),
 }
 
 /// Read size for [`files_same_content`].
@@ -1350,11 +1351,10 @@ fn files_same_content(a: &Path, b: &Path) -> bool {
 }
 
 /// Place a special of a TV series (`OVA 01`, `SP1`) in the Specials
-/// folder as `S00Exx`. No tag row, no history row, no notification:
-/// the file is not an episode of the series. Two specials of one pass
-/// that render the same name (`OVA 01` and `SP 01`) get the second
-/// suffixed with its source stem, tracked in `taken`. An error comes with
-/// where the file was to go.
+/// folder as `S00Exx`. No tag row and no history row: the file is not an
+/// episode of the series. Two specials of one pass that render the same
+/// name (`OVA 01` and `SP 01`) get the second suffixed with its source
+/// stem, tracked in `taken`. An error comes with where the file was to go.
 async fn import_special_file(
     state: &AppState,
     cfg: &config::Config,
@@ -1439,7 +1439,7 @@ async fn import_special_file(
             &format!("existing={} incoming={}", dest.display(), src.display()),
         )
         .await;
-        return Ok(SpecialOutcome::Occupied);
+        return Ok(SpecialOutcome::Occupied(dest));
     }
     do_file_op_below(&media_root, &cfg.post_processing_mode, src, &dest)
         .await
@@ -1456,7 +1456,7 @@ async fn import_special_file(
         &dest.display().to_string(),
     )
     .await;
-    Ok(SpecialOutcome::Imported)
+    Ok(SpecialOutcome::Imported(dest))
 }
 
 /// The release the file on disk for an episode came from: the newest
@@ -2959,7 +2959,7 @@ async fn import_torrent(
                 last: 1,
                 special: true,
             });
-            match import_special_file(
+            let refused = match import_special_file(
                 state,
                 cfg,
                 ctx,
@@ -2970,18 +2970,30 @@ async fn import_torrent(
             )
             .await
             {
-                Ok(SpecialOutcome::Imported) => {
+                Ok(SpecialOutcome::Imported(dest)) => {
                     specials_imported += 1;
                     special_claims.push(grab.episode_numbers.clone());
                     imported_source_paths.push(src.display().to_string());
+                    crate::services::notifications::emit_imported(
+                        state,
+                        ctx.series.id,
+                        span.first,
+                        true,
+                        &src.display().to_string(),
+                        &dest.display().to_string(),
+                    )
+                    .await;
+                    continue;
                 }
                 Ok(SpecialOutcome::AlreadyThere) => {
                     specials_imported += 1;
                     special_claims.push(grab.episode_numbers.clone());
+                    continue;
                 }
-                Ok(SpecialOutcome::Occupied) => {
-                    specials_refused.push(filename_only.to_string());
-                }
+                Ok(SpecialOutcome::Occupied(existing)) => format!(
+                    "this special is already in the library as a different file, {}; not replacing it",
+                    existing.display()
+                ),
                 Err((dest, e)) => {
                     if imported_count + specials_imported == 0
                         && let Some(refusal) =
@@ -2990,7 +3002,6 @@ async fn import_torrent(
                     {
                         return Ok(ImportOutcome::LibraryRefuses(refusal));
                     }
-                    specials_refused.push(filename_only.to_string());
                     logger::warn(
                         &state.db,
                         LogCategory::PostProcess,
@@ -2998,7 +3009,21 @@ async fn import_torrent(
                         &format!("series={}", ctx.series.title),
                     )
                     .await;
+                    e.to_string()
                 }
+            };
+            specials_refused.push(filename_only.to_string());
+            // A later file can make the download wait for the library, and
+            // this one is then met again.
+            if first_said(*file_idx) {
+                crate::services::notifications::emit_import_failed(
+                    state,
+                    ctx.series.id,
+                    None,
+                    &src.display().to_string(),
+                    &refused,
+                )
+                .await;
             }
             continue;
         }
@@ -3959,6 +3984,7 @@ async fn import_torrent(
                     state,
                     target_series_id,
                     ep_num,
+                    false,
                     &src.display().to_string(),
                     &dest_video.display().to_string(),
                 )

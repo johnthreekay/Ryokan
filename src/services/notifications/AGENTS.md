@@ -12,6 +12,11 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 - **An event that waited asks again whether it is still wanted** (`wanted_by`): deleting or disabling the provider, changing its address, or unticking the event reaches what is still waiting. Waiting events are in memory, and a stop drops them.
 - **`dispatch_holding` waits for the scripts alone**: its claim on the imported file (below) holds up the episode's next import, and must not last as long as a receiver's rate limit.
 
+## Import events
+
+- **Every file an import places sends `Imported`, a special too** (Sonarr's On Import), with `special: true`: `episode_number` is then its number in `Specials/`, not the series' episode of that number. So `emit_imported` reads no tag row for it (`quality_tag` is empty; Discord refuses a message with an empty field, so the embed leaves Quality out) and `script::claim` makes no claim, which would hold up that episode's import.
+- **Every import that fails sends `Import failed`**: per file, or once for the download when it fails as a whole (`run_once`'s `Err` arm, a client error, a stall), only after the grab's own write landed. A refused special has no `episode_number`.
+
 ## What leaves with a request
 
 - **A webhook's address and headers go to the receiver they were given for and nowhere else** (`webhook::WEBHOOK_HTTP_CLIENT`, which Discord's sender shares). The address is a secret as much as a header is: ntfy, Gotify and Home Assistant carry their token in it and Discord in its path, and `handlers::secret_field` keeps both write-only on the page. The client follows no redirect and sends no `Referer`. With reqwest's defaults it followed ten redirects to any host, dropped only `Authorization` and cookies on the way, so a custom `X-Api-Key` went along, and named the first address in `Referer`.

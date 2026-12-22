@@ -706,11 +706,13 @@ pub struct Claim {
 }
 
 /// Claim the file an `Imported` event is about. `None` for the other
-/// events, which name no library file.
+/// events, which name no library file, and for a special: no import
+/// replaces one, and its number would hold up the episode of that number.
 pub(crate) fn claim(event: &NotificationEvent) -> Option<Claim> {
     let NotificationEvent::Imported {
         dest_path,
         episode_number,
+        special: false,
         ..
     } = event
     else {
@@ -1051,6 +1053,7 @@ mod tests {
             series_id: 7,
             series_title: "Sousou no Frieren".into(),
             episode_number: 3,
+            special: false,
             source_path: "/downloads/[G] Frieren - 03.mkv".into(),
             dest_path: "/media/Frieren/Season 01/Frieren - S01E03.mkv".into(),
             quality_tag: "WEB-DL 1080p".into(),
@@ -1212,7 +1215,8 @@ mod tests {
             "/media/Frieren/Season 01/Frieren - S01E03.mkv"
         );
         assert_eq!(env["ryokan_quality_tag"], "WEB-DL 1080p");
-        assert_eq!(env.len(), 7);
+        assert_eq!(env["ryokan_special"], "false");
+        assert_eq!(env.len(), 8);
     }
 
     #[test]
@@ -1497,6 +1501,7 @@ echo "to stderr" >&2"#,
             series_id: 7,
             series_title: "Sousou no Frieren".into(),
             episode_number: 3,
+            special: false,
             source_path: String::new(),
             dest_path: file.display().to_string(),
             quality_tag: String::new(),
@@ -1532,6 +1537,15 @@ echo "to stderr" >&2"#,
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_special_makes_no_claim_on_the_episode_of_its_number() {
+        let mut event = imported_into(Path::new("/media"));
+        if let NotificationEvent::Imported { special, .. } = &mut event {
+            *special = true;
+        }
+        assert!(claim(&event).is_none());
     }
 
     #[tokio::test]

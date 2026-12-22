@@ -26,16 +26,23 @@ pub enum NotificationEvent {
     },
     /// Per imported file. `quality_tag` is read from
     /// `episode_quality_tags` for the resolved episode.
+    ///
+    /// `special` is an OVA or special filed in the Specials folder.
+    /// `episode_number` is then the special's own (`S00E01` is 1) and says
+    /// nothing about the series' episode of that number, and `quality_tag`
+    /// is empty, since none is recorded.
     Imported {
         series_id: i64,
         series_title: String,
         episode_number: i32,
+        special: bool,
         source_path: String,
         dest_path: String,
         quality_tag: String,
     },
     /// Per file that failed to import or was skipped by a precondition
-    /// check. `episode_number` is None when the file name didn't parse.
+    /// check. `episode_number` is None when the file name didn't parse,
+    /// and for a special, whose number is not an episode's.
     ImportFailed {
         series_id: i64,
         series_title: String,
@@ -147,6 +154,7 @@ mod tests {
                 series_id: 0,
                 series_title: String::new(),
                 episode_number: 0,
+                special: false,
                 source_path: String::new(),
                 dest_path: String::new(),
                 quality_tag: String::new(),

@@ -218,6 +218,7 @@ fn claim_on(file: &Path, episode_number: i32) -> script::Claim {
         series_id: 1,
         series_title: "Show".into(),
         episode_number,
+        special: false,
         source_path: String::new(),
         dest_path: file.display().to_string(),
         quality_tag: String::new(),

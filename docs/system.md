@@ -116,7 +116,8 @@ Ryokan runs the script with no arguments, from the script's folder, and passes t
 | `ryokan_series_title` | The series title |
 | `ryokan_series_id` | Ryokan's id for the series |
 | `ryokan_episode_number` | The episode number |
-| `ryokan_quality_tag` | The quality Ryokan recorded for the episode |
+| `ryokan_special` | `true` for an OVA or special that went to the `Specials` folder, otherwise `false`. `ryokan_episode_number` is then the special's own number: 1 for `S00E01` |
+| `ryokan_quality_tag` | The quality Ryokan recorded for the episode. Empty for a special |
 
 Other events set `ryokan_eventtype` to their own name (`Grabbed`, `ImportFailed` and so on) and one variable per field of the webhook's JSON, with `ryokan_` in front. **Send test** runs the script once with `ryokan_eventtype` set to `Test` and nothing else, and shows its exit code.
 

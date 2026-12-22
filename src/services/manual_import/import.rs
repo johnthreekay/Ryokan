@@ -1923,6 +1923,7 @@ mod tests {
                 series_id: sid,
                 series_title: "Show".into(),
                 episode_number: 1,
+                special: false,
                 source_path: String::new(),
                 dest_path: old.display().to_string(),
                 quality_tag: String::new(),

@@ -104,6 +104,7 @@ fn imported(episode: i32) -> NotificationEvent {
         series_id: 1,
         series_title: "FX Senshi Kurumi-chan".into(),
         episode_number: episode,
+        special: false,
         source_path: format!(
             "/downloads/[SubsPlease] FX Senshi Kurumi-chan - {episode:02} (1080p).mkv"
         ),
