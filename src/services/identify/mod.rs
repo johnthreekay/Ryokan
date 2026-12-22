@@ -238,6 +238,38 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
         });
     }
 
+    // A name that says two or more words only another entry's names
+    // hold names that entry too, whatever it says of the target's:
+    // `Re:Zero kara Hajimeru Isekai Seikatsu S4 - Break Time` is a pack
+    // of the season's Break Time shorts, and taken as the season's
+    // episodes it replaced them on disk.
+    if !t.said.is_empty()
+        && let Some((r, words)) = rivals
+            .iter()
+            .chain(unfit.iter().filter(|r| r.fits.misnumbered_only()))
+            .map(|r| (r, words_only_in(r, target, view)))
+            .filter(|(_, words)| words.len() >= 2)
+            .min_by_key(|(r, words)| {
+                (
+                    r.fits.incompatible(),
+                    !r.fits.confirmed(),
+                    std::cmp::Reverse(words.len()),
+                    closeness(r),
+                )
+            })
+    {
+        return Verdict::Rival(Rival {
+            entry: r.entry.id,
+            title: r.entry.title.clone(),
+            tier: Tier::NamesFully,
+            reason: format!(
+                "the title also names {} by {}",
+                r.entry.title,
+                words.join(" ")
+            ),
+        });
+    }
+
     // Franchise words, but no entry's name said in full and words no
     // entry has: another show sharing a word (`Mushoku no Eiyuu` beside
     // `Mushoku Tensei`).
@@ -310,6 +342,25 @@ fn ties_with(t: &Evidence, r: &Evidence) -> bool {
     // tie for a target that fits.
     let fits_as_well = !(t.fits.confirmed() && !r.fits.confirmed());
     names_as_well && fits_as_well || t.fits.incompatible() && r.said.is_superset(&t.said)
+}
+
+/// The Latin words of the title's main name that the rival's names hold
+/// and no name of the target does, numbers aside, sorted.
+fn words_only_in<'a>(r: &'a Evidence<'_>, target: &EntryCard, view: &TitleView) -> Vec<&'a str> {
+    let theirs = |word: &str| {
+        NameFields::ALL
+            .iter()
+            .flat_map(|f| target.names.get(*f))
+            .any(|form| form.latin.iter().any(|t| t == word))
+    };
+    let mut words: Vec<&str> = r
+        .said
+        .iter()
+        .map(String::as_str)
+        .filter(|w| view.latin.contains(*w) && !w.chars().all(|c| c.is_ascii_digit()) && !theirs(w))
+        .collect();
+    words.sort_unstable();
+    words
 }
 
 /// An entry the title fits as well as the target ([`tied_entry`]).

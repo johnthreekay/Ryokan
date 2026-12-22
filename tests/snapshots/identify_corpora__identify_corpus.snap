@@ -376,6 +376,8 @@ missed [21262] [21262: rival 100815 (structure)] relatives [5081: rival 21262 (n
     [WBDP] [Coalgirls] Owarimonogatari S1 [BD][1080p-FLAC]
 missed [21298] [21298: rival 98997 (names_more)] relatives [] x2
     [BakedFish] Minami Kamakura Koukou Joshi Jitensha-bu: Kita yo, Taiwan! - 13 - Special [720p][AAC].mp4
+missed [21355, 108632, 119661, 163134, 189046] [21355: rival 210687 (names_fully), 108632: rival 210687 (names_fully), 119661: rival 210687 (names_fully)] relatives [] x1
+    [Shaula Armpits Worshipper] Re⁚Zero kara Hajimeru Isekai Seikatsu S4 - Break Time Vol. 1 & Vol. 2 - Episode 1-8 [BD 1920x1080 x264 FLAC]
 missed [21366] [21366: rival 98478 (structure)] relatives [] x1
     [neoHEVC] March Comes in Like a Lion [Season 2] [BD 1080p x265 HEVC AAC] [Dual Audio]
 missed [21459] [21459: rival 104276 (structure)] relatives [] x1
@@ -606,6 +608,8 @@ missed [98504] [98504: rival 104557 (names_more)] relatives [80: rival 98504 (na
     [2ndfire] Mobile Suit Gundam:Twilight AXIS - Akaki Zan`ei / Remain of the Red [BD][1080p][AV1][10bit]
 missed [98505] [98505: rival 101595 (names_more)] relatives [129759: tie 101595] x1
     Princess Principal - Crown Handler Chapter 2 + Extras [US BDMV]
+missed [98514] [98514: rival 103237 (names_fully)] relatives [] x2
+    [MiniMTBB] Uma Musume Pretty Derby - BNW no Chikai (BD 1080p) | OVAs | BNW's Oath
 missed [98514] [98514: rival 148370 (names_more)] relatives [] x3
     [NanakoRaws] Umamusume Pretty Derby - Road to the Top - 01 (1080p).mkv
 missed [98514] [98514: rival 172420 (names_more)] relatives [] x1
@@ -674,7 +678,7 @@ tie [112641] [112641: target] relatives [101921: tie 112641] x2
     [Anime Time] Kaguya Sama - Love Is War Season 02 OVA [1080p][HEVC 10bit x265][AAC][Eng Sub]
 tie [112641] [112641: tie 101921] relatives [101921: tie 112641] x4
     [ToonsHub] Kaguya-sama Love is War S00E15 1080p CR WEB-DL DUAL AAC2.0 H.264 (Dual-Audio, Multi-Subs)
-tie [113472] [] relatives [19157: tie 130445, 108767: rival 19157 (structure), 130445: tie 19157] x1
+tie [113472] [] relatives [19157: rival 113273 (names_fully), 108767: rival 19157 (structure), 130445: tie 19157] x1
     [Rododendron] Youkai Watch Jam - Youkai Gakuen Y 1-63 (HDTV 720p) [COMPLETE]
 tie [124223] [] relatives [98514: tie 124223] x1
     [Okay-Subs] Uma Musume Pretty Derby S2 - Volume 1 (BD 1080p)
@@ -794,8 +798,6 @@ tie [21455] [21455: tie 98292] relatives [98292: tie 21455] x1
     [HorribleSubs] New Game! [Unofficial Batch] [480p]
 tie [21574, 97996, 102976, 181244] [21574: target] relatives [21202: tie 150075] x1
     [Nep_Blanc] KonoSuba OVA [1080p] [x265] [10Bit] [Subbed]
-tie [21780, 21891, 100049, 120700, 128306, 182417] [] relatives [21355: rival 100049 (names_more), 108632: tie 119661, 119661: tie 108632] x1
-    [KiruaSubs][Edited SNuser] Re Zero kara Hajimeru Isekai Seikatsu -The Frozen Bond OVA 2 氷結の絆.ass
 tie [21780, 21891, 100049, 120700, 128306, 182417] [] relatives [21355: target, 108632: tie 21355, 119661: tie 21355] x3
     Re Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA (1080p)
 tie [223, 502, 891, 892, 893, 2520] [223: tie 813] relatives [813: tie 223] x1
@@ -848,16 +850,12 @@ tie [8687] [8687: tie 2471] relatives [501: rival 2471 (structure), 2471: tie 86
     NEW Doraemon (2005) - 2009.01.23 (157) [RG][696C71E5].mkv
 tie [8687] [8687: tie 501] relatives [501: tie 2471, 2471: tie 501] x1
     NEW Doraemon Assorted BATCH [Orange-Flash]
-tie [87, 88, 1090, 1091, 1092, 5270, 7060, 7113, 18449, 19977, 105595, 113138, 114841, 139273] [] relatives [80: tie 20477, 95: rival 87 (structure)] x1
-    Mobile Suit Gundam 79 Film I-III and Char's Counterattack dvdrip (jap audio eng sub)
 tie [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 149073, 168013, 169402, 182896, 194403, 204356, 211711] [182896: tie 21459] relatives [21459: tie 182896] x4
     [Erai-raws] Boku no Hero Academia Final Season - More [1080p CR WEB-DL AVC AAC][MultiSub][D90BB796]
 tie [87486, 100723, 105893, 108553, 122349, 126659, 126661, 130183, 142411, 149073, 168013, 169402, 194403, 204356, 211711] [] relatives [21459: tie 182896] x1
     [IceBlue] Boku no Hero Academia OVA's - [Multi-Sub][Legendado] 1080p WEBRip
 tie [894, 895, 896, 897, 898, 899, 900, 901, 902, 903, 904, 905, 906, 984, 985, 986, 5152, 6714, 10017, 12231, 14837, 20778, 138864] [] relatives [223: tie 813, 813: tie 223] x2
     [Anime Time] Dragon Ball & Dragon Ball Z Movies 1-17 + OVAs (Colour Corrected) [AMZN,BD,DVD] [SoM] [Dual Audio] [1040,480p][HEVC 10bit x265][AAC,AC3][Eng Sub] [Batch]
-tie [9135] [] relatives [5114: tie 6421] x1
-    [Exiled-Destiny] Fullmetal Alchemist Brotherhood The Sacred Star Of Milos (Movie) [Dual Audio]
 tie [9253, 10863, 11577, 20907, 21624] [9253: rival 11577 (structure), 10863: target] relatives [21127: tie 21624] x1
     [Trix] Steins;Gate (Complete Series) [Dual Audio] [Multi Subs] (BD 1080p AV1) - Steins Gate 0 Zero - OVAs - Specials - Movie (VOSTFR) (Batch)
 tie [934] [934: rival 114446 (structure)] relatives [114446: tie 131149] x1
@@ -866,8 +864,6 @@ tie [9362, 13127, 15377, 19255, 20823, 21299] [15377: target] relatives [8277: t
     [GetItTwisted] Samurai Girls S02 [BD Remux 1080p AVC FLAC Dual-Audio] | Hyakka Ryouran: Samurai Bride | Season 2
 tie [951] [951: target] relatives [6149: tie 951] x1
     [MaruChanSubs] Chibi Maruko-Chan 1-77 (360p) [Webrip]
-tie [97952, 101126, 118126, 122675, 122678] [] relatives [1088: rival 101126 (structure), 20680: tie 97952] x1
-    [VCB-Studio] Gekijouban Macross Delta Gekijou no Walkure / 劇場版マクロスΔ 激情のワルキューレ 10-bit 1080p HEVC BDRip [MOVIE]
 tie [98292] [98292: tie 21455] relatives [21455: tie 98292] x6
     New Game!! [BD 1080p HEVC_10 AAC]
 tie [98314] [98314: tie 100876] relatives [100876: tie 98314] x2
@@ -884,8 +880,6 @@ wrong [100183] [] relatives [11757: target] x1
     Sword.Art.Online.Alternative.S01.v2.1080p.Blu-Ray.10-Bit.Dual-Audio.LPCM.x265-iAHD
 wrong [100353, 102449, 109819] [] relatives [21507: rival 140439 (structure), 101338: rival 140439 (structure), 140439: target] x5
     [NC-Raws] 路人超能100 III / Mob Psycho 100 III - 08 (B-Global 3840x2160 HEVC AAC MKV)
-wrong [100519, 101595, 129759, 135255, 137612, 143202, 166977, 186716] [101595: target] relatives [98505: target] x1
-    [Pekomux] Princess Principal Crown Handler 1-4 + OVAs [BDRemux 1080p FLAC]
 wrong [100523] [100523: tie 21685] relatives [21685: target] x1
     BD Eromanga Sensei + OVA's
 wrong [100643, 101343, 101344, 114744, 153791] [] relatives [97986: target] x1
@@ -1008,8 +1002,6 @@ wrong [11531, 12411] [] relatives [10798: target] x1
     [Yousei-raws] UN-GO [BDrip 1920x1080 x264 FLAC]
 wrong [116674, 159322, 169755, 185874] [116674: target, 159322: target, 169755: target, 185874: target] relatives [269: target] x2
     [Late] Bleach TYBW 46 (Web, x264, 10b. EAC3. ASS) | THOUSAND-YEAR BLOOD WAR SEASON 4 EPISODE 6
-wrong [116674, 159322, 169755, 185874] [116674: target] relatives [269: target] x1
-    [EMBER] Bleach: Sennen Kessen-hen (2024) (Season 3) [1080p] [HEVC WEBRip DDP] (Bleach: Sennen Kessen Hen - Soukoku-tan | Bleach: Thousand-Year Blood War - The Conflict) (Batch)
 wrong [116674, 159322, 169755, 185874] [] relatives [269: target] x5
     Bleach 367 Remaster [Thousand-Year Blood War] (BDRip 1080p x265 AAC Multi) - Ryūjin 竜神
 wrong [11757, 16099, 20021, 20895, 21155, 21403, 101965, 124140, 140999] [11757: rival 100182 (names_more)] relatives [100182: rival 108759 (names_more), 108759: target] x1
@@ -1028,8 +1020,6 @@ wrong [12291] [12291: target] relatives [16273: target] x2
     [Holomux] Place to Place S00E01 (BD 1080p x264 Hi10P FLAC) | Acchi Kocchi Episode 13 OVA
 wrong [1252, 3381, 104067] [] relatives [1251: target] x1
     [Draknodd] Nadia - The Secret of Blue Water - S00E11 - Nadia - The Motion Picture (DVDRip VFR HEVC DTS AC3 Dual-Audio Multi-Subs)
-wrong [125368, 151384, 165557, 194884] [151384: target] relatives [101921: rival 112641 (names_more), 112641: target] x1
-    [ToonsHub] Kaguya-sama: Love Is War -The First Kiss That Never Ends- 02 (JAP 2160p 4K x264 AAC) [Multi-Subs] (Kaguya-sama wa Kokurasetai: First Kiss wa Owaranai)
 wrong [125368, 151384, 165557, 194884] [] relatives [101921: rival 112641 (names_more), 112641: target] x1
     [H3LL] Kaguya sama - Love Is War - The Stairs to Adulthood 02 [1080p][x264 10bits][AAC][Multiple Subtitles].mkv
 wrong [125368, 151384, 165557, 194884] [] relatives [101921: target, 112641: rival 101921 (structure)] x2
@@ -1084,11 +1074,9 @@ wrong [1412] [1412: target] relatives [134623: target] x21
     [Yameii] Lupin Sansei - Part 6 - 04 | Lupin the 3rd - Part 6 [English Dub] [WEB-DL 1080p] [DF6C4C24]
 wrong [1413, 1414, 1415, 1416, 1417, 1418, 1419, 1420, 1421, 1422, 1423, 1424, 1427, 1429, 1430, 1432, 1433, 1434, 1435, 1436, 1437, 1438, 1439, 3019, 4320, 4851, 5019, 5225, 8097, 11777, 13247, 13249, 15783, 20141, 20914, 20978, 21821, 21822, 97619, 101497, 104257, 105655, 107313, 110413, 112658, 134623, 154924, 191884] [1430: rival 1412 (names_fully), 107313: rival 1412 (names_fully)] relatives [1412: target, 13203: rival 1412 (names_fully)] x1
     [Lain32] Lupin III (Lupin the 3rd): The Castle Of Cagliostro (Streamline Dub RAW LD 480i)
-wrong [1413, 1414, 1415, 1416, 1417, 1418, 1419, 1420, 1421, 1422, 1423, 1424, 1427, 1429, 1430, 1432, 1433, 1434, 1435, 1436, 1437, 1438, 1439, 3019, 4320, 4851, 5019, 5225, 8097, 11777, 13247, 13249, 15783, 20141, 20914, 20978, 21821, 97619, 101497, 104257, 105655, 107313, 110413, 112658, 134623, 154924, 191884] [] relatives [1412: target] x1
-    [JetForce] Lupin the 3rd Farewell to Nostradamus [Discotek Media BDRip] [JP/ENG AUDIO] [ENG SUBS]
 wrong [141950] [141950: rival 141953 (structure)] relatives [141953: target] x4
     [ZeroReverse] False Memory - 05 (WEBRip 1080p) [C21CACBD].mkv
-wrong [1425] [] relatives [1412: target] x3
+wrong [1425] [] relatives [1412: target] x2
     [Crash] Lupin III Part 1 Remux (+Extras) | Lupin the Third | Lupin the 3rd | ルパン三世
 wrong [14355] [14355: rival 131182 (names_more)] relatives [131182: target] x1
     [Erai-raws] Yama no Susume - Next Summit - 01 ~ 12 [1080p] [ENG]
@@ -1246,8 +1234,6 @@ wrong [19029, 98344] [98344: rival 15911 (names_fully)] relatives [15911: target
     [Genesis] Yuyushiki - S00E07 (BD 1080p x265 Opus) | Yuyushiki OVA: Komarasetari, Komarasaretari
 wrong [190327, 210482] [] relatives [14719: target] x5
     JJBA - S06E02 - 2160p HDR Ai Upscale -Mesc
-wrong [1916] [1916: target] relatives [80: target] x1
-    [Abystoma] Mobile Suit Gundam MS IGLOO: Apocalypse 0079 (DVD 480p) [Dual Audio]
 wrong [195604] [] relatives [97940: target] x23
     [ASW] Black Clover - 171 [1080p HEVC x265 10Bit][AAC]
 wrong [19603, 20792, 21318] [] relatives [356: rival 6922 (names_fully), 6922: target] x1
@@ -1412,8 +1398,6 @@ wrong [21780, 21891, 100049, 120700, 128306, 182417] [] relatives [21355: target
     Re - Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA fixed time
 wrong [21780, 21891, 100049, 120700, 128306, 182417] [] relatives [21355: target, 108632: tie 21355, 119661: tie 21355] x3
     Re Zero Kara Hajimeru Isekai Seikatsu Frozen Bonds OVA (1080p)
-wrong [21780, 21891, 100049, 120700, 128306, 182417] [] relatives [21355: target] x2
-    [BlurayDesuYo] ReZero kara Hajimeru Isekai Seikatsu - Memory Snow OVA (BD 1280x720 10bit AAC) [1E6BD687].mkv
 wrong [21857] [21857: rival 146953 (structure)] relatives [146953: target] x11
     [smol] Masamune-kun's Revenge - S02E01 (WEB 1080p HEVC AAC) [Dual Audio] | Masamune-kun no Revenge R
 wrong [2205, 2212] [] relatives [109: target] x1
@@ -1428,8 +1412,6 @@ wrong [2472, 4134, 4437, 6325, 8246, 10075, 10589, 10659, 10686, 13667, 16870, 1
     Naruto Shippuden S02 480p NF WEB-DL AAC2.0 H 264 MULTi-Emmid (Multi-Audio, Multi-Subs)
 wrong [2472, 4134, 4437, 6325, 8246, 10075, 10589, 10659, 10686, 13667, 16870, 19511, 21220, 21579] [] relatives [20: rival 1735 (structure), 1735: target] x2
     Naruto Shippuden S06 480p NF WEB-DL AAC2.0 H 264 MULTi-Emmid (Multi-Audio, Multi-Subs)
-wrong [263] [] relatives [264: target] x1
-    [NF] Hajime no Ippo - Champion Road + Mashiba vs Kimura
 wrong [264, 265, 12069] [] relatives [263: target] x2
     [nekotan] Hajime no Ippo S01 (BD Remux 1080p x264 8-bit FLAC) [Dual Audio] | Fighting Spirit
 wrong [269, 834, 1686, 2889, 4835, 8247, 154037] [269: rival 116674 (names_more)] relatives [116674: target] x1
@@ -1448,8 +1430,6 @@ wrong [2899, 3652, 6064, 10491, 16700] [] relatives [934: target] x2
     [Dyna] When They Cry Higurashi S00E02-5 (BD 720p AVC Opus 2.0) | Higurashi Kira
 wrong [2947, 2948, 108630] [108630: target] relatives [350: target] x1
     [DmonHiro] Looking For Magical Doremi (BD, 720p)
-wrong [2951, 6945, 7472, 9735, 10643, 15335, 20760, 20882, 21501, 21588, 114129, 126819, 169000, 178436] [7472: target] relatives [918: target, 9969: rival 7472 (structure), 15417: rival 7472 (structure), 20996: rival 7472 (structure), 97889: rival 7472 (structure), 99714: rival 7472 (structure)] x1
-    [Tigra] Gintama The Movie - Yoshiwara in Flames | Гинтама: Ёшивара в огне | En/Ru [Русские и английские субтитры][HEVC 10bits]
 wrong [2951, 6945, 7472, 9735, 10643, 15335, 20760, 20882, 21501, 21588, 114129, 126819, 169000, 178436] [] relatives [918: rival 100784 (structure), 9969: rival 100784 (structure), 15417: rival 100784 (structure), 20996: rival 100784 (structure), 97889: rival 100784 (structure), 99714: rival 100784 (structure), 100784: target] x1
     [Sylvar] Gintama S10 E01-E12 (BD Remux 1080p x264 8-bit FLAC) | Gintama.: Silver Soul Arc | Gintama.: Shirogane no Tamashii-hen
 wrong [2951, 6945, 7472, 9735, 10643, 15335, 20760, 20882, 21501, 21588, 114129, 126819, 169000, 178436] [] relatives [918: rival 101925 (structure), 9969: rival 101925 (structure), 15417: rival 101925 (structure), 20996: rival 101925 (structure), 97889: rival 101925 (structure), 99714: rival 101925 (structure), 100784: rival 101925 (structure), 101925: target] x1
@@ -1516,7 +1496,7 @@ wrong [5233] [] relatives [534: rival 1172 (structure), 1172: target, 4028: riva
     Slayers Try 1997 S03 German,Japansese,English (AC3,AAC,MP3) 1080p BDRip x265-iND
 wrong [527, 528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [527: target] relatives [112153: target] x5
     [NanakoRaws] Pocket Monsters (2023) - 056 (1080p).mkv (include JPsub)
-wrong [528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [] relatives [527: target, 112153: rival 527 (names_fully)] x5
+wrong [528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [] relatives [527: target, 112153: rival 527 (names_fully)] x4
     Pokémon Movies 1-23 (BD 1080p 5.1) (Japanese Audio Only with Matching Subs)
 wrong [528, 1117, 1118, 1119, 1120, 1121, 1122, 1525, 1526, 1527, 1564, 1565, 1709, 2201, 2842, 2847, 4026, 4792, 4793, 4794, 4795, 4874, 4910, 5256, 5526, 5529, 5844, 5845, 6178, 6275, 6385, 6555, 6877, 7550, 7695, 8709, 9917, 10302, 10916, 10917, 11009, 11019, 11069, 11853, 12671, 13799, 14935, 16678, 16680, 19099, 20644, 20948, 21266, 21270, 21271, 21304, 21651, 98298, 100744, 106287, 106499, 114564, 158869] [] relatives [527: target, 112153: rival 527 (names_more)] x1
     [ColdFusion] Pokemon - Adventures in the Orange Islands V2 (080-115, J083-118) English Dub Only
@@ -1552,8 +1532,6 @@ wrong [6956] [6956: rival 20819 (names_more)] relatives [10521: rival 20819 (nam
     [BlurayDesuYo] Working!!! - Vol. 3 (BD 1920x1080 10bit FLAC)
 wrong [779, 780, 781, 1363, 1364, 1365, 1366, 1367, 1368, 1369, 1505, 1506, 2171, 2512, 2513, 2514, 2515, 2597, 4447, 5348, 5460, 5578, 6115, 6198, 6231, 6438, 6467, 8331, 8609, 9963, 10531, 10703, 12117, 13837, 13839, 14735, 18429, 20546, 20859, 20878, 21470, 21646, 98222, 98604, 100653, 106206, 113653, 131770, 139179, 142219, 156841, 158997, 166060, 169754, 184369, 212994] [] relatives [235: target] x1
     Detective Conan S03E1204 Who Kidnapped Conan and Azusa Part One 1080p CR WEB-DL AAC2.0 H 264-VARYG (Meitantei Conan: Seikimatsu no Majutsushi, Multi-Subs)
-wrong [807, 2685, 4938] [2685: rival 4938 (names_more), 4938: target] relatives [177: rival 4938 (names_more), 969: target] x1
-    [Exiled-Destiny] Tsubasa RESERVoir CHRoNiCLE OVA 2 Spring Thunder Chronicle [Dual Audio]
 wrong [807, 2685, 4938] [2685: target, 4938: rival 177 (names_fully)] relatives [177: target, 969: rival 177 (marker)] x1
     [Exiled-Destiny] Tsubasa RESERVoir CHRoNiCLE OVA 1 Tokyo Revolations [Dual Audio]
 wrong [813] [] relatives [223: target] x1

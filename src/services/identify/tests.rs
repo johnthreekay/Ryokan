@@ -813,3 +813,76 @@ fn a_title_that_is_the_sequels_name_exactly_is_not_the_first_seasons_by_its_mark
     let first = "[Group][Mob Psycho 100][モブサイコ100][1080p][Vol.1-Vol.6 Fin][BDMV]";
     assert_rival(verdict(&g, 101338, first), 21507, Tier::Marker);
 }
+
+#[test]
+fn a_name_that_runs_on_into_a_side_shows_words_names_the_side_show() {
+    // A disc pack of the season's chibi shorts writes the season's full
+    // name, then the shorts' own words: taken as the season's episodes
+    // 1-8, eight two-minute shorts replaced them on disk.
+    let node = |id, romaji: &str, english: &str, synonym: &str, format: &str, episodes| GraphNode {
+        id,
+        title_romaji: romaji.to_string(),
+        title_english: english.to_string(),
+        synonyms: vec![synonym.to_string()],
+        format: format.to_string(),
+        episodes: Some(episodes),
+        season_year: Some(2026),
+        ..GraphNode::default()
+    };
+    let edge = |from, to, relation: &str| GraphEdge {
+        from,
+        to,
+        relation: relation.to_string(),
+    };
+    let g = FranchiseGraph {
+        nodes: vec![
+            node(
+                163134,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 3rd Season",
+                "Re:ZERO -Starting Life in Another World- Season 3",
+                "",
+                "TV",
+                16,
+            ),
+            node(
+                189046,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 4th Season",
+                "Re:ZERO -Starting Life in Another World- Season 4",
+                "",
+                "TV",
+                19,
+            ),
+            node(
+                210687,
+                "Re:Zero kara Hajimeru Kyuukei Jikan (Break Time) 4th Season",
+                "",
+                "Re:ZERO ~Starting Break Time From Zero~ Season 4",
+                "ONA",
+                19,
+            ),
+        ],
+        edges: vec![
+            edge(189046, 163134, "PREQUEL"),
+            edge(189046, 210687, "SIDE_STORY"),
+            edge(210687, 189046, "PARENT"),
+        ],
+        ..FranchiseGraph::default()
+    };
+    for title in [
+        "[Group] Re⁚Zero kara Hajimeru Isekai Seikatsu S4 - Break Time Vol. 1 & Vol. 2 - Episode 1-8 [BD 1920x1080 x264 FLAC]",
+        "[Group] Re⁚Zero kara Hajimeru Isekai Seikatsu S4 - Break Time 01 [BD 1920x1080 x264 FLAC].mkv",
+        "[Group] Re Zero kara Hajimeru Isekai Seikatsu 4th Season - Break Time - 03 [1080p]",
+    ] {
+        assert_rival(verdict(&g, 189046, title), 210687, Tier::NamesFully);
+        // The season's words in it keep it from the shorts as well.
+        assert_rival(verdict(&g, 210687, title), 189046, Tier::NamesFully);
+    }
+    // The season's own releases, and one word the shorts' names hold.
+    for title in [
+        "[Group] Re Zero kara Hajimeru Isekai Seikatsu 4th Season - 05 (1080p)",
+        "[Group] Re Zero kara Hajimeru Isekai Seikatsu S4 - 01-08 [BD 1080p]",
+        "[Group] Re Zero kara Hajimeru Isekai Seikatsu 4th Season - Time - 05 (1080p)",
+    ] {
+        assert_eq!(verdict(&g, 189046, title), Verdict::Target, "{title}");
+    }
+}
