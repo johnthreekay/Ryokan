@@ -1097,8 +1097,10 @@ struct GetFilesEntry {
 ///    download of a release whose first folder is still there); that is
 ///    the job's folder too, and appending the title to it named a path
 ///    that does not exist, so the job was never imported.
-/// 2. A file inside it (`/complete/<title>/file.mkv`, single-file extracts
-///    on some versions): the title-named ancestor.
+/// 2. A file inside it (`/complete/<title>/file.mkv`: SAB follows a folder
+///    that holds one file down to that file): the title-named ancestor. A
+///    title that is itself a file name (`<name>.mkv`) names the folder and
+///    the file alike, so there the ancestor is asked before case 1.
 /// 3. The complete dir alone (`/complete`, when SAB lost track of the
 ///    extraction): `<storage>/<title>`, not checked on disk since these
 ///    are SAB's paths, which may not be Ryokan's.
@@ -1112,16 +1114,20 @@ fn canonical_job_path(storage: &str, title: &str) -> String {
     if title.is_empty() {
         return storage.to_string();
     }
+    let ancestor = title_matching_ancestor(storage, title);
+    let file_named_as_its_folder =
+        ancestor.is_some() && crate::services::post_processing::is_video_file(title);
     // Case 1.
     if let Some(name) = std::path::Path::new(storage)
         .file_name()
         .and_then(|n| n.to_str())
         && names_job_folder(name, title)
+        && !file_named_as_its_folder
     {
         return storage.to_string();
     }
     // Case 2.
-    if let Some(found) = title_matching_ancestor(storage, title) {
+    if let Some(found) = ancestor {
         return found;
     }
     // Case 3.
@@ -1298,6 +1304,38 @@ mod tests {
             canonical_job_path("/downloads/complete/ryokan/Other.1", title),
             format!("/downloads/complete/ryokan/Other.1/{title}")
         );
+    }
+
+    /// A title that is a file name gives the job folder and the one file
+    /// in it the same name. The folder is the job's, never the file.
+    #[test]
+    fn canonical_job_path_of_a_title_that_is_a_file_name_is_its_folder() {
+        for title in [
+            "[Group] Show Title - 02 (1080p) [A0B0C00B].mkv",
+            "[Group] Show Title - 02 (1080p) [A0B0C00B].MP4",
+        ] {
+            let folder = format!("/downloads/complete/ryokan/{title}");
+            let second = format!("{folder}.1");
+            for folder in [folder, second] {
+                assert_eq!(
+                    canonical_job_path(&format!("{folder}/{title}"), title),
+                    folder
+                );
+                assert_eq!(
+                    canonical_job_path(&format!("{folder}/a1b2c3.mkv"), title),
+                    folder
+                );
+                // Several files: SABnzbd gives the folder itself.
+                assert_eq!(canonical_job_path(&folder, title), folder);
+            }
+        }
+    }
+
+    /// Without a video extension the last part is a folder.
+    #[test]
+    fn canonical_job_path_keeps_a_title_named_folder_inside_the_job_folder() {
+        let storage = "/downloads/complete/MyJob.S01/MyJob.S01";
+        assert_eq!(canonical_job_path(storage, "MyJob.S01"), storage);
     }
 
     #[test]

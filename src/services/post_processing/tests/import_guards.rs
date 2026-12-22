@@ -780,6 +780,70 @@ async fn a_usenet_job_with_no_file_list_is_imported_from_its_folder() {
     assert_eq!(landed(&fx).len(), 1);
 }
 
+/// A usenet post titled with its file's name (`<name>.mkv`). SABnzbd names
+/// the job folder after the title and, for a job of one file, reports that
+/// file, so folder and file have one name. The episode is imported from the
+/// job's folder, and the job beside it keeps its own.
+#[tokio::test]
+async fn a_usenet_job_titled_with_its_file_name_is_imported() {
+    use crate::services::download_client::sabnzbd::SabClient;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let hash = "SABnzbd_nzo_mkv";
+    let title = "[G] Show Title - 02 (1080p) [A0B0C00B].mkv";
+    let neighbor = "[G] Show Title - 03 (1080p) [A0B0C00C].mkv";
+    let fx = seed_import_fixture(hash, title, &[2], false, &[]).await;
+    // The fixture's download folder is SABnzbd's complete folder.
+    for job in [title, neighbor] {
+        std::fs::create_dir_all(fx.source_dir.join(job)).unwrap();
+        write_sources(&fx, &[&format!("{job}/{job}")]);
+    }
+
+    let sab = MockServer::start().await;
+    let answers = [
+        (
+            "queue",
+            serde_json::json!({"status": false, "queue": {"slots": []}}),
+        ),
+        (
+            "history",
+            serde_json::json!({"status": true, "history": {"slots": [{
+                "nzo_id": hash,
+                "name": title,
+                "category": "anime",
+                "status": "Completed",
+                "storage": fx.source_dir.join(title).join(title),
+                "bytes": 13,
+            }]}}),
+        ),
+        ("get_files", serde_json::json!({"files": []})),
+    ];
+    for (mode, body) in answers {
+        Mock::given(method("GET"))
+            .and(query_param("mode", mode))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&sab)
+            .await;
+    }
+    let client = SabClient::new(&sab.uri(), "", "key", "anime");
+    install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(landed(&fx), vec!["Show Title - S01E02.mkv".to_string()]);
+    assert!(
+        !fx.source_dir.join(title).exists(),
+        "the finished job's folder is cleaned up"
+    );
+    assert!(
+        fx.source_dir.join(neighbor).join(neighbor).is_file(),
+        "another job's download was touched"
+    );
+}
+
 /// A SABnzbd job saved in the complete folder every job shares: other
 /// jobs' videos are strangers, not files left behind, so the import is
 /// whole and the job is removed.
