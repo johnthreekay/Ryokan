@@ -42,7 +42,7 @@ use crate::models::{config, episode_tags, log::LogCategory, series};
 use crate::services::anilist::{self, AnimeEntry};
 use crate::services::release_title::{self, ExtraNumber, SeriesAnchors};
 use crate::services::source::{self, ClassificationResult, WebKind};
-use crate::services::{logger, media, progress};
+use crate::services::{library_add, logger, media, progress};
 
 /// AniList lookups in flight at once during matching. Every call still
 /// goes through the AniList throttle; this only stops a large library
@@ -1161,28 +1161,83 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
 }
 
 /// Library row for the group's current pick: by AniList id, and by MAL id
-/// only for MAL-fallback rows, since two AniList entries can share a MAL
-/// id. Never by title.
+/// only between a MAL-fallback entry and one row, since AniList splits some
+/// MAL entries in two. Never by title.
 pub async fn resolve_existing(db: &SqlitePool, group: &mut SeriesGroup) {
-    group.existing = None;
     let Some(entry) = group.picked().cloned() else {
+        group.existing = None;
         return;
     };
-    let row = if entry.id > 0 {
-        series::get_by_anilist_id(db, entry.id).await.ok().flatten()
-    } else {
-        None
-    };
+    let row = series::get_by_anilist_id(db, entry.id).await.ok().flatten();
+    resolve_to(db, group, &entry, row).await;
+}
+
+/// Set the group's library row: `row`, the one with the pick's own id, else
+/// the one its MAL id names. When that names several, which of them the
+/// files are is not known, and the group is left for the user to match.
+async fn resolve_to(
+    db: &SqlitePool,
+    group: &mut SeriesGroup,
+    entry: &AnimeEntry,
+    row: Option<series::Series>,
+) {
+    group.existing = None;
     let row = match (row, entry.id_mal) {
-        (Some(r), _) => Some(r),
-        (None, Some(mal)) => crate::services::library_add::mal_row_for_entry(db, entry.id, mal)
+        (Some(row), _) => Some(row),
+        (None, Some(mal)) if entry.id > 0 => library_add::mal_row_for_entry(db, entry.id, mal)
             .await
             .ok()
             .flatten(),
+        (None, Some(mal)) => {
+            let mut rows = series::get_all_by_mal_id(db, mal).await.unwrap_or_default();
+            if rows.len() > 1 {
+                leave_between(group, rows);
+                return;
+            }
+            rows.pop()
+        }
         (None, None) => None,
     };
-    if let Some(r) = row {
-        group.existing = Some(existing_from_row(db, r).await);
+    if let Some(row) = row {
+        group.existing = Some(existing_from_row(db, row).await);
+    }
+}
+
+/// Take back a match from the MAL fallback that is several library series,
+/// and offer those instead. Even a hand pick of the MAL entry does not say
+/// which one, and the import would add to the oldest.
+fn leave_between(group: &mut SeriesGroup, rows: Vec<series::Series>) {
+    let count = rows.len();
+    let taken = group.pick.take();
+    let ids: HashSet<i64> = rows.iter().map(|row| row.anilist_id).collect();
+    let others = std::mem::take(&mut group.candidates)
+        .into_iter()
+        .enumerate()
+        .filter(|(at, e)| Some(*at) != taken && !ids.contains(&e.id))
+        .map(|(_, e)| e);
+    group.candidates = rows.into_iter().map(entry_from_row).chain(others).collect();
+    group.low_confidence = false;
+    group.search_error = Some(format!(
+        "AniList did not answer, and MyAnimeList has one entry for {count} series in your library. Pick the right one below, or scan again later."
+    ));
+}
+
+/// A library series as a match to pick.
+fn entry_from_row(row: series::Series) -> AnimeEntry {
+    AnimeEntry {
+        id: row.anilist_id,
+        id_mal: row.mal_id,
+        status_display: String::new(),
+        title_romaji: row.title_romaji,
+        title_english: row.title_english,
+        title_native: row.title_native,
+        cover_url: row.cover_url,
+        format: row.format,
+        status: row.status,
+        episodes: row.episodes,
+        season_year: row.season_year,
+        source: "anilist".to_string(),
+        average_score: None,
     }
 }
 
@@ -1192,31 +1247,19 @@ pub async fn resolve_existing_all(db: &SqlitePool, groups: &mut [SeriesGroup]) {
     let ids: Vec<i64> = groups
         .iter()
         .filter_map(|g| g.picked().map(|e| e.id))
-        .filter(|id| *id > 0)
         .collect();
     let by_al = series::get_by_anilist_ids(db, &ids)
         .await
         .unwrap_or_default();
     for g in groups.iter_mut() {
-        g.existing = None;
         let Some(entry) = g.picked().cloned() else {
+            g.existing = None;
             continue;
         };
         // A lookup, not a `remove`: two groups can pick the same entry
         // (a `Season 01` folder and a loose file of one show).
-        let row = match by_al.get(&entry.id).cloned() {
-            Some(r) => Some(r),
-            None => match entry.id_mal {
-                Some(mal) => crate::services::library_add::mal_row_for_entry(db, entry.id, mal)
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            },
-        };
-        if let Some(r) = row {
-            g.existing = Some(existing_from_row(db, r).await);
-        }
+        let row = by_al.get(&entry.id).cloned();
+        resolve_to(db, g, &entry, row).await;
     }
 }
 
@@ -1879,6 +1922,92 @@ mod tests {
         // A series of several episodes takes no file by its name's number.
         let g = scanned_group(&["Show/Show 2.mkv"], vec![tv(1, "Show"), tv(2, "Show 2")]);
         assert_eq!(split_off_numbered_names(g).len(), 1);
+    }
+
+    /// A library row of MAL entry `mal`, as an add stores it.
+    async fn seed_row(db: &SqlitePool, id: i64, title: &str, episodes: i32, mal: i64) -> i64 {
+        let row = crate::test_support::seed_series(db, id, title).await;
+        sqlx::query("UPDATE series SET mal_id = ?, episodes = ?, format = 'ONA' WHERE id = ?")
+            .bind(mal)
+            .bind(episodes)
+            .bind(row)
+            .execute(db)
+            .await
+            .unwrap();
+        row
+    }
+
+    /// Steel Ball Run's weeklies during an AniList outage: MAL has one entry
+    /// for what AniList lists as two.
+    fn steel_ball_run(episodes: Option<i32>) -> SeriesGroup {
+        let mut mal = tv(-61469, "JoJo no Kimyou na Bouken: Steel Ball Run");
+        mal.id_mal = Some(61469);
+        mal.format = "ONA".into();
+        mal.episodes = episodes;
+        mal.source = "mal".into();
+        scanned_group(
+            &[
+                "[SubsPlease] JoJo no Kimyou na Bouken - Steel Ball Run - 01 (1080p).mkv",
+                "[SubsPlease] JoJo no Kimyou na Bouken - Steel Ball Run - 02 (1080p).mkv",
+                "[SubsPlease] JoJo no Kimyou na Bouken - Steel Ball Run - 03 (1080p).mkv",
+            ],
+            vec![mal],
+        )
+    }
+
+    const FIRST_STAGE: &str = "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE";
+    const LATER_STAGES: &str = "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd - 3rd STAGE";
+
+    #[tokio::test]
+    async fn a_mal_match_of_several_library_series_is_left_to_the_user() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+        let db = in_memory_pool().await;
+        seed_row(&db, 190327, FIRST_STAGE, 1, 61469).await;
+        let later = seed_row(&db, 210482, LATER_STAGES, 11, 61469).await;
+
+        let mut groups = vec![steel_ball_run(None)];
+        resolve_existing_all(&db, &mut groups).await;
+        let g = &groups[0];
+        assert!(g.pick.is_none() && g.existing.is_none());
+        let offered: Vec<i64> = g.candidates.iter().map(|e| e.id).collect();
+        assert_eq!(offered, [190327, 210482]);
+        assert!(g.search_error.as_deref().unwrap().contains("2 series"));
+
+        // The one the user picks is the one the files go to.
+        let state = build_test_app_state(db.clone(), None);
+        let mut s = ImportSession::new("s".into(), "/x".into(), ImportMode::Copy, false, false);
+        s.groups = groups;
+        session::insert(&state.import_sessions, s);
+        pick_by_id(&state, "s", 0, 210482).await.unwrap();
+        let s = session::get(&state.import_sessions, "s").unwrap();
+        assert_eq!(s.groups[0].existing.as_ref().map(|e| e.id), Some(later));
+
+        // The import looks the row up again, for a match picked by hand too.
+        let mut g = steel_ball_run(None);
+        resolve_existing(&db, &mut g).await;
+        assert!(g.pick.is_none() && g.existing.is_none());
+
+        // A row added from MAL is the entry itself.
+        let whole = seed_row(&db, -61469, "Steel Ball Run", 12, 61469).await;
+        let mut g = steel_ball_run(None);
+        resolve_existing(&db, &mut g).await;
+        assert_eq!(g.existing.as_ref().map(|e| e.id), Some(whole));
+    }
+
+    #[tokio::test]
+    async fn a_mal_match_is_judged_by_the_part_of_it_the_library_has() {
+        let db = crate::test_support::in_memory_pool().await;
+        let first = seed_row(&db, 190327, FIRST_STAGE, 1, 61469).await;
+        for of_mal in [None, Some(12)] {
+            let mut groups = vec![steel_ball_run(of_mal)];
+            resolve_existing_all(&db, &mut groups).await;
+            let g = &mut groups[0];
+            assert_eq!(g.existing.as_ref().map(|e| e.id), Some(first));
+            mapping::doubt_a_mal_match(g);
+            assert!(g.low_confidence);
+            let ticks: Vec<bool> = g.files.iter().map(|f| f.selected).collect();
+            assert_eq!(ticks, [true, false, false], "{of_mal:?}");
+        }
     }
 
     #[test]

@@ -47,6 +47,7 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 One failed AniList search is enough to get one, and its id is `-mal_id`.
 
 - **No resolver follows it to a later season**, so the files past its last episode are flagged and unticked (`doubt_a_mal_match`): SubsPlease's `Spy x Family - 32` is season 2's and went into season 1. A disc extra of the season's own stays ticked.
+- **AniList splits some MAL entries.** When several library rows have the MAL id, which one the files belong to is not known: the match is taken back and the rows are offered (`leave_between`), at the import's fresh look-up too, so nothing is written to the oldest. A single row with fewer episodes than MAL's entry is one part of it, and its own count is the one the numbers are checked against.
 
 ## `S01` that is not TMDB's
 

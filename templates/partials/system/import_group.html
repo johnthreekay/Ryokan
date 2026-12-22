@@ -60,7 +60,7 @@
                 {% if g.low_confidence %}<span class="tag import-tag-warn" title="Weak match">Check this match</span>{% endif %}
                 {% if !g.duplicate_of.is_empty() %}<span class="tag import-tag-warn" title="Two folders matched this series">Also matched by &ldquo;{{ g.duplicate_of }}&rdquo;</span>{% endif %}
                 {% else %}
-                <span class="import-row-from">{% if !g.search_error.is_empty() %}Search failed{% else %}No match found{% endif %}</span>
+                <span class="import-row-from">{% if g.search_error.is_empty() %}No match found{% else if g.picker_rows.is_empty() %}Search failed{% else %}Several series match{% endif %}</span>
                 {% if !g.search_error.is_empty() %}<span class="form-hint">{{ g.search_error }}</span>{% endif %}
                 {% if !g.year_label.is_empty() %}<span class="tag tag-res">{{ g.year_label }}</span>{% endif %}
                 {% endif %}
