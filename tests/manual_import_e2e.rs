@@ -1151,6 +1151,15 @@ impl Library {
         .await
         .unwrap();
         let sid = seed_series(&db, al_id, english).await;
+        // Both of the entry's names, as an add stores them: a Replace
+        // retires only a file under a name of the series.
+        sqlx::query("UPDATE series SET title_romaji = ?, title_english = ? WHERE id = ?")
+            .bind(romaji)
+            .bind(english)
+            .bind(sid)
+            .execute(&db)
+            .await
+            .unwrap();
         let held = media.join(english).join("Season 01").join(held_file);
         std::fs::create_dir_all(held.parent().unwrap()).unwrap();
         std::fs::write(&held, b"held").unwrap();

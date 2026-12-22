@@ -723,6 +723,74 @@ fn library_name_reading(
     }
 }
 
+/// A series' library files split by their own names: those that say they
+/// are the episode the scan reads them as ([`library_name_reading`]), under
+/// no other season's marker, and the rest. `files` carry the series' own
+/// numbers (`own_season::read_files`).
+async fn split_by_own_name(
+    db: &sqlx::SqlitePool,
+    row: &series::Series,
+    files: Vec<media::EpisodeFile>,
+) -> (Vec<media::EpisodeFile>, Vec<media::EpisodeFile>) {
+    use crate::services::own_season::{OwnSeason, Owner};
+    let anchors = crate::services::grab_commit::series_anchors(row);
+    // An unknown format is not taken for an OVA entry's here.
+    let specials_are_episodes = !row.format.trim().is_empty() && !media::is_tv_format(&row.format);
+    let read: Vec<(media::EpisodeFile, Option<Option<i32>>)> = files
+        .into_iter()
+        .map(|f| {
+            let reading = library_name_reading(&f.filename, &anchors, specials_are_episodes);
+            (f, reading)
+        })
+        .collect();
+    let season = if read.iter().any(|(_, r)| matches!(r, Some(Some(_)))) {
+        OwnSeason::load(db, row.id).await
+    } else {
+        OwnSeason::default()
+    };
+    let (named, others): (Vec<_>, Vec<_>) = read.into_iter().partition(|(f, reading)| {
+        let as_read = Owner::Series {
+            first: f.episode_number,
+            last: f.episode_last,
+        };
+        match reading {
+            Some(None) => true,
+            Some(Some(marked)) => {
+                season.owner(Some(*marked), f.episode_number, f.episode_last) == as_read
+            }
+            None => false,
+        }
+    });
+    let files_of = |read: Vec<(media::EpisodeFile, _)>| read.into_iter().map(|(f, _)| f).collect();
+    (files_of(named), files_of(others))
+}
+
+/// Of the library files the scan puts in an episode's slot, the ones an
+/// import of that episode may retire ([`split_by_own_name`]). The rest stay
+/// in the folder beside the new file, each with a log line.
+pub(crate) async fn files_to_retire(
+    db: &sqlx::SqlitePool,
+    log: LogCategory,
+    row: &series::Series,
+    files: Vec<media::EpisodeFile>,
+    slot: &str,
+) -> Vec<media::EpisodeFile> {
+    let (named, others) = split_by_own_name(db, row, files).await;
+    for f in others {
+        logger::info(
+            db,
+            log,
+            &format!(
+                "Left '{}' in the folder of '{}': its name does not say it is {}",
+                f.filename, row.title, slot
+            ),
+            "",
+        )
+        .await;
+    }
+    named
+}
+
 pub(crate) fn requires_episode_map_preflight(is_batch: bool, video_file_count: usize) -> bool {
     is_batch || video_file_count > 1
 }
@@ -3007,13 +3075,12 @@ async fn import_torrent(
         // overlapping span counts: `S01E05-E06` and a lone `S01E06` retire
         // each other. Specials, extras and other seasons' files are not
         // this episode's (the scan and `own_season`, then each name read
-        // again with the series' names, `library_name_reading`); a file
-        // whose season is unclear is not replaced, and neither is one whose
-        // name does not say it is the episode: it stays beside the new one.
+        // again with the series' names, `files_to_retire`); a file whose
+        // season is unclear is not replaced, and neither is one whose name
+        // does not say it is the episode: it stays beside the new one.
         // NFOs and subtitles go with their file through the recycle bin's
         // companion sweep. A `.strm` stub counts as the episode's file.
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
-            use crate::services::own_season::{self, OwnSeason, Owner};
             let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
             let files = media::scan_series_folders_batch(
                 &cfg.media_root,
@@ -3023,58 +3090,22 @@ async fn import_torrent(
             .remove(&ctx.series.id)
             .unwrap_or_default();
             let total = i64::from(ctx.series.episodes.unwrap_or(0));
-            // An unknown format is not taken for an OVA entry's here.
-            let specials_are_episodes =
-                !ctx.series.format.trim().is_empty() && !media::is_tv_format(&ctx.series.format);
-            let read: Vec<(media::EpisodeFile, Option<Option<i32>>)> =
-                own_season::read_files(&state.db, ctx.series.id, total, files)
+            let mut holding =
+                crate::services::own_season::read_files(&state.db, ctx.series.id, total, files)
                     .await
-                    .own
-                    .into_iter()
-                    .filter(|f| f.episode_number <= ep_last && f.episode_last >= ep_num)
-                    .map(|f| {
-                        let reading = library_name_reading(
-                            &f.filename,
-                            &series_anchors,
-                            specials_are_episodes,
-                        );
-                        (f, reading)
-                    })
-                    .collect();
-            let season = if read.iter().any(|(_, r)| matches!(r, Some(Some(_)))) {
-                OwnSeason::load(&state.db, ctx.series.id).await
-            } else {
-                OwnSeason::default()
-            };
-            let mut existing = Vec::new();
-            for (f, reading) in read {
-                let as_read = Owner::Series {
-                    first: f.episode_number,
-                    last: f.episode_last,
-                };
-                let is_the_episode = match reading {
-                    Some(None) => true,
-                    Some(Some(marked)) => {
-                        season.owner(Some(marked), f.episode_number, f.episode_last) == as_read
-                    }
-                    None => false,
-                };
-                if is_the_episode {
-                    existing.push((series_root.join(&f.filename), f.span()));
-                } else {
-                    logger::info(
-                        &state.db,
-                        LogCategory::PostProcess,
-                        &format!(
-                            "Left '{}' in the folder of '{}': its name does not say it is {}",
-                            f.filename, ctx.series.title, slot
-                        ),
-                        "",
-                    )
-                    .await;
-                }
-            }
-            existing
+                    .own;
+            holding.retain(|f| f.episode_number <= ep_last && f.episode_last >= ep_num);
+            files_to_retire(
+                &state.db,
+                LogCategory::PostProcess,
+                &ctx.series,
+                holding,
+                &slot,
+            )
+            .await
+            .into_iter()
+            .map(|f| (series_root.join(&f.filename), f.span()))
+            .collect()
         };
 
         // The file is in the library already (same inode or same bytes: a

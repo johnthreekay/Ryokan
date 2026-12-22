@@ -347,6 +347,24 @@ async fn scan_for_unclassified(
             }
             report.series_scanned += 1;
 
+            // Where several files read as one episode, its row is about one
+            // whose name says it is the episode, not about the `Picture
+            // Drama 02` beside it.
+            let mut held: HashMap<i32, usize> = HashMap::new();
+            for ep in present.iter().flat_map(|f| f.episodes()) {
+                *held.entry(ep).or_default() += 1;
+            }
+            let shared: Vec<media::EpisodeFile> = present
+                .iter()
+                .filter(|f| f.episodes().any(|ep| held[&ep] > 1))
+                .cloned()
+                .collect();
+            let (named, doubtful) = if shared.is_empty() {
+                Default::default()
+            } else {
+                super::split_by_own_name(&state.db, row, shared).await
+            };
+
             // A tag row says the episode is here, so another season's file
             // (`present` past `files.own`) never writes one.
             let own_files = files.own.len();
@@ -392,7 +410,10 @@ async fn scan_for_unclassified(
                             let stem = stem_of(&recorded.file_name);
                             disk_files.iter().any(|f| stem_of(&f.filename) == stem)
                         });
-                if !replaced_by_hand && !file.episodes().any(needs_row) {
+                let is_doubtful = doubtful.iter().any(|f| f.filename == file.filename);
+                let writes_row =
+                    |ep: i32| needs_row(ep) && !(is_doubtful && named.iter().any(|f| f.holds(ep)));
+                if !replaced_by_hand && !file.episodes().any(writes_row) {
                     continue;
                 }
 
@@ -428,7 +449,7 @@ async fn scan_for_unclassified(
                     original_torrent_name,
                     episodes_to_write: file
                         .episodes()
-                        .filter(|ep| replaced_by_hand || needs_row(*ep))
+                        .filter(|ep| replaced_by_hand || writes_row(*ep))
                         // A hand-replaced file's rows were cleared above.
                         .map(|ep| (ep, !replaced_by_hand && existing.contains_key(&ep)))
                         .collect(),
@@ -956,6 +977,45 @@ mod tests {
         let report = scan_for_unclassified(&state, None).await;
         assert_eq!(report.series_scanned, 0);
         assert_eq!(report.files_scanned, 0);
+    }
+
+    /// A Picture Drama reads as an episode by its number. Beside that
+    /// episode's file, whichever is scanned last, the row is about the
+    /// episode's.
+    #[tokio::test]
+    async fn an_episode_is_tagged_from_its_own_file_and_not_a_special_s() {
+        let db = crate::test_support::in_memory_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let media_root = dir.path().to_string_lossy().into_owned();
+        sqlx::query(
+            "INSERT INTO config (id, media_root, post_processing_mode) VALUES (1, ?, 'hardlink')",
+        )
+        .bind(&media_root)
+        .execute(&db)
+        .await
+        .unwrap();
+        let series_id = crate::test_support::seed_series(&db, 1, "Princess Principal").await;
+        let folder = dir.path().join("Princess Principal");
+        std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+        let episode = "[HorribleSubs] Princess Principal - 02 [1080p].mkv";
+        // Only a special for episode 3: it is still counted, as before.
+        for name in [
+            episode,
+            "Season 01/[Kametsu] Princess Principal Picture Drama - 02 (BD 1080p Hi10 FLAC) [3D80A3AA].mkv",
+            "Season 01/[Kametsu] Princess Principal Picture Drama - 03 (BD 1080p Hi10 FLAC).mkv",
+        ] {
+            std::fs::write(folder.join(name), b"video").unwrap();
+        }
+        let scanned = media::scan_series_folder(&media_root, "Princess Principal").await;
+        assert_eq!(scanned.len(), 3, "{scanned:?}");
+
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let report = scan_series_for_unclassified(&state, series_id).await;
+        assert_eq!(report.files_classified, 2);
+
+        let tags = episode_tags::get_for_series(&db, series_id).await.unwrap();
+        assert_eq!(tags[&2].release_title, episode);
+        assert!(tags.contains_key(&3));
     }
 
     /// The sweep classifies several files at once, yet writes their rows

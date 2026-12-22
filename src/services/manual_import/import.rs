@@ -161,18 +161,19 @@ pub async fn start_import(
 }
 
 /// Files under the series folder whose episodes overlap
-/// `episode..episode + count`, each with its span. Read through the
-/// library scanner, so `Show - 07.mkv` is found as well as `S01E07`.
-/// Another season's file numbered the same is not the episode's
-/// (`services::own_season`); one whose season is unclear counts only when
-/// the series has no file of its own for it.
+/// `episode..episode + count`. Read through the library scanner, so
+/// `Show - 07.mkv` is found as well as `S01E07`, and so is `Show Picture
+/// Drama 07`: a Replace retires only what `post_processing::files_to_retire`
+/// keeps of these. Another season's file numbered the same is not the
+/// episode's (`services::own_season`); one whose season is unclear counts
+/// only when the series has no file of its own for it.
 async fn existing_files_for_episode(
     db: &sqlx::SqlitePool,
     media_root: &str,
     row: &series::Series,
     episode: i32,
     count: i32,
-) -> Vec<(PathBuf, media::EpisodeSpan)> {
+) -> Vec<media::EpisodeFile> {
     let folder = row.folder_name.as_str();
     let last = episode + count.max(1) - 1;
     let files = crate::services::own_season::read_files(
@@ -193,12 +194,6 @@ async fn existing_files_for_episode(
         matching = holding(files.unclear);
     }
     matching
-        .into_iter()
-        .map(|f| {
-            let span = f.span();
-            (Path::new(media_root).join(folder).join(f.filename), span)
-        })
-        .collect()
 }
 
 /// A Replace's second half, once the new file is staged: retire the old
@@ -562,14 +557,13 @@ pub async fn run_import(
             report.series_merged += 1;
         }
 
-        let season_dir = Path::new(&media_root)
-            .join(&row.folder_name)
-            .join(naming::season_folder(
-                &cfg.season_folder_format,
-                &cfg.title_language,
-                &naming::SeriesNames::from_series(&row),
-                1,
-            ));
+        let series_root = Path::new(&media_root).join(&row.folder_name);
+        let season_dir = series_root.join(naming::season_folder(
+            &cfg.season_folder_format,
+            &cfg.title_language,
+            &naming::SeriesNames::from_series(&row),
+            1,
+        ));
         let mut landed: Vec<(i32, i32, PathBuf)> = Vec::new();
 
         for ((file, fv), said) in group.files.iter().zip(&view.files).zip(&reviewed.files) {
@@ -675,10 +669,9 @@ pub async fn run_import(
                 // The file to retire is the one being imported (a rescan of
                 // a hardlinked import whose tag reads lower than its name):
                 // it is in the library already, so leave it.
-                if old
-                    .iter()
-                    .any(|(path, _)| post_processing::files_share_inode(&file.path, path))
-                {
+                if old.iter().any(|f| {
+                    post_processing::files_share_inode(&file.path, &series_root.join(&f.filename))
+                }) {
                     gr.skipped += 1;
                     report.files_skipped += 1;
                     done_files += 1;
@@ -695,21 +688,45 @@ pub async fn run_import(
                     done_files += 1;
                     continue;
                 }
+                // Only the files whose own names say they are the episode:
+                // a special, an extra or another season's file that reads
+                // as the same number stays.
+                let last = ep + file.episode_count.max(1) - 1;
+                let slot = media::EpisodeSpan {
+                    season: None,
+                    first: ep,
+                    last,
+                    special: false,
+                }
+                .label();
+                let old = post_processing::files_to_retire(
+                    &state.db,
+                    LogCategory::Library,
+                    &row,
+                    old,
+                    &slot,
+                )
+                .await;
                 // As in post-processing: a file covering fewer episodes than
                 // the one it would replace is left alone, or the others
                 // would go with the old file.
-                let last = ep + file.episode_count.max(1) - 1;
-                if let Some((_, wider)) = old.iter().find(|(_, s)| s.first < ep || s.last > last) {
+                if let Some(wider) = old
+                    .iter()
+                    .find(|f| f.episode_number < ep || f.episode_last > last)
+                {
                     gr.errors.push(format!(
                         "{}: the file on disk holds {}, more than this file; left alone",
                         file.rel_path,
-                        wider.label()
+                        wider.span().label()
                     ));
                     report.files_failed += 1;
                     done_files += 1;
                     continue;
                 }
-                old_files = old.into_iter().map(|(path, _)| path).collect();
+                old_files = old
+                    .into_iter()
+                    .map(|f| series_root.join(f.filename))
+                    .collect();
             }
 
             // Backstop for a preview that knew of no file for the episode:
@@ -719,7 +736,12 @@ pub async fn run_import(
                 && existing_files_for_episode(&state.db, &media_root, &row, ep, file.episode_count)
                     .await
                     .iter()
-                    .any(|(path, _)| !post_processing::files_share_inode(&file.path, path))
+                    .any(|f| {
+                        !post_processing::files_share_inode(
+                            &file.path,
+                            &series_root.join(&f.filename),
+                        )
+                    })
             {
                 gr.errors.push(format!(
                     "{}: the library already has a file for this episode, left alone",
@@ -732,12 +754,7 @@ pub async fn run_import(
 
             // A custom script still at work on the episode's file would put
             // its output over the new one, or delete it.
-            if script::at_work_on(
-                &Path::new(&media_root).join(&row.folder_name),
-                ep..=ep + file.episode_count.max(1) - 1,
-            )
-            .is_some()
-            {
+            if script::at_work_on(&series_root, ep..=ep + file.episode_count.max(1) - 1).is_some() {
                 gr.errors.push(format!(
                     "{}: a custom script has not finished with this episode's file, left alone",
                     file.rel_path
@@ -756,10 +773,15 @@ pub async fn run_import(
                 &cfg.episode_file_format,
             ));
             // Backstop for the preview's "Already on disk": a stranger at
-            // the destination is never overwritten (`do_file_op` would
-            // unlink it outside the recycle bin). The same inode is a
-            // re-import and passes to `do_file_op`'s no-op.
-            if !replacing && dest.exists() && !post_processing::files_share_inode(&file.path, &dest)
+            // the destination is never overwritten (`do_file_op` or the
+            // swap would unlink it outside the recycle bin). The same inode
+            // is a re-import and passes to `do_file_op`'s no-op, and a file
+            // the Replace retires is gone by the swap.
+            if dest.exists()
+                && !post_processing::files_share_inode(&file.path, &dest)
+                && !old_files
+                    .iter()
+                    .any(|old| *old == dest || post_processing::files_share_inode(old, &dest))
             {
                 gr.errors.push(format!(
                     "{}: a different file is already at the destination, left alone",
@@ -825,11 +847,16 @@ pub async fn run_import(
                                     episode_tags::clear_episode_tag(&state.db, row.id, held).await;
                             }
                         }
-                        gr.replaced += 1;
-                        report.files_replaced += 1;
-                    } else {
+                    }
+                    // A Replace that retired nothing (the episode's file is
+                    // gone, or no name there says it is the episode) only
+                    // added a file.
+                    if old_files.is_empty() {
                         gr.written += 1;
                         report.files_written += 1;
+                    } else {
+                        gr.replaced += 1;
+                        report.files_replaced += 1;
                     }
                     report.bytes_written += file.size_bytes;
                     remember_own_name(&state.db, row.id, ep, file, &dest).await;
@@ -1075,11 +1102,8 @@ mod tests {
             .unwrap();
         let row = series::get_by_id(&db, id).await.unwrap().unwrap();
         let found = existing_files_for_episode(&db, root_s, &row, 5, 1).await;
-        let names: Vec<_> = found
-            .iter()
-            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().to_string())
-            .collect();
-        assert_eq!(names, vec!["Show - S01E05.mkv"]);
+        let names: Vec<_> = found.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(names, vec!["Season 01/Show - S01E05.mkv"]);
 
         // With no season-1 file, the other one may be the series': nothing
         // says which season this is.
@@ -1897,6 +1921,168 @@ mod tests {
         );
         assert!(old.exists());
         assert_eq!(report.files_written, 1, "episode 2 has nothing to wait for");
+    }
+
+    const PICTURE_DRAMA_2: &str = "[Kametsu] Princess Principal - Picture Dramas (BD 1080p Hi10 FLAC) [Dual-Audio]/[Kametsu] Princess Principal Picture Drama - 02 (BD 1080p Hi10 FLAC) [3D80A3AA].mkv";
+
+    /// A library series with `files` in its folder, each holding its own
+    /// name, and episode `ep` tagged WEB 1080p. Returns the series id and
+    /// its folder.
+    async fn library_from_before(
+        f: &Fixture,
+        (anilist_id, title): (i64, &str),
+        ep: i32,
+        files: &[&str],
+    ) -> (i64, PathBuf) {
+        let sid = seed_series(&f.state.db, anilist_id, title).await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12, folder_name = ? WHERE id = ?")
+            .bind(media::sanitize_folder_name(title))
+            .bind(sid)
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+        let folder = f.media.join(media::sanitize_folder_name(title));
+        for name in files {
+            touch(&folder.join(name));
+        }
+        let release = format!("{title} - {ep:02} [WEB 1080p].mkv");
+        let class = source::classify_release_sync(&release, None);
+        episode_tags::record_grab(&f.state.db, sid, ep, &class, &release, "", 1, false)
+            .await
+            .unwrap();
+        episode_tags::mark_completed(&f.state.db, sid, &[ep])
+            .await
+            .unwrap();
+        (sid, folder)
+    }
+
+    /// Reviews and imports `file` as episode `ep` of a library series.
+    async fn import_one(
+        f: &Fixture,
+        (anilist_id, title): (i64, &str),
+        ep: i32,
+        file: &str,
+    ) -> ImportReport {
+        let mut g = group(
+            vec![candidate(&f.src, file, Some(ep))],
+            entry(anilist_id, title),
+        );
+        crate::services::manual_import::resolve_existing(&f.state.db, &mut g).await;
+        assert!(g.existing.is_some());
+        let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+        run_import(f.state.clone(), id, OPTS).await.unwrap()
+    }
+
+    /// A library from before Ryokan, a disc's Picture Dramas added to the
+    /// show's folder, no recycle bin: a Replace of episode 2 deletes
+    /// episode 2 and nothing else.
+    #[tokio::test]
+    async fn a_replace_leaves_the_picture_drama_of_the_same_number() {
+        const SHOW: (i64, &str) = (98505, "Princess Principal");
+        const OLD: &str = "[HorribleSubs] Princess Principal - 02 [1080p].mkv";
+        const NEW: &str = "[Sav1or] Princess Principal - S01E02 - case1 Dancy Conspiracy [BD][1080p][AV1][OPUS][Dual Audio].mkv";
+        let f = fixture("hardlink", false).await;
+        let (sid, folder) = library_from_before(&f, SHOW, 2, &[OLD, PICTURE_DRAMA_2]).await;
+
+        let report = import_one(&f, SHOW, 2, &format!("Princess Principal/Season 1/{NEW}")).await;
+
+        assert_eq!(
+            (report.files_replaced, report.files_failed),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(
+            !folder.join(OLD).exists(),
+            "episode 2's old file is retired"
+        );
+        assert!(folder.join("Season 01").join(NEW).exists());
+        assert!(
+            folder.join(PICTURE_DRAMA_2).exists(),
+            "the Picture Drama was deleted with episode 2"
+        );
+        let tags = episode_tags::get_for_series(&f.state.db, sid)
+            .await
+            .unwrap();
+        assert_eq!(tags[&2].release_title, NEW);
+        assert_eq!(tags[&2].quality_tag, "BD-1080p");
+    }
+
+    /// A franchise in one folder, as its pack ships: the Picture Dramas
+    /// and the sequel's episode 1 are not the first season's.
+    #[tokio::test]
+    async fn a_replace_leaves_the_franchises_other_files_of_the_same_number() {
+        const SHOW: (i64, &str) = (1575, "Code Geass: Hangyaku no Lelouch");
+        const OLD: &str =
+            "Season 01/Code Geass_ Hangyaku no Lelouch - S01E01 - The Day a New Demon was Born.mkv";
+        const BESIDE: [&str; 5] = [
+            "Picture Drama/Code Geass Hangyaku no Lelouch R1 Picture Drama/Code Geass Hangyaku no Lelouch R1 Picture Drama 01.mkv",
+            "Picture Drama/Code Geass Hangyaku no Lelouch R2 Picture Drama/Code Geass Hangyaku no Lelouch R2 Picture Drama 01.mkv",
+            "Code Geass Hangyaku no Lelouch R2/Code Geass Hangyaku no Lelouch R2 2x01.mkv",
+            "[DeadFish] Code Geass R2 - 01 [BD][720p][AAC].mp4",
+            "[Exiled-Destiny]_Code_Geass_Picture_Drama_Ep01_(E367EE20).mkv",
+        ];
+        let f = fixture("hardlink", false).await;
+        let (_, folder) =
+            library_from_before(&f, SHOW, 1, &[&[OLD], BESIDE.as_slice()].concat()).await;
+
+        let new =
+            "[neovzn] Code Geass Lelouch of the Rebellion - S01E01v3 (BD Remux 1080p FLAC).mkv";
+        let report = import_one(&f, SHOW, 1, new).await;
+
+        assert_eq!(report.files_replaced, 1, "{report:?}");
+        assert!(!folder.join(OLD).exists());
+        assert!(folder.join("Season 01").join(new).exists());
+        let gone: Vec<&str> = BESIDE
+            .into_iter()
+            .filter(|name| !folder.join(name).exists())
+            .collect();
+        assert!(gone.is_empty(), "deleted with episode 1: {gone:?}");
+    }
+
+    /// The episode was tagged from the Picture Drama's name, so the review
+    /// says Replace: the file is added and nothing is retired.
+    #[tokio::test]
+    async fn a_replace_with_nothing_to_retire_is_an_import() {
+        const SHOW: (i64, &str) = (98505, "Princess Principal");
+        let f = fixture("hardlink", false).await;
+        let (_, folder) = library_from_before(&f, SHOW, 2, &[PICTURE_DRAMA_2]).await;
+
+        let new = "[Sav1or] Princess Principal - S01E02 - case1 Dancy Conspiracy [BD][1080p][AV1][OPUS][Dual Audio].mkv";
+        let report = import_one(&f, SHOW, 2, new).await;
+
+        assert_eq!(
+            (report.files_written, report.files_replaced),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(folder.join("Season 01").join(new).exists());
+        assert!(folder.join(PICTURE_DRAMA_2).exists());
+    }
+
+    /// A file that is not the episode's by its name, at the very name the
+    /// new file would take: not retired, so not overwritten either.
+    #[tokio::test]
+    async fn a_replace_does_not_overwrite_a_file_it_does_not_retire() {
+        let f = fixture("hardlink", false).await;
+        let name = "Show Picture Drama - 01 [BD 1080p].mkv";
+        let (_, folder) = library_from_before(&f, (100, "Show"), 1, &[]).await;
+        let there = folder.join("Season 01").join(name);
+        touch(&there);
+        fs::write(&there, b"the library's own").unwrap();
+
+        let report = import_one(&f, (100, "Show"), 1, name).await;
+
+        assert_eq!(
+            (report.files_replaced, report.files_failed),
+            (0, 1),
+            "{report:?}"
+        );
+        assert_eq!(fs::read(&there).unwrap(), b"the library's own");
+        let left: Vec<String> = fs::read_dir(folder.join("Season 01"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec![name.to_string()], "nothing staged is left");
     }
 
     /// A Replace whose new file cannot be placed (the source went away
