@@ -1022,6 +1022,53 @@ async fn an_automatic_grab_does_not_replace_a_better_file() {
     assert_eq!(warned, 1);
 }
 
+/// A file can turn up on disk after the grab was decided, so the import too
+/// keeps a web release off a BluRay whose name does not say what it is.
+#[tokio::test]
+async fn an_automatic_web_grab_does_not_replace_a_file_of_unknown_source() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[New] Show Title - 01 [1080p CR WEB-DL AVC AAC]";
+    let files = ["[New] Show Title - 01 [1080p CR WEB-DL AVC AAC].mkv"];
+    let fx = seed_import_fixture("autounsure", title, &[1], false, &files).await;
+    write_sources(&fx, &files);
+    sqlx::query(
+        "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 1);
+    // The library scan's row: the file's own name, and all its streams said.
+    let mut scanned = crate::services::source::ClassificationResult::unknown();
+    scanned.resolution = crate::services::source::Resolution::R1080p;
+    crate::models::episode_tags::record_grab(
+        &fx.db,
+        fx.series_id,
+        1,
+        &scanned,
+        "Show Title - S01E01.mkv",
+        "",
+        13,
+        false,
+    )
+    .await
+    .unwrap();
+    crate::models::episode_tags::mark_completed(&fx.db, fx.series_id, &[1])
+        .await
+        .unwrap();
+
+    let deleted = run_recording_deletes(&fx, "autounsure", &files).await;
+
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY], "the file stays");
+    assert_eq!(deleted, Vec::<String>::new());
+    let (state, reason, detail) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(state, "failed");
+    assert_eq!(reason, post_processing::NOT_AN_UPGRADE_REASON, "{detail:?}");
+}
+
 /// The refused grab took the episode's tag row over at grab time.
 /// Failing it gives the file its row back.
 #[tokio::test]

@@ -18,7 +18,7 @@ use super::vocab::Class;
 const MAX_TITLE_BYTES: usize = 1024;
 
 /// Video containers: a title ending in one names a single file.
-pub(crate) const VIDEO_EXTENSIONS: &[&str] = &[
+pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "m2ts", "mov", "strm",
 ];
 

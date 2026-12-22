@@ -79,6 +79,8 @@ An upgrade never goes above your cutoff resolution, or your preferred resolution
 
 **Custom Format score.** A release of the same quality with a higher Custom Format score, until the file's score reaches **Upgrade until Custom Format score**. The new release has to score higher by at least the **Minimum Custom Format score increment**. The default cutoff of 0 turns this off for any file scoring 0 or more. This also happens only through RSS, and only for files Ryokan grabbed itself.
 
+Many BluRay files don't say what they are in their names. When Ryokan can't tell a file's source, no release of the same resolution replaces it. A file Ryokan didn't grab that only looks like WEB, because of its audio for example, is replaced only by a release that says it's a BluRay. Either one still takes a higher resolution, or a v2 from its own group. If Ryokan can't read such a file's resolution either, it never replaces the file on its own.
+
 The daily upgrade search only looks at files below the quality cutoff. Revision and score upgrades for files that already meet it come through RSS.
 
 **Propers and repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.

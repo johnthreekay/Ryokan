@@ -18,6 +18,7 @@
 use super::{ClassificationResult, Origin, Resolution, Source, SourceEvidence};
 use crate::models::config::Config;
 use crate::services::media::ReleaseRevision;
+use crate::services::release_title::VIDEO_EXTENSIONS;
 
 /// Sonarr's "Propers and Repacks" setting, `config.proper_policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -166,6 +167,10 @@ fn source_rank(quality: &ClassificationResult) -> (u8, u8) {
 #[derive(Debug, Clone, Copy)]
 pub struct ExistingFile<'a> {
     pub classification: &'a ClassificationResult,
+    /// What the tag row says the file came from: the grabbed release's
+    /// title, or the name a file Ryokan did not grab had when it was found.
+    /// Empty with no record.
+    pub release_title: &'a str,
     /// Parsed from the tag row's release title (the Nyaa title of the
     /// grab), never from the renamed library file.
     pub revision: ReleaseRevision,
@@ -181,6 +186,26 @@ pub struct ExistingFile<'a> {
     /// (`grabbed_torrents::titles_picked_by_ryokan`). False when a person
     /// did, and when nothing says.
     pub picked_by_ryokan: bool,
+}
+
+impl ExistingFile<'_> {
+    /// Whether the record names a release, rather than the file itself. A
+    /// name ending in a video extension is taken as the file's: the title of
+    /// the release it came from may have said more (`Show (BD 1080p)` over
+    /// `Show - 02.mkv`), and is lost.
+    fn names_a_release(&self) -> bool {
+        !self.release_title.trim().is_empty()
+            && without_video_extension(self.release_title).is_none()
+    }
+}
+
+/// A name less its video extension, or `None` when it has none.
+fn without_video_extension(name: &str) -> Option<&str> {
+    let (stem, ext) = name.trim().rsplit_once('.')?;
+    VIDEO_EXTENSIONS
+        .iter()
+        .any(|video| ext.eq_ignore_ascii_case(video))
+        .then_some(stem)
 }
 
 /// The release under consideration.
@@ -221,6 +246,9 @@ pub enum UpgradeRejection {
     /// a file it already has.
     SeriesUpgradesOff,
     ExistingUnclassified,
+    /// Nothing states the file's source, so it may already be as good as
+    /// the release or better.
+    ExistingSourceUnsure,
     /// The file is pinned (`manual_override`): nothing automatic
     /// replaces it.
     Pinned,
@@ -259,6 +287,9 @@ impl UpgradeRejection {
                     .to_string()
             }
             Self::ExistingUnclassified => "Existing file quality is unknown".to_string(),
+            Self::ExistingSourceUnsure => {
+                "Existing file's source is not known, so it may already be a BluRay".to_string()
+            }
             Self::Pinned => "Existing file is pinned".to_string(),
             Self::SpanNotCovered => {
                 "Existing file holds episodes this release does not cover".to_string()
@@ -326,9 +357,32 @@ impl std::fmt::Display for UpgradeRejection {
 ///    the format cutoff on the existing side, and higher by at least
 ///    the configured increment.
 ///
+/// An upgrade by quality or score then has to rest on what is known, not
+/// on a guess ([`source_too_unsure`]).
+///
 /// `from_rss` turns on the age window. `existing.age_days` of `None`
 /// never trips it.
 pub fn judge_upgrade(
+    policy: &UpgradePolicy,
+    existing: &ExistingFile<'_>,
+    candidate: &UpgradeCandidate<'_>,
+    from_rss: bool,
+) -> Result<UpgradeKind, UpgradeRejection> {
+    let kind = compare(policy, existing, candidate, from_rss)?;
+    // A revision is its own group's fix of the same release, and more
+    // resolution is an improvement whatever the source. One that could not
+    // be read ranks lowest, but is not known to be lower.
+    let resolution = existing.classification.resolution;
+    let not_lower = resolution == Resolution::Unknown
+        || resolution.rank() >= candidate.classification.resolution.rank();
+    if kind != UpgradeKind::Revision && not_lower && source_too_unsure(existing, candidate) {
+        return Err(UpgradeRejection::ExistingSourceUnsure);
+    }
+    Ok(kind)
+}
+
+/// [`judge_upgrade`]'s numbered rules.
+fn compare(
     policy: &UpgradePolicy,
     existing: &ExistingFile<'_>,
     candidate: &UpgradeCandidate<'_>,
@@ -406,6 +460,33 @@ pub fn judge_upgrade(
     }
 }
 
+/// Whether too little is known about the file's source for `candidate` to be
+/// an improvement on it, when the file's resolution is the same or could not
+/// be read. Libraries hold BluRay encodes named `Show - 02.mkv` with AAC
+/// audio, which read as WEB or as nothing, and each web release of the
+/// episode would replace one.
+///
+/// - Source unknown: no such release replaces the file.
+/// - WEB by guess alone, on a file known only by its own name: a release
+///   that states it is a BluRay does, unless the resolution is unknown too
+///   (no ffprobe, or a file it cannot read): then nothing is known of the
+///   file. A grabbed release's title was read with everything its page
+///   said, so a guess on one stands.
+fn source_too_unsure(existing: &ExistingFile<'_>, candidate: &UpgradeCandidate<'_>) -> bool {
+    let (file, release) = (existing.classification, candidate.classification);
+    match file.source {
+        Source::Unknown => true,
+        Source::Web => {
+            !existing.names_a_release()
+                && file.source_is_a_guess()
+                && (file.resolution == Resolution::Unknown
+                    || release.source != Source::BluRay
+                    || release.source_is_a_guess())
+        }
+        _ => false,
+    }
+}
+
 /// Same quality, newer revision, no group or age rule. The
 /// manual-import preview's would-replace check, where the user sees
 /// the outcome before anything moves.
@@ -424,7 +505,9 @@ pub fn is_revision_upgrade(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::source::{DecisionRule, WebKind};
+    use crate::services::source::{
+        DecisionRule, Origin, SourceEvidence, WebKind, aggregate, classify_release_sync,
+    };
 
     fn cls(source: Source, res: Resolution, is_remux: bool, is_bdmv: bool) -> ClassificationResult {
         ClassificationResult {
@@ -468,6 +551,7 @@ mod tests {
     fn existing<'a>(c: &'a ClassificationResult, version: u32, group: &'a str) -> ExistingFile<'a> {
         ExistingFile {
             classification: c,
+            release_title: "",
             revision: rev(version),
             release_group: group,
             cf_score: Some(0),
@@ -1000,6 +1084,216 @@ mod tests {
             judge_upgrade(&p, &existing(&e, 1, "A"), &candidate(&c, 1, "B"), false),
             Err(UpgradeRejection::ExistingUnclassified)
         );
+    }
+
+    /// BluRay encodes as Anime Time names them, in batches whose own titles
+    /// say `[BD]`: the first has Opus audio, the second AAC.
+    const BD_FILE_OPUS: &str = "Jujutsu Kaisen - S03E03 - About The Culling Game.mkv";
+    const BD_FILE_AAC: &str = "[Anime Time] Frieren Beyond Journey's End - 02.mkv";
+
+    /// What a scan reads off a 1080p HEVC file's name and its streams.
+    fn scanned(name: &str, streams: &[SourceEvidence]) -> ClassificationResult {
+        let mut evidence = classify_release_sync(name, None).evidence;
+        evidence.extend_from_slice(streams);
+        let mut read = aggregate(&evidence);
+        read.resolution = Resolution::R1080p;
+        read
+    }
+
+    fn aac() -> SourceEvidence {
+        SourceEvidence::new(
+            Source::Web,
+            0.85,
+            Origin::Ffprobe,
+            "AAC audio without lossless track",
+        )
+    }
+
+    fn judge_scanned(
+        policy: &UpgradePolicy,
+        file: &ClassificationResult,
+        name: &str,
+        release: &str,
+    ) -> Result<UpgradeKind, UpgradeRejection> {
+        let offered = classify_release_sync(release, None);
+        let on_disk = ExistingFile {
+            classification: file,
+            release_title: name,
+            revision: crate::services::media::parse_release_revision(name),
+            release_group: &crate::services::release_title::release_fields(name).group,
+            cf_score: Some(0),
+            age_days: None,
+            picked_by_ryokan: false,
+        };
+        let release = UpgradeCandidate {
+            classification: &offered,
+            revision: crate::services::media::parse_release_revision(release),
+            release_group: &crate::services::release_title::release_fields(release).group,
+            cf_score: 500,
+        };
+        judge_upgrade(policy, &on_disk, &release, false)
+    }
+
+    #[test]
+    fn a_file_of_unknown_source_is_not_replaced_at_its_own_resolution() {
+        // A Custom Format cutoff no file reaches, so a score counts.
+        let mut p = policy(bd1080());
+        p.format_cutoff_score = 1000;
+        p.resolution_ceiling = Resolution::R2160p;
+        let file = scanned(BD_FILE_OPUS, &[]);
+        assert_eq!(file.source, Source::Unknown);
+        for release in [
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 03 [1080p CR WEB-DL AVC AAC][MultiSub][93F5CC80]",
+            "[Anime Time] Jujutsu Kaisen Season 3 (Episodes 3,4,5 (Fixed),12) [BD] [Dual Audio][1080p][HEVC 10bit x265][OPUS]",
+            // No source in the title, a better Custom Format score.
+            "[SSA] Jujutsu Kaisen (1-24) [1080p][Batch]",
+        ] {
+            assert_eq!(
+                judge_scanned(&p, &file, BD_FILE_OPUS, release),
+                Err(UpgradeRejection::ExistingSourceUnsure),
+                "{release}"
+            );
+        }
+        // More resolution is an improvement whatever the source, less is none.
+        let release = |res: &str| format!("[GroupB] Jujutsu Kaisen - S03E03 [{res} WEB-DL]");
+        assert_eq!(
+            judge_scanned(&p, &file, BD_FILE_OPUS, &release("2160p")),
+            Ok(UpgradeKind::Quality)
+        );
+        assert_eq!(
+            judge_scanned(&p, &file, BD_FILE_OPUS, &release("720p")),
+            Err(UpgradeRejection::LowerQuality)
+        );
+    }
+
+    #[test]
+    fn a_file_that_only_looks_like_web_is_replaced_by_a_stated_bluray_alone() {
+        let mut p = policy(bd1080());
+        p.format_cutoff_score = 1000;
+        let file = scanned(BD_FILE_AAC, &[aac()]);
+        assert_eq!(
+            (file.source, file.confidence, file.needs_review),
+            (Source::Web, 1.0, false)
+        );
+        assert_eq!(
+            judge_scanned(
+                &p,
+                &file,
+                BD_FILE_AAC,
+                "[EMBER] Sousou no Frieren S01E02 [1080p] [HEVC WEBRip DDP]"
+            ),
+            Err(UpgradeRejection::ExistingSourceUnsure)
+        );
+        assert_eq!(
+            judge_scanned(
+                &p,
+                &file,
+                BD_FILE_AAC,
+                "[Anime Time] Frieren: Beyond Journey's End (Season 01) [Dual Audio] [BD] [1080p][HEVC 10bit x265][AAC]"
+            ),
+            Ok(UpgradeKind::Quality)
+        );
+    }
+
+    #[test]
+    fn a_resolution_that_could_not_be_read_is_not_a_lower_one() {
+        // No ffprobe, or a file it cannot read: the show's dates alone made
+        // this BluRay encode WEB.
+        let mut p = policy(bd1080());
+        p.resolution_ceiling = Resolution::R2160p;
+        let dates = SourceEvidence::new(
+            Source::Web,
+            0.70,
+            Origin::Temporal,
+            "finished this year + single episode",
+        );
+        let mut file = scanned(BD_FILE_OPUS, &[dates]);
+        file.resolution = Resolution::Unknown;
+        assert_eq!(file.source, Source::Web);
+        for release in [
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 03 [1080p CR WEB-DL AVC AAC][MultiSub][93F5CC80]",
+            "[GroupB] Jujutsu Kaisen - S03E03 (480p)",
+            // A BluRay, but the file may be a better one.
+            "[GroupB] Jujutsu Kaisen - S03E03 [BD 480p]",
+            "[GroupB] Jujutsu Kaisen - S03E03 [2160p WEB-DL]",
+        ] {
+            assert_eq!(
+                judge_scanned(&p, &file, BD_FILE_OPUS, release),
+                Err(UpgradeRejection::ExistingSourceUnsure),
+                "{release}"
+            );
+        }
+        // One whose name states the source is judged as before.
+        let name = "[GroupB] Jujutsu Kaisen - S03E03 [WEB-DL].mkv";
+        let mut file = scanned(name, &[]);
+        file.resolution = Resolution::Unknown;
+        assert_eq!(
+            judge_scanned(
+                &p,
+                &file,
+                name,
+                "[GroupB] Jujutsu Kaisen - S03E03 [BD 1080p]"
+            ),
+            Ok(UpgradeKind::Quality)
+        );
+    }
+
+    #[test]
+    fn a_file_known_to_be_web_still_takes_a_better_score() {
+        let mut p = policy(bd1080());
+        p.format_cutoff_score = 1000;
+        let release = "[EMBER] Sousou no Frieren S01E02 [1080p] [HEVC WEBRip DDP]";
+        // Its own name says so, or the title of the release it came from was
+        // read with its page and still only looks like WEB.
+        for name in [
+            "Sousou no Frieren - S01E02 (WEB 1080p).mkv",
+            "[SSA] Sousou no Frieren - 02 [1080p]",
+        ] {
+            let file = scanned(name, &[aac()]);
+            assert_eq!(file.source, Source::Web, "{name}");
+            assert_eq!(
+                judge_scanned(&p, &file, name, release),
+                Ok(UpgradeKind::FormatScore),
+                "{name}"
+            );
+        }
+        // A row from before evidence was stored says nothing against it.
+        let old_row = web1080();
+        assert_eq!(
+            judge_scanned(&p, &old_row, BD_FILE_AAC, release),
+            Ok(UpgradeKind::FormatScore)
+        );
+    }
+
+    #[test]
+    fn a_groups_revision_of_a_file_of_unsure_source_is_taken() {
+        let p = policy(bd1080());
+        for (name, streams, v2) in [
+            (
+                "[SSA] Jujutsu Kaisen - 05 [1080p].mkv",
+                vec![],
+                "[SSA] Jujutsu Kaisen - 05v2 [1080p]",
+            ),
+            (
+                "[SSA] Jujutsu Kaisen - 05 [1080p][AAC].mkv",
+                vec![aac()],
+                "[SSA] Jujutsu Kaisen - 05v2 [1080p][AAC]",
+            ),
+        ] {
+            let file = scanned(name, &streams);
+            assert!(file.source_is_a_guess(), "{name}");
+            assert_eq!(
+                judge_scanned(&p, &file, name, v2),
+                Ok(UpgradeKind::Revision),
+                "{name}"
+            );
+            let other = v2.replace("[SSA]", "[GroupB]");
+            assert_eq!(
+                judge_scanned(&p, &file, name, &other),
+                Err(UpgradeRejection::RevisionGroupMismatch),
+                "{name}"
+            );
+        }
     }
 
     #[test]

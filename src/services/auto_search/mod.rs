@@ -2891,6 +2891,7 @@ pub fn resolve_existing_classification(
                 source::WebKind::from_str(&tag.web_kind),
                 tag.classification_confidence,
                 tag.needs_review,
+                &tag.classification_evidence,
             );
         }
         if !tag.release_title.is_empty() {

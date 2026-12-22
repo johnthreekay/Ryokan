@@ -854,6 +854,7 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
                 WebKind::from_str(&t.web_kind),
                 t.classification_confidence,
                 t.needs_review,
+                &t.classification_evidence,
             );
             (
                 ep,

@@ -29,7 +29,7 @@ use std::collections::HashSet;
 
 pub use anchors::{ExtraNumber, SeriesAnchors};
 pub use file_mode::ReleaseRevision;
-pub use normalize::fold;
+pub use normalize::{VIDEO_EXTENSIONS, fold};
 pub use vocab::roman_value;
 
 /// Ranges wider than this name no slots (`1-1000` mega-batches); the

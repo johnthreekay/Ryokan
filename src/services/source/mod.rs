@@ -584,8 +584,10 @@ pub fn classify_release_sync(title: &str, resolution_hint: Option<&str>) -> Clas
 }
 
 /// A `ClassificationResult` from stored columns (`episode_quality_tags`),
-/// for comparing an on-disk episode against a release. No evidence or rule
-/// is stored, so those are empty.
+/// for comparing an on-disk episode against a release. `evidence` is the
+/// row's `classification_evidence` JSON; one that does not read is no
+/// evidence. The decision rule is not stored.
+#[allow(clippy::too_many_arguments)]
 pub fn classification_from_stored_full(
     source: &str,
     resolution: &str,
@@ -594,6 +596,7 @@ pub fn classification_from_stored_full(
     web_kind: WebKind,
     confidence: f32,
     needs_review: bool,
+    evidence: &str,
 ) -> ClassificationResult {
     ClassificationResult {
         source: Source::from_str(source),
@@ -603,7 +606,7 @@ pub fn classification_from_stored_full(
         is_bdmv,
         confidence,
         needs_review,
-        evidence: Vec::new(),
+        evidence: serde_json::from_str(evidence).unwrap_or_default(),
         decision_rule: DecisionRule::Empty,
     }
 }

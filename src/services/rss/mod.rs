@@ -3505,7 +3505,7 @@ fn evaluate_candidate(
 /// revision and group from its release title, its Custom Format total,
 /// and its age from the file's mtime. A file with no tag row has no known
 /// group, so a revision can never replace it (Sonarr's "existing release
-/// group is unknown"), while quality and score upgrades still can.
+/// group is unknown"), and no score, while quality upgrades still can.
 fn episode_is_upgradeable(
     ep: &i32,
     parsed_eps: &HashSet<i32>,
@@ -3567,6 +3567,7 @@ fn episode_is_upgradeable(
     });
     let existing_file = source::ExistingFile {
         classification: &existing_classification,
+        release_title: if scorable { release_title } else { "" },
         revision: media::parse_release_revision(release_title),
         release_group,
         cf_score: existing_cf_score,

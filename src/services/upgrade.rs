@@ -144,6 +144,7 @@ pub fn judge_release_for_episode(
     let existing_group = existing_group.as_str();
     let existing_file = source::ExistingFile {
         classification: existing_classification,
+        release_title: if scorable { existing_title } else { "" },
         revision: media::parse_release_revision(existing_title),
         release_group: existing_group,
         cf_score: scorable.then(|| {

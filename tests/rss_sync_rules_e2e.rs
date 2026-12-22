@@ -888,6 +888,119 @@ async fn another_groups_copy_of_the_same_stream_does_not_replace_the_episode() {
     }
 }
 
+/// Every metadata provider at a dead address, for the rest of the process:
+/// tasks a sync starts can outlive the test.
+fn no_live_providers() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        for var in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            // SAFETY: test-only, and nothing else in this binary sets them.
+            unsafe { std::env::set_var(var, "http://127.0.0.1:9") };
+        }
+    });
+}
+
+#[tokio::test]
+async fn a_bluray_file_whose_name_does_not_say_so_is_not_replaced_by_web() {
+    // Anime Time's BluRay batches name no source on their files. The library
+    // scan reads the Opus one as nothing and the AAC one as WEB, each stored
+    // under the file's own name with the evidence it had.
+    const AAC: &str = r#"[{"source":"Web","confidence":0.85,"origin":"ffprobe","detail":"AAC audio without lossless track"}]"#;
+    no_live_providers();
+    for (n, title, episode, file, source, evidence, web, bluray) in [
+        (
+            1,
+            "Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen",
+            3,
+            "Jujutsu Kaisen - S03E03 - About The Culling Game.mkv",
+            "Unknown",
+            "[]",
+            "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 03 [1080p CR WEB-DL AVC AAC][MultiSub][93F5CC80]",
+            None,
+        ),
+        (
+            2,
+            "Sousou no Frieren",
+            2,
+            "[Anime Time] Frieren Beyond Journey's End - 02.mkv",
+            "Web",
+            AAC,
+            "[EMBER] Sousou no Frieren S01E02 [1080p] [HEVC WEBRip DDP]",
+            Some("[GroupB] Sousou no Frieren - 02 (BD 1080p)"),
+        ),
+    ] {
+        let media_root = tempfile::tempdir().unwrap();
+        let rig = Rig::with_config(config::Config {
+            rss_enabled: false,
+            media_root: media_root.path().to_string_lossy().into_owned(),
+            // A Custom Format score counts, so WEB over WEB is no tie.
+            custom_format_cutoff_score: 10_000,
+            ..Default::default()
+        })
+        .await;
+        install_default_formats(&rig).await;
+        let id = rig.series(9260 + n, title, 12, "RELEASING").await;
+        sqlx::query("UPDATE series SET folder_name = 'Show' WHERE id = ?")
+            .bind(id)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+        let folder = media_root.path().join("Show/Season 01");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("Show - S01E{episode:02}.mkv")), b"x").unwrap();
+        sqlx::query(
+            "INSERT INTO episode_quality_tags \
+             (series_id, episode_number, quality_tag, release_title, source, resolution, \
+              classification_confidence, classification_evidence, state) \
+             VALUES (?, ?, 'x', ?, ?, '1080p', 1.0, ?, 'completed')",
+        )
+        .bind(id)
+        .bind(episode)
+        .bind(file)
+        .bind(source)
+        .bind(evidence)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+
+        rig.serve(&[item(web, &hash(0xc1))]).await;
+        let summary = rig.sync().await;
+        let decisions = rig.decisions().await;
+        assert_eq!(
+            rig.client.added(),
+            Vec::<String>::new(),
+            "{title}, {summary:?}\n{decisions:#?}"
+        );
+        assert!(
+            decisions
+                .iter()
+                .any(|d| d.contains("source is not known, so it may already be a BluRay")),
+            "{decisions:#?}"
+        );
+
+        // The file that only looks like WEB still gives way to a BluRay, and
+        // an episode not on disk to any of them.
+        let mut wanted = Vec::new();
+        let mut feed = Vec::new();
+        if let Some(bluray) = bluray {
+            feed.push(item(bluray, &hash(0xc2)));
+            wanted.push(hash(0xc2));
+        }
+        let missing = web.replace("- 03 ", "- 04 ").replace("S01E02", "S01E04");
+        feed.push(item(&missing, &hash(0xc3)));
+        wanted.push(hash(0xc3));
+        rig.serve(&feed).await;
+        rig.sync().await;
+        let mut added = rig.client.added();
+        added.sort();
+        assert_eq!(added, wanted, "{title}\n{:#?}", rig.decisions().await);
+    }
+}
+
 #[tokio::test]
 async fn a_groups_second_release_does_not_replace_the_one_the_scores_picked() {
     // Erai-raws posts each episode as an HEVC WEBRip and an AVC WEB-DL.

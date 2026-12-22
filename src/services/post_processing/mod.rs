@@ -1444,7 +1444,7 @@ async fn release_title_on_disk(
 /// not replace the files on disk for the slot `src` resolves to, or `None`
 /// when it may. [`source::judge_upgrade`] is asked again here because the
 /// disk can have changed since the grab (a better release landed first),
-/// and autobrr and a missing-episode search judge nothing.
+/// and a search for a missing episode judges nothing.
 ///
 /// Refused outright: Upgrades off for the series, or a pinned episode.
 /// Otherwise the incoming file's classification (probe included) is
@@ -1556,6 +1556,7 @@ async fn automatic_replacement_refusal(
                 source::WebKind::from_str(&tag.web_kind),
                 tag.classification_confidence,
                 tag.needs_review,
+                &tag.classification_evidence,
             ),
             None => {
                 let classify_title = if title.is_empty() {
@@ -1595,6 +1596,7 @@ async fn automatic_replacement_refusal(
             .unwrap_or(0);
         let on_disk = source::ExistingFile {
             classification: &classification,
+            release_title: &title,
             revision: media::parse_release_revision(if title.is_empty() {
                 file_name
             } else {

@@ -9328,3 +9328,62 @@ async fn a_seerr_request_for_one_season_of_one_piece_searches_that_season() {
     unset_nyaa_base();
     unset_provider_bases();
 }
+
+#[tokio::test]
+async fn the_sweep_leaves_a_file_whose_resolution_could_not_be_read() {
+    // With no ffprobe, or a file it cannot read, the scan has the show's
+    // dates alone: WEB by guess, no resolution. That is not a lower one.
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let title = "Jujutsu Kaisen";
+    let year = ryokan::services::datetime::today().year();
+    for release in [
+        "[Erai-raws] Jujutsu Kaisen - 03 [1080p CR WEB-DL AVC AAC][MultiSub][93F5CC80]",
+        "[GroupB] Jujutsu Kaisen - 03 (480p)",
+    ] {
+        let (state, series_id, client, root) =
+            series_on_disk(9997, title, &[], default_config()).await;
+        std::fs::write(
+            root.path()
+                .join(title)
+                .join("Jujutsu Kaisen - S01E03 - About The Culling Game.mkv"),
+            b"x",
+        )
+        .unwrap();
+        sqlx::query("UPDATE series SET season_year = ?1, end_year = ?1 WHERE id = ?2")
+            .bind(year)
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let detail = AnimeDetail {
+            season_year: Some(year),
+            end_year: Some(year),
+            ..detail_for(9997, title)
+        };
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, 9997, None, &detail)
+            .await
+            .unwrap();
+        ryokan::services::post_processing::scan_library_for_unclassified(&state).await;
+        let row: (String, String) = sqlx::query_as(
+            "SELECT source, resolution FROM episode_quality_tags WHERE series_id = ?",
+        )
+        .bind(series_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row, ("Web".to_string(), "Unknown".to_string()));
+
+        let _nyaa = nyaa_listing_with_blank_pages(&state.db, &[(release, 0x9301)]).await;
+        ryokan::services::upgrade::run_once(&state)
+            .await
+            .expect("the sweep runs");
+        assert_eq!(
+            client.add_calls(),
+            Vec::<(String, String)>::new(),
+            "{release}\n{}",
+            dump_logs(&state.db).await
+        );
+    }
+    unset_nyaa_base();
+}
