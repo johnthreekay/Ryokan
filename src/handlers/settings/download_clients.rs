@@ -491,6 +491,13 @@ pub async fn settings_download_clients_upsert(
         );
     }
 
+    if let Err(e) = check_label(&form.kind, form.label.trim()) {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            &format!("/settings?tab=downloads&err={}", urlencoding::encode(e)),
+        );
+    }
+
     // The password is write-only (`handlers::secret_field`). A failed
     // lookup is an error, not "no saved row", or a blank field would wipe
     // the stored password.
@@ -778,6 +785,22 @@ pub async fn settings_download_clients_set_default(
     }
 }
 
+/// qBittorrent answers an add with a category name it does not allow as a
+/// success and adds the torrent with no category, where Ryokan never finds
+/// it again. The rule is qBittorrent's own (`isValidCategoryName`).
+fn check_label(kind: &str, label: &str) -> Result<(), &'static str> {
+    let refused = label.starts_with('/')
+        || label.ends_with('/')
+        || label.contains("//")
+        || label.contains('\\');
+    if kind == KIND_QBITTORRENT && refused {
+        return Err(
+            "qBittorrent doesn't allow this category: it can't start or end with \"/\", or contain \"//\" or \"\\\"",
+        );
+    }
+    Ok(())
+}
+
 /// The add/edit form's Test connection button; touches no row. Every
 /// field defaults because `hx-include="closest form"` posts the whole
 /// form, and unknown fields are ignored.
@@ -823,6 +846,9 @@ pub async fn settings_download_clients_test(
     let url = form.url.trim();
     if url.is_empty() {
         return test_result_response(false, "URL required");
+    }
+    if let Err(e) = check_label(&form.kind, form.label.trim()) {
+        return test_result_response(false, e);
     }
     let stored = match form.id {
         Some(id) => match get_by_id(&state.db, id).await {
@@ -1588,6 +1614,68 @@ mod tests {
             settings_download_clients_upsert(State(state), axum_htmx::HxRequest(false), Form(form))
                 .await;
         assert!(extract_location(resp).contains("err=Invalid+URL+syntax"));
+    }
+
+    /// Save and Test both refuse a category qBittorrent would drop.
+    #[tokio::test]
+    async fn a_category_qbittorrent_drops_is_refused() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        for label in ["Anime/", "/anime", "a//b", "anime\\ryokan", "/"] {
+            let mut form = upsert_form(None, "qbit");
+            form.label = label.into();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let location = extract_location(resp);
+            assert!(
+                location.contains("allow%20this%20category"),
+                "{label}: {location}"
+            );
+
+            let resp = settings_download_clients_test(
+                State(state.clone()),
+                Form(DownloadClientTestForm {
+                    id: None,
+                    kind: "qbittorrent".into(),
+                    url: "http://127.0.0.1:9".into(),
+                    username: String::new(),
+                    password: String::new(),
+                    label: label.into(),
+                }),
+            )
+            .await;
+            let trigger = resp.headers()["HX-Trigger"].to_str().unwrap();
+            assert!(
+                trigger.contains("allow this category"),
+                "{label}: {trigger}"
+            );
+        }
+        assert!(list_all(&db).await.unwrap().is_empty());
+
+        // Names qBittorrent keeps, and another client's own rules.
+        for (kind, label) in [
+            ("qbittorrent", ""),
+            ("qbittorrent", "tv/anime"),
+            ("qbittorrent", "Anime & Co+1#x"),
+            ("qbittorrent", "アニメ"),
+            ("transmission", "Anime/"),
+        ] {
+            let mut form = upsert_form(None, "client");
+            form.kind = kind.into();
+            form.label = label.into();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let location = extract_location(resp);
+            assert!(location.contains("msg="), "{kind} {label}: {location}");
+        }
     }
 
     #[tokio::test]
