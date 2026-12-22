@@ -2,10 +2,10 @@
 //! grab's episode only when that is one file's worth (a single episode,
 //! a short run) and the video is no extra: a pack narrowed to its
 //! creditless opening, or to a bundled film, is not the pack's first
-//! episode.
+//! episode. Nor is a file numbered between two episodes the grab's.
 
 use super::POST_PROC_TEST_SERIALIZER;
-use super::import_guards::{OLD_BODY, landed, library_bodies, write_library_episode};
+use super::import_guards::{OLD_BODY, grab_state, landed, library_bodies, write_library_episode};
 use super::run_once::{ImportFixture, seed_import_fixture};
 use crate::services::post_processing;
 
@@ -69,6 +69,57 @@ async fn an_episode_grab_holding_only_its_opening_never_replaces_the_episode() {
 
     assert!(old.exists(), "episode 5's file is still in the library");
     assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+}
+
+async fn set_entry(fx: &ImportFixture, format: &str, episodes: Option<i32>) {
+    sqlx::query("UPDATE series SET format = ?, episodes = ? WHERE id = ?")
+        .bind(format)
+        .bind(episodes)
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+}
+
+/// A recap grabbed for the finale by a title that lost the dot of `13.5`
+/// (https://nyaa.si/view/2170618): its file has the dot.
+#[tokio::test]
+async fn a_recap_numbered_after_the_finale_never_replaces_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "Show Title S01E13 5 Recap 1080p CR WEB-DL AAC2.0 H.264-GROUP";
+    let files = ["Show.Title.S01E13.5.Recap.1080p.CR.WEB-DL.AAC2.0.H.264-GROUP.mkv"];
+    // An airing series' count is not known yet.
+    for (hash, episodes) in [("lonerecap", Some(13)), ("lonerecapairing", None)] {
+        let fx = seed_import_fixture(hash, title, &[13], false, &files).await;
+        set_entry(&fx, "TV", episodes).await;
+        let old = write_library_episode(&fx, 13);
+        write_nested_sources(&fx, &files);
+
+        for _ in 0..2 {
+            post_processing::run_once(&fx.state).await;
+        }
+
+        assert!(old.exists(), "the finale is still in the library");
+        assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "pending");
+    }
+}
+
+/// A one-episode special's own release is often numbered by its place in
+/// the parent series (`Sword Art Online II: Debriefing - 14.5 - Special`,
+/// https://nyaa.si/view/613468).
+#[tokio::test]
+async fn a_one_episode_entry_takes_its_file_numbered_as_a_half_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[Group] Show Title - 14.5 - Special [720p][AAC].mkv";
+    let fx = seed_import_fixture("lonespecial", title, &[1], false, &[title]).await;
+    set_entry(&fx, "SPECIAL", Some(1)).await;
+    write_nested_sources(&fx, &[title]);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(landed(&fx), vec!["Show Title - S01E01.mkv".to_string()]);
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
 }
 
 /// The rule's own case stays: one episode's release whose file names no

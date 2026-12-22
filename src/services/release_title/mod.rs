@@ -149,7 +149,8 @@ pub struct ParsedTitle {
     pub includes_specials: bool,
     /// Creditless OP/ED, PV, CM, preview, trailer, menu.
     pub extra: bool,
-    /// A half episode or recap (`- 07.5`, `07_5`, `S01E07.5`).
+    /// A half episode or recap (`- 07.5`, `07_5`, `S01E07.5`,
+    /// `S01E07 5 Recap`).
     pub half_episode: bool,
     pub revision: ReleaseRevision,
     /// `Batch`, `Complete`, `全集`, a movie collection.

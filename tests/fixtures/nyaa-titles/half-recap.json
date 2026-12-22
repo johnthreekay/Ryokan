@@ -330,6 +330,22 @@
       },
       "verified": "hand",
       "note": "a recap between two seasons numbered 24.9: any fraction in an episode's slot is no episode, not only .5; a glued version splits the fraction off"
+    },
+    {
+      "title": "Chitose Is in the Ramune Bottle S01E13 5 Recap 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+      "url": "https://nyaa.si/view/2170618",
+      "category": "1_2",
+      "expect": {
+        "group": "VARYG",
+        "seasons": [
+          1
+        ],
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "the 13.5 recap with its dot written as a space (the file inside is S01E13.5.Recap), not the finale, episode 13"
     }
   ]
 }

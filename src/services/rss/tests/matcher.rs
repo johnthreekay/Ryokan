@@ -1919,3 +1919,23 @@ fn a_sequel_named_by_the_word_takes_its_own_releases() {
     let only_first = fixture_metas(&graph, &[(1, 166617)]);
     assert_eq!(sweep_takes(noted, &only_first), None);
 }
+
+// ── A recap numbered after the finale ──────────────────────────────────────
+
+/// `13.5` with its dot written as a space is no release of the finale
+/// (https://nyaa.si/view/2170618).
+#[test]
+fn a_recap_whose_title_lost_its_dot_is_not_the_finale() {
+    let mut row = series(1, "Chitose-kun wa Ramune Bin no Naka", 13, 0);
+    row.title_english = "Chitose Is in the Ramune Bottle".to_string();
+    let metas = [SeriesMeta::from_series(&row)];
+    for title in [
+        "Chitose Is in the Ramune Bottle S01E13 5 Recap 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+        "Chitose.Is.in.the.Ramune.Bottle.S01E13.5.Recap.1080p.CR.WEB-DL.AAC2.0.H.264-VARYG.mkv",
+        "[ASW] Chitose-kun wa Ramune Bin no Naka - 13.5 [1080p HEVC x265 10Bit][AAC]",
+    ] {
+        assert_eq!(episodes_taken(title, &metas), Vec::<i32>::new(), "{title}");
+    }
+    let finale = "[SubsPlease] Chitose-kun wa Ramune Bin no Naka - 13 (1080p) [8BA43FA4].mkv";
+    assert_eq!(episodes_taken(finale, &metas), vec![13]);
+}

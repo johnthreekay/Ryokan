@@ -57,7 +57,7 @@ pub(super) enum Class {
         last: u32,
         version: Option<u32>,
     },
-    /// `S01E07.5`: a half episode in a tag.
+    /// `S01E07.5`, `S01E07 5 Recap`: a half episode in a tag.
     HalfTag(u32),
     /// `E05`, `EP05`, `EP1157`, `E01-E02`, `E001-E130`.
     EpPrefix(u32, u32),

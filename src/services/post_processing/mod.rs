@@ -2859,11 +2859,15 @@ async fn import_torrent(
                 name_span
             };
             // An extra the client kept alone (the episode unticked) is
-            // still no episode.
+            // still no episode. Nor is a half episode (`S01E13.5`), except
+            // for a one-episode entry: its own file can be numbered by its
+            // place in the parent series (`- 14.5 - Special`).
             let fallback = if video_files.len() == 1
                 && routes_by_file.is_empty()
                 && !name_is_an_extra(&file.name, &series_anchors)
                 && !media::path_names_extras(&file.name)
+                && (ctx.series.episodes == Some(1)
+                    || !crate::services::release_title::parse(filename_only).half_episode)
             {
                 span_from_grab_episodes(&grab.episode_numbers)
             } else {

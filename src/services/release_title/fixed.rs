@@ -467,3 +467,37 @@ fn an_audio_layout_count_is_no_tag() {
         );
     }
 }
+
+/// `S01E13 5 Recap` is `S01E13.5` with its dot written as a space
+/// (https://nyaa.si/view/2170618). A number that opens the episode's own
+/// title, or a recap of a whole episode, leaves the tag's episode alone.
+#[test]
+fn a_tag_a_lone_digit_and_recap_is_a_half_episode() {
+    for title in [
+        "Chitose Is in the Ramune Bottle S01E13 5 Recap 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+        "[VARYG] Chitose Is in the Ramune Bottle S01E13 5 Recap 1080p CR WEB-DL AAC2.0 H.264 (Chitose-kun wa Ramune Bin no Naka Part 2, Multi-Subs)",
+    ] {
+        let parsed = parse(title);
+        assert!(parsed.half_episode, "{title}");
+        assert!(episodes(title).is_empty(), "{title}");
+        assert_eq!(parsed.season_hint(), Some(1), "{title}");
+        assert_eq!(
+            parsed.series_title.as_deref(),
+            Some("Chitose Is in the Ramune Bottle"),
+            "{title}"
+        );
+    }
+    for (title, ep) in [
+        ("Series Title S01E06 3 Beers For Batali DVDRip XviD", 6),
+        ("Series Title S01E13 Recap 1080p WEB-DL", 13),
+        ("Series Title S01E13 5 1080p WEB-DL", 13),
+        ("Series Title S01E13 - 5 Recap 1080p WEB-DL", 13),
+        (
+            "Agents of the Four Seasons Dance of Spring S01E13 Recapture 1080p CR WEB-DL DUAL AAC2.0 H 264-VARYG",
+            13,
+        ),
+    ] {
+        assert!(!parse(title).half_episode, "{title}");
+        assert_eq!(episodes(title), vec![ep], "{title}");
+    }
+}

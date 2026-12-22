@@ -689,6 +689,7 @@ mod tests {
             "[Murraya-Subs] Tensei Shitara Slime Datta Ken - 24.9v2 [1080p].mkv",
             "[Group] Show - 13.25 (1080p).mkv",
             "[DeadFish] Shingeki no Kyojin - 13.5v2 [720p][AAC].mp4",
+            "Chitose.Is.in.the.Ramune.Bottle.S01E13.5.Recap.1080p.CR.WEB-DL.AAC2.0.H.264-VARYG.mkv",
         ] {
             assert_eq!(span(name), None, "{name}");
         }

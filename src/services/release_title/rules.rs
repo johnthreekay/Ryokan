@@ -329,6 +329,23 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         {
             class[i] = Class::HalfTag(season);
         }
+        // `S01E13 5 Recap`: `S01E13.5` with its dot written as a space. Only
+        // before `Recap`: an episode's own title can open with a number
+        // (`S01E06 3 Beers For Batali`).
+        if let Class::Tag {
+            season,
+            first,
+            last,
+            ..
+        } = class[i]
+            && first == last
+            && let [digit, recap, ..] = &lexed.toks[i + 1..]
+            && matches!(digit.sep, Sep::Space | Sep::Underscore)
+            && matches!(digit.num(), Some((1..=9, 1, None)))
+            && recap.lower == "recap"
+        {
+            class[i] = Class::HalfTag(season);
+        }
         // `5.1x2`, `7.1x2`: two tracks of that audio layout. The lexer
         // splits the decimal before the `x`, which leaves a `1x2` tag.
         if matches!(class[i], Class::Tag { .. })
