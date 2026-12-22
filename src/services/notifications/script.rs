@@ -85,9 +85,9 @@ const KILL_GRACE: Duration = Duration::from_secs(1);
 /// One environment value's size. Linux refuses to start a program with
 /// a single value over 128 KiB, and a misgrab's file list can be long.
 const ENV_VALUE_MAX_BYTES: usize = 32 * 1024;
-/// After the script exits: how long its output pipes are read for. A
-/// script that leaves a background job holding stdout would otherwise
-/// keep the run open until that job ends.
+/// After the script exits: how long the run waits for the end of its
+/// output. A script that leaves a background job holding stdout would
+/// otherwise keep the run open until that job ends.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Sonarr's `SystemFolders` for Linux and macOS: no script path equal
@@ -634,13 +634,12 @@ impl Tail {
     }
 
     /// What was kept, once the stream closes or [`DRAIN_GRACE`] passes.
+    ///
+    /// Past the grace the reader goes on by itself until the stream
+    /// closes: a job the script left behind still writes to it, and with
+    /// nobody reading, its next line would end it (SIGPIPE).
     async fn finish(mut self) -> String {
-        if tokio::time::timeout(DRAIN_GRACE, &mut self.reader)
-            .await
-            .is_err()
-        {
-            self.reader.abort();
-        }
+        let _ = tokio::time::timeout(DRAIN_GRACE, &mut self.reader).await;
         let kept = self.kept.lock().unwrap();
         let text = String::from_utf8_lossy(&kept.0);
         let text = text.trim();
@@ -1278,6 +1277,30 @@ echo "to stderr" >&2"#,
         );
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "the background child went with it");
+    }
+
+    #[tokio::test]
+    async fn a_background_job_goes_on_writing_after_the_script_has_exited() {
+        // The hand-off of a long encode or upload: it prints its progress
+        // long after the run is over.
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let script = write_script(
+            dir.path(),
+            "handoff.sh",
+            &format!(
+                "(sleep 3; echo '50%'; echo '100%' >&2; echo done > '{}') &\necho queued",
+                finished.display()
+            ),
+            0o755,
+        );
+        let output = run(&script, &test_env(), Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert!(output.succeeded(), "{output:?}");
+        assert_eq!(output.stdout, "queued");
+        assert!(!finished.exists(), "the run does not wait for the job");
+        assert_eq!(wait_for_line(&finished).await, "done\n");
     }
 
     #[tokio::test]
