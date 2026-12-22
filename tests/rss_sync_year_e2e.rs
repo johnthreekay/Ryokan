@@ -32,6 +32,10 @@ const DIAMOND_PEARL_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Full Dia
 const ADVANCED_PACK: &str = "[SOSSubs] Pocket Monsters (Pokemon) - Full Advanced Generation Series (Eps 1-192 + Movies 6-9 + Specials and Bonus Content) SOFTSUB";
 const OWN_PACK: &str =
     "[SOSSubs] Pocket Monsters (Pokemon) - Indigo League (Eps 01-82 + Movie 01, 20 & 21) HARDSUB";
+/// The 2019 series, whose first 136 numbers the 2023 one has as well.
+const PACK_2019: &str = "[Pokefans] Pocket Monsters (2019) 01-40";
+const MINI_BATCH_2019: &str = "[Some-Stuffs] Pocket Monsters (2019) (1080p) 071-136 [Mini-Batch] (PM19 | PM2019 | Pokemon 2019 | Pokémon Journeys The Series)";
+const EARLY_2023: &str = "[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)";
 /// The 2026 Keroro remake's episode 11 as groups title it, with its year
 /// and without.
 const REMAKE_DATED: &str = "[SubsPlease] Keroro Gunsou (2026) - 11 (1080p) [C54BEC78].mkv";
@@ -340,6 +344,65 @@ async fn relate_later(
         (later, (title, ""), "TV", None, year),
     )
     .await;
+}
+
+/// The 2023 and the 2019 series, each titled with its year. AniList links
+/// neither to the other.
+async fn seed_2023(db: &sqlx::SqlitePool) -> i64 {
+    let titles = ("Pocket Monsters (2023)", "Pokémon Horizons: The Series");
+    seed_cached(db, 158871, titles, None, (2023, None)).await
+}
+async fn seed_2019(db: &sqlx::SqlitePool) -> i64 {
+    let titles = ("Pocket Monsters (2019)", "Pokémon Journeys: The Series");
+    seed_cached(db, 112153, titles, 136, (2019, 2022)).await
+}
+
+#[tokio::test]
+async fn a_series_titled_with_a_year_takes_nothing_of_the_one_titled_with_another() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let titles = [PACK_2019, MINI_BATCH_2019, EARLY_2023, WEEKLY];
+    for of_2023 in [true, false] {
+        let db = in_memory_pool().await;
+        let (tracked, own) = if of_2023 {
+            (seed_2023(&db).await, [hash(3), hash(4)])
+        } else {
+            (seed_2019(&db).await, [hash(1), hash(2)])
+        };
+        let (summary, mut hashes, decisions) = sync(&db, &titles).await;
+        hashes.sort_unstable();
+        assert_eq!(hashes, own, "{summary:?}\n{decisions:#?}");
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        assert!(pending.iter().all(|grab| grab.series_id == tracked));
+    }
+}
+
+#[tokio::test]
+async fn shows_titled_with_their_years_each_take_their_own_releases() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let titles = [PACK_2019, MINI_BATCH_2019, BATCH, WEEKLY];
+    for newest_first in [true, false] {
+        let db = in_memory_pool().await;
+        let (of_2019, of_2023) = if newest_first {
+            let of_2023 = seed_2023(&db).await;
+            (seed_2019(&db).await, of_2023)
+        } else {
+            (seed_2019(&db).await, seed_2023(&db).await)
+        };
+        let (summary, _, decisions) = sync(&db, &titles).await;
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        let mut taken: Vec<(String, i64)> = pending
+            .iter()
+            .map(|grab| (grab.hash.clone(), grab.series_id))
+            .collect();
+        taken.sort_unstable();
+        let expected = [
+            (hash(1), of_2019),
+            (hash(2), of_2019),
+            (hash(3), of_2023),
+            (hash(4), of_2023),
+        ];
+        assert_eq!(taken, expected, "{summary:?}\n{decisions:#?}");
+    }
 }
 
 /// A cached relation: `to` (its id, romaji and English titles, format,

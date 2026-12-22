@@ -39,6 +39,8 @@ pub(super) struct Claims {
     pub name_year: Option<i32>,
     /// That year follows a film (`ParsedTitle::name_year_after_film`).
     pub name_year_after_film: bool,
+    /// The year a span there ends in (`ParsedTitle::name_year_end`).
+    pub name_year_end: Option<i32>,
 }
 
 impl Claims {
@@ -84,6 +86,7 @@ impl Claims {
             year: parsed.year,
             name_year: parsed.name_year,
             name_year_after_film: parsed.name_year_after_film,
+            name_year_end: parsed.name_year_end,
         }
     }
 
@@ -309,17 +312,50 @@ pub(super) fn year_fit(entry: &EntryCard, year: i32) -> Fit {
     }
 }
 
-/// The year beside the title's name when the entry had ended by then, with
-/// a year to spare for a disc or a season running over New Year. `None`
-/// for an entry with no end year (an airing show's releases carry later
-/// years) and for a year one of the user's alternate titles has. An
-/// earlier year says nothing either way: groups write the first season's
-/// on a later one (`Show S02 (2013)`).
-pub(super) fn year_after_the_run(entry: &EntryCard, claims: &Claims) -> Option<i32> {
+/// The year beside a title's name that says it is another show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OtherYear {
+    pub year: i32,
+    /// The year the target's own title has, when that tells the two apart;
+    /// `None` when the target had ended by `year`.
+    pub titled: Option<i32>,
+}
+
+/// The year beside the title's name when it is none of the target's: the
+/// target had ended by then, with a year to spare for a disc or a season
+/// running over New Year, or its own title has a year, which AniList writes
+/// to tell shows of one name apart (`Pocket Monsters (2019) - 40` for
+/// `Pocket Monsters (2023)`). A year off counts as the same: a premiere in
+/// December. So does a span that holds it (`(1998-2013)`).
+///
+/// `None` for a target with no end year and none in its title (an airing
+/// show's releases carry later years) and for a year one of the user's
+/// alternate titles has. An earlier year says nothing of a target titled
+/// without one, nor does an earlier season's of any: groups write the first
+/// season's on a later one (`Show S02 (2013)`).
+pub(super) fn another_shows_year(franchise: &Franchise, claims: &Claims) -> Option<OtherYear> {
     let year = claims.name_year?;
-    let end = entry.end_year?;
+    let entry = franchise.target();
     let by_alternate = titled_in(entry, &[Field::Alternates], year);
-    (year > end + 1 && !by_alternate && year_fit(entry, year) == Fit::No).then_some(year)
+    if by_alternate || year_fit(entry, year) != Fit::No {
+        return None;
+    }
+    if entry.end_year.is_some_and(|end| year > end + 1) {
+        return Some(OtherYear { year, titled: None });
+    }
+    let earlier_season = franchise.entries().iter().any(|e| {
+        e.on_chain && e.season_year == Some(year) && entry.season_year.is_some_and(|own| year < own)
+    });
+    let last = claims.name_year_end.unwrap_or(year);
+    let titled = [Field::Romaji, Field::English]
+        .iter()
+        .flat_map(|f| entry.names.get(*f))
+        .find_map(|form| form.year)
+        .filter(|own| !(year - 1..=last + 1).contains(own) && !earlier_season)?;
+    Some(OtherYear {
+        year,
+        titled: Some(titled),
+    })
 }
 
 /// Whether the year beside a pack's name is that of the film it lists

@@ -146,6 +146,9 @@ pub struct ParsedTitle {
     /// seasons or episodes (`Show S01-S04 + Film 2025`): the film's, or
     /// the whole pack's (`Show Season Collection + Movie 2013`).
     pub name_year_after_film: bool,
+    /// The year the span ends in when `name_year` starts one (`Show
+    /// (1998-2013)`): a pack of everything of the name in between.
+    pub name_year_end: Option<i32>,
     /// Vertical resolution (1080 for `1080p` or `1920x1080`).
     pub resolution: Option<u32>,
     pub seasons: Seasons,
@@ -1748,6 +1751,38 @@ mod tests {
                 (Some(year), after_film),
                 "{title}"
             );
+        }
+    }
+
+    #[test]
+    fn a_span_of_years_beside_the_name_keeps_its_end() {
+        let years = |t: &str| {
+            let parsed = super::parse(t);
+            (parsed.name_year, parsed.name_year_end)
+        };
+        for (title, expected) in [
+            (
+                "[K E D O] Hunter X Hunter – ALL (1998-2013) – Series + Movies + OVAs – 360p-1080p – Dual Audio, Eng Sub",
+                (Some(1998), Some(2013)),
+            ),
+            (
+                "Orb : On the Movements of the Earth S01 [2024-2025] 1080p BDRip x265 FLAC 2.0 Kira [SEV]",
+                (Some(2024), Some(2025)),
+            ),
+            (
+                "[Group] Show Name (2017 - 2023) [1080p]",
+                (Some(2017), Some(2023)),
+            ),
+            (
+                "[Pokefans] Pocket Monsters (2019) 01-40",
+                (Some(2019), None),
+            ),
+            (
+                "[Group] Show Name (2019) - 2023 [1080p]",
+                (Some(2019), None),
+            ),
+        ] {
+            assert_eq!(years(title), expected, "{title}");
         }
     }
 

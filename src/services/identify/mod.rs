@@ -34,9 +34,10 @@
 //! the target was still running in is one when a later series of that name
 //! began in it: `Doraemon (2005) - 946` is not the 1979 series', which
 //! ended that year. The other way round, a target titled with a year
-//! (`Pocket Monsters (2023)`) is not the show of the bare name: a title
-//! that leaves the year out and carries that name on with words the target
-//! has no name for (`Pocket Monsters (Pokemon) - Full Diamond & Pearl`) is
+//! (`Pocket Monsters (2023)`) is neither the show titled with another
+//! (`Pocket Monsters (2019)`) nor the one of the bare name: a title that
+//! leaves the year out and carries that name on with words the target has
+//! no name for (`Pocket Monsters (Pokemon) - Full Diamond & Pearl`) is
 //! vetoed too.
 //!
 //! With no veto, a rival that names the title at least as well (or fits
@@ -88,7 +89,7 @@ use graph::{Field, NameFields};
 use names::NameForm;
 pub(crate) use names::clean_title;
 use pack_title::Pack;
-use structure::{Claims, Fit, Fits};
+use structure::{Claims, Fit, Fits, OtherYear};
 
 /// Which tier a rival's veto rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -394,24 +395,25 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         })
         .filter(|r| !r.said.is_empty())
         .collect();
-    // The year beside the title's name when it is a later show's of that
-    // name, or the target had ended by it.
+    // The year beside the title's name when it is another show's: a later
+    // one's of that name, one the target had ended by, or not the year the
+    // target's own title has.
     let later_shows = settle_year(&mut t, &mut rivals, view);
-    let past_the_run = structure::year_after_the_run(target, &view.claims);
-    let later = later_shows.or(past_the_run);
+    let another = structure::another_shows_year(franchise, &view.claims);
+    let other_year = later_shows.or(another.map(|other| other.year));
     // Groups date a pack by its first season (`(2013-2021) (Season 1+2+3)`),
-    // so with such a year every season in it came after the target's:
-    // `Fruits Basket (2019) S1 & S2 & S3` is the remake's, no pack across
-    // the 2001 series' own, and `Fairy Tail Season 5-7 | FAIRY TAIL (2014)`
-    // holds nothing of the 2009 series. A film listed last may have brought
-    // its own year.
-    let dated_later = later.is_some() && !structure::is_the_films_year(franchise, &view.claims);
+    // so with such a year no season in it is the target's: `Fruits Basket
+    // (2019) S1 & S2 & S3` is the remake's, no pack across the 2001 series'
+    // own, and `Fairy Tail Season 5-7 | FAIRY TAIL (2014)` holds nothing of
+    // the 2009 series. A film listed last may have brought its own year.
+    let dated_elsewhere =
+        other_year.is_some() && !structure::is_the_films_year(franchise, &view.claims);
     // Another show the title carries the target's name on to.
     let namesake = view.carried_past_the_year(franchise, &names, &t);
     // `The Final Season` is one season: a pack of it is no pack across the
     // others, however many episodes it counts.
     let another_season = t.fits.final_season == Some(Fit::No) && !view.claims.multi_season;
-    if !dated_later && !another_season && namesake.is_none() {
+    if !dated_elsewhere && !another_season && namesake.is_none() {
         match pack_title::of(franchise, view, &t, &all) {
             Some(Pack::Spans) => return Verdict::Spans,
             Some(Pack::Others(r)) => {
@@ -591,11 +593,10 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .iter()
         .filter(|r| ties_with(&t, r) && !noted.contains(&r.entry.id))
         .collect();
-    // The title's name carries a later show's year, or one the target had
-    // ended by: another show of that name, in reach or not (`Pocket
-    // Monsters (2023)` hangs off the 1997 series by no edge the franchise
-    // walk takes).
-    if let Some(year) = later {
+    // The title's name carries another show's year, one in reach or not
+    // (`Pocket Monsters (2023)` hangs off the 1997 series by no edge the
+    // franchise walk takes).
+    if let Some(year) = other_year {
         // An entry of that year only when the title says its whole name:
         // `Pocket Monsters: Mezase Pokémon Master` is of 2023 too. One
         // whose numbers don't fit is no tie: `Fruits Basket (2019) S3` is
@@ -604,10 +605,12 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             .iter()
             .filter(|r| r.fits.year == Some(Fit::Yes) && r.unsaid_marked == Some(0))
             .min_by_key(|r| closeness(r));
-        let reason = if past_the_run.is_some() {
-            format!("the title says {year}, after {} ended", target.title)
-        } else {
-            format!("the title says {year}, the year of a later show of that name")
+        let reason = match another {
+            Some(OtherYear {
+                titled: Some(own), ..
+            }) => format!("the title says {year}, and {} is of {own}", target.title),
+            Some(_) => format!("the title says {year}, after {} ended", target.title),
+            None => format!("the title says {year}, the year of a later show of that name"),
         };
         return match of_that_year {
             Some(r) => rival(r.entry, Tier::Structure, reason),

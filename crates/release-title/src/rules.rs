@@ -567,9 +567,10 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         is_year(v, d).then_some(v as i32)
     });
     out.year_range = year_range(&ctx);
-    if let Some((year, after_film)) = name_year(&ctx) {
-        out.name_year = Some(year);
-        out.name_year_after_film = after_film;
+    if let Some(year) = name_year(&ctx) {
+        out.name_year = Some(year.first);
+        out.name_year_end = year.last;
+        out.name_year_after_film = year.after_film;
     }
     out.hash = ctx
         .groups
@@ -686,13 +687,23 @@ fn year_range(ctx: &Ctx) -> bool {
     })
 }
 
-/// `ParsedTitle::name_year`: the first year that stands alone, in the open
+/// The year beside a title's name, as `ParsedTitle` has it.
+struct NameYear {
+    /// `name_year`.
+    first: i32,
+    /// `name_year_end`.
+    last: Option<i32>,
+    /// `name_year_after_film`.
+    after_film: bool,
+}
+
+/// `ParsedTitle::name_year`, and the year a span beside the name ends in
+/// (`name_year_end`): the first year that stands alone, in the open
 /// or in its own bracket (a span counts, `[2017 - 2023]`), right after a
 /// word or number of the name, with no metadata before it. An alternate
 /// name starts afresh (`Show - 01 [1080p] | Other Name (2026)`), and so
 /// does one inside a bracket (`Show - 01 1080p (Other Name (2026))`).
-/// With `ParsedTitle::name_year_after_film`.
-fn name_year(ctx: &Ctx) -> Option<(i32, bool)> {
+fn name_year(ctx: &Ctx) -> Option<NameYear> {
     let year = |k: usize| {
         ctx.num(k)
             .filter(|&(value, digits, _)| is_year(value, digits))
@@ -771,7 +782,18 @@ fn name_year(ctx: &Ctx) -> Option<(i32, bool)> {
         // A span starts with the first season's year (`S1-S4 + Movie 3
         // (2015-2024)`).
         let after_film = !span && listed.next() == Some(true) && listed.any(|film| !film);
-        named.then_some((found, after_film))
+        named.then_some(())?;
+        let until = ctx
+            .next(i)
+            .filter(|&k| matches!(ctx.toks[k].kind, Kind::RangeOp | Kind::SegDash))
+            .and_then(|k| ctx.next(k))
+            .and_then(year)
+            .filter(|last| *last > found);
+        Some(NameYear {
+            first: found,
+            last: until,
+            after_film,
+        })
     })
 }
 

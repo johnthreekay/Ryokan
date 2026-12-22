@@ -680,6 +680,50 @@ fn a_later_show_of_the_name_is_told_by_its_year_alone() {
     }
 }
 
+/// AniList titles the 2019 and the 2023 series with their years, and
+/// neither is in reach of the other's franchise walk. (Titles from Nyaa,
+/// December 2026.)
+#[test]
+fn a_series_titled_with_a_year_is_told_from_the_one_of_another_year() {
+    let graph = vendored().graph;
+    let index = graph.index();
+    let of_2019 = index.franchise(112153).expect("the 2019 series");
+    let of_2023 = index.franchise(158871).expect("the 2023 series");
+    assert!(of_2019.entry(158871).is_none() && of_2023.entry(112153).is_none());
+    for (title, own, other) in [
+        (
+            "[Pokefans] Pocket Monsters (2019) 01-40",
+            &of_2019,
+            &of_2023,
+        ),
+        (
+            "[Pokefans] Pocket Monsters (2019) 41-80",
+            &of_2019,
+            &of_2023,
+        ),
+        (
+            "[Some-Stuffs] Pocket Monsters (2019) (1080p) 001-070 [Mini-Batch] (PM19 | PM2019 | Pokemon 2019 | Pokémon Journeys The Series)",
+            &of_2019,
+            &of_2023,
+        ),
+        (
+            "[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)",
+            &of_2023,
+            &of_2019,
+        ),
+        (
+            "[Some-Stuffs] Pocket Monsters (2023) 137-150 (1080p) [Mini-Batch]",
+            &of_2023,
+            &of_2019,
+        ),
+    ] {
+        let parsed = release_title::parse(title);
+        assert!(identify::is_target_by_year(own, &parsed), "{title}");
+        let verdict = identify::identify_parsed(other, &parsed);
+        assert!(verdict.is_veto(), "{title}: {verdict:?}");
+    }
+}
+
 /// SOSSubs titles its packs of three series alike: the name they share, an
 /// alternate name in brackets, then the words that say which series it is.
 /// (Titles from Nyaa, December 2026.)

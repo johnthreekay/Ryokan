@@ -2024,6 +2024,95 @@ fn horizons() -> FranchiseGraph {
     g
 }
 
+/// AniList's 2019 series, on the chain of the 1997 one through its sequel.
+fn journeys() -> FranchiseGraph {
+    let mut g = pocket_monsters();
+    let mut later = graph(
+        &[tv(
+            112153,
+            "Pocket Monsters (2019)",
+            "Pokémon Journeys: The Series",
+            136,
+            2019,
+        )],
+        &[(112153, 1564)],
+    );
+    later.nodes[0].end_year = Some(2022);
+    g.nodes.append(&mut later.nodes);
+    g.edges.append(&mut later.edges);
+    g
+}
+
+#[test]
+fn a_series_titled_with_a_year_is_not_the_one_of_another_year() {
+    for title in [
+        "[Pokefans] Pocket Monsters (2019) 01-40",
+        "[Pokefans] Pocket Monsters (2019) 121-136",
+        "[Some-Stuffs] Pocket Monsters (2019) (1080p) 001-070 [Mini-Batch] (PM19 | PM2019 | Pokemon 2019 | Pokémon Journeys The Series)",
+        "[shincaps] Pocket Monsters (2019) - 033-034",
+    ] {
+        assert_other_show(
+            verdict(&horizons(), 158871, title),
+            "Pocket Monsters (2019)",
+        );
+        assert_eq!(verdict(&journeys(), 112153, title), Verdict::Target);
+    }
+    // A year past the 2019 series' last, which is no year to spare here.
+    for title in [
+        "[Some-Stuffs] Pocket Monsters (2023) 005 (1080p)",
+        "[Some-Stuffs] Pocket Monsters (2023) 001-136 (1080p) [Batch]",
+    ] {
+        assert_other_show(
+            verdict(&journeys(), 112153, title),
+            "Pocket Monsters (2023)",
+        );
+        assert!(!verdict(&horizons(), 158871, title).is_veto(), "{title}");
+    }
+    let Verdict::Rival(r) = verdict(
+        &horizons(),
+        158871,
+        "[Pokefans] Pocket Monsters (2019) 01-40",
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(
+        r.reason,
+        "the title says 2019, and Pocket Monsters (2023) is of 2023"
+    );
+}
+
+#[test]
+fn a_year_that_can_be_the_titled_series_own_rules_nothing_out() {
+    // During the run, and a premiere the winter before.
+    for title in [
+        "[Group] Pocket Monsters (2021) - 90 (1080p)",
+        "[Group] Pocket Monsters (2018) - 05 (1080p)",
+        "[Group] Pocket Monsters (2019-2022) 001-136 [Batch]",
+    ] {
+        let verdict = verdict(&journeys(), 112153, title);
+        assert!(!verdict.is_veto(), "{title}: {verdict:?}");
+    }
+    // A pack of everything of the name.
+    let all = "[Group] Pocket Monsters (1997-2023) [Complete]";
+    assert!(!verdict(&horizons(), 158871, all).is_veto());
+    // The first season's year on a later one of its chain, which the tiers
+    // compare as before.
+    let title = "[Group] Pocket Monsters (1997) - 1200 (1080p)";
+    let mut g = journeys();
+    g.offsets = vec![OffsetRow {
+        id: 112153,
+        episodes: 1100,
+    }];
+    let judged = verdict(&g, 112153, title);
+    assert!(!judged.is_veto(), "{judged:?}");
+    // A year the user gave the series.
+    let title = "[Pokefans] Pocket Monsters (2019) 01-40";
+    let named = horizons()
+        .build(158871, &["Pocket Monsters (2019)".to_string()])
+        .unwrap();
+    assert!(!identify(&named, title).is_veto());
+}
+
 /// The packs of older series that SOSSubs titles with the name they share.
 const OLDER_SERIES_PACKS: [&str; 5] = [
     "[SOSSubs] Pocket Monsters (Pokemon) - Full Diamond & Pearl (Eps 1-193 + Movies 10-23 + Specials and Bonus Content) ENG SOFTSUB",
