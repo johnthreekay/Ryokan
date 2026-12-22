@@ -941,7 +941,10 @@ const WEB_480_TITLE: &str = "[New] Show Title - 01 (480p WEB-DL)";
 /// The fixture's download is a 480p web release of episode 1, and the
 /// library already holds a BluRay 1080p file for it, tagged as its own
 /// import left it. `automatic` says who chose the 480p release.
-async fn worse_release_over_a_better_file(hash: &str, automatic: bool) -> (ImportFixture, i64) {
+pub(super) async fn worse_release_over_a_better_file(
+    hash: &str,
+    automatic: bool,
+) -> (ImportFixture, i64) {
     let files = ["[New] Show Title - 01 (480p WEB-DL).mkv"];
     let fx = seed_import_fixture(hash, WEB_480_TITLE, &[1], false, &files).await;
     write_sources(&fx, &files);

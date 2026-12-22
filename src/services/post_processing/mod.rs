@@ -3215,6 +3215,11 @@ async fn import_torrent(
         // again with the series' names, `files_to_retire`); a file whose
         // season is unclear is not replaced, and neither is one whose name
         // does not say it is the episode: it stays beside the new one.
+        // The file the new one would land on is always among them, since
+        // the template gives this episode that very name: a name without
+        // the series' (`{episode.number:00}{ext}`) says too little for
+        // `files_to_retire`, and an unlisted file there would be
+        // overwritten, unjudged and past the recycle bin.
         // NFOs and subtitles go with their file through the recycle bin's
         // companion sweep. A `.strm` stub counts as the episode's file.
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
@@ -3231,8 +3236,12 @@ async fn import_torrent(
                 crate::services::own_season::read_files(&state.db, ctx.series.id, total, files)
                     .await
                     .own;
-            holding.retain(|f| f.episode_number <= ep_last && f.episode_last >= ep_num);
-            files_to_retire(
+            holding.retain(|f| {
+                f.episode_number <= ep_last
+                    && f.episode_last >= ep_num
+                    && series_root.join(&f.filename) != dest_video
+            });
+            let mut existing: Vec<(PathBuf, media::EpisodeSpan)> = files_to_retire(
                 &state.db,
                 LogCategory::PostProcess,
                 &ctx.series,
@@ -3242,7 +3251,24 @@ async fn import_torrent(
             .await
             .into_iter()
             .map(|f| (series_root.join(&f.filename), f.span()))
-            .collect()
+            .collect();
+            // Links are not followed, and only "not found" means the name is
+            // free: a link whose drive is offline is still the episode's
+            // file, and placing the new one would replace the link.
+            let taken = match tokio::fs::symlink_metadata(&dest_video).await {
+                Ok(meta) => !meta.is_dir(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+            if taken {
+                let span = media::EpisodeSpan {
+                    season: Some(season),
+                    first: ep_num,
+                    last: ep_last,
+                    special: false,
+                };
+                existing.push((dest_video.clone(), span));
+            }
+            existing
         };
 
         // The file is in the library already (same inode or same bytes: a
