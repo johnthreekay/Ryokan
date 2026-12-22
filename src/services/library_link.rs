@@ -14,8 +14,9 @@
 //!    for a short or mangled query).
 //!
 //! Steps 3 and 4 take the hit only when the release isn't another entry's
-//! ([`is_another_entrys`]). The import lands a person's pick over any file,
-//! so a wrong link replaces a right episode.
+//! ([`is_another_entrys`]), and a pack that names its seasons only for one
+//! of them. The import lands a person's pick over any file, so a wrong link
+//! replaces a right episode.
 //!
 //! Every linked outcome carries the grab's episode list from
 //! [`grab_episode_list`], so callers can write the grabbed tags before
@@ -209,22 +210,40 @@ pub async fn title_language(db: &sqlx::SqlitePool) -> String {
 /// first answer is usually the franchise's first entry, so a release the
 /// matcher has just refused for that entry comes back to it here: `Houkago
 /// Shounen Hanako-kun (Zoku-hen) - 02`, `Stardust Crusaders (Battle In
-/// Egypt) Episode 01`. `names` are the hit's own titles.
+/// Egypt) Episode 01`, `Demon Slayer - Kimetsu no Yaiba S4+S5`. `names`
+/// are the hit's own titles.
 fn is_another_entrys(
     release: &ParsedTitle,
     names: &[String],
+    (format, episodes): (&str, Option<i32>),
     numbering: Numbering,
     franchise: Option<&Franchise>,
 ) -> bool {
-    let season = names
+    let named = names
         .iter()
-        .find_map(|name| release_title::season_marker(name))
-        .unwrap_or(0);
-    // A season number is `identify`'s to judge: a series can carry one its
-    // own name doesn't have.
+        .find_map(|name| release_title::season_marker(name));
+    let anchors = SeriesAnchors::new(names);
+    // One season's number is `identify`'s to judge: a series can carry one
+    // its own name doesn't have.
     let sequel = release.names_a_sequel()
-        && !numbering.season_allowed(release, season, &SeriesAnchors::new(names));
-    sequel || franchise.is_some_and(|f| identify::identify_parsed(f, release).is_veto())
+        && !numbering.season_allowed(release, named.unwrap_or(0), &anchors);
+    // A pack of several is refused by the matcher's rule. `identify` needs
+    // the entry the pack is for, which is out of its reach when only the
+    // hit's direct relations are cached.
+    let left_out = || {
+        rss::PackEntry {
+            format,
+            episodes,
+            named,
+            franchise,
+            numbering,
+            anchors: &anchors,
+        }
+        .left_out_of(release)
+    };
+    sequel
+        || left_out()
+        || franchise.is_some_and(|f| identify::identify_parsed(f, release).is_veto())
 }
 
 /// [`is_another_entrys`] for a library row. With no cached metadata only
@@ -249,6 +268,7 @@ async fn is_another_entrys_than_row(
     is_another_entrys(
         release,
         &series_names(row),
+        (&row.format, row.episodes),
         row.numbering(),
         franchise.as_deref(),
     )
@@ -392,6 +412,7 @@ pub async fn resolve_or_add_series_for_grab(
     if is_another_entrys(
         &release,
         &auto_search::collect_aliases(&detail),
+        (&detail.format, detail.episodes),
         Numbering::relative(),
         Some(&franchise),
     ) {
@@ -554,6 +575,7 @@ mod tests {
             is_another_entrys(
                 &release_title::parse(release),
                 &names,
+                ("TV", Some(12)),
                 Numbering::relative(),
                 None,
             )
@@ -580,6 +602,148 @@ mod tests {
         ));
         // A season number alone decides nothing here.
         assert!(!refused("[Group] Kingdom S02E02 [1080p]", &["Kingdom"]));
+    }
+
+    /// A show's seasons on one chain: id, romaji, English title, format and
+    /// TVDB season.
+    type Season = (i64, &'static str, &'static str, &'static str, i32);
+
+    fn franchise_of(seasons: &[Season], target: i64) -> Franchise {
+        identify::FranchiseGraph {
+            nodes: seasons
+                .iter()
+                .map(|&(id, romaji, english, format, _)| identify::GraphNode {
+                    id,
+                    title_romaji: romaji.to_string(),
+                    title_english: english.to_string(),
+                    format: format.to_string(),
+                    episodes: Some(12),
+                    ..Default::default()
+                })
+                .collect(),
+            edges: seasons
+                .windows(2)
+                .map(|pair| identify::GraphEdge {
+                    from: pair[1].0,
+                    to: pair[0].0,
+                    relation: "PREQUEL".to_string(),
+                })
+                .collect(),
+            tvdb: seasons
+                .iter()
+                .map(|season| identify::TvdbRow {
+                    id: season.0,
+                    tvdb_id: 1,
+                    season: season.4,
+                    episode_offset: Some(0),
+                })
+                .collect(),
+            ..Default::default()
+        }
+        .build(target, &[])
+        .expect("the target is a node")
+    }
+
+    /// Real titles and AniList's names. `identify` lets the last season
+    /// through: no other entry fits the title better by its name.
+    #[test]
+    fn a_pack_of_seasons_is_refused_for_a_season_outside_it() {
+        let konosuba: &[Season] = &[
+            (
+                21202,
+                "Kono Subarashii Sekai ni Shukufuku wo!",
+                "KONOSUBA -God's blessing on this wonderful world!",
+                "TV",
+                1,
+            ),
+            (
+                21699,
+                "Kono Subarashii Sekai ni Shukufuku wo! 2",
+                "KONOSUBA -God's blessing on this wonderful world! 2",
+                "TV",
+                2,
+            ),
+            (
+                136804,
+                "Kono Subarashii Sekai ni Shukufuku wo! 3",
+                "KONOSUBA -God's blessing on this wonderful world! 3",
+                "TV",
+                3,
+            ),
+            (
+                187924,
+                "Kono Subarashii Sekai ni Shukufuku wo! 4",
+                "",
+                "TV",
+                4,
+            ),
+        ];
+        let kimi: &[Season] = &[
+            (
+                6045,
+                "Kimi ni Todoke",
+                "Kimi ni Todoke: From Me to You",
+                "TV",
+                1,
+            ),
+            (
+                9656,
+                "Kimi ni Todoke 2ND SEASON",
+                "Kimi ni Todoke: From Me to You Season 2",
+                "TV",
+                2,
+            ),
+            (
+                168872,
+                "Kimi ni Todoke 3RD SEASON",
+                "Kimi ni Todoke: From Me to You Season 3",
+                "ONA",
+                3,
+            ),
+        ];
+        for (seasons, title) in [
+            (
+                konosuba,
+                "[Anime Time] KonoSuba - God\u{2019}s Blessing On This Wonderful World! (Season 1,2,3 + OVA + Movie) [BD] [Dual Audio][1080p][HEVC 10bit x265][OPUS][Multi Sub] [Batch] Kono Subarashii Sekai ni Shukufuku o!",
+            ),
+            (
+                kimi,
+                "Kimi ni Todoke - From Me to You - S1-2 [1080][Dual-Audio][Multi-Subs][KiChiDo]",
+            ),
+        ] {
+            let release = release_title::parse(title);
+            for (at, &(id, romaji, english, format, _)) in seasons.iter().enumerate() {
+                let refused = is_another_entrys(
+                    &release,
+                    &[romaji.to_string(), english.to_string()],
+                    (format, Some(12)),
+                    Numbering::relative(),
+                    Some(&franchise_of(seasons, id)),
+                );
+                assert_eq!(refused, at + 1 == seasons.len(), "{romaji}: {title}");
+            }
+        }
+    }
+
+    /// With no metadata cached only the names say which season a row is,
+    /// and one they give no season for is the first.
+    #[test]
+    fn a_pack_of_seasons_is_judged_by_the_names_alone_before_the_metadata_is_in() {
+        let refused = |title: &str, name: &str| {
+            is_another_entrys(
+                &release_title::parse(title),
+                &[name.to_string()],
+                ("TV", Some(12)),
+                Numbering::relative(),
+                None,
+            )
+        };
+        let first_two = "[Judas] Mob Psycho 100 (Seasons 1-2 + OVA + Specials) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)";
+        assert!(!refused(first_two, "Mob Psycho 100"));
+        assert!(!refused(first_two, "Mob Psycho 100 II"));
+        assert!(refused(first_two, "Mob Psycho 100 III"));
+        let later = "[Tenrai-Sensei] Demon Slayer - Kimetsu no Yaiba S4+S5 [BD][1080p][HEVC 10bit x265][Dual Audio]  Katanakaji no Sato-hen (Swordsmith Village Arc) | Hashira Geiko-hen (Hashira Training Arc)";
+        assert!(refused(later, "Kimetsu no Yaiba"));
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use std::sync::LazyLock;
 
 use ryokan::models::{config, metadata_cache, series};
-use ryokan::services::anilist;
+use ryokan::services::anilist::{self, AnimeDetail, RelatedEntry};
 use ryokan::services::library_link::{LibraryLinkOutcome, resolve_or_add_series_for_grab};
 use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
 use serde_json::json;
@@ -90,12 +90,16 @@ fn detail_response(id: i64, title: &str) -> serde_json::Value {
 }
 
 /// Starts the AniList mock, points the env var at it and resets the
-/// rate-limit state. The caller unsets the variable at the end.
+/// rate-limit state. The caller unsets the variable at the end. The
+/// fallbacks answer nothing: an added series' metadata is fetched in the
+/// background, past the end of the test.
 async fn al_mock_server() -> MockServer {
     anilist::reset_state_for_tests();
     let mock = MockServer::start().await;
     unsafe {
         std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+        std::env::set_var("JIKAN_API_BASE", "http://127.0.0.1:9");
+        std::env::set_var("RYOKAN_KITSU_API_BASE", "http://127.0.0.1:9");
     }
     mock
 }
@@ -485,6 +489,252 @@ async fn a_pack_with_a_films_year_links_to_its_first_season() {
     };
     assert_eq!(linked, first_season);
     teardown();
+}
+
+/// A TV season's AniList id and title, in a list of the show's.
+type Season = (i64, &'static str);
+
+const MOB: [Season; 3] = [
+    (21507, "Mob Psycho 100"),
+    (101338, "Mob Psycho 100 II"),
+    (140439, "Mob Psycho 100 III"),
+];
+
+const OVERLORD: [Season; 4] = [
+    (20832, "Overlord"),
+    (98437, "Overlord II"),
+    (101474, "Overlord III"),
+    (133844, "Overlord IV"),
+];
+
+const SLAYER: [Season; 5] = [
+    (101922, "Kimetsu no Yaiba"),
+    (129874, "Kimetsu no Yaiba: Mugen Ressha-hen (TV)"),
+    (142329, "Kimetsu no Yaiba: Yuukaku-hen"),
+    (145139, "Kimetsu no Yaiba: Katanakaji no Sato-hen"),
+    (166240, "Kimetsu no Yaiba: Hashira Geiko-hen"),
+];
+
+/// A season's metadata as the hydration caches it.
+fn season_detail(seasons: &[Season], at: usize) -> AnimeDetail {
+    let relation = |other: usize, kind: &str| RelatedEntry {
+        id: seasons[other].0,
+        id_mal: None,
+        title_romaji: seasons[other].1.to_string(),
+        title_english: String::new(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: Some(12),
+        relation_type: kind.to_string(),
+        season_year: Some(2015 + other as i32),
+        media_type: "ANIME".to_string(),
+    };
+    let mut relations = Vec::new();
+    if at > 0 {
+        relations.push(relation(at - 1, "PREQUEL"));
+    }
+    if at + 1 < seasons.len() {
+        relations.push(relation(at + 1, "SEQUEL"));
+    }
+    AnimeDetail {
+        is_adult: false,
+        id: seasons[at].0,
+        id_mal: None,
+        title_romaji: seasons[at].1.to_string(),
+        title_english: String::new(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: Some(12),
+        duration: Some(24),
+        season: String::new(),
+        season_year: Some(2015 + at as i32),
+        end_year: Some(2015 + at as i32),
+        description: String::new(),
+        genres: Vec::new(),
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: Vec::new(),
+        streaming_episodes: Vec::new(),
+        relations,
+    }
+}
+
+/// AniList answering every search with `seasons[hit]`, and with its detail.
+/// A search's answer is cached for a minute, so a test has one hit for a
+/// show.
+async fn mount_season(mock: &MockServer, seasons: &[Season], hit: usize) {
+    let detail = season_detail(seasons, hit);
+    let edges: Vec<serde_json::Value> = detail
+        .relations
+        .iter()
+        .map(|related| {
+            json!({
+                "relationType": related.relation_type,
+                "node": {
+                    "id": related.id,
+                    "idMal": null,
+                    "type": related.media_type,
+                    "title": { "romaji": related.title_romaji, "english": "", "native": "" },
+                    "coverImage": { "large": "" },
+                    "format": related.format,
+                    "status": related.status,
+                    "episodes": related.episodes,
+                    "seasonYear": related.season_year
+                }
+            })
+        })
+        .collect();
+    let mut body = detail_response(detail.id, &detail.title_romaji);
+    body["data"]["Media"]["seasonYear"] = json!(detail.season_year);
+    body["data"]["Media"]["relations"]["edges"] = json!(edges);
+    for (query, answer) in [
+        (
+            "SEARCH_MATCH",
+            search_response_for(detail.id, &detail.title_romaji, "", ""),
+        ),
+        ("Media(id:", body),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains(query))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(mock)
+            .await;
+    }
+}
+
+/// A library holding the seasons at `held`, added in that order, with or
+/// without the metadata the hydration after an add writes.
+async fn library_of(seasons: &[Season], held: &[usize], hydrated: bool) -> sqlx::SqlitePool {
+    let db = in_memory_pool().await;
+    for &at in held {
+        let (id, title) = seasons[at];
+        let row = seed_series(&db, id, title).await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12 WHERE id = ?")
+            .bind(row)
+            .execute(&db)
+            .await
+            .unwrap();
+        if hydrated {
+            metadata_cache::upsert(&db, row, id, None, &season_detail(seasons, at))
+                .await
+                .unwrap();
+        }
+    }
+    db
+}
+
+/// The AniList id the grab was linked to, or `None`.
+fn linked_to(outcome: &LibraryLinkOutcome) -> Option<i64> {
+    match outcome {
+        LibraryLinkOutcome::LinkedExisting { series, .. }
+        | LibraryLinkOutcome::LinkedByAnilist { series, .. }
+        | LibraryLinkOutcome::AutoAdded { series, .. } => Some(series.anilist_id),
+        _ => None,
+    }
+}
+
+/// The third season is nothing to a pack of the first two, whichever rows
+/// the library has and whether or not their metadata is in yet. A real
+/// title.
+#[tokio::test]
+async fn a_pack_of_seasons_is_linked_to_one_it_holds() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    let release = "[Judas] Mob Psycho 100 (Seasons 1-2 + OVA + Specials) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)";
+    mount_season(&mock, &MOB, 0).await;
+    let mut wrong = Vec::new();
+    for hydrated in [true, false] {
+        for (library, wanted) in [
+            (&[2, 1, 0][..], MOB[0]),
+            (&[2, 1], MOB[1]),
+            (&[1, 2], MOB[1]),
+            // None of the pack's seasons is there: the first is added.
+            (&[2], MOB[0]),
+        ] {
+            let db = library_of(&MOB, library, hydrated).await;
+            let state = build_test_app_state(db, None);
+            let outcome = resolve_or_add_series_for_grab(&state, release, true).await;
+            if linked_to(&outcome) != Some(wanted.0) {
+                wrong.push(format!(
+                    "library {library:?}, hydrated {hydrated}: {:?}, not {wanted:?}",
+                    linked_to(&outcome)
+                ));
+            }
+        }
+    }
+    teardown();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The only row is a season past the pack's, and AniList's first answer is
+/// that season too. A real title.
+#[tokio::test]
+async fn a_pack_of_seasons_is_not_linked_to_a_later_one_anilist_answers_with() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    mount_season(&mock, &OVERLORD, 3).await;
+    let release = "Overlord S1-S3 (UnOfficial Batch) - [HorribleSubs]";
+    let mut wrong = Vec::new();
+    for hydrated in [true, false] {
+        let db = library_of(&OVERLORD, &[3], hydrated).await;
+        let state = build_test_app_state(db, None);
+        let outcome = resolve_or_add_series_for_grab(&state, release, true).await;
+        if !matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }) {
+            wrong.push(format!("hydrated {hydrated}: {:?}", linked_to(&outcome)));
+        }
+    }
+    teardown();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// AniList answers the show's name with its first season, whose detail
+/// names no season past the second: nothing there says whose the pack is,
+/// only that it is not the first's. A real title.
+#[tokio::test]
+async fn a_pack_of_later_seasons_adds_and_links_no_first_season() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    mount_season(&mock, &SLAYER, 0).await;
+    let later = "[Tenrai-Sensei] Demon Slayer - Kimetsu no Yaiba S4+S5 [BD][1080p][HEVC 10bit x265][Dual Audio]  Katanakaji no Sato-hen (Swordsmith Village Arc) | Hashira Geiko-hen (Hashira Training Arc)";
+    let mut wrong = Vec::new();
+    for (library, hydrated) in [(&[][..], false), (&[0], false), (&[0], true)] {
+        let db = library_of(&SLAYER, library, hydrated).await;
+        let state = build_test_app_state(db.clone(), None);
+        let outcome = resolve_or_add_series_for_grab(&state, later, true).await;
+        let rows: usize = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM series")
+            .fetch_one(&db)
+            .await
+            .unwrap() as usize;
+        if !matches!(outcome, LibraryLinkOutcome::AmbiguousMatch { .. }) || rows != library.len() {
+            wrong.push(format!(
+                "library {library:?}, hydrated {hydrated}: {:?}, {rows} rows",
+                linked_to(&outcome)
+            ));
+        }
+    }
+    // A pack with the first season in it still adds it.
+    let db = library_of(&SLAYER, &[], false).await;
+    let state = build_test_app_state(db, None);
+    let whole = "[Group] Kimetsu no Yaiba (Seasons 1-5) [BD 1080p] (Batch)";
+    let added = resolve_or_add_series_for_grab(&state, whole, true).await;
+    teardown();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(
+        matches!(&added, LibraryLinkOutcome::AutoAdded { series, .. } if series.anilist_id == SLAYER[0].0),
+        "{added:?}"
+    );
 }
 
 #[tokio::test]

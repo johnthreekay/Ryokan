@@ -724,40 +724,17 @@ impl SeriesMeta {
     }
 
     /// What the series is to a pack of several seasons whose first is
-    /// `first`; `None` when the pack holds nothing of it.
-    ///
-    /// Its own names give its season, else the franchise data does: a
-    /// later season named by its arc (`Shingeki no Kyojin: The Final
-    /// Season`, TVDB's 4) is no first season, and Naruto Shippuden is in
-    /// `Seasons 8-21`. An OVA of several episodes that is no season of its
-    /// own is refused, though the pack may hold it: the import reads the
-    /// first season's `S01E01` as its episode 1 (One Punch Man's six), or
-    /// finds two files for it and fails.
+    /// `first` ([`PackEntry::place`]).
     fn place_in_pack(&self, first: i32, title: &release_title::ParsedTitle) -> Option<InPack> {
-        let format = self.series.format.trim().to_ascii_uppercase();
-        let is_side_format = matches!(format.as_str(), "OVA" | "SPECIAL");
-        if media::EntryShape::of(&format, self.series.episodes).is_single() {
-            return self.season_allowed(title).then_some(InPack::Beside);
+        PackEntry {
+            format: &self.series.format,
+            episodes: self.series.episodes,
+            named: self.season_num,
+            franchise: self.franchise.as_deref(),
+            numbering: self.series.numbering(),
+            anchors: &self.anchors,
         }
-        let seasons = match (self.season_num, &self.franchise) {
-            (Some(own), _) if !is_side_format => vec![own],
-            (_, Some(franchise)) => franchise.target().seasons_in_a_pack(),
-            (_, None) => Vec::new(),
-        };
-        if is_side_format && seasons.is_empty() {
-            return None;
-        }
-        let holds = seasons.iter().any(|s| title.seasons.numbers.contains(s));
-        if !holds && !self.season_allowed(title) {
-            return None;
-        }
-        Some(if seasons.is_empty() {
-            InPack::Unplaced
-        } else if seasons.contains(&first) && !is_side_format {
-            InPack::First
-        } else {
-            InPack::Later
-        })
+        .place(first, title)
     }
 
     /// More names the franchise's absolute-numbered releases carry
@@ -3918,6 +3895,67 @@ enum InPack {
     /// that something calls a later one.
     Unplaced,
     First,
+}
+
+/// An entry held against a pack of several seasons: a library row
+/// (`SeriesMeta::place_in_pack`), or the answer to an AniList search,
+/// which may have no row yet (`library_link`).
+pub(crate) struct PackEntry<'a> {
+    pub format: &'a str,
+    pub episodes: Option<i32>,
+    /// The season its own names give.
+    pub named: Option<i32>,
+    pub franchise: Option<&'a identify::Franchise>,
+    pub numbering: numbering::Numbering,
+    pub anchors: &'a release_title::SeriesAnchors,
+}
+
+impl PackEntry<'_> {
+    /// Whether `title` is a pack of several seasons that holds nothing of
+    /// the entry.
+    pub(crate) fn left_out_of(&self, title: &release_title::ParsedTitle) -> bool {
+        first_season_of_pack(title).is_some_and(|first| self.place(first, title).is_none())
+    }
+
+    /// What the entry is to a pack of several seasons whose first is
+    /// `first`; `None` when the pack holds nothing of it.
+    ///
+    /// Its own names give its season, else the franchise data does: a
+    /// later season named by its arc (`Shingeki no Kyojin: The Final
+    /// Season`, TVDB's 4) is no first season, and Naruto Shippuden is in
+    /// `Seasons 8-21`. An OVA of several episodes that is no season of its
+    /// own is refused, though the pack may hold it: the import reads the
+    /// first season's `S01E01` as its episode 1 (One Punch Man's six), or
+    /// finds two files for it and fails.
+    fn place(&self, first: i32, title: &release_title::ParsedTitle) -> Option<InPack> {
+        // The search gate's rule, for an entry of `season` (0 when nothing
+        // gives one, read as the first).
+        let allowed = |season: i32| self.numbering.season_allowed(title, season, self.anchors);
+        let format = self.format.trim().to_ascii_uppercase();
+        let is_side_format = matches!(format.as_str(), "OVA" | "SPECIAL");
+        if media::EntryShape::of(&format, self.episodes).is_single() {
+            return allowed(self.named.unwrap_or(0)).then_some(InPack::Beside);
+        }
+        let seasons = match (self.named, self.franchise) {
+            (Some(own), _) if !is_side_format => vec![own],
+            (_, Some(franchise)) => franchise.target().seasons_in_a_pack(),
+            (_, None) => Vec::new(),
+        };
+        if is_side_format && seasons.is_empty() {
+            return None;
+        }
+        let holds = seasons.iter().any(|s| title.seasons.numbers.contains(s));
+        if !holds && !allowed(seasons.first().copied().unwrap_or(0)) {
+            return None;
+        }
+        Some(if seasons.is_empty() {
+            InPack::Unplaced
+        } else if seasons.contains(&first) && !is_side_format {
+            InPack::First
+        } else {
+            InPack::Later
+        })
+    }
 }
 
 /// The first season a pack of several names (`Seasons 1-2`), season 0

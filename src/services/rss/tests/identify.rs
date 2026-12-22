@@ -989,6 +989,34 @@ fn a_pack_of_seasons_is_not_first_for_a_later_one_named_by_its_arc() {
     assert_eq!(taken_by(&titan, &[110277], first_three), None);
 }
 
+/// The entries a new row's metadata names are the ones right beside it, so
+/// the season the pack is for need not be known to say it is not this one.
+#[test]
+fn a_pack_of_seasons_is_not_for_a_row_tvdb_puts_outside_it() {
+    let last = [Entry {
+        id: 110277,
+        romaji: "Shingeki no Kyojin: The Final Season",
+        english: "Attack on Titan Final Season",
+        format: "TV",
+        episodes: 16,
+        year: 2021,
+        tvdb: &[4],
+        after: None,
+    }];
+    for (title, wanted) in [
+        (
+            "[HorribleSubs] Shingeki no Kyojin S1 + S2 + S3 [1080p] (Unofficial Batch)",
+            None,
+        ),
+        (
+            "[Ari-M] Shingeki no Kyojin - Attack on Titan Complete Series (S1-S2-S3-S4) [CR & Funi Web-dl & BD 1080p x265][Multisub]-HEVC",
+            Some(110277),
+        ),
+    ] {
+        assert_eq!(taken_by(&last, &[110277], title), wanted, "{title}");
+    }
+}
+
 /// A show no name of which gives a season is in the pack by the seasons
 /// TVDB splits it into, and the remake's second season is not the one the
 /// old show's pack means.
