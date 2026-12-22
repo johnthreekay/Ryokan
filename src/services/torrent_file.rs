@@ -11,10 +11,15 @@ use std::time::Duration;
 /// pieces reaches a few MB.
 const TORRENT_BODY_CAP: usize = 10 << 20;
 
+/// How long a link gets when only its info-hash is wanted: the client is
+/// handed the link all the same.
+const HASH_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .user_agent("Ryokan/0.1")
-        .timeout(Duration::from_secs(30))
+        .timeout(HASH_READ_TIMEOUT)
+        .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()
         .expect("torrent-file HTTP client")
@@ -124,10 +129,64 @@ pub async fn fetch_torrent_info_hash(url: &str) -> Option<String> {
     }
 }
 
+/// Why a release's link could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkError {
+    /// No whole answer in the time given.
+    TooSlow,
+    /// Not reached, or an error status. Says which, but not the link,
+    /// which can carry an API key.
+    Failed(String),
+}
+
+/// Where a release's http(s) link leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkTarget {
+    /// A redirect to a magnet link: how Prowlarr answers for a release its
+    /// indexer has no `.torrent` of.
+    Magnet(String),
+    Body(Vec<u8>),
+}
+
+/// Follow a release's http(s) link and read what it leads to, within
+/// `timeout`.
+pub(crate) async fn follow_link(url: &str, timeout: Duration) -> Result<LinkTarget, LinkError> {
+    let read = async {
+        let resp = HTTP_CLIENT
+            .get(url)
+            // The timeout below ends it first, and is told apart.
+            .timeout(timeout + Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|_| LinkError::Failed("it could not be reached".to_string()))?;
+        // reqwest follows http redirects and hands back any other.
+        if resp.status().is_redirection()
+            && let Some(target) = resp.headers().get(reqwest::header::LOCATION)
+            // A release's name may stand in it as it is.
+            && let target = String::from_utf8_lossy(target.as_bytes())
+            && target
+                .get(..7)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
+        {
+            return Ok(LinkTarget::Magnet(format!("magnet:{}", &target[7..])));
+        }
+        if !resp.status().is_success() {
+            return Err(LinkError::Failed(format!("it answered {}", resp.status())));
+        }
+        super::http_body::read_capped(resp, TORRENT_BODY_CAP)
+            .await
+            .map(LinkTarget::Body)
+            .map_err(LinkError::Failed)
+    };
+    tokio::time::timeout(timeout, read)
+        .await
+        .unwrap_or(Err(LinkError::TooSlow))
+}
+
 /// What a release's http(s) link answered with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReleaseLink {
-    /// A `.torrent`, with its info-hash.
+    /// A `.torrent`, or a magnet it redirects to, with its info-hash.
     Torrent(String),
     Nzb,
     /// The whole body was read and it is neither: a details page, a
@@ -144,14 +203,12 @@ pub async fn read_release_link(url: &str) -> ReleaseLink {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return ReleaseLink::Unread;
     }
-    let Ok(resp) = HTTP_CLIENT.get(url).send().await else {
-        return ReleaseLink::Unread;
-    };
-    if !resp.status().is_success() {
-        return ReleaseLink::Unread;
-    }
-    let Ok(body) = super::http_body::read_capped(resp, TORRENT_BODY_CAP).await else {
-        return ReleaseLink::Unread;
+    let body = match follow_link(url, HASH_READ_TIMEOUT).await {
+        Ok(LinkTarget::Body(body)) => body,
+        Ok(LinkTarget::Magnet(uri)) => {
+            return magnet_info_hash(&uri).map_or(ReleaseLink::Unread, ReleaseLink::Torrent);
+        }
+        Err(_) => return ReleaseLink::Unread,
     };
     // A bencode walk and a SHA-1 over up to the cap: off the runtime.
     tokio::task::spawn_blocking(move || release_in(&body))
@@ -159,7 +216,7 @@ pub async fn read_release_link(url: &str) -> ReleaseLink {
         .unwrap_or(ReleaseLink::Unread)
 }
 
-fn release_in(body: &[u8]) -> ReleaseLink {
+pub(crate) fn release_in(body: &[u8]) -> ReleaseLink {
     if let Some(hash) = torrent_info_hash(body) {
         return ReleaseLink::Torrent(hash);
     }
@@ -262,5 +319,33 @@ mod tests {
         ] {
             assert_eq!(release_in(unclear), ReleaseLink::Unread);
         }
+    }
+
+    /// Prowlarr turns every link of a feed into one of its own, and answers
+    /// one for a magnet-only release with a redirect to the magnet.
+    #[tokio::test]
+    async fn a_link_that_redirects_to_a_magnet_has_the_magnets_hash() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
+        let magnet = format!("magnet:?xt=urn:btih:{hash}&dn=a%20release&tr=udp%3A%2F%2Fx%3A1");
+        let server = MockServer::start().await;
+        for (from, to) in [("/1/download", "/moved"), ("/moved", magnet.as_str())] {
+            Mock::given(method("GET"))
+                .and(path(from))
+                .respond_with(ResponseTemplate::new(301).insert_header("Location", to))
+                .mount(&server)
+                .await;
+        }
+        let link = format!("{}/1/download", server.uri());
+        assert_eq!(
+            follow_link(&link, Duration::from_secs(5)).await,
+            Ok(LinkTarget::Magnet(magnet))
+        );
+        assert_eq!(
+            read_release_link(&link).await,
+            ReleaseLink::Torrent(hash.to_string())
+        );
     }
 }

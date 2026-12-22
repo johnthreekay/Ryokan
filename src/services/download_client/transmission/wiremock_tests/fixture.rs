@@ -4,6 +4,8 @@
 //! `{"method": ..., "arguments": {...}}`; responses are
 //! `{"result": "success" | <error text>, "arguments": {...}}`.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -78,6 +80,29 @@ pub(super) async fn new_fixture() -> (MockServer, TransmissionClient) {
         .await;
     let client = TransmissionClient::new(&server.uri(), "", "", "ryokan-test");
     (server, client)
+}
+
+/// A one-file `.torrent` and its info-hash.
+pub(super) fn torrent_file() -> (Vec<u8>, String) {
+    let body = b"d4:infod6:lengthi5e4:name5:a.mkv12:piece lengthi16384e6:pieces0:ee".to_vec();
+    let hash = crate::services::torrent_file::torrent_info_hash(&body).expect("a torrent");
+    (body, hash)
+}
+
+/// Serves [`torrent_file`] as the release's link, after `delay`. Returns
+/// the link and the info-hash.
+pub(super) async fn serve_torrent(server: &MockServer, delay: Duration) -> (String, String) {
+    let (body, hash) = torrent_file();
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(body)
+                .set_delay(delay),
+        )
+        .mount(server)
+        .await;
+    (format!("{}/release.torrent", server.uri()), hash)
 }
 
 /// The arguments of every `method_name` call `server` answered or was

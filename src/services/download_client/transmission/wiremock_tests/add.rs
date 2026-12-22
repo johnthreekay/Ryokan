@@ -1,13 +1,21 @@
 //! `torrent-add`, including the `torrent-duplicate` reply, which comes on a
 //! `result: "success"` response rather than as an error.
 
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::json;
 use wiremock::matchers::{body_partial_json, header, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::{TEST_SESSION_ID, install_rpc, new_fixture};
+use super::fixture::{
+    TEST_SESSION_ID, calls_to, install_rpc, install_rpc_error, new_fixture, serve_torrent,
+    torrent_file,
+};
 use crate::services::download_client::AddOutcome;
 use crate::services::download_client::DownloadClient;
+use crate::services::upgrade::client_unreachable;
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
 const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
@@ -368,4 +376,189 @@ async fn a_paused_add_of_a_torrent_already_in_transmission_leaves_its_files_and_
         .expect("paused add of an existing torrent");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
     // The `.expect(0)` mocks are verified when `server` drops.
+}
+
+/// An indexer behind FlareSolverr takes longer to hand the `.torrent` over
+/// than Ryokan waits for a call. Left to read the link, Transmission keeps
+/// the call waiting until Ryokan gives up, then adds the torrent under
+/// Ryokan's label with no grab behind it. Ryokan reads the link and sends
+/// the file, which is answered at once.
+#[tokio::test]
+async fn a_slow_link_is_read_here_and_sent_as_a_file() {
+    let (server, mut client) = new_fixture().await;
+    client.request_timeout = Duration::from_millis(500);
+    let (link, hash) = serve_torrent(&server, Duration::from_millis(1500)).await;
+    install_rpc(
+        &server,
+        "torrent-add",
+        json!({"torrent-added": {"id": 1, "name": "a.mkv", "hashString": hash}}),
+    )
+    .await;
+
+    let outcome = client.add_torrent(&link, &hash).await.expect("add");
+
+    assert_eq!(outcome, AddOutcome::Added);
+    assert_eq!(
+        calls_to(&server, "torrent-add").await,
+        [json!({
+            "metainfo": BASE64.encode(torrent_file().0),
+            "labels": ["ryokan-test"],
+            "paused": false,
+        })]
+    );
+}
+
+/// A link that never comes: Transmission is sent nothing, or it would add
+/// the torrent whenever the link did answer. The link is what is slow, so
+/// a search goes on to its next release.
+#[tokio::test]
+async fn a_link_that_never_answers_sends_transmission_nothing() {
+    let (server, mut client) = new_fixture().await;
+    client.link_timeout = Duration::from_millis(200);
+    let (link, hash) = serve_torrent(&server, Duration::from_secs(30)).await;
+
+    let err = client.add_torrent(&link, &hash).await.unwrap_err();
+
+    assert!(err.contains("did not answer"), "{err}");
+    assert!(!client_unreachable(&err), "{err}");
+    assert!(calls_to(&server, "torrent-add").await.is_empty());
+}
+
+/// Prowlarr answers its link for a magnet-only release with a redirect to
+/// the magnet, which Transmission can't follow.
+#[tokio::test]
+async fn a_link_that_redirects_to_a_magnet_is_sent_as_the_magnet() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/1/download"))
+        .respond_with(ResponseTemplate::new(301).insert_header("Location", MAGNET))
+        .mount(&server)
+        .await;
+    install_rpc(
+        &server,
+        "torrent-add",
+        json!({"torrent-added": {"id": 1, "name": "t", "hashString": HASH}}),
+    )
+    .await;
+
+    let link = format!("{}/1/download", server.uri());
+    let outcome = client.add_torrent(&link, HASH).await.expect("add");
+
+    assert_eq!(outcome, AddOutcome::Added);
+    assert_eq!(
+        calls_to(&server, "torrent-add").await[0]["filename"],
+        MAGNET
+    );
+}
+
+/// A link only Transmission can open (its network, not Ryokan's) is left
+/// to it. When it can't either, the error says what each of them got.
+#[tokio::test]
+async fn a_link_ryokan_cannot_open_is_left_to_transmission() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let link = format!("{}/release.torrent", server.uri());
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("x-transmission-session-id", TEST_SESSION_ID))
+        .and(body_partial_json(json!({
+            "method": "torrent-add",
+            "arguments": {"filename": link},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": "success",
+            "arguments": {"torrent-added": {"id": 1, "name": "t", "hashString": HASH}},
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    install_rpc_error(
+        &server,
+        "torrent-add",
+        "gotMetadataFromURL: http error 404: Not Found",
+    )
+    .await;
+
+    let outcome = client.add_torrent(&link, HASH).await.expect("add");
+    assert_eq!(outcome, AddOutcome::Added);
+
+    let err = client.add_torrent(&link, HASH).await.unwrap_err();
+    assert!(
+        err.contains("403 Forbidden") && err.contains("404: Not Found"),
+        "{err}"
+    );
+    assert!(!client_unreachable(&err), "{err}");
+}
+
+/// A login page in the torrent's place is no torrent to Transmission
+/// either.
+#[tokio::test]
+async fn a_link_that_is_a_web_page_is_refused() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<!doctype html><html></html>"))
+        .mount(&server)
+        .await;
+    let link = format!("{}/release.torrent", server.uri());
+
+    let err = client.add_torrent(&link, HASH).await.unwrap_err();
+
+    assert!(err.contains("web page"), "{err}");
+    assert!(calls_to(&server, "torrent-add").await.is_empty());
+}
+
+/// Transmission answers nothing while it moves a finished download to
+/// another disk, and takes an add sent meanwhile once it is through. The
+/// torrent is looked up then, not left behind as a failed grab. One that
+/// was there under no label of ours gets it, as a duplicate does.
+#[tokio::test]
+async fn an_add_whose_answer_is_lost_is_looked_up() {
+    for (labels, set) in [(json!(["ryokan-test"]), 0), (json!([]), 1)] {
+        let (server, mut client) = new_fixture().await;
+        client.link_timeout = Duration::from_millis(400);
+        Mock::given(method("POST"))
+            .and(path("/transmission/rpc"))
+            .and(header("x-transmission-session-id", TEST_SESSION_ID))
+            .and(body_partial_json(json!({"method": "torrent-add"})))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&server)
+            .await;
+        install_rpc(
+            &server,
+            "torrent-get",
+            json!({"torrents": [{"hashString": HASH, "labels": labels}]}),
+        )
+        .await;
+        install_rpc(&server, "torrent-set", json!({})).await;
+
+        let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
+
+        assert_eq!(outcome, AddOutcome::AlreadyPresent);
+        assert_eq!(calls_to(&server, "torrent-set").await.len(), set);
+    }
+}
+
+/// Not there either: the add failed, and the search is told the client is
+/// what can't be reached.
+#[tokio::test]
+async fn an_add_whose_answer_is_lost_and_that_added_nothing_is_an_error() {
+    let (server, mut client) = new_fixture().await;
+    client.link_timeout = Duration::from_millis(400);
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("x-transmission-session-id", TEST_SESSION_ID))
+        .and(body_partial_json(json!({"method": "torrent-add"})))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    install_rpc(&server, "torrent-get", json!({"torrents": []})).await;
+
+    let err = client.add_torrent(MAGNET, HASH).await.unwrap_err();
+
+    assert!(client_unreachable(&err), "{err}");
 }

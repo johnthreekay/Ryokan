@@ -15,7 +15,7 @@ use super::fixture::{TEST_SESSION_ID, install_session_handshake};
 use crate::services::download_client::transmission::TransmissionClient;
 use crate::services::download_client::{AddOutcome, DownloadClient};
 
-const URL: &str = "https://nyaa.si/download/2090644.torrent";
+const URL: &str = "magnet:?xt=urn:btih:4cb540c1e333616f203a899488b8ab6b3cc0d512";
 const NAME: &str = "[SubsPlease] Sousou no Frieren S2 - 10 (480p) [E441F1A4].mkv";
 const HASH: &str = "4cb540c1e333616f203a899488b8ab6b3cc0d512";
 

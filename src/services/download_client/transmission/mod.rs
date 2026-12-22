@@ -16,6 +16,11 @@
 //!   `files-wanted` / `files-unwanted` index arrays. Priority is a
 //!   separate axis left alone.
 //! - A duplicate add is a `torrent-duplicate` key in a success envelope.
+//! - `torrent-add` with an http link answers only once Transmission has
+//!   read the link, and adds the torrent even when the caller has given
+//!   up by then. So Ryokan reads the link and sends the file.
+//! - Moving a finished download to another disk holds up every call until
+//!   the copy is done.
 //! - Completion is `percentDone >= 1.0`. `isFinished` means a seed limit
 //!   stopped it, not that the download is done.
 //! - Status: 0 Stopped, 1 queued to verify, 2 Verifying, 3 queued to
@@ -26,6 +31,8 @@
 //!   picker's and the narrowing one) add running.
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,6 +43,7 @@ use tokio::sync::RwLock;
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use crate::services::torrent_file::{self, LinkError, LinkTarget, ReleaseLink};
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 
@@ -43,6 +51,17 @@ const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 const RPC_WITH_LABELS: i64 = 16;
 /// The first `rpc-version` whose `torrent-add` takes them (4.0).
 const RPC_WITH_LABELS_ON_ADD: i64 = 17;
+
+/// How long one RPC call may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long a release's link may take to answer (an indexer behind
+/// FlareSolverr needs 10 to 60 s), and how long Transmission gets to
+/// answer an add.
+const LINK_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// What [`TransmissionClient::send`] puts before a transport error.
+const REQUEST_FAILED: &str = "Transmission request failed";
 
 /// Same 10s budget as qBit and Deluge.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,8 +72,27 @@ pub struct TransmissionClient {
     password: String,
     label: String,
     http: Client,
+    /// [`REQUEST_TIMEOUT`], shorter in tests.
+    request_timeout: Duration,
+    /// [`LINK_TIMEOUT`], shorter in tests.
+    link_timeout: Duration,
     /// CSRF session id from the last 409; `None` before the first one.
     session_id: Arc<RwLock<Option<String>>>,
+}
+
+/// A release as Transmission is handed it.
+enum AddSource {
+    Magnet(String),
+    /// A `.torrent`: its info-hash and its base64.
+    File {
+        hash: String,
+        dump: String,
+    },
+    /// The link, for Transmission to read: Ryokan couldn't, and `why`
+    /// says why.
+    Link {
+        why: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -137,7 +175,8 @@ struct TxRawFileStat {
 impl TransmissionClient {
     pub fn new(base_url: &str, user: &str, password: &str, label: &str) -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(15))
+            // The whole-call timeout is set on each request.
+            .connect_timeout(REQUEST_TIMEOUT)
             .build()
             .expect("Failed to build HTTP client");
 
@@ -151,6 +190,8 @@ impl TransmissionClient {
                 label.to_string()
             },
             http,
+            request_timeout: REQUEST_TIMEOUT,
+            link_timeout: LINK_TIMEOUT,
             session_id: Arc::new(RwLock::new(None)),
         }
     }
@@ -162,12 +203,22 @@ impl TransmissionClient {
     /// One RPC call, handling the CSRF 409 (capture the id, retry once).
     /// Returns `arguments`.
     async fn send(&self, method: &str, arguments: Value) -> Result<Value, String> {
+        self.send_within(self.request_timeout, method, arguments)
+            .await
+    }
+
+    async fn send_within(
+        &self,
+        timeout: Duration,
+        method: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
         let body = RpcRequest { method, arguments };
         let mut attempt = 0;
         loop {
             attempt += 1;
 
-            let mut req = self.http.post(self.rpc_url()).json(&body);
+            let mut req = self.http.post(self.rpc_url()).timeout(timeout).json(&body);
             if !self.user.is_empty() || !self.password.is_empty() {
                 req = req.basic_auth(&self.user, Some(&self.password));
             }
@@ -178,7 +229,7 @@ impl TransmissionClient {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| format!("Transmission request failed: {e}"))?;
+                .map_err(|e| format!("{REQUEST_FAILED}: {e}"))?;
 
             if resp.status() == StatusCode::CONFLICT {
                 let new_sid = resp
@@ -275,6 +326,60 @@ impl TransmissionClient {
         ))
     }
 
+    /// Put our label on a torrent that was in Transmission before the add,
+    /// or may have been.
+    async fn adopt(&self, hash: &str) -> Result<(), String> {
+        self.send(
+            "torrent-set",
+            json!({"ids": [hash], "labels": [self.label]}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Turns a release's URL into what Transmission is sent. An http(s)
+    /// link is read here: Transmission reading it itself keeps the call
+    /// waiting, and adds a torrent the grab has given up on.
+    async fn read_release(&self, url: &str) -> Result<AddSource, String> {
+        if url.starts_with("magnet:") {
+            return Ok(AddSource::Magnet(url.to_string()));
+        }
+        let body = match torrent_file::follow_link(url, self.link_timeout).await {
+            Ok(LinkTarget::Body(body)) => body,
+            // Transmission can't follow a redirect to a magnet.
+            Ok(LinkTarget::Magnet(uri)) => return Ok(AddSource::Magnet(uri)),
+            // Nothing sent: Transmission would wait on the same link, and
+            // add the torrent whenever it comes.
+            Err(LinkError::TooSlow) => {
+                return Err(format!(
+                    "The release's link did not answer within {} seconds, so nothing was sent to \
+                     Transmission",
+                    self.link_timeout.as_secs()
+                ));
+            }
+            // Transmission may be on a network that reaches it.
+            Err(LinkError::Failed(why)) => return Ok(AddSource::Link { why }),
+        };
+        // A SHA-1 and base64 over up to 10 MB: off the runtime.
+        tokio::task::spawn_blocking(move || match torrent_file::release_in(&body) {
+            ReleaseLink::Torrent(hash) => Ok(AddSource::File {
+                hash,
+                dump: BASE64.encode(&body),
+            }),
+            ReleaseLink::Nzb => {
+                Err("The release's link is an NZB, and Transmission takes torrents".to_string())
+            }
+            ReleaseLink::NoRelease => {
+                Err("The release's link is a web page, not a torrent".to_string())
+            }
+            ReleaseLink::Unread => Ok(AddSource::Link {
+                why: "it holds nothing Ryokan can read".to_string(),
+            }),
+        })
+        .await
+        .map_err(|e| format!("Reading the release's link failed: {e}"))?
+    }
+
     /// `torrent-add`, natively paused or not.
     async fn add_torrent_inner(
         &self,
@@ -282,41 +387,72 @@ impl TransmissionClient {
         info_hash: &str,
         paused: bool,
     ) -> Result<AddOutcome, String> {
+        // Before the link is read: an indexer can count every read.
         let (_, rpc_version) = self.session_version().await?;
-        let args = self
-            .send(
+        let caller_hash = Some(info_hash.to_ascii_lowercase()).filter(|h| !h.is_empty());
+        let (key, release, known_hash, unread) = match self.read_release(url).await? {
+            AddSource::Magnet(uri) => {
+                let hash = torrent_file::magnet_info_hash(&uri).or(caller_hash);
+                ("filename", uri, hash, None)
+            }
+            AddSource::File { hash, dump } => ("metainfo", dump, Some(hash), None),
+            AddSource::Link { why } => ("filename", url.to_string(), caller_hash, Some(why)),
+        };
+        let answer = self
+            .send_within(
+                self.link_timeout,
                 "torrent-add",
                 json!({
-                    "filename": url,
+                    key: release,
                     "labels": [self.label],
                     "paused": paused,
                 }),
             )
-            .await?;
+            .await;
+        let args = match (answer, unread) {
+            (Ok(args), _) => args,
+            // The answer was lost, not the add: a daemon that is only slow
+            // has the torrent by now. Whether it had it before the add is
+            // not known, so it is not called new.
+            (Err(e), _) if e.starts_with(REQUEST_FAILED) => {
+                let Some(hash) = known_hash else {
+                    return Err(e);
+                };
+                let Ok(held) = self.get_torrent(&hash, &["labels"]).await else {
+                    return Err(e);
+                };
+                if !held.labels.contains(&self.label) {
+                    self.adopt(&hash).await?;
+                }
+                return Ok(AddOutcome::AlreadyPresent);
+            }
+            (Err(e), Some(why)) => {
+                return Err(format!(
+                    "Ryokan could not read the release's link ({why}), and neither could \
+                     Transmission: {e}"
+                ));
+            }
+            (Err(e), None) => return Err(e),
+        };
 
-        // `arguments` holds `torrent-added` or `torrent-duplicate`.
+        // `arguments` holds `torrent-added` or `torrent-duplicate`, with
+        // the torrent's own hash: the caller's may be empty.
+        let answered_hash = |entry: &str| {
+            args.pointer(&format!("/{entry}/hashString"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| known_hash.clone())
+        };
         if args.get("torrent-duplicate").is_some() {
-            // A duplicate keeps its old labels: adopt it by setting ours.
-            if !info_hash.is_empty() {
-                let _ = self
-                    .send(
-                        "torrent-set",
-                        json!({
-                            "ids": [info_hash.to_ascii_lowercase()],
-                            "labels": [self.label],
-                        }),
-                    )
-                    .await;
+            // A duplicate keeps its old labels.
+            if let Some(hash) = answered_hash("torrent-duplicate") {
+                let _ = self.adopt(&hash).await;
             }
             return Ok(AddOutcome::AlreadyPresent);
         }
         if rpc_version.is_some_and(|v| v < RPC_WITH_LABELS_ON_ADD) {
-            // The answer's own hash: the caller's may be empty.
-            let hash = args
-                .pointer("/torrent-added/hashString")
-                .and_then(|v| v.as_str())
-                .unwrap_or(info_hash);
-            self.label_added(hash).await?;
+            let hash = answered_hash("torrent-added").unwrap_or_default();
+            self.label_added(&hash).await?;
         }
         Ok(AddOutcome::Added)
     }
