@@ -88,7 +88,18 @@ pub(crate) fn is_link_error(err: &str) -> bool {
 /// `filename` and rTorrent's `load.start_verbose` also take a path on
 /// the client's machine, and rTorrent answers success for a string it
 /// can't load.
+///
+/// A control character inside the URL is refused too: qBittorrent reads
+/// `urls` as one source per line, so a line break in a feed's link would
+/// add a second torrent past every check, a local path included. No real
+/// link has one.
 pub(crate) fn check_release_url(url: &str) -> Result<(), String> {
+    if url.trim().contains(char::is_control) {
+        return Err(format!(
+            "add rejected url={}: it has a line break or another control character in it",
+            crate::services::sanitize::redact_url(url)
+        ));
+    }
     let lowered = url.trim().to_ascii_lowercase();
     if lowered.starts_with("magnet:")
         || lowered.starts_with("http://")

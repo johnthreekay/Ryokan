@@ -145,6 +145,10 @@ const NON_URL_RELEASES: &[&str] = &[
     "javascript:alert(1)",
     "not-a-url",
     "",
+    // A second source on its own line, as qBittorrent reads it.
+    "http://172.17.0.1:18501/download/2192747.torrent\n/downloads/www/2190218.torrent",
+    "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd\r\nmagnet:?xt=urn:btih:00",
+    "https://tracker.example/x.torrent\t/etc/x.torrent",
 ];
 
 /// Drive every trait add method with each of [`NON_URL_RELEASES`] and
