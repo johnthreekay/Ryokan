@@ -1520,6 +1520,49 @@ mod non_htmx_path {
         assert_eq!(saved.external_sync_interval_minutes, 45);
     }
 
+    /// A blank interval is a number field's own empty value: the rest of
+    /// the form is saved, and the interval is reset like one out of range.
+    #[tokio::test]
+    async fn integrations_save_with_a_blank_interval_saves_the_rest() {
+        use axum::extract::FromRequest;
+
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        for (typed, stored) in [
+            ("45", 45),
+            ("", 30),
+            ("90", 90),
+            ("soon", 30),
+            ("99999999999", 30),
+        ] {
+            let body = format!(
+                "radarr_enabled=on&radarr_api_key=radarr-key-of-{stored}-minutes\
+                 &external_sync_interval_minutes={typed}"
+            );
+            let request = axum::http::Request::post("/settings/integrations")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let form = axum::Form::<IntegrationsForm>::from_request(request, &())
+                .await
+                .unwrap_or_else(|refused| panic!("{typed:?} is refused: {refused}"));
+            let resp = settings_integrations_submit(State(state.clone()), HxRequest(true), form)
+                .await
+                .into_response();
+            assert!(
+                body_string(resp).await.contains("Settings saved."),
+                "{typed:?}"
+            );
+            let saved = config::get_config(&db).await.unwrap().unwrap();
+            assert_eq!(saved.external_sync_interval_minutes, stored, "{typed:?}");
+            assert_eq!(
+                saved.radarr_api_key,
+                format!("radarr-key-of-{stored}-minutes")
+            );
+        }
+    }
+
     /// A refused save answers with the import options as posted, not as
     /// stored (they live in another table).
     #[tokio::test]

@@ -183,8 +183,8 @@
                         {% endcall %}
                     </div>
 
-                    {# 15 minutes to 7 days; the save resets an out-of-range
-                       value to 30. #}
+                    {# 15 minutes to 7 days; the save resets a blank or
+                       out-of-range value to 30. #}
                     {% call ui::field("Sync interval (minutes)", for_id = "external_sync_interval_minutes") %}
                         <input type="number"
                                id="external_sync_interval_minutes"

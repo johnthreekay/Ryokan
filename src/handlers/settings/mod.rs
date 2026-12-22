@@ -402,7 +402,7 @@ pub struct SettingsForm {
     auto_grab_on_add: Option<String>,
     /// Watch-list sync interval in minutes, clamped to 15..=10080 on save.
     /// `None` (field absent) keeps the stored value.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "posted_interval")]
     external_sync_interval_minutes: Option<i32>,
 }
 
@@ -486,7 +486,7 @@ pub struct IntegrationsForm {
     radarr_api_key: Option<String>,
     /// Watch-list sync interval in minutes. `None` (no account linked,
     /// so no input rendered) keeps the stored value.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "posted_interval")]
     external_sync_interval_minutes: Option<i32>,
     /// The linked account's import options (`external_accounts`, not the
     /// config row). `ext_prefs` is a hidden field rendered with them: an
@@ -721,6 +721,14 @@ pub(crate) fn resolve_grab_preview_mode(
 pub(crate) const EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN: i32 = 30;
 pub(crate) const EXTERNAL_SYNC_INTERVAL_FLOOR_MIN: i32 = 15;
 pub(crate) const EXTERNAL_SYNC_INTERVAL_CEILING_MIN: i32 = 10080; // 7 days
+
+/// The interval field as posted. One left blank, or holding no whole
+/// number, is 0: out of range, so [`resolve_external_sync_interval_minutes`]
+/// resets it. An error here would refuse the whole form with a bare 422.
+fn posted_interval<'de, D: serde::Deserializer<'de>>(field: D) -> Result<Option<i32>, D::Error> {
+    let typed = String::deserialize(field)?;
+    Ok(Some(typed.trim().parse().unwrap_or(0)))
+}
 
 /// The watch-list sync interval to save. Integrations saves (and no-tab
 /// POSTs) take the form value, other tabs keep the stored one, as with
