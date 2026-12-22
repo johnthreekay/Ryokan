@@ -2292,10 +2292,16 @@ async fn pending_grabs(db: &sqlx::SqlitePool) -> Vec<(Vec<i32>, String)> {
 
 /// A disk that filled up fails several of a season's downloads at once.
 /// Each episode is searched for again, up to the loop breaker, and the log
-/// names the one that is left.
+/// names the one that is left. Post-processing on or off.
 #[tokio::test]
 async fn every_episode_that_fails_in_one_pass_is_searched_for_again() {
     let _gate = ENV_LOCK.lock().await;
+    for post_processing in [true, false] {
+        failed_episodes_are_searched_for_again(post_processing).await;
+    }
+}
+
+async fn failed_episodes_are_searched_for_again(post_processing: bool) {
     let _nyaa = nyaa_listing(&[
         ("[Wrong] Research Show - 03 (1080p) [WEB].mkv", 0x9a03),
         ("[Wrong] Research Show - 04 (1080p) [WEB].mkv", 0x9a04),
@@ -2310,7 +2316,7 @@ async fn every_episode_that_fails_in_one_pass_is_searched_for_again() {
         "Research Show",
         &[],
         Config {
-            post_processing_enabled: true,
+            post_processing_enabled: post_processing,
             auto_redownload_failed: true,
             ..default_config()
         },

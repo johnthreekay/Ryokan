@@ -5279,7 +5279,7 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
     // Post-processing off (or no media root): still mark finished
     // downloads complete, moving no files.
     if !cfg.post_processing_enabled || cfg.media_root.is_empty() {
-        let _ = advance_state_without_import(state, &cfg).await;
+        let _ = advance_state_without_import(state, &cfg, stop).await;
     } else {
         import_pending(state, cfg, stop).await;
     }
@@ -5559,78 +5559,8 @@ async fn import_pending(
 
         retried::remember(&state.db, grab, torrent).await;
 
-        // Ended the same way as a failed download, but off the blocklist.
-        let not_fetched =
-            torrent.state_kind == crate::services::download_client::DownloadItemState::NotFetched;
-        if torrent.state_kind.is_errored() || not_fetched {
-            // The client's own failure report: the grab fails with a
-            // reason and, unlike an import failure, a replacement is
-            // searched for. The item is removed with its data, so the
-            // stall timer's boot grace applies (a download disk mounting
-            // after the client).
-            let uptime_secs = (crate::services::datetime::now() - state.start_time).whole_seconds();
-            if uptime_secs < IMPORT_STALL_BOOT_GRACE_SECS {
-                logger::debug(
-                    &state.db,
-                    LogCategory::PostProcess,
-                    &format!(
-                        "Item in error state, waiting out the boot grace: '{}'",
-                        grab.torrent_name
-                    ),
-                    &format!(
-                        "state={} kind={:?} uptime_secs={}",
-                        torrent.state, torrent.state_kind, uptime_secs
-                    ),
-                )
-                .await;
-                continue;
-            }
-            let ended = if not_fetched {
-                grabbed_torrents::mark_not_fetched_if_pending(&state.db, grab.id).await
-            } else {
-                grabbed_torrents::mark_failed_if_pending(
-                    &state.db,
-                    grab.id,
-                    crate::services::redownload::CLIENT_ERROR_REASON,
-                )
-                .await
-            };
-            // What follows happens only when this write landed.
-            if !ended.unwrap_or(false) {
-                continue;
-            }
-            let (message, reason) = if not_fetched {
-                (
-                    format!(
-                        "The download client could not get '{}' from the indexer",
-                        grab.torrent_name
-                    ),
-                    "the download client could not get it from the indexer".to_string(),
-                )
-            } else {
-                (
-                    format!("Item in error state: '{}'", grab.torrent_name),
-                    format!("the download client reported an error ({})", torrent.state),
-                )
-            };
-            logger::warn(
-                &state.db,
-                LogCategory::PostProcess,
-                &message,
-                &format!("state={} kind={:?}", torrent.state, torrent.state_kind),
-            )
-            .await;
-            fail_grab_tags(state, grab).await;
-            crate::services::notifications::emit_import_failed(
-                state,
-                grab.series_id,
-                grab.episode_numbers.first().copied(),
-                &grab.torrent_name,
-                &reason,
-            )
-            .await;
-            crate::services::redownload::remove_failed_from_client(state, grab).await;
-            if crate::services::redownload::may_search_again(state, grab, FAILED_DOWNLOAD).await {
+        if reports_failure(torrent) {
+            if end_failed_download(state, grab, torrent).await {
                 to_replace
                     .entry(grab.series_id)
                     .or_default()
@@ -6416,12 +6346,103 @@ async fn end_if_gone_from_client(
     .await;
 }
 
+/// Whether the client reports the download as failed, or as never got from
+/// the indexer.
+fn reports_failure(torrent: &crate::services::download_client::DownloadItem) -> bool {
+    torrent.state_kind.is_errored()
+        || torrent.state_kind == crate::services::download_client::DownloadItemState::NotFetched
+}
+
+/// End a grab whose download [`reports_failure`]: the grab fails with a
+/// reason, its episodes no longer read as downloading, and the item leaves
+/// the client. Unlike an import failure, a replacement is searched for:
+/// true when one may be, by the caller at the end of its pass, so that a
+/// series' failed grabs go in one search.
+async fn end_failed_download(
+    state: &AppState,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    torrent: &crate::services::download_client::DownloadItem,
+) -> bool {
+    // The item is removed with its data, so the stall timer's boot grace
+    // applies (a download disk mounting after the client).
+    let uptime_secs = (crate::services::datetime::now() - state.start_time).whole_seconds();
+    if uptime_secs < IMPORT_STALL_BOOT_GRACE_SECS {
+        logger::debug(
+            &state.db,
+            LogCategory::PostProcess,
+            &format!(
+                "Item in error state, waiting out the boot grace: '{}'",
+                grab.torrent_name
+            ),
+            &format!(
+                "state={} kind={:?} uptime_secs={}",
+                torrent.state, torrent.state_kind, uptime_secs
+            ),
+        )
+        .await;
+        return false;
+    }
+    // Ended the same way as a failed download, but off the blocklist.
+    let not_fetched =
+        torrent.state_kind == crate::services::download_client::DownloadItemState::NotFetched;
+    let ended = if not_fetched {
+        grabbed_torrents::mark_not_fetched_if_pending(&state.db, grab.id).await
+    } else {
+        grabbed_torrents::mark_failed_if_pending(
+            &state.db,
+            grab.id,
+            crate::services::redownload::CLIENT_ERROR_REASON,
+        )
+        .await
+    };
+    // What follows happens only when this write landed.
+    if !ended.unwrap_or(false) {
+        return false;
+    }
+    let (message, reason) = if not_fetched {
+        (
+            format!(
+                "The download client could not get '{}' from the indexer",
+                grab.torrent_name
+            ),
+            "the download client could not get it from the indexer".to_string(),
+        )
+    } else {
+        (
+            format!("Item in error state: '{}'", grab.torrent_name),
+            format!("the download client reported an error ({})", torrent.state),
+        )
+    };
+    logger::warn(
+        &state.db,
+        LogCategory::PostProcess,
+        &message,
+        &format!("state={} kind={:?}", torrent.state, torrent.state_kind),
+    )
+    .await;
+    fail_grab_tags(state, grab).await;
+    crate::services::notifications::emit_import_failed(
+        state,
+        grab.series_id,
+        grab.episode_numbers.first().copied(),
+        &grab.torrent_name,
+        &reason,
+    )
+    .await;
+    crate::services::redownload::remove_failed_from_client(state, grab).await;
+    crate::services::redownload::may_search_again(state, grab, FAILED_DOWNLOAD).await
+}
+
 /// `run_once` with post-processing off (or no media root): mark a pending
 /// grab its client reports complete as completed, moving no files, so the
-/// series page does not show "Importing" forever. One whose download is
-/// not there ends as in the import pass, or its episode reads as
-/// downloading for good and nothing searches for it.
-async fn advance_state_without_import(state: &AppState, cfg: &config::Config) -> Result<(), ()> {
+/// series page does not show "Importing" forever. One whose download
+/// failed or is not there ends as in the import pass, or its episode reads
+/// as downloading for good and nothing searches for it.
+async fn advance_state_without_import(
+    state: &AppState,
+    cfg: &config::Config,
+    stop: &crate::services::shutdown::Shutdown,
+) -> Result<(), ()> {
     let pending = grabbed_torrents::get_all_pending(&state.db)
         .await
         .map_err(|_| ())?;
@@ -6467,6 +6488,8 @@ async fn advance_state_without_import(state: &AppState, cfg: &config::Config) ->
         .iter()
         .map(|t| (t.item.hash.to_lowercase(), t))
         .collect();
+    let mut to_replace: std::collections::BTreeMap<i64, Vec<grabbed_torrents::GrabbedTorrent>> =
+        std::collections::BTreeMap::new();
 
     for grab in &pending {
         // A grab whose client's row is gone can be in any client of its
@@ -6539,6 +6562,18 @@ async fn advance_state_without_import(state: &AppState, cfg: &config::Config) ->
         let torrent = &listed.item;
         retried::remember(&state.db, grab, torrent).await;
 
+        if reports_failure(torrent) && its_client.is_none_or(|id| id == listed.client_id) {
+            let mut grab = grab.clone();
+            // The client's own spelling, not the lookup key: SABnzbd takes
+            // an id only as it wrote it, and says yes to one it doesn't know.
+            grab.hash = torrent.hash.clone();
+            grab.download_client_id = Some(listed.client_id);
+            if end_failed_download(state, &grab, torrent).await {
+                to_replace.entry(grab.series_id).or_default().push(grab);
+            }
+            continue;
+        }
+
         if !torrent.state_kind.is_complete() {
             continue;
         }
@@ -6609,6 +6644,12 @@ async fn advance_state_without_import(state: &AppState, cfg: &config::Config) ->
                 )
                 .await;
             }
+        }
+    }
+
+    if !stop.requested() {
+        for grabs in to_replace.values() {
+            crate::services::redownload::search_replacements(state, grabs, FAILED_DOWNLOAD).await;
         }
     }
 

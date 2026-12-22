@@ -399,6 +399,62 @@ async fn a_grab_whose_download_is_not_in_the_client_ends_with_post_processing_of
     }
 }
 
+/// A download the client gave up on (SABnzbd's Failed). Post-processing
+/// off or on, the grab ends with it, its episode no longer reads as
+/// downloading, and the item leaves the client. One still at work, or only
+/// stuck, is waited for.
+#[tokio::test]
+async fn a_download_the_client_reports_failed_ends_with_post_processing_off() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let id = "SABnzbd_nzo_abcdefgh";
+    let failed = crate::services::redownload::CLIENT_ERROR_REASON;
+    for (reported, state, reason) in [
+        (DownloadItemState::Errored, "failed", failed),
+        (
+            DownloadItemState::NotFetched,
+            "removed",
+            grabbed_torrents::NOT_FETCHED,
+        ),
+        (DownloadItemState::Downloading, "pending", ""),
+        (DownloadItemState::Warning, "pending", ""),
+    ] {
+        let fx = seed_import_fixture(id, TITLE, &[1], false, &[]).await;
+        turn_post_processing_off(&fx).await;
+        fx.seed_grab_tags(TITLE, &[1]).await;
+        backdate_grab(&fx, fx.grab_id, 300).await;
+        let mut client = ScriptedClient::new(vec![DownloadItem {
+            state_kind: reported,
+            progress: 0.4,
+            ..item(&fx, id, TITLE)
+        }]);
+        client.protocol = "usenet";
+        let client = Arc::new(client);
+        install_pool(
+            &fx.state,
+            vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+        )
+        .await;
+
+        post_processing::run_once(&fx.state).await;
+        post_processing::run_once(&fx.state).await;
+        let ended = super::run_once::state_and_reason(&fx.db, fx.grab_id).await;
+        assert_eq!(
+            (ended.0.as_str(), ended.1.as_str()),
+            (state, reason),
+            "{reported:?}"
+        );
+        let waits = state == "pending";
+        assert_eq!(
+            fx.tag_states().await,
+            [(1, if waits { "grabbed" } else { "failed" }.to_string())],
+            "{reported:?}"
+        );
+        // By the id as the client wrote it: SABnzbd's is case-sensitive.
+        let gone: &[&str] = if waits { &[] } else { &[id] };
+        assert_eq!(client.deleted(), gone, "{reported:?}");
+    }
+}
+
 /// The client lists a download that may be the grab's. With
 /// post-processing off, too, the wait ends with the stall window.
 #[tokio::test]
