@@ -208,6 +208,23 @@ fn detect_siblings(
         filenames.len()
     );
 
+    // A sibling's subtitle that the parent's own names hold is the
+    // franchise's name, which the parent's own files carry too: "Demon
+    // Slayer: Kimetsu no Yaiba" gives `Kimetsu no Yaiba`, in every file of
+    // the Mugen Train Arc's pack, and "Frieren: Beyond Journey's End" every
+    // file of a Season 2 pack named in English. Routed by it, the parent's
+    // episodes replaced the sibling's on disk.
+    let parent_names: Vec<String> = [
+        &parent_detail.title_romaji,
+        &parent_detail.title_english,
+        &parent_detail.title_native,
+    ]
+    .into_iter()
+    .chain(&parent_detail.synonyms)
+    .map(|name| normalize_subtitle(name))
+    .filter(|name| !name.is_empty())
+    .collect();
+
     // One entry per relation with a usable subtitle, by index into
     // `parent_detail.relations`.
     let mut candidates: Vec<(usize, String, String)> = Vec::new(); // (rel_idx, raw subtitle, normalized needle)
@@ -259,6 +276,14 @@ fn detect_siblings(
                 "auto-expand: subtitle skip rel='{}' reason=empty-needle subtitle='{}'",
                 sibling_title,
                 subtitle
+            );
+            continue;
+        }
+        if parent_names.iter().any(|name| name.contains(&needle)) {
+            tracing::debug!(
+                "auto-expand: subtitle skip rel='{}' reason=in-parents-name needle='{}'",
+                sibling_title,
+                needle
             );
             continue;
         }

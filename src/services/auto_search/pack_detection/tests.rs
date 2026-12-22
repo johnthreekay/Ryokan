@@ -1038,3 +1038,135 @@ fn detect_siblings_subtitle_path_keeps_offset_zero_for_arc_local_numbering() {
             .starts_with("episode-range fallback")
     );
 }
+
+// A prequel whose English title is "<Franchise>: <name>" must not take the
+// parent's own files because they carry that name too.
+#[test]
+fn a_siblings_subtitle_the_parents_name_holds_routes_no_file() {
+    // Kimetsu no Yaiba: Mugen Ressha-hen (TV), AniList 129874, real relations.
+    let mut parent = detail_with_titles(
+        "Demon Slayer: Kimetsu no Yaiba Mugen Train Arc",
+        "Kimetsu no Yaiba: Mugen Ressha-hen (TV)",
+    );
+    parent.id = 129874;
+    parent.format = "TV".to_string();
+    parent.episodes = Some(7);
+    parent.relations = vec![
+        related(
+            101922,
+            "Demon Slayer: Kimetsu no Yaiba",
+            "Kimetsu no Yaiba",
+            "PREQUEL",
+            Some(26),
+        ),
+        related(
+            142329,
+            "Demon Slayer: Kimetsu no Yaiba Entertainment District Arc",
+            "Kimetsu no Yaiba: Yuukaku-hen",
+            "SEQUEL",
+            Some(11),
+        ),
+    ];
+    // The real file list of https://nyaa.si/view/1473803.
+    let files: Vec<String> = [
+        "01v2 (480p) [2E659361]",
+        "02 (480p) [FF80D3F6]",
+        "03 (480p) [64868BB2]",
+        "04 (480p) [BB180C31]",
+        "05 (480p) [8C621300]",
+        "06 (480p) [7EAB48F5]",
+        "07 (480p) [B07007A8]",
+    ]
+    .iter()
+    .map(|tail| format!("[SubsPlease] Kimetsu no Yaiba - Mugen Ressha-hen - {tail}.mkv"))
+    .collect();
+    let siblings = detect_sibling_entries_in_pack(&files, &parent);
+    assert!(
+        siblings.iter().all(|s| s.anilist_id != 101922),
+        "the parent's own episodes 1-7 were routed to season 1: {:?}",
+        siblings
+            .iter()
+            .map(|s| (
+                s.anilist_id,
+                s.matched_subtitle.clone(),
+                s.file_indices.clone()
+            ))
+            .collect::<Vec<_>>()
+    );
+
+    // Frieren 2nd Season (182255) and the neoDESU BD pack (https://nyaa.si/view/2142459).
+    let mut s2 = detail_with_titles(
+        "Frieren: Beyond Journey’s End Season 2",
+        "Sousou no Frieren 2nd Season",
+    );
+    s2.id = 182255;
+    s2.format = "TV".to_string();
+    s2.episodes = Some(10);
+    s2.relations = vec![related(
+        154587,
+        "Frieren: Beyond Journey’s End",
+        "Sousou no Frieren",
+        "PREQUEL",
+        Some(28),
+    )];
+    // neoDESU's names, NH's folder (https://nyaa.si/view/2100466) and
+    // Salieri's `S2 - 01`, which no season guard stops.
+    let packs: [Vec<String>; 3] = [
+        (1..=10)
+            .map(|n| format!("Frieren - Beyond Journey's End - S02E{n:02}.mkv"))
+            .collect(),
+        (1..=10)
+            .map(|n| {
+                format!(
+                    "[NH] Frieren Beyond Journey's End - Season 2 (WEB 1080p x265 10-bit) [Dual-Audio]/[NH] Episode {n:02} [1E7F9B71].mkv"
+                )
+            })
+            .collect(),
+        (1..=10)
+            .map(|n| {
+                format!(
+                    "[Salieri] Frieren - Beyond Journey's End S2 - {n:02} BD (1080p) (HDR) [Dual Audio].mkv"
+                )
+            })
+            .collect(),
+    ];
+    for files in packs {
+        let siblings = detect_sibling_entries_in_pack(&files, &s2);
+        assert!(
+            siblings.iter().all(|s| s.anilist_id != 154587),
+            "Season 2's own files were routed to season 1: {:?}",
+            siblings
+                .iter()
+                .map(|s| (
+                    s.anilist_id,
+                    s.matched_subtitle.clone(),
+                    s.file_indices.clone()
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // A subtitle the parent's names don't hold still routes its files.
+    let mut sc = detail_with_titles(
+        "JoJo's Bizarre Adventure: Stardust Crusaders",
+        "JoJo no Kimyou na Bouken: Stardust Crusaders",
+    );
+    sc.id = 20474;
+    sc.format = "TV".to_string();
+    sc.episodes = Some(24);
+    sc.relations = vec![related(
+        31292,
+        "JoJo's Bizarre Adventure: Diamond is Unbreakable",
+        "JoJo no Kimyou na Bouken: Diamond wa Kudakenai",
+        "SEQUEL",
+        Some(39),
+    )];
+    let files: Vec<String> = (1..=24)
+        .map(|n| format!("[Group] JoJo - Stardust Crusaders - {n:02}.mkv"))
+        .chain((1..=39).map(|n| format!("[Group] JoJo - Diamond is Unbreakable - {n:02}.mkv")))
+        .collect();
+    let siblings = detect_sibling_entries_in_pack(&files, &sc);
+    assert_eq!(siblings.len(), 1);
+    assert_eq!(siblings[0].anilist_id, 31292);
+    assert_eq!(siblings[0].file_indices, (24..63).collect::<Vec<_>>());
+}
