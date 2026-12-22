@@ -2024,4 +2024,25 @@ mod tests {
         let result = classify_old_batch(&db, title).await;
         assert_eq!(result.source, source, "{result:?}");
     }
+
+    /// NH ships BD and WEB encodes, and says which.
+    #[rstest]
+    #[case(
+        "[NH] Frieren: Beyond Journey's End - Season 2 (WEB 1080p x265 10-bit) [Dual-Audio]",
+        "WEB-1080p"
+    )]
+    #[case("[NH] Bad Girl (WEB 1080p x265 10-bit) [Dual-Audio]", "WEB-1080p")]
+    #[case(
+        "[NH] Dungeon People (WEB 1080p x264 10-bit) [Dual-Audio]",
+        "WEB-1080p"
+    )]
+    #[tokio::test]
+    async fn nh_web_encodes_are_web(#[case] title: &str, #[case] label: &str) {
+        let db = migrated_db().await;
+        let result = classify_old_batch(&db, title).await;
+        assert_eq!(result.label(), label, "{result:?}");
+        assert!(!result.needs_review, "{result:?}");
+        // Not listed, so a title with no source is not called BD either.
+        assert!(classify_group(&db, "NH").await.is_none());
+    }
 }

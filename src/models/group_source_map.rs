@@ -158,7 +158,7 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
     ("Judgment", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("MC", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("mottoj", Source::BluRay, 0.95, "TRaSH BD tier 05"),
-    ("NH", Source::BluRay, 0.95, "TRaSH BD tier 05"),
+    // NH (BD tier 05) also ships WEB encodes, so it is left out.
     ("NTRM", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("o7", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("QM", Source::BluRay, 0.95, "TRaSH BD tier 05"),
