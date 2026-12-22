@@ -331,6 +331,50 @@ test('a_proxy_timeout_is_not_a_failed_delete_or_undo', async ({ app, page }) => 
   await expect(toasts).not.toContainText('Restore failed');
 });
 
+// Every delete of an episode's file answers with `detail`.
+async function deletesFile(page, detail) {
+  await page.route('**/api/series/*/delete-file/*', (route) =>
+    route.fulfill({
+      status: 200,
+      headers: {
+        'HX-Trigger': JSON.stringify({
+          'ryokan-episode-deleted': { ok: true, episode_number: 2, episode_numbers: [2], ...detail },
+        }),
+      },
+      body: '',
+    }),
+  );
+}
+
+async function deleteEpisodeTwo(page) {
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    const tr = Array.from(document.querySelectorAll('.episode-table tbody tr')).find(
+      (r) => r.querySelector('.ep-col-num').textContent.trim() === '2',
+    );
+    tr.classList.remove('ep-row-missing', 'ep-row-queued', 'ep-row-unaired');
+    tr.classList.add('ep-row-have');
+  });
+  await row(page, 2).locator('.ep-title-btn').click();
+  await page.locator('#btn-delete-file').click();
+  await page.locator('#ryokan-confirm-yes').click();
+}
+
+// The file is gone, but its download could not be removed from the client.
+// The toast says so and waits to be closed.
+test('a_delete_that_left_its_download_in_the_client_says_so', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7317, title: 'Left Seeding', episodes: 3 });
+  const left = 'A download could not be removed from the download client: connection refused.';
+  await deletesFile(page, { message: `File deleted. ${left}`, download_left: true });
+  await page.clock.install();
+  await page.goto(`/series/${seriesId}`);
+  await deleteEpisodeTwo(page);
+  const toasts = page.locator('#ryokan-toast-stack');
+  await expect(toasts).toContainText('Episode 2 deleted, but not everything was cleaned up');
+  await page.clock.fastForward(60_000);
+  await expect(toasts).toContainText(left);
+});
+
 // The pack file picker over an interactive search. Confirm can be
 // answered after the picker closed (closing is not a cancel), when the
 // search under it may show another episode.

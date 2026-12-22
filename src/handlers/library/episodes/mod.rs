@@ -302,7 +302,15 @@ async fn delete_file_of(
     // the trigger.
     let json_err = |status: axum::http::StatusCode, msg: &str| -> Response {
         if is_htmx {
-            episode_delete_trigger(status, episode_number, &[episode_number], false, msg, None)
+            episode_delete_trigger(
+                status,
+                episode_number,
+                &[episode_number],
+                false,
+                msg,
+                None,
+                false,
+            )
         } else {
             let body = Json(serde_json::json!({"ok": false, "message": msg}));
             (status, body).into_response()
@@ -515,6 +523,8 @@ async fn delete_file_of(
             }
 
             let mut qbit_removed: Vec<String> = Vec::new();
+            // Why each download that is still in its client is.
+            let mut torrent_errors: Vec<String> = Vec::new();
             if !imported_grabs.is_empty() {
                 let mut deleter =
                     crate::services::post_processing::client_cleanup::DownloadDeleter::default();
@@ -558,32 +568,32 @@ async fn delete_file_of(
                         let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
                         continue;
                     }
-                    let Some((client_id, client)) = state
-                        .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
-                        .await
-                    else {
-                        // Marked removed all the same, as after a client's
-                        // error below.
-                        logger::warn(
-                            &state.db,
-                            LogCategory::DownloadClient,
-                            &format!(
-                                "Leaving '{}' where it is: {}",
-                                grab.torrent_name,
-                                state.why_no_grab_client(grab.download_client_id).await
-                            ),
-                            &grab.hash,
-                        )
-                        .await;
-                        let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
-                        continue;
-                    };
                     // A download seen leaving its client is not asked for
                     // again: whatever sits under its hash now is someone
                     // else's, and a delete by hash would take its data.
                     let left_client = grabbed_torrents::client_removed_at(&state.db, grab.id)
                         .await
                         .is_some();
+                    let Some((client_id, client)) = state
+                        .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
+                        .await
+                    else {
+                        // Marked removed all the same, as after a client's
+                        // error below.
+                        if !left_client {
+                            let why = state.why_no_grab_client(grab.download_client_id).await;
+                            logger::warn(
+                                &state.db,
+                                LogCategory::DownloadClient,
+                                &format!("Leaving '{}' where it is: {why}", grab.torrent_name),
+                                &grab.hash,
+                            )
+                            .await;
+                            torrent_errors.push(why);
+                        }
+                        let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
+                        continue;
+                    };
                     let delete_result = if left_client {
                         Ok(false)
                     } else {
@@ -735,6 +745,7 @@ async fn delete_file_of(
                                 &e,
                             )
                             .await;
+                            torrent_errors.push(e);
                         }
                     }
                     let _ = grabbed_torrents::mark_removed(&state.db, grab.id).await;
@@ -773,6 +784,16 @@ async fn delete_file_of(
                         qbit_removed.len()
                     ));
                 }
+                if let Some(why) = torrent_errors.first() {
+                    let more = match torrent_errors.len() - 1 {
+                        0 => String::new(),
+                        n => format!(" (and {n} more)"),
+                    };
+                    msg.push_str(&format!(
+                        " A download could not be removed from the download client: {}{more}.",
+                        why.trim_end_matches('.')
+                    ));
+                }
                 episode_delete_trigger(
                     axum::http::StatusCode::OK,
                     episode_number,
@@ -780,6 +801,7 @@ async fn delete_file_of(
                     true,
                     &msg,
                     recycle_entry_id.as_deref(),
+                    !torrent_errors.is_empty(),
                 )
             } else {
                 (
@@ -789,6 +811,7 @@ async fn delete_file_of(
                         "deleted": file.filename,
                         "episode_numbers": held,
                         "qbit_removed": qbit_removed,
+                        "torrent_errors": torrent_errors,
                         "recycle_entry_id": recycle_entry_id,
                     })),
                 )
@@ -809,6 +832,8 @@ async fn delete_file_of(
 /// never fires. Torrent names are not echoed; the count is enough.
 /// `recycle_entry_id` (8 hex) lets the toast offer Undo. `episode_numbers`
 /// is every episode the file held, or the requested one on an error.
+/// `download_left` is set when a download of the file is still in its
+/// client, which `message` then says.
 fn episode_delete_trigger(
     status: axum::http::StatusCode,
     episode_number: i32,
@@ -816,6 +841,7 @@ fn episode_delete_trigger(
     ok: bool,
     message: &str,
     recycle_entry_id: Option<&str>,
+    download_left: bool,
 ) -> Response {
     let payload = serde_json::json!({
         "ryokan-episode-deleted": {
@@ -824,6 +850,7 @@ fn episode_delete_trigger(
             "episode_numbers": episode_numbers,
             "message": crate::handlers::responses::trigger_message(message),
             "recycle_entry_id": recycle_entry_id,
+            "download_left": download_left,
         }
     });
     let mut resp = Response::new(axum::body::Body::empty());

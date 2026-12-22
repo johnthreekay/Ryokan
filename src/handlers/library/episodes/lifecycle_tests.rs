@@ -30,16 +30,23 @@ struct Recorder {
     /// A statement run when the listing is asked for, to stand in for
     /// work that finishes between the poll's read and its listing.
     on_list: Option<(SqlitePool, &'static str)>,
+    /// Why it gives no list.
+    unlisted: Option<&'static str>,
 }
 
 impl Recorder {
     fn listing(items: Vec<DownloadItem>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new(Self::holding(items))
+    }
+
+    fn holding(items: Vec<DownloadItem>) -> Self {
+        Self {
             items,
             deleted: Mutex::new(Vec::new()),
             usenet: false,
             on_list: None,
-        })
+            unlisted: None,
+        }
     }
 
     fn deleted(&self) -> Vec<String> {
@@ -64,6 +71,9 @@ impl DownloadClient for Recorder {
         Ok(SelectiveOutcome::FullDownload)
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        if let Some(why) = self.unlisted {
+            return Err(why.to_string());
+        }
         if let Some((db, sql)) = &self.on_list {
             sqlx::query(*sql).execute(db).await.unwrap();
         }
@@ -739,6 +749,7 @@ async fn a_grab_imported_while_the_poll_listed_stays_imported() {
              UPDATE episode_quality_tags SET state = 'completed'; \
              UPDATE episode_grab_history SET state = 'completed'",
         )),
+        unlisted: None,
     });
     let state = build_test_app_state(db.clone(), Some(client));
 
@@ -764,6 +775,7 @@ async fn the_poll_follows_a_job_that_was_retried_under_a_new_id() {
         deleted: Mutex::new(Vec::new()),
         usenet: true,
         on_list: None,
+        unlisted: None,
     });
     let state = build_test_app_state(db.clone(), Some(client));
 
@@ -790,6 +802,7 @@ async fn the_poll_knows_a_retried_job_by_the_name_the_client_gave_it() {
             deleted: Mutex::new(Vec::new()),
             usenet: true,
             on_list: None,
+            unlisted: None,
         })
     };
 
@@ -906,6 +919,7 @@ fn usenet_client() -> Arc<Recorder> {
         deleted: Mutex::new(Vec::new()),
         usenet: true,
         on_list: None,
+        unlisted: None,
     })
 }
 
@@ -934,6 +948,96 @@ async fn deleting_a_file_leaves_the_upgrade_in_flight_its_rows() {
         .await
         .unwrap();
     assert_eq!(tag(&lib.db, lib.series_id, 5).await.unwrap().0, "failed");
+}
+
+/// A client whose daemon was just restarted won't give its list, so the
+/// torrent stays in it. The file goes, and the answer says what did not.
+#[tokio::test]
+async fn deleting_a_file_says_when_its_download_stays_in_the_client() {
+    const WHY: &str = "Deluge daemon still starting. Its list may still be missing torrents.";
+    let trigger = async |id: i64, unlisted: Option<&'static str>| {
+        let lib = library(id).await;
+        let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+        let client = Arc::new(Recorder {
+            unlisted,
+            ..Recorder::holding(vec![item(HASH_A, ON_DISK)])
+        });
+        let state = build_test_app_state(lib.db.clone(), Some(client.clone()));
+        let resp = delete_episode_file(State(state), HxRequest(true), Path((id, 5))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!lib.file.exists());
+        assert_eq!(grab_state(&lib.db, grab).await, "removed");
+        let header = resp.headers().get("HX-Trigger").unwrap().to_str().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(header).unwrap();
+        (payload["ryokan-episode-deleted"].clone(), client.deleted())
+    };
+
+    let (said, deleted) = trigger(9032, Some(WHY)).await;
+    assert_eq!(deleted, Vec::<String>::new());
+    assert_eq!(
+        (&said["ok"], &said["download_left"]),
+        (&true.into(), &true.into())
+    );
+    let message = said["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(
+            "A download could not be removed from the download client: could not list the \
+             client's downloads: Deluge daemon still starting. Its list may still be missing \
+             torrents."
+        ),
+        "{message}"
+    );
+
+    let (said, deleted) = trigger(9033, None).await;
+    assert_eq!(deleted, [HASH_A]);
+    assert_eq!(said["download_left"], false);
+    let message = said["message"].as_str().unwrap();
+    assert!(!message.contains("could not be removed"), "{message}");
+}
+
+/// The client is turned off. A torrent still in it is left behind; one
+/// that had left it before, as after its seeding, is not.
+#[tokio::test]
+async fn a_download_that_had_left_a_turned_off_client_is_not_left_behind() {
+    for (id, had_left) in [(9044, false), (9045, true)] {
+        let lib = library(id).await;
+        let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+        sqlx::query(
+            "INSERT OR REPLACE INTO download_clients (id, name, kind, url, enabled) \
+             VALUES (1, 'Old Deluge', 'deluge', 'http://127.0.0.1:9', 0)",
+        )
+        .execute(&lib.db)
+        .await
+        .unwrap();
+        if had_left {
+            grabbed_torrents::stamp_client_removed(&lib.db, grab)
+                .await
+                .unwrap();
+        }
+        let state = build_test_app_state(lib.db.clone(), None);
+
+        let resp = delete_episode_file(State(state), HxRequest(true), Path((id, 5))).await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!lib.file.exists());
+        assert_eq!(grab_state(&lib.db, grab).await, "removed");
+        let header = resp.headers().get("HX-Trigger").unwrap().to_str().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(header).unwrap();
+        let said = &payload["ryokan-episode-deleted"];
+        assert_eq!(said["download_left"], !had_left, "{said}");
+        let message = said["message"].as_str().unwrap();
+        assert_eq!(
+            message.contains("its download client (Old Deluge) is turned off"),
+            !had_left,
+            "{message}"
+        );
+        let logged: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE message LIKE 'Leaving %'")
+                .fetch_one(&lib.db)
+                .await
+                .unwrap();
+        assert_eq!(logged, i64::from(!had_left));
+    }
 }
 
 #[tokio::test]
@@ -1344,6 +1448,7 @@ async fn cancel_leaves_a_download_that_was_imported_since_it_looked() {
             db.clone(),
             "UPDATE grabbed_torrents SET state = 'imported' WHERE hash != ''",
         )),
+        unlisted: None,
     });
     let state = build_test_app_state(db.clone(), Some(client.clone()));
 

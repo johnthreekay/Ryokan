@@ -378,16 +378,21 @@ if (!window.__ryokanSeriesListeners) {
             ? `Episodes ${held[0]}-${held[held.length - 1]}`
             : (epNum ? `Episode ${epNum}` : '');
         // When the file went to the recycle bin, the toast offers Undo
-        // (restore in place) and stays longer.
+        // (restore in place) and stays longer. One that says a download is
+        // still in its client stays until it is closed, as after a series
+        // is removed.
         const entryId = detail.recycle_entry_id;
+        const left = !!detail.download_left;
         window.ryokanToast({
-            kind: 'success',
+            kind: left ? 'warn' : 'success',
             category: 'library',
-            title: label
-                ? (entryId ? `${label} moved to the recycle bin` : `${label} deleted`)
-                : 'Episode deleted',
+            title: left
+                ? `${label || 'Episode'} deleted, but not everything was cleaned up`
+                : label
+                    ? (entryId ? `${label} moved to the recycle bin` : `${label} deleted`)
+                    : 'Episode deleted',
             body: detail.message || 'File removed from disk.',
-            duration: entryId ? 10000 : 4000,
+            duration: left ? 0 : (entryId ? 10000 : 4000),
             action: entryId ? {
                 label: 'Undo',
                 onClick: function (handle) {
