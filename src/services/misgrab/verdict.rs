@@ -16,7 +16,7 @@ use crate::services::auto_search::{
     distinctive_overlap_ratio, is_generic_title_token, is_media_filename, normalize_title,
     token_set,
 };
-use crate::services::{library_link, release_title};
+use crate::services::{library_link, media, release_title};
 
 /// A media file "names something" when this many content tokens survive
 /// the noise filters.
@@ -348,6 +348,16 @@ pub(crate) fn claimed_title_tokens(
     out
 }
 
+/// Whether a word labels a part of a disc pack: what its extras are called
+/// (`menu`, `trailer`), or the episodes and medium of a volume (`21-24TV`,
+/// normalized to `2124tv`). In a pack named in Chinese these can be the only
+/// Latin words, and they name no other show.
+fn is_pack_label(t: &str) -> bool {
+    let medium = t.trim_start_matches(|c: char| c.is_ascii_digit());
+    (medium.len() < t.len() && matches!(medium, "tv" | "bd" | "dvd" | "ova"))
+        || media::path_names_extras(&format!("{t}/"))
+}
+
 /// The title tokens one folder or file name claims.
 fn segment_title_tokens(segment: &str, known: &HashSet<String>) -> HashSet<String> {
     let Some(title) = library_link::extract_anime_title(segment) else {
@@ -365,6 +375,7 @@ fn segment_title_tokens(segment: &str, known: &HashSet<String>) -> HashSet<Strin
         return HashSet::new();
     }
     let mut tokens = content_tokens(&normalized);
+    tokens.retain(|t| known.contains(t) || !is_pack_label(t));
     tokens.extend(
         joined_words(&normalized)
             .into_iter()
@@ -922,6 +933,68 @@ mod tests {
             0,
         );
         assert!(matches!(v, Verdict::Misgrab { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn a_disc_packs_labels_do_not_name_another_show() {
+        // A real volume (nyaa.si/view/1842675), its videos only. Everything
+        // but the labels is Chinese.
+        const ROOT: &str =
+            "[DBD-Raws][葬送的芙莉莲][21-24TV][BOX6][1080P][BDRip][HEVC-10bit][FLAC][MKV]";
+        let frieren = &[
+            "Sousou no Frieren",
+            "Frieren: Beyond Journey's End",
+            "葬送のフリーレン",
+            "Frieren at the Funeral",
+        ];
+        let related = &[
+            "Sousou no Frieren: ●● no Mahou",
+            "Sousou no Frieren 2nd Season",
+        ];
+        let files = [
+            "PV/[DBD-Raws][葬送的芙莉莲][PV][25][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "PV/[DBD-Raws][葬送的芙莉莲][PV][26][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "PV/[DBD-Raws][葬送的芙莉莲][PV][27][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "PV/[DBD-Raws][葬送的芙莉莲][PV][28][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "PV/[DBD-Raws][葬送的芙莉莲][PV][29][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "menu/[DBD-Raws][葬送的芙莉莲][menu][06][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "～●●的魔法/[DBD-Raws][葬送的芙莉莲][～●●的魔法][09][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "～●●的魔法/[DBD-Raws][葬送的芙莉莲][～●●的魔法][10][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][葬送的芙莉莲][21][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][葬送的芙莉莲][22][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][葬送的芙莉莲][23][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+            "[DBD-Raws][葬送的芙莉莲][24][1080P][BDRip][HEVC-10bit][FLACx2].mkv",
+        ]
+        .map(|file| format!("{ROOT}/{file}"));
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let v = run(frieren, related, &files, 1);
+        assert!(matches!(v, Verdict::Unverifiable { .. }), "{v:?}");
+
+        // The same labels around another show's name spare nothing.
+        let v = run(
+            frieren,
+            related,
+            &[
+                "[Group][Grisaia Phantom Trigger][01-12TV][1080P]/menu/[Group][Grisaia Phantom Trigger][menu][06][1080P].mkv",
+                "[Group][Grisaia Phantom Trigger][01-12TV][1080P]/[Group][Grisaia Phantom Trigger][01][1080P].mkv",
+            ],
+            1,
+        );
+        assert!(matches!(v, Verdict::Misgrab { .. }), "{v:?}");
+    }
+
+    #[test]
+    fn a_label_word_in_the_shows_own_name_still_names_it() {
+        let v = run(
+            &[
+                "Emiya-san Chi no Kyou no Gohan",
+                "Today's Menu for the Emiya Family",
+            ],
+            &[],
+            &["[Group][Emiya Menu][01][1080P].mkv"],
+            0,
+        );
+        assert!(!v.is_misgrab(), "{v:?}");
     }
 
     #[test]
