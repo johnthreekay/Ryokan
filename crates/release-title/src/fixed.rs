@@ -1,7 +1,7 @@
 //! Readings the previous parsers got wrong, one named test per reason,
 //! each with a few titles. The corpus snapshot pins the rest.
 
-use super::{named_season, parse};
+use super::{disc_seasons, named_season, parse};
 
 fn episodes(title: &str) -> Vec<i32> {
     let mut eps: Vec<i32> = parse(title).release_episodes().into_iter().collect();
@@ -548,6 +548,7 @@ fn roman_season_beside_a_volume() {
         "Mob Psycho 100 II Disc2",
         "Mob Psycho 100 II BD1",
         "MOB_PSYCHO_100_II_VOL1",
+        "MOB_PSYCHO_100_II_D1",
         "[BDMV][Mob Psycho 100 II][Vol.1-Vol.6 Fin]",
         "Blue Box II [BDMV]",
     ] {
@@ -693,4 +694,52 @@ fn season_words_alone() {
     ] {
         assert!(!super::is_season_words(text), "{text}");
     }
+}
+
+/// Every season on a disc or in a box, for the delete of a series' files.
+/// A release's reading stays as it was: one disc is no season pack.
+#[test]
+fn the_seasons_a_disc_or_box_holds() {
+    for (name, seasons) in [
+        ("Mob.Psycho.100.S02D01.COMPLETE.BLURAY", &[2][..]),
+        ("Mob Psycho 100 S2D1.iso", &[2]),
+        ("S02-D01", &[2]),
+        ("S02D01-D04", &[2]),
+        ("S2Disc1", &[2]),
+        ("S01D01-S02D04", &[1, 2]),
+        ("MOB_PSYCHO_100_S2_D1", &[2]),
+        ("MOB_PSYCHO_100_II_D1", &[2]),
+        ("Mob Psycho 100 S1+S2 [BDMV]", &[1, 2]),
+        ("Mob Psycho 100 S01-S03 [BDMV]", &[1, 2, 3]),
+        ("Season 1 & 2 [BDMV]", &[1, 2]),
+        // Boxes as they are named on Nyaa.
+        (
+            "[Trix] Clannad (S01+02+OVAs+Movie) (COMPLETE) [Dual Audio] (BD 1080p AV1)",
+            &[1, 2],
+        ),
+        (
+            "CAT'S EYE: Season 1 + 2 (1983-1984) (Discotek Media, US)",
+            &[1, 2],
+        ),
+        (
+            "[hchcsen] Lagrange The Flower of Rin-ne Season 1 and 2 (BD 1080p)",
+            &[1, 2],
+        ),
+        // The number counts the OVAs.
+        (
+            "[/a/nonymous] Strawberry Marshmallow (2005) S01+ 2 OVAs (480p DVD Remux 2.0 AC-3)",
+            &[1],
+        ),
+        ("Mob.Psycho.100.S01D02.COMPLETE.BLURAY", &[1]),
+        ("MOB_PSYCHO_100_D2", &[]),
+        ("Mob Psycho 100 Disc 2", &[]),
+        ("Mob Psycho 100 Vol.1 & 2 [BDMV]", &[]),
+        ("Mob Psycho 100 Part 2", &[]),
+        ("VTS_02_1.VOB", &[]),
+    ] {
+        let read: Vec<i32> = disc_seasons(name).into_iter().collect();
+        assert_eq!(read, seasons, "{name}");
+    }
+    let disc = parse("Mob.Psycho.100.S02D01.1080p.BluRay");
+    assert!(disc.seasons.numbers.is_empty() && !disc.is_batch());
 }

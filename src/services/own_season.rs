@@ -373,17 +373,16 @@ impl OwnSeason {
             return names.imported(file) || !shares.gives_away(season.unwrap_or(1), file);
         }
         let has_it = shares.has(season.unwrap_or(1), file);
-        self.deletes_of(file, season, base_name(file), has_it, names)
+        self.deletes_of(file, season, has_it, names)
     }
 
-    /// [`OwnSeason::deletes`] for a file of `season`, which `name` says: its
-    /// own name, or a folder's. `has_it` is the mappings' word on whether
+    /// [`OwnSeason::deletes`] for a file of `season`, by its own name or the
+    /// `Season N` folder it is in. `has_it` is the mappings' word on whether
     /// the series, and no other entry, has what is in it.
     fn deletes_of(
         &self,
         file: &EpisodeFile,
         season: Option<i32>,
-        name: &str,
         has_it: Option<bool>,
         names: &ReleaseNames,
     ) -> bool {
@@ -394,15 +393,43 @@ impl OwnSeason {
                     || has_it.unwrap_or(!first_seasons || self.names_its_season(file))
             }
             Owner::Unclear => season.is_some_and(|season| {
-                let names_this_part = self.later_part
-                    && self.unclear.contains(&season)
-                    && file.season_number.is_none()
-                    && names_a_later_part(name);
-                let alone = self.alone.contains(&season) && has_it != Some(false);
-                alone || names_this_part
+                self.has_alone(season, has_it)
+                    || file.season_number.is_none() && self.is_this_part(season, base_name(file))
             }),
             Owner::OtherSeason => false,
         }
+    }
+
+    /// Whether what is in the release folder `name`, named for `season`,
+    /// goes with the series. The folder's name alone says: a file in it that
+    /// is called otherwise (`Show S1 [BDMV]/Show II - PV.mkv`) is no word on
+    /// the disc beside it. `number` is an episode's that is tagged with the
+    /// season, 0 for any other file, and `has_it` as in
+    /// [`OwnSeason::deletes_of`].
+    fn deletes_folder(&self, season: i32, name: &str, number: i32, has_it: Option<bool>) -> bool {
+        let own = match self.owner(Some(season), number, number) {
+            Owner::Series { .. } => has_it != Some(false) && !self.is_the_first_ones(season),
+            Owner::Unclear => self.has_alone(season, has_it) || self.is_this_part(season, name),
+            Owner::OtherSeason => false,
+        };
+        own && !self.is_another_part(season, name)
+    }
+
+    /// Whether the mappings give an unclear `season` to this entry alone.
+    fn has_alone(&self, season: i32, has_it: Option<bool>) -> bool {
+        self.alone.contains(&season) && has_it != Some(false)
+    }
+
+    /// Whether a release folder named for `season` is the first season's,
+    /// and the series is a later one.
+    fn is_the_first_ones(&self, season: i32) -> bool {
+        self.later && season == 1
+    }
+
+    /// Whether `name`, of a season the series shares with an earlier part,
+    /// is that of a later part, as the series is.
+    fn is_this_part(&self, season: i32, name: &str) -> bool {
+        self.later_part && self.unclear.contains(&season) && names_a_later_part(name)
     }
 
     /// Whether the series is known to be a later season. A file that says
@@ -411,14 +438,16 @@ impl OwnSeason {
         self.later
     }
 
-    /// Whether the show's name in the file says the series' own later
+    /// Whether the show's name in the file ends in the series' own later
     /// season: `Mob Psycho 100 II - S01E03.mkv` is under Ryokan's naming,
-    /// which tags every series `S01`, and not the first season's.
+    /// which tags every series `S01`, and not the first season's. With more
+    /// after the season (`Mob Psycho 100 II - The First Spirits`) it can be
+    /// a film's or an OVA's, an entry of its own.
     fn names_its_season(&self, file: &EpisodeFile) -> bool {
         release_title::parse(base_name(file))
             .series_title
             .is_some_and(|show| {
-                release_title::named_season(&show).is_some_and(|s| self.own.contains(&s))
+                season_at_the_end(&show).is_some_and(|s| self.own.contains(&s))
                     && !names_a_later_part(&show)
             })
     }
@@ -1118,6 +1147,25 @@ fn last_segment(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// The path of the `Season N` folder a file is in, with its `/`. Empty when
+/// it is in none.
+fn season_folder(path: &str) -> &str {
+    path.rmatch_indices('/')
+        .map(|(slash, _)| &path[..=slash])
+        .find(|folder| folder_season(last_segment(folder)).is_some())
+        .unwrap_or_default()
+}
+
+/// The season a show's name ends in: 2 for `Show II` and `Show 2nd Season`,
+/// none for `Show II - Subtitle`.
+fn season_at_the_end(show: &str) -> Option<i32> {
+    let season = release_title::named_season(show)?;
+    let before = show.trim_end().rsplit_once(char::is_whitespace);
+    before
+        .is_none_or(|(before, _)| release_title::named_season(before) != Some(season))
+        .then_some(season)
+}
+
 /// `Show Season 3 Part 2`: a name or file of a season's second part or
 /// later. A volume is not a part (`Show Season 3 Vol.2`).
 fn names_a_later_part(name: &str) -> bool {
@@ -1349,23 +1397,36 @@ async fn episodes_to_delete(
             season: of,
             folder,
         } = *other;
+        let release = !folder.is_empty();
+        let within = if release {
+            folder
+        } else {
+            season_folder(&file.filename)
+        };
         // A season's NCOP goes where its episodes go.
         let beside_own = file.episode_number <= 0
+            && !(release && season.is_the_first_ones(of))
             && go
                 .iter()
-                .any(|f| season_of_name(f) == Some(of) && f.filename.starts_with(folder));
-        let name = if folder.is_empty() {
-            base_name(file)
+                .any(|f| season_of_name(f) == Some(of) && f.filename.starts_with(within));
+        // A disc has all of its season, and only an episode's tag says less.
+        let tagged = file.tag_season() == Some(of);
+        let number = if release && !tagged {
+            0
         } else {
-            last_segment(folder)
+            file.episode_number
         };
-        let has_it = if file.episode_number > 0 {
+        let has_it = if number > 0 {
             shares.has(of, file)
         } else {
             shares.has_all_of(of)
         };
-        let goes = season.deletes_of(file, Some(of), name, has_it, &names)
-            && !season.is_another_part(of, name);
+        let goes = if release {
+            season.deletes_folder(of, last_segment(folder), number, has_it)
+        } else {
+            season.deletes_of(file, Some(of), has_it, &names)
+                && !season.is_another_part(of, base_name(file))
+        };
         !beside_own && !goes
     });
     ToDelete {
@@ -1388,11 +1449,12 @@ struct OtherSeason<'a> {
 /// The seasons the videos no page lists are of. The files of a disc are
 /// called alike on every disc, so the folder it was put in as released
 /// (`Show S2 [BDMV]/BDMV/STREAM/00001.m2ts`) is often all that says one.
-/// Every name on the way counts, not only the nearest: a wrong guess here
-/// deletes a season. A special says nothing.
+/// Every name on the way counts, not only the nearest, and every season in
+/// it (`Show S1+S2 [BDMV]`): a wrong guess here deletes a season, so where
+/// two disagree the video is neither's to take. A special says nothing.
 fn seasons_of_others(others: &[EpisodeFile]) -> Vec<OtherSeason<'_>> {
-    let mut read: HashMap<&str, Option<i32>> = HashMap::new();
-    let mut asked: HashSet<&str> = HashSet::new();
+    let mut read: HashMap<&str, BTreeSet<i32>> = HashMap::new();
+    let mut asked: HashSet<(&str, bool)> = HashSet::new();
     let mut found = Vec::new();
     for file in others.iter().filter(|file| !file.is_special) {
         let path = file.filename.as_str();
@@ -1401,40 +1463,36 @@ fn seasons_of_others(others: &[EpisodeFile]) -> Vec<OtherSeason<'_>> {
             season,
             folder,
         };
-        let folders = path.match_indices('/').filter_map(|(slash, _)| {
+        let tagged = file.tag_season().is_some();
+        for (slash, _) in path.match_indices('/') {
             let folder = &path[..=slash];
-            let season = *read
+            // One of a disc's many files answers for its folder, and one of
+            // the extras in it.
+            if !tagged && !asked.insert((folder, file.episode_number > 0)) {
+                continue;
+            }
+            let seasons = read
                 .entry(folder)
-                .or_insert_with(|| season_of_folder(last_segment(folder)));
-            Some(of(season?, folder))
-        });
+                .or_insert_with(|| seasons_of_folder(last_segment(folder)));
+            found.extend(seasons.iter().map(|&season| of(season, folder)));
+        }
+        let mut own = BTreeSet::from_iter(file.season_number);
         // An extra's own name is not asked. A disc image is a season or a
         // volume and has no number (`Show S2.iso`), so its name counts.
-        let named = (!is_library_file(Path::new(path)))
-            .then(|| release_title::named_season(base_name(file)))
-            .flatten();
-        let own = [file.season_number, named].into_iter().flatten();
-        let mut seasons: Vec<_> = folders.chain(own.map(|season| of(season, ""))).collect();
-        // Every series has a `Season 01` in Ryokan's own naming: beside a
-        // later season it says nothing.
-        if seasons.iter().any(|other| other.season > 1) {
-            seasons.retain(|other| other.season > 1);
+        if !is_library_file(Path::new(path)) {
+            own.extend(release_title::disc_seasons(base_name(file)));
         }
-        // One of a disc's many files answers for its folder.
-        seasons.retain(|other| {
-            other.folder.is_empty() || file.episode_number > 0 || asked.insert(other.folder)
-        });
-        found.extend(seasons);
+        found.extend(own.into_iter().map(|season| of(season, "")));
     }
     found
 }
 
-/// The season a folder named as a release is named for (`Show S2 [BDMV]`).
+/// The seasons a folder named as a release is named for (`Show S2 [BDMV]`).
 /// The scan has read a plain `Season 2` (`EpisodeFile::season_number`).
-fn season_of_folder(name: &str) -> Option<i32> {
+fn seasons_of_folder(name: &str) -> BTreeSet<i32> {
     match folder_season(name) {
-        Some(_) => None,
-        None => release_title::named_season(name),
+        Some(_) => BTreeSet::new(),
+        None => release_title::disc_seasons(name),
     }
 }
 
@@ -1810,10 +1868,12 @@ mod tests {
     /// Whether a series folder that holds `others` beside `files` goes
     /// whole with the series.
     async fn goes_whole(db: &SqlitePool, id: i64, files: &[&str], others: &[&str]) -> bool {
-        let at = |path: &&str| EpisodeFile {
-            filename: path.to_string(),
-            season_number: path.rsplit('/').skip(1).find_map(folder_season),
-            ..file(None, 0, 0)
+        let at = |path: &&str| {
+            EpisodeFile::at(path).unwrap_or_else(|| EpisodeFile {
+                filename: path.to_string(),
+                season_number: path.rsplit('/').skip(1).find_map(folder_season),
+                ..file(None, 0, 0)
+            })
         };
         let files = files.iter().filter_map(|path| EpisodeFile::at(path));
         let others: Vec<_> = others.iter().map(at).collect();
@@ -1854,6 +1914,32 @@ mod tests {
         anibridge::clear_cache_for_tests().await;
     }
 
+    /// A loose file in a folder of the first season's is called for the
+    /// second: that is no word on the disc beside it, whichever is read
+    /// first.
+    #[tokio::test]
+    async fn a_folder_that_names_its_season_is_judged_by_its_name() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_placements_for_tests(&[(2, 900, 2, Some(0))]).await;
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 2, "Show II").await;
+        let own = "Season 2/Show - S02E01.mkv";
+        let disc = "Show S1 [BDMV]/VIDEO_TS/VTS_01_1.VOB";
+        let loose = "Show S1 [BDMV]/Show II - PV.mkv";
+        for others in [[loose, disc], [disc, loose]] {
+            assert!(!goes_whole(&db, id, &[own], &others).await, "{others:?}");
+        }
+        let episode = "Show S1 [BDMV]/Show II - S01E03.mkv";
+        assert!(!goes_whole(&db, id, &[own, episode], &[disc]).await);
+        // In a folder of the series' own, the disc and the extra go.
+        let others = [
+            "Show S2 [BDMV]/Show - PV.mkv",
+            "Show S2 [BDMV]/VIDEO_TS/VTS_01_1.VOB",
+        ];
+        assert!(goes_whole(&db, id, &[own], &others).await);
+        anibridge::clear_cache_for_tests().await;
+    }
+
     /// A folder of a season's extras goes with the episodes in it, and
     /// not with one kept elsewhere.
     #[tokio::test]
@@ -1870,6 +1956,9 @@ mod tests {
         )
         .await;
         let extra = ["Show S06 [BD]/Show - NCOP.mkv"];
+        // An episode in another container is told by its own tag there.
+        assert!(goes_whole(&db, id, &[], &["Show S06 [BD]/Show - S06E08.m2ts"]).await);
+        assert!(!goes_whole(&db, id, &[], &["Show S06 [BD]/Show - S06E01.m2ts"]).await);
         // The folder's season is an untagged file's too.
         for beside in [
             "Show S06 [BD]/Show - S06E08.mkv",
@@ -1879,6 +1968,26 @@ mod tests {
         }
         assert!(!goes_whole(&db, id, &["Show - S06E08.mkv"], &extra).await);
         anibridge::clear_cache_for_tests().await;
+    }
+
+    /// A film or an OVA is named for the season it follows, and is an entry
+    /// of its own.
+    #[test]
+    fn a_name_that_goes_on_after_its_season_is_not_the_season_s() {
+        for (show, season) in [
+            ("Mob Psycho 100 II", Some(2)),
+            ("Mob Psycho 100 2nd Season", Some(2)),
+            ("Mob Psycho 100 Season 2", Some(2)),
+            ("Mob Psycho 100", None),
+            (
+                "Mob Psycho 100 II - The First Spirits and Such Company Trip",
+                None,
+            ),
+            ("Mob Psycho 100 Season 2 OVA", None),
+            ("Date A Live II - Kurumi Star Festival", None),
+        ] {
+            assert_eq!(season_at_the_end(show), season, "{show}");
+        }
     }
 
     #[tokio::test]

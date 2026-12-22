@@ -2361,14 +2361,75 @@ fn names_a_volume(ctx: &Ctx, i: usize) -> bool {
 }
 
 /// Whether a volume's or disc's number starts at token `i`: `Vol.1`, `Disc
-/// 2`, `Disc2`, `BD1`.
+/// 2`, `Disc2`, `BD1`, `D1`.
 fn numbers_a_volume(ctx: &Ctx, i: usize) -> bool {
     let lower = ctx.toks[i].lower.as_str();
     let glued_to = lower.trim_end_matches(|c: char| c.is_ascii_digit());
     if glued_to.len() < lower.len() {
-        return matches!(glued_to, "vol" | "volume" | "disc" | "disk" | "bd" | "dvd");
+        return is_volume_label(glued_to);
     }
     names_a_volume(ctx, i) && ctx.next(i).is_some_and(|k| ctx.num(k).is_some())
+}
+
+/// A word a volume's or disc's number is glued to: `Vol1`, `Disc2`, `D1`.
+fn is_volume_label(word: &str) -> bool {
+    matches!(
+        word,
+        "vol" | "volume" | "disc" | "disk" | "d" | "bd" | "dvd"
+    )
+}
+
+/// The seasons a disc's or box's name gives that no release rule reads: a
+/// disc tag's (`S02D01`, `S01D01-S02D04`) and the bare numbers after a
+/// season's (`S01+02`, `Season 1 and 2`). Not a count: `S01 + 2 OVAs`.
+pub(super) fn disc_seasons(name: &str) -> Vec<u32> {
+    let norm = normalize(name);
+    let lexed = lex(&norm.text);
+    let toks = &lexed.toks;
+    let joins = |i: usize| {
+        toks.get(i)
+            .is_some_and(|t| matches!(t.kind, Kind::Plus | Kind::Amp) || t.lower == "and")
+    };
+    let counts = |i: usize| {
+        toks.get(i).is_some_and(|t| {
+            t.lower.ends_with('s') && matches!(classify(t), Class::Special | Class::Movies)
+        })
+    };
+    let mut found = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        found.extend(disc_tags(&tok.lower));
+        let mut op = match classify(tok) {
+            Class::SeasonShort(_) => i + 1,
+            Class::SeasonWord => i + 2,
+            _ => continue,
+        };
+        while joins(op)
+            && let Some((n, ..)) = toks.get(op + 1).and_then(Tok::num)
+            && n <= MAX_SEASON
+            && !counts(op + 2)
+        {
+            found.push(n);
+            op += 2;
+        }
+    }
+    found
+}
+
+/// The seasons of the disc tags in a word: `s02d01`, `s2disc1`, `s02-d01`,
+/// `s01d01-s02d04`.
+fn disc_tags(word: &str) -> impl Iterator<Item = u32> {
+    word.match_indices('s').filter_map(move |(at, _)| {
+        if at > 0 && !word[..at].ends_with('-') {
+            return None;
+        }
+        let rest = &word[at + 1..];
+        let (season, disc) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit())?);
+        let disc = disc.strip_prefix('-').unwrap_or(disc);
+        let (label, number) = disc.split_at(disc.find(|c: char| !c.is_ascii_alphabetic())?);
+        let season = season.parse().ok().filter(|n| *n <= MAX_SEASON)?;
+        (is_volume_label(label) && number.starts_with(|c: char| c.is_ascii_digit()))
+            .then_some(season)
+    })
 }
 
 // ── Specials ───────────────────────────────────────────────────────────

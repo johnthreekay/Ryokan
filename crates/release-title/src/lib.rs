@@ -25,7 +25,7 @@ mod normalize;
 mod rules;
 mod vocab;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 pub use anchors::{ExtraNumber, SeriesAnchors};
 pub use file_mode::ReleaseRevision;
@@ -338,6 +338,25 @@ pub fn named_season(name: &str) -> Option<i32> {
             unread.then(|| season_marker(show))?
         }),
     }
+}
+
+/// Every season the name of a disc, or of a folder of them, says is in it:
+/// [`named_season`]'s, each one of a box (`Show S1+S2 [BDMV]`, `Season 1 &
+/// 2`) and a disc tag's (`Show.S02D01`). For a reader that must not miss
+/// one. A release's title is not read so: one disc is no season pack.
+pub fn disc_seasons(name: &str) -> BTreeSet<i32> {
+    let mut seasons = parse(name).seasons;
+    if seasons.hint_only {
+        seasons.numbers.clear();
+    }
+    let unread = rules::disc_seasons(name).into_iter().map(|n| n as i32);
+    seasons
+        .numbers
+        .into_iter()
+        .chain(named_season(name))
+        .chain(unread)
+        .filter(|season| *season > 0)
+        .collect()
 }
 
 impl ParsedTitle {
