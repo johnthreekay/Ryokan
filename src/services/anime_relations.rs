@@ -220,11 +220,11 @@ impl Offset {
     }
 }
 
-/// Destination id to offset.
+/// Destination id to its rules, the largest offset first.
 #[derive(Debug, Default)]
 pub struct Index {
-    by_anilist: HashMap<i64, Offset>,
-    by_mal: HashMap<i64, Offset>,
+    by_anilist: HashMap<i64, Vec<Offset>>,
+    by_mal: HashMap<i64, Vec<Offset>>,
 }
 
 impl Index {
@@ -244,27 +244,18 @@ impl Index {
                 dst_end: rule.dst_range.end,
             };
             if let Some(al) = rule.dst.anilist {
-                index
-                    .by_anilist
-                    .entry(al)
-                    .and_modify(|o| {
-                        if offset.episodes > o.episodes {
-                            *o = offset;
-                        }
-                    })
-                    .or_insert(offset);
+                index.by_anilist.entry(al).or_default().push(offset);
             }
             if let Some(mal) = rule.dst.mal {
-                index
-                    .by_mal
-                    .entry(mal)
-                    .and_modify(|o| {
-                        if offset.episodes > o.episodes {
-                            *o = offset;
-                        }
-                    })
-                    .or_insert(offset);
+                index.by_mal.entry(mal).or_default().push(offset);
             }
+        }
+        for rules in index
+            .by_anilist
+            .values_mut()
+            .chain(index.by_mal.values_mut())
+        {
+            rules.sort_by_key(|o| std::cmp::Reverse(o.episodes));
         }
         index
     }
@@ -272,15 +263,21 @@ impl Index {
     /// By AniList id, then MAL id. A negative `anilist_id` (the `-mal_id`
     /// sentinel) doubles as the MAL id when the row carries none.
     pub fn lookup(&self, anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
+        self.lookup_all(anilist_id, mal_id).first().copied()
+    }
+
+    /// Every rule [`Index::lookup`] picks from.
+    pub fn lookup_all(&self, anilist_id: i64, mal_id: Option<i64>) -> &[Offset] {
         if anilist_id > 0
-            && let Some(o) = self.by_anilist.get(&anilist_id)
+            && let Some(rules) = self.by_anilist.get(&anilist_id)
         {
-            return Some(*o);
+            return rules;
         }
         let mal = mal_id
             .filter(|m| *m > 0)
             .or_else(|| (anilist_id < 0).then_some(-anilist_id));
-        mal.and_then(|m| self.by_mal.get(&m).copied())
+        mal.and_then(|m| self.by_mal.get(&m))
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn len(&self) -> usize {
@@ -298,6 +295,13 @@ static INDEX: LazyLock<Index> = LazyLock::new(|| Index::build(&parse(RULES_TEXT)
 /// The rule offset whose destination is this entry, if any.
 pub fn offset_for(anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
     INDEX.lookup(anilist_id, mal_id)
+}
+
+/// Every rule whose destination is this entry, the largest offset first:
+/// an entry two others come before has one from each (`Durarara!!x2
+/// Ketsu` counts on from Shou by 24 episodes).
+pub fn offsets_for(anilist_id: i64, mal_id: Option<i64>) -> &'static [Offset] {
+    INDEX.lookup_all(anilist_id, mal_id)
 }
 
 /// [`offset_for`], less a rule that describes another entry than AniList's

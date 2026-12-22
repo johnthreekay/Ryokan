@@ -80,7 +80,7 @@ missed [112296] [112296: rival 21815 (marker)] relatives [18277: rival 112296 (n
     Strike the Blood IV Episode 6 - English
 missed [112301, 130588] [112301: rival 130590 (structure)] relatives [] x1
     [Yameii] The Misfit of Demon King Academy - S02E24 [English Dub] [CR WEB-DL 1080p] [63AFFF10] (Maou Gakuin no Futekigousha II)
-missed [112325] [112325: rival 140085 (structure)] relatives [] x5
+missed [112325] [112325: rival 172187 (structure)] relatives [] x5
     Shadowverse - S02E86 - 1080p WEB x264 -NanDesuKa (CR).mkv
 missed [112716] [112716: rival 11021 (names_more)] relatives [] x1
     [Leopard-Raws] Muv-Luv Alternative - Total Eclipse (TX 1280x720 x264 AAC) Subtitles Only
@@ -190,6 +190,8 @@ missed [1460] [1460: rival 1459 (marker)] relatives [1459: target] x1
     Tekkaman.Blade.II.S01.1080p.BluRay.REMUX.AVC.FLAC.2.0-NAN0
 missed [146409] [146409: rival 153499 (structure)] relatives [153499: target] x1
     [YueHuang] 神印王座 | Shen Yin Wangzuo | Throne of Seal - 86 (4K | 2160p)
+missed [147103, 169441] [147103: rival 167486 (structure)] relatives [] x1
+    [ex-GJM] Watashi no Shiawase na Kekkon (My Happy Marriage) - 13 (OVA) [6A355318].mkv
 missed [14741, 15687, 15879, 16934, 19021, 20582, 20660, 20777, 20889, 98762] [14741: rival 18671 (names_more)] relatives [18671: target] x2
     [Kametsu] Love, Chunibyo & Other Delusions! Heart Throb v2 [BD 720p][Hi10][Dual]
 missed [1481, 1920, 1921, 1922, 1923, 1924, 1925, 6566, 6567] [1921: rival 1293 (names_fully)] relatives [1293: target] x2
@@ -400,6 +402,8 @@ missed [21355, 108632, 119661, 163134, 189046] [21355: rival 210687 (names_fully
     [Shaula Armpits Worshipper] Re⁚Zero kara Hajimeru Isekai Seikatsu S4 - Break Time Vol. 1 & Vol. 2 - Episode 1-8 [BD 1920x1080 x264 FLAC]
 missed [21366] [21366: rival 98478 (structure)] relatives [] x1
     [neoHEVC] March Comes in Like a Lion [Season 2] [BD 1080p x265 HEVC AAC] [Dual Audio]
+missed [21406] [21406: rival 98536 (structure)] relatives [] x1
+    [Asenshi] Amanchu! - 13 (OVA) [BD 1080p AAC] [C026BE2C].mkv
 missed [21459] [21459: rival 104276 (structure)] relatives [] x1
     [BlackRabbit] My Hero Academia (2016) - S04 [WEBDL-1080p][Opus 2.0][AV1]
 missed [21459] [21459: rival 126659 (names_more)] relatives [] x1
@@ -484,7 +488,7 @@ missed [331] [331: rival 98144 (structure)] relatives [] x1
     [Okay-Subs] Mahoujin Guru Guru (2017) (BD 1080p)
 missed [3421] [3421: rival 1486 (names_fully)] relatives [] x1
     [BDMV] Kodomo no Omocha (Kodocha)
-missed [3455] [3455: rival 13663 (names_more)] relatives [13663: rival 20995 (names_more), 20995: target, 100659: rival 3455 (structure)] x1
+missed [3455] [3455: rival 13663 (names_more)] relatives [13663: rival 21852 (names_more), 20995: rival 21852 (structure), 100659: rival 3455 (structure)] x1
     [Ohys-Raws] To Love-Ru Trouble - Darkness 2nd EP 13 (BD 1280x720 x264 AAC)
 missed [356] [356: rival 19603 (names_more)] relatives [6922: rival 19603 (names_fully), 19603: target] x1
     [UTW] Fate Stay Night - Unlimited Blade Works [BD][h264-720p AC3][70764BA9].mkv
@@ -1462,8 +1466,6 @@ wrong [30] [30: rival 32 (names_more)] relatives [32: target] x1
     [Beatrice-Raws] Neon Genesis Evangelion - The End of Evangelion [BDRip 1920x1080 HEVC TrueHD]
 wrong [31, 32, 2759, 3784, 3785, 3786] [] relatives [30: target] x1
     [BDMV] Neon Genesis Evangelion: The Complete Series (Standard Edition) [UKBD ANI0634] [H.264 DTS-HD MA]
-wrong [3455] [3455: rival 13663 (names_more)] relatives [13663: rival 20995 (names_more), 20995: target, 100659: rival 3455 (structure)] x1
-    [Ohys-Raws] To Love-Ru Trouble - Darkness 2nd EP 13 (BD 1280x720 x264 AAC)
 wrong [356] [356: rival 19603 (names_more)] relatives [6922: rival 19603 (names_fully), 19603: target] x1
     [UTW] Fate Stay Night - Unlimited Blade Works [BD][h264-720p AC3][70764BA9].mkv
 wrong [356] [356: rival 19603 (names_more)] relatives [6922: tie 19603, 19603: target] x1

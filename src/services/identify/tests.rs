@@ -541,6 +541,120 @@ fn a_curated_offset_places_a_special_in_the_absolute_numbering() {
     assert_rival(verdict(&aot, 6, title), 7, Tier::Structure);
 }
 
+/// `(entry, episodes before it)` in one season of one TVDB show.
+fn one_season(rows: &[(i64, i32)], season: i32) -> Vec<TvdbRow> {
+    rows.iter()
+        .map(|&(id, before)| TvdbRow {
+            id,
+            tvdb_id: 1,
+            season,
+            episode_offset: Some(before),
+        })
+        .collect()
+}
+
+fn sugar_apple() -> FranchiseGraph {
+    let mut graph = graph(
+        &[
+            tv(
+                1,
+                "Sugar Apple Fairy Tale",
+                "Sugar Apple Fairy Tale",
+                12,
+                2023,
+            ),
+            tv(
+                2,
+                "Sugar Apple Fairy Tale Part 2",
+                "Sugar Apple Fairy Tale Part 2",
+                12,
+                2023,
+            ),
+        ],
+        &[(2, 1)],
+    );
+    graph.tvdb = one_season(&[(1, 0), (2, 12)], 1);
+    graph
+}
+
+#[test]
+fn a_number_is_the_cours_whose_place_in_the_season_it_is() {
+    let graph = sugar_apple();
+    for title in [
+        "[Yameii] Sugar Apple Fairy Tale - S01E13 [English Dub] [CR WEB-DL 1080p] [E39BD56D]",
+        "[Group] Sugar Apple Fairy Tale - 24 [1080p]",
+        "[Group] Sugar Apple Fairy Tale 24 [1080p]",
+        "[Group] Sugar Apple Fairy Tale - 13-24 [1080p]",
+    ] {
+        assert_rival(verdict(&graph, 1, title), 2, Tier::Structure);
+        assert_eq!(verdict(&graph, 2, title), Verdict::Target, "{title}");
+    }
+    for title in [
+        "[Group] Sugar Apple Fairy Tale - 05 [1080p]",
+        "[Group] Sugar Apple Fairy Tale S01E05 [1080p]",
+    ] {
+        assert_eq!(verdict(&graph, 1, title), Verdict::Target, "{title}");
+        assert_rival(verdict(&graph, 2, title), 1, Tier::Structure);
+    }
+    // A title that says which cour it is counts that cour's own episodes.
+    assert_eq!(
+        verdict(
+            &graph,
+            2,
+            "[Group] Sugar Apple Fairy Tale Part 2 - 05 [1080p]"
+        ),
+        Verdict::Target
+    );
+    assert_eq!(
+        verdict(&graph, 1, "[Group] Sugar Apple Fairy Tale - 01-24 [1080p]"),
+        Verdict::Spans
+    );
+}
+
+#[test]
+fn a_cour_whose_count_is_unknown_takes_no_number() {
+    let mut graph = sugar_apple();
+    graph.nodes[1].episodes = None;
+    let title = "[Group] Sugar Apple Fairy Tale - 13 [1080p]";
+    assert!(
+        !matches!(verdict(&graph, 1, title), Verdict::Rival(r) if r.reason.contains("is Sugar")),
+    );
+}
+
+#[test]
+fn a_cour_no_cached_name_of_which_the_title_says_holds_its_numbers() {
+    let mut graph = graph(
+        &[
+            tv(
+                1,
+                "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV: Shin Shou Meikyuu-hen",
+                "Is It Wrong to Try to Pick Up Girls in a Dungeon? IV",
+                11,
+                2022,
+            ),
+            tv(
+                2,
+                "Dungeon ni Deai wo Motomeru no wa Machigatteiru Darou ka IV: Shin Shou Yakusai-hen",
+                "Is It Wrong to Try to Pick Up Girls in a Dungeon? IV Part 2",
+                11,
+                2023,
+            ),
+        ],
+        &[(2, 1)],
+    );
+    graph.nodes[1].synonyms = vec!["Danmachi IV Part 2".to_string()];
+    graph.tvdb = one_season(&[(1, 0), (2, 11)], 4);
+    assert_rival(
+        verdict(&graph, 2, "[Group] DanMachi S4 - 05 [1080p]"),
+        1,
+        Tier::Structure,
+    );
+    assert_eq!(
+        verdict(&graph, 2, "[Group] DanMachi S4 - 16 [1080p]"),
+        Verdict::Target
+    );
+}
+
 #[test]
 fn names_are_compared_only_on_fields_both_entries_have() {
     // The target has no English title; the rival's English words can't

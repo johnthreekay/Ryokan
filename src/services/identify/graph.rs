@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use super::names::NameForm;
+use super::shared::{self, Span};
 use crate::models::local_metadata::aired_later;
 use crate::services::anime_relations;
 
@@ -194,6 +195,8 @@ pub(super) struct Frames {
     /// The first year of the TVDB show (`JoJo's Bizarre Adventure (2012)`
     /// for every JoJo TV entry).
     pub tvdb_start_year: Option<i32>,
+    /// The numberings the entry shares with others, and its numbers there.
+    pub spans: Vec<Span>,
 }
 
 #[derive(Debug, Clone)]
@@ -286,9 +289,11 @@ impl FranchiseGraph {
             .offsets
             .iter()
             .filter(|row| {
-                by_id
-                    .get(&row.id)
-                    .is_none_or(|n| self.rule_describes(n, row))
+                by_id.get(&row.id).is_none_or(|n| {
+                    anime_relations::offset_for(n.id, n.mal_id)
+                        .filter(|rule| rule.episodes == row.episodes)
+                        .is_none_or(|rule| self.rule_describes(n, &rule))
+                })
             })
             .map(|o| (o.id, o.episodes))
             .collect();
@@ -340,8 +345,10 @@ impl FranchiseGraph {
             }
         }
         let chain = self.chain_from(target);
+        let mut spans = shared::spans_of(self);
         for entry in &mut entries {
             entry.on_chain = chain.contains(&entry.id);
+            entry.frames.spans = spans.remove(&entry.id).unwrap_or_default();
         }
         // A first TV entry with no season marker and no TVDB row is
         // season 1 by convention. Not one whose TV prequels were passed
@@ -390,15 +397,10 @@ impl FranchiseGraph {
         seen
     }
 
-    /// False when `row` is an anime-relations rule for another entry than
+    /// False when an anime-relations rule is for another entry than
     /// AniList's, decided as `anime_relations::offset_for_entry` decides it,
     /// but from this graph's edges instead of the cached rows.
-    fn rule_describes(&self, node: &GraphNode, row: &OffsetRow) -> bool {
-        let Some(rule) = anime_relations::offset_for(node.id, node.mal_id)
-            .filter(|rule| rule.episodes == row.episodes)
-        else {
-            return true;
-        };
+    pub(super) fn rule_describes(&self, node: &GraphNode, rule: &anime_relations::Offset) -> bool {
         let relations: Vec<Relation> = self
             .edges
             .iter()

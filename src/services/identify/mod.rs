@@ -52,6 +52,7 @@
 mod graph;
 mod load;
 mod names;
+mod shared;
 mod structure;
 
 use std::collections::HashSet;
@@ -68,7 +69,7 @@ use crate::services::release_title::{self, ParsedTitle};
 use graph::{Field, NameFields};
 use names::NameForm;
 pub(crate) use names::fold;
-use structure::{Claims, Fits};
+use structure::{Claims, Fit, Fits};
 
 /// Which tier a rival's veto rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -143,19 +144,24 @@ impl PreparedTitle {
 
 /// [`identify`] for a [`PreparedTitle`].
 pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
-    let view = &title.0;
+    let counted = shared::counted(franchise, &title.0);
+    let view = counted.as_ref().unwrap_or(&title.0);
     // Seasons named by their marks alone (`K-On!` / `K-On!!`) clean to one
     // name, and `K-On` keeps no word `judge` counts. Marks the title adds
     // name the other season. Marks it lacks may be dropped ones, so they
     // only keep a `Neither` from passing: a `Target` there rests on a
     // season tag or other evidence beyond the name.
     match view.marked_rival(franchise) {
-        Some((r, true)) => Verdict::Rival(Rival {
-            entry: Some(r.id),
-            title: r.title.clone(),
-            tier: Tier::NamesFully,
-            reason: format!("the title is {}'s name exactly, marks and all", r.title),
-        }),
+        Some((r, true)) => {
+            let all: Vec<Evidence> = franchise
+                .entries()
+                .iter()
+                .map(|e| Evidence::own(e, view))
+                .collect();
+            let holders = shared::holders(franchise, view, &all);
+            let reason = format!("the title is {}'s name exactly, marks and all", r.title);
+            shared::rival(franchise, &holders, r, Tier::NamesFully, reason)
+        }
         Some((r, false)) => match judge(franchise, view) {
             Verdict::Neither => Verdict::Ambiguous {
                 entry: r.id,
@@ -169,7 +175,7 @@ pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdic
 
 fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let target = franchise.target();
-    let t = Evidence::own(target, view);
+    let mut t = Evidence::own(target, view);
 
     let all: Vec<Evidence> = franchise
         .entries()
@@ -187,11 +193,20 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         franchise
             .entries()
             .iter()
-            .all(|e| structure::year_fit(e, year) == structure::Fit::No)
+            .all(|e| structure::year_fit(e, year) == Fit::No)
     });
     if !dated_past_all && spans(franchise, view, &all) {
         return Verdict::Spans;
     }
+    // A number that is another entry's in the numbering the two share fits
+    // no other way of counting.
+    let holders = shared::holders(franchise, view, &all);
+    if holders[franchise.target].is_some() {
+        t.fits.episode = Some(Fit::No);
+    }
+    let rival = |r: &EntryCard, tier: Tier, reason: String| {
+        shared::rival(franchise, &holders, r, tier, reason)
+    };
 
     // `against` reads a subset of the fields `own` does: an entry whose
     // own names say nothing of the title says nothing as a rival either.
@@ -200,7 +215,13 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != franchise.target && !all[*i].said.is_empty())
-        .map(|(_, r)| Evidence::against(r, target, view))
+        .map(|(i, r)| {
+            let mut r = Evidence::against(r, target, view);
+            if holders[i] == Some(franchise.target) {
+                r.fits.episode = Some(Fit::No);
+            }
+            r
+        })
         .filter(|r| !r.said.is_empty())
         .partition(|r| !r.fits.incompatible());
     // Among equal rivals, the closer one: fewer unsaid words, then an
@@ -211,7 +232,7 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let later_season = view.claims.season.is_some_and(|s| s > 1);
     // Only numbers fail the target, and not a later season's tag.
     let misnumbered =
-        t.fits.misnumbered_only() && !(later_season && t.fits.season == Some(structure::Fit::No));
+        t.fits.misnumbered_only() && !(later_season && t.fits.season == Some(Fit::No));
     // Rivals the notes tell the target apart from: a note finishes the
     // target's name with words the rival has no name for, so the rival's
     // shorter name being said in full proves nothing.
@@ -233,12 +254,13 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         })
         .min_by_key(|(tier, r, _)| (*tier, closeness(r)));
     if let Some((tier, r, reason)) = veto {
-        return Verdict::Rival(Rival {
-            entry: Some(r.entry.id),
-            title: r.entry.title.clone(),
-            tier,
-            reason,
-        });
+        return rival(r.entry, tier, reason);
+    }
+    // The number's owner may lack the name the title says (no synonyms
+    // cached yet), so the structure tier could not compare the two.
+    if let Some(owner) = holders[franchise.target].map(|i| all[i].entry) {
+        let reason = format!("the title's episode is {}'s", owner.title);
+        return rival(owner, Tier::Structure, reason);
     }
 
     // A note that finishes a rival's name the title's name starts, with
@@ -254,16 +276,12 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .filter_map(|r| Some((r, view.note_completes(r.entry, target)?)))
         .min_by_key(|(r, _)| closeness(r))
     {
-        return Verdict::Rival(Rival {
-            entry: Some(r.entry.id),
-            title: r.entry.title.clone(),
-            tier: Tier::NamesFully,
-            reason: format!(
-                "a note finishes {}'s name with {}",
-                r.entry.title,
-                words.join(" ")
-            ),
-        });
+        let reason = format!(
+            "a note finishes {}'s name with {}",
+            r.entry.title,
+            words.join(" ")
+        );
+        return rival(r.entry, Tier::NamesFully, reason);
     }
 
     // A rival the title names in full, with more of its words than the
@@ -283,12 +301,8 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     {
         let mut extra: Vec<&str> = r.said.difference(&t.said).map(String::as_str).collect();
         extra.sort_unstable();
-        return Verdict::Rival(Rival {
-            entry: Some(r.entry.id),
-            title: r.entry.title.clone(),
-            tier: Tier::NamesMore,
-            reason: format!("{} also names {}", r.entry.title, extra.join(" ")),
-        });
+        let reason = format!("{} also names {}", r.entry.title, extra.join(" "));
+        return rival(r.entry, Tier::NamesMore, reason);
     }
 
     // The same when the difference is a word `NameForm` drops (a lone
@@ -302,17 +316,13 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         .chain(unfit.iter().filter(|r| r.fits.misnumbered_only()))
         .filter(|r| {
             r.said.is_superset(&t.said)
-                && !(later_season && r.fits.season == Some(structure::Fit::No))
+                && !(later_season && r.fits.season == Some(Fit::No))
                 && view.names_past(r.entry, target)
         })
         .min_by_key(|r| closeness(r))
     {
-        return Verdict::Rival(Rival {
-            entry: Some(r.entry.id),
-            title: r.entry.title.clone(),
-            tier: Tier::NamesFully,
-            reason: format!("the title is {}'s name exactly", r.entry.title),
-        });
+        let reason = format!("the title is {}'s name exactly", r.entry.title);
+        return rival(r.entry, Tier::NamesFully, reason);
     }
 
     // A name that says two or more words only another entry's names
@@ -335,16 +345,12 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
                 )
             })
     {
-        return Verdict::Rival(Rival {
-            entry: Some(r.entry.id),
-            title: r.entry.title.clone(),
-            tier: Tier::NamesFully,
-            reason: format!(
-                "the title also names {} by {}",
-                r.entry.title,
-                words.join(" ")
-            ),
-        });
+        let reason = format!(
+            "the title also names {} by {}",
+            r.entry.title,
+            words.join(" ")
+        );
+        return rival(r.entry, Tier::NamesFully, reason);
     }
 
     // Franchise words, but no entry's name said in full and words no
@@ -371,16 +377,20 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     if let Some(year) = later {
         // An entry of that year only when the title says its whole name:
         // `Pocket Monsters: Mezase Pokémon Master` is of 2023 too.
-        let rival = ties
+        let of_that_year = ties
             .iter()
-            .filter(|r| r.fits.year == Some(structure::Fit::Yes) && r.unsaid_marked == Some(0))
+            .filter(|r| r.fits.year == Some(Fit::Yes) && r.unsaid_marked == Some(0))
             .min_by_key(|r| closeness(r));
-        return Verdict::Rival(Rival {
-            entry: rival.map(|r| r.entry.id),
-            title: rival.map_or_else(|| view.dated_name(year), |r| r.entry.title.clone()),
-            tier: Tier::Structure,
-            reason: format!("the title says {year}, after {} ended", target.title),
-        });
+        let reason = format!("the title says {year}, after {} ended", target.title);
+        return match of_that_year {
+            Some(r) => rival(r.entry, Tier::Structure, reason),
+            None => Verdict::Rival(Rival {
+                entry: None,
+                title: view.dated_name(year),
+                tier: Tier::Structure,
+                reason,
+            }),
+        };
     }
     if ties.is_empty() {
         return Verdict::Target;
@@ -393,12 +403,8 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let target_exact = view.is_exactly(target);
     let exact_ties: Vec<&&Evidence> = ties.iter().filter(|r| view.is_exactly(r.entry)).collect();
     if !target_exact && let Some(r) = exact_ties.iter().min_by_key(|r| closeness(r)) {
-        return Verdict::Rival(Rival {
-            entry: Some(r.entry.id),
-            title: r.entry.title.clone(),
-            tier: Tier::NamesFully,
-            reason: format!("the title is {}'s name exactly", r.entry.title),
-        });
+        let reason = format!("the title is {}'s name exactly", r.entry.title);
+        return rival(r.entry, Tier::NamesFully, reason);
     }
     if target_exact && exact_ties.is_empty() {
         return Verdict::Target;
@@ -699,6 +705,7 @@ pub fn is_target_by_year(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
 
 /// The title's side: its main names' tokens, numbers it writes, notes
 /// and claims.
+#[derive(Clone)]
 struct TitleView {
     /// The first main name as written.
     name: String,
@@ -717,6 +724,14 @@ struct TitleView {
     /// breaks ties.
     continued: Vec<HashSet<String>>,
     claims: Claims,
+    /// A number the parser can't tell from a part of the name
+    /// (`Hataraku Maou-sama!! 22`).
+    lone_number: Option<i32>,
+    /// The part or cour stated anywhere in the title, an episode's own
+    /// title included: never a claim, only a reason to hold back.
+    part_word: Option<i32>,
+    /// `END`, `Fin`: the number is the last of a run.
+    end_marker: bool,
     /// The main names as `names::clean_title` reads them, each with the
     /// words it was joined from.
     exact: Vec<(String, Vec<String>)>,
@@ -748,6 +763,7 @@ impl TitleView {
             .collect();
         Self {
             name: zones.names.first().cloned().unwrap_or_default(),
+            end_marker: parsed.end_marker,
             latin,
             cjk_text: names::fold(&zones.names.join(" ")),
             numbers,
@@ -756,6 +772,10 @@ impl TitleView {
             notes,
             continued,
             claims: Claims::of(parsed, mains.iter().find_map(|f| f.part)),
+            lone_number: parsed
+                .ambiguous_number
+                .filter(|_| !parsed.extra && !parsed.half_episode),
+            part_word: parsed.seasons.part,
             exact: zones
                 .names
                 .iter()
@@ -1088,10 +1108,7 @@ fn spans(franchise: &Franchise, view: &TitleView, all: &[Evidence]) -> bool {
     let Some((first, last)) = view.claims.episodes.filter(|(f, l)| l > f) else {
         return false;
     };
-    if all
-        .iter()
-        .any(|e| e.fits.episode == Some(structure::Fit::Yes))
-    {
+    if all.iter().any(|e| e.fits.episode == Some(Fit::Yes)) {
         return false;
     }
     franchise

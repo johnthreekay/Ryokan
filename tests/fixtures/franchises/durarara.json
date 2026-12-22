@@ -1,0 +1,259 @@
+{
+  "name": "durarara",
+  "roots": [
+    6746
+  ],
+  "nodes": [
+    {
+      "id": 6746,
+      "mal_id": 6746,
+      "title_romaji": "Durarara!!",
+      "title_english": "Durarara!!",
+      "title_native": "デュラララ!!",
+      "synonyms": [
+        "DRRR!!",
+        "דורארארה!!"
+      ],
+      "format": "TV",
+      "episodes": 24,
+      "season_year": 2010,
+      "end_year": 2010
+    },
+    {
+      "id": 8408,
+      "mal_id": 8408,
+      "title_romaji": "Durarara!! Specials",
+      "title_english": "",
+      "title_native": "デュラララ!!",
+      "synonyms": [
+        "Durarara!! Episode 12.5",
+        "Durarara!! Episode 25",
+        "Dhurarara!!",
+        "Dyurarara!!"
+      ],
+      "format": "SPECIAL",
+      "episodes": 2,
+      "season_year": 2010,
+      "end_year": 2011
+    },
+    {
+      "id": 20652,
+      "mal_id": 23199,
+      "title_romaji": "Durarara!!×2 Shou",
+      "title_english": "Durarara!! X2",
+      "title_native": "デュラララ!!×２ 承",
+      "synonyms": [
+        "DRRR!! 2 Shou",
+        "דורארארה!!2x התפתחות"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 20879,
+      "mal_id": 27831,
+      "title_romaji": "Durarara!!×2 Ten",
+      "title_english": "Durarara!! X2 The Second Arc",
+      "title_native": "デュラララ!!×２ 転",
+      "synonyms": [
+        "DRRR!! 2 Ten",
+        "דורארארה!!2x תפנית"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 20880,
+      "mal_id": 27833,
+      "title_romaji": "Durarara!!×2 Ketsu",
+      "title_english": "Durarara!! X2 The Third Arc",
+      "title_native": "デュラララ!!×２ 結",
+      "synonyms": [
+        "DRRR!! 2 Ketsu",
+        "דורארארה!!2x סיום"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 21068,
+      "mal_id": 30191,
+      "title_romaji": "Durarara!!×2 Shou: Watashi no Kokoro wa Nabe Moyou",
+      "title_english": "Durarara!! X2: My Heart is in the Pattern of a Hot Pot",
+      "title_native": "デュラララ!!×２ 承 私の心は鍋模様",
+      "synonyms": [
+        "Durarara!!x2 Shou Episode 4.5"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 21331,
+      "mal_id": 31552,
+      "title_romaji": "Durarara!!×2 Ten: Onoroke Chakapoko",
+      "title_english": "Durarara!! X2 The Second Arc: Onoroke Chakapoko",
+      "title_native": "デュラララ!!×２ 転 お惚気チャカポコ",
+      "synonyms": [
+        "Durarara!!x2 Ten Episode 13.5"
+      ],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 21695,
+      "mal_id": 32915,
+      "title_romaji": "Durarara!!×2 Ketsu: DuFuFuFu!!",
+      "title_english": "Durarara!! X2 The Third Arc: DuFuFuFu!!",
+      "title_native": "デュラララ!!×２ 結 デュフフフ!!",
+      "synonyms": [
+        "Durarara!!x2 Ketsu Episode 19.5"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2016,
+      "end_year": 2016
+    }
+  ],
+  "edges": [
+    {
+      "from": 6746,
+      "to": 8408,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 6746,
+      "to": 20652,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 8408,
+      "to": 6746,
+      "relation": "PARENT"
+    },
+    {
+      "from": 20652,
+      "to": 6746,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 20652,
+      "to": 20879,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 20652,
+      "to": 21068,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20879,
+      "to": 20652,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 20879,
+      "to": 20880,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 20879,
+      "to": 21331,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 20880,
+      "to": 20879,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 20880,
+      "to": 21695,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 21068,
+      "to": 20652,
+      "relation": "PARENT"
+    },
+    {
+      "from": 21331,
+      "to": 20879,
+      "relation": "PARENT"
+    },
+    {
+      "from": 21695,
+      "to": 20880,
+      "relation": "PARENT"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 6746,
+      "tvdb_id": 133341,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 8408,
+      "tvdb_id": 133341,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 20652,
+      "tvdb_id": 133341,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 20879,
+      "tvdb_id": 133341,
+      "season": 2,
+      "episode_offset": 12
+    },
+    {
+      "id": 20880,
+      "tvdb_id": 133341,
+      "season": 2,
+      "episode_offset": 24
+    },
+    {
+      "id": 21068,
+      "tvdb_id": 133341,
+      "season": 0,
+      "episode_offset": 2
+    },
+    {
+      "id": 21331,
+      "tvdb_id": 133341,
+      "season": 0,
+      "episode_offset": 3
+    },
+    {
+      "id": 21695,
+      "tvdb_id": 133341,
+      "season": 0,
+      "episode_offset": 4
+    }
+  ],
+  "offsets": [
+    {
+      "id": 20879,
+      "episodes": 12
+    },
+    {
+      "id": 20880,
+      "episodes": 24
+    }
+  ]
+}

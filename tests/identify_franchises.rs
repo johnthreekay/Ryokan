@@ -205,7 +205,7 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "spy-x-family",
         142838,
         "[GJM-Kaleido] Spy x Family - 05 (WEB 1080p) [EFCDA5AA].mkv",
-        Rival(Marker, 140960),
+        Rival(Structure, 140960),
     ),
     // Another show sharing a word.
     (
@@ -296,6 +296,290 @@ const CASES: &[(&str, i64, &str, Expect)] = &[
         "[GapMoe] Attack on Titan S02 (2013) (1080p BluRay AV1 Dual-Audio Opus 2.0)",
         Target,
     ),
+    // Two cours numbered as one season, on Nyaa: a number is the cour's
+    // whose place in the season it is.
+    (
+        "jojo",
+        20474,
+        "[Commie] JoJo's Bizarre Adventure - Stardust Crusaders - 01 [15873C3D].mkv",
+        Target,
+    ),
+    (
+        "jojo",
+        20474,
+        "[Commie] JoJo's Bizarre Adventure - Stardust Crusaders - 27 [3E604C32].mkv",
+        Rival(Structure, 20799),
+    ),
+    (
+        "jojo",
+        20799,
+        "[Commie] JoJo's Bizarre Adventure - Stardust Crusaders - 27 [3E604C32].mkv",
+        Target,
+    ),
+    (
+        "jojo",
+        20474,
+        "[ToonamiAnon] JoJo's Bizarre Adventure Stardust Crusaders - 43 [AdultSwim 1080p AAC DUB CC]",
+        Rival(Structure, 20799),
+    ),
+    (
+        "spy-x-family",
+        140960,
+        "[nyadex] Spy x Family - S01 [01-12] (BD 1080p HEVC FLAC-AAC Multi-Audio)",
+        Target,
+    ),
+    (
+        "spy-x-family",
+        140960,
+        "[JAM_CLUB]_SPY_x_FAMILY_13_[1080p][RUS][DUB].mp4",
+        Rival(Structure, 142838),
+    ),
+    // A third season's release, in a name neither cour has the `3` of.
+    (
+        "spy-x-family",
+        140960,
+        "[Naruto-Kun.Hu] Spy X Family 3 - 01 [BD][1080p].mkv",
+        Ambiguous(142838),
+    ),
+    (
+        "spy-x-family",
+        142838,
+        "[Cleo] Spy x Family [Dual Audio 10bit 1080p][HEVC-x265]",
+        Rival(Marker, 140960),
+    ),
+    // Not from the corpus: the franchise's bare name counts every season,
+    // and 27 is the first cour's first.
+    (
+        "jojo",
+        20474,
+        "[Group] JoJo's Bizarre Adventure - 27 [1080p]",
+        Ambiguous(102883),
+    ),
+    (
+        "durarara",
+        20652,
+        "[HorribleSubs] Durarara!! X2 - 12 [1080p].mkv",
+        Target,
+    ),
+    (
+        "durarara",
+        20652,
+        "[HorribleSubs] Durarara!! X2 - 13 [1080p].mkv",
+        Rival(Structure, 20879),
+    ),
+    (
+        "durarara",
+        20652,
+        "[HorribleSubs] Durarara!! X2 - 25 [1080p].mkv",
+        Rival(Structure, 20880),
+    ),
+    (
+        "durarara",
+        20652,
+        "[HorribleSubs] Durarara!! X2 - 36 [1080p].mkv",
+        Rival(Structure, 20880),
+    ),
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[Chihiro] Hataraku Maou-sama!! 01 [1080p Hi10P AAC][B12BF4CC].mkv",
+        Ambiguous(15809),
+    ),
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[Chihiro] Hataraku Maou-sama!! 15 [1080p Hi10P AAC][CFDFF3CD].mkv",
+        Rival(Structure, 155168),
+    ),
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[Chihiro] Hataraku Maou-sama!! 22 [1080p Hi10P AAC][4ADF2D98].mkv",
+        Rival(Structure, 155168),
+    ),
+    (
+        "hataraku-maou-sama",
+        155168,
+        "[Chihiro] Hataraku Maou-sama!! 22 [1080p Hi10P AAC][4ADF2D98].mkv",
+        Target,
+    ),
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[EMBER] Hataraku Maou-sama! S02E14 [1080p] [HEVC WEBRip] (Hataraku Maou-sama!! 2nd Season | The Devil is a Part-Timer! Season 2 (Sequel))",
+        Rival(Structure, 155168),
+    ),
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[Yameii] The Devil is a Part-Timer! - S02E14 [English Dub] [CR WEB-DL 1080p] [178128CC] (Hataraku Maou-sama!! Season 2 | S2)",
+        Rival(Structure, 155168),
+    ),
+    (
+        "hataraku-maou-sama",
+        130592,
+        "[SubsPlease] Hataraku Maou-sama S2 - 14 (1080p) [6BCA86F4].mkv",
+        Rival(Structure, 155168),
+    ),
+    (
+        "dr-stone",
+        172019,
+        "[SubsPlease] Dr. Stone S4 - 23 (1080p) [CFD1F948].mkv",
+        Rival(Structure, 189117),
+    ),
+    // A first cour with an episode 0: AniList counts 13 episodes, numbered
+    // 0 to 12, and 13 is the second cour's first.
+    (
+        "mushoku-tensei",
+        146065,
+        "[SubsPlease] Mushoku Tensei S2 - 00 (1080p) [9C362DC3].mkv",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[SubsPlease] Mushoku Tensei S2 - 12 (1080p) [BAA0EBAD].mkv",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        166873,
+        "[SubsPlease] Mushoku Tensei S2 - 12 (1080p) [BAA0EBAD].mkv",
+        Rival(Structure, 146065),
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+        Rival(Structure, 166873),
+    ),
+    (
+        "mushoku-tensei",
+        166873,
+        "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[SubsPlease] Mushoku Tensei S2 - 24 (1080p) [73010A7A].mkv",
+        Rival(Structure, 166873),
+    ),
+    (
+        "mushoku-tensei",
+        166873,
+        "[SubsPlease] Mushoku Tensei S2 - 24 (1080p) [73010A7A].mkv",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[EMBER] Mushoku Tensei: Jobless Reincarnation S02E05 [1080p] [HEVC WEBRip] (Mushoku Tensei II: Isekai Ittara Honki Dasu)",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        166873,
+        "[EMBER] Mushoku Tensei: Jobless Reincarnation S02E05 [1080p] [HEVC WEBRip] (Mushoku Tensei II: Isekai Ittara Honki Dasu)",
+        Rival(Structure, 146065),
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[Anime Time] Mushoku Tensei - Jobless Reincarnation II - 04 [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] (Mushoku Tensei: Isekai Ittara Honki Dasu Season 2)",
+        Target,
+    ),
+    (
+        "mushoku-tensei",
+        166873,
+        "[Anime Time] Mushoku Tensei - Jobless Reincarnation II - 04 [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] (Mushoku Tensei: Isekai Ittara Honki Dasu Season 2)",
+        Rival(Structure, 146065),
+    ),
+    (
+        "mushoku-tensei",
+        146065,
+        "[Anime Time] Mushoku Tensei - Jobless Reincarnation II - 13 [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] (Mushoku Tensei: Isekai Ittara Honki Dasu Season 2)",
+        Rival(Structure, 166873),
+    ),
+    (
+        "mushoku-tensei",
+        166873,
+        "[Anime Time] Mushoku Tensei - Jobless Reincarnation II - 13 [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] (Mushoku Tensei: Isekai Ittara Honki Dasu Season 2)",
+        Target,
+    ),
+    (
+        "fate-zero",
+        19603,
+        "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 00 [1080p].mkv",
+        Target,
+    ),
+    (
+        "fate-zero",
+        19603,
+        "[Commie] Fate⁄stay Night Unlimited Blade Works - 05 [AF51767D].mkv",
+        Target,
+    ),
+    (
+        "fate-zero",
+        20792,
+        "[Commie] Fate⁄stay Night Unlimited Blade Works - 05 [AF51767D].mkv",
+        Rival(Structure, 19603),
+    ),
+    (
+        "fate-zero",
+        19603,
+        "[Commie] Fate⁄stay Night Unlimited Blade Works - 13 [E19030CB].mkv",
+        Rival(Structure, 20792),
+    ),
+    (
+        "fate-zero",
+        20792,
+        "[Commie] Fate⁄stay Night Unlimited Blade Works - 13 [E19030CB].mkv",
+        Target,
+    ),
+    (
+        "fate-zero",
+        19603,
+        "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 13 [1080p].mkv",
+        Rival(Structure, 20792),
+    ),
+    (
+        "fate-zero",
+        20792,
+        "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 13 [1080p].mkv",
+        Target,
+    ),
+    (
+        "fate-zero",
+        20792,
+        "[AE] Fate⁄stay Night - Unlimited Blade Works (2015) - 05 [720p].mp4",
+        Target,
+    ),
+    (
+        "tales-of-zestiria",
+        21221,
+        "[HorribleSubs] Tales of Zestiria the X - 13 [1080p].mkv",
+        Rival(Structure, 97645),
+    ),
+    (
+        "tales-of-zestiria",
+        97645,
+        "[HorribleSubs] Tales of Zestiria the X - 13 [1080p].mkv",
+        Target,
+    ),
+    // Counted from 1, the episode 0 makes 13 the first cour's last.
+    (
+        "tales-of-zestiria",
+        21221,
+        "[Ohys-Raws] Tales of Zestiria - The Cross - 13 END (MX 1280x720 x264 AAC).mp4",
+        Target,
+    ),
+    (
+        "tales-of-zestiria",
+        97645,
+        "[Ohys-Raws] Tales of Zestiria - The Cross - 13 END (MX 1280x720 x264 AAC).mp4",
+        Rival(NamesFully, 21221),
+    ),
 ];
 
 #[test]
@@ -330,6 +614,9 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("fruits-basket", &[120, 105334]),
     ("hunter-x-hunter", &[136, 11061]),
     ("oshi-no-ko", &[150672]),
+    ("durarara", &[6746]),
+    ("hataraku-maou-sama", &[15809]),
+    ("tales-of-zestiria", &[21221]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request

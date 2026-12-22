@@ -3,7 +3,7 @@
 //! series the release also matches, and nothing does otherwise.
 
 use super::super::*;
-use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode};
+use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode, TvdbRow};
 
 fn series(id: i64, anilist_id: i64, title: &str, episodes: i32, year: i32) -> series::Series {
     series::Series {
@@ -471,4 +471,178 @@ fn a_tracked_series_of_the_titles_year_takes_the_release() {
             .found()
             .is_some_and(|m| m.series.id == 14)
     );
+}
+
+/// The Devil is a Part-Timer!'s 2022 and 2023 cours, one season of 24 to
+/// the groups and TVDB, with the 2013 series before them.
+fn maou_sama() -> FranchiseGraph {
+    let node = |id, romaji: &str, english: &str, episodes, year, synonyms: &[&str]| GraphNode {
+        title_english: english.to_string(),
+        synonyms: synonyms.iter().map(|s| s.to_string()).collect(),
+        ..node(id, romaji, "TV", episodes, year)
+    };
+    let tvdb = |id, season, before| TvdbRow {
+        id,
+        tvdb_id: 267435,
+        season,
+        episode_offset: Some(before),
+    };
+    let prequel = |from, to| GraphEdge {
+        from,
+        to,
+        relation: "PREQUEL".to_string(),
+    };
+    FranchiseGraph {
+        nodes: vec![
+            node(
+                15809,
+                "Hataraku Maou-sama!",
+                "The Devil is a Part-Timer!",
+                13,
+                2013,
+                &[],
+            ),
+            node(
+                130592,
+                "Hataraku Maou-sama!!",
+                "The Devil is a Part-Timer! Season 2",
+                12,
+                2022,
+                &["Hataraku Maou-sama! 2nd Season"],
+            ),
+            node(
+                155168,
+                "Hataraku Maou-sama!! 2nd Season",
+                "The Devil is a Part-Timer! Season 2 (Sequel)",
+                12,
+                2023,
+                &[],
+            ),
+        ],
+        edges: vec![prequel(130592, 15809), prequel(155168, 130592)],
+        tvdb: vec![tvdb(15809, 1, 0), tvdb(130592, 2, 0), tvdb(155168, 2, 12)],
+        ..FranchiseGraph::default()
+    }
+}
+
+#[test]
+fn a_second_cours_running_number_is_not_the_first_cours_episode() {
+    let row = |id, anilist_id, romaji: &str, english: &str, year, before| {
+        let mut row = series(id, anilist_id, romaji, 12, year);
+        row.title_english = english.to_string();
+        row.cumulative_prior_episodes = before;
+        row
+    };
+    let first = row(
+        1,
+        130592,
+        "Hataraku Maou-sama!!",
+        "The Devil is a Part-Timer! Season 2",
+        2022,
+        13,
+    );
+    let second = row(
+        2,
+        155168,
+        "Hataraku Maou-sama!! 2nd Season",
+        "The Devil is a Part-Timer! Season 2 (Sequel)",
+        2023,
+        12,
+    );
+    let graph = maou_sama();
+    let alone = vec![meta(&first, &graph)];
+    let both = vec![meta(&first, &graph), meta(&second, &graph)];
+    let taken = |title: &str, all: &[SeriesMeta]| {
+        identified_series_match(&item(title), all).found().map(|m| {
+            let mut episodes: Vec<i32> = m.resolved_eps.iter().copied().collect();
+            episodes.sort_unstable();
+            (m.series.id, episodes)
+        })
+    };
+    // Counted over every season, 22 is the first cour's 9.
+    for title in [
+        "[Chihiro] Hataraku Maou-sama!! 22 [1080p Hi10P AAC][4ADF2D98].mkv",
+        "[Anime Time] Hataraku Maou-sama!! - 14 [1080p][HEVC 10bit x265][AAC][Multi Sub] [Weekly] (The Devil is a Part-Timer! Season 2)",
+        "[SubsPlease] Hataraku Maou-sama S2 - 14 (1080p) [6BCA86F4].mkv",
+    ] {
+        assert_eq!(taken(title, &alone), None, "{title}");
+        // Never the first cour's, with both in the library either.
+        assert!(
+            taken(title, &both).is_none_or(|(id, _)| id == 2),
+            "{title}: {:?}",
+            taken(title, &both)
+        );
+    }
+    for title in [
+        "[Chihiro] Hataraku Maou-sama!! 05 [1080p Hi10P AAC][ABCD1234].mkv",
+        "[SubsPlease] Hataraku Maou-sama S2 - 05 (1080p) [D793F956].mkv",
+    ] {
+        assert_eq!(taken(title, &alone), Some((1, vec![5])), "{title}");
+        assert_eq!(taken(title, &both), Some((1, vec![5])), "{title}");
+    }
+}
+
+/// A first cour with an episode 0: AniList counts 13 episodes, the groups
+/// number them 0 to 12, and 13 is the second cour's first.
+#[test]
+fn a_cour_with_an_episode_0_leaves_13_to_the_next_one() {
+    // (franchise, the first cour and its offset, the second, `- 13`, a
+    // title of the first cour's episode 5)
+    let cases = [
+        (
+            include_str!("../../../../tests/fixtures/franchises/mushoku-tensei.json"),
+            (146065, 23),
+            166873,
+            "[SubsPlease] Mushoku Tensei S2 - 13 (1080p) [28A5B6A4].mkv",
+            "[SubsPlease] Mushoku Tensei S2 - 05 (1080p) [E691CDB3].mkv",
+        ),
+        (
+            include_str!("../../../../tests/fixtures/franchises/fate-zero.json"),
+            (19603, 25),
+            20792,
+            "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 13 [1080p].mkv",
+            "[HorribleSubs] Fate Stay Night - Unlimited Blade Works - 05 [1080p].mkv",
+        ),
+        (
+            include_str!("../../../../tests/fixtures/franchises/tales-of-zestiria.json"),
+            (21221, 0),
+            97645,
+            "[HorribleSubs] Tales of Zestiria the X - 13 [1080p].mkv",
+            "[HorribleSubs] Tales of Zestiria the X - 05 [1080p].mkv",
+        ),
+    ];
+    for (json, (first, before), second, next, own) in cases {
+        let graph: FranchiseGraph = serde_json::from_str(json).unwrap();
+        let row = |id, anilist_id, before| {
+            let node = graph.nodes.iter().find(|n| n.id == anilist_id).unwrap();
+            let mut row = series(
+                id,
+                anilist_id,
+                &node.title_romaji,
+                node.episodes.unwrap(),
+                node.season_year.unwrap(),
+            );
+            row.title_english = node.title_english.clone();
+            row.cumulative_prior_episodes = before;
+            row
+        };
+        let (first, second) = (row(1, first, before), row(2, second, 12));
+        let taken = |title: &str, tracked: &[&series::Series]| {
+            let all: Vec<SeriesMeta> = tracked.iter().map(|s| meta(s, &graph)).collect();
+            identified_series_match(&item(title), &all)
+                .found()
+                .map(|m| {
+                    let mut episodes: Vec<i32> = m.resolved_eps.iter().copied().collect();
+                    episodes.sort_unstable();
+                    (m.series.id, episodes)
+                })
+        };
+        assert_eq!(taken(next, &[&first]), None, "{next}");
+        // The matcher finds no row for Mushoku Tensei's `S2 - 13`: a miss.
+        let found = (second.anilist_id != 166873).then_some((2, vec![1]));
+        assert_eq!(taken(next, &[&second]), found, "{next}");
+        assert_eq!(taken(next, &[&first, &second]), found, "{next}");
+        assert_eq!(taken(own, &[&first]), Some((1, vec![5])), "{own}");
+        assert_eq!(taken(own, &[&second]), None, "{own}");
+    }
 }

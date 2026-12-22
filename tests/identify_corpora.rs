@@ -356,10 +356,10 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
 /// tied title, so a moved number shows which titles moved.
 #[test]
 fn identify_over_the_corpus_holds_its_numbers() {
-    const RECOGNIZED_MIN: usize = 16_085;
-    const MISSED_MAX: usize = 1_260;
-    const BLOCKED_MIN: usize = 6_513;
-    const WRONG_TARGET_MAX: usize = 1_218;
+    const RECOGNIZED_MIN: usize = 16_072;
+    const MISSED_MAX: usize = 1_262;
+    const BLOCKED_MIN: usize = 6_514;
+    const WRONG_TARGET_MAX: usize = 1_217;
     const WRONG_TIE_MAX: usize = 314;
 
     let judged = judge_corpus();
