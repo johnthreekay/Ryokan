@@ -137,6 +137,30 @@ impl PreparedTitle {
 /// [`identify`] for a [`PreparedTitle`].
 pub fn identify_prepared(franchise: &Franchise, title: &PreparedTitle) -> Verdict {
     let view = &title.0;
+    // Seasons named by their marks alone (`K-On!` / `K-On!!`) clean to one
+    // name, and `K-On` keeps no word `judge` counts. Marks the title adds
+    // name the other season. Marks it lacks may be dropped ones, so they
+    // only keep a `Neither` from passing: a `Target` there rests on a
+    // season tag or other evidence beyond the name.
+    match view.marked_rival(franchise) {
+        Some((r, true)) => Verdict::Rival(Rival {
+            entry: r.id,
+            title: r.title.clone(),
+            tier: Tier::NamesFully,
+            reason: format!("the title is {}'s name exactly, marks and all", r.title),
+        }),
+        Some((r, false)) => match judge(franchise, view) {
+            Verdict::Neither => Verdict::Ambiguous {
+                entry: r.id,
+                title: r.title.clone(),
+            },
+            verdict => verdict,
+        },
+        None => judge(franchise, view),
+    }
+}
+
+fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
     let target = franchise.target();
     let t = Evidence::own(target, view);
 
@@ -434,6 +458,11 @@ struct TitleView {
     /// The main names as `names::clean_title` reads them, each with the
     /// words it was joined from.
     exact: Vec<(String, Vec<String>)>,
+    /// The main names that write a mark, as `names::clean_title` and
+    /// `names::marked_title` read them. A name with none says nothing of
+    /// marks: groups drop them (`Kaguya-sama - Love is War` for `Love is
+    /// War?`).
+    marked: Vec<(String, String)>,
 }
 
 impl TitleView {
@@ -465,7 +494,42 @@ impl TitleView {
                 .filter(|words| !words.is_empty())
                 .map(|words| (words.concat(), words))
                 .collect(),
+            marked: zones
+                .names
+                .iter()
+                .map(|n| (names::clean_title(n), names::marked_title(n)))
+                .filter(|(clean, marked)| !clean.is_empty() && marked.len() > clean.len())
+                .collect(),
         }
+    }
+
+    /// The entry the title's name is exactly, marks and all, when it is
+    /// the target's only once the marks are dropped (`K-On!! - 05` is
+    /// K-ON!!'s, not K-ON!'s, though both clean to `kon`), and whether the
+    /// title's marks were written on purpose. Groups drop marks (Season 2
+    /// packs of New Game!! titled `New Game!`), so marks the target's name
+    /// holds with some left out prove nothing; any others do.
+    fn marked_rival<'f>(&self, franchise: &'f Franchise) -> Option<(&'f EntryCard, bool)> {
+        let target = franchise.target();
+        self.marked.iter().find_map(|(clean, marked)| {
+            if !target.exact_names.contains(clean) || target.marked_names.contains(marked) {
+                return None;
+            }
+            let rival = franchise
+                .entries()
+                .iter()
+                .enumerate()
+                .filter(|(i, e)| *i != franchise.target && e.marked_names.contains(marked))
+                .map(|(_, e)| e)
+                .min_by_key(|e| !e.on_chain)?;
+            let written = &marked[clean.len()..];
+            let on_purpose = target
+                .marked_names
+                .iter()
+                .filter(|m| names::clean_title_of_marked(m) == clean.as_str())
+                .all(|m| !dropped_from(written, &m[clean.len()..]));
+            Some((rival, on_purpose))
+        })
     }
 
     /// The title's name is exactly one of the entry's titles.
@@ -531,6 +595,12 @@ impl TitleView {
                             .all(|c| self.notes_text.contains(c.as_str()))
                 })
     }
+}
+
+/// Whether `marks` is `full` with some marks left out.
+fn dropped_from(marks: &str, full: &str) -> bool {
+    let mut rest = full.chars();
+    marks.chars().all(|m| rest.any(|f| f == m))
 }
 
 /// What one entry's names and data say about the title.

@@ -886,3 +886,77 @@ fn a_name_that_runs_on_into_a_side_shows_words_names_the_side_show() {
         assert_eq!(verdict(&g, 189046, title), Verdict::Target, "{title}");
     }
 }
+
+#[test]
+fn seasons_named_by_their_marks_alone_are_told_apart_by_them() {
+    // `K-On` keeps no word `NameForm` counts, so only the marks say which
+    // season a release is.
+    let kon = graph(
+        &[
+            tv(5680, "K-ON!", "K-ON!", 13, 2009),
+            tv(7791, "K-ON!!", "K-ON! Season 2", 26, 2010),
+        ],
+        &[(7791, 5680)],
+    );
+    let second = "[SHiN-gx] K-ON!! - 05 [1280x720 h.264 AAC][320A961D].mkv";
+    assert_rival(verdict(&kon, 5680, second), 7791, Tier::NamesFully);
+    assert!(!verdict(&kon, 7791, second).is_veto());
+    // Fewer marks than the target's prove nothing (groups drop them),
+    // but the two are a tie.
+    assert_ambiguous(verdict(&kon, 7791, "[Group] K-On! - 05 [720p].mkv"), 5680);
+    // No marks at all: either season's, as before.
+    assert!(!verdict(&kon, 5680, "[Group] K-On - 05 [720p].mkv").is_veto());
+    assert!(!verdict(&kon, 7791, "[Group] K-On - 05 [720p].mkv").is_veto());
+
+    let maou = graph(
+        &[
+            tv(
+                15809,
+                "Hataraku Maou-sama!",
+                "The Devil is a Part-Timer!",
+                13,
+                2013,
+            ),
+            tv(
+                130592,
+                "Hataraku Maou-sama!!",
+                "The Devil is a Part-Timer! Season 2",
+                12,
+                2022,
+            ),
+        ],
+        &[(130592, 15809)],
+    );
+    let second = "[Erai-raws] Hataraku Maou-sama!! - 05 [1080p][Multiple Subtitle] [ENG][POR-BR][SPA-LA][SPA][FRE][RUS]";
+    assert_rival(verdict(&maou, 15809, second), 130592, Tier::NamesFully);
+    assert!(!verdict(&maou, 130592, second).is_veto());
+    assert_ambiguous(
+        verdict(&maou, 130592, "[Group] Hataraku Maou-sama! - 05 [720p]"),
+        15809,
+    );
+    // A season tag beside the dropped mark still makes it the target's.
+    assert_eq!(
+        verdict(
+            &maou,
+            130592,
+            "[EMBER] Hataraku Maou-sama! S02E05 [1080p] [HEVC WEBRip] (Hataraku Maou-sama!! | The Devil Is a Part-Timer! Season 2)"
+        ),
+        Verdict::Target
+    );
+
+    let working = graph(
+        &[
+            tv(6956, "WORKING!!", "Wagnaria!!", 13, 2010),
+            tv(10521, "WORKING'!!", "Wagnaria!!2", 13, 2011),
+            tv(20819, "WORKING!!!", "Wagnaria!!3", 13, 2015),
+        ],
+        &[(10521, 6956), (20819, 10521)],
+    );
+    let third = "[Group] Working!!! - 05 [1080p].mkv";
+    assert_rival(verdict(&working, 6956, third), 20819, Tier::NamesFully);
+    // `!!!` is no `'!!` with a mark dropped.
+    assert_rival(verdict(&working, 10521, third), 20819, Tier::NamesFully);
+    let first = "[Group] Working!! - 05 [1080p].mkv";
+    assert_ambiguous(verdict(&working, 20819, first), 6956);
+    assert!(!verdict(&working, 6956, first).is_veto());
+}

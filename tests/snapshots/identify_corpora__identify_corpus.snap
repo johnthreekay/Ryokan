@@ -532,6 +532,8 @@ missed [666] [666: rival 665 (structure)] relatives [665: target] x1
     [Mangamannn] JoJo's Bizarre Adventure 1993 - 01-07 (480i DVD)
 missed [6956] [6956: rival 10521 (names_more)] relatives [10521: target, 20819: rival 10521 (names_more)] x1
     [BlurayDesuYo] Working!!! - Vol. 2 (1920x1080 10bit FLAC)
+missed [6956] [6956: rival 20819 (names_fully)] relatives [10521: rival 20819 (names_fully), 20819: tie 6956] x1
+    [BlurayDesuYo] Working!!! (BD 1920x1080 10bit FLAC)
 missed [6956] [6956: rival 20819 (names_more)] relatives [10521: rival 20819 (names_more), 20819: target] x1
     [BlurayDesuYo] Working!!! - Vol. 3 (BD 1920x1080 10bit FLAC)
 missed [719] [719: rival 5784 (structure)] relatives [] x1
@@ -658,8 +660,6 @@ tie [106509, 108511, 116742, 139498, 161802] [106509: tie 108511] relatives [101
     [Vodes] Tensei Shitara Slime Datta Ken S2 Part 1 [BD 1080p HEVC 10bit FLAC]
 tie [106509, 139498, 161802] [106509: target] relatives [101280: tie 106509] x1
     [Beatrice-Raws] Tensei Shitara Slime Datta Ken OAD [BDRip 1920x1080 HEVC FLAC]
-tie [108631] [108631: tie 100977] relatives [100977: tie 108631] x2
-    [DmonHiro] Cells At Work!! (BD, 720p)
 tie [109261] [109261: target] relatives [103572: rival 109261 (structure), 163327: target, 177191: tie 109261] x4
     [IceBlue] Go-toubun no Hanayome (Season 2) - 01 [Multi-Sub][Legendado] 1080p WEB-DL (The Quintessential Quintuplets)
 tie [109261] [] relatives [103572: rival 109261 (structure), 163327: tie 109261, 177191: tie 109261] x1
@@ -826,14 +826,16 @@ tie [4081] [4081: target] relatives [21710: tie 4081] x2
     [LostYears] Natsume's Book of Friends - S00E03 (BDRip 1080p Hi10P AAC FLAC) [Dual-Audio] | Natsume Yuujinchou Go OVA 1 | One Night Sake Cup
 tie [501] [501: tie 2471] relatives [2471: tie 501, 8687: tie 501] x3
     Doraemon - 0704.2 - Little Hana, the Elephant Calf [Orange-Flash]
-tie [550] [550: target] relatives [2006: tie 550] x2
-    Yu☆Gi☆Oh! [Season 0] [1998] [VHS Enhanced] [540p] [AVC] [ACC]
+tie [550] [550: target] relatives [2006: tie 550] x1
+    [T-N]Yu-Gi-Oh Toei series
 tie [6213] [6213: tie 16049] relatives [104462: tie 6213] x4
     [Nep_Blanc] A Certain Scientific Railgun - Toaru Kagaku no Railgun [1080p] [x265] [10Bit] [Dual Audio] [Subbed]
 tie [6336] [6336: target] relatives [80: tie 95] x2
     [Kawatare] Mobile Suit Gundam Unicorn S01 (BD 1080p DD+ x265) | Kidou Senshi Gundam Unicorn
-tie [6956] [6956: tie 10521] relatives [10521: tie 6956, 20819: tie 6956] x7
+tie [6956] [6956: rival 20819 (names_fully)] relatives [10521: rival 20819 (names_fully), 20819: tie 6956] x1
     [BlurayDesuYo] Working!!! (BD 1920x1080 10bit FLAC)
+tie [6956] [6956: tie 10521] relatives [10521: tie 6956, 20819: tie 6956] x6
+    [BlurayDesuYo] Working!!! - Vol. 1 (BD 1920x1080 10bit FLAC)
 tie [8023, 9047, 9063, 16049, 19697, 20686, 122041] [16049: tie 6213] relatives [6213: tie 16049] x1
     [Nep_Blanc] A Certain Scientific Railgun S - Toaru Kagaku no Railgun S [1080p] [x265] [10Bit] [Dual Audio] [Subbed]
 tie [8078] [8078: target] relatives [3358: tie 8078] x1
@@ -864,8 +866,8 @@ tie [9362, 13127, 15377, 19255, 20823, 21299] [15377: target] relatives [8277: t
     [GetItTwisted] Samurai Girls S02 [BD Remux 1080p AVC FLAC Dual-Audio] | Hyakka Ryouran: Samurai Bride | Season 2
 tie [951] [951: target] relatives [6149: tie 951] x1
     [MaruChanSubs] Chibi Maruko-Chan 1-77 (360p) [Webrip]
-tie [98292] [98292: tie 21455] relatives [21455: tie 98292] x6
-    New Game!! [BD 1080p HEVC_10 AAC]
+tie [98292] [98292: tie 21455] relatives [21455: tie 98292] x3
+    [Nep_Blanc] New Game! [1080p] [x265] [10Bit] [Dual Audio] [Subbed]
 tie [98314] [98314: tie 100876] relatives [100876: tie 98314] x2
     [Abystoma] Kakegurui  (BD 720p) [Multiple Audio]
 tie [98502, 98580, 107717, 132096, 136436, 137804] [] relatives [21776: tie 107717] x1

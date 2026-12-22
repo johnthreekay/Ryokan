@@ -221,6 +221,8 @@ pub struct EntryCard {
     /// alternates) as `names::clean_title` reads them: a title that is exactly
     /// one of these names the entry outright, as Sonarr matches a series.
     pub(super) exact_names: Vec<String>,
+    /// The same titles as `names::marked_title` reads them, marks kept.
+    pub(super) marked_names: Vec<String>,
 }
 
 impl EntryCard {
@@ -517,15 +519,24 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         .find(|t| !t.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| node.id.to_string());
-    let mut exact_names: Vec<String> = [&node.title_romaji, &node.title_english]
-        .into_iter()
-        .chain(&node.synonyms)
-        .chain(alternates)
+    let latin_titles = || {
+        [&node.title_romaji, &node.title_english]
+            .into_iter()
+            .chain(&node.synonyms)
+            .chain(alternates)
+    };
+    let mut exact_names: Vec<String> = latin_titles()
         .map(|t| super::names::clean_title(t))
         .filter(|t| !t.is_empty())
         .collect();
     exact_names.sort();
     exact_names.dedup();
+    let mut marked_names: Vec<String> = latin_titles()
+        .filter(|t| !super::names::clean_title(t).is_empty())
+        .map(|t| super::names::marked_title(t))
+        .collect();
+    marked_names.sort();
+    marked_names.dedup();
     EntryCard {
         id: node.id,
         mal_id: node.mal_id,
@@ -544,6 +555,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         },
         on_chain: false,
         exact_names,
+        marked_names,
     }
 }
 

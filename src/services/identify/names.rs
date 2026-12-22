@@ -148,6 +148,27 @@ pub(super) fn clean_title(text: &str) -> String {
     clean_words(text).concat()
 }
 
+/// [`clean_title`] with the name's `!`, `?` and apostrophes after it, in
+/// order: `K-On!` and `K-On!!` clean to one name and are two seasons, as
+/// are `WORKING!!`, `WORKING'!!` and `WORKING!!!`.
+pub(super) fn marked_title(text: &str) -> String {
+    let marks: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '!' | '！' => Some('!'),
+            '?' | '？' => Some('?'),
+            '\'' | '’' => Some('\''),
+            _ => None,
+        })
+        .collect();
+    clean_title(text) + &marks
+}
+
+/// The [`clean_title`] part of a [`marked_title`].
+pub(super) fn clean_title_of_marked(marked: &str) -> &str {
+    marked.trim_end_matches(['!', '?', '\''])
+}
+
 /// [`clean_title`]'s words, before they are joined.
 pub(super) fn clean_words(text: &str) -> Vec<String> {
     let folded = fold(text).replace('&', " and ");
