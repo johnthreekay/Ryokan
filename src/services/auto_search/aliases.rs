@@ -95,6 +95,32 @@ pub fn sole_bracket_group(input: &str) -> Option<&str> {
     None
 }
 
+/// The words [`normalize_title`] drops with their brackets, lowercased:
+/// `movie` for "ONE PIECE (Movie)", whose normalized name is the show's.
+pub fn bracketed_words(title: &str) -> Vec<String> {
+    if sole_bracket_group(title).is_some() {
+        return Vec::new();
+    }
+    let mut depth = 0i32;
+    let inside: String = title
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            '[' | '(' | '{' => {
+                depth += 1;
+                ' '
+            }
+            ']' | ')' | '}' => {
+                depth = (depth - 1).max(0);
+                ' '
+            }
+            _ if depth > 0 && c.is_alphanumeric() => c,
+            _ => ' ',
+        })
+        .collect();
+    inside.split_whitespace().map(str::to_string).collect()
+}
+
 pub fn token_set(value: &str) -> HashSet<String> {
     value
         .split_whitespace()
@@ -608,6 +634,8 @@ impl GatePrecompute {
     /// What keeps `title` from being a film's or one-episode entry's one
     /// release. `None` with no such entry, and for an episode target.
     ///
+    /// - It is a season or a run of episodes, or an episode of the show the
+    ///   entry shares a name with.
     /// - It names no episode, and a series of the same name can claim it
     ///   too, or it is a series with its OVA. A series' disc release names
     ///   no episode either (`[Asenshi] Little Witch Academia [BD 810p AAC]`
@@ -630,18 +658,19 @@ impl GatePrecompute {
         }
         let parsed = release_title::parse(title);
         let episodes = parsed.for_series(&self.anchors).episodes;
-        if let (Some(&first), Some(&last)) = (episodes.iter().min(), episodes.iter().max()) {
-            let franchise = self.franchise.as_ref()?;
-            if parsed.is_special_for(&self.anchors)
-                || !identify::counts_past_the_target(franchise, first, last)
-            {
-                return None;
-            }
+        if let (Some(&first), Some(&last)) = (episodes.iter().min(), episodes.iter().max())
+            && let Some(franchise) = self.franchise.as_ref()
+            && !parsed.is_special_for(&self.anchors)
+            && identify::counts_past_the_target(franchise, first, last)
+        {
             if !identify::names_the_target_all_the_same(franchise, &parsed, first) {
                 return Some(rss::WholeEntryRefusal::PastTheEntry(first));
             }
+            if let Some(claim) = whole_entry.claim_of_another(title) {
+                return Some(claim);
+            }
         }
-        whole_entry.refusal(title)
+        whole_entry.refusal(title, &episodes)
     }
 
     /// Whether `release` is a special of the show and no episode of the
@@ -658,11 +687,17 @@ impl GatePrecompute {
             })
     }
 
-    /// The number of `title`, matched by `name`, a piece of the entry's
-    /// titles, when it is a later episode than the first, which a film or
-    /// one-episode entry does not have. `None` for every other search, as
-    /// [`Self::whole_entry_refusal`], which knows the entry's own numbers and
-    /// lets them pass. On a piece they are not enough.
+    /// The number of `title`, matched by `name`, when it is a later episode
+    /// than the first, which a film or one-episode entry does not have.
+    /// `None` for every other search, as [`Self::whole_entry_refusal`], and
+    /// for a title that gives the entry's own title in full, which is no
+    /// show's (`rss::WholeEntry::is_given_in_full`): `Shingeki no Kyojin: The
+    /// Final Season - Kanketsu-hen Kouhen S04E30`.
+    ///
+    /// By one of the provider's titles, a number that is the entry's own
+    /// passes (`identify::counts_past_the_target`). By an alternate title or
+    /// a piece of a title that is not enough: Steel Ball Run is Part 7, and
+    /// `Steel Ball Run - 07` the show's episode.
     ///
     /// Not every number is an episode's. A special's is its place among the
     /// franchise's (`S00E03`, `OVA 02`). A film's in its set is part of `name`
@@ -675,7 +710,8 @@ impl GatePrecompute {
         name: &str,
         target: &SearchTarget,
     ) -> Option<i32> {
-        if self.whole_entry.is_none() || !matches!(target, SearchTarget::Single) {
+        let whole_entry = self.whole_entry.as_ref()?;
+        if !matches!(target, SearchTarget::Single) || whole_entry.has_several_episodes() {
             return None;
         }
         let episodes_of = |text: &str| {
@@ -685,8 +721,15 @@ impl GatePrecompute {
         };
         let parsed = release_title::parse(title);
         let episodes = parsed.for_series(&self.anchors).episodes;
-        let first = episodes.iter().min().copied().filter(|n| *n > 1)?;
-        if parsed.special {
+        let first = episodes.iter().copied().filter(|n| *n > 1).min()?;
+        let is_its_own = || {
+            whole_entry.is_titled(name)
+                && self
+                    .franchise
+                    .as_deref()
+                    .is_some_and(|f| !identify::counts_past_the_target(f, first, first))
+        };
+        if parsed.special || whole_entry.is_given_in_full(title) || is_its_own() {
             return None;
         }
         let place_in_run = self.franchise.as_deref().map(identify::place_in_run);
@@ -696,6 +739,38 @@ impl GatePrecompute {
                 && (place_in_run == Some(first)
                     || from_name_on(title, name).is_some_and(|rest| episodes_of(rest).is_empty()));
         (!place_in_a_set).then_some(first)
+    }
+
+    /// Whether `title` says no more of a film or one-episode entry than
+    /// `name`, the end of one of its `names`, and no related entry can say
+    /// whose name that is. "Unanswered//butterfly: Sword Art Online" ends on
+    /// the show's name, "Kusuriya no Hitorigoto: Bouhi no Hihou" on the
+    /// film's, and `Kusuriya no Hitorigoto Movie - Bouhi no Hihou` says both
+    /// halves.
+    pub fn says_only_the_end(
+        &self,
+        title: &str,
+        name: &str,
+        names: &[String],
+        target: &SearchTarget,
+    ) -> bool {
+        if !matches!(target, SearchTarget::Single)
+            || !self.whole_entry.as_ref().is_some_and(|e| e.is_unrelated())
+        {
+            return false;
+        }
+        let end = normalize_title(name);
+        let names: Vec<String> = names.iter().map(|n| normalize_title(n)).collect();
+        if !names.iter().any(|n| n.ends_with(&format!(" {end}"))) {
+            return false;
+        }
+        let said = gate_title(title);
+        let said: HashSet<&str> = said.split_whitespace().collect();
+        let end = distinctive_words(&end);
+        !names
+            .iter()
+            .flat_map(|n| distinctive_words(n))
+            .any(|word| !end.contains(word) && said.contains(word))
     }
 
     pub fn anchors(&self) -> &SeriesAnchors {
@@ -800,23 +875,36 @@ impl EntryPieces {
     }
 
     /// Whether `piece` (normalized) says which entry it is. It does when one
-    /// of the entry's titles ends on it, or goes on with nothing that says
-    /// more: "Space Travelers" of "Space Travelers: The Animation", not
-    /// "Conan vs. Kid" of "Conan vs. Kid - Shikkoku no Sniper". One of a
+    /// of the entry's titles ends on it, or goes on with generic words only:
+    /// "Space Travelers" of "Space Travelers: The Animation", not "Conan vs.
+    /// Kid" of "Conan vs. Kid - Shikkoku no Sniper", nor "Space Battleship
+    /// Yamato" of "Space Battleship Yamato - Final Chapter". One of a
     /// numbered set does as well ("Sinners of the System Case 1").
     ///
-    /// Not when an earlier entry has the piece in the same place: "Crown
-    /// Handler" of "Crown Handler - Chapter 5" is chapter 4's too. Nor when
-    /// it has fewer than two words of its own: "The Beginning" of the Tiger
-    /// & Bunny film is in "B: The Beginning".
+    /// Not when an earlier entry has the piece in the same place, alone or
+    /// with a number: "Crown Handler" of "Crown Handler - Chapter 5" is
+    /// chapter 4's too, and "Sound! Euphonium", which a film's synonym ends
+    /// on, is the show of "Sound! Euphonium 3". Nor when it has fewer than
+    /// two words of its own: "The Beginning" of the Tiger & Bunny film is in
+    /// "B: The Beginning".
     fn names_the_entry(&self, piece: &str) -> bool {
         if distinctive_words(piece).len() < 2 {
             return false;
         }
+        let only_numbered = |more: &str| {
+            more.split_whitespace().all(|word| {
+                is_season_marker_token(word) || word.chars().all(|c| c.is_ascii_digit())
+            })
+        };
         let earlier_ends_on_it = || {
-            self.earlier
-                .iter()
-                .any(|parts| parts.last().is_some_and(|last| last == piece))
+            self.earlier.iter().any(|parts| {
+                parts
+                    .last()
+                    .and_then(|last| last.strip_prefix(piece))
+                    .is_some_and(|more| {
+                        more.is_empty() || more.starts_with(' ') && only_numbered(more)
+                    })
+            })
         };
         let earlier_goes_on_from_it = || {
             self.earlier.iter().flatten().any(|part| {
@@ -835,9 +923,9 @@ impl EntryPieces {
             // Words a related entry has too still say more than the piece:
             // the film cut from "Uma Musume: Pretty Derby - ROAD TO THE TOP"
             // ends on the same subtitle, and "Pretty Derby" is the show.
-            rest.iter()
-                .all(|part| !says_more(part) || self.is_a_shared_label(part))
-                && !earlier_goes_on_from_it()
+            rest.iter().all(|part| {
+                part.split_whitespace().all(is_generic_title_token) || self.is_a_shared_label(part)
+            }) && !earlier_goes_on_from_it()
         }) || self.is_one_of_a_numbered_set(piece)
     }
 

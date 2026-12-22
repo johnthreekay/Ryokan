@@ -29,10 +29,10 @@ mod search_target;
 
 use aliases::{GatePrecompute, names_before_a_number};
 pub use aliases::{
-    MatchOutcome, can_be_a_season, classify_match, classify_match_detailed, collect_aliases,
-    collect_extended_aliases, collect_extended_aliases_for_single, collect_sibling_aliases,
-    dedupe_strings, distinctive_overlap_ratio, entry_name_segments, franchise_names,
-    is_generic_title_token, matches_target, name_words, names_beside_its_season,
+    MatchOutcome, bracketed_words, can_be_a_season, classify_match, classify_match_detailed,
+    collect_aliases, collect_extended_aliases, collect_extended_aliases_for_single,
+    collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio, entry_name_segments,
+    franchise_names, is_generic_title_token, matches_target, name_words, names_beside_its_season,
     names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
     sequel_variant_aliases, series_title_names_more, sole_bracket_group, token_overlap_ratio,
     token_set, with_alternate_titles,
@@ -111,9 +111,10 @@ pub struct GateDiagnostics {
     /// `(release title, the day it was posted)`: releases posted too long
     /// before the episode aired to be it (`Numbering::posted_too_early`).
     pub too_early: Vec<(String, String)>,
-    /// `(release title, why)`: titles that name no episode, turned away
-    /// from a film or one-episode entry because something else can claim
-    /// them as well (`rss::WholeEntryRefusal::reason`).
+    /// `(release title, why)`: releases turned away from a film or
+    /// one-episode entry because they hold more than one episode, or name
+    /// none and something else can claim them as well
+    /// (`rss::WholeEntryRefusal::reason`).
     pub unnumbered: Vec<(String, String)>,
     /// `(release title, the number)`: titles that count past a film or
     /// one-episode entry (`rss::WholeEntryRefusal::PastTheEntry`).
@@ -311,7 +312,7 @@ impl GateDiagnostics {
                 .collect::<Vec<_>>()
                 .join(", ");
             parts.push(format!(
-                "{} {noun}(s) named no episode and could be another show or film of the same name, for example {}. Interactive search still lists them.",
+                "{} {noun}(s) could be a whole series, or another show or film of the same name, for example {}. Interactive search still lists them.",
                 self.unnumbered.len(),
                 sample
             ));
@@ -1833,13 +1834,19 @@ impl AutoQueryCtx<'_> {
             }
         };
         // Matched by a looser name than the series' own titles, a release
-        // whose name goes on without the series' words is another show's.
+        // whose name goes on without the series' words is another show's,
+        // and so is one that says the show's half of a film's title.
         let names_something_else = || {
             !self.own_aliases.contains(&alias_match.alias)
-                && aliases::tail_names_something_else(
+                && (aliases::tail_names_something_else(
                     &result.title,
                     &[self.own_aliases, self.aliases].concat(),
-                )
+                ) || self.gate.says_only_the_end(
+                    &result.title,
+                    &alias_match.alias,
+                    self.aliases,
+                    self.target,
+                ))
         };
         if self.require_verbatim
             && (alias_match.kind == MatchKind::Fuzzy
@@ -1853,11 +1860,11 @@ impl AutoQueryCtx<'_> {
                 .note_inexact(&result.title);
             return None;
         }
-        // A film or one-episode entry, and a title that names no episode:
-        // a series of the same name can claim it as well, or it is the
-        // series with its OVA. Or a title that counts past the entry. An
-        // automatic path leaves it; the interactive batch list keeps it,
-        // as the tie it is.
+        // A film or one-episode entry, and a season or a run of episodes,
+        // or a title that names no episode: a series of the same name can
+        // claim it as well, or it is the series with its OVA. Or a title
+        // that counts past the entry. An automatic path leaves it; the
+        // interactive batch list keeps it, as the tie it is.
         let mut identity = identity;
         if let Some(refusal) = self.gate.whole_entry_refusal(&result.title, self.target) {
             if self.require_verbatim {
@@ -1876,12 +1883,10 @@ impl AutoQueryCtx<'_> {
             }
             note_claim(&mut identity, refusal);
         }
-        // Matched by such a looser name, a number has to be the entry's place
-        // in a set. That it is one of the entry's own is not enough: Steel
-        // Ball Run is Part 7, and `Steel Ball Run - 07` the show's episode.
+        // A later episode's number, by a name the show has too: an alternate
+        // title or a piece of a title.
         if self.require_verbatim
             && alias_match.kind == MatchKind::Verbatim
-            && !self.own_aliases.contains(&alias_match.alias)
             && let Some(number) =
                 self.gate
                     .names_a_later_episode(&result.title, &alias_match.alias, self.target)
@@ -4551,6 +4556,30 @@ mod tests {
                 &[],
                 &["The Beginning"],
             ),
+            // A marker is all that sets the film apart from the show.
+            (
+                "Uchuu Senkan Yamato: Kanketsu-hen",
+                &["Space Battleship Yamato - Final Chapter", "Final Yamato"],
+                &[(
+                    "PREQUEL",
+                    "Uchuu Senkan Yamato III",
+                    "Star Blazers: The Bolar Wars",
+                )],
+                &["Final Yamato"],
+                &["Space Battleship Yamato", "Uchuu Senkan Yamato"],
+            ),
+            // A synonym ends on the show's name, which the season before
+            // has with its number.
+            (
+                "Saishuu Gakushou Hibike! Euphonium - Zenpen",
+                &[
+                    "Sound! Euphonium, The Final Movie Part 1",
+                    "Final Movement: Sound! Euphonium",
+                ],
+                &[("PREQUEL", "Hibike! Euphonium 3", "Sound! Euphonium 3")],
+                &["Final Movement: Sound! Euphonium"],
+                &["Sound! Euphonium"],
+            ),
             // The number tells the films of the set apart.
             (
                 "PSYCHO-PASS Sinners of the System Case 1: Tsumi to Batsu",
@@ -5747,6 +5776,7 @@ mod one_episode_entry_tests {
         own_aliases: Vec<String>,
         aliases: Vec<String>,
         gate: GatePrecompute,
+        expected_season: i32,
         seadex: HashSet<String>,
     }
 
@@ -5771,6 +5801,7 @@ mod one_episode_entry_tests {
                     .with_whole_entry(whole_entry),
                 own_aliases: aliases.clone(),
                 aliases,
+                expected_season: infer_season_from_detail(entry),
                 seadex: HashSet::new(),
             }
         }
@@ -5818,7 +5849,7 @@ mod one_episode_entry_tests {
                 preferred_resolution: "",
                 target,
                 allow_batch: true,
-                expected_season: 1,
+                expected_season: self.expected_season,
                 categories: &[],
                 batch_episode_match: false,
                 seadex_hashes: &self.seadex,
@@ -5856,7 +5887,7 @@ mod one_episode_entry_tests {
                 preferred_groups: &[],
                 preferred_resolution: "",
                 target,
-                expected_season: 1,
+                expected_season: self.expected_season,
                 indexers: &[],
                 native_script_to_indexers: false,
                 categories: &[],
@@ -5920,6 +5951,7 @@ mod one_episode_entry_tests {
                     .with_whole_entry(Some(whole_entry)),
                 own_aliases: aliases.clone(),
                 aliases,
+                expected_season: infer_season_from_detail(&entry),
                 seadex: HashSet::new(),
             };
             for title in [
@@ -5929,6 +5961,149 @@ mod one_episode_entry_tests {
                 assert!(!search.takes(title), "{id}: {title}");
             }
         }
+    }
+
+    /// The automatic search's fallback pass, by the looser names too.
+    fn takes_by_any_name(entry: &AnimeDetail, title: &str) -> bool {
+        Search::extended(entry, &SearchTarget::Single).takes(title)
+    }
+
+    /// A film or special that has the show's name, by its title or once the
+    /// bracket is gone from it, takes no season, no run of episodes and no
+    /// episode of the show, whether AniList relates the two or not.
+    #[test]
+    fn an_automatic_search_takes_no_season_or_run_for_one_episode() {
+        let one_piece = |mut film: AnimeDetail| {
+            film.title_english = "ONE PIECE: The Movie".to_string();
+            film
+        };
+        let film = one_piece(detail(
+            (459, "ONE PIECE (Movie)", "MOVIE", 1, 2000),
+            vec![related("PARENT", (21, "ONE PIECE", "TV", 0, 1999))],
+        ));
+        let piano = detail((2594, "Piano no Mori", "MOVIE", 1, 2007), vec![]);
+        let sao = detail(
+            (
+                208754,
+                "Unanswered//butterfly: Sword Art Online",
+                "MOVIE",
+                1,
+                2026,
+            ),
+            vec![],
+        );
+        let mut armitage = detail(
+            (492, "Armitage III: DUAL-MATRIX", "MOVIE", 1, 2002),
+            vec![related("PREQUEL", (1079, "Armitage III", "OVA", 4, 1995))],
+        );
+        armitage.title_english = "Armitage III: Dual Matrix".to_string();
+        let mut handler = detail(
+            (
+                101595,
+                "Princess Principal: Crown Handler - Chapter 1",
+                "MOVIE",
+                1,
+                2021,
+            ),
+            vec![related(
+                "PREQUEL",
+                (98505, "Princess Principal", "TV", 12, 2017),
+            )],
+        );
+        handler.title_english = "Princess Principal: ~Crown Handler~ 1".to_string();
+        // Eight shorts AniList lists as a film.
+        let mut shorts = detail((198188, "Fujimoto Tatsuki 17-26", "MOVIE", 8, 2025), vec![]);
+        shorts.title_english = "Tatsuki Fujimoto 17-26".to_string();
+        for (entry, title, taken) in [
+            (&film, "0051-0090 One Piece (Kaizoku Fansubs) BATCH", false),
+            (
+                &film,
+                "[df68] One Piece Season 19 (Whole Cake Island) - Part 5 [1080p][x264][JPN][SUB]",
+                false,
+            ),
+            (
+                &film,
+                "[Yameii] ONE PIECE - S23E01 [English Dub] [CR WEB-DL 1080p H264 AAC] [48610B33]",
+                false,
+            ),
+            (
+                &film,
+                "[Delta] One Piece - S23E22 [1080p CR-WEB-DL H.264].mkv",
+                false,
+            ),
+            (&film, "[Group] One Piece The Movie [BD 1080p]", true),
+            (
+                &piano,
+                "[neoHEVC] Forest of Piano - Piano no Mori [Season 2] [BD 1080p x265 HEVC AAC] [Dual Audio]",
+                false,
+            ),
+            (&piano, "[Group] Piano no Mori - 05 [1080p]", false),
+            (&piano, "[Group] Piano no Mori (2007) [BD 1080p]", true),
+            (
+                &sao,
+                "[Netaro] Sword Art Online S02 (BD 1080p Hi10 Opus) [Dual-Audio]",
+                false,
+            ),
+            (
+                &sao,
+                "[Beatrice-Raws] Sword Art Online [BDRip 1920x1080 x264 FLAC]",
+                false,
+            ),
+            (
+                &sao,
+                "[Group] Sword Art Online - Unanswered butterfly [BD 1080p]",
+                true,
+            ),
+            // The entry's own numeral is no season.
+            (
+                &armitage,
+                "Armitage III Dual Matrix (2002) (BDRip 1440x1080p x265 HEVC FLACx4 2.0x2+5.1x2)(Dual Audio)[sxales]",
+                true,
+            ),
+            // The films of its set, and the episodes a film does have.
+            (
+                &handler,
+                "[Pekomux] Princess Principal Crown Handler 1-4 + OVAs [BDRemux 1080p FLAC]",
+                true,
+            ),
+            (
+                &shorts,
+                "[Erai-raws] Tatsuki Fujimoto 17-26 - 01 ~ 08 [1080p AMZN WEB-DL AVC EAC3][MultiSub] [BATCH]",
+                true,
+            ),
+            (
+                &shorts,
+                "[Mira] Tatsuki Fujimoto 17-26 - Season 1 - (BD 1080p DD+ x265)",
+                true,
+            ),
+        ] {
+            assert_eq!(takes_by_any_name(entry, title), taken, "{title}");
+        }
+    }
+
+    /// A name a user gives the first part is the set's, and the numbers after
+    /// it are the later parts', also when AniList relates none.
+    #[test]
+    fn an_alternate_title_lets_no_later_episode_through() {
+        let first = |relations| {
+            let title = "JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE";
+            let entry = detail((190327, title, "ONA", 1, 2026), relations);
+            let mut search = Search::of(&entry, &SearchTarget::Single, &[]);
+            search.own_aliases.push("Steel Ball Run".to_string());
+            search.aliases.push("Steel Ball Run".to_string());
+            search
+        };
+        let sequel = "JoJo no Kimyou na Bouken: Steel Ball Run - 2nd & 3rd STAGE";
+        let alone = first(vec![]);
+        let related = first(vec![related("SEQUEL", (210482, sequel, "ONA", 11, 2026))]);
+        for search in [&alone, &related] {
+            assert!(!search.takes("[Some-Stuffs] Steel Ball Run - 05 (1080p) [A96A9DB2]"));
+            assert!(search.takes("[Some-Stuffs] Steel Ball Run - 01 (1080p) [A96A9DB2]"));
+        }
+        // Its own title in full is no other part's.
+        assert!(related.takes(
+            "[Group] JoJo no Kimyou na Bouken: Steel Ball Run - 1st STAGE - S06E02 [1080p]"
+        ));
     }
 
     /// A series' disc release names no episode, like a film's one
@@ -5991,7 +6166,7 @@ mod one_episode_entry_tests {
         let report = diag.describe("release").expect("a report line");
         assert_eq!(
             report,
-            "1 release(s) named no episode and could be another show or film of the same name, for example \"BD Watashi ni Tenshi ga Maiorita! + OVA\" (a series with its specials). Interactive search still lists them."
+            "1 release(s) could be a whole series, or another show or film of the same name, for example \"BD Watashi ni Tenshi ga Maiorita! + OVA\" (a series with its specials). Interactive search still lists them."
         );
     }
 
@@ -6458,18 +6633,21 @@ mod one_episode_entry_tests {
         );
 
         // Named in full, and by nothing else.
-        for (entry, title) in [
+        let slayers = related("PARENT", (534, "Slayers", "TV", 26, 1995));
+        for (entry, relations, title) in [
             (
                 (866, "Slayers Premium", "MOVIE", 1, 2001),
+                vec![slayers],
                 "[Mangamannn] Slayers Premium 2001 - 063 (480i DVD)",
             ),
             (
                 (1270, "Black Magic M-66", "OVA", 1, 1987),
+                vec![],
                 "Black Magic M-66 (1987) (DVDRip 720x480p x265 HEVC AC3x3 2.0x2+5.1)(Dual Audio)[sxales]",
             ),
         ] {
             assert!(
-                Search::of(&detail(entry, vec![]), &single, &[]).takes(title),
+                Search::of(&detail(entry, relations), &single, &[]).takes(title),
                 "{title}"
             );
         }

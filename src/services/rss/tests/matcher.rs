@@ -1982,6 +1982,77 @@ fn a_sequels_pack_tagged_as_a_first_season_is_not_passed_on_to_the_first() {
     assert_eq!(found.map(|m| m.series.id), Some(1));
 }
 
+/// A film with the show's name takes no season, run or episode of the show,
+/// also when AniList relates no show to it. `Gates::judge` refuses these
+/// before a finished entry's pack path can take them.
+#[test]
+fn a_one_episode_entry_takes_no_season_or_run() {
+    let graph = small_graph(
+        &[
+            (
+                459,
+                "ONE PIECE (Movie)",
+                "ONE PIECE: The Movie",
+                "MOVIE",
+                1,
+                2000,
+            ),
+            (21, "ONE PIECE", "ONE PIECE", "TV", 1100, 1999),
+            (2594, "Piano no Mori", "", "MOVIE", 1, 2007),
+            (
+                198188,
+                "Fujimoto Tatsuki 17-26",
+                "Tatsuki Fujimoto 17-26",
+                "MOVIE",
+                8,
+                2025,
+            ),
+        ],
+        &[(459, 21, "PARENT")],
+    );
+    for (id, title, refused) in [
+        (
+            459,
+            "[ToonsHub] One Piece S01E01-16 1080p NF WEB-DL MULTi AAC2.0 H.264 (REMASTERED, Multi-Audio, Multi-Subs) [BATCH]",
+            true,
+        ),
+        (459, "[Group] One Piece - S01E01 [1080p]", true),
+        (459, "[Group] One Piece S01 [BD 1080p]", true),
+        (
+            2594,
+            "[neoHEVC] Forest of Piano - Piano no Mori [Season 1] [BD 1080p x265 HEVC AAC] [Dual Audio]",
+            true,
+        ),
+        (2594, "[Group] Piano no Mori (01-12) [1080p]", true),
+        (2594, "[Group] Piano no Mori (2007) [BD 1080p]", false),
+        (
+            198188,
+            "[Erai-raws] Tatsuki Fujimoto 17-26 - 01 ~ 08 [1080p AMZN WEB-DL AVC EAC3][MultiSub] [BATCH]",
+            false,
+        ),
+        (
+            198188,
+            "[Mira] Tatsuki Fujimoto 17-26 - Season 1 - (BD 1080p DD+ x265)",
+            false,
+        ),
+    ] {
+        let metas = fixture_metas(&graph, &[(1, id)]);
+        let found = best_series_match(&item(title), &metas).filter(|m| m.alias_score >= 1.0);
+        let mode = found.map(|m| m.resolution_mode);
+        if refused {
+            assert!(
+                mode.is_none_or(|m| m == CLAIMED_BY_ANOTHER),
+                "{title}: {mode:?}"
+            );
+        } else {
+            assert!(
+                mode.is_some_and(|m| m != CLAIMED_BY_ANOTHER),
+                "{title}: {mode:?}"
+            );
+        }
+    }
+}
+
 /// The special's MAL name holds its season, and what follows is the name of
 /// one episode: neither the season's pack nor its first episode is it.
 #[test]

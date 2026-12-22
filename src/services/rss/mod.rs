@@ -188,6 +188,8 @@ struct ParsedRelease {
     /// no series title.
     series_title_normalized: String,
     series_title_words: Vec<String>,
+    /// The words the normalized title drops with their brackets.
+    bracketed_words: Vec<String>,
     season_hint: Option<i32>,
     /// A later part of a season (2 or more) that the release's own show
     /// name states (`Show S02 Part 2 - E01`), never one an episode's
@@ -280,6 +282,15 @@ struct SeriesMeta {
     /// that holds one whole is named by the entry itself, not by its
     /// franchise (`resolve_episode_numbers`).
     own_names: Vec<String>,
+    /// The row's provider titles, for telling a one-episode entry's release
+    /// from one of the show it shares a name with.
+    own_titles: Vec<OwnTitle>,
+    /// The cached detail lists no related anime entry, so nothing says
+    /// whether a show has one of `own_titles` too.
+    unrelated: bool,
+    /// The seasons the row's own names give, one it only comes beside left
+    /// out (`beside_its_season`).
+    own_seasons: HashSet<i32>,
     /// The row's names cut at their season marker
     /// (`auto_search::sequel_base`), collapsed, with the season: "mob
     /// psycho 100" and 3 for "Mob Psycho 100 III". Only for the season
@@ -333,6 +344,55 @@ impl AliasForm {
             collapsed: collapse_alias(&normalized),
             normalized,
         }
+    }
+}
+
+/// The seasons a release named like this title would be read with. A release
+/// drops the title's colon (`Armitage III Dual Matrix`), and only then is a
+/// low Roman numeral read as a season.
+fn seasons_named_by(title: &str) -> Vec<i32> {
+    let mut seasons = release_title::parse(title).seasons.numbers;
+    seasons.extend(
+        release_title::parse(&title.replace(':', " "))
+            .seasons
+            .numbers,
+    );
+    seasons
+}
+
+/// One of a row's provider titles (`SeriesMeta::own_titles`).
+#[derive(Clone)]
+struct OwnTitle {
+    normalized: String,
+    /// What normalizing dropped (`auto_search::bracketed_words`): `movie`
+    /// for "ONE PIECE (Movie)". Without it the title is the show's name.
+    qualifier: Vec<String>,
+    seasons: Vec<i32>,
+    /// A related entry with several episodes has the title too.
+    is_a_shows: bool,
+}
+
+impl OwnTitle {
+    fn new(title: &str) -> Self {
+        Self {
+            normalized: auto_search::normalize_title(title),
+            qualifier: auto_search::bracketed_words(title),
+            seasons: seasons_named_by(title),
+            is_a_shows: false,
+        }
+    }
+
+    fn is_in(&self, parsed: &ParsedRelease) -> bool {
+        holds_whole_words(&parsed.normalized_title, &self.normalized)
+    }
+
+    /// Whether the release gives the title in full, and no show has it.
+    fn is_given_in_full(&self, parsed: &ParsedRelease) -> bool {
+        !self.is_a_shows
+            && self.is_in(parsed)
+            && self.qualifier.iter().all(|word| {
+                parsed.normalized_words.contains(word) || parsed.bracketed_words.contains(word)
+            })
     }
 }
 
@@ -453,6 +513,21 @@ impl SeriesMeta {
             .map(|alias| auto_search::normalize_title(alias))
             .filter(|name| !name.is_empty())
             .collect();
+        let own_titles = auto_search::dedupe_strings(vec![
+            series.title.clone(),
+            series.title_romaji.clone(),
+            series.title_english.clone(),
+            series.title_native.clone(),
+        ])
+        .iter()
+        .map(|title| OwnTitle::new(title))
+        .filter(|title| !title.normalized.is_empty())
+        .collect();
+        let own_seasons = own_aliases
+            .iter()
+            .filter(|alias| !auto_search::names_beside_its_season(alias, can_be_a_season))
+            .flat_map(|alias| seasons_named_by(alias))
+            .collect();
         let mut season_bases: Vec<(String, i32)> = Vec::new();
         let mut side_season_bases: Vec<(String, i32)> = Vec::new();
         let mut whole_season_bases: Vec<(String, i32)> = Vec::new();
@@ -492,6 +567,9 @@ impl SeriesMeta {
         }
         Self {
             own_names,
+            own_titles,
+            unrelated: false,
+            own_seasons,
             season_bases,
             side_season_bases,
             whole_season_bases,
@@ -548,6 +626,23 @@ impl SeriesMeta {
         };
         let franchise_names = auto_search::franchise_names(detail);
         self = self.with_franchise_names(&franchise_names);
+        let related = || {
+            detail
+                .relations
+                .iter()
+                .filter(|rel| rel.media_type.eq_ignore_ascii_case("ANIME"))
+        };
+        self.unrelated = related().next().is_none();
+        for rel in
+            related().filter(|rel| !media::EntryShape::of(&rel.format, rel.episodes).is_single())
+        {
+            for title in [&rel.title_romaji, &rel.title_english, &rel.title_native] {
+                let title = auto_search::normalize_title(title);
+                for own in &mut self.own_titles {
+                    own.is_a_shows |= own.normalized == title && own.qualifier.is_empty();
+                }
+            }
+        }
         for name in &franchise_names {
             let words: Vec<String> = auto_search::normalize_title(name)
                 .split_whitespace()
@@ -867,8 +962,69 @@ impl SeriesMeta {
         spaced.chain(glued).fold(whole, usize::max)
     }
 
-    /// What keeps a release that names no episode from being this
-    /// one-episode entry's one release, if anything. A series' disc
+    /// Whether the entry is a film AniList gives several episodes ("Fujimoto
+    /// Tatsuki 17-26", 8 shorts), so a season or a range can be it.
+    fn has_several_episodes(&self) -> bool {
+        self.series.episodes.is_some_and(|total| total > 1)
+    }
+
+    /// Whether the release gives one of the entry's titles in full, a title
+    /// that is no show's as far as the related entries say.
+    fn is_given_in_full(&self, parsed: &ParsedRelease) -> bool {
+        !self.unrelated && self.own_titles.iter().any(|t| t.is_given_in_full(parsed))
+    }
+
+    /// Whether the release holds more than one episode, or one of the show
+    /// this one-episode entry shares a name with. By its name alone it
+    /// matches: "Piano no Mori" is the film's title and the show's, and
+    /// "ONE PIECE (Movie)" without its bracket is only the show's.
+    ///
+    /// - A season with no episode, unless the entry's own names give that
+    ///   season: "Armitage III" is no third season.
+    /// - A run of episodes. A film of a numbered set given in full may hold
+    ///   its neighbors (`Princess Principal Crown Handler 1-4`), when no
+    ///   series of the franchise can have the run.
+    /// - An episode of a season, named by the show's name only (`ONE PIECE
+    ///   - S23E01`).
+    ///
+    /// A special's or a film's number is its place among the others.
+    fn is_more_than_the_entry(&self, parsed: &ParsedRelease, episodes: &HashSet<i32>) -> bool {
+        let title = &parsed.title;
+        if self.has_several_episodes() || title.special || title.movie {
+            return false;
+        }
+        let in_full = || {
+            self.own_titles
+                .iter()
+                .filter(|t| t.is_given_in_full(parsed))
+        };
+        if episodes.len() > 1 {
+            let has_a_number = |own: &OwnTitle| {
+                own.normalized
+                    .split_whitespace()
+                    .any(|word| word.chars().all(|c| c.is_ascii_digit()))
+            };
+            return !in_full().any(has_a_number)
+                || self
+                    .franchise
+                    .as_ref()
+                    .is_some_and(|f| identify::may_be_a_series_episode(f, title));
+        }
+        let another_season = !title.seasons.hint_only
+            && title.seasons.numbers.iter().any(|season| {
+                *season > 0
+                    && !self.own_seasons.contains(season)
+                    && !in_full().any(|own| own.seasons.contains(season))
+            });
+        let by_the_shows_name =
+            || in_full().next().is_none() && self.own_titles.iter().any(|t| t.is_in(parsed));
+        another_season && (episodes.is_empty() || by_the_shows_name())
+    }
+
+    /// What keeps a release from being this one-episode entry's one
+    /// release, if anything. It holds more than the entry
+    /// (`is_more_than_the_entry`), or it names no episode and something else
+    /// can claim it. A series' disc
     /// release names no episode either (`[Asenshi] Little Witch Academia
     /// [BD 810p AAC]` is the 25-episode series, and the 2013 film has the
     /// same name), so not when another entry of the franchise fits the
@@ -879,6 +1035,26 @@ impl SeriesMeta {
     ///
     /// One rule for RSS, autobrr and the searches ([`WholeEntry`]).
     fn whole_entry_refusal(
+        &self,
+        parsed: &ParsedRelease,
+        item_view: &ItemView<'_>,
+        all_meta: &[SeriesMeta],
+        episodes: &HashSet<i32>,
+    ) -> Option<WholeEntryRefusal> {
+        let more = || {
+            self.is_more_than_the_entry(parsed, episodes)
+                .then_some(WholeEntryRefusal::MoreThanOne)
+        };
+        if !episodes.is_empty() {
+            return more();
+        }
+        self.claim_of_another(parsed, item_view, all_meta)
+            .or_else(more)
+    }
+
+    /// What else can claim a release that says no episode of its own
+    /// (`whole_entry_refusal`).
+    fn claim_of_another(
         &self,
         parsed: &ParsedRelease,
         item_view: &ItemView<'_>,
@@ -1092,7 +1268,7 @@ async fn named_metas(
 }
 
 /// What keeps a title from being a one-episode entry's one release
-/// (`SeriesMeta::whole_entry_refusal` for one that names no episode).
+/// (`SeriesMeta::whole_entry_refusal`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WholeEntryRefusal {
     /// The title states a year the entry cannot have: another film or
@@ -1106,6 +1282,9 @@ pub enum WholeEntryRefusal {
     /// The title counts past the entry
     /// (`identify::counts_past_the_target`): another entry's episode.
     PastTheEntry(i32),
+    /// A season, a run of episodes, or an episode of the show the entry
+    /// shares a name with.
+    MoreThanOne,
 }
 
 impl WholeEntryRefusal {
@@ -1116,13 +1295,14 @@ impl WholeEntryRefusal {
             Self::WithSpecials => "a series with its specials".to_string(),
             Self::Claimed(tie) => format!("also {}", tie.title),
             Self::PastTheEntry(number) => format!("numbered {number}"),
+            Self::MoreThanOne => "episodes of a series".to_string(),
         }
     }
 }
 
 /// A film or one-episode entry and the library rows beside it, for the
 /// search gate (`auto_search::GatePrecompute::with_whole_entry`): the
-/// matcher's rule for a title that names no episode
+/// matcher's rule for what is not the entry's one release
 /// (`SeriesMeta::whole_entry_refusal`), asked by a caller outside the
 /// matcher. Loaded once per search of such an entry.
 pub struct WholeEntry {
@@ -1185,9 +1365,49 @@ impl WholeEntry {
         Self { metas }
     }
 
-    /// What keeps `title` from being the entry's one release when no
-    /// number says it is.
-    pub fn refusal(&self, title: &str) -> Option<WholeEntryRefusal> {
+    /// `SeriesMeta::has_several_episodes` of the entry.
+    pub fn has_several_episodes(&self) -> bool {
+        self.metas[0].has_several_episodes()
+    }
+
+    /// `SeriesMeta::unrelated` of the entry.
+    pub fn is_unrelated(&self) -> bool {
+        self.metas[0].unrelated
+    }
+
+    /// Whether `name` is one of the entry's provider titles.
+    pub fn is_titled(&self, name: &str) -> bool {
+        let name = auto_search::normalize_title(name);
+        let mut titles = self.metas[0].own_titles.iter();
+        titles.any(|title| title.normalized == name)
+    }
+
+    /// `SeriesMeta::is_given_in_full` of the entry.
+    pub fn is_given_in_full(&self, title: &str) -> bool {
+        self.metas[0].is_given_in_full(&parse_release(&title_item(title)))
+    }
+
+    /// What keeps `title`, which holds `episodes`, from being the entry's
+    /// one release.
+    pub fn refusal(&self, title: &str, episodes: &HashSet<i32>) -> Option<WholeEntryRefusal> {
+        self.judge(title, |entry, parsed, view| {
+            entry.whole_entry_refusal(parsed, view, &self.metas, episodes)
+        })
+    }
+
+    /// `SeriesMeta::claim_of_another` of the entry, for a title whose number
+    /// is no episode's.
+    pub fn claim_of_another(&self, title: &str) -> Option<WholeEntryRefusal> {
+        self.judge(title, |entry, parsed, view| {
+            entry.claim_of_another(parsed, view, &self.metas)
+        })
+    }
+
+    fn judge(
+        &self,
+        title: &str,
+        rule: impl Fn(&SeriesMeta, &ParsedRelease, &ItemView<'_>) -> Option<WholeEntryRefusal>,
+    ) -> Option<WholeEntryRefusal> {
         let parsed = parse_release(&title_item(title));
         let item_tokens = auto_search::token_set(&parsed.normalized_title);
         let item_core_tokens = auto_search::token_set(&parsed.core_title);
@@ -1200,7 +1420,7 @@ impl WholeEntry {
             collapsed: &parsed.collapsed_title,
             collapsed_core: &parsed.collapsed_core_title,
         };
-        self.metas[0].whole_entry_refusal(&parsed, &item_view, &self.metas)
+        rule(&self.metas[0], &parsed, &item_view)
     }
 }
 
@@ -2512,13 +2732,14 @@ impl<'a> Gates<'a> {
     /// decision log words it.
     async fn judge(&mut self, item: &RssItem, found: &MatchResult) -> Result<Accepted, String> {
         let db = &self.state.db;
-        // A film or one-episode entry, and a title that names no episode
-        // and that a series of the same name can claim as well. Refused
-        // here, before the finished-entry pack path below could take it
-        // (`[MiniMTBB] Little Witch Academia S1 (BD 1080p)` for the film).
+        // A film or one-episode entry, and a season, a run of episodes, or
+        // a title that names no episode and that a series of the same name
+        // can claim as well. Refused here, before the finished-entry pack
+        // path below could take it (`[MiniMTBB] Little Witch Academia S1
+        // (BD 1080p)` for the film).
         if found.resolution_mode == CLAIMED_BY_ANOTHER {
             return Err(
-                "Names no episode and could be another show or film of the same name".to_string(),
+                "Could be a whole series, or another show or film of the same name".to_string(),
             );
         }
         let meta = self
@@ -3778,7 +3999,7 @@ fn match_against(
         &siblings,
         own_name,
         &|| {
-            meta.whole_entry_refusal(parsed, item_view, all_meta)
+            meta.whole_entry_refusal(parsed, item_view, all_meta, &reading.episodes)
                 .is_none()
         },
     );
@@ -4300,6 +4521,7 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
         collapsed_core_title,
         series_title_normalized,
         series_title_words,
+        bracketed_words: auto_search::bracketed_words(&item.title),
         season_hint: title.season_hint(),
         name_part,
         season_bound,
@@ -4308,9 +4530,8 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
     }
 }
 
-/// `MatchResult::resolution_mode` for a title that names no episode,
-/// matched by a one-episode entry, that something else can claim as well
-/// (`SeriesMeta::whole_entry_refusal`).
+/// `MatchResult::resolution_mode` for a title a one-episode entry matches
+/// that is not its one release (`SeriesMeta::whole_entry_refusal`).
 const CLAIMED_BY_ANOTHER: &str = "claimed_by_another";
 
 /// The series-relative episodes `reading` (the title's episodes for
@@ -4330,6 +4551,10 @@ fn resolve_episode_numbers(
     own_name: bool,
     nothing_else_claims: &dyn Fn() -> bool,
 ) -> (HashSet<i32>, &'static str) {
+    let single = media::EntryShape::of(&meta.series.format, meta.series.episodes).is_single();
+    if single && !reading.is_empty() && !nothing_else_claims() {
+        return (HashSet::new(), CLAIMED_BY_ANOTHER);
+    }
     // Under a single absolute reading (a split part) every number
     // counts on from the earlier parts; only a tag of another season
     // counts within it. A tag of the TVDB season the series starts
@@ -4362,7 +4587,6 @@ fn resolve_episode_numbers(
         // series' specials names no episode either. A pack nothing else
         // claims follows the pack rules.
         let title = &parsed.title;
-        let single = media::EntryShape::of(&meta.series.format, meta.series.episodes).is_single();
         if !single || title.extra || title.half_episode {
             return (HashSet::new(), "unresolved");
         }
