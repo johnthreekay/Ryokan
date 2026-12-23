@@ -286,6 +286,52 @@ async fn an_unticked_episode_with_no_file_leaves_no_failure() {
     }
 }
 
+/// The ticked episode's file was no upgrade, so the grab ends refused. That
+/// says nothing of the ones nobody asked the client for.
+#[tokio::test]
+async fn an_unticked_episode_of_a_refused_pack_leaves_no_failure() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_import_fixture("untickedref", SEASON, &[1, 2, 3], true, &SEASON_FILES).await;
+    write_sources(&fx, &SEASON_FILES);
+    write_library_episode(&fx, 1);
+    sqlx::query("UPDATE series SET allow_upgrades = 0")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE grabbed_torrents SET automatic = 1")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    fx.seed_grab_tags(SEASON, &[1, 2, 3]).await;
+
+    import_with_only(&fx, "untickedref", &SEASON_FILES, &[0]).await;
+
+    let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("failed", post_processing::NOT_AN_UPGRADE_REASON)
+    );
+    assert_eq!(library_bodies(&fx), [OLD_BODY]);
+    let history: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT episode_number, state FROM episode_grab_history ORDER BY episode_number",
+    )
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    assert!(
+        history
+            .iter()
+            .all(|(episode, state)| *episode == 1 || state == "removed"),
+        "{history:?}"
+    );
+    assert!(
+        fx.tag_states()
+            .await
+            .iter()
+            .all(|(episode, _)| *episode == 1)
+    );
+}
+
 #[tokio::test]
 async fn a_siblings_unticked_file_leaves_no_row_there() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

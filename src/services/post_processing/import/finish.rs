@@ -167,6 +167,16 @@ impl Pass<'_> {
     /// wait for in the library.
     async fn no_episode_landed(self, left: Vec<String>) -> ImportOutcome {
         let Import { state, grab, .. } = self.import;
+        // Another pass may still take a file.
+        if self.landed.specials == 0
+            && self.refused.episodes.is_empty()
+            && self.refused.specials.is_empty()
+            && self.refused.kept.is_empty()
+        {
+            return ImportOutcome::NotReady;
+        }
+        // The grab ends here, and what is still `grabbed` ends with it.
+        self.undo_unticked().await;
         let refused = self.refused;
         let no_specials = self.landed.specials == 0 && refused.specials.is_empty();
         if !refused.episodes.is_empty() {
@@ -220,23 +230,20 @@ impl Pass<'_> {
         }
         // Every file of the batch search's pack was kept out, and no later
         // pass would take one.
-        if !refused.kept.is_empty() {
-            notifications::emit_import_failed(
-                state,
-                grab.series_id,
-                None,
-                &self.download.source_base,
-                "Nothing in this batch is an upgrade over the files in the library.",
-            )
-            .await;
-            return ImportOutcome::NotAnUpgrade {
-                refused_episodes: refused.kept,
-                measured: refused.best,
-                settings_changed: refused.by_settings
-                    && grabbed_torrents::upgrade_settings_changed(&state.db, grab.id).await,
-            };
+        notifications::emit_import_failed(
+            state,
+            grab.series_id,
+            None,
+            &self.download.source_base,
+            "Nothing in this batch is an upgrade over the files in the library.",
+        )
+        .await;
+        ImportOutcome::NotAnUpgrade {
+            refused_episodes: refused.kept,
+            measured: refused.best,
+            settings_changed: refused.by_settings
+                && grabbed_torrents::upgrade_settings_changed(&state.db, grab.id).await,
         }
-        ImportOutcome::NotReady
     }
 
     async fn undo_unticked(&self) {
