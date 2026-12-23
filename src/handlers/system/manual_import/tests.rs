@@ -1194,6 +1194,68 @@ mod router_tests {
         assert!(body.contains("<strong>1</strong> already in library"));
     }
 
+    /// A Replace names the file it takes, and says when there is no way back.
+    #[tokio::test]
+    async fn a_replace_names_the_file_that_goes() {
+        let old = "Show - 01 [WEB 480p].mkv";
+        let path = format!("/media/Show On Disk/Season 01/{old}");
+        let title = format!("title=\"{path}\"");
+        for (bin, says) in [
+            ("", "<strong>Deleted for good:</strong> "),
+            ("/bin-for-tests", "To the recycle bin: "),
+        ] {
+            let db = in_memory_pool().await;
+            let cfg = Config {
+                media_root: "/media".into(),
+                recycle_bin_path: bin.into(),
+                ..Config::default()
+            };
+            save_config(&db, &cfg).await.unwrap();
+            let series_id = seed_series(&db, 100, "Show On Disk").await;
+            let state = build_test_app_state(db, None);
+            let id = ready_session(&state);
+            let tag = manual_import::ExistingTag {
+                quality_label: "WEB-480p".into(),
+                release_title: String::new(),
+                state: "completed".into(),
+                manual_override: false,
+                classification: crate::services::source::classify_release_sync(old, None),
+            };
+            session::update(&state.import_sessions, &id, |s| {
+                let better = &mut s.groups[0].files[0];
+                better.file_name = "Show - 01 [BD 1080p].mkv".into();
+                let retires =
+                    manual_import::replace::Replacement::Retires(vec![PathBuf::from(&path)]);
+                let replaces = HashMap::from([(better.path.clone(), retires)]);
+                s.groups[0].existing = Some(ExistingSeries {
+                    episodes: None,
+                    id: series_id,
+                    anilist_id: 100,
+                    title: "Show On Disk".into(),
+                    title_romaji: String::new(),
+                    title_english: String::new(),
+                    title_native: String::new(),
+                    season_year: None,
+                    folder_name: "Show On Disk".into(),
+                    tags: HashMap::from([(1, tag.clone())]),
+                    replaces,
+                });
+            });
+            let app = router(state.clone());
+            let uri = format!("/library/import?session={id}");
+            let (_, body) = get_page(&app, &uri).await;
+            assert!(body.contains(&format!("{says}{old}</span>")), "{body}");
+            assert!(body.contains(&title), "{body}");
+
+            // Left out of the import, it takes nothing.
+            session::update(&state.import_sessions, &id, |s| {
+                s.groups[0].files[0].set_selected(false);
+            });
+            let (_, body) = get_page(&app, &uri).await;
+            assert!(!body.contains(old), "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn expired_session_actions_redirect_and_discard_removes() {
         let db = in_memory_pool().await;

@@ -50,7 +50,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | Action | Meaning |
 |---|---|
 | Import | You don't have this episode. If it says **keeps** and a quality, a file with this episode's number is in the series folder, but Ryokan can't tell that it is this episode. That file stays, and the new one is added. |
-| Replace | You have it at a lower quality. The import replaces your file. A file that holds several episodes has to be better than what you have of each. |
+| Replace | You have it at a lower quality. The import replaces your file. Under the destination is the name of the file that goes, and whether it goes to the recycle bin or is deleted for good. A file that holds several episodes has to be better than what you have of each. |
 | Already have | You have it at the same or better quality, or in a file that holds more episodes than this one. Nothing happens. It also shows while Ryokan hasn't read the quality of a file you have yet. |
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |

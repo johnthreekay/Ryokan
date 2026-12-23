@@ -146,10 +146,28 @@ pub struct FileView {
     pub status_label: &'static str,
     /// Destination under the media root, empty when nothing is written.
     pub dest: String,
+    /// The library's files a Replace takes away ([`super::replace`]).
+    pub removes: Vec<RemovedFile>,
     pub selected: bool,
     pub size: String,
     pub size_bytes: u64,
     pub title_from_folder: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedFile {
+    pub name: String,
+    pub path: String,
+}
+
+impl RemovedFile {
+    fn new(path: &std::path::Path) -> Self {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+        }
+    }
 }
 
 impl FileView {
@@ -734,6 +752,11 @@ pub fn project_group_among(
                 status_class: status.as_str(),
                 status_label: status.label(),
                 dest,
+                removes: retired
+                    .iter()
+                    .filter(|_| status == FileStatus::WouldReplace)
+                    .map(|old| RemovedFile::new(old))
+                    .collect(),
                 selected: f.selected,
                 size: human_bytes(f.size_bytes),
                 size_bytes: f.size_bytes,

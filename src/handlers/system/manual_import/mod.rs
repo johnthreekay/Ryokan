@@ -177,6 +177,8 @@ struct GroupCard {
     selectable: bool,
     /// The row's monitor choice (`SeriesGroup.monitor`).
     monitor: String,
+    /// See [`RenderContext::recycles`].
+    recycles: bool,
     /// Sent beside another card's answer, to be swapped in by its id.
     oob: bool,
 }
@@ -464,6 +466,8 @@ struct RenderContext {
     episode_file_format: String,
     owned_folders: HashSet<String>,
     disk_folders: HashSet<String>,
+    /// There is a recycle bin for what a Replace takes away.
+    recycles: bool,
     /// The monitor picker's rows for the account linked now.
     monitor_choices: Vec<MonitorChoice>,
 }
@@ -475,6 +479,7 @@ async fn render_context(state: &AppState) -> RenderContext {
         .flatten()
         .unwrap_or_default();
     let media_root = cfg.media_root.trim().to_string();
+    let recycles = !cfg.recycle_bin_path.trim().is_empty();
     let title_pref = if cfg.title_language.is_empty() {
         "english".to_string()
     } else {
@@ -500,6 +505,7 @@ async fn render_context(state: &AppState) -> RenderContext {
         episode_file_format,
         owned_folders,
         disk_folders,
+        recycles,
         monitor_choices: crate::handlers::library::monitor_picker_choices(&state.db).await,
     }
 }
@@ -522,10 +528,11 @@ fn build_card(
     idx: usize,
     group: &manual_import::SeriesGroup,
     view: GroupView,
-    pref: &str,
+    ctx: &RenderContext,
     duplicate_of: String,
     action_error: String,
 ) -> GroupCard {
+    let pref = ctx.title_pref.as_str();
     GroupCard {
         idx,
         parsed_title: group.name(),
@@ -564,6 +571,7 @@ fn build_card(
         action_error,
         selectable: group.pick.is_some(),
         monitor: group.monitor.clone(),
+        recycles: ctx.recycles,
         oob: false,
     }
 }
@@ -613,7 +621,7 @@ fn build_cards(session: &ImportSession, ctx: &RenderContext) -> (Vec<GroupCard>,
                 idx,
                 g,
                 v.clone(),
-                &ctx.title_pref,
+                ctx,
                 duplicate_for(&firsts, g),
                 String::new(),
             )
@@ -1233,7 +1241,7 @@ pub async fn group_action(
             i,
             group,
             views[i].clone(),
-            &ctx.title_pref,
+            &ctx,
             duplicate_for(&firsts, group),
             action_error,
         );

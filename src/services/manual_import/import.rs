@@ -3276,8 +3276,15 @@ mod tests {
         cards: Vec<SeriesGroup>,
     ) -> (Vec<FileStatus>, ImportReport) {
         let said = review_all(f, &cards).await;
+        let mut named = binned(f);
+        named.extend(
+            said.iter()
+                .flat_map(|row| row.removes.iter().map(|old| old.name.clone())),
+        );
+        named.sort();
         let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, cards);
         let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+        assert_eq!(named, binned(f), "the review names every file that goes");
         (said.into_iter().map(|row| row.status).collect(), report)
     }
 

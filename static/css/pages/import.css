@@ -827,6 +827,20 @@
     font-size: 12px;
 }
 
+/* A library file the row's Replace takes away. Never cut short. */
+.import-removes {
+    display: block;
+    margin-top: 2px;
+    color: var(--text-dim);
+    font-size: 12px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+.import-removes strong {
+    color: var(--red);
+}
+
 .import-file-deselected td,
 .import-file-skipped td,
 .import-file-unmatched td {
