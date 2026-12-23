@@ -657,6 +657,8 @@ The `1` in the URL is the indexer's number in Prowlarr. To find it, click the in
 
 Click **Test**, then **Add**.
 
+With a lot of indexers, you can have [Prowlarr add them for you](other-tools.md#prowlarr) instead.
+
 </div>
 
 <div markdown data-when="indexer:jackett">
@@ -702,4 +704,4 @@ To have Ryokan add shows when you mark them as watching on AniList or MAL, see *
 
 ---
 
-*Page last edited: 2026-12-17.*
+*Page last edited: 2026-12-23.*

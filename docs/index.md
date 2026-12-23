@@ -27,7 +27,8 @@ Guides:
 7. **[Wanted](wanted.md)**: monitoring modes and the episodes Ryokan is still looking for.
 8. **[Importing an existing library](manual-import.md)**: bringing in files you already have.
 9. **[Download clients](download-clients.md)**: setup notes for each client.
-10. **[External accounts](external-accounts.md)**: linking AniList/MAL.
+10. **[Other tools](other-tools.md)**: Prowlarr, Bazarr, dashboards and autobrr.
+11. **[External accounts](external-accounts.md)**: linking AniList/MAL.
 
 ## Having issues?
 
@@ -37,4 +38,4 @@ Guides:
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-23.*

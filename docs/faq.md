@@ -37,7 +37,7 @@ Yes. The API documentation is at `/api-docs`, and the OpenAPI file is at `/api-d
 There are three ways to authenticate:
 
 - **Your login session**, for the same endpoints the web UI uses.
-- **The Sonarr / Radarr API keys** from **Settings → Connections**, for the endpoints Seerr calls. Send the key in the `X-Api-Key` header or as `?apikey=`.
+- **The Sonarr / Radarr API keys** from **Settings → Connections**, for the endpoints Seerr and [other tools](other-tools.md) call. Send the key in the `X-Api-Key` header or as `?apikey=`.
 - **Keys from Settings → API Keys**, for specific features. Send the key the same way. A **calendar** key reads the calendar feed at `/api/calendar.ics` (see [Calendar](calendar.md)). A **library:read** key, a **library:write** key and a **search** key are for the requests in the sections below. An **admin** key does everything the others do. Every other endpoint needs your login session.
 
 ### Listing your library with a key
@@ -91,4 +91,4 @@ The data folder contains a hidden `.ryokan-key` file. Keep it with the database.
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-23.*
