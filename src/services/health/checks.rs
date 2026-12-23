@@ -15,6 +15,7 @@ use crate::models::{direct_rss_feeds, external_accounts, indexers, scheduled_tas
 use crate::services::download_client::{
     protocol_for_client_kind, protocol_for_indexer_kind, split_test_warnings,
 };
+use crate::services::post_processing::library_refuses;
 use crate::services::{anibridge, library_root, recycle, rss, source_ffprobe};
 use crate::{AppState, DcStatusEntry};
 
@@ -38,7 +39,7 @@ pub(super) async fn all(state: &AppState, cfg: &Config, starting: bool) -> Vec<I
         .await
         .unwrap_or_default();
     let (mut issues, probed, sources, server, ids) = tokio::join!(
-        async { importing(cfg, &clients) },
+        importing(&state.db, cfg, &clients),
         probe_clients(state, &clients),
         sources(state, cfg, &clients),
         media_server(state, cfg),
@@ -57,7 +58,7 @@ pub(super) async fn all(state: &AppState, cfg: &Config, starting: bool) -> Vec<I
     issues
 }
 
-fn importing(cfg: &Config, clients: &[DownloadClientRow]) -> Vec<Issue> {
+async fn importing(db: &SqlitePool, cfg: &Config, clients: &[DownloadClientRow]) -> Vec<Issue> {
     let mut issues = Vec::new();
     if !cfg.post_processing_enabled {
         issues.push(
@@ -106,6 +107,18 @@ fn importing(cfg: &Config, clients: &[DownloadClientRow]) -> Vec<Issue> {
                 .at(&client.name, client_card(client.id)),
             None => issue.at("Download Clients", CLIENTS),
         });
+    }
+    let waiting = library_refuses::waiting(db).await;
+    if let Some(first) = waiting.first() {
+        let message = match waiting.len() {
+            1 => format!("An import is waiting: {}.", first.why),
+            n => format!("{n} imports are waiting, the first because {}.", first.why),
+        };
+        issues.push(
+            Issue::new("imports-waiting", Level::Error, message)
+                .at("Queue", "/downloads?tab=queue")
+                .told_by(ToldBy::OwnEvent),
+        );
     }
     issues
 }

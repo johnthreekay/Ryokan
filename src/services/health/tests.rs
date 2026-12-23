@@ -8,8 +8,12 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::outcomes::{self, Service};
 use super::*;
 use crate::models::download_clients::{self, DownloadClientForm};
+use crate::models::grabbed_torrents;
 use crate::services::download_client::rebuild_clients_cache;
-use crate::test_support::{build_test_app_state, in_memory_pool, record_notifications};
+use crate::services::post_processing::library_refuses::test_seams::found_no_room;
+use crate::test_support::{
+    build_test_app_state, in_memory_pool, record_notifications, seed_series,
+};
 
 /// Settings with nothing wrong, on a library that is there.
 fn fine(root: &std::path::Path) -> Config {
@@ -316,6 +320,42 @@ async fn a_missing_media_root_and_download_folder_are_errors() {
             ("download-path", Level::Error)
         ]
     );
+}
+
+/// The library takes nothing more, and the imports say so by themselves.
+#[tokio::test]
+async fn imports_that_wait_for_the_library_are_an_error() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let dir = tempfile::tempdir().unwrap();
+    let season = dir.path().join("Show").join("Season 01");
+    let waiting = async |cfg: Config| {
+        let mut issues = checks::all(&state, &cfg, true).await;
+        issues.retain(|i| i.check == "imports-waiting");
+        issues
+    };
+    let series = seed_series(&state.db, 1, "Show").await;
+    let mut said = Vec::new();
+    for hash in ["one", "two"] {
+        let grab = grabbed_torrents::record_grab(&state.db, hash, hash, series, &[1], false);
+        found_no_room(grab.await.unwrap().unwrap(), &season).await;
+        let issues = waiting(fine(dir.path())).await;
+        assert_eq!(found(&issues), [("imports-waiting", Level::Error)]);
+        assert_eq!(issues[0].told_by, ToldBy::OwnEvent);
+        said.push(issues[0].message.clone());
+    }
+    let full = format!("the disk with {} is full.", season.display());
+    assert_eq!(
+        said,
+        [
+            format!("An import is waiting: {full}"),
+            format!("2 imports are waiting, the first because {full}")
+        ]
+    );
+    let off = Config {
+        post_processing_enabled: false,
+        ..fine(dir.path())
+    };
+    assert!(waiting(off).await.is_empty(), "nothing is imported");
 }
 
 /// A file where the bin's folder should be, which no user can write into.

@@ -13,7 +13,7 @@ This section lists what's wrong with your setup right now. The icon beside each 
 Ryokan checks:
 
 - **Download clients**: whether one is set up for everything you download from, whether each one answers, and whether it has a setting that gets in the way, such as removing torrents before they're imported.
-- **Folders**: whether the media root and the recycle bin are there and can be written to, and whether Ryokan can see your clients' downloads.
+- **Folders**: whether the media root and the recycle bin are there and can be written to, whether Ryokan can see your clients' downloads, and whether imports are waiting for room in your library.
 - **Nyaa, indexers and feeds**: whether any are on, and whether one has kept failing for ten minutes or more.
 - **Connections**: your media server, your AniList or MyAnimeList account, and the ids it needs for requests from Seerr.
 - **Ryokan itself**: background tasks, the last scheduled backup, notifications that couldn't be sent, and `ffprobe`.
@@ -22,9 +22,10 @@ It looks at start, every 15 minutes, and after you save a setting. It checks fol
 
 Some of them need a bit more explaining:
 
-- **The media root looks empty or unmounted**: the folder is missing, empty, or has lost most of its series since the last look. Check that the disk or network share is mounted. Ryokan imports and deletes nothing there until it's back.
+- **The media root looks empty or unmounted**: the folder is missing, empty, or has lost most of its series since the last look. Check that the disk or network share is mounted. Ryokan imports and deletes nothing there until it's back. If the folder is right as it is, press **This folder is right** under **Settings → General**.
 - **The recycle bin isn't writable**: Ryokan refuses to delete or replace files, since they couldn't be restored. Fix the folder's permissions, or clear the path under **Settings → General** to delete files for good.
 - **A finished download wasn't found**: the client says it's done, but Ryokan can't see the files. In Docker, both containers need the same folder mounted. Then check the client's **Download path**.
+- **Imports are waiting**: your library's disk is full, or Ryokan can't write to a folder in it. Nothing is lost. The downloads stay where they are and are imported once that's fixed. **Activity → Queue** says what each one is waiting for.
 - **A client downloads into the media root**: give downloads a folder of their own outside it, or unfinished files end up in your library.
 - **Jackett's "all" indexer**: it merges every tracker into one list and cuts it short. Add each tracker as its own indexer instead.
 - **ffprobe isn't installed**: Ryokan goes by the file name alone for resolution, source and audio. The Docker image comes with it.

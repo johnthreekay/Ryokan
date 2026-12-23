@@ -15,7 +15,7 @@ use sqlx::SqlitePool;
 use crate::models::config::Config;
 use crate::models::grabbed_torrents;
 use crate::services::library_root::media_root_is_there;
-use crate::services::{backup, recycle};
+use crate::services::{backup, health, recycle};
 
 /// How long the folder that refused is asked before the import is tried
 /// anyway: the file can go to another one by now (a renamed season
@@ -145,7 +145,7 @@ pub(super) async fn remember(grab_id: i64, refusal: &Refusal, media_root: &str) 
             .is_some_and(|free| free < needs),
         None => false,
     };
-    WAITING.lock().unwrap().insert(
+    let waited = WAITING.lock().unwrap().insert(
         grab_id,
         Waiting {
             refusal: refusal.clone(),
@@ -154,6 +154,9 @@ pub(super) async fn remember(grab_id: i64, refusal: &Refusal, media_root: &str) 
             short,
         },
     );
+    if waited.is_none() {
+        health::ask();
+    }
 }
 
 /// What the import of `grab_id` still waits for, asked before anything of
@@ -230,12 +233,12 @@ pub async fn waiting(db: &SqlitePool) -> Vec<WaitingImport> {
 }
 
 #[cfg(test)]
-pub(super) mod test_seams {
+pub(crate) mod test_seams {
     use super::*;
 
     /// As if the import had found no room for a file bigger than any disk.
     /// `folder` is a season folder: the media root is two folders up.
-    pub(in crate::services::post_processing) async fn found_no_room(grab_id: i64, folder: &Path) {
+    pub(crate) async fn found_no_room(grab_id: i64, folder: &Path) {
         remember(
             grab_id,
             &Refusal {
