@@ -343,7 +343,14 @@ pub(crate) async fn read_pick(
     is_batch: bool,
 ) -> (Vec<i32>, Numbering) {
     let PickedFiles { kept, whole_list } = picked;
-    let every_name = whole_list.iter().chain(kept).map(String::as_str);
+    // Each file once: a number that comes twice says the parts of a pack are
+    // numbered apart. The ticked files are all there is when no list was kept.
+    let every_file = if whole_list.is_empty() {
+        kept
+    } else {
+        whole_list
+    };
+    let every_name = every_file.iter().map(String::as_str);
     let Some(row) = series else {
         let mut series = GrabSeries::default();
         series.numbering = series.numbering_of(release_title, every_name);

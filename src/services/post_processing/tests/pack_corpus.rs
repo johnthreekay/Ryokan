@@ -763,6 +763,37 @@ async fn files_of_an_earlier_season_ticked_in_part_count_from_where_it_begins() 
     }
 }
 
+/// The whole of Stone Ocean confirmed in the picker for its second part: the
+/// files past that part's 26 are no later series', however many are ticked.
+#[tokio::test]
+async fn a_pack_of_every_part_confirmed_for_the_second_goes_to_no_later_series() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let part_two = 146722;
+    let title = "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) \
+                 [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]";
+    let before = "JoJo's Bizarre Adventure Part 6 - Stone Ocean - ";
+    for (hash, ticked) in [
+        ("stoneall", (1..=38).collect::<Vec<i32>>()),
+        ("stonesome", vec![1, 20, 31, 38]),
+    ] {
+        let files = (1..=38).map(|n| format!("{before}{n:02}.mkv"));
+        let release = (title.to_string(), files.collect());
+        let pack = grabbed_as(hash, part_two, &[], release, &[]).await;
+        let is_ticked = |name: &str| {
+            ticked
+                .iter()
+                .any(|n| name.ends_with(&format!("- {n:02}.mkv")))
+        };
+        let (landed, episodes) = confirm_and_import(&pack, part_two, is_ticked).await;
+
+        let own: Vec<i32> = ticked.into_iter().filter(|n| *n > 12).collect();
+        assert_eq!(numbers(&landed, part_two, before), own, "{hash}");
+        assert_eq!(landed.len(), 1, "{landed:?}");
+        let own: Vec<i32> = own.into_iter().map(|n| n - 12).collect();
+        assert_eq!(episodes.into_keys().collect::<Vec<_>>(), own, "{hash}");
+    }
+}
+
 /// A usenet job's folder can hold other jobs' episodes. They are no pack that
 /// the one grabbed belongs to, also when one of them is another season's by
 /// its name and the files are looked through again for it.
