@@ -2521,6 +2521,9 @@ fn a_film_called_movie_1_takes_no_later_film() {
         "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle The Movie 2 [BD 1080p]",
         "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle 2nd Movie [BD 1080p]",
         "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 3 [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle 2 [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle - 2 [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Part 2 [BD 1080p]",
         "Demon Slayer Kimetsu no Yaiba Infinity Castle 1080p WEB-DL AAC2.0 H.264-Group (Kimetsu no Yaiba: Mugenjou-hen Movie 2, Multi-Subs)",
     ] {
         for metas in &first {

@@ -456,12 +456,15 @@ fn number_written(word: &str) -> Option<i32> {
         .or_else(|| release_title::roman_value(word).map(|n| n as i32))
 }
 
-/// Whether `words` go on from `name`, collapsed, with film `number`, one
-/// movie word and what every title may say aside: `card captor sakura the
-/// movie 2` from `cardcaptorsakura`. A second movie word gives a film with a
-/// name of its own its place (`The Last: Naruto the Movie (Movie 7)`).
-fn counts_on_to<S: AsRef<str>>(words: &[S], name: &str, number: i32) -> bool {
-    collapsed_runs(words, name).any(|(_, end)| {
+/// The numbers `words` go on to from `name`, collapsed, one movie word and
+/// what every title may say aside: 2 for `card captor sakura the movie 2` and
+/// `cardcaptorsakura`. A second movie word gives a film with a name of its own
+/// its place (`The Last: Naruto the Movie (Movie 7)`).
+fn counted_behind<'a, S: AsRef<str>>(
+    words: &'a [S],
+    name: &'a str,
+) -> impl Iterator<Item = i32> + 'a {
+    collapsed_runs(words, name).filter_map(|(_, end)| {
         let mut movie_words = 0;
         let mut rest = words[end + 1..].iter().map(AsRef::as_ref);
         let next = rest.find(|word| {
@@ -470,8 +473,12 @@ fn counts_on_to<S: AsRef<str>>(words: &[S], name: &str, number: i32) -> bool {
         });
         // `10-bit`, `60 fps`.
         let measures = matches!(rest.next(), Some("bit" | "bits" | "fps"));
-        next.and_then(number_written) == Some(number) && !measures
+        next.and_then(number_written).filter(|_| !measures)
     })
+}
+
+fn counts_on_to<S: AsRef<str>>(words: &[S], name: &str, number: i32) -> bool {
+    counted_behind(words, name).any(|counted| counted == number)
 }
 
 /// Where `words` have film `number` in them (`movie 1`, `the movie 1st`): the
@@ -1492,7 +1499,8 @@ impl SeriesMeta {
     ///
     /// - A title numbers it `Movie 1` (`is_the_first_and_not`). Its other title
     ///   can be the later films' name too: AniList's second "Demon Slayer:
-    ///   Kimetsu no Yaiba Infinity Castle" only has `Part 2` behind it.
+    ///   Kimetsu no Yaiba Infinity Castle" only has `Part 2` behind it. A
+    ///   number right behind such a name counts films with no movie word too.
     /// - A title is only a related show's name: `One Piece - Movie 9` holds
     ///   "ONE PIECE (Movie)".
     /// - A title ends with the movie word, whatever is related, and the
@@ -1515,7 +1523,11 @@ impl SeriesMeta {
             let only = episodes.iter().copied().next();
             only.filter(|_| one_film && episodes.len() == 1)
         };
-        let number = title.film.or_else(as_an_episode).filter(|n| *n > 1)?;
+        let number = title
+            .film
+            .or_else(as_an_episode)
+            .or_else(|| self.counted_from_the_first(parsed))
+            .filter(|n| *n > 1)?;
         if self.is_the_first_and_not(number, parsed) {
             return Some(number);
         }
@@ -1546,6 +1558,17 @@ impl SeriesMeta {
             is_later |= goes_on || own.only_names.is_some();
         }
         is_later.then_some(number)
+    }
+
+    /// The number right behind a name of a film that one of its titles calls
+    /// the first: `Infinity Castle 2`, with no movie word to say it is a
+    /// film's.
+    fn counted_from_the_first(&self, parsed: &ParsedRelease) -> Option<i32> {
+        let mut titles = self.own_titles.iter();
+        titles.find(|own| own.behind_the_first.is_some())?;
+        self.own_names.iter().find_map(|name| {
+            counted_behind(&parsed.all_words, &collapse_alias(name)).find(|number| *number < 100)
+        })
     }
 
     /// Whether a title of the film calls it the first (`Movie 1`), and nothing

@@ -7544,6 +7544,14 @@ mod one_episode_entry_tests {
                     false,
                 ),
                 (
+                    "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle 2 [BD 1080p]",
+                    false,
+                ),
+                (
+                    "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle 1 [BD 1080p]",
+                    true,
+                ),
+                (
                     "Demon Slayer Kimetsu no Yaiba Infinity Castle 1080p WEB-DL AAC2.0 H.264-Group (Kimetsu no Yaiba: Mugenjou-hen Movie 2, Multi-Subs)",
                     false,
                 ),
