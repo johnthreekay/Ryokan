@@ -90,6 +90,8 @@ async fn put_json(
 
 #[tokio::test]
 async fn movie_lookup_by_tmdb_returns_stub_when_anibridge_has_no_mapping() {
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_external_mappings_for_tests(&[], &[]).await;
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

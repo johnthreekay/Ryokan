@@ -50,7 +50,12 @@ pub(crate) async fn upload_torrent_file_qbit(
         .send()
         .await
         .expect("qBit login");
-    assert_eq!(login.status(), 200, "qBit login failed");
+    // qBittorrent 5 answers 204, older ones 200.
+    assert!(
+        login.status().is_success(),
+        "qBit login failed: {}",
+        login.status()
+    );
     let part = reqwest::multipart::Part::bytes(bytes)
         .file_name("testpack.torrent")
         .mime_str("application/x-bittorrent")

@@ -108,6 +108,8 @@ fn detail_response(id: i64, title: &str) -> serde_json::Value {
 /// background, past the end of the test.
 async fn al_mock_server() -> MockServer {
     anilist::reset_state_for_tests();
+    // A MAL search answered with a 503 stops the ones after it for a minute.
+    ryokan::services::jikan::reset_state_for_tests().await;
     let mock = MockServer::start().await;
     unsafe {
         std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());

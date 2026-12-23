@@ -4,8 +4,8 @@
 //!
 //! No helper touches the network or spawns a daemon.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use axum::Router;
@@ -50,6 +50,27 @@ impl Drop for LockedFolders {
     }
 }
 
+/// Set once a test has a database: a server built with `test-support` keeps
+/// its state where any other does.
+static IN_A_TEST: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// The data directory of this test process, gone when it ends. The default
+/// one is the checkout's `data/`, where a developer's own instance lives.
+pub(crate) fn data_dir() -> Option<String> {
+    static DIR: LazyLock<String> = LazyLock::new(|| {
+        extern "C" fn remove() {
+            let _ = std::fs::remove_dir_all(&*DIR);
+        }
+        // SAFETY: `remove` takes nothing and cannot unwind.
+        unsafe { nix::libc::atexit(remove) };
+        let dir = std::env::temp_dir().join(format!("ryokan-test-data-{}", std::process::id()));
+        // A killed process with this id may have left one.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.to_string_lossy().into_owned()
+    });
+    IN_A_TEST.load(Ordering::Relaxed).then(|| DIR.clone())
+}
+
 /// A fresh, isolated in-memory database, as a new install has it.
 pub async fn in_memory_pool() -> SqlitePool {
     let pool = SqlitePool::connect(":memory:")
@@ -63,6 +84,7 @@ pub async fn in_memory_pool() -> SqlitePool {
 /// them takes a test 130 ms, and thousands of tests want a database. A test
 /// in `models::migrations` holds the file to what they make.
 pub async fn load_schema(db: &SqlitePool) {
+    IN_A_TEST.store(true, Ordering::Relaxed);
     sqlx::raw_sql(include_str!("models/migrations/schema.sql"))
         .execute(db)
         .await

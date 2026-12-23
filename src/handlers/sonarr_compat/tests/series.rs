@@ -1,13 +1,13 @@
 //! Resource endpoints (`/series`, `/series/{id}`, `/series/lookup`,
 //! `/command`): what Seerr does once it requests a series. Title lookup
-//! goes to AniList and isn't covered here; the TVDB lookup falls through
-//! to the stub because tests load no mappings.
+//! goes to AniList and isn't covered here.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::json;
 use tower::ServiceExt;
 
+use crate::services::anibridge;
 use crate::test_support::{
     build_test_app_state, in_memory_pool, seed_series, seed_sonarr_enabled, sonarr_router,
 };
@@ -89,8 +89,10 @@ async fn put_json(
 
 #[tokio::test]
 async fn series_lookup_by_tvdb_returns_stub_when_anibridge_has_no_mapping() {
-    // Seerr sends a `tvdb:` term first. With no mappings loaded the stub
-    // comes back, so the add step can go on to the title search.
+    // Seerr sends a `tvdb:` term first. The stub comes back for a show the
+    // mappings don't have, so the add step can go on to the title search.
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    anibridge::seed_external_mappings_for_tests(&[], &[]).await;
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);

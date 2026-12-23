@@ -53,14 +53,30 @@ fn temp_paths(tag: &str) -> BackupPaths {
     }
 }
 
-/// A migrated pool at `paths.db_path`. File-backed: `VACUUM INTO` writes
+/// A database at `paths.db_path`. File-backed: `VACUUM INTO` writes
 /// nothing for sqlx's shared in-memory database.
 async fn pool_at(paths: &BackupPaths) -> SqlitePool {
-    let pool = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", paths.db_path.display()))
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&paths.db_path)
+        .create_if_missing(true)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Off);
+    let pool = SqlitePool::connect_with(options)
         .await
         .expect("open file db");
-    crate::models::migrate(&pool).await.expect("migrate");
+    crate::test_support::load_schema(&pool).await;
     pool
+}
+
+/// Fill the log with more rows than a sanitized backup keeps.
+async fn write_too_many_logs(db: &SqlitePool) {
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+         INSERT INTO logs (level, category, message) SELECT 'info', 'system', 'row ' || i FROM n",
+    )
+    .bind(SANITIZED_LOG_ROWS + 50)
+    .execute(db)
+    .await
+    .unwrap();
 }
 
 fn cleanup(paths: &BackupPaths) {
@@ -176,13 +192,7 @@ async fn artwork_is_included_only_on_request() {
 async fn sanitized_backup_omits_key_and_hostname_and_trims_logs() {
     let paths = temp_paths("sanitized");
     let db = pool_at(&paths).await;
-    for i in 0..(SANITIZED_LOG_ROWS + 50) {
-        sqlx::query("INSERT INTO logs (level, category, message) VALUES ('info', 'system', ?)")
-            .bind(format!("row {i}"))
-            .execute(&db)
-            .await
-            .unwrap();
-    }
+    write_too_many_logs(&db).await;
     sqlx::query("INSERT INTO config (id, qbit_pass) VALUES (1, 'hunter2') ON CONFLICT(id) DO UPDATE SET qbit_pass = 'hunter2'")
         .execute(&db)
         .await
@@ -970,21 +980,8 @@ async fn snapshots_and_staged_files_are_owner_only() {
 async fn work_databases_open_under_a_data_dir_with_url_characters() {
     // A `sqlite://` URL would cut the path at `?` and decode `%41` to `A`.
     let paths = temp_paths("url?chars%41");
-    let db = SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&paths.db_path)
-            .create_if_missing(true),
-    )
-    .await
-    .expect("open file db");
-    crate::models::migrate(&db).await.expect("migrate");
-    for i in 0..(SANITIZED_LOG_ROWS + 5) {
-        sqlx::query("INSERT INTO logs (level, category, message) VALUES ('info', 'system', ?)")
-            .bind(format!("row {i}"))
-            .execute(&db)
-            .await
-            .unwrap();
-    }
+    let db = pool_at(&paths).await;
+    write_too_many_logs(&db).await;
 
     let out = paths.data_dir.join("out.tar.gz");
     create_backup(&db, &paths, BackupOptions::default(), &out)
@@ -1222,13 +1219,13 @@ async fn a_download_s_folder_lasts_as_long_as_its_answer() {
         work_dir_listing(&paths)
     );
 
-    // A socket in the artwork cache cannot be archived: the backup
-    // fails after the database and the key have been written.
+    // A cover that cannot be read fails the backup after the database and
+    // the key have been written. Root reads it all the same.
     #[cfg(unix)]
     {
-        let _socket =
-            std::os::unix::net::UnixListener::bind(paths.artwork_dir.join("blobs/odd.sock"))
-                .expect("a socket");
+        use std::os::unix::fs::PermissionsExt;
+        let cover = paths.artwork_dir.join("blobs/aa.jpg");
+        fs::set_permissions(&cover, fs::Permissions::from_mode(0o000)).unwrap();
         let failed = super::create_download(
             &db,
             &paths,
@@ -1239,7 +1236,8 @@ async fn a_download_s_folder_lasts_as_long_as_its_answer() {
             "ryokan-backup-2.tar.gz",
         )
         .await;
-        assert!(failed.is_err(), "a socket is not archived");
+        assert_eq!(failed.is_err(), fs::File::open(&cover).is_err());
+        drop(failed);
         assert!(
             work_dir_listing(&paths).is_empty(),
             "a download that failed halfway leaves nothing: {:?}",

@@ -28,7 +28,10 @@ pub fn env_nonblank(var: &str) -> Option<String> {
 
 /// The data directory: `RYOKAN_DATA_DIR`, else [`DATA_DIR_DEFAULT`].
 pub fn data_dir() -> PathBuf {
-    resolve_data_dir(env_nonblank("RYOKAN_DATA_DIR"))
+    let set = env_nonblank("RYOKAN_DATA_DIR");
+    #[cfg(any(test, feature = "test-support"))]
+    let set = set.or_else(crate::test_support::data_dir);
+    resolve_data_dir(set)
 }
 
 fn resolve_data_dir(raw: Option<String>) -> PathBuf {

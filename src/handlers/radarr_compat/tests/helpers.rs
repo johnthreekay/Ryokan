@@ -284,12 +284,15 @@ mod from_search {
 mod lookup {
     use crate::handlers::radarr_compat::helpers::lookup_by_tmdb_id;
     use crate::models::config::Config;
+    use crate::services::anibridge;
     use crate::test_support::{build_test_app_state, in_memory_pool};
 
     #[tokio::test]
     async fn lookup_returns_stub_when_anibridge_has_no_mapping_for_tmdb_id() {
         // No mapping: the `TMDB:<id>` stub, so Seerr can go on to its
         // add step.
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_external_mappings_for_tests(&[], &[]).await;
         let state = build_test_app_state(in_memory_pool().await, None);
         let cfg = Config::default();
         let result = lookup_by_tmdb_id(&state, &cfg, 0).await.expect("Ok");

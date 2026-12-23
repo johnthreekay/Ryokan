@@ -15,8 +15,9 @@ pub use season_request::{
 
 /// The zstd copy of the JSON (1.7 MB against 9.4 MB; it changes almost
 /// daily). `v3` is the schema `parse_bytes` reads.
-const MAPPINGS_URL_DEFAULT: &str =
-    "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.json.zst";
+const MAPPINGS_URL_DEFAULT: &str = crate::services::provider_address(
+    "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.json.zst",
+);
 
 /// The download URL, overridable by `RYOKAN_ANIBRIDGE_MAPPINGS_URL`.
 /// Re-read on every call so tests can flip it per fixture.
