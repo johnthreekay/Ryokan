@@ -117,6 +117,8 @@ For a film or another one-episode entry, automatic search, RSS and autobrr leave
 
 The same goes for a series that has ended and been remade under the same name. "Keroro Gunsou - S01E11" could be the 2004 series or the 2026 one, because some groups leave the year out. Once the remake has started, automatic search, the daily upgrade search, RSS and autobrr leave such a release alone for the original, so the new show doesn't replace your old episodes. The toast lists these releases as well. If one of them is a new release of the original, grab it from interactive search.
 
+Some shows tell their seasons apart only by the marks in the name, such as "K-ON!" and "K-ON!!". "K-ON! - 05" is the first season's exact name, so it's left alone when you only have the second season. It's still grabbed when something else in the name says it's the second season: "K-ON! S2", the year 2010, or an episode number the first season doesn't reach. A name with no mark at all, such as "K-ON - 05", is still grabbed too. Some groups leave a mark out, so if a release the toast lists is the right one, grab it from interactive search.
+
 An OVA or special with several episodes doesn't take a season of the show it belongs to, even when that pack has the OVA in it. A season pack counts as the OVA's own only when the release gives the OVA's full title.
 
 When automatic search finds nothing under the full titles of a film or another one-episode entry, it looks for shorter names. The release then has to carry a name that says which entry it is. For "Conan vs. Kid - Shikkoku no Sniper", a release named only "Conan vs. Kid" isn't enough, because other entries share that part. RSS and autobrr ask the same of a shorter name. A release numbered as a later episode, such as "Steel Ball Run - 05" for the one-episode "1st STAGE", isn't taken by a shorter name or an alternate title either. If a group shortens the name, add the short form under **Alternate titles**.
@@ -148,4 +150,4 @@ Fansub groups often keep counting across seasons, so "Jujutsu Kaisen - 56" is se
 
 ---
 
-*Page last edited: 2026-12-22.*
+*Page last edited: 2026-12-23.*

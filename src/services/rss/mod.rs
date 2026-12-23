@@ -3461,6 +3461,12 @@ impl<'a> Gates<'a> {
                 later.title
             ));
         }
+        if let Some(other) = meta
+            .and_then(|m| m.franchise.as_ref())
+            .and_then(|f| identify::named_by_marks_alone(f, &found.parsed.title))
+        {
+            return Err(format!("Has the exact name of {other}"));
+        }
         if let Some(episode) = self.numbered_ahead_of_air(item, found).await {
             return Err(format!(
                 "Posted long before episode {episode} airs, so the number counts on from an earlier season"

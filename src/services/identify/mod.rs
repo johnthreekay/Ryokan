@@ -2139,6 +2139,49 @@ pub fn names_past_a_tie(franchise: &Franchise, entry: i64, parsed: &ParsedTitle)
         .any(|word| !known.contains(word.as_str()) && names_something(&word))
 }
 
+/// The entry whose name the title has exactly, marks and all, when only
+/// that says the title is not the target's: `New Game! - 05` for New
+/// Game!!. Groups drop marks, so [`identify`] answers with a tie, and the
+/// automatic paths ask this and leave the release.
+///
+/// `K-ON!` ties whatever else the title claims, since no word of it counts.
+/// So a later season, a number or a year the other entry isn't known to
+/// have keeps the title for the target (`K-ON! S2`), and so does the
+/// target's own name beside the other's.
+pub fn named_by_marks_alone(franchise: &Franchise, parsed: &ParsedTitle) -> Option<String> {
+    let title = PreparedTitle::of(parsed);
+    let read = title.view.read_in(franchise);
+    let (other, false) = read.marked_rival(franchise)? else {
+        return None;
+    };
+    let target = franchise.target();
+    let names_the_target = read
+        .marked
+        .iter()
+        .any(|(_, marked)| target.marked_names.contains(marked));
+    if names_the_target
+        || !matches!(
+            identify_prepared(franchise, &title),
+            Verdict::Ambiguous { .. }
+        )
+    {
+        return None;
+    }
+    let counted = shared::counted(franchise, &read);
+    let claims = &counted.as_ref().unwrap_or(&read).claims;
+    let another_season = claims
+        .seasons
+        .iter()
+        .any(|&s| s > 1 && structure::season_fit(other, &[s]) != Fit::Yes);
+    let (own, theirs) = (
+        structure::fit(target, claims),
+        structure::fit(other, claims),
+    );
+    let told_apart =
+        another_season || theirs.incompatible() || own.confirmed() && !theirs.confirmed();
+    (!told_apart).then(|| other.title.clone())
+}
+
 /// Words a pack says of itself, which name no show.
 const PACK_WORDS: &[&str] = &["full", "whole", "all"];
 

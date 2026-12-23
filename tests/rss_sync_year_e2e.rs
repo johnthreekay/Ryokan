@@ -725,6 +725,51 @@ async fn a_weekly_numbered_on_through_the_season_is_the_second_parts() {
     }
 }
 
+/// Only the marks tell the two seasons' names apart, and only the second is
+/// in the library.
+#[tokio::test]
+async fn a_release_with_the_first_seasons_exact_name_is_not_the_seconds() {
+    let _serial = SYNC_SERIAL.lock().await;
+    let db = in_memory_pool().await;
+    let second = seed_cached(&db, 98292, ("NEW GAME!!", "NEW GAME!!"), 12, (2017, 2017)).await;
+    let first = ("NEW GAME!", "NEW GAME!");
+    relate(&db, 98292, "PREQUEL", (21455, first, "TV", Some(12), 2016)).await;
+
+    let firsts = "[Group] New Game! - 05 [1080p].mkv";
+    let dated = "[Group] New Game! (2017) - 06 [1080p].mkv";
+    let unmarked = "[Group] New Game - 07 [1080p].mkv";
+    let own = "[Group] New Game!! - 08 [1080p].mkv";
+    let (summary, hashes, decisions) = sync(&db, &[firsts, dated, unmarked, own]).await;
+    let mut taken = hashes.clone();
+    taken.sort_unstable();
+    assert_eq!(
+        taken,
+        [hash(2), hash(3), hash(4)],
+        "{summary:?}\n{decisions:#?}"
+    );
+    let why = "Has the exact name of NEW GAME!";
+    let decision = decisions.iter().find(|d| d.title == firsts).unwrap();
+    assert_eq!(decision.decision, "rejected");
+    assert!(decision.reason.starts_with(why), "{}", decision.reason);
+
+    // autobrr's push asks the same.
+    let state = build_test_app_state(db, None);
+    let cfg = ryokan::models::config::Config::default();
+    let push = async |title: &str| {
+        ryokan::services::rss::judge_push(&state, &cfg, title, "", "", None)
+            .await
+            .map(|grab| (grab.series.id, grab.episodes))
+    };
+    assert_eq!(
+        push("[Group] New Game! - 09 [1080p].mkv").await,
+        Err(why.to_string())
+    );
+    assert_eq!(
+        push("[Group] New Game!! - 09 [1080p].mkv").await,
+        Ok((second, vec![9]))
+    );
+}
+
 /// The 1997 series' sequels in the relation cache, as the walk an add
 /// starts leaves them.
 async fn relate_sequels(db: &sqlx::SqlitePool) {

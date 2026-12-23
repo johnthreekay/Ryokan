@@ -2214,6 +2214,21 @@ impl AutoQueryCtx<'_> {
                 .note_other_season(&result.title, why);
             return None;
         }
+        // Exactly the name of another season that only its marks tell from
+        // this one's.
+        if self.require_verbatim
+            && let Some(other) = self.gate.named_by_marks_alone(&result.title)
+        {
+            tracing::debug!(
+                "identify: {:?} is {other}'s name exactly, marks and all",
+                result.title
+            );
+            self.fuzzy_rejected
+                .lock()
+                .unwrap()
+                .note_looked_like(&result.title, &other);
+            return None;
+        }
         // Posted since a remake of the same name began, and the title
         // doesn't say which of the two it is.
         if self.require_verbatim
@@ -7779,6 +7794,34 @@ mod one_episode_entry_tests {
         // Before the remake there was one show of the name.
         let own = "Keroro Gunsou - 011 (DVD 640x480 wmv9).avi";
         assert!(gate(true, own, "2010-04-08 12:00").0.is_some());
+    }
+
+    /// `K-ON! - 05` is the first season's exact name, and nothing else in the
+    /// title says the second.
+    #[test]
+    fn an_automatic_search_leaves_another_seasons_exact_name() {
+        let mut second = detail(
+            (7791, "K-ON!!", "TV", 26, 2010),
+            vec![related("PREQUEL", (5680, "K-ON!", "TV", 13, 2009))],
+        );
+        second.title_english = "K-ON! Season 2".to_string();
+        let target = SearchTarget::Episode(5);
+        let search = Search::of(&second, &target, &[]);
+        let gate = |automatic, title: &str| search.gate(&target, automatic, &hit(title, ""));
+        let title = "[Group] K-ON! - 05 [BD 1080p]";
+        let (kept, diag) = gate(true, title);
+        assert!(kept.is_none());
+        assert_eq!(diag.looked_like, [(title.to_string(), "K-ON!".to_string())]);
+        // A person choosing from the list still sees it.
+        assert!(gate(false, title).0.is_some());
+        for own in [
+            "[Group] K-ON!! - 05 [BD 1080p]",
+            "[Group] K-ON! S2 - 05 [BD 1080p]",
+            "[Group] K-ON! (2010) - 05 [BD 1080p]",
+            "[Group] K-ON - 05 [BD 1080p]",
+        ] {
+            assert!(gate(true, own).0.is_some(), "{own}");
+        }
     }
 
     /// What says which of the two it is still goes to the film, and a

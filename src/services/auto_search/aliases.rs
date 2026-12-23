@@ -652,6 +652,11 @@ impl GatePrecompute {
         identify::later_namesake(self.franchise.as_ref()?, &release_title::parse(title), year)
     }
 
+    /// `identify::named_by_marks_alone`.
+    pub fn named_by_marks_alone(&self, title: &str) -> Option<String> {
+        identify::named_by_marks_alone(self.franchise.as_ref()?, &release_title::parse(title))
+    }
+
     /// `identify::names_past_a_tie` for a title that ties with `entry`.
     pub fn names_past_a_tie(&self, title: &str, entry: i64) -> bool {
         self.franchise.as_ref().is_some_and(|franchise| {

@@ -2286,6 +2286,110 @@ fn seasons_named_by_their_marks_alone_are_told_apart_by_them() {
     assert!(!verdict(&working, 6956, first).is_veto());
 }
 
+/// A tie the marks alone make: only the automatic paths ask, and only when
+/// nothing else in the title says which season it is.
+#[test]
+fn another_seasons_exact_name_is_that_seasons_unless_the_title_says_more() {
+    let exactly = |g: &FranchiseGraph, target: i64, title: &str| {
+        let franchise = g.build(target, &[]).expect("target is a node");
+        named_by_marks_alone(&franchise, &release_title::parse(title))
+    };
+    let kon = graph(
+        &[
+            tv(5680, "K-ON!", "K-ON!", 13, 2009),
+            tv(7791, "K-ON!!", "K-ON! Season 2", 26, 2010),
+        ],
+        &[(7791, 5680)],
+    );
+    let maou = graph(
+        &[
+            tv(
+                15809,
+                "Hataraku Maou-sama!",
+                "The Devil is a Part-Timer!",
+                13,
+                2013,
+            ),
+            tv(
+                130592,
+                "Hataraku Maou-sama!!",
+                "The Devil is a Part-Timer! Season 2",
+                12,
+                2022,
+            ),
+        ],
+        &[(130592, 15809)],
+    );
+    let new_game = graph(
+        &[
+            tv(21455, "NEW GAME!", "NEW GAME!", 12, 2016),
+            tv(98292, "NEW GAME!!", "NEW GAME!!", 12, 2017),
+        ],
+        &[(98292, 21455)],
+    );
+    for (g, first, second, name, titles) in [
+        (
+            &kon,
+            5680,
+            7791,
+            "K-ON!",
+            &[
+                "[Group] K-ON! - 05 [720p].mkv",
+                "[Group] K-ON! [BD 1080p]",
+                "[Group] K-ON! (2009) [BD 1080p]",
+                "[Group] K-ON! S01 [BD 1080p]",
+            ][..],
+        ),
+        (
+            &maou,
+            15809,
+            130592,
+            "Hataraku Maou-sama!",
+            &[
+                "[Group] Hataraku Maou-sama! - 05 [720p]",
+                "[Group] Hataraku Maou-sama! [BD 1080p]",
+            ],
+        ),
+        (
+            &new_game,
+            21455,
+            98292,
+            "NEW GAME!",
+            &[
+                "[Group] New Game! - 05 [1080p]",
+                "[Group] New Game! [BD 1080p]",
+            ],
+        ),
+    ] {
+        for title in titles {
+            assert_eq!(exactly(g, second, title).as_deref(), Some(name), "{title}");
+            assert_eq!(exactly(g, first, title), None, "{title}");
+        }
+    }
+    for (g, second, title) in [
+        // A later season, by its number or its word.
+        (&kon, 7791, "[Group] K-ON! S2 - 05 [720p].mkv"),
+        (&kon, 7791, "[Group] K-ON! 2nd Season [BD 1080p]"),
+        (&kon, 7791, "[Group] K-ON! Second Season [BD 1080p]"),
+        (&maou, 130592, "[Group] Hataraku Maou-sama! S02E05 [1080p]"),
+        (&new_game, 98292, "[Group] New Game! Season 2 [BD 1080p]"),
+        // The target's year.
+        (&kon, 7791, "[Group] K-ON! (2010) [BD 1080p]"),
+        (&new_game, 98292, "[Group] New Game! (2017) - 05 [1080p]"),
+        // A number past the first season's end.
+        (&kon, 7791, "[Group] K-ON! - 20 [720p].mkv"),
+        (&maou, 130592, "[Group] Hataraku Maou-sama! - 20 [1080p]"),
+        // The target's own name beside it.
+        (&kon, 7791, "[Group] K-ON! | K-ON!! - 05 [720p].mkv"),
+        // No mark at all, and the target's own marks.
+        (&kon, 7791, "[Group] K-ON - 05 [720p].mkv"),
+        (&new_game, 98292, "[Group] New Game - 05 [1080p]"),
+        (&kon, 7791, "[Group] K-ON!! - 05 [720p].mkv"),
+    ] {
+        assert_eq!(exactly(g, second, title), None, "{title}");
+    }
+}
+
 #[test]
 fn a_note_that_finishes_an_entrys_name_names_that_entry() {
     // The words that tell the two cours apart are in the note only.
