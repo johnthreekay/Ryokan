@@ -1349,9 +1349,14 @@ mod tests {
             .expect("duplicate add_torrent() failed");
         assert_eq!(dup, AddOutcome::AlreadyPresent);
 
-        client.pause(info_hash).await.expect("pause() failed");
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        client.resume(info_hash).await.expect("resume() failed");
+        // A start sent before the daemon has stopped is lost.
+        for _ in 0..3 {
+            client.pause(info_hash).await.expect("pause() failed");
+            client.resume(info_hash).await.expect("resume() failed");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let torrent = client.get_torrent(info_hash, &["status"]).await;
+            assert_ne!(torrent.expect("get_torrent() failed").status, 0);
+        }
 
         let _files = client
             .get_files(info_hash)
