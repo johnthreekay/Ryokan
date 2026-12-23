@@ -333,6 +333,18 @@ pub(crate) async fn with_test_program<F: std::future::Future>(program: &Path, fu
         .await
 }
 
+/// A stand-in for ffprobe to which every file is a video that plays `seconds`.
+#[cfg(test)]
+pub(crate) fn program_saying(dir: &Path, seconds: u32) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-ffprobe");
+    let stream = r#"{"codec_type": "video", "width": 1920, "height": 1080, "pix_fmt": "yuv420p"}"#;
+    let json = format!(r#"{{"streams": [{stream}], "format": {{"duration": "{seconds}"}}}}"#);
+    std::fs::write(&script, format!("#!/bin/sh\necho '{json}'\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
 /// Whether the caller runs inside [`with_test_program`].
 #[cfg(any(test, feature = "test-support"))]
 fn has_test_program() -> bool {

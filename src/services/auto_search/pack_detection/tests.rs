@@ -538,8 +538,8 @@ fn seasons_of_one_length_are_numbered_in_the_order_of_their_sequels() {
 #[test]
 fn detect_siblings_fallback_title_prefix_beats_strict_sequel() {
     // Owarimonogatari's listed SEQUEL is Tsukimonogatari; its same-title
-    // continuation is Second Season. Tsuki's count can't fit the
-    // overflow, so Owari S2 is the only candidate left.
+    // continuation is Second Season, which another season's relations say.
+    // More of the files fit it than Tsuki, which gets none of them either way.
     let mut parent = detail_with_titles("Owarimonogatari", "Owarimonogatari");
     parent.id = 21320;
     parent.episodes = Some(13);
@@ -569,7 +569,12 @@ fn detect_siblings_fallback_title_prefix_beats_strict_sequel() {
         ));
     }
 
-    let siblings = detect_sibling_entries_in_pack(&files, &parent);
+    assert!(detect_sibling_entries_in_pack(&files, &parent).is_empty());
+    let facts = PackFacts {
+        continuations: Some(HashSet::from([20787, 21860])),
+        ..PackFacts::default()
+    };
+    let siblings = detect_siblings_numbered_from(&files, &parent, 0, &facts);
     assert_eq!(siblings.len(), 1);
     let s = &siblings[0];
     assert_eq!(
@@ -1472,14 +1477,13 @@ fn a_one_episode_relation_takes_no_file_of_a_longer_run() {
 }
 
 /// The few files left after the next season took its run are numbered on
-/// from that season, not from the grabbed one: they are the OVA's, and not
-/// episodes 25 to 27 of the first season.
+/// from that season, not from the grabbed one: a short sequel gets them.
 #[test]
 fn a_few_files_after_the_next_season_are_the_short_relations() {
     let mut parent = detail_with_titles("Parent Show", "");
     parent.episodes = Some(12);
     for ova_episodes in [2, 3] {
-        let ova = related(2, "Parent Show OVA", "", "SIDE_STORY", Some(ova_episodes));
+        let ova = related(2, "Parent Show OVA", "", "SEQUEL", Some(ova_episodes));
         parent.relations = vec![
             ova,
             related(3, "Parent Show Season 2", "", "SEQUEL", Some(12)),
@@ -1501,6 +1505,42 @@ fn a_few_files_after_the_next_season_are_the_short_relations() {
                 (3, (12..24).collect::<Vec<_>>())
             ]
         );
+    }
+}
+
+/// A side story named after the show has as many episodes as there are files
+/// past the show's end, and is no more than a guess. So is a sequel beside one
+/// that fits as well: AniList has Bananya's second season as a PREQUEL. A
+/// sequel that fits best is taken, also one only another season lists.
+#[test]
+fn numbers_alone_run_on_into_a_sequel_only() {
+    let mut parent = detail_with_titles("Parent Show", "");
+    parent.episodes = Some(12);
+    let files: Vec<String> = (1..=24)
+        .map(|n| format!("[Group] Parent Show - {n:02}.mkv"))
+        .collect();
+    let taken = |parent: &AnimeDetail, continuations: Option<&[i64]>| -> Vec<i64> {
+        let facts = PackFacts {
+            continuations: continuations.map(|ids| ids.iter().copied().collect()),
+            ..PackFacts::default()
+        };
+        let siblings = detect_siblings_numbered_from(&files, parent, 0, &facts);
+        siblings.iter().map(|s| s.anilist_id).collect()
+    };
+    let none: [i64; 0] = [];
+    for relation in ["SIDE_STORY", "SPIN_OFF", "ALTERNATIVE", "PARENT", "PREQUEL"] {
+        let side = |episodes| related(2, "Parent Show Extra", "", relation, Some(episodes));
+        let sequel = |title: &str| related(3, title, "", "SEQUEL", Some(12));
+        parent.relations = vec![side(12)];
+        assert_eq!(taken(&parent, None), none, "{relation}");
+        assert_eq!(taken(&parent, Some(&[2])), [2], "{relation}");
+        for title in ["Parent Show Second", "Another Name"] {
+            parent.relations = vec![side(12), sequel(title)];
+            assert_eq!(taken(&parent, None), none, "{relation} {title}");
+        }
+        parent.relations = vec![side(6), sequel("Another Name")];
+        assert_eq!(taken(&parent, None), [3], "{relation}");
+        assert_eq!(taken(&parent, Some(&[])), none, "{relation}");
     }
 }
 

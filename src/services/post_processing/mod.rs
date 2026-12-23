@@ -1676,7 +1676,7 @@ pub(crate) fn planned_sources(
 /// `source_ffprobe::parallelism()` at once, keyed by file index. Only
 /// files inside `source_base` are probed. Nothing is cached here; the
 /// loop caches each probe under the landed file's path.
-async fn probe_sources(
+pub(crate) async fn probe_sources(
     source_base: &str,
     candidates: Vec<(usize, PathBuf)>,
 ) -> HashMap<usize, crate::services::source_ffprobe::Probe> {
@@ -2935,8 +2935,19 @@ async fn import_torrent(
     // Never for a pack that imports only what its routes name: the series
     // whose route is missing left the library, and this would add it back.
     // Nor for the rest of a pack, whose other files went by the old answer.
+    //
+    // With routes, a video none of them takes can be one that only its number
+    // gives to a sequel, which waits for this.
     let mut routed_only = grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await;
-    if routes.is_empty()
+    let routed: HashSet<usize> = routes
+        .iter()
+        .flat_map(|route| route.file_indices.iter().copied())
+        .collect();
+    let all_decided = !routes.is_empty()
+        && video_files
+            .iter()
+            .all(|(file_idx, _)| routed.contains(file_idx) || named_elsewhere[*file_idx].is_some());
+    if !all_decided
         && !is_the_rest
         && (grab.is_batch
             || video_files
@@ -2988,6 +2999,8 @@ async fn import_torrent(
                     pack_title,
                     &ctx,
                     pack_numbering,
+                    &source_base,
+                    &routed,
                 )
                 .await;
                 // Reload whatever it returned: routes are written even

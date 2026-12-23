@@ -1726,6 +1726,8 @@ impl Film {
         media["format"] = json!(self.format());
         media["status"] = json!("FINISHED");
         media["episodes"] = json!(self.episodes);
+        // The files here are no videos, so their length can't agree with one.
+        media["duration"] = json!(null);
         let edges: Vec<_> = self
             .relations
             .iter()

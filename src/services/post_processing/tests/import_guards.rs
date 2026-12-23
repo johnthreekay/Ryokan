@@ -291,6 +291,15 @@ pub(super) async fn cache_detail(fx: &ImportFixture, episodes: i32) {
         .expect("cache the series detail");
 }
 
+/// One import pass over files that all play as long as an episode of
+/// [`cache_detail`]'s series.
+pub(super) async fn import_whole_episodes(fx: &ImportFixture) {
+    use crate::services::source_ffprobe::{program_saying, with_test_program};
+    let tools = tempfile::TempDir::new().unwrap();
+    let ffprobe = program_saying(tools.path(), 1420);
+    with_test_program(&ffprobe, post_processing::run_once(&fx.state)).await;
+}
+
 async fn verification(fx: &ImportFixture) -> Option<String> {
     grabbed_torrents::get_verification(&fx.db, fx.grab_id).await
 }

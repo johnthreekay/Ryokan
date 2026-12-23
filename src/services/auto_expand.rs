@@ -7,10 +7,12 @@
 //!
 //! Runs at grab time once the client has the file list, and again at import
 //! time as the fallback when the grab-time pass never ran (a metadata wait
-//! that timed out). Takes the file list as an argument, so no client is
-//! needed.
+//! that timed out), and for a sequel that only the files' numbers tell: how
+//! long the files are has to agree. Takes the file list as an argument, so no
+//! client is needed.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use sqlx::SqlitePool;
 
@@ -21,9 +23,9 @@ use crate::services::anilist::AnimeDetail;
 use crate::services::grab_commit::GrabSeries;
 use crate::services::identify::{self, FileOwner, OwnerEntry};
 use crate::services::numbering::{Numbering, OtherSeasons, Reading};
-use crate::services::post_processing::first_season_only;
 use crate::services::post_processing::other_files::{NamedFile, later_season_files};
 use crate::services::post_processing::single_entry::{self, PackFile};
+use crate::services::post_processing::{self, first_season_only};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
 use crate::services::{anibridge, anilist, auto_search, cour_tags, logger, media, metadata_sync};
@@ -111,6 +113,10 @@ pub async fn expand_from_picked_files(
 ///
 /// `pack_title` is the title the files are read by: the grab's, and none for a
 /// folder that can hold other downloads' files.
+///
+/// `source_base` is where the files are. `routed` are those the grab's routes
+/// take: with any, all that is left to decide is who gets the files no route
+/// takes, by their numbers.
 #[allow(clippy::too_many_arguments)]
 pub async fn expand_from_files_at_import(
     db: &SqlitePool,
@@ -124,6 +130,8 @@ pub async fn expand_from_files_at_import(
     pack_title: &str,
     grab_ctx: &AutoExpandGrabContext,
     parent_numbering: Numbering,
+    source_base: &str,
+    routed: &HashSet<usize>,
 ) -> usize {
     expand(
         db,
@@ -136,7 +144,10 @@ pub async fn expand_from_files_at_import(
         torrent_title,
         pack_title,
         grab_ctx,
-        When::Importing,
+        When::Importing {
+            source_base,
+            routed,
+        },
         Some(parent_numbering),
     )
     .await
@@ -379,11 +390,14 @@ fn prefer_names(
             }
             (Some(sibling), None) => siblings.push(sibling),
             // The names leave the offset open. A range that took a part of the
-            // files knows it no better.
+            // files knows it no better, and one that took them all is no
+            // longer the numbers' word alone.
             (None, Some(known)) => {
                 let a_part = !files.iter().all(|i| known.file_indices.contains(i));
                 if two_offsets || known.by_number && a_part {
                     known.file_indices = others(known, false);
+                } else {
+                    known.by_number = false;
                 }
             }
             (None, None) => {}
@@ -593,11 +607,34 @@ struct WalkedParent {
     neighbors: HashMap<i64, AnimeDetail>,
     /// `PackFacts::sequels`.
     sequels: HashMap<i64, Vec<i64>>,
+    /// `PackFacts::continuations`.
+    continuations: HashSet<i64>,
     /// Whether the parent itself comes after another entry.
     follows_another: bool,
 }
 
-async fn walk_relations(parent_detail: &AnimeDetail) -> WalkedParent {
+/// The parent's sequels, and those of its own prequels and sequels: AniList
+/// has Owarimonogatari 2nd Season as the sequel of an earlier arc only.
+fn continuations_of(parent: &AnimeDetail, neighbors: &HashMap<i64, AnimeDetail>) -> HashSet<i64> {
+    let listed = |detail: &AnimeDetail, relations: &[&str]| -> Vec<i64> {
+        let of_a_season = |rel: &&anilist::RelatedEntry| {
+            relations.contains(&rel.relation_type.as_str())
+                && rel.media_type.eq_ignore_ascii_case("ANIME")
+        };
+        let relations = detail.relations.iter();
+        relations.filter(of_a_season).map(|rel| rel.id).collect()
+    };
+    let mut out: HashSet<i64> = listed(parent, &["PREQUEL", "SEQUEL"])
+        .iter()
+        .filter_map(|id| neighbors.get(id))
+        .chain([parent])
+        .flat_map(|detail| listed(detail, &["SEQUEL"]))
+        .collect();
+    out.remove(&parent.id);
+    out
+}
+
+async fn walk_relations(db: &SqlitePool, parent_detail: &AnimeDetail) -> WalkedParent {
     // Depth-1 transitive walk: AniList misses direct edges across split
     // sagas (Owarimonogatari doesn't list Owarimonogatari 2nd Season), so
     // each walkable neighbor's own relations are grafted onto the parent
@@ -622,7 +659,7 @@ async fn walk_relations(parent_detail: &AnimeDetail) -> WalkedParent {
         walk_ids.push(rel.id);
         walk_id_to_type.insert(rel.id, rel.relation_type.clone());
     }
-    let neighbor_details: std::collections::HashMap<i64, anilist::AnimeDetail> =
+    let mut neighbor_details: std::collections::HashMap<i64, anilist::AnimeDetail> =
         if walk_ids.is_empty() {
             std::collections::HashMap::new()
         } else {
@@ -652,7 +689,12 @@ async fn walk_relations(parent_detail: &AnimeDetail) -> WalkedParent {
             }
         };
     for rel_id in &walk_ids {
-        if !neighbor_details.contains_key(rel_id) {
+        if neighbor_details.contains_key(rel_id) {
+            continue;
+        }
+        if let Ok(Some(cached)) = metadata_cache::get_by_provider_id(db, *rel_id).await {
+            neighbor_details.insert(*rel_id, cached.detail);
+        } else {
             let rel_type = walk_id_to_type.get(rel_id).cloned().unwrap_or_default();
             tracing::debug!(
                 "auto-expand: transitive neighbor missing from batch rel_id={} rel_type={}",
@@ -671,6 +713,7 @@ async fn walk_relations(parent_detail: &AnimeDetail) -> WalkedParent {
             .chain(neighbor_details.values())
             .map(listed_sequels)
             .collect(),
+        continuations: continuations_of(parent_detail, &neighbor_details),
         neighbors: neighbor_details,
         follows_another: follows_another(parent_detail),
     }
@@ -740,7 +783,7 @@ pub(crate) async fn siblings_of_single_entry(
     numbering: Numbering,
     anchors: &SeriesAnchors,
 ) -> PackSiblings {
-    let walked = walk_relations(parent_detail).await;
+    let walked = walk_relations(db, parent_detail).await;
     siblings_of(db, release, filenames, &walked, &[], numbering, anchors).await
 }
 
@@ -752,6 +795,7 @@ async fn siblings_of(
         parent,
         neighbors,
         sequels,
+        continuations,
         follows_another,
     }: &WalkedParent,
     owners: &[Option<FileOwner>],
@@ -817,6 +861,7 @@ async fn siblings_of(
         ..numbering
     };
     facts.numbered_apart = files_of_other_seasons(filenames, apart, anchors);
+    facts.continuations = Some(continuations.clone());
     // A pack counted from 1 and grabbed for a later season can begin with the
     // seasons before it. Where the parent's episodes end is a guess then, and
     // the parent's sequel must not settle a tie on top of it.
@@ -874,10 +919,124 @@ async fn siblings_of(
 }
 
 /// Which of the two call sites is asking.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum When {
+#[derive(Clone, Copy)]
+enum When<'a> {
     Grabbed,
-    Importing,
+    /// See [`expand_from_files_at_import`].
+    Importing {
+        source_base: &'a str,
+        routed: &'a HashSet<usize>,
+    },
+}
+
+/// Whether a file that plays `seconds` can be an episode of `minutes`, as
+/// AniList rounds it: a quarter off either way, or two minutes for a short.
+fn is_about_as_long(seconds: f64, minutes: i32) -> bool {
+    let expected = f64::from(minutes) * 60.0;
+    (seconds - expected).abs() <= (expected / 4.0).max(120.0)
+}
+
+/// How long AniList says an episode of `anilist_id` is, in minutes. `Ok(None)`
+/// when it doesn't say, `Err` when it can't be asked.
+async fn episode_minutes(
+    db: &SqlitePool,
+    neighbors: &HashMap<i64, AnimeDetail>,
+    anilist_id: i64,
+) -> Result<Option<i32>, String> {
+    let said = |detail: &AnimeDetail| detail.duration.filter(|minutes| *minutes > 0);
+    if let Some(minutes) = neighbors.get(&anilist_id).and_then(said) {
+        return Ok(Some(minutes));
+    }
+    let cached = metadata_cache::get_by_provider_id(db, anilist_id).await;
+    if let Some(minutes) = cached.ok().flatten().and_then(|c| said(&c.detail)) {
+        return Ok(Some(minutes));
+    }
+    let asked = anilist::get_anime_details_batch(&[anilist_id]).await?;
+    Ok(asked.get(&anilist_id).and_then(said))
+}
+
+/// Keep the details that tell the import which files are `sequels`': AniList
+/// may not answer by then.
+async fn keep_for_the_import(
+    db: &SqlitePool,
+    neighbors: &HashMap<i64, AnimeDetail>,
+    sequels: &[i64],
+) {
+    let mut unknown = sequels.to_vec();
+    unknown.retain(|id| !neighbors.contains_key(id));
+    let asked = anilist::get_anime_details_batch(&unknown).await;
+    for detail in neighbors.values().chain(asked.unwrap_or_default().values()) {
+        if let Ok(None) = metadata_cache::get_by_provider_id(db, detail.id).await {
+            let _ = metadata_cache::upsert_provider(db, detail.id, detail.id_mal, detail).await;
+        }
+    }
+}
+
+/// Why the files that only their numbers give to `sibling` are not taken for
+/// its episodes: they are not about as long, or that can't be told. With no
+/// length on AniList the numbers decide.
+async fn not_its_length(
+    db: &SqlitePool,
+    sibling: &auto_search::SiblingMatch,
+    filenames: &[String],
+    source_base: &str,
+    neighbors: &HashMap<i64, AnimeDetail>,
+) -> Option<String> {
+    let minutes = match episode_minutes(db, neighbors, sibling.anilist_id).await {
+        Ok(Some(minutes)) => minutes,
+        Ok(None) => return None,
+        Err(e) => return Some(format!("AniList can't say how long its episodes are ({e})")),
+    };
+    let anchors = sibling_anchors(sibling);
+    let files = sibling.file_indices.iter();
+    let paths = files.map(|&i| (i, Path::new(source_base).join(&filenames[i])));
+    let probes = post_processing::probe_sources(source_base, paths.collect()).await;
+    let mut lengths: Vec<f64> = probes
+        .into_iter()
+        .filter_map(|(i, probe)| {
+            let seconds = probe.json()?.seconds()?;
+            // A file of two episodes is twice as long.
+            let span = media::parse_file_path_for(&filenames[i], &anchors);
+            Some(seconds / span.map_or(1, |span| span.episodes().count().max(1)) as f64)
+        })
+        .collect();
+    lengths.sort_by(f64::total_cmp);
+    let Some(&typical) = lengths.get(lengths.len() / 2) else {
+        return Some("ffprobe can't tell how long the files are".to_string());
+    };
+    (!is_about_as_long(typical, minutes)).then(|| {
+        format!(
+            "they are about {:.0} minutes long and its episodes {minutes}",
+            typical / 60.0
+        )
+    })
+}
+
+async fn log_unwritten_routes(db: &SqlitePool, torrent_title: &str, error: &sqlx::Error) {
+    logger::warn(
+        db,
+        LogCategory::Library,
+        &format!("auto-expand: failed to write route rows for '{torrent_title}'"),
+        &error.to_string(),
+    )
+    .await;
+}
+
+/// Keep `files`, which no route takes, out of the import: it gives a file
+/// without a route to the grab's series.
+async fn leave_unrouted_files(db: &SqlitePool, grab_id: i64, torrent_title: &str, files: &[usize]) {
+    if let Err(e) = grabbed_torrents::import_only_routed_files(db, grab_id).await {
+        logger::warn(
+            db,
+            LogCategory::Library,
+            &format!(
+                "Auto-expand: failed to leave {} file(s) of '{torrent_title}' out of the import",
+                files.len(),
+            ),
+            &e.to_string(),
+        )
+        .await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,7 +1051,7 @@ async fn expand(
     torrent_title: &str,
     pack_title: &str,
     grab_ctx: &AutoExpandGrabContext,
-    when: When,
+    when: When<'_>,
     parent_numbering: Option<Numbering>,
 ) -> usize {
     // Judge the file list before anything is written. A misgrab must not
@@ -975,7 +1134,7 @@ async fn expand(
     )
     .await;
 
-    let walked = walk_relations(parent_detail).await;
+    let walked = walk_relations(db, parent_detail).await;
     // A number in the parent's own name is never a file's episode, and an
     // absolute-numbered file lands in its relative slot. The anchors are the
     // import's own (`series_anchors`), so both read a file alike.
@@ -994,7 +1153,7 @@ async fn expand(
     // seasons of the ones that don't.
     let judged_empty = parent_numbering.is_some_and(|n| n.other_seasons.is_empty());
     let listed = match when {
-        When::Importing if judged_empty => &[],
+        When::Importing { .. } if judged_empty => &[],
         _ => whole_list,
     };
     let (parent_numbering, parent_anchors) = match &parent_row {
@@ -1098,6 +1257,21 @@ async fn expand(
     let mut routes: Vec<grabbed_torrents::GrabSeriesRoute> = Vec::new();
     // Files that name a sibling under a number of the show's specials.
     let mut show_specials: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Files only their numbers give to a sibling, which it does not get.
+    let mut not_placed: Vec<usize> = Vec::new();
+    // The entries whose files how long they are has yet to give to them.
+    let mut left_to_the_import: Vec<i64> = Vec::new();
+    let routed = match when {
+        When::Importing { routed, .. } if !routed.is_empty() => Some(routed),
+        _ => None,
+    };
+
+    // The last number before those of the first entry only numbers tell.
+    let its_end = siblings
+        .iter()
+        .filter(|sibling| sibling.by_number)
+        .map(|sibling| sibling.episode_offset)
+        .min();
 
     for sibling in siblings {
         show_specials.extend(&sibling.specials);
@@ -1106,11 +1280,55 @@ async fn expand(
         if sibling.file_indices.is_empty() {
             continue;
         }
+        // The names had their say when the routes were written.
+        if routed.is_some_and(|routed| {
+            !sibling.by_number || sibling.file_indices.iter().any(|i| routed.contains(i))
+        }) {
+            continue;
+        }
         let primary_title = if !sibling.title_english.is_empty() {
             sibling.title_english.clone()
         } else {
             sibling.title_romaji.clone()
         };
+
+        if sibling.by_number {
+            let why_not = match when {
+                When::Grabbed => Some("how long the files are decides it at the import".into()),
+                // Its numbers count on from those files.
+                When::Importing { .. } if !not_placed.is_empty() => {
+                    Some("their numbers count on from files that stay there too".into())
+                }
+                When::Importing { source_base, .. } => {
+                    not_its_length(db, &sibling, filenames, source_base, &walked.neighbors).await
+                }
+            };
+            if let Some(why_not) = why_not {
+                let count = sibling.file_indices.len();
+                let detail = format!(
+                    "{why_not}; anilist_id={}, matched_subtitle={:?}",
+                    sibling.anilist_id, sibling.matched_subtitle
+                );
+                if matches!(when, When::Grabbed) {
+                    left_to_the_import.push(sibling.anilist_id);
+                    let message = format!(
+                        "Auto-expand: {count} file(s) in batch '{torrent_title}' are numbered as '{primary_title}'"
+                    );
+                    logger::info(db, LogCategory::Library, &message, &detail).await;
+                } else {
+                    not_placed.extend(&sibling.file_indices);
+                    let message = format!(
+                        "Auto-expand: {count} file(s) in batch '{torrent_title}' are numbered as '{primary_title}' but stay in the download"
+                    );
+                    logger::warn(db, LogCategory::Library, &message, &detail).await;
+                }
+                claimed.extend(&sibling.file_indices);
+                if single_entry::one_slot(&sibling.format, sibling.episodes) {
+                    claimed_by_films.extend(&sibling.file_indices);
+                }
+                continue;
+            }
+        }
 
         // Found by AniList id (or its MAL-fallback row promoted), so a
         // sibling already in the library updates in place. A sibling sharing
@@ -1248,6 +1466,41 @@ async fn expand(
         });
     }
 
+    if !left_to_the_import.is_empty() {
+        keep_for_the_import(db, &walked.neighbors, &left_to_the_import).await;
+    }
+    // A few files past those entries' last episode are numbered on from it.
+    // The import would file them as extra episodes of the parent.
+    let one_slot = parent_row.as_ref().is_some_and(single_entry::has_one_slot);
+    if let Some(its_end) = its_end.filter(|_| !one_slot) {
+        let left_over = |i: &usize| {
+            let name = &filenames[*i];
+            auto_search::is_media_filename(name)
+                && !claimed.contains(i)
+                && !named_elsewhere(*i)
+                && !routed.is_some_and(|routed| routed.contains(i))
+                && media::parse_file_path_for(name, &parent_anchors)
+                    .is_some_and(|span| !span.special && span.first > its_end)
+        };
+        let left_over: Vec<usize> = (0..filenames.len()).filter(left_over).collect();
+        claimed.extend(&left_over);
+        if matches!(when, When::Importing { .. }) {
+            not_placed.extend(left_over);
+        }
+    }
+    // The rest was settled with the routes there are.
+    if routed.is_some() {
+        if !routes.is_empty()
+            && let Err(e) = grabbed_torrents::record_grab_series_routes(db, &routes).await
+        {
+            log_unwritten_routes(db, torrent_title, &e).await;
+        }
+        if !not_placed.is_empty() {
+            leave_unrouted_files(db, grab_id, torrent_title, &not_placed).await;
+        }
+        return added;
+    }
+
     // A file whose name gives it to an entry nothing above could take it
     // for is no episode of the parent. The import leaves it in the download.
     let left_out: Vec<&str> = (0..filenames.len())
@@ -1329,7 +1582,6 @@ async fn expand(
     //
     // For a film or one-episode entry a sibling's `01` is no such sign: its
     // own file seldom has the number of its one slot.
-    let one_slot = parent_row.as_ref().is_some_and(single_entry::has_one_slot);
     let is_anothers = |i: &usize| elsewhere(*i) || (!one_slot && claimed.contains(i));
     let numbers_of = |anothers: bool| -> std::collections::HashSet<i32> {
         (0..filenames.len())
@@ -1424,7 +1676,7 @@ async fn expand(
                 continue;
             }
             all_parent_eps.insert(raw_ep);
-            if when == When::Importing || parent_eps_covered.contains(&raw_ep) {
+            if matches!(when, When::Importing { .. }) || parent_eps_covered.contains(&raw_ep) {
                 continue;
             }
             if let Err(e) = episode_tags::record_grab(
@@ -1455,9 +1707,10 @@ async fn expand(
 
     // Widen the grab's coverage to the files found, which the import's
     // `grab_claims_episode` reads, for a title that names no batch or
-    // range. Only above one episode, so a single grab never becomes a batch.
+    // range. Only above one episode, so a single grab never becomes a batch,
+    // or with a sequel's files in it, which the import only looks for in one.
     let parent_ep_vec: Vec<i32> = all_parent_eps.iter().copied().collect();
-    if (parent_ep_vec.len() > 1 || !not_held.is_empty())
+    if (parent_ep_vec.len() > 1 || !not_held.is_empty() || !left_to_the_import.is_empty())
         && let Err(e) =
             grabbed_torrents::update_episode_coverage(db, grab_id, &parent_ep_vec, true).await
     {
@@ -1473,7 +1726,10 @@ async fn expand(
         .await;
     }
 
-    if (!routes.is_empty() || pinned_offset.is_some() || !left_specials.is_empty())
+    if (!routes.is_empty()
+        || pinned_offset.is_some()
+        || !left_specials.is_empty()
+        || !not_placed.is_empty())
         && !parent_file_indices.is_empty()
     {
         if !routes.is_empty() {
@@ -1514,40 +1770,22 @@ async fn expand(
         });
     }
 
-    let mut routed = true;
+    let mut written = true;
     if !routes.is_empty()
         && let Err(e) = grabbed_torrents::record_grab_series_routes(db, &routes).await
     {
-        routed = false;
-        logger::warn(
-            db,
-            LogCategory::Library,
-            &format!(
-                "auto-expand: failed to write route rows for '{}'",
-                torrent_title
-            ),
-            &e.to_string(),
-        )
-        .await;
+        written = false;
+        log_unwritten_routes(db, torrent_title, &e).await;
     }
 
     // With no routes written the mark would import nothing at all. The import
     // runs this again when it finds none.
-    if routed && !left_specials.is_empty() {
-        // The import gives a file without a route to the grab's series.
-        if let Err(e) = grabbed_torrents::import_only_routed_files(db, grab_id).await {
-            logger::warn(
-                db,
-                LogCategory::Library,
-                &format!(
-                    "Auto-expand: failed to leave {} special(s) of '{}' out of the import",
-                    left_specials.len(),
-                    torrent_title,
-                ),
-                &e.to_string(),
-            )
-            .await;
-        }
+    if written && !not_placed.is_empty() && !routes.is_empty() {
+        leave_unrouted_files(db, grab_id, torrent_title, &not_placed).await;
+    }
+    if written && !left_specials.is_empty() {
+        let specials: Vec<usize> = left_specials.iter().copied().collect();
+        leave_unrouted_files(db, grab_id, torrent_title, &specials).await;
         logger::info(
             db,
             LogCategory::Library,
@@ -1750,23 +1988,20 @@ mod tests {
             "JoJo's Bizarre Adventure: Stardust Crusaders",
             Some(24),
         );
-        parent_detail.relations.push(related_entry(
+        let mut sequel = related_entry(
             22663,
             "JoJo's Bizarre Adventure: Stardust Crusaders - Egypt-hen",
             Some(24),
-        ));
+        );
+        sequel.relation_type = "SEQUEL".to_string();
+        parent_detail.relations.push(sequel);
 
         let filenames: Vec<String> = (1..=48)
             .map(|n| format!("[Group] JoJo Stardust - {:02} [720p].mkv", n))
             .collect();
 
-        let ctx = AutoExpandGrabContext {
-            classification: ClassificationResult::unknown(),
-            release_group: String::new(),
-            size_bytes: 0,
-        };
-
-        let added = expand_from_files(
+        cache_length(&db, 22663, Some(24)).await;
+        let added = expand_downloaded(
             &db,
             &filenames,
             &parent_detail,
@@ -1774,7 +2009,8 @@ mod tests {
             &(1..=24).collect::<Vec<_>>(),
             grab_id,
             "[Group] JoJo P3 (1-48)",
-            &ctx,
+            Numbering::relative(),
+            1420,
         )
         .await;
 
@@ -1907,6 +2143,8 @@ mod tests {
                 size_bytes: 0,
             },
             Numbering::relative(),
+            "",
+            &HashSet::new(),
         )
         .await;
 
@@ -2024,6 +2262,8 @@ mod tests {
                 season: 1,
                 prior: 12,
             })),
+            "",
+            &HashSet::new(),
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -2091,6 +2331,8 @@ mod tests {
                     size_bytes: 0,
                 },
                 numbering,
+                "",
+                &HashSet::new(),
             )
             .await;
 
@@ -2146,22 +2388,18 @@ mod tests {
             .map(|n| format!("[Group] Mob Psycho 100 - {n} [1080p].mkv"))
             .collect();
 
-        let added = expand_from_files_at_import(
+        cache_length(&db, 140439, Some(24)).await;
+        let numbering = Numbering::either(12);
+        let added = expand_downloaded(
             &db,
-            &files,
             &files,
             &detail,
             second,
             &[],
             grab_id,
             title,
-            title,
-            &AutoExpandGrabContext {
-                classification: ClassificationResult::unknown(),
-                release_group: String::new(),
-                size_bytes: 0,
-            },
-            Numbering::either(12),
+            numbering,
+            1420,
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -2381,6 +2619,8 @@ mod tests {
                 title,
                 &unknown_ctx(),
                 Numbering::default(),
+                "",
+                &HashSet::new(),
             )
             .await;
             let routes = grabbed_torrents::get_series_routes(&db, grab_id)
@@ -2530,6 +2770,7 @@ mod tests {
         .await;
 
         assert_eq!(added, 0);
+        assert_eq!(told_by_number(&db).await, 0);
         assert_eq!(count_series(&db).await, 1);
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
             .await
@@ -2646,6 +2887,7 @@ mod tests {
         .await;
 
         assert_eq!(added, 0);
+        assert_eq!(told_by_number(&db).await, 0);
         assert_eq!(count_series(&db).await, 1);
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
             .await
@@ -2701,6 +2943,69 @@ mod tests {
             release_group: String::new(),
             size_bytes: 0,
         }
+    }
+
+    /// What the caches hold of `id`, whose episodes are of `minutes`.
+    async fn cache_length(db: &SqlitePool, id: i64, minutes: Option<i32>) {
+        let mut detail = empty_anime_detail(id, "Show Title", Some(12));
+        detail.duration = minutes;
+        metadata_cache::upsert_provider(db, id, None, &detail)
+            .await
+            .unwrap();
+    }
+
+    /// How many entries the log names whose files only the numbers tell.
+    async fn told_by_number(db: &SqlitePool) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM logs WHERE message LIKE 'Auto-expand: % are numbered as %'",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    /// What the import makes of a pack all of whose files are downloaded and
+    /// play `seconds`.
+    #[allow(clippy::too_many_arguments)]
+    async fn expand_downloaded(
+        db: &SqlitePool,
+        files: &[String],
+        detail: &AnimeDetail,
+        parent: i64,
+        claimed: &[i32],
+        grab_id: i64,
+        title: &str,
+        numbering: Numbering,
+        seconds: u32,
+    ) -> usize {
+        let base = tempfile::TempDir::new().unwrap();
+        for file in files {
+            std::fs::write(base.path().join(file), file).unwrap();
+        }
+        let tools = tempfile::TempDir::new().unwrap();
+        let ffprobe = crate::services::source_ffprobe::program_saying(tools.path(), seconds);
+        let routes = grabbed_torrents::get_series_routes(db, grab_id)
+            .await
+            .unwrap();
+        let routed = routes.into_iter().flat_map(|r| r.file_indices).collect();
+        let source_base = base.path().to_str().unwrap();
+        let ctx = unknown_ctx();
+        let expansion = expand_from_files_at_import(
+            db,
+            files,
+            files,
+            detail,
+            parent,
+            claimed,
+            grab_id,
+            title,
+            title,
+            &ctx,
+            numbering,
+            source_base,
+            &routed,
+        );
+        crate::services::source_ffprobe::with_test_program(&ffprobe, expansion).await
     }
 
     /// A pack of a film and two seasons is read by the film's own rule when
@@ -2783,6 +3088,8 @@ mod tests {
             title,
             &unknown_ctx(),
             Numbering::either(1),
+            "",
+            &HashSet::new(),
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -2819,15 +3126,31 @@ mod tests {
                 .unwrap()
                 .unwrap();
 
+        let pack = film_pack();
         expand_from_files(
             &db,
-            &film_pack(),
+            &pack,
             &detail,
             second,
             &[1],
             grab_id,
             title,
             &unknown_ctx(),
+        )
+        .await;
+        assert_eq!(told_by_number(&db).await, 1);
+        cache_length(&db, 9003, Some(90)).await;
+        let numbering = Numbering::either(1);
+        expand_downloaded(
+            &db,
+            &pack,
+            &detail,
+            second,
+            &[1],
+            grab_id,
+            title,
+            numbering,
+            5200,
         )
         .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
@@ -2873,6 +3196,20 @@ mod tests {
             &unknown_ctx(),
         )
         .await;
+        cache_length(&db, 9003, Some(90)).await;
+        let numbering = Numbering::either(1);
+        expand_downloaded(
+            &db,
+            &files,
+            &detail,
+            second,
+            &[1],
+            grab_id,
+            title,
+            numbering,
+            5200,
+        )
+        .await;
         unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
@@ -2883,6 +3220,323 @@ mod tests {
         assert_eq!(of(third).episode_offset, 2);
         assert_eq!(of(second).file_indices, vec![0, 1]);
         assert_eq!(of(second).episode_offset, 1);
+    }
+
+    fn numbered(range: std::ops::RangeInclusive<i32>) -> Vec<String> {
+        range
+            .map(|n| format!("[Group] Show Title - {n:02} [1080p].mkv"))
+            .collect()
+    }
+
+    /// Season 1 of twelve episodes in the library, and its grab. Its sequel and
+    /// that one's, both of twelve too, are not.
+    async fn numbered_through_grab() -> (SqlitePool, i64, i64, AnimeDetail) {
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 9201, "Show Title").await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12")
+            .execute(&db)
+            .await
+            .unwrap();
+        let sequel_of = |parent: AnimeDetail, id: i64, title: &str| {
+            let mut sequel = related_entry(id, title, Some(12));
+            sequel.relation_type = "SEQUEL".to_string();
+            AnimeDetail {
+                relations: vec![sequel],
+                ..parent
+            }
+        };
+        let detail = empty_anime_detail(9201, "Show Title", Some(12));
+        let detail = sequel_of(detail, 9202, "Show Title Season 2");
+        let mut second = empty_anime_detail(9202, "Show Title Season 2", Some(12));
+        second.duration = Some(24);
+        let second = sequel_of(second, 9203, "Show Title Season 3");
+        metadata_cache::upsert_provider(&db, 9202, None, &second)
+            .await
+            .unwrap();
+        cache_length(&db, 9203, Some(24)).await;
+        let episodes: Vec<i32> = (1..=12).collect();
+        let title = "[Group] Show Title (01-36) [1080p]";
+        let grab = grabbed_torrents::record_grab(&db, "numbered", title, first, &episodes, true)
+            .await
+            .unwrap()
+            .unwrap();
+        (db, first, grab, detail)
+    }
+
+    /// The routes as (AniList id, files, offset), the first season's too.
+    async fn routed(db: &SqlitePool, grab: i64) -> Vec<(i64, Vec<usize>, i32)> {
+        let mut out = Vec::new();
+        for route in grabbed_torrents::get_series_routes(db, grab).await.unwrap() {
+            let row = series::get_by_id(db, route.series_id).await.unwrap();
+            let id = row.unwrap().anilist_id;
+            out.push((id, route.file_indices, route.episode_offset));
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_file_is_about_as_long_as_the_episodes_it_can_be() {
+        for (minutes, seconds, is_as_long) in [
+            (24, 1420.0, true),
+            (24, 1790.0, true),
+            (24, 600.0, false),
+            (24, 2900.0, false),
+            (4, 1420.0, false),
+            (4, 330.0, true),
+        ] {
+            assert_eq!(
+                is_about_as_long(seconds, minutes),
+                is_as_long,
+                "{minutes} {seconds}"
+            );
+        }
+    }
+
+    /// Files that only their numbers give to a sequel are given to nobody at
+    /// the grab, which keeps what the import needs to know of the sequels.
+    #[tokio::test]
+    async fn a_sequel_told_by_number_is_left_to_the_import() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let files = numbered(1..=36);
+        let title = "[Group] Show Title (01-36) [1080p]";
+        let episodes: Vec<i32> = (1..=12).collect();
+        let (db, first, grab, detail) = numbered_through_grab().await;
+        sqlx::query("DELETE FROM provider_metadata_cache")
+            .execute(&db)
+            .await
+            .unwrap();
+        let entry = |id: i64, title: &str| {
+            serde_json::json!({
+                "id": id, "type": "ANIME", "title": {"romaji": title, "english": title},
+                "format": "TV", "status": "FINISHED", "episodes": 12, "duration": 24,
+            })
+        };
+        let third = entry(9203, "Show Title Season 3");
+        let mut second = entry(9202, "Show Title Season 2");
+        second["relations"] =
+            serde_json::json!({"edges": [{"relationType": "SEQUEL", "node": third}]});
+        let server = MockServer::start().await;
+        let known = serde_json::json!({ "data": { "Page": { "media": [second, third] } } });
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(known))
+            .mount(&server)
+            .await;
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", server.uri()) };
+
+        let ctx = unknown_ctx();
+        let added =
+            expand_from_files(&db, &files, &detail, first, &episodes, grab, title, &ctx).await;
+
+        assert_eq!(added, 0);
+        assert_eq!(told_by_number(&db).await, 2);
+        assert_eq!(routed(&db, grab).await, []);
+        assert!(!grabbed_torrents::imports_routed_files_only(&db, grab).await);
+        for sequel in [9202, 9203] {
+            let kept = metadata_cache::get_by_provider_id(&db, sequel).await;
+            assert_eq!(kept.unwrap().unwrap().detail.duration, Some(24));
+        }
+    }
+
+    /// At the import a sequel gets the files its numbers give it when they are
+    /// about as long as its episodes. The sequel after it counts on from those
+    /// files, so it gets none without them.
+    #[tokio::test]
+    async fn a_sequel_told_by_number_has_to_be_as_long() {
+        let files = numbered(1..=36);
+        let title = "[Group] Show Title (01-36) [1080p]";
+        let episodes: Vec<i32> = (1..=12).collect();
+        // AniList's minutes for the two sequels, the files' seconds, and how
+        // many of the sequels get theirs.
+        for (second, third, seconds, theirs) in [
+            (24, 24, 1420, 2),
+            (24, 5, 1420, 1),
+            (5, 24, 1420, 0),
+            (24, 24, 0, 0),
+        ] {
+            let case = format!("{second} {third} {seconds}");
+            let (db, first, grab, detail) = numbered_through_grab().await;
+            for (sequel, minutes) in [(9202, second), (9203, third)] {
+                sqlx::query(
+                    "UPDATE provider_metadata_cache \
+                     SET detail_json = json_set(detail_json, '$.duration', ?) WHERE provider_id = ?",
+                )
+                .bind(minutes)
+                .bind(sequel)
+                .execute(&db)
+                .await
+                .unwrap();
+            }
+
+            let relative = Numbering::relative();
+            let added = expand_downloaded(
+                &db, &files, &detail, first, &episodes, grab, title, relative, seconds,
+            )
+            .await;
+
+            let mut expected = vec![
+                (9201, (0..12).collect::<Vec<_>>(), 0),
+                (9202, (12..24).collect(), 12),
+                (9203, (24..36).collect(), 24),
+            ];
+            expected.truncate(1 + theirs);
+            assert_eq!(routed(&db, grab).await, expected, "{case}");
+            assert_eq!(added, theirs, "{case}");
+            assert_eq!(
+                grabbed_torrents::imports_routed_files_only(&db, grab).await,
+                theirs < 2,
+                "{case}: a file nobody gets is not the first season's"
+            );
+        }
+    }
+
+    /// Two files past the last sequel's end are numbered on from it. They are no
+    /// extra episodes of the first season, and stay in the download.
+    #[tokio::test]
+    async fn files_past_a_sequels_end_are_not_the_first_seasons() {
+        let files = numbered(1..=38);
+        let title = "[Group] Show Title (01-38) [1080p]";
+        let episodes: Vec<i32> = (1..=12).collect();
+        let (db, first, grab, detail) = numbered_through_grab().await;
+        let ctx = unknown_ctx();
+        expand_from_files(&db, &files, &detail, first, &episodes, grab, title, &ctx).await;
+        let tags = episode_tags::get_for_series(&db, first).await.unwrap();
+        assert!(tags.is_empty(), "no 37th episode of it is downloading");
+
+        let relative = Numbering::relative();
+        expand_downloaded(
+            &db, &files, &detail, first, &episodes, grab, title, relative, 1420,
+        )
+        .await;
+
+        let routes = routed(&db, grab).await;
+        assert_eq!(routes.len(), 3, "{routes:?}");
+        assert_eq!(routes[0].1, (0..12).collect::<Vec<_>>());
+        assert!(grabbed_torrents::imports_routed_files_only(&db, grab).await);
+        let row = grabbed_torrents::get_by_id(&db, grab).await.unwrap();
+        assert_eq!(row.unwrap().episode_numbers, episodes);
+    }
+
+    /// AniList has no length for the sequel: its numbers decide. When AniList
+    /// can't be asked, nothing is taken for its episodes.
+    #[tokio::test]
+    async fn a_sequel_of_unknown_length_goes_by_its_numbers() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let files = numbered(1..=24);
+        let title = "[Group] Show Title (01-24) [1080p]";
+        let episodes: Vec<i32> = (1..=12).collect();
+        let server = MockServer::start().await;
+        let nothing = serde_json::json!({ "data": { "Page": { "media": [] } } });
+        Mock::given(matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(nothing))
+            .mount(&server)
+            .await;
+        for (answers, is_its) in [(true, true), (false, false)] {
+            let (db, first, grab, detail) = numbered_through_grab().await;
+            cache_length(&db, 9202, None).await;
+            if answers {
+                unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", server.uri()) };
+            }
+            let relative = Numbering::relative();
+            expand_downloaded(
+                &db, &files, &detail, first, &episodes, grab, title, relative, 600,
+            )
+            .await;
+            let ids: Vec<i64> = routed(&db, grab).await.into_iter().map(|r| r.0).collect();
+            let expected: &[i64] = if is_its { &[9201, 9202] } else { &[9201] };
+            assert_eq!(ids, expected, "AniList answers: {answers}");
+        }
+    }
+
+    /// With the names' routes written at the grab, the import settles only what
+    /// the numbers tell, and touches nothing else.
+    #[tokio::test]
+    async fn the_import_settles_only_the_files_no_route_takes() {
+        let files = numbered(1..=24);
+        let title = "[Group] Show Title (01-24) [1080p]";
+        let episodes: Vec<i32> = (1..=12).collect();
+        for (seconds, is_its) in [(1420, true), (300, false)] {
+            let (db, first, grab, detail) = numbered_through_grab().await;
+            let own = grabbed_torrents::GrabSeriesRoute {
+                grab_id: grab,
+                series_id: first,
+                file_indices: (0..12).collect(),
+                episode_numbers: episodes.clone(),
+                matched_subtitle: "as it was".to_string(),
+                episode_offset: 0,
+            };
+            grabbed_torrents::record_grab_series_routes(&db, &[own])
+                .await
+                .unwrap();
+            let relative = Numbering::relative();
+            expand_downloaded(
+                &db, &files, &detail, first, &episodes, grab, title, relative, seconds,
+            )
+            .await;
+
+            let routes = grabbed_torrents::get_series_routes(&db, grab)
+                .await
+                .unwrap();
+            let own = routes.iter().find(|r| r.series_id == first).unwrap();
+            assert_eq!(own.matched_subtitle, "as it was");
+            let second = routes.iter().find(|r| r.series_id != first);
+            let second = second.map(|r| r.file_indices.clone());
+            assert_eq!(second, is_its.then(|| (12..24).collect()));
+            assert_eq!(
+                grabbed_torrents::imports_routed_files_only(&db, grab).await,
+                !is_its
+            );
+        }
+    }
+
+    /// AniList lists Owarimonogatari 2nd Season (99423) as a sequel of
+    /// Tsukimonogatari and not of Owarimonogatari (21262). A side story's
+    /// sequel continues the side story.
+    #[test]
+    fn a_continuation_can_be_the_sequel_of_the_season_beside() {
+        let with = |id: i64, relations: &[(i64, &str)]| {
+            let mut detail = empty_anime_detail(id, "Show Title", Some(12));
+            for (id, relation) in relations {
+                let mut entry = related_entry(*id, "Show Title", Some(12));
+                entry.relation_type = relation.to_string();
+                detail.relations.push(entry);
+            }
+            detail
+        };
+        let parent = with(21262, &[(1, "PREQUEL"), (2, "SEQUEL"), (3, "SIDE_STORY")]);
+        let neighbors = HashMap::from([
+            (1, with(1, &[(21262, "SEQUEL"), (99423, "SEQUEL")])),
+            (2, with(2, &[(5, "SEQUEL"), (6, "SPIN_OFF")])),
+            (3, with(3, &[(7, "SEQUEL")])),
+        ]);
+        let continuations = continuations_of(&parent, &neighbors);
+        assert_eq!(continuations, HashSet::from([2, 5, 99423]));
+    }
+
+    /// Names that fit a range of numbers make it more than the numbers' word.
+    #[test]
+    fn a_range_whose_files_are_named_is_told_by_name() {
+        for (named, by_number) in [(vec![12, 13], false), (vec![], true)] {
+            let mut sequel =
+                auto_search::SiblingMatch::of(&related_entry(9202, "Show Title II", Some(12)));
+            sequel.file_indices = vec![12, 13];
+            sequel.by_number = true;
+            let mut siblings = vec![sequel];
+            let entries = named
+                .first()
+                .map(|_| NamedEntry {
+                    id: 9202,
+                    files: named.clone(),
+                    sibling: None,
+                    two_offsets: false,
+                })
+                .into_iter()
+                .collect();
+            prefer_names(&mut siblings, entries, &vec![None; 14]);
+            assert_eq!(siblings[0].file_indices, [12, 13]);
+            assert_eq!(siblings[0].by_number, by_number);
+        }
     }
 
     /// The films as TVDB's specials (`S00E02`, `S00E19`, `S00E20`): no file
@@ -3397,6 +4051,8 @@ mod tests {
             title,
             &ctx,
             Numbering::relative(),
+            "",
+            &HashSet::new(),
         )
         .await;
 

@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{
-    OLD_BODY, ScriptedClient, cache_detail, landed, library_bodies, run_recording_deletes, seeding,
-    write_library_episode,
+    OLD_BODY, ScriptedClient, cache_detail, import_whole_episodes, landed, library_bodies,
+    run_recording_deletes, seeding, write_library_episode,
 };
 use super::run_once::{
     ImportFixture, install_pool, seed_import_fixture, state_and_reason, write_sources,
@@ -1050,25 +1050,31 @@ async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
 
 /// A pack of a second and third season numbered through from the first
 /// (`13` on), grabbed for the second with the third in the library: the
-/// third's files go to the third, not past the second's end.
+/// third's files go to the third, not past the second's end. Of another length
+/// than its episodes, they stay in the download and the second's import.
 #[tokio::test]
 async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
-    use crate::models::{metadata_cache, series};
-    use crate::services::anilist::RelatedEntry;
-
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, minutes, routed, lands) in [
+        ("twoseasons", 24, false, true),
+        ("routedbefore", 24, true, true),
+        ("longerfiles", 5, false, false),
+    ] {
+        two_seasons_numbered_through(hash, minutes, routed, lands).await;
+    }
+}
+
+/// `minutes` is how long AniList says the third season's episodes are, and
+/// `routed` whether the grab wrote a route for the second's.
+async fn two_seasons_numbered_through(hash: &str, minutes: i32, routed: bool, lands: bool) {
+    use crate::models::{grabbed_torrents, metadata_cache, series};
+    use crate::services::anilist::{AnimeDetail, RelatedEntry};
+
     let names: Vec<String> = (13..=24)
         .map(|n| format!("[G] Show Title - {n} [1080p].mkv"))
         .collect();
     let files: Vec<&str> = names.iter().map(String::as_str).collect();
-    let fx = seed_import_fixture(
-        "twoseasons",
-        "[G] Show Title II + III [1080p]",
-        &[],
-        true,
-        &files,
-    )
-    .await;
+    let fx = seed_import_fixture(hash, "[G] Show Title II + III [1080p]", &[], true, &files).await;
     write_sources(&fx, &files);
     sqlx::query(
         "UPDATE series SET format = 'TV', episodes = 6, cumulative_prior_episodes = 12 \
@@ -1103,13 +1109,34 @@ async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
     metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
         .await
         .unwrap();
+    let of_third = AnimeDetail {
+        id: 3,
+        duration: Some(minutes),
+        relations: Vec::new(),
+        ..detail
+    };
+    metadata_cache::upsert_provider(&fx.db, 3, None, &of_third)
+        .await
+        .unwrap();
     // Auto-expand asks for the neighbors' details. Nothing here reaches
     // the network.
     unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+    if routed {
+        let second = grabbed_torrents::GrabSeriesRoute {
+            grab_id: fx.grab_id,
+            series_id: fx.series_id,
+            file_indices: (0..6).collect(),
+            episode_numbers: (1..=6).collect(),
+            matched_subtitle: String::new(),
+            episode_offset: 12,
+        };
+        grabbed_torrents::record_grab_series_routes(&fx.db, &[second])
+            .await
+            .unwrap();
+    }
 
-    post_processing::run_once(&fx.state).await;
+    import_whole_episodes(&fx).await;
 
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     let of = |title: &str| -> Vec<String> {
         (1..=6)
@@ -1124,13 +1151,32 @@ async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
         .folder_name;
     let mut in_third: Vec<String> =
         std::fs::read_dir(fx.media_root.path().join(folder).join("Season 01"))
-            .expect("the third season's folder")
+            .into_iter()
+            .flatten()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".mkv"))
             .collect();
     in_third.sort();
-    assert_eq!(in_third, of("Show Title III"));
+    if lands {
+        assert_eq!(in_third, of("Show Title III"));
+        return;
+    }
+    assert_eq!(in_third, Vec::<String>::new());
+    assert!(files.iter().all(|name| fx.source_dir.join(name).exists()));
+    assert_eq!(import_mode(&fx).await.as_deref(), Some("partial"));
+    let said: String = sqlx::query_scalar(
+        "SELECT detail FROM logs WHERE message = 'Auto-expand: 6 file(s) in batch \
+         ''[G] Show Title II + III [1080p]'' are numbered as ''Show Title III'' but stay in \
+         the download'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert!(
+        said.starts_with("they are about 24 minutes long and its episodes 5;"),
+        "{said}"
+    );
 }
 
 /// A pack of a whole season that AniList has as two entries, grabbed for the
@@ -1243,6 +1289,10 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
         metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
             .await
             .unwrap();
+        detail.id = 3;
+        metadata_cache::upsert_provider(&fx.db, 3, None, &detail)
+            .await
+            .unwrap();
 
         if let Some((in_show, in_season)) = in_library {
             let second = crate::test_support::seed_series(&fx.db, 3, after).await;
@@ -1260,7 +1310,7 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             .unwrap();
         }
 
-        post_processing::run_once(&fx.state).await;
+        import_whole_episodes(&fx).await;
 
         assert_eq!(
             state_and_reason(&fx.db, fx.grab_id).await.0,

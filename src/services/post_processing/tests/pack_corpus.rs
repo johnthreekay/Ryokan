@@ -10,7 +10,9 @@ use flate2::read::GzDecoder;
 use serde_json::Value;
 
 use super::POST_PROC_TEST_SERIALIZER;
-use super::import_guards::{ScriptedClient, cache_detail, done_file, seeding};
+use super::import_guards::{
+    ScriptedClient, cache_detail, done_file, import_whole_episodes, seeding,
+};
 use super::run_once::{ImportFixture, install_pool, seed_import_fixture, state_and_reason};
 use crate::models::pending_grabs::PendingGrab;
 use crate::models::{episode_tags, grabbed_torrents, metadata_cache, series};
@@ -290,14 +292,16 @@ async fn confirm_and_import(
         .unwrap()
         .unwrap();
     // The expansion runs on after the commit, and writes no route when every
-    // file stays with the grab's own series: it says so and is soon done.
+    // file stays with the grab's own series or the import has to look at them:
+    // it says so and is soon done.
     let mut tries_left = 200;
     while tries_left > 0 {
         let routes = grabbed_torrents::get_series_routes(&fx.db, grab)
             .await
             .unwrap();
         let none: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM logs WHERE message LIKE 'Auto-expand: no siblings%'",
+            "SELECT COUNT(*) FROM logs WHERE message LIKE 'Auto-expand: no siblings%' \
+             OR message LIKE 'Auto-expand: % are numbered as %'",
         )
         .fetch_one(&fx.db)
         .await
@@ -360,7 +364,7 @@ async fn import_downloaded(
     )
     .await;
 
-    post_processing::run_once(&fx.state).await;
+    import_whole_episodes(fx).await;
     landed_by_series(fx).await
 }
 

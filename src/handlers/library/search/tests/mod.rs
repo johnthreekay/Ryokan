@@ -4,7 +4,8 @@ use super::super::reconcile::maybe_hydrate_cumulative_offset;
 
 use crate::models::{episode_tags, grabbed_torrents, series};
 use crate::services::anilist;
-use crate::services::auto_expand::{AutoExpandGrabContext, expand_from_files};
+use crate::services::auto_expand::{self, AutoExpandGrabContext, expand_from_files};
+use crate::services::source_ffprobe;
 
 fn empty_anime_detail(id: i64, title_english: &str) -> anilist::AnimeDetail {
     anilist::AnimeDetail {
@@ -581,8 +582,9 @@ async fn cumulative_hydration_takes_the_anime_relations_rule_first() {
 
 /// JoJo Part 3's 48-episode BD pack, numbered straight through, with
 /// Egypt-hen as Stardust Crusaders' sibling. Its one-token subtitle can't
-/// match, so the title-prefix fallback finds it: files E25-E48 route to
-/// it at offset 24 with their tag and history rows, E01-E24 to the parent.
+/// match, so the numbers tell it, and at the import how long the files are:
+/// E25-E48 route to it at offset 24 with their tag and history rows, E01-E24
+/// to the parent.
 #[tokio::test]
 async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
     let db = SqlitePool::connect("sqlite::memory:")
@@ -628,11 +630,13 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
     let mut parent_detail =
         empty_anime_detail(20899, "JoJo's Bizarre Adventure: Stardust Crusaders");
     parent_detail.episodes = Some(24);
-    parent_detail.relations.push(related_entry(
+    let mut sequel = related_entry(
         22663,
         "JoJo's Bizarre Adventure: Stardust Crusaders - Egypt-hen",
         Some(24),
-    ));
+    );
+    sequel.relation_type = "SEQUEL".to_string();
+    parent_detail.relations.push(sequel);
 
     // 48 absolute-numbered files (E01..E48).
     let filenames: Vec<String> = (1..=48)
@@ -645,17 +649,49 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
         .collect();
 
     let grab_ctx = test_grab_ctx();
+    let title = "[Group] JoJo P3 BD 48ep";
+    let covered: Vec<i32> = (1..=48).collect();
+    let mut egypt = empty_anime_detail(22663, "Egypt-hen");
+    egypt.duration = Some(24);
+    crate::models::metadata_cache::upsert_provider(&db, 22663, None, &egypt)
+        .await
+        .unwrap();
     let added = expand_from_files(
         &db,
         &filenames,
         &parent_detail,
         parent_id,
-        &(1..=48).collect::<Vec<_>>(),
+        &covered,
         grab_id,
-        "[Group] JoJo P3 BD 48ep",
+        title,
         &grab_ctx,
     )
     .await;
+    assert_eq!(added, 0, "how long the files are is not known yet");
+
+    let folder = tempfile::TempDir::new().unwrap();
+    for name in &filenames {
+        std::fs::write(folder.path().join(name), name).unwrap();
+    }
+    let tools = tempfile::TempDir::new().unwrap();
+    let ffprobe = source_ffprobe::program_saying(tools.path(), 1420);
+    let none_routed = Default::default();
+    let import = auto_expand::expand_from_files_at_import(
+        &db,
+        &filenames,
+        &filenames,
+        &parent_detail,
+        parent_id,
+        &covered,
+        grab_id,
+        title,
+        title,
+        &grab_ctx,
+        crate::services::numbering::Numbering::relative(),
+        folder.path().to_str().unwrap(),
+        &none_routed,
+    );
+    let added = source_ffprobe::with_test_program(&ffprobe, import).await;
 
     assert_eq!(added, 1, "one new sibling (Egypt-hen) expected");
 
