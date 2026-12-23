@@ -1921,6 +1921,18 @@ async fn a_lone_number_behind_the_shows_name_is_not_replaced() {
             "Season 01/[Old] SPY x FAMILY - 13.mkv",
         ),
         (
+            &SPY_FAMILY_2,
+            spy_family,
+            13,
+            "Season 01/SPYxFAMILY - S01E13.mkv",
+        ),
+        (
+            &EIGHTY_SIX_2,
+            eighty_six,
+            12,
+            "Season 01/86 EIGHTY-SIX - S01E12 - Shin Part 2.mkv",
+        ),
+        (
             &SENGOKU_YOUKO_2,
             sengoku,
             14,
@@ -2146,4 +2158,40 @@ async fn a_folder_numbered_as_the_show_is_read_as_a_whole() {
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
     assert_eq!(binned(bin.path()), Vec::new());
     assert_eq!(landed(&fx).len(), 24, "{:?}", landed(&fx));
+}
+
+/// A pack can list its episodes in any order. The one old file goes with
+/// the new file of its number, since the new episode 1 is there by then.
+#[tokio::test]
+async fn a_pack_that_lists_its_last_episode_first_leaves_no_old_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&SPY_FAMILY_2).await;
+    let old = "SPY x FAMILY - S01E13.mkv";
+    let library = format!("Season 01/{old}");
+    let files: Vec<String> = (1..=13)
+        .rev()
+        .map(|n| format!("[Group] SPY x FAMILY Part 2 - {n:02} (BD 1080p).mkv"))
+        .collect();
+    let episodes: Vec<i32> = (1..=13).collect();
+    let pack = (
+        "[Group] SPY x FAMILY Part 2 (01-13) (BD 1080p)",
+        &episodes[..],
+    );
+    let template = naming::DEFAULT_EPISODE_FILE_FORMAT;
+    let (fx, bin) = sequel_download(
+        "packbackwards",
+        &SPY_FAMILY_2,
+        template,
+        pack,
+        &strs(&files),
+        &[&library],
+    )
+    .await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(binned(bin.path()), vec![(old.to_string(), library.clone())]);
+    assert_eq!(landed(&fx).len(), 13, "{:?}", landed(&fx));
 }

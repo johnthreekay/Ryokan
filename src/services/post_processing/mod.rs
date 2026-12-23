@@ -3454,7 +3454,16 @@ async fn import_torrent(
 
     // Set when the media root went away while the pass was filing.
     let mut library_gone = false;
+    // By episode, whatever order the download lists them in: an old file
+    // that can be episode 13 or a second part's first goes with the new 13
+    // once the new first one is there (`own_season::TakenNames`). A special
+    // goes last: once one has landed, a library that refuses every episode is
+    // no longer waited for.
     let mut to_file: VecDeque<_> = video_files.iter().collect();
+    to_file.make_contiguous().sort_by_key(|(file_idx, _)| {
+        let slot = batch_episode_plan.slots.get(file_idx);
+        slot.map_or(i32::MAX, |slot| slot.episode)
+    });
     // The files put off for a held name, and how many had landed by then.
     let mut put_off: HashMap<usize, usize> = HashMap::new();
     // Each series' folder as it was before the pass changed it.

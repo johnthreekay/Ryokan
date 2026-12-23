@@ -704,8 +704,8 @@ impl GrabSeries {
     }
 
     /// The row and the names of all entries before it, for
-    /// [`Self::goes_by_an_earlier_name`] of a library file: whatever
-    /// numbers its releases have, the series' files can have either.
+    /// [`Self::is_named_in`] of a library file: whatever numbers its
+    /// releases have, the series' files can have either.
     pub(crate) async fn for_file_names(db: &SqlitePool, row: &Series) -> Self {
         let earlier =
             crate::models::local_metadata::resolve_franchise_aliases(db, row.anilist_id).await;
@@ -1056,18 +1056,29 @@ impl GrabSeries {
         let Some(name) = release.series_title.as_deref() else {
             return false;
         };
+        !self.is_named_in(release)
+            && (self.earlier_words.is_empty()
+                || !auto_search::series_title_names_more(&without_years(name), &self.earlier_words))
+    }
+
+    /// Whether the release's show name says that it is this entry: by its
+    /// season or part, or by a name or word of its own. A name that is
+    /// nobody's (`SPYxFAMILY`) is not [`Self::goes_by_an_earlier_name`]
+    /// either: it says nothing.
+    pub(crate) fn is_named_in(&self, release: &release_title::ParsedTitle) -> bool {
+        let Some(name) = release.series_title.as_deref() else {
+            return false;
+        };
         let says_its_season = self.own_season.is_some() && release.season_hint() == self.own_season;
         let says_its_part = self.own_part.is_some() && release.seasons.part == self.own_part;
         if says_its_season || says_its_part || self.goes_by_its_own_title(release) {
-            return false;
+            return true;
         }
-        let name = without_years(name);
-        let words: HashSet<String> = auto_search::name_words(&name).collect();
+        let words: HashSet<String> = auto_search::name_words(&without_years(name)).collect();
         if self.earlier_words.is_empty() {
-            return !self.holds_an_own_name(&words);
+            return self.holds_an_own_name(&words);
         }
-        self.words_of_its_own(&words).next().is_none()
-            && !auto_search::series_title_names_more(&name, &self.earlier_words)
+        self.words_of_its_own(&words).next().is_some()
     }
 
     /// Whether `title` numbers the series' own episodes and `episode` is

@@ -333,11 +333,21 @@ fn left_open<'a>(
 /// Whether the file's name says that it is of this entry and not of the
 /// show as a whole: by its season or part, or by a name the entries before
 /// it lack. `86 EIGHTY-SIX - S01E12` in the second part's folder does not,
-/// and neither does a name with no show in it.
+/// and neither does a name with no show in it, or one that Ryokan does not
+/// know (`SPYxFAMILY - S01E13`).
 fn says_which_part(names: &GrabSeries, file: &EpisodeFile) -> bool {
     is_of_a_later_season(file)
         || !says_only_a_number(file)
-            && !names.goes_by_an_earlier_name(&release_title::parse(base_name(file)))
+            && names.is_named_in(&release_title::parse(up_to_the_number(file)))
+}
+
+/// The file's name up to its episode number, and that. What follows is the
+/// episode's title (`S01E12 - Shin Part 2`), not the show's.
+fn up_to_the_number(file: &EpisodeFile) -> &str {
+    let base = base_name(file);
+    let before = run_of(file).rsplit('/').next().map_or(0, str::len);
+    let digits = base[before..].bytes().take_while(u8::is_ascii_digit);
+    &base[..before + digits.count()]
 }
 
 /// Whether no show is named before the file's number: `S01E13`, `1x13`,
@@ -608,6 +618,13 @@ mod tests {
             (&YOUJO_SENKI_2, "Season 02/Youjo Senki - 12.mkv", true),
             (&YOUJO_SENKI_2, "Youjo Senki - S01E12.mkv", false),
             (&YOUJO_SENKI_2, "S01E12.mkv", false),
+            (
+                &STONE_OCEAN_2,
+                "JoJo's Bizarre Adventure - STONE OCEAN - S01E13 - Title Part 2.mkv",
+                false,
+            ),
+            (&STONE_OCEAN_2, "JJBA - S01E13.mkv", false),
+            (&YOUJO_SENKI_2, "YoujoSenki - S01E12.mkv", false),
             (&K_ON_2, "Season 01/K-ON!! - S01E14.mkv", true),
             (&K_ON_2, "Season 01/K-ON! - S01E14.mkv", false),
         ] {

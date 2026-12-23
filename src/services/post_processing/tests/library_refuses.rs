@@ -61,10 +61,11 @@ async fn a_folder_ryokan_may_not_write_to_is_waited_for() {
         "[Group] Show Title - 02 (1080p).mkv",
     ];
     let special = ["[Group] Show Title - OVA 01 (1080p).mkv"];
+    let with_special = [special[0], pack[0], pack[1]];
     let one = [FILE];
     // (case, hash, title, episodes, files, the folder that is locked)
     type Case<'a> = (&'a str, &'a str, &'a str, &'a [i32], &'a [&'a str], &'a str);
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (
             "season folder",
             "lockseason",
@@ -80,6 +81,14 @@ async fn a_folder_ryokan_may_not_write_to_is_waited_for() {
             "[Group] Show Title - 01-02 (1080p)",
             &[1, 2],
             &pack,
+            "Season 01",
+        ),
+        (
+            "pack with a special",
+            "lockpackspecial",
+            "[Group] Show Title - 01-02 (1080p)",
+            &[1, 2],
+            &with_special,
             "Season 01",
         ),
         (
@@ -119,15 +128,13 @@ async fn a_folder_ryokan_may_not_write_to_is_waited_for() {
             "imported",
             "{case}"
         );
-        let placed = if folder == "Specials" {
-            std::fs::read_dir(&locked)
-                .unwrap()
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().extension().is_some_and(|ext| ext == "mkv"))
-                .count()
-        } else {
-            landed(&fx).len()
-        };
+        let placed = ["Season 01", "Specials"]
+            .iter()
+            .filter_map(|folder| std::fs::read_dir(show_dir(&fx).join(folder)).ok())
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "mkv"))
+            .count();
         assert_eq!(placed, files.len(), "{case}");
     }
 }
