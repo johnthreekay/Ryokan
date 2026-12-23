@@ -18,10 +18,10 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::grabbed_torrents::{self, GrabbedTorrent};
 use crate::models::log::LogCategory;
-use crate::models::{config, episode_tags, metadata_cache, series};
+use crate::models::{config, download_clients, episode_tags, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::Unlisted;
-use crate::services::post_processing::unlabeled;
+use crate::services::post_processing::{client_cleanup, unlabeled};
 use crate::services::{auto_search, logger, notifications};
 
 pub use verdict::{Verdict, VerdictInput, assess};
@@ -252,8 +252,8 @@ pub const RESEARCH_LOOP_BREAKER: i64 = 3;
 pub enum MisgrabAction {
     /// Deleted from the client (with data), blocklisted.
     Removed,
-    /// Blocklisted, but the torrent stays because seed rules apply, the
-    /// client is unreachable, or it is a usenet job.
+    /// Blocklisted, but still in the client: seed rules apply, the client
+    /// is unreachable, or it is a SABnzbd that keeps wrong downloads.
     RemovedNoDelete,
     /// Auto-remove is off: flagged and held, nothing touched.
     Flagged,
@@ -383,12 +383,44 @@ pub async fn research_allowed(db: &SqlitePool, series_id: i64) -> bool {
     grabbed_torrents::count_recent_misgrabs(db, series_id, 24).await < RESEARCH_LOOP_BREAKER
 }
 
-/// The toggle-independent core of remediation: delete from the client
-/// unless seed rules apply, blocklist by hash and title, and fail the
+/// Who has a misgrab removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemovedBy {
+    Sweep,
+    /// Dismiss, on a flagged grab.
+    Person,
+}
+
+/// Why a misgrab stays in its client, if it does. A usenet client's own
+/// switch is about what Ryokan removes by itself.
+async fn why_kept(
+    state: &AppState,
+    grab: &GrabbedTorrent,
+    client_id: i64,
+    protocol: &str,
+    by: RemovedBy,
+) -> Option<&'static str> {
+    if protocol != "usenet" {
+        let seeds_on = grabbed_torrents::respects_seed_rules(&state.db, &grab.hash).await;
+        return seeds_on.then_some("respect_seed_rules");
+    }
+    if by == RemovedBy::Person {
+        return None;
+    }
+    match download_clients::get_by_id(&state.db, client_id).await {
+        Ok(Some(row)) if row.remove_misgrabs => None,
+        Ok(_) => Some("deleting wrong downloads is off for it"),
+        Err(_) => Some("its settings could not be read"),
+    }
+}
+
+/// The toggle-independent core of remediation: delete from the client, files
+/// included, unless [`why_kept`], blocklist by hash and title, and fail the
 /// history rows. Dismiss uses it directly for a flagged grab.
 pub async fn remove_and_blocklist(
     state: &AppState,
     grab: &GrabbedTorrent,
+    by: RemovedBy,
 ) -> Result<MisgrabAction, String> {
     // Blocklist before deleting from the client. In the other order a
     // reconcile in between sees a pending grab with no torrent and marks it
@@ -400,20 +432,22 @@ pub async fn remove_and_blocklist(
         .map_err(|e| format!("blocklist misgrab: {e}"))?;
     let mut action = MisgrabAction::Removed;
     match state.client_to_delete_from(grab).await {
-        Ok((_, client)) if client.protocol() != "usenet" => {
-            if grabbed_torrents::respects_seed_rules(&state.db, &grab.hash).await {
+        Ok((client_id, client)) => {
+            if let Some(why) = why_kept(state, grab, client_id, client.protocol(), by).await {
                 logger::info(
                     &state.db,
                     LogCategory::DownloadClient,
                     &format!(
-                        "Keeping misgrab '{}' in the client (respect_seed_rules)",
+                        "Keeping misgrab '{}' in the client ({why})",
                         grab.torrent_name
                     ),
                     &grab.hash,
                 )
                 .await;
                 action = MisgrabAction::RemovedNoDelete;
-            } else if let Err(e) = client.delete(&grab.hash, true).await {
+            } else if let Err(e) =
+                client_cleanup::delete_with_files(state, client_id, &client, &grab.hash).await
+            {
                 logger::warn(
                     &state.db,
                     LogCategory::DownloadClient,
@@ -427,7 +461,6 @@ pub async fn remove_and_blocklist(
                 action = MisgrabAction::RemovedNoDelete;
             }
         }
-        Ok(_) => action = MisgrabAction::RemovedNoDelete,
         Err(left) => {
             logger::warn(
                 &state.db,
@@ -456,7 +489,7 @@ pub async fn remove_and_blocklist(
 }
 
 /// Act on a detected misgrab. With auto-remove on: delete from the
-/// client (unless seed rules apply), blocklist by hash and title, fail
+/// client (unless [`why_kept`]), blocklist by hash and title, fail
 /// the history rows, notify, and re-search. With it off: flag, notify,
 /// and hold. `research` lets tests and Dismiss skip the re-search.
 pub async fn remediate(
@@ -472,7 +505,7 @@ pub async fn remediate(
     let action = if !cfg.misgrab_auto_remove {
         MisgrabAction::Flagged
     } else {
-        remove_and_blocklist(state, grab).await?
+        remove_and_blocklist(state, grab, RemovedBy::Sweep).await?
     };
     grabbed_torrents::set_misgrab_action(&state.db, grab.id, action.as_str())
         .await
@@ -486,7 +519,7 @@ pub async fn remediate(
             "Misgrab {}: '{}'",
             match action {
                 MisgrabAction::Removed => "removed and blocklisted",
-                MisgrabAction::RemovedNoDelete => "blocklisted, torrent kept",
+                MisgrabAction::RemovedNoDelete => "blocklisted, kept in the client",
                 MisgrabAction::Flagged => "flagged and held",
             },
             grab.torrent_name
@@ -1533,7 +1566,9 @@ pub(crate) mod tests {
         let grab = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
         let state = state_with(db.clone(), Arc::new(FakeClient::with_files(GRISAIA_FILES))).await;
 
-        remove_and_blocklist(&state, &grab).await.unwrap();
+        remove_and_blocklist(&state, &grab, RemovedBy::Person)
+            .await
+            .unwrap();
 
         for series in [sid, sibling] {
             let tag: String = sqlx::query_scalar(

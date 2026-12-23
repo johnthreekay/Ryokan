@@ -243,7 +243,8 @@ impl World {
             .await
             .unwrap()
             .unwrap();
-        let action = misgrab::remove_and_blocklist(&self.fx.state, &grab).await;
+        let action =
+            misgrab::remove_and_blocklist(&self.fx.state, &grab, misgrab::RemovedBy::Person).await;
         (action.unwrap().as_str(), self.daemon.lock().unwrap().there)
     }
 }

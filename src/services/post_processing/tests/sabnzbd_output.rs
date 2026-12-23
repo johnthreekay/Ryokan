@@ -9,12 +9,13 @@ use super::run_once::{
     ImportFixture, RecordingClient, fake_torrent, install_pool, state_and_reason,
 };
 use super::sabnzbd_failures::{JOB, RELEASE, Sab, grab_in};
-use crate::models::download_clients::set_remove_completed;
+use crate::models::download_clients::{set_remove_completed, set_remove_misgrabs};
 use crate::models::grabbed_torrents;
 use crate::services::download_client::qbittorrent::QbitClient;
 use crate::services::download_client::{DownloadItem, DownloadItemState};
-use crate::services::post_processing;
+use crate::services::{misgrab, post_processing};
 use axum::extract::{Json, Path as UrlPath, Query, State};
+use axum_htmx::HxRequest;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -462,6 +463,85 @@ async fn a_job_whose_files_are_gone_leaves_nothing_to_say() {
         grabbed_torrents::client_removed_at(&fx.db, fx.grab_id).await,
         None
     );
+}
+
+// ── A misgrab, with the files ────────────────────────────────────────
+
+/// The job judged a misgrab, and removed by the sweep or by Dismiss.
+async fn remove_as_misgrab(fx: &ImportFixture, dismiss: bool) -> (String, String) {
+    grabbed_torrents::stamp_verification(&fx.db, fx.grab_id, "misgrab", "{}")
+        .await
+        .unwrap();
+    let grab = || grabbed_torrents::get_by_id(&fx.db, fx.grab_id);
+    if dismiss {
+        crate::handlers::library::misgrabs::dismiss_misgrab(
+            State(fx.state.clone()),
+            HxRequest(true),
+            UrlPath(fx.grab_id),
+        )
+        .await;
+    } else {
+        let grab = grab().await.unwrap().unwrap();
+        misgrab::remediate(&fx.state, &grab, false).await.unwrap();
+    }
+    let grab = grab().await.unwrap().unwrap();
+    (grab.state, grab.misgrab_action.unwrap())
+}
+
+/// The client's switch is about what Ryokan removes by itself. Off, SABnzbd
+/// keeps the job and its files until a person dismisses it.
+#[tokio::test]
+async fn a_misgrab_leaves_sabnzbd_with_its_files_unless_the_client_keeps_them() {
+    for (switch, dismiss, goes) in [
+        (true, false, true),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        let (own, other) = two_jobs(&fx);
+        set_remove_misgrabs(&fx.db, 1, switch).await.unwrap();
+        sab.set(vec![], vec![finished(JOB, RELEASE, &own)]);
+
+        let (state, action) = remove_as_misgrab(&fx, dismiss).await;
+
+        let case = format!("switch {switch}, dismissed {dismiss}");
+        assert_eq!(state, "failed", "{case}");
+        let expected = if goes { "removed" } else { "removed_no_delete" };
+        assert_eq!(action, expected, "{case}");
+        assert_eq!(sab.deleted().len(), usize::from(goes), "{case}");
+        assert_eq!(own.exists(), !goes, "{case}");
+        assert!(other.join("06.mkv").exists(), "{case}");
+    }
+}
+
+/// What another download has there, or the library links to, stays.
+#[tokio::test]
+async fn a_misgrabs_files_in_use_elsewhere_are_left() {
+    for in_library in [false, true] {
+        let sab = Sab::default();
+        let (fx, _server) = grab_in(&sab).await;
+        let (own, _) = two_jobs(&fx);
+        let mut history = vec![finished(JOB, RELEASE, &own)];
+        if in_library {
+            let season = fx.media_root.path().join("Show Title/Season 01");
+            std::fs::create_dir_all(&season).unwrap();
+            let episode = season.join("Show Title - S01E05.mkv");
+            std::os::unix::fs::symlink(own.join(format!("{RELEASE}.mkv")), episode).unwrap();
+        } else {
+            history.push(finished("again", RELEASE, &own));
+        }
+        sab.set(vec![], history);
+
+        let (_, action) = remove_as_misgrab(&fx, false).await;
+
+        assert_eq!(action, "removed", "in library: {in_library}");
+        assert_eq!(sab.deleted(), vec![JOB]);
+        assert!(own.join(format!("{RELEASE}.mkv")).exists());
+        let said = details(&fx, "Removed '").await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&own.display().to_string()), "{said:?}");
+    }
 }
 
 /// How Ryokan can know of the torrent.

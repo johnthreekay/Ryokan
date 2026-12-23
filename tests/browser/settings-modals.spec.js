@@ -132,11 +132,13 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secretLabel).toHaveText('Password');
   await expect(secret).toHaveAttribute('type', 'password');
   await expect(username).toBeVisible();
-  // Only SABnzbd reports failed downloads, so the box shows for it alone,
-  // but it stays ticked and is saved so.
+  // Two boxes are SABnzbd's alone. Hidden, they stay ticked and are saved so.
   const removeFailed = form.locator('input[name="remove_failed"]');
-  await expect(removeFailed).toBeHidden();
-  await expect(removeFailed).toBeChecked();
+  const removeMisgrabs = form.locator('input[name="remove_misgrabs"]');
+  for (const box of [removeFailed, removeMisgrabs]) {
+    await expect(box).toBeHidden();
+    await expect(box).toBeChecked();
+  }
   await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
   // An empty hint takes no room. Checked by `display`: Playwright counts
   // an empty inline element as hidden whatever the stylesheet says.
@@ -151,6 +153,7 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secret).toHaveAttribute('type', 'text');
   await expect(username).toBeHidden();
   await expect(removeFailed).toBeVisible();
+  await expect(removeMisgrabs).toBeVisible();
   await expect(form.locator('[data-dc-url-hint]')).toContainText('SABnzbd');
   await expect(form.locator('[data-dc-password-hint]')).toContainText('Security');
   await expect(form).not.toContainText('undefined');
@@ -224,10 +227,10 @@ test('provider_dialogs_are_rows', async ({ page }) => {
   // A name is written as it is, not as a caption in capitals.
   expect(wide.capitals).toBe('none');
 
-  // SABnzbd's form has one more, and it lines up with the others.
+  // SABnzbd's form has two more, and they line up with the others.
   await page.locator('#dc-modal-body select[name="kind"]').selectOption('sabnzbd');
   const usenet = await rows();
-  expect(usenet.ticks.length).toBe(4);
+  expect(usenet.ticks.length).toBe(5);
   expect(usenet.ticks.every((t) => t.beside && t.right === usenet.edge)).toBe(true);
 
   await page.setViewportSize({ width: 375, height: 800 });

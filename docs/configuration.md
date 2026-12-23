@@ -86,7 +86,7 @@ For the first 15 minutes after a restart, Ryokan doesn't mark anything failed or
 
 Ryokan doesn't retry a failed *import*. Check the logs for what went wrong.
 
-A SABnzbd client has a **Remove failed downloads** box (on by default) that also removes a failed download from it.
+A SABnzbd client has a **Remove failed downloads** box (on by default) that also removes a failed download from it, and a **Remove wrong downloads** box (on by default) that does the same for a misgrab.
 
 ### RSS
 

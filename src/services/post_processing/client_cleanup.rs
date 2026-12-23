@@ -2,7 +2,7 @@
 //! row's `remove_completed` switch (Sonarr's "Remove Completed"), and
 //! [`DownloadDeleter`], the delete behind an upgrade, an episode delete
 //! and a series removal, which no switch gates. [`delete_with_files`] is a
-//! person's own Remove or Cancel.
+//! person's own Remove or Cancel, and the removal of a misgrab.
 //!
 //! - [`remove_after_import`] runs on a fully imported grab: a usenet job,
 //!   or a torrent imported in move mode, has nothing left to seed.
@@ -348,8 +348,8 @@ pub enum FilesLeft {
     NotFoundAt(PathBuf),
 }
 
-/// Delete a download a person asked to be rid of, with its files: the
-/// queue's Remove and Cancel download. The answer is what was left.
+/// Delete a download that nobody wants, with its files: the queue's Remove,
+/// Cancel download, and a misgrab. The answer is what was left.
 ///
 /// SABnzbd's `del_files` takes only what a job has not unpacked yet. What a
 /// finished job left in the complete folder is removed here, as Sonarr does

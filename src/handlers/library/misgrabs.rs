@@ -21,8 +21,9 @@ use crate::AppState;
 use crate::handlers::responses::htmx_aware_redirect;
 use crate::models::log::LogCategory;
 use crate::models::{episode_tags, grabbed_torrents};
+use crate::services::misgrab::{self, RemovedBy};
 use crate::services::source::ClassificationResult;
-use crate::services::{logger, misgrab, notifications};
+use crate::services::{logger, notifications};
 
 /// Build the HTMX response for a Restore or Dismiss outcome.
 pub(crate) fn misgrab_trigger(ok: bool, id: i64, action: &str, message: &str) -> Response {
@@ -384,7 +385,7 @@ pub async fn dismiss_misgrab(
     if row.state == "pending" {
         // Flagged and held: the user has decided, so remove it now
         // regardless of the auto-remove setting.
-        match misgrab::remove_and_blocklist(&state, &row).await {
+        match misgrab::remove_and_blocklist(&state, &row, RemovedBy::Person).await {
             Ok(action) => {
                 let _ = grabbed_torrents::set_misgrab_action(db, id, action.as_str()).await;
             }

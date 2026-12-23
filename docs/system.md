@@ -103,7 +103,7 @@ A misgrab is a download whose files clearly belong to a different series than th
 This section lists what was caught and what happened to it.
 
 - **Restore**: the release was right after all. Ryokan stops treating it as a misgrab and adds the download back if it was removed.
-- **Dismiss**: it was a misgrab. The release stays blocklisted and the row goes away. If the download is still in the client, Ryokan removes it now.
+- **Dismiss**: it was a misgrab. The release stays blocklisted and the row goes away. If the download is still in the client, Ryokan removes it now, with its files.
 
 Ryokan never treats files as misgrabs if they have no title in their name, like `01.mkv`, or share a word with the series title.
 

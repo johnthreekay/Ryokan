@@ -326,6 +326,10 @@ pub struct DownloadClientUpsertForm {
     /// on.
     #[serde(default)]
     pub remove_failed: Option<String>,
+    /// Delete a usenet job that turned out to be a misgrab, files included.
+    /// Default on.
+    #[serde(default)]
+    pub remove_misgrabs: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -538,6 +542,21 @@ pub async fn settings_download_clients_upsert(
                     &state.db,
                     LogCategory::System,
                     "Download client saved but its remove-failed switch was not",
+                    &format!("id={id}: {e}"),
+                )
+                .await;
+            }
+            if let Err(e) = crate::models::download_clients::set_remove_misgrabs(
+                &state.db,
+                id,
+                form.remove_misgrabs.is_some(),
+            )
+            .await
+            {
+                logger::error(
+                    &state.db,
+                    LogCategory::System,
+                    "Download client saved but its switch for wrong downloads was not",
                     &format!("id={id}: {e}"),
                 )
                 .await;
@@ -1150,6 +1169,48 @@ mod tests {
             is_default: None,
             remove_completed: Some("on".to_string()),
             remove_failed: Some("on".to_string()),
+            remove_misgrabs: Some("on".to_string()),
+        }
+    }
+
+    /// "Remove wrong downloads" is saved as it is ticked, and drawn
+    /// for SABnzbd alone.
+    #[tokio::test]
+    async fn the_switch_for_wrong_downloads_is_sabnzbds_and_is_saved() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut id = None;
+        for (kind, ticked) in [
+            ("sabnzbd", true),
+            ("sabnzbd", false),
+            ("sabnzbd", true),
+            ("qbittorrent", true),
+        ] {
+            let form = DownloadClientUpsertForm {
+                kind: kind.to_string(),
+                remove_misgrabs: ticked.then(|| "on".to_string()),
+                ..upsert_form(id, "client")
+            };
+            settings_download_clients_upsert(State(state.clone()), HxRequest(false), Form(form))
+                .await;
+            let rows = list_all(&db).await.unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("one client is saved: {}", rows.len());
+            };
+            assert_eq!(row.remove_misgrabs, ticked, "{kind}");
+            assert!(row.remove_failed, "the other switches stay");
+            id = Some(row.id);
+
+            let form = settings_download_clients_edit_form(State(state.clone()), Path(row.id));
+            let page = axum::body::to_bytes(form.await.into_body(), usize::MAX).await;
+            let page = String::from_utf8(page.unwrap().to_vec()).unwrap();
+            let checked = if ticked { "checked" } else { "" };
+            assert!(
+                page.contains(&format!(r#"name="remove_misgrabs" {checked}>"#)),
+                "{page}"
+            );
+            let hidden = page.contains(r#"<div data-dc-usenet-only style="display:none">"#);
+            assert_eq!(hidden, kind != "sabnzbd");
         }
     }
 
@@ -2025,6 +2086,7 @@ mod write_only_secret_tests {
             is_default: Some("on".into()),
             remove_completed: None,
             remove_failed: None,
+            remove_misgrabs: None,
         }
     }
 

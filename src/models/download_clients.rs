@@ -30,6 +30,10 @@ pub struct DownloadClientRow {
     /// the client for a look; the grab still fails and blocklists.
     /// Set through `set_remove_failed`.
     pub remove_failed: bool,
+    /// Whether the misgrab sweep deletes a wrong usenet download from the
+    /// client, files included. A torrent client has no such switch. Set
+    /// through `set_remove_misgrabs`.
+    pub remove_misgrabs: bool,
     /// The daemon a Deluge client last used, by its id in the web UI's
     /// Connection Manager. Empty when it isn't known. Written by the client
     /// itself through `set_deluge_daemon`, never by the form.
@@ -50,7 +54,7 @@ pub struct DownloadClientForm<'a> {
 
 const SELECT_COLS: &str = "id, name, kind, url, username, password, label, \
                            download_path, enabled, is_default, remove_completed, \
-                           remove_failed, deluge_daemon";
+                           remove_failed, remove_misgrabs, deluge_daemon";
 
 /// `torrent` or `usenet` for a client kind. Duplicates
 /// `services::download_client::protocol_for_client_kind` so models don't
@@ -88,6 +92,10 @@ fn map_row(r: sqlx::sqlite::SqliteRow) -> DownloadClientRow {
             .unwrap_or(true),
         remove_failed: r
             .try_get::<i64, _>("remove_failed")
+            .map(|v| v != 0)
+            .unwrap_or(true),
+        remove_misgrabs: r
+            .try_get::<i64, _>("remove_misgrabs")
             .map(|v| v != 0)
             .unwrap_or(true),
         deluge_daemon: r.try_get("deluge_daemon").unwrap_or_default(),
@@ -256,6 +264,19 @@ pub async fn set_remove_completed(db: &SqlitePool, id: i64, on: bool) -> Result<
 pub async fn set_remove_failed(db: &SqlitePool, id: i64, on: bool) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE download_clients SET remove_failed = ?, updated_at = strftime('%s','now') \
+         WHERE id = ?",
+    )
+    .bind(if on { 1_i64 } else { 0_i64 })
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// SABnzbd's "Remove wrong downloads" switch.
+pub async fn set_remove_misgrabs(db: &SqlitePool, id: i64, on: bool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE download_clients SET remove_misgrabs = ?, updated_at = strftime('%s','now') \
          WHERE id = ?",
     )
     .bind(if on { 1_i64 } else { 0_i64 })

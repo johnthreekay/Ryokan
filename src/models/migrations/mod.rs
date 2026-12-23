@@ -2619,6 +2619,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // Sonarr's "Remove Failed Downloads": delete a download the client
         // reports failed, files included, before the re-search.
         "ALTER TABLE download_clients ADD COLUMN remove_failed INTEGER NOT NULL DEFAULT 1",
+        // SABnzbd: delete a misgrab's finished job, files included.
+        "ALTER TABLE download_clients ADD COLUMN remove_misgrabs INTEGER NOT NULL DEFAULT 1",
         // The daemon of Deluge's Connection Manager this client uses.
         "ALTER TABLE download_clients ADD COLUMN deluge_daemon TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE grabbed_torrents ADD COLUMN client_removed_at TEXT",

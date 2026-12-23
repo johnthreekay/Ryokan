@@ -331,7 +331,8 @@ async fn a_failed_download_and_a_misgrab_ask_the_client_that_has_them() {
         redownload::remove_failed_from_client(&fx.state, &grab).await;
         assert_eq!(clients[1].deleted().len(), deleted, "{second:?}");
 
-        let action = misgrab::remove_and_blocklist(&fx.state, &grab).await;
+        let action =
+            misgrab::remove_and_blocklist(&fx.state, &grab, misgrab::RemovedBy::Person).await;
         assert_eq!(clients[1].deleted().len(), 2 * deleted, "{second:?}");
         let expected = if deleted == 1 {
             "removed"

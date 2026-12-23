@@ -30,7 +30,8 @@ pub struct GrabbedTorrent {
     /// `misgrab`, `whitelisted`, or `unverifiable`.
     pub verification: Option<String>,
     /// What the sweep did about a misgrab: `removed`,
-    /// `removed_no_delete` (seed rules kept the torrent), or `flagged`.
+    /// `removed_no_delete` (blocklisted, but still in the client), or
+    /// `flagged`.
     pub misgrab_action: Option<String>,
     /// The magnet or .torrent URL the grab was added with, so Restore
     /// can re-add it. Empty for paths that never had one.
@@ -3749,7 +3750,7 @@ impl MisgrabEntry {
     pub fn status_label(&self) -> &'static str {
         match self.misgrab_action.as_str() {
             "removed" => "Removed and blocklisted",
-            "removed_no_delete" => "Removed, kept seeding",
+            "removed_no_delete" => "Blocklisted, kept in the client",
             "flagged" => "Held in client, not imported",
             _ => "Detected, action pending",
         }

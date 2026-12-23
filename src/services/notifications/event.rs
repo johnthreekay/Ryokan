@@ -52,8 +52,8 @@ pub enum NotificationEvent {
     },
     /// Misgrab guardrails: the files inside a grab named a different
     /// series. `action` is what the sweep did: `removed`,
-    /// `removed_no_delete` (seed rules kept the torrent), or `flagged`
-    /// (auto-remove is off).
+    /// `removed_no_delete` (blocklisted, but still in the client), or
+    /// `flagged` (auto-remove is off).
     Misgrabbed {
         series_id: i64,
         series_title: String,
