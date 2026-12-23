@@ -766,9 +766,11 @@ pub fn entry_title<'a>(entry: &'a crate::services::anilist::AnimeEntry, pref: &s
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionSummary {
     pub groups: usize,
+    /// Series the import would create.
     pub new_series: usize,
     pub merge: usize,
     pub no_match: usize,
+    /// Unticked series, and new ones with no file to import.
     pub skipped: usize,
     pub files: usize,
     pub writes: usize,
@@ -791,6 +793,8 @@ pub fn summarize(session: &ImportSession, views: &[GroupView]) -> SessionSummary
     };
     for (g, v) in session.groups.iter().zip(views) {
         match v.kind {
+            // The import creates no series it has no file for.
+            GroupKind::New if v.counts.writes() == 0 => s.skipped += 1,
             GroupKind::New => s.new_series += 1,
             GroupKind::Merge => s.merge += 1,
             GroupKind::NoMatch => s.no_match += 1,

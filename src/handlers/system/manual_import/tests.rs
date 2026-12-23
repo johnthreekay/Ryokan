@@ -988,6 +988,59 @@ mod router_tests {
     }
 
     #[tokio::test]
+    async fn a_pick_by_hand_leaves_nothing_to_check() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let app = router(state.clone());
+        for pick in ["action=pick_id&id=101", "action=pick&candidate=1"] {
+            let id = ready_session(&state);
+            // As the scan leaves files that several library series match.
+            session::update(&state.import_sessions, &id, |s| {
+                s.groups[0].pick = None;
+                s.groups[0].search_error = Some("Pick the right one below.".into());
+            });
+            let (_, page) = get_page(&app, &format!("/library/import?session={id}")).await;
+            assert!(page.contains("<strong>1</strong> unmatched"), "{page}");
+            assert!(page.contains("<strong>1</strong> to check"), "{page}");
+
+            let uri = format!("/library/import/{id}/group/0");
+            let body = body_text(post_form(&app, &uri, pick, true).await).await;
+            assert!(body.contains("<strong>1</strong> new"), "{body}");
+            assert!(body.contains("<strong>0</strong> unmatched"), "{body}");
+            assert!(!body.contains("to check"), "{pick}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_series_with_no_file_to_import_does_not_count_as_new() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        // As the scan leaves numbers past the end of the season it matched.
+        session::update(&state.import_sessions, &id, |s| {
+            let g = &mut s.groups[0];
+            g.low_confidence = true;
+            for f in &mut g.files {
+                f.selected = false;
+                f.unticked_for = Some(100);
+            }
+        });
+        let app = router(state.clone());
+        let (_, page) = get_page(&app, &format!("/library/import?session={id}")).await;
+        assert!(page.contains("<strong>0</strong> new"), "{page}");
+        assert!(page.contains("<strong>1</strong> skipped"), "{page}");
+        assert!(page.contains("<strong>1</strong> to check"), "{page}");
+
+        // One file ticked, and the import creates the series after all.
+        let uri = format!("/library/import/{id}/group/0");
+        let body = body_text(post_form(&app, &uri, "action=toggle_file&file=0", true).await).await;
+        assert!(body.contains("<strong>1</strong> new"), "{body}");
+        assert!(!body.contains("</strong> skipped"), "{body}");
+    }
+
+    #[tokio::test]
     async fn another_match_ticks_no_file_the_user_unticked() {
         let db = in_memory_pool().await;
         seed_media_root(&db, "/media").await;

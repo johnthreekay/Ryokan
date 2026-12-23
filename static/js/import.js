@@ -120,6 +120,17 @@ function importPlaceMenu(pick) {
     if (box.bottom > floor - 4 && room > 60) menu.classList.add('dropdown-menu-up');
 }
 
+// The match search opens under its magnifier, moved left when it would run
+// past the row's right edge.
+function importPlacePicker(pop) {
+    var body = pop.querySelector('.import-picker-body');
+    var row = pop.closest('.import-row');
+    if (!body || !row) return;
+    body.style.left = '';
+    var past = body.getBoundingClientRect().right - row.getBoundingClientRect().right;
+    if (past > 0) body.style.left = -past + 'px';
+}
+
 // The server marks a part-ticked box with `data-partial`. Only script can
 // set `indeterminate` (what a screen reader hears), so it is set on load
 // and after each swap.
@@ -145,6 +156,8 @@ if (!window.__ryokanImportReviewBound) {
             if (panel.open) rows.add(idx); else rows.delete(idx);
         } else if (panel.matches('details.import-pick') && panel.open) {
             importPlaceMenu(panel);
+        } else if (panel.matches('details.import-picker-pop') && panel.open) {
+            importPlacePicker(panel);
         }
     }, true);
 

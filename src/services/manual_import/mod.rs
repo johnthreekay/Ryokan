@@ -1614,6 +1614,7 @@ pub async fn pick_by_id(
     group.pick = Some(pick);
     group.skipped = false;
     group.low_confidence = false;
+    group.search_error = None;
     revert_renumbering(&mut group);
     reread_with_pick(&mut group).await;
     mapping::number_for_pick(&mut group).await;
@@ -1662,6 +1663,7 @@ pub async fn pick_candidate(
     group.pick = pick;
     group.skipped = false;
     group.low_confidence = false;
+    group.search_error = None;
     revert_renumbering(&mut group);
     reread_with_pick(&mut group).await;
     mapping::number_for_pick(&mut group).await;
@@ -2411,6 +2413,7 @@ mod tests {
         pick_by_id(&state, "s", 0, 210482).await.unwrap();
         let s = session::get(&state.import_sessions, "s").unwrap();
         assert_eq!(s.groups[0].existing.as_ref().map(|e| e.id), Some(later));
+        assert_eq!(s.groups[0].search_error, None);
 
         // The import looks the row up again, for a match picked by hand too.
         let mut g = steel_ball_run(None);

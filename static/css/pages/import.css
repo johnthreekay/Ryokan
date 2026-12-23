@@ -643,9 +643,13 @@
     margin: 0;
 }
 
-/* A candidate: the whole line is its button. */
+/* A candidate: the whole line is its button. Its names wrap and are never
+   cut, since two seasons of one show often differ only at the end. The
+   current match is in no form, so a full list would squeeze it to the tap
+   height and run its names over the next choice. */
 .import-pick-row {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
     gap: 10px;
     width: 100%;
@@ -690,17 +694,13 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text-bright);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
 }
 
 .import-pick-sub {
     font-size: 12px;
     color: var(--text-dim);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
 }
 
 .import-pick-meta {
@@ -1059,6 +1059,22 @@
     .import-files-panel,
     .import-picker {
         margin-left: 0;
+    }
+    /* A candidate's labels go under its names. */
+    .import-pick-row {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr) auto;
+        gap: 4px 10px;
+    }
+    .import-pick-cover {
+        grid-row: 1 / span 2;
+    }
+    .import-pick-meta {
+        grid-area: 2 / 2;
+        flex-wrap: wrap;
+    }
+    .import-pick-state {
+        grid-area: 1 / 3 / span 2;
     }
     .import-bar-defaults {
         margin-left: 0;

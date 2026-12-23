@@ -221,6 +221,110 @@ test('the_match_search_opens_in_the_row_and_closes_like_a_menu', async ({ page, 
   await expect(row(page, 1)).toHaveClass(/import-group-nomatch/);
 });
 
+test('the_choices_of_a_match_show_their_whole_names', async ({ page, app }) => {
+  // Two seasons of one show, alike up to their last words.
+  const names = [
+    "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE",
+    "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+  ];
+  const card = row(page, 0);
+  const expectWhole = async (where) => {
+    await expect(card.locator('.import-pick-row')).toHaveCount(2);
+    const lines = await card.locator('.import-pick-row').evaluateAll(
+      (rows, texts) =>
+        rows.map((el, i) => {
+          const title = el.querySelector('.import-pick-title');
+          title.textContent = texts[i];
+          const line = el.getBoundingClientRect();
+          const inside = (part) => {
+            const box = part.getBoundingClientRect();
+            return box.right <= line.right && box.bottom <= line.bottom;
+          };
+          return {
+            cut: title.scrollWidth > title.clientWidth,
+            roomy: title.clientWidth > line.width / 2,
+            inside: [...el.children].every(inside),
+          };
+        }),
+      names,
+    );
+    const whole = { cut: false, roomy: true, inside: true };
+    expect(lines, where).toEqual([whole, whole]);
+  };
+
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    await openReview(page, app);
+    // A long title puts the magnifier near the row's right edge.
+    await card.locator('.import-match-title a').evaluate((el, text) => {
+      el.textContent = text;
+    }, names[1]);
+    await card.locator('details.import-picker-pop > summary').click();
+    await expectWhole(`the search behind the magnifier at ${width}px`);
+    await expect
+      .poll(() =>
+        card.locator('.import-picker-body').evaluate((el) => {
+          const panel = el.getBoundingClientRect();
+          const around = el.closest('.import-group').getBoundingClientRect();
+          return panel.left >= around.left && panel.right <= around.right;
+        }),
+      )
+      .toBe(true);
+
+    await card.getByRole('button', { name: 'None of these' }).click();
+    await expect(card).toHaveClass(/import-group-nomatch/);
+    await expectWhole(`the open search at ${width}px`);
+  }
+});
+
+test('a_full_list_of_choices_keeps_the_current_match_whole', async ({ page, app }) => {
+  // One AniList search. Six choices are more than the list shows at once.
+  const names = [
+    ['BLEACH: Thousand-Year Blood War', 'BLEACH: Sennen Kessen-hen'],
+    ['BLEACH: Thousand-Year Blood War - The Separation', 'BLEACH: Sennen Kessen-hen - Ketsubetsu-tan'],
+    ['BLEACH: Thousand-Year Blood War - The Conflict', 'BLEACH: Sennen Kessen-hen - Soukoku-tan'],
+    ['Bleach the Movie: Memories of Nobody', 'BLEACH: MEMORIES OF NOBODY'],
+    ['Bleach the Movie: Fade to Black', 'BLEACH: Fade to Black - Kimi no Na wo Yobu'],
+    ['Bleach: Hell Verse', 'BLEACH: Jigoku-hen'],
+  ];
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openReview(page, app);
+  const card = row(page, 0);
+  await card.locator('details.import-picker-pop > summary').click();
+  const list = card.locator('.import-picker-results');
+  await expect(list).toBeVisible();
+  await expect(list.locator('.import-pick-row').first()).toHaveClass(/import-picker-current/);
+
+  const measured = await list.evaluate((el, texts) => {
+    const form = el.querySelector('form');
+    while (el.querySelectorAll('.import-pick-row').length < texts.length) {
+      el.append(form.cloneNode(true));
+    }
+    const rows = [...el.querySelectorAll('.import-pick-row')];
+    rows.forEach((line, i) => {
+      line.querySelector('.import-pick-title').textContent = texts[i][0];
+      let sub = line.querySelector('.import-pick-sub');
+      if (!sub) {
+        sub = document.createElement('span');
+        sub.className = 'import-pick-sub';
+        line.querySelector('.import-pick-text').append(sub);
+      }
+      sub.textContent = texts[i][1];
+    });
+    return {
+      scrolls: el.scrollHeight > el.clientHeight,
+      whole: rows.map((line) => {
+        const around = line.getBoundingClientRect();
+        return [...line.children].every((part) => {
+          const box = part.getBoundingClientRect();
+          return box.top >= around.top && box.bottom <= around.bottom;
+        });
+      }),
+    };
+  }, names);
+  expect(measured).toEqual({ scrolls: true, whole: names.map(() => true) });
+});
+
 test('the_pick_lists_are_the_apps_own_dropdown', async ({ page, app }) => {
   await openReview(page, app);
   // No <select>: each menu row is a button that posts its choice.
