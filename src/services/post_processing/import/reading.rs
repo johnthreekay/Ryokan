@@ -247,6 +247,7 @@ async fn named_elsewhere(
         names.pack_title,
     )
     .await
+    .files
 }
 
 /// Look for the siblings a pack's files belong to again. `false` when the

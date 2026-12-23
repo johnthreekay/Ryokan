@@ -1074,11 +1074,108 @@ async fn a_season_set_earlier_is_not_skipped_for_the_one_after_it() {
     assert_eq!(landed.get(&third), None);
 }
 
-/// The season of 2019 lists the one of 2016 as its SEQUEL.
+/// The season of 2019 lists the one of 2016 as its SEQUEL, so AniList has no
+/// episode before it. TVDB has the 13 the pack begins with.
 #[tokio::test]
-async fn a_sequel_that_aired_first_takes_nothing_from_behind() {
+async fn a_sequel_that_aired_first_counts_on_from_the_season_behind_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (first, second) = (21704, 110881);
     let landed = bananya("bananyasecond", second, &[first]).await;
-    assert_eq!(landed[&first], Vec::<i32>::new());
+    assert_eq!(landed[&first], (1..=13).collect::<Vec<_>>());
+    assert_eq!(landed[&second], (14..=26).collect::<Vec<_>>());
+}
+
+/// A pack titled `release` of files numbered from 1 to `last` under the name
+/// `file`, taken for `target` with only that in the library: the numbers in
+/// the old names of what landed where. Each series' are its episodes from 1.
+async fn numbered_through(
+    target: i64,
+    (release, file): (&str, &str),
+    last: i32,
+) -> (GrabbedPack, BTreeMap<i64, Vec<i32>>) {
+    let hash = format!("through{target}to{last}").leak();
+    let title = format!("[Group] {release} (01-{last}) (1080p) [Batch]");
+    let files = (1..=last)
+        .map(|n| format!("{title}/[Group] {file} - {n:02} (1080p).mkv"))
+        .collect();
+    let pack = grabbed_as(hash, target, &[], (title, files), &[]).await;
+    let landed = import_downloaded(&pack, |_| true).await;
+    let before = format!("{file} - ");
+    let mut numbered = BTreeMap::new();
+    for id in landed.keys() {
+        let numbers = numbers(&landed, *id, &before);
+        let filed: Vec<i32> = sqlx::query_scalar(
+            "SELECT t.episode_number FROM episode_quality_tags t JOIN series s ON s.id = t.series_id \
+             WHERE s.anilist_id = ? AND t.state = 'completed' ORDER BY t.episode_number",
+        )
+        .bind(id)
+        .fetch_all(&pack.fx.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            filed,
+            (1..=numbers.len() as i32).collect::<Vec<_>>(),
+            "{id}"
+        );
+        numbered.insert(*id, numbers);
+    }
+    (pack, numbered)
+}
+
+/// The second season's offset has the 25 episodes of Fate/Zero in it, which
+/// the show's own releases do not count.
+#[tokio::test]
+async fn a_show_that_follows_another_counts_from_its_own_first_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (19603, 20792);
+    let show = "Fate stay night Unlimited Blade Works";
+    let (_, landed) = numbered_through(second, (show, show), 25).await;
+    assert_eq!(
+        landed,
+        BTreeMap::from([(first, (1..=12).collect()), (second, (13..=25).collect())])
+    );
+}
+
+/// The old paths of the files in a series' folder.
+async fn old_paths(fx: &ImportFixture, id: i64) -> Vec<String> {
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE anilist_id = ?")
+        .bind(id)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+    let season = fx.media_root.path().join(folder).join("Season 01");
+    let mut paths: Vec<_> = std::fs::read_dir(season)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "mkv"))
+        .collect();
+    paths.sort();
+    let old = paths.iter().map(|p| std::fs::read_to_string(p).unwrap());
+    old.collect()
+}
+
+/// Three seasons in folders of their own, each counted from 1 under the show's
+/// name. The third has 16 episodes, more than the 13 before the second, and
+/// the numbers of all three are no one run from the first season on.
+#[tokio::test]
+async fn a_season_in_a_folder_of_its_own_is_taken_beside_a_longer_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (second, show) = (112323, "Arifureta Shokugyou de Sekai Saikyou");
+    let title = format!("[Group] {show} (Season 1-3) (1080p) [Batch]");
+    let name = |season: i32, n: i32| {
+        format!("{title}/Season {season}/[Group] {show} - {n:02} (1080p).mkv")
+    };
+    let files = [(1, 13), (2, 12), (3, 16)]
+        .into_iter()
+        .flat_map(|(season, last)| (1..=last).map(move |n| (season, n)))
+        .map(|(season, n)| name(season, n))
+        .collect();
+    let release = (title.clone(), files);
+    let pack = grabbed_as("arifuretafolders", second, &[], release, &[]).await;
+    import_downloaded(&pack, |_| true).await;
+
+    let own: Vec<String> = (1..=12).map(|n| name(2, n)).collect();
+    assert_eq!(old_paths(&pack.fx, second).await, own);
 }

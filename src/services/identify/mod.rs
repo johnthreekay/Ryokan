@@ -92,7 +92,7 @@ pub(crate) use reading::cut_at_number;
 pub use reading::respelled;
 
 pub use names::SeasonName;
-pub use pack::{FileOwner, OwnerEntry, files_of_other_entries};
+pub use pack::{FileOwner, OwnerEntry, PackOwners, files_of_other_entries};
 pub use specials::{SpecialOf, Specials, is_titled_as_another, special_of, whose_specials};
 pub use unrelated::{LibraryShows, SeriesWords, is_titled_by_its_episode, say_a_show};
 

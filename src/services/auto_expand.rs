@@ -24,8 +24,8 @@ use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::{self, DownloadClient};
 use crate::services::grab_commit::GrabSeries;
 use crate::services::grab_narrowing;
-use crate::services::identify::{self, FileOwner, OwnerEntry};
-use crate::services::numbering::{Numbering, OtherSeasons, Reading};
+use crate::services::identify::{self, FileOwner, OwnerEntry, PackOwners};
+use crate::services::numbering::{Numbering, NumberingSetting, OtherSeasons, Reading};
 use crate::services::post_processing::other_files::{NamedFile, later_season_files};
 use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::post_processing::{self, first_season_only};
@@ -260,30 +260,35 @@ pub async fn files_of_other_entries(
     detail: &AnimeDetail,
     names: &[String],
     release: &str,
-) -> Vec<Option<FileOwner>> {
+) -> PackOwners {
     // Which file is a film's or a one-episode entry's is `single_entry`'s to
     // say, and a series packed with one is not added by it.
     if row.is_some_and(single_entry::has_one_slot) {
-        return vec![None; names.len()];
+        return PackOwners::none(names.len());
     }
     // Two files share a name before it counts, and one more differs.
     let videos = names.iter().filter(|n| auto_search::is_media_filename(n));
     if videos.count() < 3 {
-        return vec![None; names.len()];
+        return PackOwners::none(names.len());
     }
     let alternates = row.map(|r| r.alternate_title_list()).unwrap_or_default();
     let offset = row.map_or(0, |r| r.cumulative_prior_episodes);
     let franchise = identify::load_listed_franchise(db, detail, offset, &alternates).await;
-    let counts_on = row
-        .map(series::Series::numbering)
-        .filter(|numbering| numbering.reading == Reading::Either)
-        .map_or(0, |numbering| numbering.offset);
+    // Settled by the person who picked how the numbers count, and by an offset
+    // that is their only reading.
+    let counts_on = row.and_then(|row| {
+        let numbering = row.numbering();
+        let automatic =
+            NumberingSetting::from_str(&row.episode_numbering) == NumberingSetting::Automatic;
+        let open = numbering.reading == Reading::Either || automatic && numbering.offset == 0;
+        open.then_some(numbering.offset)
+    });
     let (names, release) = (names.to_vec(), release.to_string());
     let count = names.len();
     let read = move || identify::files_of_other_entries(&franchise, &names, &release, counts_on);
     tokio::task::spawn_blocking(read)
         .await
-        .unwrap_or_else(|_| vec![None; count])
+        .unwrap_or_else(|_| PackOwners::none(count))
 }
 
 /// `names`, a download's whole list, with an empty name for each file that
@@ -297,7 +302,8 @@ pub(crate) async fn without_other_entries(
 ) -> Vec<String> {
     let owners = match metadata_cache::get_by_series_id(db, row.id).await {
         Ok(Some(cached)) => {
-            files_of_other_entries(db, Some(row), &cached.detail, names, release).await
+            let read = files_of_other_entries(db, Some(row), &cached.detail, names, release);
+            read.await.files
         }
         _ => Vec::new(),
     };
@@ -1236,7 +1242,10 @@ async fn expand(
     // absolute-numbered file lands in its relative slot. The anchors are the
     // import's own (`series_anchors`), so both read a file alike.
     let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
-    let owners = files_of_other_entries(
+    let PackOwners {
+        files: owners,
+        split_at,
+    } = files_of_other_entries(
         db,
         parent_row.as_ref(),
         &walked.parent,
@@ -1299,6 +1308,14 @@ async fn expand(
             SeriesAnchors::new(&auto_search::collect_aliases(parent_detail))
                 .with_specials_as_episodes(!media::is_tv_format(&parent_detail.format)),
         ),
+    };
+    let parent_numbering = match split_at {
+        Some(offset) => Numbering {
+            offset,
+            reading: Reading::Either,
+            ..parent_numbering
+        },
+        None => parent_numbering,
     };
     // A file whose season can't be read is nobody's: the import leaves it.
     let read_names: Vec<String> = filenames
@@ -1823,8 +1840,11 @@ async fn expand(
         .await;
     }
 
+    // The import reads the parent's files by the series' numbering unless a
+    // route says otherwise.
     if (!routes.is_empty()
         || pinned_offset.is_some()
+        || split_at.is_some()
         || !left_specials.is_empty()
         || !not_placed.is_empty())
         && !parent_file_indices.is_empty()
@@ -3080,9 +3100,11 @@ mod tests {
 
         let owners =
             files_of_other_entries(&db, row(film).await.as_ref(), &of_film, &files, "").await;
+        let owners = owners.files;
         assert!(owners.iter().all(Option::is_none), "{owners:?}");
         let owners =
             files_of_other_entries(&db, row(first).await.as_ref(), &of_first, &files, "").await;
+        let owners = owners.files;
         assert!(owners[..13].iter().all(Option::is_none), "{owners:?}");
         assert!(
             owners[13..]
