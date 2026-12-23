@@ -2039,10 +2039,10 @@ fn a_release_spelled_apart_matches_the_series_written_as_one_word() {
     );
 }
 
-/// An indexer's `S01` behind a film's number does not make the film the
-/// series', whose alternate title is the rest of the name.
+/// An indexer's `S01` behind a film's name does not make the film the
+/// series', whose alternate title is a part of that name.
 #[test]
-fn a_film_told_by_its_number_is_not_the_series_for_an_added_season() {
+fn a_film_told_by_its_number_or_subtitle_is_not_the_series_for_an_added_season() {
     let film = |id, romaji: &str, english: &str, year| GraphNode {
         title_english: english.to_string(),
         ..node(id, romaji, "MOVIE", 1, year)
@@ -2065,14 +2065,24 @@ fn a_film_told_by_its_number_is_not_the_series_for_an_added_season() {
                 "Evangelion: 2.0 You Can (Not) Advance",
                 2009,
             ),
+            film(
+                32,
+                "Shin Seiki Evangelion Movie: Air / Magokoro wo, Kimi ni",
+                "Neon Genesis Evangelion: The End of Evangelion",
+                1997,
+            ),
         ],
-        edges: [(2759, 30, "ALTERNATIVE"), (3784, 2759, "PREQUEL")]
-            .map(|(from, to, relation)| GraphEdge {
-                from,
-                to,
-                relation: relation.to_string(),
-            })
-            .to_vec(),
+        edges: [
+            (2759, 30, "ALTERNATIVE"),
+            (3784, 2759, "PREQUEL"),
+            (32, 30, "ALTERNATIVE"),
+        ]
+        .map(|(from, to, relation)| GraphEdge {
+            from,
+            to,
+            relation: relation.to_string(),
+        })
+        .to_vec(),
         ..FranchiseGraph::default()
     };
     let taken = |library: &[i64], title: &str| {
@@ -2119,10 +2129,16 @@ fn a_film_told_by_its_number_is_not_the_series_for_an_added_season() {
             assert_eq!(taken(&[30, film], title), Some(film), "{title}");
         }
     }
+    for title in [
+        "[Group] The End of Evangelion [BD 1080p]",
+        "[Group] The End of Evangelion S01 [BD 1080p]",
+    ] {
+        assert_eq!(taken(&[30], title), None, "{title}");
+    }
     // The series' own release keeps it.
     let own = "[Group] Evangelion S01 [BD 1080p]";
     assert_eq!(taken(&[30], own), Some(30));
-    assert_eq!(taken(&[30, 2759, 3784], own), Some(30));
+    assert_eq!(taken(&[30, 2759, 3784, 32], own), Some(30));
 }
 
 /// Bungou Stray Dogs Wan! (120150) and "Bungou Stray Dogs Wan! 2" (201667).

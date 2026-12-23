@@ -305,6 +305,8 @@ pub struct EntryCard {
     /// way: `ONE PIECE` and `ONE PIECE: Episode of Sabo` of `ONE PIECE:
     /// Episode of Sabo - 3-Kyoudai no Kizuna ...`.
     pub(super) short_names: Vec<String>,
+    /// Their last subtitles: `The End of Evangelion`.
+    pub(super) last_subtitles: Vec<String>,
 }
 
 impl EntryCard {
@@ -956,6 +958,12 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         .collect();
     short_names.sort();
     short_names.dedup();
+    let last_subtitles = [&node.title_romaji, &node.title_english]
+        .into_iter()
+        .filter_map(|t| super::names::last_subtitle(t))
+        .map(super::names::clean_title)
+        .filter(|t| !t.is_empty())
+        .collect();
     let counted = |titles: &mut dyn Iterator<Item = &String>| {
         titles
             .filter_map(|title| numbered_show(title))
@@ -989,6 +997,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         marked_names,
         fractions,
         short_names,
+        last_subtitles,
     }
 }
 

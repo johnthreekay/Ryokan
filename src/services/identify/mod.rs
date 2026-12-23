@@ -652,6 +652,18 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
         let reason = format!("the title is {}'s name, shortened", r.entry.title);
         return rival(r.entry, Tier::NamesFully, reason);
     }
+    // Or its last subtitle alone, with more than the target's name in it:
+    // `The End of Evangelion` for the series someone also calls `Evangelion`.
+    if let Some(r) = rivals
+        .iter()
+        .filter(|r| {
+            r.said.is_superset(&t.said) && !later_season && view.is_the_subtitle_of(r.entry, target)
+        })
+        .min_by_key(|r| closeness(r))
+    {
+        let reason = format!("the title is {}'s subtitle", r.entry.title);
+        return rival(r.entry, Tier::NamesMore, reason);
+    }
 
     // A name that says two or more words only another entry's names
     // hold names that entry too, whatever it says of the target's:
@@ -2590,6 +2602,29 @@ impl TitleView {
             entry.short_names.contains(&exact.name)
                 && !other.short_names.contains(&exact.name)
                 && exact.runs_on_from(other)
+        })
+    }
+
+    /// The title's name, its season tag aside, is the last subtitle of
+    /// `entry`'s, no title of `other`'s nor a part of one, and has one of
+    /// `other`'s titles in it.
+    fn is_the_subtitle_of(&self, entry: &EntryCard, other: &EntryCard) -> bool {
+        let parts = [
+            &other.exact_names,
+            &other.short_names,
+            &other.last_subtitles,
+        ];
+        let mut whole = (self.exact.iter().flatten()).filter(|exact| exact.left_out.is_empty());
+        whole.any(|exact| {
+            entry.last_subtitles.contains(&exact.name)
+                && !parts.iter().any(|part| part.contains(&exact.name))
+                && (0..exact.words.len()).any(|from| {
+                    let mut run = String::new();
+                    exact.words[from..].iter().any(|word| {
+                        run.push_str(word);
+                        other.exact_names.contains(&run)
+                    })
+                })
         })
     }
 
