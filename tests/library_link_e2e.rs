@@ -1305,6 +1305,65 @@ async fn a_name_with_its_season_is_searched_without_it() {
     teardown();
 }
 
+/// AniList writes the show as one word and answers the two with its first
+/// season alone, so only the mappings know the second.
+#[tokio::test]
+async fn a_later_season_of_a_name_written_apart_is_added_and_linked() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    anibridge::seed_tvdb_ranges_for_tests(&[
+        (134732, 407840, 1, 1, 24),
+        (191788, 407840, 2, 1, 12),
+    ])
+    .await;
+    mount_show(&mock, "Ao Ashi S2", &[]).await;
+    mount_show(&mock, "Ao Ashi", &[(134732, "Aoashi", 24)]).await;
+    mount_detail(&mock, 191788, "Aoashi 2nd Season", 12).await;
+
+    let mut wrong = Vec::new();
+    for (title, episode) in [
+        ("[SubsPlease] Ao Ashi S2 - 12 (720p) [D3F00677].mkv", 12),
+        ("[ASW] Ao Ashi S2 - 12 [1080p HEVC x265 10Bit][AAC]", 12),
+        ("Ao.Ashi.S02E11.VOSTFR.1080p.WEBRiP.x265-KAF", 11),
+    ] {
+        for held in [
+            None,
+            Some((134732, "Aoashi")),
+            Some((191788, "ZZZZZZZZZZZZZZZZ")),
+        ] {
+            let db = in_memory_pool().await;
+            let state = build_test_app_state(db.clone(), None);
+            if let Some((id, name)) = held {
+                seed_series(&db, id, name).await;
+            }
+            let outcome =
+                resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![]))
+                    .await;
+            let linked = match &outcome {
+                LibraryLinkOutcome::AutoAdded {
+                    series,
+                    episode_numbers,
+                }
+                | LibraryLinkOutcome::LinkedByAnilist {
+                    series,
+                    episode_numbers,
+                }
+                | LibraryLinkOutcome::LinkedExisting {
+                    series,
+                    episode_numbers,
+                } => Some((series.anilist_id, episode_numbers.clone())),
+                _ => None,
+            };
+            if linked != Some((191788, vec![episode])) {
+                wrong.push(format!("{title}, holding {held:?}: {outcome:?}"));
+            }
+        }
+    }
+    teardown();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The `II` is the show's own name and the tag is its season 5. AniList
 /// answers the name with the entry called exactly that, and TVDB's season 5
 /// is another. Searched without the `II` the name is the 2001 series, one

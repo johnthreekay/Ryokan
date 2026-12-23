@@ -649,6 +649,25 @@ pub fn is_called<'a>(title: &str, names: impl IntoIterator<Item = &'a str>) -> b
     names.into_iter().any(|name| name_words(name) == said)
 }
 
+/// True when `title` is one of `names` to the letter, wherever the words
+/// part: `Ao Ashi` is `Aoashi`. Two numbers stay apart, so `Ranma12` is not
+/// `Ranma 1/2`.
+pub fn is_called_spaces_aside<'a>(title: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
+    let run_together = |title: &str| {
+        let digit = |c: char| c.is_ascii_digit();
+        let mut joined = String::new();
+        for word in normalize_title(title).split(' ') {
+            if joined.ends_with(digit) && word.starts_with(digit) {
+                joined.push(' ');
+            }
+            joined.push_str(word);
+        }
+        joined
+    };
+    let said = run_together(title);
+    !said.is_empty() && names.into_iter().any(|name| run_together(name) == said)
+}
+
 /// How far `said` is from the nearest of `names`: the fewest words of it
 /// that a name lacks, and the fewest words the two do not share.
 fn name_gap<'a>(
@@ -1729,6 +1748,24 @@ mod tests {
             ("Overlord", "Overlord IV"),
         ] {
             assert!(!is_called(title, [name]), "{title} / {name}");
+        }
+    }
+
+    #[test]
+    fn a_name_can_part_its_words_elsewhere() {
+        for (title, name, want) in [
+            ("Ao Ashi", "Aoashi", true),
+            ("Sentai Dai Shikkaku", "Sentai Daishikkaku", true),
+            ("Eyeshield21", "Eyeshield 21", true),
+            ("Ranma12", "Ranma 1/2", false),
+            ("Ao Ashi", "Aoashi 2nd Season", false),
+            ("!!", "??", false),
+        ] {
+            assert_eq!(
+                is_called_spaces_aside(title, ["x", name]),
+                want,
+                "{title} / {name}"
+            );
         }
     }
 

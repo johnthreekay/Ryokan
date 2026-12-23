@@ -13,7 +13,8 @@
 //! 4. Auto-add: the full detail fetched and upserted, when
 //!    `config.manual_search_auto_add` is on and the parsed title shares a
 //!    substantive token with the hit (guards against an unrelated top hit
-//!    for a short or mangled query).
+//!    for a short or mangled query), or [`season`] found it by the show's
+//!    whole name.
 //!
 //! A single release numbered past the end of the entry steps 1 and 2 find
 //! is a later part's, which [`cour`] works out, or nobody's for sure.
@@ -901,6 +902,7 @@ pub async fn resolve_or_add_series_for_grab(
     let Some(season::Found {
         entry: mut top,
         last,
+        by_name,
     }) = found
     else {
         return match closest {
@@ -974,8 +976,9 @@ pub async fn resolve_or_add_series_for_grab(
         };
     }
 
-    // 5. Refuse an auto-add when the hit shares no substantive token.
-    if !al_entry_shares_token(&parsed_title, &top) {
+    // 5. Refuse an auto-add when the hit shares no substantive token. The
+    //    show's whole name will do: `Ao Ashi` has none of `Aoashi`'s.
+    if !by_name && !al_entry_shares_token(&parsed_title, &top) {
         return ambiguous(&top);
     }
 

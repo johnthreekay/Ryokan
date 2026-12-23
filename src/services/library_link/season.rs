@@ -20,7 +20,9 @@ use crate::services::anilist::{self, AnimeEntry};
 use crate::services::anime_relations;
 use crate::services::cour_tags::last_in_season;
 use crate::services::manual_import::mapping::entry_from_detail;
-use crate::services::manual_import::matching::{build_query, is_called, title_slots};
+use crate::services::manual_import::matching::{
+    build_query, is_called, is_called_spaces_aside, title_slots,
+};
 use crate::services::manual_import::parse::split_season_marker;
 use crate::services::numbering;
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
@@ -30,6 +32,8 @@ pub(super) struct Found {
     pub(super) entry: AnimeEntry,
     /// The last of its episodes the release can hold.
     pub(super) last: i32,
+    /// The release has the show's whole name, not only words of it.
+    pub(super) by_name: bool,
 }
 
 impl Found {
@@ -38,6 +42,14 @@ impl Found {
         Self {
             entry: entry.clone(),
             last: i32::MAX,
+            by_name: false,
+        }
+    }
+
+    fn by_name(entry: &AnimeEntry) -> Self {
+        Self {
+            by_name: true,
+            ..Self::whole(entry)
         }
     }
 }
@@ -99,7 +111,6 @@ impl LaterSeason {
         // The show's name in another language: `Enen no Shouboutai S2` is
         // `Fire Force Season 2` to AniList.
         let translated = show
-            .filter(|show| is_called(&self.bare_name, title_slots(show)))
             .into_iter()
             .flat_map(title_slots)
             .map(|title| build_query(title, Some(self.number)));
@@ -118,22 +129,32 @@ impl LaterSeason {
         }
     }
 
+    /// The hit called what the release calls the show, else the only one
+    /// called so spaces aside: `Ao Ashi` is AniList's `Aoashi`.
+    fn show_among<'a>(&self, hits: &'a [AnimeEntry]) -> Option<&'a AnimeEntry> {
+        let mut respaced = hits
+            .iter()
+            .filter(|hit| is_called_spaces_aside(&self.bare_name, title_slots(hit)));
+        hits.iter()
+            .find(|hit| is_called(&self.bare_name, title_slots(hit)))
+            .or_else(|| respaced.next().filter(|_| respaced.next().is_none()))
+    }
+
     /// The entry the release is, out of `hits`, what AniList answered for
     /// the show's name, or one the mappings add. `Err` names an entry that
     /// could not be looked up.
     pub(super) async fn entry(&self, hits: &[AnimeEntry]) -> Result<Option<Found>, (i64, String)> {
-        let show = hits
-            .iter()
-            .find(|hit| is_called(&self.bare_name, title_slots(hit)));
+        let show = self.show_among(hits);
         let mut named = hits.iter().filter(|hit| self.is_the_name_of(hit, show));
         // Two entries of one name: neither is the answer.
         let named = named.next().filter(|_| named.next().is_none());
         if !self.tagged && named.is_some() {
-            return Ok(named.map(Found::whole));
+            return Ok(named.map(Found::by_name));
         }
 
         for base in hits.first().into_iter().chain(show) {
-            let (id, start) = match self.place_from(base).await {
+            let by_name = show.is_some_and(|show| show.id == base.id);
+            let (id, start) = match self.place_from(base, by_name).await {
                 Place::At { id, start } => (id, start),
                 Place::Nowhere => return Ok(None),
                 Place::Unknown => continue,
@@ -158,7 +179,11 @@ impl LaterSeason {
                 .filter_map(release_title::named_season)
                 .any(|season| season > self.number);
             let taken = !named_later && self.is_read_from(start, &entry);
-            return Ok(taken.then_some(Found { entry, last }));
+            return Ok(taken.then_some(Found {
+                entry,
+                last,
+                by_name,
+            }));
         }
 
         // Nothing places the show, so the names decide. The `II` of
@@ -171,9 +196,8 @@ impl LaterSeason {
                     .any(|season| season == self.number)
                 && (self.names_a_part || self.fits_the_count_of(hit))
         };
-        Ok(named
-            .or_else(|| hits.first().filter(says_the_season))
-            .map(Found::whole))
+        let first = || hits.first().filter(says_the_season).map(Found::whole);
+        Ok(named.map(Found::by_name).or_else(first))
     }
 
     /// The last episode of `entry` the release can hold
@@ -198,13 +222,15 @@ impl LaterSeason {
             && entry.episodes.is_some_and(|count| first > count)
     }
 
-    /// Where the mappings put the release, `base` being the show it names.
-    async fn place_from(&self, base: &AnimeEntry) -> Place {
+    /// Where the mappings put the release, `base` being the show it names:
+    /// `by_name` when it has the whole name.
+    async fn place_from(&self, base: &AnimeEntry, by_name: bool) -> Place {
         // An entry whose names lack a word of the release's is another show,
         // or an earlier part of this one: `Ace of Diamond Act II S2` is not
         // the second season of Ace of Diamond.
         let names: Vec<&str> = title_slots(base).collect();
-        if base.id <= 0 || !SeriesAnchors::new(&names).knows_every_word_of(&self.bare_name) {
+        let is_named = by_name || SeriesAnchors::new(&names).knows_every_word_of(&self.bare_name);
+        if base.id <= 0 || !is_named {
             return Place::Unknown;
         }
         let placed = anibridge::tvdb_placements(base.id).await;
@@ -473,9 +499,14 @@ mod tests {
                 "Ace of the Diamond act II",
                 52,
             ),
+            hit(134732, "Aoashi", "Aoashi", 24),
+            hit(191788, "Aoashi 2nd Season", "Aoashi Season 2", 12),
             hit(900001, "Neutral Show", "", 12),
             hit(900002, "Neutral Show: Return", "", 4),
             hit(900003, "Neutral Show: Farther", "", 12),
+            hit(900004, "Neutralshow", "", 12),
+            hit(900005, "Neutralshow 2nd Season", "", 12),
+            hit(900006, "Neu Tralshow", "", 12),
             hit(21, "ONE PIECE", "ONE PIECE", 0),
         ]
     }
@@ -511,9 +542,13 @@ mod tests {
             (18689, 273005, 1, 1, 75),
             (21085, 273005, 2, 1, 51),
             (105749, 273005, 3, 1, 52),
+            (134732, 407840, 1, 1, 24),
+            (191788, 407840, 2, 1, 12),
             (900001, 990001, 1, 1, 12),
             (900002, 990001, 2, 1, 4),
             (900003, 990001, 2, 5, 16),
+            (900004, 990004, 1, 1, 12),
+            (900005, 990004, 2, 1, 12),
             (21, 81797, 1, 1, 8),
             (21, 81797, 21, 1, 194),
         ])
@@ -534,7 +569,10 @@ mod tests {
             &[21311, 21679, 103223],
             &[18689, 21085],
             &[105749, 18689, 21085],
+            &[134732, 191788],
             &[900001, 900002, 900003],
+            &[900004, 900005, 900001, 900002, 900003],
+            &[900006, 900004, 900005],
             &[21],
         ];
         let show = shows.iter().find(|ids| ids[0] == first).unwrap();
@@ -611,6 +649,16 @@ mod tests {
         21311,
         Some(21679)
     )]
+    #[case::a_name_written_apart(
+        "[ASW] Ao Ashi S2 - 12 [1080p HEVC x265 10Bit][AAC]",
+        134732,
+        Some(191788)
+    )]
+    #[case::and_tagged("Ao.Ashi.S02E11.VOSTFR.1080p.WEBRiP.x265-KAF", 134732, Some(191788))]
+    #[case::more_than_the_name("[Group] Ao Ashi Gaiden S02E05", 134732, None)]
+    // `Neutralshow` comes first, and another entry has the name to the letter.
+    #[case::the_show_written_so_before_it("[Group] Neutral Show S02E06", 900004, Some(900003))]
+    #[case::two_shows_run_together("[Group] Neut Ral Show S02E05", 900006, None)]
     #[case::the_second_of_a_sequel("[Group] Ace of the Diamond act II S2 - 05", 18689, None)]
     #[case::the_second_of_a_sequel_first("[Group] Ace of the Diamond act II S2 - 05", 105749, None)]
     #[tokio::test]
@@ -716,6 +764,11 @@ mod tests {
     #[rstest]
     #[case("[ToonsHub] SPY x FAMILY S03E13", 140960, Some(177937))]
     #[case("[SubsPlease] Oshi no Ko S3 - 11 (1080p)", 150672, Some(182587))]
+    #[case(
+        "[ASW] Ao Ashi S2 - 12 [1080p HEVC x265 10Bit][AAC]",
+        134732,
+        Some(191788)
+    )]
     // No entry is called Season 4, and the first is not it.
     #[case("[ToonsHub] Dr Stone S04E37", 105333, None)]
     #[case("[Half-Baked] The Apothecary Diaries - S03E13", 161645, None)]
