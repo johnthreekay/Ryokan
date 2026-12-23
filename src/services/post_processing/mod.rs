@@ -29,6 +29,7 @@ mod hashless;
 mod import;
 pub mod library_refuses;
 mod library_use;
+pub(crate) mod listings;
 mod lost_pick;
 pub(crate) mod other_files;
 mod playable;
@@ -47,11 +48,13 @@ pub use client_cleanup::{
 };
 pub(crate) use hashless::download_of as hashless_download;
 use import::{ImportError, ImportOutcome, import_torrent};
+use listings::{Download, Found, Listings};
+use state::grab_is_stale;
 pub(crate) use state::{
     ReleaseNames, claimed_ep_offset, fallback_ep_offset, folder_is_known, folder_read_whole,
     release_of_library_file,
 };
-pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_unclassified};
+pub use state::{scan_library_for_unclassified, scan_series_for_unclassified};
 
 /// `grabbed_torrents.failure_reason` written by the stall timer: the grab
 /// never became importable.
@@ -2773,22 +2776,22 @@ pub(crate) async fn run_once_until(state: &AppState, stop: &crate::services::shu
     // imports only the series' files.
     grab_narrowing::settle_owed(state).await;
 
-    // Post-processing off (or no media root): still mark finished
-    // downloads complete, moving no files.
-    if !cfg.post_processing_enabled || cfg.media_root.is_empty() {
-        let _ = advance_state_without_import(state, &cfg, stop).await;
-    } else {
-        import_pending(state, cfg, stop).await;
-    }
+    follow_grabs(state, &cfg, stop).await;
     // Last, so a grab whose download was just found gets its rules, and
     // before the finished-seed sweep that follows this pass.
     seed_rules::deliver_owed(state).await;
 }
 
-/// Import every pending grab its client has finished.
-async fn import_pending(
+/// Follow every pending grab one step: import what its client has finished,
+/// end what failed or is gone, and leave the rest for the next pass.
+///
+/// With post-processing off (or no media root) a finished download is only
+/// marked so ([`complete_without_import`]). The rest is the same: a grab
+/// nobody ends reads as downloading for good, and no search takes its
+/// episode.
+async fn follow_grabs(
     state: &AppState,
-    cfg: config::Config,
+    cfg: &config::Config,
     stop: &crate::services::shutdown::Shutdown,
 ) {
     let pending = match grabbed_torrents::get_all_pending(&state.db).await {
@@ -2804,136 +2807,22 @@ async fn import_pending(
             return;
         }
     };
-
     if pending.is_empty() {
         return;
     }
+    let imports = cfg.post_processing_enabled && !cfg.media_root.is_empty();
 
-    // Each grab is matched against the list of its own client
-    // (`download_client_id`), each client listed once. A client that
-    // fails to list leaves only its own grabs pending.
-    use std::collections::HashSet;
-
-    // Clear the client stamp of a pending grab whose client row is gone,
-    // so it is looked for in the others. Before the fan-out, so it runs
-    // even when every grab names a gone client. A disabled client keeps its
-    // grabs' stamps: the download is still in it, and another client would
-    // say "not here" and mark the grab removed. Such a grab waits until
-    // its client is back in the pool.
+    let listings = Listings::take(state, pending.iter(), None).await;
+    for (id, error) in &listings.failed {
+        report_unlisted_client(state, *id, error).await;
+    }
+    // The id of a client that was deleted can be given to the next one.
     for grab in &pending {
-        if let Some(id) = grab.download_client_id
-            && state.client_by_id(id).await.is_none()
-            && matches!(
-                crate::models::download_clients::get_by_id(&state.db, id).await,
-                Ok(None)
-            )
-        {
+        if listings.sent_to_a_deleted_client(grab) {
             let _ = grabbed_torrents::set_download_client(&state.db, grab.id, None).await;
         }
     }
-
-    let mut needed_ids: HashSet<i64> = HashSet::new();
-    // Re-read for the cleared stamps.
-    let pending = match grabbed_torrents::get_all_pending(&state.db).await {
-        Ok(p) => p,
-        Err(e) => {
-            logger::error(
-                &state.db,
-                LogCategory::PostProcess,
-                "Failed to re-query pending grabs after orphan cleanup",
-                &e.to_string(),
-            )
-            .await;
-            return;
-        }
-    };
-    // An unstamped grab is looked for in every client that could hold it
-    // (`DownloadClientPool::could_hold`), not only the default: a client
-    // that was deleted and added again still has its downloads.
-    let pool = state.download_clients.read().await.clone();
-    let candidates_of = |grab: &grabbed_torrents::GrabbedTorrent| match grab.download_client_id {
-        Some(id) => vec![id],
-        None => pool.could_hold(&grab.hash),
-    };
-    for grab in &pending {
-        needed_ids.extend(candidates_of(grab));
-    }
-    if needed_ids.is_empty() {
-        // No client in the pool for any grab.
-        return;
-    }
-
-    // Per-client lists by hash. A client gone from the pool drops out and
-    // its grabs wait for the next pass.
-    let mut clients: HashMap<i64, std::sync::Arc<dyn DownloadClient>> = HashMap::new();
-    let mut by_hash_per_client: HashMap<
-        i64,
-        HashMap<String, crate::services::download_client::DownloadItem>,
-    > = HashMap::new();
-    // Each client row's Download path; empty means no mapping.
-    let mut download_path_per_client: HashMap<i64, String> = HashMap::new();
-    // When each client's list was taken. The pass can run for minutes
-    // after it (a pack copied across filesystems, ffprobe timeouts),
-    // and "not in the list" is only as true as the list is recent.
-    let mut listed_at: HashMap<i64, std::time::Instant> = HashMap::new();
-    for id in needed_ids {
-        let Some(client) = state.client_by_id(id).await else {
-            tracing::debug!("post_processing: skipping client id {id} — no longer in pool");
-            continue;
-        };
-        let path = crate::models::download_clients::get_by_id(&state.db, id)
-            .await
-            .ok()
-            .flatten()
-            .map(|r| r.download_path)
-            .unwrap_or_default();
-        download_path_per_client.insert(id, path);
-        match client.list_scoped().await {
-            Ok(torrents) => {
-                let by_hash: HashMap<String, _> = torrents
-                    .iter()
-                    .map(|t| (t.hash.to_lowercase(), t.clone()))
-                    .collect();
-                by_hash_per_client.insert(id, by_hash);
-                clients.insert(id, client);
-                listed_at.insert(id, std::time::Instant::now());
-            }
-            Err(e) if crate::services::download_client::still_starting(&e) => {
-                logger::info(
-                    &state.db,
-                    LogCategory::PostProcess,
-                    &format!("Waiting for download client id={id} to finish starting"),
-                    &e,
-                )
-                .await;
-            }
-            Err(e) => {
-                logger::error(
-                    &state.db,
-                    LogCategory::PostProcess,
-                    &format!("Failed to query download client id={id}"),
-                    &e.to_string(),
-                )
-                .await;
-                // Report a client that stopped answering (rate limited in
-                // the emitter), or it goes unnoticed with nobody on the
-                // Settings page.
-                if let Ok(Some(row)) =
-                    crate::models::download_clients::get_by_id(&state.db, id).await
-                {
-                    crate::services::notifications::emit_download_client_unreachable(
-                        state,
-                        id,
-                        &row.kind,
-                        &e.to_string(),
-                    )
-                    .await;
-                }
-            }
-        }
-    }
-
-    if clients.is_empty() {
+    if listings.is_empty() {
         return;
     }
 
@@ -2976,107 +2865,43 @@ async fn import_pending(
             }
             _ => continue,
         };
-        // An unstamped grab takes the first client that has its hash;
-        // Ryokan never adds one download to two clients.
-        let candidate_ids = candidates_of(&grab);
-        // "Not there" is only known once every client it could be in has
-        // answered. One that is down, or not set up again yet, may hold it.
-        let all_listed =
-            !candidate_ids.is_empty() && candidate_ids.iter().all(|cid| clients.contains_key(cid));
         // A grab recorded with no hash is found first (`hashless`); one
         // that cannot be told apart from the listed downloads waits.
         if grab.hash.is_empty() {
-            if !all_listed {
+            let Some((listed, torrents_only)) = listings.candidates(&grab) else {
                 continue;
-            }
-            let listed: Vec<&crate::services::download_client::DownloadItem> = candidate_ids
-                .iter()
-                .filter_map(|cid| by_hash_per_client.get(cid))
-                .flat_map(|items| items.values())
-                .collect();
-            let from_torrent_client = candidate_ids
-                .iter()
-                .filter_map(|cid| clients.get(cid))
-                .all(|client| client.protocol() == "torrent");
-            match hashless::look_for(state, &grab, &listed, from_torrent_client).await {
+            };
+            match hashless::look_for(state, &grab, &listed, torrents_only).await {
                 hashless::Hashless::Is(hash) => grab.hash = hash,
                 hashless::Hashless::MayBeThere => {
-                    give_up_if_never_told_apart(state, &cfg, &grab).await;
+                    give_up_if_never_told_apart(state, cfg, &grab).await;
                     continue;
                 }
                 hashless::Hashless::NotThere => {}
             }
         }
-        let mut hit: Option<(
-            i64,
-            std::sync::Arc<dyn DownloadClient>,
-            crate::services::download_client::DownloadItem,
-        )> = None;
-        for cid in &candidate_ids {
-            let Some(client) = clients.get(cid).cloned() else {
-                continue;
-            };
-            let Some(by_hash) = by_hash_per_client.get(cid) else {
-                continue;
-            };
-            if !grab.hash.is_empty()
-                && let Some(t) = by_hash.get(&grab.hash.to_lowercase())
-            {
-                hit = Some((*cid, client, t.clone()));
-                break;
-            }
-        }
-        // Found, so the row can name its client again: from here on only
-        // that one's list and its Settings count for the grab.
-        if let Some((id, _, _)) = &hit
-            && grab.download_client_id.is_none()
-        {
-            let _ = grabbed_torrents::set_download_client(&state.db, grab.id, Some(*id)).await;
-            grab.download_client_id = Some(*id);
-        }
-        // In the client but not among Ryokan's (`unlabeled`): imported, and
-        // left alone otherwise.
-        let elsewhere = hit.is_none();
-        if elsewhere {
-            if !all_listed {
+        let found = match listings.find(&state.db, &grab).await {
+            Found::Here(download) => download,
+            Found::Unknown => continue,
+            Found::Gone(asked_at) => {
+                end_removed_in_client(state, &grab, asked_at).await;
                 continue;
             }
-            // Under a new id, the next pass finds it by that.
-            let listed = candidate_ids
-                .iter()
-                .filter_map(|cid| by_hash_per_client.get(cid))
-                .flat_map(|items| items.values());
-            if retried::follow(&state.db, &grab, listed).await {
-                continue;
-            }
-            let listed_at = candidate_ids
-                .iter()
-                .filter_map(|cid| listed_at.get(cid))
-                .min()
-                .copied();
-            let could_have_it = candidate_ids
-                .iter()
-                .filter_map(|cid| Some((*cid, clients.get(cid)?.clone())))
-                .collect::<Vec<_>>();
-            let Some((id, item)) =
-                find_or_end_missing(state, &grab, &could_have_it, listed_at).await
-            else {
-                continue;
-            };
-            // In this copy only. The row is not stamped for a client that
-            // has the download as somebody else's.
-            grab.download_client_id = Some(id);
-            hit = clients.get(&id).map(|client| (id, client.clone(), item));
-        } else if let Some((id, _, _)) = &hit
-            && let Some(taken_at) = listed_at.get(id)
-        {
-            unlabeled::listed(&state.db, &grab, *taken_at).await;
-        }
-        let grab = &grab;
-        let Some((grab_client_id, client, torrent)) = hit else {
-            continue;
         };
-
+        let Download {
+            client_id,
+            client,
+            item: torrent,
+            elsewhere,
+        } = found;
+        // The row can name its client again. Not one that has the download
+        // as somebody else's.
+        if !elsewhere && grab.download_client_id != Some(client_id) {
+            let _ =
+                grabbed_torrents::set_download_client(&state.db, grab.id, Some(client_id)).await;
+        }
+        grab.download_client_id = Some(client_id);
+        let grab = &grab;
         let torrent = &torrent;
 
         retried::remember(&state.db, grab, torrent).await;
@@ -3118,14 +2943,12 @@ async fn import_pending(
         // Stamp where the client left the download, before the import, so
         // it is recorded even if the import fails. Paths go through this
         // grab's own client row's Download path (`client_paths`).
+        let usenet = client.protocol() == "usenet";
         let path_map = client_paths::resolve(
             &torrent.save_path,
             &torrent.content_path,
-            download_path_per_client
-                .get(&grab_client_id)
-                .map(|s| s.as_str())
-                .unwrap_or(""),
-            client.protocol() == "usenet",
+            &download_path_of(state, client_id).await,
+            usenet,
         )
         .await;
         let client_path = path_map.apply(if !torrent.content_path.is_empty() {
@@ -3135,6 +2958,11 @@ async fn import_pending(
         });
         let local_save_path = path_map.apply(&torrent.save_path);
         let _ = grabbed_torrents::stamp_client_content_path(&state.db, grab.id, &client_path).await;
+
+        if !imports {
+            complete_without_import(state, grab, usenet.then(|| Path::new(&client_path))).await;
+            continue;
+        }
 
         // The series is being removed with its files, and the row goes with
         // it, or Library Import is placing files there: next pass.
@@ -3151,7 +2979,7 @@ async fn import_pending(
             };
             &not_moved
         } else {
-            &cfg
+            cfg
         };
         // Held from when the import begins placing files until the outcome
         // is on the row, so a cancel cannot fall between
@@ -3165,7 +2993,7 @@ async fn import_pending(
         } else if grabbed_torrents::is_narrowing_owed(&state.db, grab.id).await {
             // Which of the pack's files are the series' is not settled.
             Ok(ImportOutcome::NotReady)
-        } else if let Some(refusal) = library_refuses::still_refuses(&state.db, &cfg, grab.id).await
+        } else if let Some(refusal) = library_refuses::still_refuses(&state.db, cfg, grab.id).await
         {
             Ok(ImportOutcome::LibraryRefuses {
                 refusal,
@@ -3190,7 +3018,7 @@ async fn import_pending(
         // The library going away before anything landed is a wait too.
         let outcome = match outcome {
             Ok(ImportOutcome::AllFailed { .. } | ImportOutcome::LibraryRefuses { .. }) | Err(_)
-                if !media_root_is_there(&state.db, &cfg).await =>
+                if !media_root_is_there(&state.db, cfg).await =>
             {
                 Ok(ImportOutcome::NotReady)
             }
@@ -3220,12 +3048,11 @@ async fn import_pending(
                 )
                 .await;
                 if !elsewhere {
-                    client_cleanup::remove_after_import(state, &cfg, grab, grab_client_id, &client)
-                        .await;
+                    client_cleanup::remove_after_import(state, cfg, grab, client_id, &client).await;
                 }
                 // Tags completed in `import_torrent`, per routed series;
                 // what the grab claimed and no file holds fails here.
-                fail_grab_tags_not_on_disk(state, &cfg, grab).await;
+                fail_grab_tags_not_on_disk(state, cfg, grab).await;
             }
             Ok(ImportOutcome::PartiallyImported {
                 failed_episodes,
@@ -3498,7 +3325,7 @@ async fn import_pending(
             }
             Ok(ImportOutcome::NotReady) => {
                 // Stays pending; only the stall timer ends the wait.
-                escalate_if_stalled(state, &cfg, grab).await;
+                escalate_if_stalled(state, cfg, grab).await;
             }
             Err(ImportError::Release(e)) => {
                 logger::error(
@@ -3540,7 +3367,7 @@ async fn import_pending(
                     )
                     .await;
                 }
-                escalate_if_stalled(state, &cfg, grab).await;
+                escalate_if_stalled(state, cfg, grab).await;
             }
         }
     }
@@ -3857,43 +3684,23 @@ pub(crate) async fn why_gone(
     client.settings_warning().await
 }
 
-/// A grab that no list has: found under another category or label in one
-/// of `clients`, all it could be in, which is the answer with that client's
-/// id, or ended. One over a minute old that they say they don't have was
-/// removed there, or never arrived. Not one whose client's entry was just
-/// deleted (`may_get_its_client_back`).
-///
-/// The minute counts up to `listed_at`, when the list was taken, not to
-/// now: a slow pass would otherwise mark a fresh grab removed while it
-/// downloaded (its row is written before the client is asked). A grab whose
-/// client has yet to answer is left alone (`grabbed_torrents::end_if_gone`).
-/// Tags are cleared only when the write landed.
-async fn find_or_end_missing(
+/// End a grab whose download its client says it does not have
+/// ([`Found::Gone`], asked at `asked_at`): removed there, or never arrived.
+pub(crate) async fn end_removed_in_client(
     state: &AppState,
     grab: &grabbed_torrents::GrabbedTorrent,
-    clients: &[(i64, std::sync::Arc<dyn DownloadClient>)],
-    listed_at: Option<std::time::Instant>,
-) -> Option<(i64, crate::services::download_client::DownloadItem)> {
-    let listing_age_secs = listed_at.map_or(0, |taken| taken.elapsed().as_secs() as i64);
-    let listed_at_unix = crate::services::datetime::now_unix() - listing_age_secs;
-    let stale_when_listed =
-        state::sqlite_age_secs(&grab.grabbed_at).is_some_and(|age| age - listing_age_secs > 60);
-    if !stale_when_listed {
-        return None;
-    }
-    match unlabeled::ask(&state.db, clients, grab).await {
-        unlabeled::Missing::Elsewhere(id, item) => return Some((id, *item)),
-        unlabeled::Missing::Wait => return None,
-        unlabeled::Missing::Gone => {}
-    }
+    asked_at: std::time::Instant,
+) {
     if !grab_end::end_if_gone(&state.db, grab).await {
-        return None;
+        return;
     }
-    // Last: the client may be slow to answer.
+    // Last: the client may be slow to answer, and a request that asked for
+    // this (the series page) can be gone by then.
+    let listed_at = crate::services::datetime::now_unix() - asked_at.elapsed().as_secs() as i64;
     let mut detail = "Marking as removed (not found in client)".to_string();
     if let Some(id) = grab.download_client_id
         && let Some(client) = state.client_by_id(id).await
-        && let Some(warning) = why_gone(&state.db, &*client, grab.id, listed_at_unix).await
+        && let Some(warning) = why_gone(&state.db, &*client, grab.id, listed_at).await
     {
         detail = format!("{detail}. {warning}");
     }
@@ -3904,7 +3711,45 @@ async fn find_or_end_missing(
         &detail,
     )
     .await;
-    None
+}
+
+/// Say that a client gave no list, so its grabs wait. One that stopped
+/// answering is also told outside (rate limited in the emitter), or it goes
+/// unnoticed with nobody on the Settings page.
+async fn report_unlisted_client(state: &AppState, id: i64, error: &str) {
+    if crate::services::download_client::still_starting(error) {
+        logger::info(
+            &state.db,
+            LogCategory::PostProcess,
+            &format!("Waiting for download client id={id} to finish starting"),
+            error,
+        )
+        .await;
+        return;
+    }
+    logger::error(
+        &state.db,
+        LogCategory::PostProcess,
+        &format!("Failed to query download client id={id}"),
+        error,
+    )
+    .await;
+    if let Ok(Some(row)) = crate::models::download_clients::get_by_id(&state.db, id).await {
+        crate::services::notifications::emit_download_client_unreachable(
+            state, id, &row.kind, error,
+        )
+        .await;
+    }
+}
+
+/// The client row's Download path; empty means no mapping.
+async fn download_path_of(state: &AppState, client_id: i64) -> String {
+    crate::models::download_clients::get_by_id(&state.db, client_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.download_path)
+        .unwrap_or_default()
 }
 
 /// Whether the client reports the download as failed, or as never got from
@@ -3985,272 +3830,63 @@ async fn end_failed_download(
         &reason,
     )
     .await;
-    crate::services::redownload::remove_failed_from_client(state, grab).await;
+    // By the client's own spelling, not the row's: SABnzbd takes an id only
+    // as it wrote it, and says yes to one it doesn't know.
+    let in_client = grabbed_torrents::GrabbedTorrent {
+        hash: torrent.hash.clone(),
+        ..grab.clone()
+    };
+    crate::services::redownload::remove_failed_from_client(state, &in_client).await;
     crate::services::redownload::may_search_again(state, grab, FAILED_DOWNLOAD).await
 }
 
-/// `run_once` with post-processing off (or no media root): mark a pending
-/// grab its client reports complete as completed, moving no files, so the
-/// series page does not show "Importing" forever. One whose download
-/// failed or is not there ends as in the import pass, or its episode reads
-/// as downloading for good and nothing searches for it.
-async fn advance_state_without_import(
+/// Mark a grab done whose files stay where the client put them, so that the
+/// series page does not show "Importing" for good.
+///
+/// `job_folder` is a usenet job's folder. Its videos are stamped as the
+/// grab's source paths, so a later delete can clean SAB's complete folder.
+/// Never a torrent's: its client removes its own files, and its save path
+/// can be the folder every download shares.
+async fn complete_without_import(
     state: &AppState,
-    cfg: &config::Config,
-    stop: &crate::services::shutdown::Shutdown,
-) -> Result<(), ()> {
-    let pending = grabbed_torrents::get_all_pending(&state.db)
-        .await
-        .map_err(|_| ())?;
-    if pending.is_empty() {
-        return Ok(());
-    }
-
-    let pool = state.download_clients.read().await.clone();
-    if pool.clients.is_empty() {
-        return Ok(());
-    }
-    // Each item with its client: usenet or not (only a usenet job's
-    // folder is walked below), and its Download path.
-    struct Listed {
-        client_id: i64,
-        item: crate::services::download_client::DownloadItem,
-        from_usenet: bool,
-        download_path: String,
-    }
-    let mut all_torrents: Vec<Listed> = Vec::new();
-    // When each client's list was taken, `None` for one that gave none.
-    let mut listed_at: HashMap<i64, Option<std::time::Instant>> = HashMap::new();
-    for (id, c) in &pool.clients {
-        let items = c.list_scoped().await;
-        listed_at.insert(*id, items.is_ok().then(std::time::Instant::now));
-        if let Ok(items) = items {
-            let from_usenet = c.protocol() == "usenet";
-            let download_path = crate::models::download_clients::get_by_id(&state.db, *id)
-                .await
-                .ok()
-                .flatten()
-                .map(|row| row.download_path)
-                .unwrap_or_default();
-            all_torrents.extend(items.into_iter().map(|item| Listed {
-                client_id: *id,
-                item,
-                from_usenet,
-                download_path: download_path.clone(),
-            }));
-        }
-    }
-    let by_hash: HashMap<String, &Listed> = all_torrents
-        .iter()
-        .map(|t| (t.item.hash.to_lowercase(), t))
-        .collect();
-    let mut to_replace: std::collections::BTreeMap<i64, Vec<grabbed_torrents::GrabbedTorrent>> =
-        std::collections::BTreeMap::new();
-    let pass = crate::services::datetime::rfc3339(crate::services::datetime::now());
-
-    for grab in &pending {
-        let mut grab = grab.clone();
-        // A grab whose client's row is gone can be in any client of its
-        // kind, as one that never had a client can (`could_hold`). A client
-        // that is only switched off keeps its grabs.
-        let its_client = match grab.download_client_id {
-            Some(id)
-                if !listed_at.contains_key(&id)
-                    && matches!(
-                        crate::models::download_clients::get_by_id(&state.db, id).await,
-                        Ok(None)
-                    ) =>
-            {
-                None
-            }
-            id => id,
-        };
-        // When the lists it should be in were taken (the oldest). `None`
-        // when one of them did not come, which sorts first, or no client
-        // could hold it: then a download that is not listed may still be
-        // there.
-        let could_have_it: Vec<(i64, std::sync::Arc<dyn DownloadClient>)> = match its_client {
-            Some(id) => vec![id],
-            None => pool.could_hold(&grab.hash),
-        }
-        .into_iter()
-        .filter_map(|id| Some((id, pool.clients.get(&id)?.clone())))
-        .collect();
-        let its_lists = could_have_it
-            .iter()
-            .map(|(id, _)| listed_at.get(id).copied().flatten())
-            .min()
-            .flatten();
-        if grab.hash.is_empty() {
-            // As in the import pass (`hashless`).
-            let in_its_client =
-                |listed: &&Listed| its_client.is_none_or(|id| id == listed.client_id);
-            let listed: Vec<&crate::services::download_client::DownloadItem> = all_torrents
-                .iter()
-                .filter(in_its_client)
-                .map(|listed| &listed.item)
-                .collect();
-            let from_torrent_client = all_torrents
-                .iter()
-                .filter(in_its_client)
-                .all(|listed| !listed.from_usenet);
-            match hashless::look_for(state, &grab, &listed, from_torrent_client).await {
-                hashless::Hashless::Is(hash) => grab.hash = hash,
-                hashless::Hashless::NotThere => {
-                    if its_lists.is_some() {
-                        find_or_end_missing(state, &grab, &could_have_it, its_lists).await;
-                    }
-                    continue;
-                }
-                hashless::Hashless::MayBeThere => {
-                    if its_lists.is_some() {
-                        give_up_if_never_told_apart(state, cfg, &grab).await;
-                    }
-                    continue;
-                }
-            }
-        }
-        let filed_elsewhere;
-        let listed_as_ours = by_hash.get(&grab.hash.to_lowercase()).copied();
-        let elsewhere = listed_as_ours.is_none();
-        let listed = match listed_as_ours {
-            Some(listed) => {
-                if let Some(taken_at) = listed_at.get(&listed.client_id).copied().flatten() {
-                    unlabeled::listed(&state.db, &grab, taken_at).await;
-                }
-                listed
-            }
-            None => {
-                if its_lists.is_none()
-                    || retried::follow(&state.db, &grab, all_torrents.iter().map(|l| &l.item)).await
-                {
-                    continue;
-                }
-                let Some((client_id, item)) =
-                    find_or_end_missing(state, &grab, &could_have_it, its_lists).await
-                else {
-                    continue;
-                };
-                let row = crate::models::download_clients::get_by_id(&state.db, client_id).await;
-                filed_elsewhere = Listed {
-                    client_id,
-                    item,
-                    from_usenet: pool
-                        .clients
-                        .get(&client_id)
-                        .is_some_and(|client| client.protocol() == "usenet"),
-                    download_path: row
-                        .ok()
-                        .flatten()
-                        .map(|r| r.download_path)
-                        .unwrap_or_default(),
-                };
-                &filed_elsewhere
-            }
-        };
-        let torrent = &listed.item;
-        retried::remember(&state.db, &grab, torrent).await;
-        let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, torrent.secs_left()).await;
-
-        if reports_failure(torrent) && its_client.is_none_or(|id| id == listed.client_id) {
-            // The client's own spelling, not the row's: SABnzbd takes
-            // an id only as it wrote it, and says yes to one it doesn't know.
-            grab.hash = torrent.hash.clone();
-            grab.download_client_id = Some(listed.client_id);
-            if end_failed_download(state, &grab, torrent, &pass).await {
-                to_replace.entry(grab.series_id).or_default().push(grab);
-            }
-            continue;
-        }
-
-        if !elsewhere
-            && its_client.is_none_or(|id| id == listed.client_id)
-            && let Some(client) = pool.clients.get(&listed.client_id)
-            && lost_pick::send_again(&state.db, &**client, &grab, torrent).await
-        {
-            continue;
-        }
-
-        if !torrent.state_kind.is_complete() {
-            continue;
-        }
-
-        // Stamp where the client left the download; content path when
-        // the client reports one, else the save path.
-        let path_map = client_paths::resolve(
-            &torrent.save_path,
-            &torrent.content_path,
-            &listed.download_path,
-            listed.from_usenet,
-        )
-        .await;
-        let client_path = path_map.apply(if !torrent.content_path.is_empty() {
-            &torrent.content_path
-        } else {
-            &torrent.save_path
-        });
-        let _ = grabbed_torrents::stamp_client_content_path(&state.db, grab.id, &client_path).await;
-
-        // Stamp a usenet job's videos as source paths, so a later delete
-        // can clean SAB's complete folder. Never a torrent's: its client
-        // removes its own files, and its save path can be the folder
-        // every download shares.
-        let walk_root = std::path::Path::new(&client_path).to_path_buf();
-        if listed.from_usenet && walk_root.is_dir() {
-            let walk_root_for_blocking = walk_root.clone();
-            let videos =
-                tokio::task::spawn_blocking(move || walk_video_files(&walk_root_for_blocking))
-                    .await
-                    .unwrap_or_default();
-            let source_paths: Vec<String> = videos
+    grab: &grabbed_torrents::GrabbedTorrent,
+    job_folder: Option<&Path>,
+) {
+    if let Some(folder) = job_folder.filter(|f| f.is_dir()).map(PathBuf::from) {
+        let source_paths: Vec<String> = tokio::task::spawn_blocking(move || {
+            walk_video_files(&folder)
                 .into_iter()
-                .map(|f| walk_root.join(&f.name).display().to_string())
-                .collect();
-            if !source_paths.is_empty() {
-                let _ = grabbed_torrents::stamp_imported_source_paths(
-                    &state.db,
-                    grab.id,
-                    &source_paths,
-                )
-                .await;
-            }
-        }
-
-        // `mark_completed_no_import` leaves `imported_at` NULL: no file
-        // moved, and the finished-seed sweep must never take this
-        // download. Only for a grab still pending.
-        if !grabbed_torrents::mark_completed_no_import(&state.db, grab.id)
-            .await
-            .unwrap_or(false)
-        {
-            continue;
-        }
-
-        let routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
-            .await
-            .unwrap_or_default();
-        if routes.is_empty() {
-            let _ = episode_tags::mark_completed(&state.db, grab.series_id, &grab.episode_numbers)
-                .await;
-        } else {
-            for route in &routes {
-                let _ = episode_tags::mark_completed(
-                    &state.db,
-                    route.series_id,
-                    &route.episode_numbers,
-                )
-                .await;
-            }
+                .map(|f| folder.join(&f.name).display().to_string())
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        if !source_paths.is_empty() {
+            let _ =
+                grabbed_torrents::stamp_imported_source_paths(&state.db, grab.id, &source_paths)
+                    .await;
         }
     }
 
-    if !stop.requested() {
-        for grabs in to_replace.values() {
-            crate::services::redownload::search_replacements(state, grabs, FAILED_DOWNLOAD).await;
-        }
+    // `imported_at` stays NULL: no file moved, and the finished-seed sweep
+    // must never take this download.
+    if !grabbed_torrents::mark_completed_no_import(&state.db, grab.id)
+        .await
+        .unwrap_or(false)
+    {
+        return;
     }
-
-    Ok(())
+    let routes = grabbed_torrents::get_series_routes(&state.db, grab.id)
+        .await
+        .unwrap_or_default();
+    if routes.is_empty() {
+        let _ =
+            episode_tags::mark_completed(&state.db, grab.series_id, &grab.episode_numbers).await;
+    }
+    for route in &routes {
+        let _ =
+            episode_tags::mark_completed(&state.db, route.series_id, &route.episode_numbers).await;
+    }
 }
 
 #[cfg(test)]

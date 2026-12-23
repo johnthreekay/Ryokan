@@ -1018,7 +1018,7 @@ mod episodes_ci {
             }
             assert_eq!(grab_state(&db, grab).await, "removed");
             let detail: String = sqlx::query_scalar(
-                "SELECT detail FROM logs WHERE message LIKE 'Torrent removed in%'",
+                "SELECT detail FROM logs WHERE message LIKE 'Item removed%'",
             )
             .fetch_one(&db)
             .await

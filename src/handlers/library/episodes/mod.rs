@@ -1,8 +1,6 @@
 //! Per-episode endpoints: delete, cancel, grab history, mark failed, the
 //! progress poll and the JSON snapshot.
 
-use std::collections::{HashMap, HashSet};
-
 use axum::{
     Json,
     extract::{Path, State},
@@ -17,6 +15,8 @@ use crate::models::{config, download_clients, episode_tags, grabbed_torrents};
 use crate::services::own_season::{self, Doubts};
 use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
 use crate::services::post_processing::client_paths;
+use crate::services::post_processing::listings::{Download, Found, Listings};
+use crate::services::post_processing::{end_removed_in_client, hashless_download};
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 use crate::services::{auto_search, grab_end, logger, media};
 
@@ -1237,7 +1237,6 @@ async fn download_to_remove(
     ),
     String,
 > {
-    const NO_CLIENT: &str = "no download client is set up to ask";
     const NO_ANSWER: &str = "its download client did not answer";
     if !grab.hash.is_empty() {
         use crate::services::download_client::LeftThere;
@@ -1252,54 +1251,24 @@ async fn download_to_remove(
                 })?;
         return Ok((client_id, client, grab.hash.clone()));
     }
-    let pool = state.download_clients.read().await.clone();
-    let its_client = match grab.download_client_id {
-        Some(id) => match pool.clients.get(&id) {
-            Some(client) => Some((id, client.clone())),
-            None => match crate::models::download_clients::get_by_id(&state.db, id).await {
-                Ok(None) => None,
-                _ => return Err("its download client is turned off".to_string()),
-            },
-        },
-        None => None,
+    let limit = crate::handlers::downloads::QUEUE_LIST_TIMEOUT;
+    let listings = Listings::take(state, std::iter::once(grab), Some(limit)).await;
+    let Some((items, _)) = listings.candidates(grab) else {
+        return Err(if listings.failed.is_empty() {
+            state.why_no_grab_client(grab.download_client_id).await
+        } else {
+            NO_ANSWER.to_string()
+        });
     };
-    let candidates: Vec<(
-        i64,
-        std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
-    )> = match its_client {
-        Some(client) => vec![client],
-        None => pool
-            .clients
-            .iter()
-            .map(|(id, client)| (*id, client.clone()))
-            .collect(),
-    };
-    if candidates.is_empty() {
-        return Err(NO_CLIENT.to_string());
-    }
-    let mut listed: Vec<(usize, crate::services::download_client::DownloadItem)> = Vec::new();
-    for (at, (_, client)) in candidates.iter().enumerate() {
-        let items = tokio::time::timeout(
-            crate::handlers::downloads::QUEUE_LIST_TIMEOUT,
-            client.list_scoped(),
-        )
-        .await
-        .map_err(|_| NO_ANSWER)?
-        .map_err(|_| NO_ANSWER)?;
-        listed.extend(items.into_iter().map(|item| (at, item)));
-    }
-    let items: Vec<&crate::services::download_client::DownloadItem> =
-        listed.iter().map(|(_, item)| item).collect();
-    let found = crate::services::post_processing::hashless_download(&state.db, grab, &items)
+    let item = hashless_download(&state.db, grab, &items)
         .await
         .ok_or("Ryokan cannot tell which download in the client it is")?;
-    let at = listed
-        .iter()
-        .find(|(_, item)| std::ptr::eq(item, found))
-        .map(|(at, _)| *at)
-        .ok_or(NO_CLIENT)?;
-    let (client_id, client) = candidates[at].clone();
-    Ok((client_id, client, found.hash.clone()))
+    let known = grabbed_torrents::GrabbedTorrent {
+        hash: item.hash.clone(),
+        ..grab.clone()
+    };
+    let download = listings.listed(&known).ok_or(NO_ANSWER)?;
+    Ok((download.client_id, download.client, known.hash))
 }
 
 /// Get grab history for a specific episode.
@@ -1583,67 +1552,17 @@ async fn download_progress_within(
         return Ok(Json(Vec::new()));
     }
 
-    // List the clients these grabs were sent to, at once, and merge. A
-    // grab with no stamped client, or whose client row is gone, could be in
-    // any of its kind, so then every client is listed. Infohashes (40 hex)
-    // and SAB's ids (`SABnzbd_nzo_*`, a UUID) never collide in the merge.
-    let pool = state.download_clients.read().await.clone();
-    if pool.clients.is_empty() {
-        return Ok(Json(Vec::new()));
+    // A client that doesn't answer within `client_limit` gave no list, so
+    // its grabs are not judged. It mustn't blank the others' either.
+    let listings = Listings::take(
+        &state,
+        pending.iter().chain(seeding.iter()),
+        Some(client_limit),
+    )
+    .await;
+    for (client_id, err) in &listings.failed {
+        tracing::debug!("episode-progress poll: client #{client_id} gave no list: {err}");
     }
-    let any_unresolved = pending.iter().chain(seeding.iter()).any(|g| {
-        !g.download_client_id
-            .is_some_and(|id| pool.clients.contains_key(&id))
-    });
-    let to_list: Vec<(
-        i64,
-        &std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
-    )> = if any_unresolved {
-        pool.clients.iter().map(|(id, c)| (*id, c)).collect()
-    } else {
-        let ids: HashSet<i64> = pending
-            .iter()
-            .chain(seeding.iter())
-            .filter_map(|g| g.download_client_id)
-            .collect();
-        pool.clients
-            .iter()
-            .filter(|(id, _)| ids.contains(id))
-            .map(|(id, c)| (*id, c))
-            .collect()
-    };
-    // A client that doesn't answer within `client_limit` is a failed
-    // listing, so its grabs are not reconciled.
-    let listed_at = std::time::Instant::now();
-    let listings =
-        futures_util::future::join_all(to_list.into_iter().map(|(id, client)| async move {
-            let listing = tokio::time::timeout(client_limit, client.list_scoped())
-                .await
-                .unwrap_or_else(|_| Err("no answer in time".to_string()));
-            (id, listing)
-        }))
-        .await;
-    let listed_at_unix = crate::services::datetime::now_unix();
-    let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
-    let mut failed_clients: HashSet<i64> = HashSet::new();
-    for (client_id, listing) in listings {
-        match listing {
-            Ok(t) => all_torrents.extend(t),
-            Err(err) => {
-                // One unreachable client mustn't blank the others' grabs.
-                failed_clients.insert(client_id);
-                tracing::debug!(
-                    "episode-progress poll: list_scoped failed for client #{}: {}",
-                    client_id,
-                    err
-                );
-            }
-        }
-    }
-    let by_hash: HashMap<String, &crate::services::download_client::DownloadItem> = all_torrents
-        .iter()
-        .map(|t| (t.hash.to_lowercase(), t))
-        .collect();
 
     let mut results = Vec::new();
 
@@ -1656,7 +1575,7 @@ async fn download_progress_within(
         if ep_nums.is_empty() {
             continue;
         }
-        let Some(t) = by_hash.get(&grab.hash.to_lowercase()).copied() else {
+        let Some(Download { item: t, .. }) = listings.listed(grab) else {
             continue;
         };
         for ep in ep_nums {
@@ -1679,83 +1598,31 @@ async fn download_progress_within(
             continue;
         }
 
-        // A hashless grab (an indexer `.torrent` link with no hash, a usenet
-        // job whose id never came back) is looked for by name, as
-        // post-processing does.
-        let torrent = if !grab.hash.is_empty() {
-            by_hash.get(&grab.hash.to_lowercase()).copied()
-        } else {
-            all_torrents
-                .iter()
-                .find(|t| t.name.eq_ignore_ascii_case(&grab.torrent_name))
-        };
-
-        use crate::services::post_processing::unlabeled::{self, Missing};
-        let filed_elsewhere;
-        let t = if let Some(t) = torrent {
-            unlabeled::listed(&state.db, grab, listed_at).await;
-            t
-        } else {
-            // Not found by name is not this poll's to judge: the client
-            // names a torrent from its metadata, not the indexer's title.
-            if grab.hash.is_empty() {
+        // A grab with no hash (an indexer `.torrent` link that gives none, a
+        // usenet job whose id never came back) is shown when it can be told
+        // which download it is, and is the import pass's to judge.
+        let mut grab = grab.clone();
+        if grab.hash.is_empty() {
+            let Some((listed, _)) = listings.candidates(&grab) else {
                 continue;
-            }
-            // Missing means removed only when the listing it would be in
-            // came back: a failed `list_scoped` (a client restarting) would
-            // mark every grab on it removed, and they'd never be imported.
-            // A grab whose client row is gone, or with no stamp, waits until
-            // every client that could hold it has answered, and there is
-            // one: a usenet client's list says nothing about a torrent. One
-            // stamped for a client that is only switched off is never
-            // judged: nobody listed that client, and post-processing keeps
-            // the grab for when it is back.
-            let holders = match grab.download_client_id {
-                Some(id) if pool.clients.contains_key(&id) => vec![id],
-                Some(id)
-                    if !matches!(
-                        crate::models::download_clients::get_by_id(&state.db, id).await,
-                        Ok(None)
-                    ) =>
-                {
-                    Vec::new()
-                }
-                _ => pool.could_hold(&grab.hash),
             };
-            let listing_came_back =
-                !holders.is_empty() && holders.iter().all(|id| !failed_clients.contains(id));
-            // Under a new id, the next poll finds it by that.
-            if listing_came_back
-                && crate::services::post_processing::retried::follow(&state.db, grab, &all_torrents)
-                    .await
-            {
+            let Some(item) = hashless_download(&state.db, &grab, &listed).await else {
                 continue;
-            }
-            if !listing_came_back
-                || !crate::services::post_processing::grab_is_stale(&grab.grabbed_at, 30)
-            {
+            };
+            grab.hash = item.hash.clone();
+        }
+        let t = match listings.find(&state.db, &grab).await {
+            Found::Here(download) => download.item,
+            Found::Unknown => continue,
+            Found::Gone(asked_at) => {
+                end_removed_in_client(&state, &grab, asked_at).await;
                 continue;
-            }
-            let holders: Vec<_> = holders
-                .into_iter()
-                .filter_map(|id| Some((id, pool.clients.get(&id)?.clone())))
-                .collect();
-            match unlabeled::ask(&state.db, &holders, grab).await {
-                Missing::Elsewhere(_, item) => {
-                    filed_elsewhere = *item;
-                    &filed_elsewhere
-                }
-                Missing::Wait => continue,
-                Missing::Gone => {
-                    end_removed_in_client(&state, &pool, grab, listed_at_unix).await;
-                    continue;
-                }
             }
         };
 
         // An import pass busy with a long copy may not see the job before
         // it is retried.
-        crate::services::post_processing::retried::remember(&state.db, grab, t).await;
+        crate::services::post_processing::retried::remember(&state.db, &grab, &t).await;
         let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, t.secs_left()).await;
         for ep in ep_nums {
             results.push(EpisodeProgress {
@@ -1772,45 +1639,6 @@ async fn download_progress_within(
     }
 
     Ok(Json(results))
-}
-
-/// End a grab whose client says it no longer has the download. Only a
-/// still-pending one: post-processing may have imported it since the poll
-/// read it, and `removed` over `imported` would take the episode's tags.
-async fn end_removed_in_client(
-    state: &AppState,
-    pool: &crate::DownloadClientPool,
-    grab: &grabbed_torrents::GrabbedTorrent,
-    listed_at: i64,
-) {
-    if !grab_end::end_if_gone(&state.db, grab).await {
-        return;
-    }
-    // Last: the page can be left while the client answers, which ends this
-    // request where it stands.
-    let client = grab.download_client_id.and_then(|id| pool.clients.get(&id));
-    let warning = match client {
-        Some(client) => {
-            crate::services::post_processing::why_gone(&state.db, &**client, grab.id, listed_at)
-                .await
-                .unwrap_or_default()
-        }
-        None => String::new(),
-    };
-    logger::info(
-        &state.db,
-        LogCategory::DownloadClient,
-        &format!(
-            "Torrent removed in download client — reconciling '{}'",
-            grab.torrent_name
-        ),
-        format!(
-            "series_id={} grab_id={} hash={} {warning}",
-            grab.series_id, grab.id, grab.hash
-        )
-        .trim_end(),
-    )
-    .await;
 }
 
 #[derive(Serialize, utoipa::ToSchema)]

@@ -756,11 +756,10 @@ async fn run_once_isolates_failures_per_client() {
     );
 }
 
-// ─── Disabled / empty-media-root early-return paths ──────────────
+// ─── Post-processing off, or no media root ───────────────────────
 //
-// With post-processing off or no media root, `run_once` goes to
-// `advance_state_without_import`, which still lists the clients (so the
-// "Importing" spinner can clear) but moves no files.
+// `run_once` still follows the downloads (so the "Importing" spinner can
+// clear), but moves no files (`complete_without_import`).
 
 #[tokio::test]
 async fn run_once_with_post_processing_disabled_leaves_pending_grab_unchanged() {

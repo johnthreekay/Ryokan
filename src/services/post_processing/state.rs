@@ -22,7 +22,7 @@ pub fn sqlite_age_secs(timestamp: &str) -> Option<i64> {
     crate::services::datetime::sqlite_age_secs(timestamp)
 }
 
-pub fn grab_is_stale(grabbed_at: &str, max_age_secs: i64) -> bool {
+pub(super) fn grab_is_stale(grabbed_at: &str, max_age_secs: i64) -> bool {
     sqlite_age_secs(grabbed_at).is_some_and(|elapsed| elapsed > max_age_secs)
 }
 
