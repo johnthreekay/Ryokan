@@ -170,6 +170,13 @@ pub fn identify_parsed(franchise: &Franchise, parsed: &ParsedTitle) -> Verdict {
     identify_prepared(franchise, &PreparedTitle::of(parsed))
 }
 
+/// The number the show's name ends in when it can only be a season or a part
+/// of that show, whichever show it is: the 3 of `Spy X Family 3 - 01`. Which
+/// entry it is, if any, is [`identify`]'s to say (`Alien 9 - 03`).
+pub fn number_after_name(parsed: &ParsedTitle) -> Option<i32> {
+    reading::after_the_name(parsed, &parsed.name_zones().names)
+}
+
 /// The other series of the franchise that `name`, the show's name off a
 /// numbered file kept in the target's own folder, says it is of: `JoJo no
 /// Kimyou na Bouken - Diamond wa Kudakenai` in Stardust Crusaders' folder.

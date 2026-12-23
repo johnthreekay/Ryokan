@@ -3,7 +3,7 @@
 //! series the release also matches, and nothing does otherwise.
 
 use super::super::*;
-use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode, TvdbRow};
+use crate::services::identify::{FranchiseGraph, GraphEdge, GraphNode, OffsetRow, TvdbRow};
 
 fn series(id: i64, anilist_id: i64, title: &str, episodes: i32, year: i32) -> series::Series {
     series::Series {
@@ -1709,12 +1709,14 @@ fn a_release_numbered_after_the_name_is_not_the_first_seasons() {
     let release = item("[Group] Sousou no Frieren 2 - 05 [1080p].mkv");
 
     let both = vec![meta(&first, &graph), meta(&second, &graph)];
-    for library in [&both[..1], &both] {
-        match identified_series_match(&release, library) {
-            SeriesMatch::LooksLike { rival, .. } => assert_eq!(rival.entry, Some(182255)),
-            _ => panic!("expected the second season to be named"),
-        }
+    match identified_series_match(&release, &both[..1]) {
+        SeriesMatch::LooksLike { rival, .. } => assert_eq!(rival.entry, Some(182255)),
+        _ => panic!("expected the second season to be named"),
     }
+    assert_eq!(
+        named_exactly(&both, &release.title, 2026),
+        Some((182255, vec![5]))
+    );
 
     // The first season's own releases are still its own.
     let own = item("[Group] Sousou no Frieren - 05 [1080p].mkv");
@@ -1723,6 +1725,162 @@ fn a_release_numbered_after_the_name_is_not_the_first_seasons() {
             .found()
             .is_some_and(|m| m.series.id == 1)
     );
+}
+
+/// The entry a release posted in `year` goes to and its episodes there, when
+/// an automatic path may take it: the title names the series exactly.
+fn named_exactly(library: &[SeriesMeta], title: &str, year: i32) -> Option<(i64, Vec<i32>)> {
+    let release = RssItem {
+        posted: crate::services::datetime::parse_date(&format!("{year}-12-01")),
+        ..item(title)
+    };
+    let found = identified_series_match(&release, library)
+        .found()
+        .filter(|m| m.alias_score >= 1.0)?;
+    let mut episodes: Vec<i32> = found.resolved_eps.into_iter().collect();
+    episodes.sort_unstable();
+    Some((found.series.anilist_id, episodes))
+}
+
+/// The entries `ids` of the franchise as library rows, each with the
+/// episodes before it.
+fn library_of(graph: &FranchiseGraph, ids: &[i64]) -> Vec<SeriesMeta> {
+    (1..)
+        .zip(ids)
+        .map(|(row, id)| {
+            let n = graph.nodes.iter().find(|n| n.id == *id).unwrap();
+            let mut s = series(
+                row,
+                n.id,
+                &n.title_romaji,
+                n.episodes.unwrap(),
+                n.season_year.unwrap(),
+            );
+            s.title_english = n.title_english.clone();
+            s.title_native = n.title_native.clone();
+            s.format = n.format.clone();
+            if let Some(before) = graph.offsets.iter().find(|o| o.id == n.id) {
+                s.cumulative_prior_episodes = before.episodes;
+                s.cumulative_offset_source = "walk".to_string();
+            }
+            meta(&s, graph)
+        })
+        .collect()
+}
+
+/// `Show 3 - 01` for the row that is the show's third season, and for no
+/// other.
+#[test]
+fn a_bare_number_after_the_name_is_the_season_in_the_library() {
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/franchises/spy-x-family.json"
+    ))
+    .unwrap();
+    let (first, second_cour, second, third) = (140960, 142838, 158927, 177937);
+    let all = library_of(&graph, &[first, second_cour, second, third]);
+    let alone = library_of(&graph, &[third]);
+    for (title, episode) in [
+        ("[Naruto-Kun.Hu] Spy X Family 3 - 01 [BD][1080p].mkv", 1),
+        ("[Naruto-Kun.Hu] Spy X Family 3 - 04 [BD][1080p].mkv", 4),
+    ] {
+        for library in [&all, &alone] {
+            let taken = named_exactly(library, title, 2025);
+            assert_eq!(taken, Some((third, vec![episode])), "{title}");
+        }
+        assert_eq!(named_exactly(&all[..3], title, 2025), None, "{title}");
+    }
+
+    // The second cour is the show's second entry and `2` as well.
+    let either = "[Naruto-Kun.Hu] Spy x Family 2 - 05 [1080p].mkv";
+    for library in [&all, &library_of(&graph, &[second])] {
+        assert_eq!(named_exactly(library, either, 2023), None);
+    }
+
+    // With no franchise cached, nothing says the number is the season.
+    let mut unknown = alone;
+    unknown[0].franchise = None;
+    let title = "[Naruto-Kun.Hu] Spy X Family 3 - 01 [BD][1080p].mkv";
+    assert_eq!(named_exactly(&unknown, title, 2025), None);
+}
+
+/// "White Album 2" is a show of its own, and AniList doesn't link it to the
+/// second season of "White Album".
+#[test]
+fn a_number_in_a_newer_shows_name_is_no_season_of_the_older_one() {
+    let (first, second, newer) = (4720, 6165, 18245);
+    let graph = FranchiseGraph {
+        nodes: vec![
+            node(first, "WHITE ALBUM", "TV", 13, 2009),
+            node(second, "WHITE ALBUM 2nd Season", "TV", 13, 2009),
+        ],
+        edges: vec![GraphEdge {
+            from: second,
+            to: first,
+            relation: "PREQUEL".to_string(),
+        }],
+        offsets: vec![OffsetRow {
+            id: second,
+            episodes: 13,
+        }],
+        ..FranchiseGraph::default()
+    };
+    let unlinked = FranchiseGraph {
+        nodes: vec![node(newer, "WHITE ALBUM 2", "TV", 13, 2013)],
+        ..FranchiseGraph::default()
+    };
+    let seasons = library_of(&graph, &[first, second]);
+    let title = "[UTW]_White_Album_2_-_07_[h264-480p][BB9F127B].mp4";
+    assert_eq!(named_exactly(&seasons, title, 2013), None);
+    let mut both = library_of(&unlinked, &[newer]);
+    both.push(seasons[1].clone());
+    let taken = named_exactly(&both, title, 2013);
+    assert_eq!(taken, Some((newer, vec![7])), "the show of that name");
+    // Nor is one posted years before the season.
+    assert_eq!(named_exactly(&seasons, title, 2007), None);
+    // While the season is on the air, or its discs come out, it is the season.
+    for year in [2009, 2010] {
+        let taken = named_exactly(&seasons, title, year);
+        assert_eq!(taken, Some((second, vec![7])), "{year}");
+    }
+}
+
+/// `Show Part 2 - 05` for the row AniList calls "Show 2" in one language and
+/// "Show Cour 2" in another.
+#[test]
+fn a_part_after_the_name_is_the_entry_numbered_so_in_the_library() {
+    let (first, second) = (175019, 185801);
+    let graph = FranchiseGraph {
+        nodes: vec![
+            GraphNode {
+                title_english: "Let This Grieving Soul Retire".to_string(),
+                ..node(first, "Nageki no Bourei wa Intai Shitai", "TV", 13, 2024)
+            },
+            GraphNode {
+                title_english: "Let This Grieving Soul Retire Cour 2".to_string(),
+                ..node(
+                    second,
+                    "Nageki no Bourei wa Intai Shitai 2",
+                    "ONA",
+                    11,
+                    2025,
+                )
+            },
+        ],
+        edges: vec![GraphEdge {
+            from: second,
+            to: first,
+            relation: "PREQUEL".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    let both = library_of(&graph, &[first, second]);
+    let part = "[Erai-raws] Nageki no Bourei wa Intai shitai Part 2 - 05 [1080p CR WEBRip HEVC AAC][MultiSub][F527691F]";
+    for library in [&both[..], &both[1..]] {
+        assert_eq!(named_exactly(library, part, 2025), Some((second, vec![5])));
+    }
+    assert_eq!(named_exactly(&both[..1], part, 2025), None);
+    let other = "[Group] Nageki no Bourei wa Intai Shitai Part 3 - 05 [1080p].mkv";
+    assert_eq!(named_exactly(&both, other, 2025), None);
 }
 
 /// A name that ends in a padded number is read to its episode, not as a

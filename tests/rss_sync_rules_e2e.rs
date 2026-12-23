@@ -3143,6 +3143,17 @@ async fn store_its_start(rig: &Rig, id: i64, first: &Entry, (season, earlier): (
 
 /// Both parts' details and relations, and where TVDB has them.
 async fn cache_parts(rig: &Rig, id: i64, first: &Entry, second: &Entry, season: i32) {
+    cache_details(rig, id, first, second).await;
+    ryokan::services::anibridge::seed_tvdb_placements_for_tests(&[
+        (first.id, 1, season, Some(0)),
+        (second.id, 1, season, Some(first.episodes)),
+    ])
+    .await;
+}
+
+/// The details and relations of `second`, the row `id`, and of the entry
+/// before it.
+async fn cache_details(rig: &Rig, id: i64, first: &Entry, second: &Entry) {
     let own = cour_detail(second, first, "PREQUEL");
     ryokan::models::metadata_cache::upsert(&rig.db, id, second.id, None, &own)
         .await
@@ -3155,11 +3166,6 @@ async fn cache_parts(rig: &Rig, id: i64, first: &Entry, second: &Entry, season: 
             .await
             .unwrap();
     }
-    ryokan::services::anibridge::seed_tvdb_placements_for_tests(&[
-        (first.id, 1, season, Some(0)),
-        (second.id, 1, season, Some(first.episodes)),
-    ])
-    .await;
 }
 
 /// A `.torrent` that lists `files` under the folder `name`.
@@ -3222,6 +3228,104 @@ async fn reads(rig: &Rig) -> usize {
         .iter()
         .filter(|request| request.url.path().ends_with(".torrent"))
         .count()
+}
+
+#[tokio::test]
+async fn a_number_after_the_shows_name_says_which_season_or_part_it_is() {
+    use ryokan::models::grabbed_torrents as gt;
+    let entry = |id, romaji, english, episodes, year| Entry {
+        id,
+        romaji,
+        english,
+        episodes,
+        year,
+    };
+    // The feed gives no dates, so its items are from today and the season is
+    // this year's.
+    let this_year = ryokan::services::datetime::today().year();
+    let seasons = [
+        entry(
+            158927,
+            "SPY×FAMILY Season 2",
+            "SPY x FAMILY Season 2",
+            12,
+            2023,
+        ),
+        entry(
+            177937,
+            "SPY×FAMILY Season 3",
+            "SPY x FAMILY Season 3",
+            13,
+            this_year,
+        ),
+    ];
+    let cours = [
+        entry(
+            175019,
+            "Nageki no Bourei wa Intai Shitai",
+            "Let This Grieving Soul Retire",
+            13,
+            2024,
+        ),
+        entry(
+            185801,
+            "Nageki no Bourei wa Intai Shitai 2",
+            "Let This Grieving Soul Retire Cour 2",
+            11,
+            2025,
+        ),
+    ];
+    let rig = Rig::new().await;
+    let mut rows = Vec::new();
+    for ([first, second], (before_first, before)) in [(&seasons, (25, 37)), (&cours, (0, 13))] {
+        let earlier = just_added(&rig, first).await;
+        let id = just_added(&rig, second).await;
+        for (row, before) in [(earlier, before_first), (id, before)] {
+            sqlx::query(
+                "UPDATE series SET cumulative_prior_episodes = ?, \
+                 cumulative_offset_source = 'walk' WHERE id = ?",
+            )
+            .bind(before)
+            .bind(row)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+        }
+        cache_details(&rig, id, first, second).await;
+        let detail = cour_detail(first, second, "SEQUEL");
+        metadata_cache::upsert(&rig.db, earlier, first.id, None, &detail)
+            .await
+            .unwrap();
+        rows.push(id);
+    }
+    rig.serve(&[
+        item(
+            "[Naruto-Kun.Hu] Spy X Family 3 - 01 [BD][1080p].mkv",
+            &hash(0x31),
+        ),
+        item(
+            "[Erai-raws] Nageki no Bourei wa Intai shitai Part 2 - 05 [1080p CR WEBRip HEVC AAC][MultiSub][F527691F]",
+            &hash(0x32),
+        ),
+    ])
+    .await;
+    let summary = rig.sync().await;
+    let mut pending: Vec<_> = gt::get_all_pending(&rig.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|grab| (grab.hash, grab.series_id, grab.episode_numbers))
+        .collect();
+    pending.sort();
+    assert_eq!(
+        pending,
+        [
+            (hash(0x31), rows[0], vec![1]),
+            (hash(0x32), rows[1], vec![5]),
+        ],
+        "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
 }
 
 #[tokio::test]

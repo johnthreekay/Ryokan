@@ -208,6 +208,8 @@ struct ParsedRelease {
     /// The episode claim is bound to a season (`S02E05`, `S2 - 05`).
     season_bound: bool,
     parse_mode: &'static str,
+    /// The year it was posted, this one when the source doesn't say.
+    posted_year: i32,
 }
 
 #[derive(Clone)]
@@ -320,6 +322,11 @@ struct SeriesMeta {
     /// Isekai Ittara Honki Dasu Part 2". It names every part of the season,
     /// so it counts for a number only this one has (`named_by_season`).
     whole_season_bases: Vec<(String, i32)>,
+    /// The row's names cut at the part they end in (`cut_at_part`), a bare
+    /// number too when another of them says it is a part: "Nageki no Bourei
+    /// wa Intai Shitai" and 2 for "... Shitai 2", which is "Cour 2" in
+    /// English (`named_by_part`).
+    part_bases: Vec<(String, i32)>,
     /// The names the franchise's absolute-numbered releases carry,
     /// collapsed: every cut name, the franchise names of the cached
     /// detail, and the titles of the entries before this one
@@ -622,9 +629,14 @@ impl SeriesMeta {
         let beside_its_season = own_aliases
             .iter()
             .any(|alias| auto_search::names_beside_its_season(alias, can_be_a_season));
-        let named_parts = own_aliases
+        let named_parts: HashSet<i32> = own_aliases
             .iter()
             .filter_map(|alias| release_title::parse(alias).seasons.part)
+            .collect();
+        let part_bases = own_aliases
+            .iter()
+            .filter_map(|alias| cut_at_part(&auto_search::normalize_title(alias)))
+            .filter(|(_, part)| named_parts.contains(part))
             .collect();
         alias_input.extend(extra_aliases.iter().cloned());
         let aliases = auto_search::dedupe_strings(alias_input);
@@ -736,6 +748,7 @@ impl SeriesMeta {
             season_bases,
             side_season_bases,
             whole_season_bases,
+            part_bases,
             franchise_names,
             known_words,
             series: series.clone(),
@@ -1048,6 +1061,57 @@ impl SeriesMeta {
                             &parsed.title.for_series(&self.anchors).episodes,
                         )
                         .is_some()))
+    }
+
+    /// The release with the number its show name ends in read as the season,
+    /// when that names the row (`named_by_season`): `Spy X Family 3 - 01` as
+    /// `Spy X Family S3 - 01` for "SPY x FAMILY Season 3". Such a number is
+    /// as often a part's, a film's or the name's own, so `identify` has to
+    /// be sure of the row.
+    ///
+    /// `identify` knows only the row's relatives, and the number can be in
+    /// the name of another show AniList doesn't link to them:
+    /// `White Album 2 - 07`, of 2013, is not "WHITE ALBUM 2nd Season", of
+    /// 2009. So the release has to be from the season's own years or the one
+    /// on either side.
+    fn with_its_number_as_season(&self, parsed: &ParsedRelease) -> Option<ParsedRelease> {
+        let season = self.named_season?;
+        let (last, name) = parsed.series_title_words.split_last()?;
+        let out_long_before = |began: i32| parsed.posted_year < began - 1;
+        let out_long_after = |ended: i32| parsed.posted_year > ended + 1;
+        if *last != season.to_string()
+            || identify::number_after_name(&parsed.title) != Some(season)
+            || self.series.season_year.is_some_and(out_long_before)
+            || self.series.end_year.is_some_and(out_long_after)
+        {
+            return None;
+        }
+        let read = ParsedRelease {
+            season_hint: Some(season),
+            series_title_normalized: name.join(" "),
+            series_title_words: name.to_vec(),
+            ..parsed.clone()
+        };
+        (self.named_by_season(&read) && self.is_identified(parsed)).then_some(read)
+    }
+
+    /// Whether the release names the show and the part the row is, in
+    /// whatever words the two write it (`part_bases`), and `identify` is sure
+    /// of the row: `Nageki no Bourei wa Intai Shitai Part 2 - 05`.
+    fn named_by_part(&self, parsed: &ParsedRelease) -> bool {
+        parsed.name_part.is_some()
+            && parsed.title.seasons.hint_only
+            && cut_at_part(&parsed.series_title_normalized)
+                .is_some_and(|named| self.part_bases.contains(&named))
+            && self.is_identified(parsed)
+    }
+
+    /// Whether the release is the row's and no other entry's of its franchise.
+    /// Not known without a cached detail, which is a no.
+    fn is_identified(&self, parsed: &ParsedRelease) -> bool {
+        self.franchise.as_ref().is_some_and(|franchise| {
+            identify::identify_parsed(franchise, &parsed.title) == identify::Verdict::Target
+        })
     }
 
     /// Whether the release is named by the franchise alone, with no
@@ -4710,8 +4774,29 @@ fn best_series_matches_among<'a>(
 }
 
 /// One row's match for a release: its season- and episode-adjusted
-/// score and tie-break, or `None` below the bar.
+/// score and tie-break, or `None` below the bar. A number after the show's
+/// name is read as the season only where the title as it stands doesn't name
+/// the row and an episode of it.
 fn match_against(
+    parsed: &ParsedRelease,
+    item_view: &ItemView<'_>,
+    meta: &SeriesMeta,
+    all_meta: &[SeriesMeta],
+) -> Option<(f32, MatchTie, MatchResult)> {
+    let matched = match_as_read(parsed, item_view, meta, all_meta);
+    if matched
+        .as_ref()
+        .is_some_and(|(_, _, m)| m.alias_score >= 1.0)
+    {
+        return matched;
+    }
+    meta.with_its_number_as_season(parsed)
+        .and_then(|read| match_as_read(&read, item_view, meta, all_meta))
+        .or(matched)
+}
+
+/// [`match_against`] for one reading of the title.
+fn match_as_read(
     parsed: &ParsedRelease,
     item_view: &ItemView<'_>,
     meta: &SeriesMeta,
@@ -4729,8 +4814,9 @@ fn match_against(
     // cut to the same season.
     let exact_alias = alias_score >= 1.0;
     // The series' name cut at its season marker, in a release naming
-    // that season, names the series exactly too (`named_by_season`).
-    if !exact_alias && meta.named_by_season(parsed) {
+    // that season, names the series exactly too (`named_by_season`), and so
+    // does its name with its part in other words (`named_by_part`).
+    if !exact_alias && (meta.named_by_season(parsed) || meta.named_by_part(parsed)) {
         alias_score = 1.0;
     }
     // So does an entry name standing alone, or beside franchise and
@@ -5454,6 +5540,17 @@ fn normalize_core_title(value: &str) -> String {
         .join(" ")
 }
 
+/// A normalized name cut at the part it ends in, collapsed, with the part:
+/// "show" and 2 for `show part 2`, `show cour 2` and `show 2`.
+fn cut_at_part(name: &str) -> Option<(String, i32)> {
+    let (name, part) = name.rsplit_once(' ')?;
+    let name = [" part", " cour"]
+        .iter()
+        .find_map(|marker| name.strip_suffix(marker))
+        .unwrap_or(name);
+    Some((collapse_alias(name), part.parse().ok()?))
+}
+
 fn collapse_alias(value: &str) -> String {
     value.chars().filter(|ch| ch.is_alphanumeric()).collect()
 }
@@ -5531,6 +5628,10 @@ fn parse_release(item: &RssItem) -> ParsedRelease {
         name_part,
         season_bound,
         parse_mode,
+        posted_year: item
+            .posted
+            .unwrap_or_else(crate::services::datetime::today)
+            .year(),
         title,
     }
 }
