@@ -11,6 +11,7 @@ use crate::models::download_clients::{self, DownloadClientForm};
 use crate::models::grabbed_torrents;
 use crate::services::download_client::rebuild_clients_cache;
 use crate::services::post_processing::library_refuses::test_seams::found_no_room;
+use crate::services::source_ffprobe::{program_saying, with_test_program};
 use crate::test_support::{
     build_test_app_state, in_memory_pool, record_notifications, seed_series,
 };
@@ -108,14 +109,27 @@ fn found(issues: &[Issue]) -> Vec<(&'static str, Level)> {
     issues.iter().map(|i| (i.check, i.level)).collect()
 }
 
-/// [`checks::disks`], without what it says of ffprobe, which not every
-/// machine has.
 async fn disks(state: &AppState, cfg: &Config) -> Vec<Issue> {
     let issues = Default::default();
     checks::disks(&state.db, cfg, &issues).await;
-    let mut issues = issues.into_inner().unwrap();
-    issues.retain(|i: &Issue| i.check != "ffprobe-missing");
-    issues
+    issues.into_inner().unwrap()
+}
+
+#[tokio::test]
+async fn a_missing_ffprobe_is_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let cfg = fine(dir.path());
+    let missing = dir.path().join("no-ffprobe");
+    let issues = with_test_program(&missing, disks(&state, &cfg)).await;
+    let listed: Vec<_> = issues.iter().map(|i| (i.check, i.level)).collect();
+    assert_eq!(listed, [("ffprobe-missing", Level::Warning)]);
+
+    let there = program_saying(dir.path(), 1420);
+    assert_eq!(
+        with_test_program(&there, disks(&state, &cfg)).await,
+        Vec::new()
+    );
 }
 
 #[tokio::test]

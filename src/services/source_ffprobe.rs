@@ -372,7 +372,19 @@ async fn run_ffprobe_program(program: &OsStr, path: &Path) -> Run {
 
 /// Whether there is an ffprobe to run.
 pub async fn is_installed() -> bool {
-    let run = Command::new("ffprobe")
+    #[cfg(test)]
+    if let Ok(program) = TEST_PROGRAM.try_with(Clone::clone) {
+        return is_there(&program).await;
+    }
+    // Nor does the machine's decide the tests here (`run_ffprobe`).
+    if cfg!(any(test, feature = "test-support")) {
+        return true;
+    }
+    is_there(OsStr::new("ffprobe")).await
+}
+
+async fn is_there(program: &OsStr) -> bool {
+    let run = Command::new(program)
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
