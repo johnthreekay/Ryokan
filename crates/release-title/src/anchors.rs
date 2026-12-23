@@ -33,6 +33,8 @@ pub(super) struct Word {
     pub mark: bool,
     /// The number of the episode mark the title is read by.
     pub claimed_mark: bool,
+    /// A number of a sum (`0+2=1`), the title's whatever it is.
+    pub in_a_sum: bool,
 }
 
 /// Aliases of one series, normalized once and reused for every title.
@@ -157,6 +159,7 @@ impl SeriesAnchors {
             let mut at = words
                 .iter()
                 .enumerate()
+                .filter(|(_, w)| !w.in_a_sum)
                 .filter(|(_, w)| w.num.is_some_and(|(v, _)| v as i64 == i64::from(n)))
                 .map(|(i, _)| inside[i])
                 .peekable();
@@ -581,6 +584,7 @@ pub(super) fn title_words(
     mark: impl Fn(usize) -> bool,
     claimed_mark: Option<usize>,
     contested_slot: impl Fn(usize) -> bool,
+    in_a_sum: impl Fn(usize) -> bool,
 ) -> Vec<Word> {
     let mut out = Vec::new();
     for (i, tok) in toks.iter().enumerate() {
@@ -604,6 +608,7 @@ pub(super) fn title_words(
                         contested_slot: false,
                         mark,
                         claimed_mark,
+                        in_a_sum: false,
                     });
                 }
             }
@@ -615,6 +620,7 @@ pub(super) fn title_words(
                 contested_slot: contested_slot(i),
                 mark,
                 claimed_mark,
+                in_a_sum: in_a_sum(i),
             }),
             Kind::Decimal { .. } => out.push(Word {
                 token: i,
@@ -624,6 +630,7 @@ pub(super) fn title_words(
                 contested_slot: false,
                 mark: false,
                 claimed_mark: false,
+                in_a_sum: false,
             }),
             // Kept so `S01-04` never reads as a marker then episode 4.
             Kind::RangeOp => out.push(Word {
@@ -634,6 +641,7 @@ pub(super) fn title_words(
                 contested_slot: false,
                 mark: false,
                 claimed_mark: false,
+                in_a_sum: false,
             }),
             _ => {}
         }

@@ -1230,6 +1230,55 @@ mod tests {
         );
     }
 
+    /// Cyberpunk: Edgerunners 2's third episode is titled "0+2=1".
+    #[test]
+    fn a_sum_in_the_episode_title_is_not_the_episode() {
+        let plain = |name: &str| parse_episode_span(&name.to_lowercase()).map(|s| s.first);
+        let edgerunners = ["Cyberpunk: Edgerunners 2", "Cyberpunk Edgerunners 2"];
+        for name in [
+            "03 - 0+2=1.mkv",
+            "03_-_0+2=1.mkv",
+            "03. 0+2=1.mkv",
+            "03 - 0+2=1 [1080p].mkv",
+            "03. 0+2=1 [1080p].mkv",
+            "[Group] 03 - 0+2=1 [1080p].mkv",
+            "Cyberpunk Edgerunners 2 - 03 - 0+2=1.mkv",
+            "Cyberpunk Edgerunners 2 03 - 0+2=1.mkv",
+            "Cyberpunk Edgerunners 2 - S01E03 - 0+2=1.mkv",
+            "Cyberpunk Edgerunners - S02E03 - 0+2=1 - (WEB 1080p DD+ YUV444P x265) [6F7AC3E7] [Mira].mkv",
+        ] {
+            assert_eq!(plain(name), Some(3), "{name}");
+            assert_eq!(first(name, &edgerunners), Some(3), "{name} with its names");
+        }
+        // No number but the title's and the show's.
+        for name in [
+            "Cyberpunk Edgerunners 2 - 0+2=1.mkv",
+            "Cyberpunk Edgerunners 2 - 0+2=1 [1080p].mkv",
+        ] {
+            assert_eq!(first(name, &edgerunners), None, "{name} with its names");
+        }
+        for name in ["0+2=1.mkv", "0+2=1 [1080p].mkv", "Show - 0+2=1 [1080p].mkv"] {
+            assert_eq!(plain(name), None, "{name}");
+        }
+        // The show's own number is no more in doubt for the title's.
+        assert!(
+            !crate::parse("Cyberpunk Edgerunners 2 - S01E03 - 0+2=1.mkv")
+                .may_be_another_episode(&SeriesAnchors::new(&edgerunners))
+        );
+        // A show called by a sum, "22/7: 8+3=?", is still found by it.
+        assert_eq!(
+            first("22_7 8+3=_ 01 [1080p].mkv", &["22/7: 8+3=?"]),
+            Some(1)
+        );
+        // Without the equals sign the plus joins episodes (nyaa 2173042),
+        // and a sign with no sum is a mistyped tag's.
+        assert_eq!(
+            plain("[NanakoRaws] Doraemon (1979) - 1661+1176 v2 (EX-CS2 TV 1080p HEVC AAC).mkv"),
+            Some(1661)
+        );
+        assert_eq!(plain("Show - S02E=07 [1080p].mkv"), Some(7));
+    }
+
     /// A mark in the show's own name: MARGINAL#4 (nyaa 1849835 is a batch
     /// of it) and `Monster #8`, a name of Kaiju No. 8. Past one, a number
     /// written like an episode is the episode, with the names or without.

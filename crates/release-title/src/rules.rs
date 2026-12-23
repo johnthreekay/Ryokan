@@ -177,18 +177,43 @@ impl Ctx<'_> {
     }
 
     /// Whether the number `k` is a figure in a title (`10% Survival Rate`,
-    /// `100,000,000 Yen`), never an episode.
+    /// `100,000,000 Yen`, `0+2=1`), never an episode.
     fn is_figure(&self, k: usize) -> bool {
         let glued = |j: &usize| self.toks[*j].sep == Sep::None;
         self.num(k).is_some()
-            && self.next(k).filter(glued).is_some_and(|j| {
-                self.toks[j].text == "%"
-                    || self.toks[j].kind == Kind::Comma
-                        && self
-                            .next(j)
-                            .filter(glued)
-                            .is_some_and(|m| self.toks[m].text == "000")
-            })
+            && (self.in_a_sum(k)
+                || self.next(k).filter(glued).is_some_and(|j| {
+                    self.toks[j].text == "%"
+                        || self.toks[j].kind == Kind::Comma
+                            && self
+                                .next(j)
+                                .filter(glued)
+                                .is_some_and(|m| self.toks[m].text == "000")
+                }))
+    }
+
+    /// Whether the number `k` is one of a sum in one piece (`0+2=1`,
+    /// `8+3=?`), which only a title holds. The equals sign tells it:
+    /// `1661+1176` is a file of two episodes. The `7` of a mistyped tag
+    /// (`S02E=7`) is an episode still, and so is the `01` of `8+3= 01`.
+    fn in_a_sum(&self, k: usize) -> bool {
+        let glued = |i: usize| self.toks[i].sep == Sep::None;
+        let is = |i: usize, sign: &str| glued(i) && self.toks[i].text == sign;
+        let number = |i: usize| self.num(i).is_some();
+        let before = |i: usize, sign: &str| {
+            let p = self.prev(i).filter(|&p| glued(i) && is(p, sign))?;
+            self.prev(p).filter(|&n| number(n))
+        };
+        let after = |i: usize, sign: &str| {
+            let p = self.next(i).filter(|&p| is(p, sign))?;
+            self.next(p).filter(|&n| glued(n) && number(n))
+        };
+        // From any of its numbers to the last one added.
+        let mut last = before(k, "=").unwrap_or(k);
+        while let Some(n) = after(last, "+") {
+            last = n;
+        }
+        number(k) && before(last, "+").is_some() && self.next(last).is_some_and(|j| is(j, "="))
     }
 
     /// Whether what follows token `i` ends an episode number: the end,
@@ -773,6 +798,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         |k| marks.iter().any(|m| m.at == k),
         claimed.filter(|_| marked),
         |k| slot(k) == Some(Slot::Contested),
+        |k| ctx.in_a_sum(k),
     );
     out.leading_number = leading.map(|(value, ..)| value as i32);
     out.anchor_words = words;
@@ -3383,7 +3409,7 @@ fn ambiguous_number(ctx: &Ctx) -> Option<i32> {
         }) {
             continue;
         }
-        if lists_a_volume(ctx, k) || resolution_after_year(ctx, k) {
+        if lists_a_volume(ctx, k) || resolution_after_year(ctx, k) || ctx.in_a_sum(k) {
             continue;
         }
         // `Doraemon - 1986.07.18 (0875)`: a date's parts.

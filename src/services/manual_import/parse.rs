@@ -1534,6 +1534,11 @@ mod tests {
             assert_eq!(f.title_source, TitleSource::ParentFolder, "{path}");
             assert_eq!(f.episode, Some(episode), "{path}");
         }
+        // A title of numbers is a title too.
+        let f = p("Cyberpunk Edgerunners 2/Season 01/03 - 0+2=1.mkv");
+        assert_eq!(f.title.as_deref(), Some("Cyberpunk Edgerunners 2"));
+        assert_eq!(f.title_source, TitleSource::ParentFolder);
+        assert_eq!((f.season, f.episode), (Some(1), Some(3)));
         let f = p("Anime/07-Ghost/07 - Ghost.mkv");
         assert_eq!((f.title.as_deref(), f.episode), (Some("07-Ghost"), Some(7)));
 
