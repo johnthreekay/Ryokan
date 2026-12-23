@@ -876,7 +876,7 @@ pub async fn resolve_or_add_series_for_grab(
             continue;
         };
         found = match &later {
-            None => Some(season::Found::whole(top)),
+            None => season::Found::show(&parsed_title, &hits),
             Some(later) => match later.entry(&hits).await {
                 Ok(found) => found,
                 Err((al_id, e)) => {

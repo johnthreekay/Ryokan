@@ -1364,6 +1364,38 @@ async fn a_later_season_of_a_name_written_apart_is_added_and_linked() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The same with nothing of a season in the title: the show is its first one.
+/// Not when AniList has two shows of those letters, or answers another first.
+#[tokio::test]
+async fn a_show_whose_name_is_written_apart_is_added_and_linked() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let title = "[SubsPlease] Ao Ashi - 12 (1080p) [ABCD1234].mkv";
+    let aoashi = (134732, "Aoashi", 24);
+    for (hits, added) in [
+        (vec![aoashi], vec![134732]),
+        (vec![aoashi, (900001, "A Oashi", 12)], vec![]),
+        (vec![(900001, "Zoids", 12), aoashi], vec![]),
+    ] {
+        let mock = al_mock_server().await;
+        mount_show(&mock, "Ao Ashi", &hits).await;
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let outcome =
+            resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![]))
+                .await;
+        let library = series_ids(&db).await;
+        teardown();
+        assert_eq!(library, added, "{hits:?}: {outcome:?}");
+        if let LibraryLinkOutcome::AutoAdded {
+            episode_numbers, ..
+        } = outcome
+        {
+            assert_eq!(episode_numbers, vec![12]);
+        }
+    }
+}
+
 /// The `II` is the show's own name and the tag is its season 5. AniList
 /// answers the name with the entry called exactly that, and TVDB's season 5
 /// is another. Searched without the `II` the name is the 2001 series, one

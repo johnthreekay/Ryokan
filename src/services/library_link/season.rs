@@ -46,6 +46,20 @@ impl Found {
         }
     }
 
+    /// The first of `hits`, for a release that names no later season. It is
+    /// found by its name when it alone is called that, spaces aside.
+    pub(super) fn show(name: &str, hits: &[AnimeEntry]) -> Option<Self> {
+        let top = hits.first()?;
+        let mut called = hits
+            .iter()
+            .filter(|hit| is_called_spaces_aside(name, title_slots(hit)));
+        let by_name = called.next().is_some_and(|hit| hit.id == top.id) && called.next().is_none();
+        Some(Self {
+            by_name,
+            ..Self::whole(top)
+        })
+    }
+
     fn by_name(entry: &AnimeEntry) -> Self {
         Self {
             by_name: true,
