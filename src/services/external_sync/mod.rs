@@ -11,6 +11,8 @@
 //!   library, whatever the import preferences say. Series added by hand
 //!   (`synced_from_external_account_id IS NULL`) are never touched by
 //!   removal detection.
+//! - An AniList entry hidden from the status lists counts as on the list, but
+//!   never adds a series.
 //! - MAL entries resolve to AniList ids through anibridge; misses are added
 //!   from Jikan-shaped MAL data under the `-mal_id` sentinel.
 //! - New series get their artwork cached and one media server refresh, in a
@@ -328,11 +330,12 @@ async fn sync_anilist(
         &state.db,
         LogCategory::ExternalSync,
         &format!(
-            "AniList watch-list synced: {kept} kept ({stale_dropped} pre-cursor), {} created, {} monitor-mode updated, {} unchanged, {} skipped (import prefs off), {} excluded, {} pinned-manually, {} removed-from-list, {} failed",
+            "AniList watch-list synced: {kept} kept ({stale_dropped} pre-cursor), {} created, {} monitor-mode updated, {} unchanged, {} skipped (import prefs off), {} hidden from the status lists (not added), {} excluded, {} pinned-manually, {} removed-from-list, {} failed",
             outcome.created,
             outcome.monitor_mode_updated,
             outcome.unchanged,
             outcome.skipped_by_preference,
+            outcome.hidden,
             outcome.excluded,
             outcome.pinned_manually,
             removed_count,
@@ -354,11 +357,12 @@ async fn sync_anilist(
     spawn_post_merge_bulk_pass(state, outcome.new_artwork.clone()).await;
 
     let summary = format!(
-        "AniList: fetched {raw_total}, kept {kept}, created {}, updated {}, unchanged {}, skipped {}, excluded {}, pinned-manually {}, removed-from-list {}, failed {}",
+        "AniList: fetched {raw_total}, kept {kept}, created {}, updated {}, unchanged {}, skipped {}, hidden {}, excluded {}, pinned-manually {}, removed-from-list {}, failed {}",
         outcome.created,
         outcome.monitor_mode_updated,
         outcome.unchanged,
         outcome.skipped_by_preference,
+        outcome.hidden,
         outcome.excluded,
         outcome.pinned_manually,
         removed_count,
@@ -371,7 +375,7 @@ async fn sync_anilist(
 }
 
 /// The AniList ids the merge would create, which need a detail fetch first:
-/// not in the library and allowed by the import preferences.
+/// not in the library, allowed by the import preferences and not hidden.
 async fn ids_needing_detail_fetch(
     db: &SqlitePool,
     entries: &[SyncEntry],
@@ -379,7 +383,7 @@ async fn ids_needing_detail_fetch(
 ) -> Vec<i64> {
     let mut out = Vec::new();
     for entry in entries {
-        if entry.anilist_id <= 0 {
+        if entry.anilist_id <= 0 || entry.hidden {
             continue;
         }
         if !import_status(entry.status, prefs) {

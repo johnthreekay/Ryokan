@@ -64,6 +64,9 @@ pub struct SyncEntry {
     pub updated_at: i64,
     /// AniList custom lists holding the entry. Always empty for MAL.
     pub custom_lists: Vec<String>,
+    /// Hidden from AniList's status lists. Updates a series in the library
+    /// like any other entry, and never adds one. Always false for MAL.
+    pub hidden: bool,
 }
 
 /// Counts from a merge pass, for the sync's summary line.
@@ -83,6 +86,8 @@ pub struct MergeOutcome {
     pub pinned_manually: i32,
     /// Entries on the sync exclusion list, skipped whole.
     pub excluded: i32,
+    /// New entries not added because they are hidden from the status lists.
+    pub hidden: i32,
     /// New series whose artwork the post-merge task caches.
     pub new_artwork: Vec<NewArtworkSpec>,
 }
@@ -97,6 +102,7 @@ impl MergeOutcome {
             + other.skipped_by_preference
             + other.pinned_manually
             + other.excluded
+            + other.hidden
             + other.failed.len() as i32;
         self.created += other.created;
         self.monitor_mode_updated += other.monitor_mode_updated;
@@ -104,6 +110,7 @@ impl MergeOutcome {
         self.skipped_by_preference += other.skipped_by_preference;
         self.pinned_manually += other.pinned_manually;
         self.excluded += other.excluded;
+        self.hidden += other.hidden;
         self.deferred_jikan = (self.deferred_jikan - handled_by_other).max(0);
         self.failed.extend(other.failed);
         self.new_artwork.extend(other.new_artwork);
@@ -127,6 +134,7 @@ pub(crate) enum MergeAction {
     MonitorUpdated,
     Unchanged,
     SkippedByPreference,
+    Hidden,
     /// Pinned in the UI: still stamped as synced, mode left alone.
     PinnedManually,
 }

@@ -198,6 +198,8 @@ pub struct AniListMediaListEntry {
     pub notes: String,
     /// Custom lists the entry is on (the `true` keys of `customLists`).
     pub custom_lists: Vec<String>,
+    /// The user ticked "Hide from status lists": only custom lists hold it.
+    pub hidden: bool,
 }
 
 /// The watch list plus the user's current `scoreFormat`, read on every
@@ -238,7 +240,7 @@ static MEDIA_LIST_COLLECTION_QUERY: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Fetch a user's whole `MediaListCollection` (one request, no paging).
-/// An entry in custom-list buckets appears once, with its memberships.
+/// An entry on several lists appears once, with its memberships.
 /// Errors carry the usual `AniList rate-limited` / `AniList unavailable`
 /// prefixes.
 pub async fn fetch_media_list_collection(
@@ -327,15 +329,6 @@ pub async fn fetch_media_list_collection(
     let lists = extract_media_list_buckets(&json)?;
     let out = parse_media_list_collection_lists(&lists);
 
-    // Buckets but every one a custom list would sync nothing forever
-    // after a schema change. Warn, but don't fail: an empty list is valid.
-    if out.is_empty() && all_buckets_are_custom_lists(&lists) {
-        tracing::warn!(
-            "AniList MediaListCollection returned {} buckets, all isCustomList=true; sync will see zero entries until the schema is investigated",
-            lists.len()
-        );
-    }
-
     // Empty when omitted: the sync then keeps the stored format.
     let score_format = json
         .pointer("/data/MediaListCollection/user/mediaListOptions/scoreFormat")
@@ -363,18 +356,23 @@ fn extract_media_list_buckets(json: &serde_json::Value) -> Result<Vec<serde_json
         .unwrap_or_default())
 }
 
-/// The entries of the status buckets only: an entry also appears in each
-/// custom-list bucket it is on, and its own `customLists` names those.
+/// Every entry once, with its own `status` and `customLists` whichever
+/// bucket it is found in. The status buckets come first: an entry only a
+/// custom-list bucket holds is one the user hides from them.
 fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniListMediaListEntry> {
-    let mut out: Vec<AniListMediaListEntry> = Vec::new();
-    for list in lists {
-        if list
-            .get("isCustomList")
+    let is_custom = |list: &serde_json::Value| {
+        list.get("isCustomList")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-        {
-            continue;
-        }
+    };
+    let (custom, by_status): (Vec<_>, Vec<_>) = lists.iter().partition(|l| is_custom(l));
+    let buckets = by_status
+        .into_iter()
+        .map(|l| (l, false))
+        .chain(custom.into_iter().map(|l| (l, true)));
+    let mut out: Vec<AniListMediaListEntry> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for (list, hidden) in buckets {
         let entries = match list.get("entries").and_then(|v| v.as_array()) {
             Some(e) => e,
             None => continue,
@@ -384,6 +382,9 @@ fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniList
                 Some(id) => id,
                 None => continue,
             };
+            if !seen.insert(media_id) {
+                continue;
+            }
             let status = entry
                 .get("status")
                 .and_then(|v| v.as_str())
@@ -421,23 +422,11 @@ fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniList
                 updated_at,
                 notes,
                 custom_lists,
+                hidden,
             });
         }
     }
     out
-}
-
-/// True when every bucket is a custom list. False for no buckets (a new
-/// account), which isn't the schema-drift signal.
-fn all_buckets_are_custom_lists(lists: &[serde_json::Value]) -> bool {
-    if lists.is_empty() {
-        return false;
-    }
-    lists.iter().all(|l| {
-        l.get("isCustomList")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    })
 }
 
 /// Search AniList by title, falling back to Jikan when AniList fails.
@@ -1630,7 +1619,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_media_list_collection_drops_custom_buckets_keeps_status_buckets() {
+    fn parse_media_list_collection_counts_an_entry_on_several_lists_once() {
         let lists = serde_json::json!([
             {
                 "isCustomList": false,
@@ -1675,6 +1664,42 @@ mod tests {
         assert!(out[1].custom_lists.is_empty());
     }
 
+    /// An entry hidden from the status lists comes in its custom lists'
+    /// buckets alone. One in a status bucket is not hidden, whichever
+    /// bucket AniList lists first.
+    #[test]
+    fn parse_media_list_collection_marks_entries_only_custom_lists_hold() {
+        let entry = |id: i64, status: &str| {
+            serde_json::json!({
+                "mediaId": id,
+                "status": status,
+                "customLists": {"Airing": true, "Favorites": true},
+            })
+        };
+        let lists = serde_json::json!([
+            {
+                "isCustomList": true,
+                "entries": [entry(300, "CURRENT"), entry(400, "PLANNING"), entry(500, "CURRENT")]
+            },
+            {"isCustomList": false, "entries": [entry(500, "CURRENT")]},
+            {"isCustomList": true, "entries": [entry(300, "CURRENT")]}
+        ]);
+        let out = parse_media_list_collection_lists(lists.as_array().unwrap());
+        let read: Vec<(i64, &str, bool)> = out
+            .iter()
+            .map(|e| (e.media_id, e.status.as_str(), e.hidden))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (500, "CURRENT", false),
+                (300, "CURRENT", true),
+                (400, "PLANNING", true)
+            ]
+        );
+        assert_eq!(out[1].custom_lists.len(), 2);
+    }
+
     #[test]
     fn parse_media_list_collection_handles_missing_optional_fields() {
         let lists = serde_json::json!([{
@@ -1701,21 +1726,6 @@ mod tests {
         let out = parse_media_list_collection_lists(lists.as_array().unwrap());
         assert_eq!(out.len(), 1, "entry without mediaId must be dropped");
         assert_eq!(out[0].media_id, 99);
-    }
-
-    #[test]
-    fn all_buckets_are_custom_lists_returns_false_on_empty() {
-        assert!(!all_buckets_are_custom_lists(&[]));
-    }
-
-    #[test]
-    fn all_buckets_are_custom_lists_true_when_every_bucket_is_custom() {
-        let lists = serde_json::json!([
-            {"isCustomList": true, "entries": []},
-            {"isCustomList": true, "entries": []}
-        ]);
-        let arr = lists.as_array().unwrap();
-        assert!(all_buckets_are_custom_lists(arr));
     }
 
     #[test]
@@ -1766,16 +1776,6 @@ mod tests {
         let json = serde_json::json!({});
         let err = extract_media_list_buckets(&json).unwrap_err();
         assert!(err.contains("missing data"), "got: {err}");
-    }
-
-    #[test]
-    fn all_buckets_are_custom_lists_false_when_any_bucket_is_status() {
-        let lists = serde_json::json!([
-            {"isCustomList": false, "entries": []},
-            {"isCustomList": true, "entries": []}
-        ]);
-        let arr = lists.as_array().unwrap();
-        assert!(!all_buckets_are_custom_lists(arr));
     }
 
     #[test]

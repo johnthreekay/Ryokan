@@ -27,6 +27,8 @@ Ryokan checks the linked account every 30 minutes. You can change that with **Sy
 
 Tick the lists you want synced (Watching, Plan to Watch, Paused, Dropped, Completed) and press **Save**. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. It notices anime you removed about once a week. If a series couldn't be added, for example because MyAnimeList was too busy to answer, later checks try it again.
 
+On AniList you can hide an anime from your status lists and keep it on a custom list only. If that series is already in your library, the sync keeps following its status. If it isn't, the sync doesn't add it until you stop hiding it.
+
 **Sync now** runs a check immediately.
 
 ### What the sync monitors
@@ -67,4 +69,4 @@ You can only link one account at a time. While it's linked, the series page show
 
 ---
 
-*Page last edited: 2026-12-17.*
+*Page last edited: 2026-12-23.*

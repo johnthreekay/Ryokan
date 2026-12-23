@@ -60,6 +60,7 @@ pub async fn merge_into_library(
             Ok(MergeAction::MonitorUpdated) => outcome.monitor_mode_updated += 1,
             Ok(MergeAction::Unchanged) => outcome.unchanged += 1,
             Ok(MergeAction::SkippedByPreference) => outcome.skipped_by_preference += 1,
+            Ok(MergeAction::Hidden) => outcome.hidden += 1,
             Ok(MergeAction::PinnedManually) => outcome.pinned_manually += 1,
             Err(msg) => outcome.failed.push((entry.anilist_id, msg)),
         }
@@ -149,6 +150,7 @@ pub async fn merge_jikan_fallback_entries(
             Ok(MergeAction::MonitorUpdated) => outcome.monitor_mode_updated += 1,
             Ok(MergeAction::Unchanged) => outcome.unchanged += 1,
             Ok(MergeAction::SkippedByPreference) => outcome.skipped_by_preference += 1,
+            Ok(MergeAction::Hidden) => outcome.hidden += 1,
             Ok(MergeAction::PinnedManually) => outcome.pinned_manually += 1,
             Err(msg) => outcome.failed.push((entry.anilist_id, msg)),
         }
@@ -319,6 +321,11 @@ async fn merge_one_anilist_entry(
     let existing = existing_rows(db, entry.anilist_id, mal_entry).await?;
     if !existing.is_empty() {
         return update_existing_rows(db, entry, &existing, target_mode, account_id).await;
+    }
+    // Hidden from the status lists: enough to say it isn't removed, not to
+    // add it.
+    if entry.hidden {
+        return Ok(MergeAction::Hidden);
     }
 
     // New series → only create if the user wants this status imported.

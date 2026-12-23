@@ -65,6 +65,7 @@ pub fn entries_from_anilist(al_entries: Vec<anilist::AniListMediaListEntry>) -> 
             score: e.score,
             updated_at: e.updated_at,
             custom_lists: e.custom_lists,
+            hidden: e.hidden,
         })
         .collect()
 }
@@ -83,6 +84,7 @@ pub fn entries_from_mal(mal_entries: Vec<mal::MalAnimeListEntry>) -> Vec<SyncEnt
             score: e.score,
             updated_at: e.updated_at,
             custom_lists: Vec::new(),
+            hidden: false,
         })
         .collect()
 }

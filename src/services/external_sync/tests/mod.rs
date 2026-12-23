@@ -176,6 +176,7 @@ fn al_entry(media_id: i64, status: &str) -> anilist::AniListMediaListEntry {
         updated_at: 0,
         notes: String::new(),
         custom_lists: Vec::new(),
+        hidden: false,
     }
 }
 
@@ -266,6 +267,7 @@ fn entry(provider: &str, anilist_id: i64, status: NormalizedStatus) -> SyncEntry
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }
 }
 
@@ -314,6 +316,7 @@ fn drop_entries_before_cursor_passes_all_when_cursor_missing() {
         score: 0.0,
         updated_at: ts,
         custom_lists: Vec::new(),
+        hidden: false,
     };
     let entries = vec![mk(1), mk(2), mk(3)];
     let kept = drop_entries_before_cursor(entries, None, &FailedEntries::default(), 0);
@@ -415,6 +418,7 @@ fn drop_entries_before_cursor_keeps_boundary_and_newer_entries() {
         score: 0.0,
         updated_at: ts,
         custom_lists: Vec::new(),
+        hidden: false,
     };
     let entries = vec![mk(50), mk(99), mk(100), mk(101), mk(200)];
     let kept = drop_entries_before_cursor(entries, Some(100), &FailedEntries::default(), 200);
@@ -609,6 +613,7 @@ fn merge_pass_combines_outcomes_and_drains_deferred_counter() {
         skipped_by_preference: 1,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: vec![NewArtworkSpec {
             series_id: 1,
             cover_url: "c1".into(),
@@ -624,6 +629,7 @@ fn merge_pass_combines_outcomes_and_drains_deferred_counter() {
         skipped_by_preference: 0,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: vec![
             NewArtworkSpec {
                 series_id: 2,
@@ -658,6 +664,7 @@ fn merge_pass_keeps_remaining_deferred_when_jikan_partial() {
         skipped_by_preference: 0,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: Vec::new(),
     };
     let jikan = MergeOutcome {
@@ -669,6 +676,7 @@ fn merge_pass_keeps_remaining_deferred_when_jikan_partial() {
         skipped_by_preference: 0,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: Vec::new(),
     };
     let combined = al.merge_pass(jikan);
@@ -802,6 +810,7 @@ async fn resolve_mal_anilist_ids_uses_anibridge_hit() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let resolved = resolve_mal_anilist_ids(entries).await;
     assert_eq!(resolved.len(), 1);
@@ -852,6 +861,7 @@ async fn resolve_mal_anilist_ids_falls_back_to_negated_sentinel_on_miss() {
             score: 0.0,
             updated_at: 0,
             custom_lists: Vec::new(),
+            hidden: false,
         },
         SyncEntry {
             provider: external_accounts::PROVIDER_MAL.to_string(),
@@ -862,6 +872,7 @@ async fn resolve_mal_anilist_ids_falls_back_to_negated_sentinel_on_miss() {
             score: 0.0,
             updated_at: 0,
             custom_lists: Vec::new(),
+            hidden: false,
         },
     ];
     let resolved = resolve_mal_anilist_ids(entries).await;
@@ -888,6 +899,7 @@ async fn resolve_mal_anilist_ids_passes_through_anilist_entries_unchanged() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let resolved = resolve_mal_anilist_ids(entries).await;
     assert_eq!(
@@ -1102,6 +1114,7 @@ async fn merge_writes_user_score_on_existing_series() {
         score: 8.5,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let outcome =
         merge_into_library(&db, &entries, &HashMap::new(), &prefs_default(), Some(1)).await;
@@ -1130,6 +1143,7 @@ async fn merge_writes_custom_list_memberships_for_anilist() {
         score: 0.0,
         updated_at: 0,
         custom_lists: vec!["Hidden Gems".into(), "Top 10".into()],
+        hidden: false,
     }];
     let _ = merge_into_library(&db, &entries, &HashMap::new(), &prefs_default(), Some(1)).await;
 
@@ -1160,11 +1174,13 @@ async fn merge_replaces_stale_custom_list_membership() {
         score: 0.0,
         updated_at: 0,
         custom_lists: vec!["Hidden Gems".into()],
+        hidden: false,
     }];
     let _ = merge_into_library(&db, &entries_v1, &HashMap::new(), &prefs_default(), Some(1)).await;
 
     let entries_v2 = vec![SyncEntry {
         custom_lists: vec!["Top 10".into()],
+        hidden: false,
         ..entries_v1[0].clone()
     }];
     let _ = merge_into_library(&db, &entries_v2, &HashMap::new(), &prefs_default(), Some(1)).await;
@@ -1208,6 +1224,7 @@ async fn merge_jikan_path_does_not_write_custom_lists() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let _ = merge_jikan_fallback_entries(&db, &entries, &prefs_default(), Some(1)).await;
 
@@ -1243,6 +1260,7 @@ async fn merge_normalizes_zero_score_to_null() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let _ = merge_into_library(&db, &entries, &HashMap::new(), &prefs_default(), Some(1)).await;
 

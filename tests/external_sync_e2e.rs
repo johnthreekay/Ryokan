@@ -714,6 +714,7 @@ async fn a_mal_entry_the_provider_throttled_is_added_by_the_next_delta_pass() {
             score: 0.0,
             updated_at: 1_700_000_000,
             custom_lists: Vec::new(),
+            hidden: false,
         }]
     };
     let listed = std::collections::HashSet::from([MAL_ID]);
@@ -758,4 +759,183 @@ async fn a_mal_entry_the_provider_throttled_is_added_by_the_next_delta_pass() {
     assert_eq!((first.created, first.failed.len()), (0, 1), "{first:?}");
     assert_eq!((second.created, second.failed.len()), (1, 0), "{second:?}");
     assert_eq!(failed, FailedEntries::default(), "it is in: nothing left");
+}
+
+/// Updated after every pass a test runs, so a delta keeps the entry.
+const JUST_EDITED: i64 = 4_000_000_000;
+
+/// The entry of [`media_list_collection_response`] with `status`, filed in
+/// the custom list "Airing". With "Hide from status lists" ticked, AniList
+/// returns it in that list's bucket alone.
+fn list_with_a_custom_list(status: &str, hidden: bool) -> serde_json::Value {
+    let entry = json!({
+        "mediaId": 999,
+        "status": status,
+        "progress": 5,
+        "score": 8.5,
+        "updatedAt": JUST_EDITED,
+        "notes": "",
+        "customLists": { "Airing": true }
+    });
+    let mut list = media_list_collection_response();
+    list["data"]["MediaListCollection"]["lists"] = json!([
+        { "name": "Airing", "isCustomList": true, "entries": [entry] },
+        {
+            "name": "Watching",
+            "isCustomList": false,
+            "entries": if hidden { json!([]) } else { json!([entry]) }
+        },
+    ]);
+    list
+}
+
+/// Has `mock` serve `list` as the user's list from here on.
+async fn serve_list(mock: &MockServer, list: serde_json::Value) {
+    mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("MediaListCollection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(list))
+        .mount(mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Page(perPage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page_media_response()))
+        .mount(mock)
+        .await;
+    anilist::reset_state_for_tests();
+}
+
+async fn link_anilist(db: &sqlx::SqlitePool) {
+    external_accounts::link(
+        db,
+        LinkRequest {
+            provider: PROVIDER_ANILIST.to_string(),
+            provider_user_id: "42".to_string(),
+            username: "e2e_user".to_string(),
+            access_token: "fake-al-access-token".to_string(),
+            refresh_token: String::new(),
+            access_token_expires_at: None,
+            score_format: "POINT_10".to_string(),
+        },
+    )
+    .await
+    .expect("seed external account");
+}
+
+/// The monitor mode of the series of AniList id 999, `None` when it isn't
+/// in the library.
+async fn mode_of_999(db: &sqlx::SqlitePool) -> Option<String> {
+    series::get_by_anilist_id(db, 999)
+        .await
+        .unwrap()
+        .map(|row| row.monitor_mode)
+}
+
+/// A series in the library whose entry the user hides from the status lists
+/// follows the entry as before. Only taking it off the list is a removal.
+#[tokio::test]
+async fn hiding_an_entry_from_the_status_lists_is_not_a_removal() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    link_anilist(&db).await;
+    let all = Some(MonitorMode::All.as_str().to_string());
+    let none = Some(MonitorMode::None.as_str().to_string());
+
+    serve_list(&mock, media_list_collection_response()).await;
+    external_sync::tick_once(&state).await.expect("first sync");
+    let added = mode_of_999(&db).await;
+
+    // "Sync now", a full pass: the one that looks for removals.
+    serve_list(&mock, list_with_a_custom_list("CURRENT", true)).await;
+    let hidden = external_sync::tick_once_or_busy(&state).await.unwrap();
+    let while_hidden = mode_of_999(&db).await;
+
+    serve_list(&mock, list_with_a_custom_list("DROPPED", true)).await;
+    let dropped = external_sync::tick_once(&state).await.unwrap();
+    let after_drop = mode_of_999(&db).await;
+
+    serve_list(&mock, list_with_a_custom_list("CURRENT", true)).await;
+    external_sync::tick_once(&state).await.unwrap();
+    let watched_again = mode_of_999(&db).await;
+
+    let mut gone = list_with_a_custom_list("CURRENT", true);
+    gone["data"]["MediaListCollection"]["lists"][0]["entries"] = json!([]);
+    serve_list(&mock, gone).await;
+    let removed = external_sync::tick_once_or_busy(&state).await.unwrap();
+    let after_removal = mode_of_999(&db).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    assert_eq!(added, all);
+    assert_eq!(while_hidden, all, "{hidden}");
+    assert!(hidden.contains("removed-from-list 0"), "{hidden}");
+    assert!(hidden.contains("hidden 0"), "none was left out: {hidden}");
+    assert!(dropped.contains("[delta]"), "{dropped}");
+    assert_eq!(after_drop, none, "{dropped}");
+    assert_eq!(watched_again, all);
+    assert_eq!(after_removal, none, "{removed}");
+}
+
+/// An entry hidden from the status lists never adds its series, whatever
+/// starts the pass. Shown again, it is added like a new one.
+#[tokio::test]
+async fn an_entry_hidden_from_the_status_lists_adds_nothing_until_it_is_shown() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    link_anilist(&db).await;
+
+    serve_list(&mock, list_with_a_custom_list("CURRENT", true)).await;
+    let first = external_sync::tick_once(&state).await.expect("first sync");
+    let delta = external_sync::tick_once(&state).await.expect("delta");
+    let full = external_sync::tick_once_or_busy(&state)
+        .await
+        .expect("sync now");
+    external_sync::sync_after_choice(&state).await;
+    let while_hidden = mode_of_999(&db).await;
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE message LIKE '%1 hidden from the status lists%'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    serve_list(&mock, list_with_a_custom_list("CURRENT", false)).await;
+    let shown = external_sync::tick_once(&state).await.expect("delta");
+    let once_shown = mode_of_999(&db).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    for (pass, kind) in [
+        (&first, "[full-resync]"),
+        (&delta, "[delta]"),
+        (&full, "[full-resync]"),
+    ] {
+        assert!(pass.contains(kind), "{pass}");
+        assert!(pass.contains("created 0"), "{pass}");
+        assert!(pass.contains("hidden 1"), "{pass}");
+    }
+    assert_eq!(while_hidden, None);
+    assert_eq!(logged, 4, "one line a pass says how many were left out");
+    assert!(shown.contains("[delta]"), "{shown}");
+    assert_eq!(
+        once_shown,
+        Some(MonitorMode::All.as_str().to_string()),
+        "{shown}"
+    );
 }
