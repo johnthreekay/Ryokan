@@ -131,12 +131,11 @@ async fn a_clip_the_auto_search_button_found_is_not_taken() {
             is_batch: false,
             download_client_id: Some(1),
             source_url: "",
-            automatic: false,
+            chosen_by: grabbed_torrents::ChosenBy::Search,
             indexer_id: None,
             usenet_post: None,
         };
         let ahead = grabbed_torrents::AheadGrab::write(&fx.db, grab).await;
-        let ahead = ahead.found_by_search().await;
         let sent = ahead.sent(hash, TITLE, fx.series_id, &[1], false).await;
         fx.grab_id = sent.unwrap().unwrap();
         fx.seed_grab_tags(TITLE, &[1]).await;

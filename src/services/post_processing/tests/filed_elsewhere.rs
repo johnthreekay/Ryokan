@@ -232,7 +232,7 @@ async fn a_grab_still_being_sent_follows_nothing() {
             is_batch: false,
             download_client_id: Some(1),
             source_url: "",
-            automatic: false,
+            chosen_by: grabbed_torrents::ChosenBy::Person,
             indexer_id: None,
             usenet_post: None,
         },

@@ -1241,7 +1241,7 @@ fn ahead_spec<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
         is_batch: false,
         download_client_id: Some(7),
         source_url: "magnet:?xt=urn:btih:abc",
-        automatic: false,
+        chosen_by: ChosenBy::Person,
         indexer_id: None,
     }
 }
@@ -1490,7 +1490,7 @@ async fn an_automatic_grabs_row_says_so_however_it_is_written() {
     fn automatic<'a>(hash: &'a str, series_id: i64) -> GrabAhead<'a> {
         GrabAhead {
             usenet_post: None,
-            automatic: true,
+            chosen_by: ChosenBy::Ryokan,
             ..ahead_spec(hash, series_id)
         }
     }
@@ -1542,8 +1542,11 @@ async fn an_automatic_grabs_row_says_so_however_it_is_written() {
 async fn a_grab_a_persons_search_found_says_so_however_it_is_written() {
     let (db, series_id) = ahead_fixture().await;
     let write = async |hash| {
-        let ahead = AheadGrab::write(&db, ahead_spec(hash, series_id)).await;
-        ahead.found_by_search().await
+        let spec = GrabAhead {
+            chosen_by: ChosenBy::Search,
+            ..ahead_spec(hash, series_id)
+        };
+        AheadGrab::write(&db, spec).await
     };
     let assert_found = async |id| {
         assert!(!is_automatic(&db, id).await);
@@ -1584,8 +1587,11 @@ async fn a_grab_the_batch_search_found_says_so_however_it_is_written() {
         .await
         .unwrap();
     let write = async |hash| {
-        let ahead = AheadGrab::write(&db, ahead_spec(hash, series_id)).await;
-        ahead.found_by_batch_search().await
+        let spec = GrabAhead {
+            chosen_by: ChosenBy::BatchSearch,
+            ..ahead_spec(hash, series_id)
+        };
+        AheadGrab::write(&db, spec).await
     };
     let assert_found = async |id| {
         assert!(is_found_by_batch_search(&db, id).await);
@@ -1612,8 +1618,11 @@ async fn a_grab_the_batch_search_found_says_so_however_it_is_written() {
     assert_found(sent.await.unwrap().unwrap()).await;
 
     // The button of one episode is not it, and neither is a pick.
-    let one = AheadGrab::write(&db, ahead_spec("def", series_id)).await;
-    let one = one.found_by_search().await;
+    let one = GrabAhead {
+        chosen_by: ChosenBy::Search,
+        ..ahead_spec("def", series_id)
+    };
+    let one = AheadGrab::write(&db, one).await;
     assert!(!is_found_by_batch_search(&db, one.id().unwrap()).await);
     let picked = AheadGrab::write(&db, ahead_spec("ghi", series_id)).await;
     assert!(!is_found_by_batch_search(&db, picked.id().unwrap()).await);
@@ -1631,7 +1640,7 @@ async fn an_automatic_grab_remembers_the_upgrade_settings_it_was_chosen_under() 
         .await
         .unwrap();
     let automatic = |hash: &'static str| GrabAhead {
-        automatic: true,
+        chosen_by: ChosenBy::Ryokan,
         ..ahead_spec(hash, series_id)
     };
     let set = async |sql: &'static str| {
@@ -1719,7 +1728,7 @@ async fn a_grab_chosen_under_earlier_settings_reads_as_changed() {
     };
     let grab = async |hash: &'static str, sent_as: &str, settings: Option<String>| {
         let spec = GrabAhead {
-            automatic: true,
+            chosen_by: ChosenBy::Ryokan,
             ..ahead_spec(hash, series_id)
         };
         AheadGrab::write_chosen_under(&db, spec, settings)
@@ -2506,7 +2515,7 @@ async fn a_failed_usenet_grab_keeps_out_its_own_post() {
             is_batch: false,
             download_client_id: None,
             source_url: "http://indexer/nzb/p1",
-            automatic: true,
+            chosen_by: ChosenBy::Ryokan,
             indexer_id: None,
             usenet_post: Some(&failed),
         },

@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 
 use super::*;
-use crate::models::grabbed_torrents::GrabAhead;
+use crate::models::grabbed_torrents::{ChosenBy, GrabAhead};
 use crate::services::download_client::AddOutcome;
 use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
@@ -189,7 +189,7 @@ async fn row_ahead(db: &SqlitePool, series_id: i64) -> AheadGrab {
             is_batch: true,
             download_client_id: Some(1),
             source_url: "https://nyaa.example/download/1.torrent",
-            automatic: false,
+            chosen_by: ChosenBy::Person,
             indexer_id: None,
         },
     )

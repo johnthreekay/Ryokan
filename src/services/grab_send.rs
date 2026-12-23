@@ -79,7 +79,7 @@ impl<'a> Grab<'a> {
         .await;
         let ahead = match self.series_id {
             Some(series_id) => {
-                let ahead = AheadGrab::write_chosen_under(
+                AheadGrab::write_chosen_under(
                     db,
                     GrabAhead {
                         hash: self.info_hash,
@@ -88,18 +88,13 @@ impl<'a> Grab<'a> {
                         is_batch: self.is_batch,
                         download_client_id: Some(self.client_id),
                         source_url: self.url,
-                        automatic: self.chosen_by == ChosenBy::Ryokan,
+                        chosen_by: self.chosen_by,
                         indexer_id: self.indexer_id,
                         usenet_post: self.usenet_post,
                     },
                     self.chosen_under.clone(),
                 )
-                .await;
-                match self.chosen_by {
-                    ChosenBy::Search => ahead.found_by_search().await,
-                    ChosenBy::BatchSearch => ahead.found_by_batch_search().await,
-                    ChosenBy::Ryokan | ChosenBy::Person => ahead,
-                }
+                .await
             }
             None => AheadGrab::none(db),
         };
@@ -378,6 +373,75 @@ impl Recorded<'_> {
                     size_bytes: about.size_bytes,
                 },
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{IdleClient, in_memory_pool, seed_series};
+
+    /// A row that does not say who chose the release is a person's pick, which
+    /// replaces a file whatever its quality. The database can be busy right
+    /// after it took the row.
+    #[tokio::test]
+    async fn a_grab_says_who_chose_it_though_the_row_can_not_be_written_to_again() {
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 1, "Show").await;
+        crate::models::config::save_config(&db, &crate::models::config::Config::default())
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER busy BEFORE UPDATE OF automatic, upgrade_settings ON grabbed_torrents
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let client: Arc<dyn DownloadClient> = Arc::new(IdleClient);
+        for (hash, chosen_by) in [
+            ("abc", ChosenBy::BatchSearch),
+            ("def", ChosenBy::Ryokan),
+            // Its row is written once the client has answered.
+            ("", ChosenBy::BatchSearch),
+            ("", ChosenBy::Ryokan),
+        ] {
+            let grab = Grab {
+                client: &client,
+                client_id: 1,
+                series_id: Some(series_id),
+                title: "[G] Show - 01-03",
+                info_hash: hash,
+                url: "magnet:",
+                is_batch: true,
+                indexer_id: None,
+                usenet_post: None,
+                chosen_by,
+                chosen_under: None,
+            };
+            let begun = grab.begin(&db).await.unwrap();
+            assert_eq!(begun.has_row(), !hash.is_empty());
+            let sent = begun.send(&db, None).await.unwrap();
+            let id = sent.record(&db, &[1, 2, 3]).await.outcome.grab_id();
+            let id = id.expect("a grab of its own");
+            let of_a_search = grabbed_torrents::is_found_by_batch_search(&db, id).await;
+            let of_ryokans = grabbed_torrents::is_automatic(&db, id).await;
+            assert_eq!(
+                (of_a_search, of_ryokans),
+                (
+                    chosen_by == ChosenBy::BatchSearch,
+                    chosen_by == ChosenBy::Ryokan
+                ),
+                "{hash} {chosen_by:?}"
+            );
+            let settings: Option<String> =
+                sqlx::query_scalar("SELECT upgrade_settings FROM grabbed_torrents WHERE id = ?")
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert!(settings.is_some(), "{hash} {chosen_by:?}");
         }
     }
 }

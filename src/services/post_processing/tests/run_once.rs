@@ -1012,7 +1012,7 @@ async fn a_grab_whose_client_has_not_answered_yet_is_not_taken_for_a_removed_one
                 is_batch: false,
                 download_client_id: Some(1),
                 source_url: "http://indexer.example/1/download",
-                automatic: false,
+                chosen_by: grabbed_torrents::ChosenBy::Person,
                 indexer_id: None,
             },
         )
@@ -2033,7 +2033,7 @@ async fn a_grab_that_died_before_the_client_answered_is_imported_when_the_downlo
             is_batch: false,
             download_client_id: Some(1),
             source_url: "magnet:?xt=urn:btih:diedmidgrab",
-            automatic: false,
+            chosen_by: grabbed_torrents::ChosenBy::Person,
             indexer_id: None,
         },
     )

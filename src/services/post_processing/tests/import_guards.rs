@@ -1411,7 +1411,7 @@ async fn grab_unattended(fx: &ImportFixture, hash: &str, title: &str) -> i64 {
             is_batch: false,
             download_client_id: Some(1),
             source_url: "",
-            automatic: true,
+            chosen_by: grabbed_torrents::ChosenBy::Ryokan,
             indexer_id: None,
             usenet_post: None,
         },
@@ -2359,7 +2359,6 @@ fn every_grab_path_says_who_chose_the_release() {
             .collect();
         let expected: BTreeSet<&str> = expected.iter().copied().collect();
         assert_eq!(said, expected, "{path}");
-        assert!(!production.contains("mark_automatic("), "{path}");
     }
 }
 
@@ -2388,7 +2387,7 @@ async fn an_automatic_grab_cut_off_before_the_clients_answer_keeps_a_pin() {
             is_batch: false,
             download_client_id: Some(1),
             source_url: "magnet:?xt=urn:btih:aaaabbbbccccddddeeeeffff1111222233334444",
-            automatic: true,
+            chosen_by: grabbed_torrents::ChosenBy::Ryokan,
             indexer_id: None,
         },
     )

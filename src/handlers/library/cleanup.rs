@@ -1129,7 +1129,7 @@ mod tests {
                 is_batch: false,
                 download_client_id: None,
                 source_url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
-                automatic: false,
+                chosen_by: grabbed_torrents::ChosenBy::Person,
                 indexer_id: None,
             },
         )

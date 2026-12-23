@@ -9,7 +9,7 @@ use super::import_guards::{
 };
 use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
 use crate::models::episode_tags;
-use crate::models::grabbed_torrents::{self, AheadGrab, GrabAhead};
+use crate::models::grabbed_torrents::{self, AheadGrab, ChosenBy, GrabAhead};
 use crate::services::post_processing;
 
 const PACK: &str = "[New] Show Title - 01-03 (BD 1080p)";
@@ -66,16 +66,15 @@ async fn a_pack_over(hash: &str, found: Found, release: &str, held: i32) -> Impo
         is_batch: true,
         download_client_id: Some(1),
         source_url: "",
-        automatic: false,
+        chosen_by: match found {
+            Found::ByBatchSearch => ChosenBy::BatchSearch,
+            Found::ByOneEpisodesSearch => ChosenBy::Search,
+            Found::InAList => ChosenBy::Person,
+        },
         indexer_id: None,
         usenet_post: None,
     };
     let ahead = AheadGrab::write(&fx.db, grab).await;
-    let ahead = match found {
-        Found::ByBatchSearch => ahead.found_by_batch_search().await,
-        Found::ByOneEpisodesSearch => ahead.found_by_search().await,
-        Found::InAList => ahead,
-    };
     let sent = ahead.sent(hash, PACK, fx.series_id, &[1, 2, 3], true).await;
     fx.grab_id = sent.unwrap().unwrap();
     fx.seed_grab_tags(PACK, &[1, 2, 3]).await;

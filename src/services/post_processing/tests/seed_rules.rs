@@ -398,7 +398,7 @@ async fn written_ahead(fx: &ImportFixture) -> i64 {
             is_batch: false,
             download_client_id: Some(1),
             source_url: "http://indexer.test/dl/1.torrent",
-            automatic: false,
+            chosen_by: grabbed_torrents::ChosenBy::Person,
             indexer_id: Some(indexer),
         },
     )

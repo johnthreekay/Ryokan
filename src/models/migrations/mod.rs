@@ -2746,12 +2746,10 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
-    // Whether Ryokan picked the release itself
-    // (`grabbed_torrents::mark_automatic`). Such a grab replaces a file
-    // only when it is an upgrade over it. 0 is a person's pick. 2 and 3 are
-    // ones a search made for a person, for one episode
-    // (`AheadGrab::found_by_search`) or for the missing ones in a pack
-    // (`AheadGrab::found_by_batch_search`).
+    // Who chose the release (`grabbed_torrents::ChosenBy`). 1 is Ryokan
+    // itself: such a grab replaces a file only when it is an upgrade over
+    // it. 0 is a person's pick. 2 and 3 are ones a search made for a
+    // person, for one episode or for the missing ones in a pack.
     sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
         .execute(db)
         .await
