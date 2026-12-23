@@ -154,7 +154,8 @@ async fn library_import_waits_for_the_download_and_sees_its_file() {
     let old_library = tempfile::TempDir::new().unwrap();
     let (session_id, users) = reviewed_import(&fx, old_library.path()).await;
 
-    let filing = post_processing::files_into(fx.series_id).expect("nothing else files here");
+    let filing =
+        post_processing::files_into(&fx.db, fx.series_id).expect("nothing else files here");
     let import = start(&fx, &session_id);
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!import.is_finished(), "it waits for the download");
@@ -184,7 +185,7 @@ async fn a_download_waits_for_library_import() {
     let fx = seed_import_fixture("atonceheld", DOWNLOAD_TITLE, &[1], false, &DOWNLOAD).await;
     write_sources(&fx, &DOWNLOAD);
 
-    let filing = post_processing::library_import_into(fx.series_id).await;
+    let filing = post_processing::library_import_into(&fx.db, fx.series_id).await;
     post_processing::run_once(&fx.state).await;
     let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
     assert_eq!((state.as_str(), reason.as_str()), ("pending", ""));
@@ -203,7 +204,8 @@ async fn library_import_can_be_canceled_while_it_waits() {
     let old_library = tempfile::TempDir::new().unwrap();
     let (session_id, users) = reviewed_import(&fx, old_library.path()).await;
 
-    let _filing = post_processing::files_into(fx.series_id).expect("nothing else files here");
+    let _filing =
+        post_processing::files_into(&fx.db, fx.series_id).expect("nothing else files here");
     let import = start(&fx, &session_id);
     tokio::time::sleep(Duration::from_millis(100)).await;
     session::get(&fx.state.import_sessions, &session_id)

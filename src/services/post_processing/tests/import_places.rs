@@ -921,7 +921,7 @@ async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
         }})))
         .mount(&anilist)
         .await;
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", anilist.uri()) };
+    let _anilist = crate::services::anilist::api_for_test(anilist.uri());
 
     let hash = "0123456789abcdef0123456789abcdef01234567";
     let title = "[Group] Show Title + Alpha Beta [BD 1080p]";
@@ -1001,7 +1001,6 @@ async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
         }
     })
     .await;
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
     let routes = routes.expect("the pack is routed to both series");
     let route_of = |series_id| {
         routes
@@ -1109,9 +1108,6 @@ async fn two_seasons_numbered_through(hash: &str, minutes: i32, routed: bool, la
     metadata_cache::upsert_provider(&fx.db, 3, None, &of_third)
         .await
         .unwrap();
-    // Auto-expand asks for the neighbors' details. Nothing here reaches
-    // the network.
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
     if routed {
         let second = grabbed_torrents::GrabSeriesRoute {
             grab_id: fx.grab_id,
@@ -1220,14 +1216,6 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             ),
         ),
     ];
-    // Nothing here reaches a provider.
-    for base in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-    }
     for (hash, pack, file, (title, count, offset), before, (after, rest, in_library)) in cases {
         let names: Vec<String> = (1..=count + rest)
             .map(|n| file.replace("{}", &format!("{n:02}")))

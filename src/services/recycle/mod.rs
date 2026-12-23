@@ -36,6 +36,7 @@ use sqlx::SqlitePool;
 use time::Date;
 
 use crate::models::log::LogCategory;
+use crate::process_wide::ProcessWide;
 use crate::services::{datetime, health, logger};
 
 use helpers::Placed;
@@ -44,7 +45,7 @@ pub use manifest::{MANIFEST_FILE, RecycleKind, RecycleManifest};
 
 /// Set when a delete was refused because the bin is unwritable. Cleared by
 /// the next successful recycle or a passing [`check_unwritable`].
-pub static RECYCLE_UNWRITABLE: AtomicBool = AtomicBool::new(false);
+pub static RECYCLE_UNWRITABLE: ProcessWide<AtomicBool> = ProcessWide::new(Default::default);
 
 pub fn is_unwritable() -> bool {
     RECYCLE_UNWRITABLE.load(Ordering::Relaxed)
@@ -52,7 +53,8 @@ pub fn is_unwritable() -> bool {
 
 /// `(when, bin path, entry count)` behind [`cached_entry_count`], so a
 /// Library render doesn't walk the bin. Every mutating call here drops it.
-static ENTRY_COUNT_CACHE: Mutex<Option<(Instant, String, u64)>> = Mutex::new(None);
+static ENTRY_COUNT_CACHE: ProcessWide<Mutex<Option<(Instant, String, u64)>>> =
+    ProcessWide::new(Default::default);
 const ENTRY_COUNT_TTL: Duration = Duration::from_secs(60);
 
 pub async fn cached_entry_count(bin_path: &str) -> u64 {
@@ -79,7 +81,8 @@ fn invalidate_entry_count() {
 }
 
 /// `(when, bin path, unwritable)` behind [`check_unwritable`].
-static PROBE_CACHE: Mutex<Option<(Instant, String, bool)>> = Mutex::new(None);
+static PROBE_CACHE: ProcessWide<Mutex<Option<(Instant, String, bool)>>> =
+    ProcessWide::new(Default::default);
 const PROBE_TTL: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 

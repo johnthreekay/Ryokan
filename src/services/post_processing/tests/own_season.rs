@@ -286,14 +286,6 @@ async fn an_import_of_the_last_episode_leaves_a_second_part_s_first() {
 #[tokio::test]
 async fn an_import_leaves_the_next_part_s_unmarked_files() {
     use crate::services::anibridge;
-    // No metadata provider is reachable from here.
-    for var in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(var, "http://127.0.0.1:9") };
-    }
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
     // The last id is in no mapping and no rule.

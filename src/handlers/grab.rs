@@ -1401,7 +1401,7 @@ async fn grab_without_download(
     };
     // A grab whose client has not answered yet has its row and no torrent.
     let series_id = pending().await?.series_id;
-    drop(grabbed_torrents::close_series_gate(series_id).await);
+    drop(grabbed_torrents::close_series_gate(db, series_id).await);
     let grab = pending().await?;
     if grab.download_client_id != Some(client_id) || grab.verification.as_deref() == Some("misgrab")
     {
@@ -3331,14 +3331,6 @@ mod tests {
     /// does, for the files confirmed and without asking the client again.
     #[tokio::test]
     async fn confirm_keeps_the_preview_when_the_database_refuses_the_grab() {
-        // A commit starts auto-expand, which asks the metadata providers.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         for browser_dies in [false, true] {
             let db = in_memory_pool().await;
             seed_pack_preview(&db, "pid-busy").await;
@@ -3954,14 +3946,6 @@ mod tests {
 
     /// Open the picker on the pack for its series and wait for the files.
     async fn open_pack(state: &AppState, series_id: i64) -> String {
-        // A confirm starts auto-expand, which asks the metadata providers.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let Json(created) = grab_preview(
             State(state.clone()),
             Json(GrabPreviewForm {

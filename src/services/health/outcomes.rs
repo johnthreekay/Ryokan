@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::process_wide::ProcessWide;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Service {
     Nyaa,
@@ -77,7 +79,8 @@ pub fn failing(service: Service) -> Option<Failing> {
 /// A finished download whose files Ryokan can't see, by grab id: when the
 /// import last looked, and for what. It looks every minute, so one that
 /// isn't told again is over.
-static UNSEEN: LazyLock<Mutex<HashMap<i64, (Instant, Unseen)>>> = LazyLock::new(Default::default);
+static UNSEEN: ProcessWide<Mutex<HashMap<i64, (Instant, Unseen)>>> =
+    ProcessWide::new(Default::default);
 
 const UNSEEN_LASTS: Duration = Duration::from_secs(5 * 60);
 

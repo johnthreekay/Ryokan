@@ -2441,7 +2441,7 @@ async fn a_relative_read_from_the_cache_still_writes_its_edges_back() {
     let _gate = ENV_LOCK.lock().await;
     anilist::reset_state_for_tests();
 
-    const ROOT: i64 = 7_930_000;
+    const ROOT: i64 = 7_935_000;
     let (via, side) = (ROOT + 1, ROOT + 2);
     let mut side_node = tree_node(side, &[ROOT, via]);
     side_node["relations"]["edges"][0]["relationType"] = json!("PARENT");

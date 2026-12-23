@@ -61,6 +61,19 @@ pub(crate) const MAX_REFUSALS_PER_TARGET: usize = 3;
 /// How long the check before searching waits for one client.
 const CLIENT_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// The sweep's pause after each search and after each series, so it doesn't
+/// hammer Nyaa. Next to nothing in the tests, whose Nyaa is a mock.
+const SEARCH_PAUSE: std::time::Duration = sweep_pause(3000);
+const SERIES_PAUSE: std::time::Duration = sweep_pause(2000);
+
+const fn sweep_pause(millis: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(if cfg!(any(test, feature = "test-support")) {
+        1
+    } else {
+        millis
+    })
+}
+
 /// The clients an automatic grab can go to: the Nyaa card's when Nyaa is
 /// searched, and each indexer's. `Err` when nothing a search finds could
 /// be sent anywhere, with the reason. (Asking for a torrent default instead
@@ -1396,12 +1409,10 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 }
             }
 
-            // Rate-limit between searches to avoid hammering Nyaa.
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            tokio::time::sleep(SEARCH_PAUSE).await;
         }
 
-        // Rate-limit between series.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(SERIES_PAUSE).await;
     }
 
     let mut detail = format!(
@@ -2139,15 +2150,6 @@ mod tests {
         use wiremock::matchers::{method, query_param};
 
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
-        unsafe {
-            for base in [
-                "RYOKAN_ANILIST_API_BASE",
-                "JIKAN_API_BASE",
-                "RYOKAN_KITSU_API_BASE",
-            ] {
-                std::env::set_var(base, "http://127.0.0.1:9");
-            }
-        }
         let fixture = failing_client_fixture(&["Probe Show"], "", true).await;
         let listing = format!(
             r#"<rss xmlns:nyaa="https://nyaa.si/xmlns/nyaa" version="2.0"><channel><title>Nyaa</title>{}</channel></rss>"#,

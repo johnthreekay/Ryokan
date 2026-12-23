@@ -2879,8 +2879,6 @@ async fn a_series_files_are_not_deleted_from_under_its_import() {
 #[tokio::test]
 async fn a_narrowed_film_pack_lands_the_film_as_its_parts_episode_one() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The neighbor fetch goes to a dead address.
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
     let files = [
         "[G] Show Title - S09E01 - First.mkv",
         "[G] Show Title - S09E02 - Second.mkv",
@@ -2943,7 +2941,6 @@ async fn a_narrowed_film_pack_lands_the_film_as_its_parts_episode_one() {
     install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
 
     post_processing::run_once(&fx.state).await;
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
     let routes = grabbed_torrents::get_series_routes(&fx.db, fx.grab_id)
         .await

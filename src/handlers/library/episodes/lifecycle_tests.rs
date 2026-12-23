@@ -2878,14 +2878,6 @@ async fn a_second_part_s_files_are_deleted_and_restored_by_its_own_episodes() {
 async fn a_delete_leaves_the_next_part_s_unmarked_files() {
     use crate::services::anibridge;
     use crate::test_support::{Sequel, seed_sequel};
-    // No metadata provider is reachable from here.
-    for var in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(var, "http://127.0.0.1:9") };
-    }
     let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
     let db = in_memory_pool().await;
     let tmp = tempfile::tempdir().unwrap();

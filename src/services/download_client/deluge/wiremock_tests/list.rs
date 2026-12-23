@@ -411,19 +411,18 @@ async fn a_label_put_back_half_way_is_finished_by_the_next_list() {
     let (_server, web, client) = two_downloads().await;
     web.lock().unwrap().remove_label("ryokan-test");
     let mut list = Box::pin(client.list_scoped());
-    // Cut off as soon as the label is there again.
-    while !web
-        .lock()
-        .unwrap()
-        .labels
-        .contains(&"ryokan-test".to_string())
-    {
-        tokio::select! {
-            biased;
-            _ = &mut list => panic!("finished before the cut"),
-            _ = tokio::time::sleep(std::time::Duration::from_micros(50)) => {}
+    // Cut off as soon as the label is there again: looked at before each step
+    // of the list, which can't take the next one unseen.
+    std::future::poll_fn(|cx| {
+        let is_back = |label: &String| label == "ryokan-test";
+        if web.lock().unwrap().labels.iter().any(is_back) {
+            return std::task::Poll::Ready(());
         }
-    }
+        let step = list.as_mut().poll(cx);
+        assert!(step.is_pending(), "finished before the cut");
+        std::task::Poll::Pending
+    })
+    .await;
     drop(list);
     assert_eq!(listed(&client).await, [FIRST, SECOND]);
 }

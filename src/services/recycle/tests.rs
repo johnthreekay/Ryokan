@@ -206,8 +206,6 @@ fn size_verification_catches_short_copies() {
     assert!(verify_tree_size(&s, &d).is_err());
 }
 
-/// `RECYCLE_UNWRITABLE` is process-global, so the flag assertions rely on
-/// nextest's process per test. Plain `cargo test` can race them.
 #[tokio::test]
 async fn unwritable_bin_refuses_delete_sets_flag_and_next_success_clears_it() {
     let db = test_support::in_memory_pool().await;

@@ -73,15 +73,6 @@ impl Library {
     }
 
     async fn with_bluray_over(web: &Release) -> Self {
-        // Nothing here may ask a live provider, and background work can
-        // outlive the test.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let batch = web.episodes.len() > 1;
         let fx = seed_import_fixture(web.hash, web.title, web.episodes, batch, web.files).await;
         let bin = tempfile::tempdir().unwrap();

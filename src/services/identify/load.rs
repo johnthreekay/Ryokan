@@ -15,12 +15,13 @@
 //! not in the franchise, which can only cost a veto.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use sqlx::{Row, SqlitePool};
 use tokio::sync::OnceCell;
 
 use crate::models::local_metadata::{self, same_relation_entry};
+use crate::process_wide::ProcessWide;
 use crate::services::anilist::{AnimeDetail, RelatedEntry, leave_out_episode_zero};
 use crate::services::{anibridge, anime_relations};
 
@@ -41,7 +42,7 @@ const MAX_SIDE_WALK: usize = 60;
 /// were built from. Holds only the newest fingerprint's entries (no other
 /// can be returned) and is cleared when it grows past `CACHE_CAP`.
 type LoadCache = HashMap<CacheKey, (Fingerprint, Arc<Franchise>)>;
-static CACHE: LazyLock<Mutex<LoadCache>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static CACHE: ProcessWide<Mutex<LoadCache>> = ProcessWide::new(|| Mutex::new(HashMap::new()));
 const CACHE_CAP: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1323,10 +1324,9 @@ mod tests {
             "[Erai-raws] Jujutsu Kaisen: Shimetsu Kaiyuu - Zenpen - 08 [1080p CR WEB-DL AVC AAC][MultiSub][96DFDC37]",
         );
         assert!(verdict.is_veto(), "{verdict:?}");
-        // A change to the caches rebuilds. (A hit under the same
-        // fingerprint is `a_new_fingerprint_drops_the_entries_of_the_old_one`'s
-        // to check: `CACHE` is process-wide, so under plain `cargo test`
-        // another test's store could drop this entry in between.)
+        let again = load_franchise(&db, &s1, 0, &[]).await;
+        assert!(Arc::ptr_eq(&franchise, &again));
+        // A change to the caches rebuilds.
         let s4 = detail(3, "Jujutsu Kaisen 4th Season", "TV", 12, &[], &[]);
         cache(&db, &s4).await;
         let after = load_franchise(&db, &s1, 0, &[]).await;

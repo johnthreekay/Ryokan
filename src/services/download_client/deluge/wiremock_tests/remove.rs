@@ -186,14 +186,6 @@ async fn a_picker_grab_removed_while_it_downloads_leaves_deluge_whole() {
 /// One file of a pack picked in the file picker, then the unfinished
 /// torrent removed with Deluge's own Remove button, which readies nothing.
 async fn picked_then_removed_in_deluge(metadata_takes: Duration) {
-    // A confirm starts auto-expand, which asks the metadata providers.
-    for base in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-    }
     let (_server, torrent, client) = fake_deluge(&[false; 3]).await;
     torrent.lock().unwrap().lists_from += metadata_takes;
     let db = crate::test_support::in_memory_pool().await;

@@ -468,32 +468,38 @@ impl Drop for BeingSent {
     }
 }
 
-/// One gate per series id: shared by any number of grabs, closed by a
-/// removal. In memory, so it holds within one process (all Ryokan runs
-/// as).
-static SERIES_GATES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<i64, std::sync::Arc<tokio::sync::RwLock<()>>>>,
-> = std::sync::LazyLock::new(Default::default);
+/// One gate per series, by [`gate_key`]: shared by any number of grabs,
+/// closed by a removal. In memory, so it holds within one process (all
+/// Ryokan runs as).
+type SeriesGates = std::collections::HashMap<(usize, i64), std::sync::Arc<tokio::sync::RwLock<()>>>;
+static SERIES_GATES: std::sync::LazyLock<std::sync::Mutex<SeriesGates>> =
+    std::sync::LazyLock::new(Default::default);
 
-fn series_gate(series_id: i64) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+fn series_gate(db: &SqlitePool, series_id: i64) -> std::sync::Arc<tokio::sync::RwLock<()>> {
     SERIES_GATES
         .lock()
         .unwrap()
-        .entry(series_id)
+        .entry(gate_key(db, series_id))
         .or_default()
         .clone()
 }
 
 /// Wait for every grab of the series that is between its row and its
 /// client's answer, and let no other begin until the guard drops.
-pub(crate) async fn close_series_gate(series_id: i64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-    series_gate(series_id).write_owned().await
+pub(crate) async fn close_series_gate(
+    db: &SqlitePool,
+    series_id: i64,
+) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    series_gate(db, series_id).write_owned().await
 }
 
 /// Drop a removed series' gate. A grab still waiting holds its own
 /// handle and finds the series gone once through.
-pub(crate) fn forget_series_gate(series_id: i64) {
-    SERIES_GATES.lock().unwrap().remove(&series_id);
+pub(crate) fn forget_series_gate(db: &SqlitePool, series_id: i64) {
+    SERIES_GATES
+        .lock()
+        .unwrap()
+        .remove(&gate_key(db, series_id));
 }
 
 impl AheadGrab {
@@ -510,7 +516,7 @@ impl AheadGrab {
         grab: GrabAhead<'_>,
         chosen_under: Option<String>,
     ) -> Self {
-        let open = series_gate(grab.series_id).read_owned().await;
+        let open = series_gate(db, grab.series_id).read_owned().await;
         // Asked outright, not read off the insert's error: OR IGNORE
         // drops a hash live for another series before the FK is checked,
         // and an empty hash inserts nothing. A failed read is not "gone".

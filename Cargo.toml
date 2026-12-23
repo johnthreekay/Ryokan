@@ -351,6 +351,17 @@ proptest = "1"
 [profile.test.package."*"]
 opt-level = 1
 
+# `*` leaves out workspace members. The corpus tests run the parser over
+# every vendored title, and it rarely changes.
+[profile.test.package.ryokan-release-title]
+opt-level = 2
+
+# File and line numbers in backtraces, no variables for a debugger
+# (`CARGO_PROFILE_TEST_DEBUG=full` brings them back). With full debug info
+# a test binary is 500 MB or more, and an edit links all of them again.
+[profile.test]
+debug = "line-tables-only"
+
 # The same for `cargo run` and `cargo build`: at opt-level 0 brotli takes
 # half a second on a 6 MB series page.
 [profile.dev.package."*"]

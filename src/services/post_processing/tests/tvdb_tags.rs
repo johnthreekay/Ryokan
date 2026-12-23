@@ -213,21 +213,7 @@ async fn make_tybw_cour(fx: &ImportFixture, id: i64) {
     cour_tags::fixtures::seed_franchise(&fx.db).await;
 }
 
-/// Puts every metadata provider at a dead address: auto-expand asks for the
-/// details of the cours beside a pack's. The addresses stay dead, because a
-/// background refresh can outlive the import.
-fn close_providers() {
-    for provider in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(provider, "http://127.0.0.1:9") };
-    }
-}
-
 async fn import_offline(fx: &ImportFixture) {
-    close_providers();
     post_processing::run_once(&fx.state).await;
 }
 
@@ -1327,7 +1313,6 @@ async fn pick_and_import(
     use std::sync::Arc;
 
     // Confirm starts an auto-expand, which asks for the series' details.
-    close_providers();
     grabbed_torrents::remove(&fx.db, fx.grab_id).await.unwrap();
     let wanted: Vec<usize> = ticked.into_iter().collect();
     let files: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1896,18 +1881,6 @@ fn write_sources_in_folders(fx: &ImportFixture, files: &[&str]) {
     }
 }
 
-/// One pass that reaches no metadata provider, now or in a task it leaves.
-async fn import_with_no_provider(fx: &ImportFixture) {
-    for provider in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(provider, "http://127.0.0.1:9") };
-    }
-    post_processing::run_once(&fx.state).await;
-}
-
 /// Two whole seasons grabbed for the second one's second part: it gets its
 /// twelve episodes, and the first season's `S01E01` to `S01E25` are neither
 /// filed over them nor taken for the season after.
@@ -1923,7 +1896,7 @@ async fn a_pack_of_two_seasons_gives_a_later_part_its_own_episodes_only() {
     write_sources_in_folders(&fx, &files);
     write_named_episode(&fx, REZERO[2].1, 5);
 
-    import_with_no_provider(&fx).await;
+    post_processing::run_once(&fx.state).await;
 
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     assert_eq!(
@@ -1967,7 +1940,7 @@ async fn one_file_ticked_of_two_seasons_is_of_the_season_it_names() {
         );
         install_pool(&fx.state, vec![(1, client, true)]).await;
 
-        import_with_no_provider(&fx).await;
+        post_processing::run_once(&fx.state).await;
 
         let state = state_and_reason(&fx.db, fx.grab_id).await.0;
         assert_eq!(state == "imported", lands, "{hash}: {state}");
@@ -2006,7 +1979,7 @@ async fn every_season_folder_of_a_long_show_is_imported() {
             );
             install_pool(&fx.state, vec![(1, client, true)]).await;
 
-            import_with_no_provider(&fx).await;
+            post_processing::run_once(&fx.state).await;
 
             let state = state_and_reason(&fx.db, fx.grab_id).await;
             assert_eq!(state.0, "imported", "{state:?}");
@@ -2053,7 +2026,7 @@ async fn folders_alone_never_file_the_earlier_part_as_the_later_one() {
         );
         install_pool(&fx.state, vec![(1, client, true)]).await;
 
-        import_with_no_provider(&fx).await;
+        post_processing::run_once(&fx.state).await;
 
         let state = state_and_reason(&fx.db, fx.grab_id).await;
         assert_ne!(state.0, "imported", "{hash}");
@@ -2096,7 +2069,7 @@ async fn a_later_season_ticked_of_a_one_entry_shows_pack_is_its_own() {
         );
         install_pool(&fx.state, vec![(1, client, true)]).await;
 
-        import_with_no_provider(&fx).await;
+        post_processing::run_once(&fx.state).await;
 
         let state = state_and_reason(&fx.db, fx.grab_id).await;
         assert_eq!(state.0, "imported", "{hash}: {state:?}");
@@ -2129,7 +2102,7 @@ async fn a_specials_entry_named_like_a_season_takes_none_of_that_seasons_files()
     make_an_entry_with_no_season(&fx, &entries).await;
     write_sources_in_folders(&fx, &files);
 
-    import_with_no_provider(&fx).await;
+    post_processing::run_once(&fx.state).await;
 
     let state = state_and_reason(&fx.db, fx.grab_id).await;
     assert_eq!(library_bodies(&fx), Vec::<String>::new(), "{state:?}");
@@ -2178,7 +2151,7 @@ async fn folders_numbered_through_the_show_never_file_an_earlier_part() {
     make_third_entry(&fx, &DURARARA, 24).await;
     write_sources_in_folders(&fx, &files);
 
-    import_with_no_provider(&fx).await;
+    post_processing::run_once(&fx.state).await;
 
     let state = state_and_reason(&fx.db, fx.grab_id).await;
     assert_eq!(library_bodies(&fx), Vec::<String>::new(), "{state:?}");

@@ -225,12 +225,6 @@ mod tests {
     /// What a release is linked to with all four cours in the library:
     /// the entry and the episodes, or nothing.
     async fn linked(title: &str, places: &str) -> Option<(i64, Vec<i32>)> {
-        // Nothing here is AniList's to answer.
-        unsafe {
-            std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9");
-            std::env::set_var("JIKAN_API_BASE", "http://127.0.0.1:9");
-            std::env::set_var("RYOKAN_KITSU_API_BASE", "http://127.0.0.1:9");
-        }
         let db = in_memory_pool().await;
         seed_franchise(&db).await;
         anibridge::seed_mappings_for_tests(places).await;

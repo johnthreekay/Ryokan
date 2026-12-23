@@ -7,13 +7,14 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use sqlx::SqlitePool;
 
 use crate::models::config::Config;
 use crate::models::grabbed_torrents;
+use crate::process_wide::ProcessWide;
 use crate::services::library_root::media_root_is_there;
 use crate::services::{backup, health, recycle};
 
@@ -50,7 +51,7 @@ struct Waiting {
 }
 
 /// By grab id: what its import waits for.
-static WAITING: LazyLock<Mutex<HashMap<i64, Waiting>>> = LazyLock::new(Default::default);
+static WAITING: ProcessWide<Mutex<HashMap<i64, Waiting>>> = ProcessWide::new(Default::default);
 
 impl Refusal {
     /// A folder of the library that could not be made.

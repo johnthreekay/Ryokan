@@ -1,3 +1,4 @@
+use crate::process_wide::ProcessWide;
 use crate::services::html::sanitize_rich_description;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -25,11 +26,36 @@ pub use rate_limit::{
     note_external_anilist_response, recent_al_request_count_60s,
 };
 
-const ANILIST_API_DEFAULT: &str = "https://graphql.anilist.co";
+const ANILIST_API_DEFAULT: &str = crate::services::provider_address("https://graphql.anilist.co");
+
+#[cfg(test)]
+thread_local! {
+    static API_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// AniList at `base` for this unit test until the result is dropped. A test
+/// runs on a thread of its own, the tasks it spawns included, so the tests
+/// beside it don't see this as they would the environment.
+#[cfg(test)]
+pub(crate) fn api_for_test(base: String) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            API_FOR_TEST.set(None);
+        }
+    }
+    API_FOR_TEST.set(Some(base));
+    Reset
+}
 
 /// The GraphQL endpoint, overridable by `RYOKAN_ANILIST_API_BASE`. Re-read
 /// on every call so tests can flip it per fixture.
 fn anilist_api_base() -> String {
+    #[cfg(test)]
+    if let Some(base) = API_FOR_TEST.with_borrow(Clone::clone) {
+        return base;
+    }
     std::env::var("RYOKAN_ANILIST_API_BASE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -65,8 +91,8 @@ struct CacheEntry {
     fetched_at: Instant,
 }
 
-static DETAIL_CACHE: LazyLock<RwLock<HashMap<i64, CacheEntry>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static DETAIL_CACHE: ProcessWide<RwLock<HashMap<i64, CacheEntry>>> =
+    ProcessWide::new(|| RwLock::new(HashMap::new()));
 
 /// Put fetched details into the detail cache, keyed by their own id, and
 /// trim it.
@@ -120,8 +146,8 @@ type SearchCacheEntry = (Instant, Vec<AnimeEntry>);
 /// Search result cache, keyed on mode ("al", or "mal" for
 /// `force_mal_fallback`) and normalized query. The modes stay apart because
 /// their entries carry a different `source`, which the UI shows.
-static SEARCH_CACHE: LazyLock<StdMutex<HashMap<String, SearchCacheEntry>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static SEARCH_CACHE: ProcessWide<StdMutex<HashMap<String, SearchCacheEntry>>> =
+    ProcessWide::new(|| StdMutex::new(HashMap::new()));
 
 fn normalize_search_key(force_fallback: bool, query: &str) -> String {
     let folded: String = query

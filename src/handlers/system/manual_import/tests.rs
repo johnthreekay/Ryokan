@@ -1335,7 +1335,6 @@ mod import_router_tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use axum::routing::{get, post};
-    use std::sync::LazyLock;
     use tower::ServiceExt;
 
     use super::super::*;
@@ -1343,12 +1342,6 @@ mod import_router_tests {
     use crate::services::anilist::{self, AnimeEntry};
     use crate::services::manual_import::{CandidateFile, SeriesGroup, parse::TitleSource};
     use crate::test_support::{build_test_app_state, in_memory_pool};
-
-    /// Serializes the env-var flip across tests in this module (nextest
-    /// runs one process per test, so this only matters under plain
-    /// `cargo test`).
-    static ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-        LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     fn router(state: AppState) -> Router {
         Router::new()
@@ -1485,15 +1478,9 @@ mod import_router_tests {
 
     #[tokio::test]
     async fn confirm_runs_the_job_and_page_shows_the_report() {
-        let _gate = ENV_LOCK.lock().await;
         // A closed port for every metadata provider: hydration fails fast
         // and the import carries on as through an outage, offline.
         anilist::reset_state_for_tests();
-        unsafe {
-            std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9");
-            std::env::set_var("JIKAN_API_BASE", "http://127.0.0.1:9");
-            std::env::set_var("RYOKAN_KITSU_API_BASE", "http://127.0.0.1:9");
-        }
         let tmp = tempfile::tempdir().unwrap();
         let media = tmp.path().join("media");
         std::fs::create_dir_all(&media).unwrap();
@@ -1537,11 +1524,6 @@ mod import_router_tests {
         // Ready) and just routes back to the page.
         let resp = post_empty(&app, &format!("/library/import/{id}/confirm"), false).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        unsafe {
-            std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-            std::env::remove_var("JIKAN_API_BASE");
-            std::env::remove_var("RYOKAN_KITSU_API_BASE");
-        }
         anilist::reset_state_for_tests();
     }
 

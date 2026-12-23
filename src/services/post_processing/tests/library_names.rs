@@ -1263,7 +1263,6 @@ async fn a_file_the_scan_filed_under_a_release_is_still_in_doubt() {
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    super::pack_corpus::close_providers();
     let pack = "[Judas] Show Title (Season 1) [BD 1080p]";
     let files = [
         "[Judas] Show Title - S01E01.mkv",

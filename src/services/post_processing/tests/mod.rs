@@ -51,9 +51,7 @@ mod unstamped;
 mod unusable_files;
 mod walk_video_files;
 
-/// Serializes every test that takes the production `POST_PROC_LOCK`,
-/// directly or through `run_once`. A peer holding it makes `run_once`
-/// return early with nothing done, and its assertions fail with no useful
-/// signal.
+/// Serializes the tests that run an import pass. The ffprobe permits are the
+/// process's, and a test that holds them all stops the passes beside it.
 pub(super) static POST_PROC_TEST_SERIALIZER: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));

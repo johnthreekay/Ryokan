@@ -117,20 +117,7 @@ fn videos_in(fx: &ImportFixture, folder: &str) -> Vec<String> {
 /// One import pass, offline. The answer is what was deleted from the
 /// download client.
 async fn import(fx: &ImportFixture, hash: &str, files: &[&str]) -> Vec<String> {
-    no_provider_answers();
     run_recording_deletes(fx, hash, files).await
-}
-
-/// Left set: a series an import adds is refreshed in the background, also
-/// once the test has ended.
-fn no_provider_answers() {
-    for base in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-    }
 }
 
 fn names(files: &[String]) -> Vec<&str> {
@@ -279,7 +266,6 @@ async fn the_season_does_not_widen_what_the_grab_covers() {
         .unwrap()
         .detail;
 
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
     let added = expand_from_files(
         &fx.db,
         &files,
@@ -295,7 +281,6 @@ async fn the_season_does_not_widen_what_the_grab_covers() {
         },
     )
     .await;
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
     assert_eq!(added, 0);
     let routes = grabbed_torrents::get_series_routes(&fx.db, fx.grab_id)
@@ -664,9 +649,7 @@ async fn one_file_ticked_is_read_with_the_rest_of_the_pack() {
         );
         install_pool(&fx.state, vec![(1, client, true)]).await;
 
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         crate::services::post_processing::run_once(&fx.state).await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         assert_eq!(videos_in(&fx, FILM), [on_disk], "{hash}");
         let state = grab_state(&fx, fx.grab_id).await;
@@ -909,7 +892,6 @@ async fn a_routed_series_does_not_widen_what_the_specials_grab_covers() {
             .unwrap()
             .detail;
 
-        no_provider_answers();
         let added = expand_from_files(
             &fx.db,
             files,
@@ -1132,9 +1114,7 @@ async fn a_nameless_episode_ticked_for_a_film_replaces_nothing() {
         )
         .await;
 
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         crate::services::post_processing::run_once(&fx.state).await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         assert_eq!(videos_in(&fx, VIOLET_FILM_DIR), [OLD_BODY], "{hash}");
         assert_eq!(client.deleted(), Vec::<String>::new(), "{hash}");
@@ -1435,7 +1415,6 @@ async fn a_half_episode_of_another_usenet_job_does_not_keep_this_one() {
             vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
         )
         .await;
-        no_provider_answers();
 
         crate::services::post_processing::run_once(&fx.state).await;
 
@@ -1917,7 +1896,6 @@ async fn only_its_own_file_replaces_the_film(pack: Pack) {
     const SECOND_ONE_PIECE_DIR: &str = "One Piece_ Clockwork Island Adventure";
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _placed = placed_on_tvdb(&[]).await;
-    no_provider_answers();
     let files: Vec<&str> = std::iter::once(pack.own)
         .chain(pack.others.iter().copied())
         .collect();

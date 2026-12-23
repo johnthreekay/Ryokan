@@ -8,7 +8,7 @@ use crate::services::anilist::AnimeDetail;
 use crate::services::html::sanitize_rich_description;
 use crate::services::http_body::CappedBody;
 
-const KITSU_API_DEFAULT: &str = "https://kitsu.io/api/edge";
+const KITSU_API_DEFAULT: &str = crate::services::provider_address("https://kitsu.io/api/edge");
 
 /// Kitsu API base, or `RYOKAN_KITSU_API_BASE`. Re-read on every call so
 /// a wiremock fixture can set it per test.

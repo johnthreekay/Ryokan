@@ -1885,15 +1885,6 @@ async fn a_part_numbered_from_1_is_still_upgraded() {
 async fn delete_and_restore(fx: &ImportFixture, bin: &std::path::Path, episode: i32) {
     use crate::handlers::library;
     use axum::extract::{Path, State};
-    // Nothing here may ask a live provider, and background work can outlive
-    // the test.
-    for base in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-    }
     let state = || State(fx.state.clone());
     let deleted = library::episodes::delete_episode_file(
         state(),

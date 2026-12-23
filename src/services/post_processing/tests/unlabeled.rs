@@ -275,14 +275,6 @@ const PACK_FILES: [&str; 3] = [
 /// files ticked, for a library that has better copies of episodes 1 and 2.
 /// Every file of it is on disk.
 pub(super) async fn picked_grab(ticked: &[usize]) -> (ImportFixture, Restarted) {
-    // A confirm starts auto-expand, which asks the metadata providers.
-    for base in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-    }
     let mut fx = seed_import_fixture("other", PACK, &[1], true, &[]).await;
     sqlx::query("DELETE FROM grabbed_torrents")
         .execute(&fx.db)

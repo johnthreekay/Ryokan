@@ -24,6 +24,33 @@ pub const MAX_IN_FLIGHT: usize = 2;
 /// The least time between the starts of two requests to one indexer.
 pub const GAP: Duration = Duration::from_millis(250);
 
+#[cfg(not(any(test, feature = "test-support")))]
+fn gap(_indexer_id: i64) -> Duration {
+    GAP
+}
+
+/// [`GAP`] only for an indexer named to [`keep_gap_for`]: a test's indexer
+/// is a mock server, which needs none.
+#[cfg(any(test, feature = "test-support"))]
+fn gap(indexer_id: i64) -> Duration {
+    if KEEP_GAP.lock().unwrap().contains(&indexer_id) {
+        GAP
+    } else {
+        Duration::ZERO
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static KEEP_GAP: LazyLock<StdMutex<std::collections::HashSet<i64>>> =
+    LazyLock::new(Default::default);
+
+/// Space this indexer's requests in a test as production does. By id, so a
+/// test running beside it isn't slowed.
+#[cfg(any(test, feature = "test-support"))]
+pub fn keep_gap_for(indexer_id: i64) {
+    KEEP_GAP.lock().unwrap().insert(indexer_id);
+}
+
 struct Pace {
     permits: Arc<Semaphore>,
     /// When the next request may start.
@@ -57,7 +84,7 @@ pub async fn turn(indexer_id: i64) -> OwnedSemaphorePermit {
     let start = {
         let mut next = pace.next.lock().unwrap();
         let start = (*next).max(Instant::now());
-        *next = start + GAP;
+        *next = start + gap(indexer_id);
         start
     };
     tokio::time::sleep_until(start).await;
@@ -73,6 +100,7 @@ mod tests {
 
     #[tokio::test]
     async fn requests_to_one_indexer_start_a_gap_apart() {
+        keep_gap_for(7301);
         let begin = Instant::now();
         let mut starts = join_all((0..4).map(|_| async {
             let _turn = turn(7301).await;
@@ -87,6 +115,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_third_request_waits_for_one_of_two_to_be_answered() {
+        keep_gap_for(7302);
         let (first, _second) = (turn(7302).await, turn(7302).await);
         let mut third = std::pin::pin!(turn(7302));
         assert!(
@@ -102,6 +131,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_indexers_queue_does_not_hold_up_another() {
+        keep_gap_for(7303);
         let _busy = (turn(7303).await, turn(7303).await);
         assert!(
             tokio::time::timeout(GAP, turn(7304)).await.is_ok(),

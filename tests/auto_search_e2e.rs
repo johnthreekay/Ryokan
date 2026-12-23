@@ -6796,6 +6796,7 @@ async fn a_series_search_does_not_flood_an_indexer() {
         ryokan::services::indexers::torznab::TorznabIndexer::from_row_arc(&row)
             .expect("indexer must build"),
     ]);
+    pacing::keep_gap_for(row.id);
 
     let mut detail = detail_for(154587, "Sousou no Frieren");
     detail.title_english = "Frieren: Beyond Journey’s End".into();

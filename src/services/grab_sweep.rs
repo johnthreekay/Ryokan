@@ -934,14 +934,6 @@ mod tests {
     /// A walkaway from a three-file pack with two files ticked. Returns the
     /// series.
     async fn walkaway(db: &sqlx::SqlitePool, preview_id: &str) -> i64 {
-        // A commit starts auto-expand, which asks the metadata providers.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let series = crate::test_support::seed_series(db, 305, "Pack Series").await;
         pending_grabs::create(
             db,

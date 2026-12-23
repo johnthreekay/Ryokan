@@ -10,7 +10,6 @@ use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{
     OLD_BODY, ScriptedClient, cache_detail, done_file, landed, seeding, write_library_episode,
 };
-use super::pack_corpus::close_providers;
 use super::run_once::{ImportFixture, install_pool, seed_import_fixture, state_and_reason};
 use crate::models::{grabbed_torrents, metadata_cache};
 use crate::services::anilist::RelatedEntry;
@@ -45,7 +44,6 @@ async fn grabbed_for_the_first_season(
     hash: &str,
     wanted: fn(&str) -> bool,
 ) -> (ImportFixture, Arc<ScriptedClient>) {
-    close_providers();
     let files = pack_files();
     let names: Vec<&str> = files.iter().map(String::as_str).collect();
     let episodes: Vec<i32> = (1..=12).collect();

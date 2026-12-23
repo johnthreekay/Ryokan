@@ -3084,8 +3084,6 @@ struct PickedPackResult {
 /// Commits the picker's choice and runs the import over it.
 async fn import_a_picked_pack(pack: PickedPack<'_>) -> PickedPackResult {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The commit's spawned auto-expand asks a dead address.
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
 
     let media_root = tempfile::TempDir::new().expect("media_root tempdir");
     let source_dir = tempfile::TempDir::new().expect("source tempdir");

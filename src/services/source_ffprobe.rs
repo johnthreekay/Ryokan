@@ -183,21 +183,13 @@ pub async fn probe_uncached(path: &Path) -> Probe {
     if is_stub(path) {
         return Probe::Unknown;
     }
-    let probe = match run_ffprobe(path).await {
+    match run_ffprobe(path).await {
         Run::Json(json) if holds_video(&json) => Probe::Video(ProbeJson(json)),
         Run::Json(json) if lists_streams(&json) => Probe::NoVideo,
         Run::NotMedia => Probe::NoVideo,
         // Not ffprobe's output at all, so not its answer either.
         Run::Json(_) | Run::Failed => Probe::Unknown,
-    };
-    // The import tests' videos are text files, and whether an ffprobe is
-    // installed must not decide them. A test of this answer runs its own
-    // (`with_test_program`).
-    #[cfg(any(test, feature = "test-support"))]
-    if matches!(probe, Probe::NoVideo) && !has_test_program() {
-        return Probe::Unknown;
     }
-    probe
 }
 
 /// How many ffprobe runs may be alive at once, process-wide: the
@@ -314,6 +306,13 @@ async fn run_ffprobe(path: &Path) -> Run {
     if let Ok(program) = TEST_PROGRAM.try_with(Clone::clone) {
         return run_ffprobe_program(&program, path).await;
     }
+    // The tests' videos are text files, and whether an ffprobe is installed
+    // must not decide them. Starting one for each is also slow. A test of
+    // its answer runs its own (`with_test_program`).
+    if cfg!(any(test, feature = "test-support")) {
+        let _permit = FFPROBE_PERMITS.acquire().await;
+        return Run::Failed;
+    }
     run_ffprobe_program(OsStr::new("ffprobe"), path).await
 }
 
@@ -343,15 +342,6 @@ pub(crate) fn program_saying(dir: &Path, seconds: u32) -> std::path::PathBuf {
     std::fs::write(&script, format!("#!/bin/sh\necho '{json}'\n")).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
-}
-
-/// Whether the caller runs inside [`with_test_program`].
-#[cfg(any(test, feature = "test-support"))]
-fn has_test_program() -> bool {
-    #[cfg(test)]
-    return TEST_PROGRAM.try_with(|_| ()).is_ok();
-    #[cfg(not(test))]
-    false
 }
 
 /// [`run_ffprobe`] with the program named: the seam tests use to run a

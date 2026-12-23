@@ -14,7 +14,7 @@ use crate::services::logger;
 /// Default base for the MAL fallback. Tenrai's v1 API has Jikan v4's
 /// schema and needs no auth; Jikan's public API closes October 1, 2026.
 /// `JIKAN_API_BASE` overrides it with any Jikan-v4-compatible base.
-const JIKAN_API: &str = "https://api.tenrai.org/v1";
+const JIKAN_API: &str = crate::services::provider_address("https://api.tenrai.org/v1");
 
 /// Most episode-list pages fetched for one series (100 episodes each).
 const MAX_EPISODE_PAGES: i32 = 50;

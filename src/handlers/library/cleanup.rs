@@ -363,7 +363,7 @@ async fn cleanup_files(
 
     // Refused while an import files into this folder; no import begins
     // until this is done.
-    let _deleting = crate::services::post_processing::deletes_files_of(series_id)
+    let _deleting = crate::services::post_processing::deletes_files_of(&state.db, series_id)
         .ok_or_else(|| IMPORT_RUNNING.to_string())?;
 
     // 1. Downloads. Failing to list the grabs is the one error returned

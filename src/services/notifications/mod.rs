@@ -10,7 +10,7 @@
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
@@ -29,6 +29,7 @@ pub use event::{ALL_EVENT_KINDS, DEFAULT_ON_EVENT_KINDS, LibraryChange, Notifica
 pub use store::list_enabled;
 
 use crate::models::log::LogCategory;
+use crate::process_wide::ProcessWide;
 use crate::services::health::outcomes::{self, Service};
 
 /// Outer ceiling on one provider's send. The provider's own client
@@ -644,11 +645,11 @@ pub async fn emit_classifier_needs_review(
 /// each get their first ping.
 const HEALTH_DEDUP_WINDOW: Duration = Duration::from_secs(60 * 60);
 
-static INDEXER_DOWN_FIRED: LazyLock<StdMutex<HashMap<i64, Instant>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static INDEXER_DOWN_FIRED: ProcessWide<StdMutex<HashMap<i64, Instant>>> =
+    ProcessWide::new(|| StdMutex::new(HashMap::new()));
 
-static DC_UNREACHABLE_FIRED: LazyLock<StdMutex<HashMap<i64, Instant>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static DC_UNREACHABLE_FIRED: ProcessWide<StdMutex<HashMap<i64, Instant>>> =
+    ProcessWide::new(|| StdMutex::new(HashMap::new()));
 
 /// True when the event should fire, and then stamps `now`.
 fn dedup_check(map: &StdMutex<HashMap<i64, Instant>>, id: i64) -> bool {

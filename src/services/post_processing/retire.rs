@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -12,6 +12,7 @@ use super::{
 };
 use crate::models::grabbed_torrents::{self, GrabbedTorrent};
 use crate::models::{config, episode_tags, series};
+use crate::process_wide::ProcessWide;
 use crate::services::own_season::TakenNames;
 use crate::services::{media, recycle};
 
@@ -29,7 +30,7 @@ struct Wait {
 }
 
 /// The grabs [`refused`] was called for, by [`key`].
-static WAITS: LazyLock<Mutex<HashMap<String, Wait>>> = LazyLock::new(Default::default);
+static WAITS: ProcessWide<Mutex<HashMap<String, Wait>>> = ProcessWide::new(Default::default);
 
 /// One grab's name in process-wide state, until it is grabbed again.
 pub(super) fn key(grab: &GrabbedTorrent) -> String {

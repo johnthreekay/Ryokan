@@ -1412,7 +1412,8 @@ async fn another_groups_copy_of_the_same_stream_does_not_replace_the_episode() {
 }
 
 /// Every metadata provider at a dead address, for the rest of the process:
-/// tasks a sync starts can outlive the test.
+/// tasks a sync starts can outlive the test. Set once: a test beside this one
+/// may have put AniList at its mock since.
 fn no_live_providers() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1421,7 +1422,7 @@ fn no_live_providers() {
             "JIKAN_API_BASE",
             "RYOKAN_KITSU_API_BASE",
         ] {
-            // SAFETY: test-only, and nothing else in this binary sets them.
+            // SAFETY: test-only.
             unsafe { std::env::set_var(var, "http://127.0.0.1:9") };
         }
     });
@@ -4535,24 +4536,11 @@ async fn grabbed_for(rig: &Rig) -> Vec<i64> {
     .unwrap()
 }
 
-/// Set for good: a task the sync starts can outlive the test.
-fn close_the_providers() {
-    for api in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        // SAFETY: every test that sets them sets the same value, and no
-        // other test of this binary reads them.
-        unsafe { std::env::set_var(api, "http://127.0.0.1:9") };
-    }
-}
-
 /// A first season's pack is the series', whatever it lists or notes beside
 /// it, with the entry of that name in the library or not.
 #[tokio::test]
 async fn a_first_season_pack_with_its_extras_goes_to_the_series() {
-    close_the_providers();
+    no_live_providers();
     let synonym = |mut detail: AnimeDetail, name: &str| {
         detail.synonyms = vec![name.to_string()];
         detail
@@ -4766,7 +4754,7 @@ async fn a_first_season_pack_with_its_extras_goes_to_the_series() {
 /// season the tag says the first.
 #[tokio::test]
 async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_order() {
-    close_the_providers();
+    no_live_providers();
     // Held to the end: the TVDB seasons are read on every sync.
     let _tables = anibridge::TEST_CACHE_LOCK.lock().await;
     anibridge::seed_tvdb_placements_for_tests(&[

@@ -2105,8 +2105,6 @@ mod tests {
     async fn the_last_seasons_pack_of_one_entry_stays_with_it() {
         use crate::services::cour_tags::fixtures::{HUNTER_2011, make_one_entry_show};
         let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
-        // The neighbor fetch goes to a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let show = crate::test_support::seed_series(&db, HUNTER_2011, "Show Title").await;
         make_one_entry_show(&db, show, HUNTER_2011, "Show Title", Some(148)).await;
@@ -2164,13 +2162,6 @@ mod tests {
     #[tokio::test]
     async fn one_file_of_a_later_seasons_pack_is_read_as_the_packs() {
         use crate::services::cour_tags::fixtures::{HUNTER_2011, make_one_entry_show};
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
         let db = crate::test_support::in_memory_pool().await;
         let show = crate::test_support::seed_series(&db, HUNTER_2011, "Show Title").await;
@@ -2217,8 +2208,6 @@ mod tests {
     /// grab covers the cour's 13 episodes.
     #[tokio::test]
     async fn a_tvdb_tagged_pack_of_a_later_cour_stays_with_it() {
-        // The neighbor fetch goes to a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let cour = crate::test_support::seed_series(&db, 142838, "Show Title Part 2").await;
         let next = crate::test_support::seed_series(&db, 158927, "Show Title Season 2").await;
@@ -2266,7 +2255,6 @@ mod tests {
             &HashSet::new(),
         )
         .await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         assert_eq!(added, 0);
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
@@ -2293,8 +2281,6 @@ mod tests {
             SEPARATION, detail, make_series, seed_franchise,
         };
         let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
-        // The neighbor fetch goes to a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let cour = crate::test_support::seed_series(&db, 1, "Show Title").await;
         make_series(&db, cour, SEPARATION).await;
@@ -2354,7 +2340,6 @@ mod tests {
                 "season {season}"
             );
         }
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
     }
 
     /// The whole way for a II + III pack numbered through: the routes
@@ -2362,8 +2347,6 @@ mod tests {
     /// `37` on the third, which is in the library, as its 1 to 12.
     #[tokio::test]
     async fn a_numbered_through_pack_is_split_between_its_two_seasons() {
-        // The neighbor fetch goes to a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let second = crate::test_support::seed_series(&db, 101338, "Mob Psycho 100 II").await;
         let third = crate::test_support::seed_series(&db, 140439, "Mob Psycho 100 III").await;
@@ -2402,7 +2385,6 @@ mod tests {
             1420,
         )
         .await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         assert_eq!(added, 0, "the third season was there already");
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
@@ -2425,15 +2407,6 @@ mod tests {
     /// videos are.
     #[tokio::test]
     async fn a_next_cours_subtitles_hold_no_episode_of_the_first() {
-        // The neighbor fetch goes to a dead address, for good: the refresh of
-        // an added series outlives the test.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let db = crate::test_support::in_memory_pool().await;
         let first = crate::test_support::seed_series(&db, 990_001, "Quiet Harbor").await;
         crate::test_support::seed_series(&db, 990_002, "Quiet Harbor Cour 2").await;
@@ -2495,13 +2468,6 @@ mod tests {
     /// stays on the list, for the import to say it was missing.
     #[tokio::test]
     async fn a_number_past_the_last_episode_needs_a_file() {
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let numbered = |numbers: &[i32]| -> Vec<String> {
             numbers
                 .iter()
@@ -2563,13 +2529,6 @@ mod tests {
     /// its episode 21, and files of both seasons have no one offset.
     #[tokio::test]
     async fn a_season_tag_places_a_long_series_files_among_its_own_episodes() {
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let db = crate::test_support::in_memory_pool().await;
         let next = crate::test_support::seed_series(&db, 9202, "Show Next").await;
         let long = crate::test_support::seed_series(&db, 9201, "Show").await;
@@ -2639,14 +2598,6 @@ mod tests {
     /// files and the page would show as downloading.
     #[tokio::test]
     async fn a_later_seasons_files_are_not_the_first_seasons_episodes() {
-        // The neighbor fetch goes to a dead address.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let db = crate::test_support::in_memory_pool().await;
         let first = crate::test_support::seed_series(&db, 21507, "Mob Psycho 100").await;
         sqlx::query(
@@ -2716,8 +2667,6 @@ mod tests {
     /// files after its 26th.
     #[tokio::test]
     async fn a_pack_of_every_part_of_the_show_adds_no_later_series() {
-        // The neighbor fetch goes to a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         use crate::test_support::{STONE_OCEAN_2, count_series, in_memory_pool, seed_sequel};
         let db = in_memory_pool().await;
         let part_two = seed_sequel(&db, &STONE_OCEAN_2).await;
@@ -2788,13 +2737,6 @@ mod tests {
     /// so the grab is for none of them.
     #[tokio::test]
     async fn a_pack_without_the_parts_own_files_covers_none_of_its_episodes() {
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
         let db = crate::test_support::in_memory_pool().await;
         let id = crate::test_support::seed_series(&db, 1, "Show Title").await;
@@ -2841,8 +2783,6 @@ mod tests {
     /// many as the next season has, and none of them is its episode.
     #[tokio::test]
     async fn a_pack_of_a_seasons_two_parts_adds_no_later_season() {
-        // The neighbor fetch goes to a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         use crate::test_support::{Sequel, count_series, in_memory_pool, seed_sequel};
         const SECOND_PART: Sequel = Sequel {
             anilist_id: 9303,
@@ -3064,8 +3004,6 @@ mod tests {
     /// episode 1, never Part 3's, whose film it would replace.
     #[tokio::test]
     async fn a_narrowed_part_film_stays_with_its_part() {
-        // The neighbor fetch goes to a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let (second, third, detail) = seed_film_parts(&db).await;
         let title = "[G] Show Title Films (BD 1080p)";
@@ -3092,7 +3030,6 @@ mod tests {
             &HashSet::new(),
         )
         .await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
             .await
@@ -3116,7 +3053,6 @@ mod tests {
     /// no episode of Part 2.
     #[tokio::test]
     async fn a_whole_film_pack_files_each_part_by_its_number() {
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let (second, third, detail) = seed_film_parts(&db).await;
         let title = "[G] Show Title Films (BD 1080p)";
@@ -3153,7 +3089,6 @@ mod tests {
             5200,
         )
         .await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
             .await
@@ -3172,7 +3107,6 @@ mod tests {
     /// split as the tagged pack.
     #[tokio::test]
     async fn a_film_pack_numbered_without_a_tag_files_each_part_by_its_number() {
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let (second, third, detail) = seed_film_parts(&db).await;
         let title = "[G] Show Title [BD 1080p]";
@@ -3210,7 +3144,6 @@ mod tests {
             5200,
         )
         .await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
             .await
@@ -3231,7 +3164,6 @@ mod tests {
     /// Season 1 of twelve episodes in the library, and its grab. Its sequel and
     /// that one's, both of twelve too, are not.
     async fn numbered_through_grab() -> (SqlitePool, i64, i64, AnimeDetail) {
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let first = crate::test_support::seed_series(&db, 9201, "Show Title").await;
         sqlx::query("UPDATE series SET format = 'TV', episodes = 12")
@@ -3323,7 +3255,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(known))
             .mount(&server)
             .await;
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", server.uri()) };
+        let _anilist = crate::services::anilist::api_for_test(server.uri());
 
         let ctx = unknown_ctx();
         let added =
@@ -3435,9 +3367,7 @@ mod tests {
         for (answers, is_its) in [(true, true), (false, false)] {
             let (db, first, grab, detail) = numbered_through_grab().await;
             cache_length(&db, 9202, None).await;
-            if answers {
-                unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", server.uri()) };
-            }
+            let _anilist = answers.then(|| crate::services::anilist::api_for_test(server.uri()));
             let relative = Numbering::relative();
             expand_downloaded(
                 &db, &files, &detail, first, &episodes, grab, title, relative, 600,
@@ -3543,7 +3473,6 @@ mod tests {
     /// is the part's number as an episode, so nothing is routed by number.
     #[tokio::test]
     async fn a_film_pack_numbered_as_specials_routes_nothing_by_number() {
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let (second, third, detail) = seed_film_parts(&db).await;
         let title = "Show.Title.2009.S00.1080p.BluRay";
@@ -3570,7 +3499,6 @@ mod tests {
             &unknown_ctx(),
         )
         .await;
-        unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
 
         let routes = grabbed_torrents::get_series_routes(&db, grab_id)
             .await
@@ -3591,7 +3519,6 @@ mod tests {
     /// marks no episode of the sibling as downloading, nor as covered.
     #[tokio::test]
     async fn a_siblings_special_covers_no_episode_of_it() {
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = crate::test_support::in_memory_pool().await;
         let parent = crate::test_support::seed_series(&db, 100, "Show Title").await;
         let sibling = crate::test_support::seed_series(&db, 201, "Show Title: Lost Harbor").await;
@@ -3645,14 +3572,6 @@ mod tests {
     /// other names say whose it is. It is season 2's, no episode of either.
     #[tokio::test]
     async fn a_special_ticked_alone_goes_to_the_season_it_is_named_as() {
-        // The added series are refreshed in the background.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         let db = crate::test_support::in_memory_pool().await;
         let first = crate::test_support::seed_series(&db, 9102, "Show Title").await;
         sqlx::query("UPDATE series SET format = 'TV', episodes = 12")

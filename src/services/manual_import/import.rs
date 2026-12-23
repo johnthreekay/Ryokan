@@ -15,7 +15,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::Ordering;
 
 use futures_util::FutureExt;
@@ -27,6 +26,7 @@ use crate::AppState;
 use crate::models::{
     config, episode_tags, local_metadata, log::LogCategory, metadata_cache, series,
 };
+use crate::process_wide::ProcessWide;
 use crate::services::jellyfin::MetadataFiles;
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
@@ -39,8 +39,8 @@ use crate::services::{
 
 /// One import at a time (`try_lock`: a second confirm gets "already
 /// running").
-pub static IMPORT_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
+pub static IMPORT_LOCK: ProcessWide<tokio::sync::Mutex<()>> =
+    ProcessWide::new(|| tokio::sync::Mutex::new(()));
 
 /// The scan used the session id as its progress id, and its last event may
 /// still be buffered at confirm time, so the import uses a distinct id.
@@ -334,11 +334,12 @@ async fn resolve_series_row(
 /// imported into it, which can take minutes, and says so. `None` when the
 /// import is stopped first.
 async fn claim_folder(
+    db: &sqlx::SqlitePool,
     series_id: i64,
     title: &str,
     stopped: impl Fn() -> bool,
 ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
-    let claim = post_processing::library_import_into(series_id);
+    let claim = post_processing::library_import_into(db, series_id);
     tokio::pin!(claim);
     let mut said = false;
     loop {
@@ -471,7 +472,7 @@ pub async fn run_import(
         let mut filing = None;
         let existing = group.existing.as_ref().filter(|_| !group.skipped);
         if let Some((id, title)) = existing.map(|e| (e.id, e.title.clone())) {
-            filing = claim_folder(id, &title, stopped).await;
+            filing = claim_folder(&state.db, id, &title, stopped).await;
             if filing.is_none() {
                 report.cancelled = true;
                 break;
@@ -527,7 +528,7 @@ pub async fn run_import(
                 }
             };
         if filing.is_none() {
-            filing = claim_folder(row.id, &row.title, stopped).await;
+            filing = claim_folder(&state.db, row.id, &row.title, stopped).await;
             if filing.is_none() {
                 report.cancelled = true;
                 break;

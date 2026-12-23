@@ -11,6 +11,7 @@
 
 pub mod handlers;
 pub mod models;
+mod process_wide;
 pub mod services;
 
 /// Test scaffolding (pool builder, `AppState` assembler, seeders). Visible

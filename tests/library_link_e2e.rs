@@ -23,7 +23,7 @@ use ryokan::services::grab_commit::commit_grab_and_expand;
 use ryokan::services::library_link::{
     LibraryLinkOutcome, ReleaseFiles, resolve_or_add_series_for_grab,
 };
-use ryokan::services::{anibridge, anilist, grab_sweep, library_add};
+use ryokan::services::{anibridge, anilist, grab_sweep, library_add, logger};
 use ryokan::test_support::{build_test_app_state, count_series, in_memory_pool, seed_series};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -1761,7 +1761,8 @@ impl Film {
 /// and of the entries it is related to.
 async fn anilist_naming(hit: &Film) -> MockServer {
     let mock = al_mock_server().await;
-    anilist::clear_search_cache_for_tests();
+    // One entry has other relations from test to test.
+    anilist::clear_detail_cache_for_tests().await;
     let neighbors: Vec<_> = hit.relations.iter().map(|(_, film)| film.json()).collect();
     for (query, body) in [
         ("SEARCH_MATCH", json!({ "Page": { "media": [hit.json()] } })),
@@ -2937,6 +2938,9 @@ impl Library {
         sizes: &[i64],
         wanted: Option<&[usize]>,
     ) -> String {
+        // The import routes a pack once an hour, told by its grab's id, hash
+        // and second, which two tests' grabs can share.
+        logger::clear_windows_for_tests();
         let download = tempfile::TempDir::new().unwrap();
         let taken = wanted.map_or_else(|| (0..files.len()).collect(), <[usize]>::to_vec);
         for index in &taken {

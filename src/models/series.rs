@@ -700,7 +700,7 @@ pub async fn remove_listing_live_grabs(
     db: &SqlitePool,
     id: i64,
 ) -> Result<Vec<crate::models::grabbed_torrents::DepartedGrab>, sqlx::Error> {
-    let _closed = crate::models::grabbed_torrents::close_series_gate(id).await;
+    let _closed = crate::models::grabbed_torrents::close_series_gate(db, id).await;
     crate::models::grabbed_torrents::hand_shared_grabs_to_siblings(db, id, None).await?;
 
     sqlx::query("DELETE FROM series_metadata_cache WHERE series_id = ?")
@@ -740,7 +740,7 @@ pub async fn remove_listing_live_grabs(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    crate::models::grabbed_torrents::forget_series_gate(id);
+    crate::models::grabbed_torrents::forget_series_gate(db, id);
     Ok(departed)
 }
 

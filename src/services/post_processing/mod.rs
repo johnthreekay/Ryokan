@@ -2,11 +2,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
+use sqlx::SqlitePool;
+
 use crate::AppState;
+use crate::models::grabbed_torrents::gate_key;
 use crate::models::log::LogCategory;
 use crate::models::{
     config, episode_tags, grabbed_torrents, local_metadata, metadata_cache, series,
 };
+use crate::process_wide::ProcessWide;
 use crate::services::download_client::DownloadClient;
 use crate::services::health::outcomes::{Unseen, download_unseen};
 use crate::services::jellyfin::MetadataFiles;
@@ -74,10 +78,11 @@ pub const UNUSABLE_FILE_REASON: &str = "unusable_file";
 /// Ryokan).
 pub const IMPORT_STALL_BOOT_GRACE_SECS: i64 = 15 * 60;
 
-pub(crate) static POST_PROC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(()));
+/// One import pass at a time, held for all of it.
+pub(crate) static POST_PROC_LOCK: ProcessWide<tokio::sync::Mutex<()>> =
+    ProcessWide::new(|| tokio::sync::Mutex::new(()));
 
-/// One gate per series, by library id: held open by each download imported
+/// One gate per series, by [`gate_key`]: held open by each download imported
 /// into the series' folder, shut by a deletion of that folder and by
 /// Library Import while it places files there. The download and the
 /// deletion never wait for it ([`files_into`], [`deletes_files_of`]):
@@ -85,15 +90,15 @@ pub(crate) static POST_PROC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
 /// a deleted folder again for its sidecars. Library Import does
 /// ([`library_import_into`]): each importer looks for the episode's file
 /// and then places its own, so two at once would put one over the other.
-static SERIES_FOLDER_GATES: LazyLock<
-    std::sync::Mutex<HashMap<i64, std::sync::Arc<tokio::sync::RwLock<()>>>>,
-> = LazyLock::new(Default::default);
+type FolderGates = HashMap<(usize, i64), std::sync::Arc<tokio::sync::RwLock<()>>>;
+static SERIES_FOLDER_GATES: LazyLock<std::sync::Mutex<FolderGates>> =
+    LazyLock::new(Default::default);
 
-fn series_folder_gate(series_id: i64) -> std::sync::Arc<tokio::sync::RwLock<()>> {
+fn series_folder_gate(db: &SqlitePool, series_id: i64) -> std::sync::Arc<tokio::sync::RwLock<()>> {
     SERIES_FOLDER_GATES
         .lock()
         .unwrap()
-        .entry(series_id)
+        .entry(gate_key(db, series_id))
         .or_default()
         .clone()
 }
@@ -101,21 +106,27 @@ fn series_folder_gate(series_id: i64) -> std::sync::Arc<tokio::sync::RwLock<()>>
 /// Claim the series' folder for an import, until the guard drops.
 /// `None` while its files are being deleted or Library Import is placing
 /// files there: the import does not begin.
-fn files_into(series_id: i64) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-    series_folder_gate(series_id).try_read_owned().ok()
+fn files_into(db: &SqlitePool, series_id: i64) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+    series_folder_gate(db, series_id).try_read_owned().ok()
 }
 
 /// Claim the series' folder for deleting it, until the guard drops.
 /// `None` while a download or Library Import is filing into it.
-pub(crate) fn deletes_files_of(series_id: i64) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
-    series_folder_gate(series_id).try_write_owned().ok()
+pub(crate) fn deletes_files_of(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    series_folder_gate(db, series_id).try_write_owned().ok()
 }
 
 /// Claim the series' folder for Library Import, until the guard drops. Waits
 /// for a download being imported into it, and keeps the next one out from
 /// the moment it is asked for: that download is imported by a later pass.
-pub(crate) async fn library_import_into(series_id: i64) -> tokio::sync::OwnedRwLockWriteGuard<()> {
-    series_folder_gate(series_id).write_owned().await
+pub(crate) async fn library_import_into(
+    db: &SqlitePool,
+    series_id: i64,
+) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    series_folder_gate(db, series_id).write_owned().await
 }
 
 /// Serializes `scan_library_for_unclassified`: the supervised sweep awaits
@@ -3056,7 +3067,7 @@ async fn import_torrent(
     // siblings a pack is filed under are claimed here.
     let mut _filing_siblings = Vec::new();
     for route in routes.iter().filter(|r| r.series_id != grab.series_id) {
-        match files_into(route.series_id) {
+        match files_into(&state.db, route.series_id) {
             Some(claim) => _filing_siblings.push(claim),
             None => return Ok(ImportOutcome::NotReady),
         }
@@ -5612,7 +5623,7 @@ pub async fn write_series_sidecars(state: &AppState, series_id: i64) -> Result<(
 /// Not waited on by an import or a deletion of the same folder: `Ok` and
 /// nothing written while the series' files are being deleted.
 pub async fn refresh_series_sidecars(state: &AppState, series_id: i64) -> Result<(), String> {
-    let Some(_folder) = files_into(series_id) else {
+    let Some(_folder) = files_into(&state.db, series_id) else {
         return Ok(());
     };
     write_sidecars(state, series_id, true).await
@@ -6241,7 +6252,7 @@ async fn import_pending(
 
         // The series is being removed with its files, and the row goes with
         // it, or Library Import is placing files there: next pass.
-        let Some(_filing) = files_into(grab.series_id) else {
+        let Some(_filing) = files_into(&state.db, grab.series_id) else {
             continue;
         };
         // A move would take the files out from under a torrent that is not

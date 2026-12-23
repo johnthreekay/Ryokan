@@ -1839,14 +1839,6 @@ mod tests {
     /// skips nothing: only where that one was narrowed is there a choice.
     #[tokio::test]
     async fn commit_says_whether_a_person_chose_among_the_files() {
-        // A commit starts auto-expand, which asks the metadata providers.
-        for base in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-        }
         const TITLE: &str = "[G] Show 01-02 [1080p]";
         let one = ["", "[G] Show - 02.mkv"];
         let both = ["[G] Show - 01.mkv", "[G] Show - 02.mkv"];
@@ -3304,8 +3296,6 @@ mod tests {
     /// The picker's commit with three files of a 250-file pack ticked.
     #[tokio::test]
     async fn commit_records_the_ticked_files_under_the_series_own_numbers() {
-        // The spawned auto-expand asks a dead address.
-        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
         let db = in_memory_pool().await;
         let series_id = seed_sequel(&db, &NARUTO_SHIPPUDEN).await;
         let state = build_test_app_state(db.clone(), None);
@@ -3352,13 +3342,6 @@ mod tests {
     /// names, also when nothing of the other one is ticked beside it.
     #[tokio::test]
     async fn commit_records_no_episode_for_another_seasons_file() {
-        for provider in [
-            "RYOKAN_ANILIST_API_BASE",
-            "JIKAN_API_BASE",
-            "RYOKAN_KITSU_API_BASE",
-        ] {
-            unsafe { std::env::set_var(provider, "http://127.0.0.1:9") };
-        }
         let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
         let db = in_memory_pool().await;
         let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;

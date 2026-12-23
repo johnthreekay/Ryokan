@@ -1050,9 +1050,9 @@ async fn adding_the_anilist_entry_of_a_mal_series_still_promotes_it() {
     let node = media(41041, Some(51041), "One Entry");
     anilist_has(&fx.mock, 41041, node.clone()).await;
     anilist_lists_for_mal(&fx.mock, 51041, vec![node]).await;
-    anilist_has(&fx.mock, 41042, media(41042, Some(51042), "No Answer")).await;
+    anilist_has(&fx.mock, 41052, media(41052, Some(51052), "No Answer")).await;
 
-    for (anilist_id, mal_id, folder) in [(41041, 51041, "One Folder"), (41042, 51042, "No Folder")]
+    for (anilist_id, mal_id, folder) in [(41041, 51041, "One Folder"), (41052, 51052, "No Folder")]
     {
         let mal_only = seed_series(&fx.db, -mal_id, folder).await;
         sqlx::query("UPDATE series SET mal_id = ? WHERE id = ?")

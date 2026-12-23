@@ -23,18 +23,6 @@ use crate::services::identify::{FranchiseGraph, GraphNode};
 use crate::services::source::ClassificationResult;
 use crate::services::{anibridge, anime_relations, grab_commit, post_processing};
 
-/// Point every metadata provider at a dead address, for good: a background
-/// task can outlive the test that started it.
-pub(super) fn close_providers() {
-    for base in [
-        "RYOKAN_ANILIST_API_BASE",
-        "JIKAN_API_BASE",
-        "RYOKAN_KITSU_API_BASE",
-    ] {
-        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
-    }
-}
-
 fn corpus(file: &str) -> BufReader<GzDecoder<std::fs::File>> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/animetosho-corpus")
@@ -141,7 +129,6 @@ async fn grabbed_as(
     (title, files): (String, Vec<String>),
     episodes: &[i32],
 ) -> GrabbedPack {
-    close_providers();
     let graph = graph();
     let around = graph.around(target).unwrap();
     let node = |id: i64| graph.nodes.iter().find(|n| n.id == id).unwrap();

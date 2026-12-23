@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::process_wide::ProcessWide;
 use crate::services::numbering::TagSeason;
 
 mod season_request;
@@ -123,13 +124,13 @@ fn read_disk_cache_unconditional() -> Option<Vec<u8>> {
 }
 
 /// The loaded mappings. Downloads are serialized by `DOWNLOAD_LOCK`.
-static CACHE: LazyLock<RwLock<Option<CacheState>>> = LazyLock::new(|| RwLock::new(None));
+static CACHE: ProcessWide<RwLock<Option<CacheState>>> = ProcessWide::new(|| RwLock::new(None));
 
 /// Set by a process that loads the mappings ([`expect_mappings`]). There,
 /// tables not in yet mean "unknown", not "unmapped"
 /// ([`tvdb_placements_if_loaded`]). A process that never loads them (a
 /// test, a one-shot command) has none to wait for.
-static EXPECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EXPECTED: ProcessWide<std::sync::atomic::AtomicBool> = ProcessWide::new(Default::default);
 
 /// Say that this process loads the mappings. Called before the load and
 /// the background tasks start.
@@ -141,8 +142,8 @@ static DOWNLOAD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// When the last download failed, cleared by the next success. With no
 /// usable copy every shim request calls `ensure_loaded`; this keeps that to
 /// one attempt a minute.
-static LAST_FAILED_DOWNLOAD: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
+static LAST_FAILED_DOWNLOAD: ProcessWide<std::sync::Mutex<Option<std::time::Instant>>> =
+    ProcessWide::new(Default::default);
 const DOWNLOAD_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 fn download_failed_recently() -> bool {
@@ -1039,9 +1040,9 @@ pub async fn add_tvdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64,
     }
 }
 
-/// Serializes tests that replace the process-wide cache under plain
-/// `cargo test` (threads, not nextest's processes). Hold it from the seed
-/// to the last read.
+/// Serializes the integration tests that replace the process-wide cache under
+/// plain `cargo test` (threads, not nextest's processes). Hold it from the
+/// seed to the last read. A unit test has a cache of its own.
 #[cfg(any(test, feature = "test-support"))]
 pub static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -2923,19 +2924,17 @@ mod tests {
         assert!(cache.tmdb_to_anime.contains_key(&(700, 1)));
     }
 
-    // Disk-cache helpers. These set env vars without `ENV_LOCK`, relying
-    // on nextest's one process per test.
-
     use std::time::SystemTime;
 
-    /// Point `RYOKAN_ANIBRIDGE_CACHE_DIR` at a fresh tempdir, kept alive by
-    /// the returned handle.
-    fn anibridge_cache_tmpdir() -> tempfile::TempDir {
+    /// Point `RYOKAN_ANIBRIDGE_CACHE_DIR` at a fresh tempdir while both are
+    /// held.
+    fn anibridge_cache_tmpdir() -> (tempfile::TempDir, tokio::sync::MutexGuard<'static, ()>) {
+        let guard = super::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         unsafe {
             std::env::set_var("RYOKAN_ANIBRIDGE_CACHE_DIR", tmp.path());
         }
-        tmp
+        (tmp, guard)
     }
 
     #[test]
@@ -2945,7 +2944,7 @@ mod tests {
 
     #[test]
     fn cache_file_path_uses_env_var_override_when_set() {
-        let tmp = anibridge_cache_tmpdir();
+        let (tmp, _guard) = anibridge_cache_tmpdir();
         let path = cache_file_path();
         assert_eq!(path, tmp.path().join("mappings.json"));
     }

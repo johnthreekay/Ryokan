@@ -6,8 +6,10 @@
 //! `classify_anilist_failure` is the failure taxonomy (throttle, unavailable,
 //! not found) the MAL fallback keys on.
 
-use std::sync::{LazyLock, Mutex as StdMutex};
+use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::process_wide::ProcessWide;
 
 /// Cooldown after a 429/5xx when AniList sends no `Retry-After` (which is
 /// otherwise used, capped at `ANILIST_COOLDOWN_MAX`).
@@ -44,24 +46,25 @@ struct RateLimitState {
     reset_at: Option<Instant>,
 }
 
-static RATE_LIMIT_STATE: LazyLock<StdMutex<Option<RateLimitState>>> =
-    LazyLock::new(|| StdMutex::new(None));
+static RATE_LIMIT_STATE: ProcessWide<StdMutex<Option<RateLimitState>>> =
+    ProcessWide::new(|| StdMutex::new(None));
 
 /// When the last AniList request went out, for the minimum spacing that
 /// keeps a relation walk under AniList's burst limiter (documented, but not in
 /// the headers).
-static LAST_AL_REQUEST: LazyLock<StdMutex<Option<Instant>>> = LazyLock::new(|| StdMutex::new(None));
+static LAST_AL_REQUEST: ProcessWide<StdMutex<Option<Instant>>> =
+    ProcessWide::new(|| StdMutex::new(None));
 
 /// AniList is in cooldown until this instant. Checked before every request so
 /// a throttled AniList costs no round trip.
-static ANILIST_COOLDOWN_UNTIL: LazyLock<StdMutex<Option<Instant>>> =
-    LazyLock::new(|| StdMutex::new(None));
+static ANILIST_COOLDOWN_UNTIL: ProcessWide<StdMutex<Option<Instant>>> =
+    ProcessWide::new(|| StdMutex::new(None));
 
 /// This process's AniList requests in the last 60 seconds, reported on a 429.
 /// A count well under the cap means something else on the same IP (an
 /// anilist.co tab, a second instance) spent the budget.
-static RECENT_AL_REQUESTS: LazyLock<StdMutex<std::collections::VecDeque<Instant>>> =
-    LazyLock::new(|| StdMutex::new(std::collections::VecDeque::new()));
+static RECENT_AL_REQUESTS: ProcessWide<StdMutex<std::collections::VecDeque<Instant>>> =
+    ProcessWide::new(|| StdMutex::new(std::collections::VecDeque::new()));
 
 /// Bound on `RECENT_AL_REQUESTS` against a runaway loop. Pacing keeps the
 /// 60s window far below it.
@@ -162,6 +165,16 @@ fn decide_wait(
 /// relation walk fired unpaced trips the burst limiter even under the
 /// per-minute limit, and costs a minute of cooldown.
 pub(super) async fn throttle_before_anilist_request() {
+    // A test's mock server has no limit to keep to.
+    #[cfg(any(test, feature = "test-support"))]
+    if cfg!(test) || super::anilist_api_base() != super::ANILIST_API_DEFAULT {
+        record_recent_al_request(Instant::now());
+        return;
+    }
+    wait_for_turn().await;
+}
+
+async fn wait_for_turn() {
     // One caller at a time through decide / sleep / stamp. Otherwise
     // concurrent callers read the same `LAST_AL_REQUEST`, compute the same
     // wait and fire together: the burst this exists to prevent.
@@ -403,9 +416,9 @@ pub(super) fn set_cooldown_until_now_plus(dur: Duration) {
     }
 }
 
-/// Clear the process-wide cooldown and header snapshot, which a test's 429
-/// would otherwise leave for the next test. Call at entry and exit of tests on
-/// the AniList HTTP path.
+/// Clear the process-wide cooldown, header snapshot and search memo, which a
+/// test's 429 or its answer to a title would otherwise leave for the next
+/// test. Call at entry and exit of tests on the AniList HTTP path.
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_state_for_tests() {
     if let Ok(mut g) = ANILIST_COOLDOWN_UNTIL.lock() {
@@ -414,6 +427,7 @@ pub fn reset_state_for_tests() {
     if let Ok(mut g) = RATE_LIMIT_STATE.lock() {
         *g = None;
     }
+    super::clear_search_cache_for_tests();
 }
 
 /// The first GraphQL error message in an AniList response body.
@@ -611,11 +625,11 @@ mod tests {
         let (a, b) = runtime.block_on(async {
             tokio::join!(
                 async {
-                    throttle_before_anilist_request().await;
+                    wait_for_turn().await;
                     start.elapsed()
                 },
                 async {
-                    throttle_before_anilist_request().await;
+                    wait_for_turn().await;
                     start.elapsed()
                 },
             )

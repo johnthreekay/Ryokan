@@ -86,3 +86,13 @@ pub mod source_groups;
 pub mod source_temporal;
 
 pub mod user_score;
+
+/// A metadata provider's address. The unit tests get a closed port, so that
+/// none of them asks the real one.
+pub(crate) const fn provider_address(live: &'static str) -> &'static str {
+    if cfg!(test) {
+        "http://127.0.0.1:9"
+    } else {
+        live
+    }
+}
