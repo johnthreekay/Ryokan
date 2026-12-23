@@ -441,6 +441,39 @@ async fn restore_conflict_and_missing_location_outcomes() {
     );
 }
 
+/// The entry then still holds what its manifest says, and nothing is in
+/// the way of the next try.
+#[tokio::test]
+async fn a_restore_that_fails_part_way_puts_the_files_back_in_the_bin() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let media_root = tmp.path().join("media");
+    let (season, video) = seed_series(tmp.path());
+    let bin = tmp.path().join("recycle");
+    let bin_s = bin.to_str().unwrap();
+    let RecycleOutcome::Recycled { entry_id } =
+        recycle(&db, bin_s, RecycleKind::Episode, Some(1), "Show", &video)
+            .await
+            .unwrap()
+    else {
+        panic!("expected Recycled");
+    };
+    let entry = find_entry(bin_s, &entry_id).await.unwrap().unwrap();
+    let (last, moved_first) = entry.manifest.files.split_last().unwrap();
+    assert!(!moved_first.is_empty());
+    fs::remove_file(entry.dir.join(last)).unwrap();
+
+    let err = restore(bin_s, &entry_id, media_root.to_str().unwrap())
+        .await
+        .unwrap_err();
+
+    assert!(err.contains("restore move"), "{err}");
+    for file in moved_first {
+        assert!(entry.dir.join(file).is_file(), "{file} left the bin");
+        assert!(!season.join(file).exists(), "{file} is in the library");
+    }
+}
+
 #[tokio::test]
 async fn restore_series_folder_round_trips() {
     let db = test_support::in_memory_pool().await;
@@ -1151,6 +1184,62 @@ fn an_episode_that_cannot_be_removed_keeps_its_companions() {
     assert!(video.is_file());
     assert!(season.join("Show - S01E07.nfo").is_file());
     assert!(season.join("Show - S01E07.en.srt").is_file());
+    assert!(fs::read_dir(&bin).unwrap().next().is_none());
+}
+
+/// What fails here is the copy, on a bin on another disk: the companions
+/// are in the bin by then.
+#[test]
+fn an_episode_that_cannot_be_copied_leaves_nothing_in_the_bin() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let (season, video) = seed_series(tmp.path());
+    fs::set_permissions(&video, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&video).is_ok() {
+        return; // root reads it all the same
+    }
+    let bin = tmp.path().join("recycle");
+
+    let out = recycle_blocking(
+        bin.to_str().unwrap(),
+        RecycleKind::Episode,
+        Some(1),
+        "Show",
+        &video,
+        None,
+        true,
+    );
+
+    assert!(matches!(out, Err(InnerErr::Io(_))));
+    assert!(video.is_file());
+    assert!(season.join("Show - S01E07.nfo").is_file());
+    assert!(fs::read_dir(&bin).unwrap().next().is_none());
+}
+
+/// An entry with no manifest is one the page can't list or restore. The
+/// folder's name is the manifest's own temp name, so writing it fails.
+#[tokio::test]
+async fn a_folder_the_bin_cannot_record_goes_back() {
+    let db = test_support::in_memory_pool().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let series = tmp.path().join("media").join("manifest.json.tmp");
+    let video = series.join("Season 01").join("Show - S01E07.mkv");
+    write(&video, b"video-bytes-0123456789");
+    let bin = tmp.path().join("recycle");
+
+    let out = recycle(
+        &db,
+        bin.to_str().unwrap(),
+        RecycleKind::SeriesFolder,
+        Some(1),
+        "Show",
+        &series,
+    )
+    .await;
+
+    let error = out.unwrap_err();
+    assert!(error.contains("write manifest failed"), "{error}");
+    assert_eq!(fs::read(&video).unwrap(), b"video-bytes-0123456789");
     assert!(fs::read_dir(&bin).unwrap().next().is_none());
 }
 

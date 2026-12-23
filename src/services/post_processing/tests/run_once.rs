@@ -1239,66 +1239,76 @@ async fn downloads_that_fail_in_one_pass_are_one_failure_of_the_daily_limit() {
 }
 
 #[tokio::test]
-async fn run_once_keeps_a_failed_download_when_the_client_switch_is_off() {
+async fn run_once_keeps_a_failed_download_it_is_not_to_remove() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The client's "Remove Failed Downloads" off: the grab still fails and
-    // blocklists, the item stays in the client.
-    let db = in_memory_pool().await;
-    seed_config(&db).await;
-    let series_id = seed_series(&db, 1, "Show").await;
-    let g = grabbed_torrents::record_grab(&db, "keephash", "rel", series_id, &[1], false)
-        .await
-        .unwrap()
-        .unwrap();
-    let dc_id = insert_dc(
-        &db,
-        DownloadClientForm {
-            name: "default",
-            kind: "qbittorrent",
-            url: "http://q",
-            username: "",
-            password: "",
-            label: "",
-            download_path: "",
-            enabled: true,
-            is_default: true,
-        },
-    )
-    .await
-    .unwrap();
-    crate::models::download_clients::set_remove_failed(&db, dc_id, false)
-        .await
-        .unwrap();
-    grabbed_torrents::set_download_client(&db, g, Some(dc_id))
+    // The client's "Remove Failed Downloads" off, or a private tracker's
+    // seed rules on the grab: it still fails and blocklists, the item
+    // stays in the client.
+    for (remove_failed, seed_rules) in [(false, false), (true, true)] {
+        let db = in_memory_pool().await;
+        seed_config(&db).await;
+        let series_id = seed_series(&db, 1, "Show").await;
+        let g = grabbed_torrents::record_grab(&db, "keephash", "rel", series_id, &[1], false)
+            .await
+            .unwrap()
+            .unwrap();
+        let dc_id = insert_dc(
+            &db,
+            DownloadClientForm {
+                name: "default",
+                kind: "qbittorrent",
+                url: "http://q",
+                username: "",
+                password: "",
+                label: "",
+                download_path: "",
+                enabled: true,
+                is_default: true,
+            },
+        )
         .await
         .unwrap();
-    let state = build_test_app_state(db.clone(), None);
-    let default_client = Arc::new(RecordingClient::new(vec![fake_torrent(
-        "keephash",
-        DownloadItemState::Errored,
-    )]));
-    install_pool(
-        &state,
-        vec![(
-            dc_id,
-            default_client.clone() as Arc<dyn DownloadClient>,
-            true,
-        )],
-    )
-    .await;
-
-    post_processing::run_once(&state).await;
-
-    let final_state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+        crate::models::download_clients::set_remove_failed(&db, dc_id, remove_failed)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE grabbed_torrents SET download_client_id = ?, respect_seed_rules = ? WHERE id = ?",
+        )
+        .bind(dc_id)
+        .bind(seed_rules)
         .bind(g)
-        .fetch_one(&db)
+        .execute(&db)
         .await
         .unwrap();
-    assert_eq!(final_state, "failed");
-    assert!(
-        default_client.deleted().is_empty(),
-        "the item stays in the client when its remove-failed switch is off"
-    );
+        let state = build_test_app_state(db.clone(), None);
+        let default_client = Arc::new(RecordingClient::new(vec![fake_torrent(
+            "keephash",
+            DownloadItemState::Errored,
+        )]));
+        install_pool(
+            &state,
+            vec![(
+                dc_id,
+                default_client.clone() as Arc<dyn DownloadClient>,
+                true,
+            )],
+        )
+        .await;
+
+        post_processing::run_once(&state).await;
+
+        let final_state: String =
+            sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+                .bind(g)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(final_state, "failed");
+        assert!(
+            default_client.deleted().is_empty(),
+            "the item stays: remove_failed={remove_failed} seed_rules={seed_rules}"
+        );
+    }
 }
 
 #[tokio::test]

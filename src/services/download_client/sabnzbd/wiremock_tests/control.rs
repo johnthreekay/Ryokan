@@ -167,34 +167,30 @@ async fn delete_surfaces_error_when_both_queue_and_history_fail() {
 }
 
 #[tokio::test]
-async fn delete_with_delete_files_true_passes_del_files_one_to_sab() {
+async fn a_delete_tells_sab_whether_the_files_go() {
     // `del_files=1` removes a failed job's incomplete folder. A finished
     // job's output stays either way (`client_cleanup::delete_with_files`).
-    let (server, client) = new_fixture().await;
-    Mock::given(method("GET"))
-        .and(path("/api"))
-        .and(query_param("mode", "history"))
-        .and(query_param("name", "delete"))
-        .and(query_param("del_files", "1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status": true,
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/api"))
-        .and(query_param("mode", "queue"))
-        .and(query_param("name", "delete"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status": false,
-        })))
-        .mount(&server)
-        .await;
+    for (delete_files, del_files) in [(true, "1"), (false, "0")] {
+        let (server, client) = new_fixture().await;
+        for (mode, took_it) in [("queue", false), ("history", true)] {
+            Mock::given(method("GET"))
+                .and(path("/api"))
+                .and(query_param("mode", mode))
+                .and(query_param("name", "delete"))
+                .and(query_param("del_files", del_files))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": took_it,
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
 
-    client
-        .delete("SABnzbd_nzo_done", true)
-        .await
-        .expect("history-fallback delete with del_files=1 must succeed");
+        client
+            .delete("SABnzbd_nzo_done", delete_files)
+            .await
+            .expect("history has the job");
+    }
 }
 
 #[tokio::test]

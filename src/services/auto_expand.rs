@@ -3829,6 +3829,7 @@ mod tests {
     /// A BD batch whose title names no range or batch marker is recorded as
     /// `[1]`, not a batch. Its twelve files widen the grab to 1..=12 and
     /// make it a batch, or the import refuses every file past episode 1.
+    /// Its special is no episode 13.
     #[tokio::test]
     async fn expand_corrects_grab_row_when_title_misses_batch_indicators() {
         let db = crate::test_support::in_memory_pool().await;
@@ -3868,7 +3869,7 @@ mod tests {
         .expect("grab inserted");
 
         let parent_detail = empty_anime_detail(99041, "Land of the Lustrous", Some(12));
-        let filenames: Vec<String> = (1..=12)
+        let mut filenames: Vec<String> = (1..=12)
             .map(|n| {
                 format!(
                     "[Group] Land of the Lustrous - {:02} (BD 1080p Hi10 FLAC).mkv",
@@ -3876,6 +3877,7 @@ mod tests {
                 )
             })
             .collect();
+        filenames.push("[Group] Land of the Lustrous - S00E13 (BD 1080p Hi10 FLAC).mkv".into());
         let parent_episode_numbers: Vec<i32> = vec![1];
 
         let ctx = AutoExpandGrabContext {
@@ -3907,7 +3909,7 @@ mod tests {
         assert_eq!(
             eps,
             (1..=12).collect::<Vec<i32>>(),
-            "grab row should be corrected to cover all 12 discovered episodes"
+            "grab row should be corrected to cover the 12 discovered episodes"
         );
         assert_eq!(row.1, 1, "grab row should be flipped to is_batch=true");
     }

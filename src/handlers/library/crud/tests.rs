@@ -1586,35 +1586,37 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn refuses_traversal_when_resolved_path_escapes_media_root() {
-        // `folder_name = "../escape"` must not delete outside the media
-        // root.
-        let tmp = TempDir::new().expect("tempdir");
-        let media_root = tmp.path().join("media");
-        let escape = tmp.path().join("escape");
-        std::fs::create_dir(&media_root).unwrap();
-        std::fs::create_dir(&escape).unwrap();
-        // Must survive. The target must exist for canonicalize().
-        let sentinel = escape.join("sentinel.txt");
-        std::fs::write(&sentinel, b"do not delete").unwrap();
+        // Neither a `..` in the folder's name nor a link in its place
+        // leads a delete outside the media root.
+        for (anilist_id, folder_name) in [(1001, "../escape"), (1002, "Linked")] {
+            let tmp = TempDir::new().expect("tempdir");
+            let media_root = tmp.path().join("media");
+            let escape = tmp.path().join("escape");
+            std::fs::create_dir(&media_root).unwrap();
+            std::fs::create_dir(&escape).unwrap();
+            std::os::unix::fs::symlink(&escape, media_root.join("Linked")).unwrap();
+            // Must survive. The target must exist for canonicalize().
+            let sentinel = escape.join("sentinel.txt");
+            std::fs::write(&sentinel, b"do not delete").unwrap();
 
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 1001, "Show").await;
-        override_folder_name(&db, series_id, "../escape").await;
-        save_media_root(&db, media_root.to_str().unwrap()).await;
-        let state = build_test_app_state(db.clone(), None);
+            let db = in_memory_pool().await;
+            let series_id = seed_series(&db, anilist_id, "Show").await;
+            override_folder_name(&db, series_id, folder_name).await;
+            save_media_root(&db, media_root.to_str().unwrap()).await;
+            let state = build_test_app_state(db.clone(), None);
 
-        let form = super::super::RemoveSeriesForm {
-            id: series_id,
-            delete_files: Some(true),
-            add_exclusion: None,
-        };
-        let resp = remove_series(State(state), AxumJson(form))
-            .await
-            .expect("handler ok");
-        assert_eq!(folder_status(&resp), "refused");
-        assert!(sentinel.exists(), "escape target must survive");
-        assert!(escape.exists(), "escape dir must survive");
-        assert!(media_root.exists(), "media_root must survive");
+            let form = super::super::RemoveSeriesForm {
+                id: series_id,
+                delete_files: Some(true),
+                add_exclusion: None,
+            };
+            let resp = remove_series(State(state), AxumJson(form))
+                .await
+                .expect("handler ok");
+            assert_eq!(folder_status(&resp), "refused", "{folder_name}");
+            assert!(sentinel.exists(), "{folder_name}: the target went");
+            assert!(media_root.exists(), "media_root must survive");
+        }
     }
 
     async fn removal_log_lines(db: &sqlx::SqlitePool) -> Vec<(String, String)> {

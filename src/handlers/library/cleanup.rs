@@ -921,10 +921,12 @@ mod tests {
     }
 
     /// A pack grabbed for A that auto-expand also routes to sibling B.
-    /// Removing A hands the grab row to B, so B's share still imports.
+    /// Removing A hands the grab row to B, so B's share still imports. A's
+    /// own download goes only when its files were to go.
     #[tokio::test]
     async fn removing_a_packs_parent_series_keeps_the_siblings_share() {
-        for delete_files in [true, false] {
+        for (delete_files, in_bulk) in [(true, false), (false, false), (true, true), (false, true)]
+        {
             let db = in_memory_pool().await;
             let a = seed_series(&db, 2101, "Pack Parent").await;
             let b = seed_series(&db, 2102, "Pack Sibling").await;
@@ -947,10 +949,21 @@ mod tests {
             .unwrap();
             let (state, client) = state_with(&db);
             client.hold("hash-pack");
+            client.hold("hash-own");
 
-            let _ = remove_series(State(state), AxumJson(form(a, delete_files)))
-                .await
-                .expect("handler ok");
+            if in_bulk {
+                let request = super::super::bulk::BulkDeleteRequest {
+                    series_ids: vec![a],
+                    delete_files,
+                    remove_series: true,
+                    add_exclusion: false,
+                };
+                let _ = super::super::bulk::bulk_delete(State(state), AxumJson(request)).await;
+            } else {
+                let _ = remove_series(State(state), AxumJson(form(a, delete_files)))
+                    .await
+                    .expect("handler ok");
+            }
 
             let row = grabbed_torrents::get_by_id(&db, grab)
                 .await
@@ -968,9 +981,10 @@ mod tests {
             assert_eq!(routes[0].series_id, b);
             assert_eq!(routes[0].file_indices, vec![3, 4]);
             assert!(
-                !client.deletes().contains(&"hash-pack".to_string()),
+                client.holds("hash-pack"),
                 "the pack the sibling uses was deleted from the client"
             );
+            assert_eq!(client.holds("hash-own"), !delete_files, "in_bulk={in_bulk}");
             assert!(
                 grabbed_torrents::get_by_id(&db, own)
                     .await

@@ -696,28 +696,32 @@ async fn an_upgrade_keeps_a_pack_whose_other_episodes_it_did_not_replace() {
 }
 
 /// The ordinary upgrade: the old download held that one episode, so it
-/// leaves the client and its row says what replaced it.
+/// leaves the client, unless a private tracker's seed rules keep it there.
+/// Its row says what replaced it either way.
 #[tokio::test]
 async fn an_upgrade_removes_the_download_it_replaced_whole() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let files = ["[New] Show Title - 01 (1080p).mkv"];
-    let fx = seed_import_fixture(
-        "newwhole",
-        "[New] Show Title - 01 (1080p)",
-        &[1],
-        false,
-        &files,
-    )
-    .await;
-    write_sources(&fx, &files);
-    let old = seed_imported_grab(&fx, "oldsingle", "[Old] Show Title - 01", &[1], "hardlink").await;
-    write_library_episode(&fx, 1);
+    for (seed_rules, gone) in [(false, vec!["oldsingle"]), (true, vec![])] {
+        let title = "[New] Show Title - 01 (1080p)";
+        let fx = seed_import_fixture("newwhole", title, &[1], false, &files).await;
+        write_sources(&fx, &files);
+        let old =
+            seed_imported_grab(&fx, "oldsingle", "[Old] Show Title - 01", &[1], "hardlink").await;
+        sqlx::query("UPDATE grabbed_torrents SET respect_seed_rules = ? WHERE id = ?")
+            .bind(seed_rules)
+            .bind(old)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        write_library_episode(&fx, 1);
 
-    let deleted = run_recording_deletes(&fx, "newwhole", &files).await;
+        let deleted = run_recording_deletes(&fx, "newwhole", &files).await;
 
-    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
-    assert_eq!(deleted, vec!["oldsingle".to_string()]);
-    assert_eq!(grab_state(&fx, old).await, "replaced");
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+        assert_eq!(deleted, gone, "seed_rules={seed_rules}");
+        assert_eq!(grab_state(&fx, old).await, "replaced");
+    }
 }
 
 /// The user moved the old torrent to a category of their own to seed it.

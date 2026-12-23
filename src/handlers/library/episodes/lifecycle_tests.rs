@@ -1090,6 +1090,36 @@ async fn deleting_a_file_says_when_its_download_stays_in_the_client() {
     assert!(!message.contains("could not be removed"), "{message}");
 }
 
+/// A pack in the client seeds its other episodes, and a download under its
+/// indexer's seed rules goes when they are met.
+#[tokio::test]
+async fn deleting_an_episode_leaves_a_pack_or_a_download_under_seed_rules_seeding() {
+    for (id, sql, state_after) in [
+        (
+            9046,
+            "UPDATE grabbed_torrents SET is_batch = 1, episode_numbers = '[4,5]'",
+            "imported",
+        ),
+        (
+            9047,
+            "UPDATE grabbed_torrents SET respect_seed_rules = 1",
+            "removed",
+        ),
+    ] {
+        let lib = library(id).await;
+        let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+        sqlx::query(sql).execute(&lib.db).await.unwrap();
+        let client = Recorder::listing(vec![item(HASH_A, ON_DISK)]);
+
+        let status = lib.delete_episode(client.clone()).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(!lib.file.exists());
+        assert_eq!(client.deleted(), Vec::<String>::new(), "{sql}");
+        assert_eq!(grab_state(&lib.db, grab).await, state_after, "{sql}");
+    }
+}
+
 /// The client is turned off. A torrent still in it is left behind; one
 /// that had left it before, as after its seeding, is not.
 #[tokio::test]
@@ -1266,21 +1296,31 @@ async fn deleting_an_episode_unlinks_only_the_usenet_source_it_imported() {
 }
 
 #[tokio::test]
-async fn deleting_an_episode_leaves_the_path_of_a_job_already_removed() {
-    let lib = library(9033).await;
-    let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, "SABnzbd_nzo_two").await;
-    sqlx::query("UPDATE grabbed_torrents SET client_removed_at = CURRENT_TIMESTAMP")
+async fn deleting_an_episode_leaves_the_path_of_a_job_ended_removed_or_moved() {
+    // The grab has ended, its job has left the client, or its file was
+    // moved into the library: what is at the path now is someone else's.
+    for (anilist_id, stamp) in [
+        (9033, "client_removed_at = CURRENT_TIMESTAMP"),
+        (9043, "import_mode = 'move'"),
+        (9044, "state = 'removed'"),
+    ] {
+        let lib = library(anilist_id).await;
+        let grab = on_disk(&lib.db, lib.series_id, 5, ON_DISK, "SABnzbd_nzo_two").await;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE grabbed_torrents SET {stamp}"
+        )))
         .execute(&lib.db)
         .await
         .unwrap();
-    let source = lib.downloads.join("episode.mkv");
-    std::fs::hard_link(&lib.file, &source).unwrap();
-    lib.stamp(grab, &[&source]).await;
+        let source = lib.downloads.join("episode.mkv");
+        std::fs::hard_link(&lib.file, &source).unwrap();
+        lib.stamp(grab, &[&source]).await;
 
-    let status = lib.delete_episode(usenet_client()).await;
+        let status = lib.delete_episode(usenet_client()).await;
 
-    assert_eq!(status, StatusCode::OK);
-    assert!(source.exists());
+        assert_eq!(status, StatusCode::OK);
+        assert!(source.exists(), "{stamp}");
+    }
 }
 
 #[tokio::test]

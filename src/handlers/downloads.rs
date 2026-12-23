@@ -815,8 +815,9 @@ mod tests {
             self.note("resume", hash);
             Ok(())
         }
-        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
-            self.note("delete", hash);
+        async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+            let what = ["delete, files stay:", "delete, files too:"][usize::from(delete_files)];
+            self.note(what, hash);
             if self.delete_fails {
                 return Err("connection refused".into());
             }
@@ -860,22 +861,25 @@ mod tests {
         let _ = api_resume_torrent(State(state.clone()), Json(action(Some(2))))
             .await
             .expect("resume");
-        let _ = api_delete_torrent(
-            State(state.clone()),
-            Json(TorrentDeleteForm {
-                hash: HASH.to_string(),
-                delete_files: false,
-                client_id: Some(2),
-            }),
-        )
-        .await
-        .expect("remove");
+        for delete_files in [false, true] {
+            let _ = api_delete_torrent(
+                State(state.clone()),
+                Json(TorrentDeleteForm {
+                    hash: HASH.to_string(),
+                    delete_files,
+                    client_id: Some(2),
+                }),
+            )
+            .await
+            .expect("remove");
+        }
         assert_eq!(
             other.asked(),
             vec![
                 format!("pause {HASH}"),
                 format!("resume {HASH}"),
-                format!("delete {HASH}")
+                format!("delete, files stay: {HASH}"),
+                format!("delete, files too: {HASH}"),
             ]
         );
         assert!(

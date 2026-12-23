@@ -2150,6 +2150,7 @@ mod tests {
     struct SweptDuringAddClient {
         db: sqlx::SqlitePool,
         deletes: std::sync::Mutex<Vec<(String, bool)>>,
+        answer: AddOutcome,
     }
 
     #[async_trait]
@@ -2159,7 +2160,7 @@ mod tests {
                 .execute(&self.db)
                 .await
                 .unwrap();
-            Ok(AddOutcome::Added)
+            Ok(self.answer)
         }
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
             self.deletes
@@ -2174,36 +2175,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_preview_swept_during_a_slow_add_takes_its_torrent_back() {
-        // Otherwise the torrent stays paused with no row to resume or
-        // cancel it.
-        let db = in_memory_pool().await;
-        let client = std::sync::Arc::new(SweptDuringAddClient {
-            db: db.clone(),
-            deletes: std::sync::Mutex::new(Vec::new()),
-        });
-        let state = build_test_app_state(db.clone(), Some(client.clone()));
-        let res = grab_preview(
-            State(state),
-            Json(GrabPreviewForm {
-                url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
-                info_hash: VALID_HASH.into(),
-                series_id: None,
-                release_metadata: serde_json::Value::Null,
-                indexer_id: None,
-            }),
-        )
-        .await;
-        assert!(
-            matches!(res, Err((StatusCode::GATEWAY_TIMEOUT, _))),
-            "got {res:?}"
-        );
-        assert_eq!(
-            *client.deletes.lock().unwrap(),
-            vec![(VALID_HASH.to_string(), false)],
-            "files already in the download folder were adopted by the add"
-        );
-        assert_eq!(pending_grabs::count(&db).await.unwrap(), 0);
+    async fn a_preview_swept_during_a_slow_add_takes_back_only_its_own_torrent() {
+        // Left there, the torrent stays paused with no row to resume or
+        // cancel it. One the client had already is somebody's download. No
+        // delete takes files: the add may have adopted some in the folder.
+        for (answer, deletes) in [
+            (AddOutcome::Added, vec![(VALID_HASH.to_string(), false)]),
+            (AddOutcome::AlreadyPresent, vec![]),
+        ] {
+            let db = in_memory_pool().await;
+            let client = std::sync::Arc::new(SweptDuringAddClient {
+                db: db.clone(),
+                deletes: std::sync::Mutex::new(Vec::new()),
+                answer,
+            });
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            let res = grab_preview(
+                State(state),
+                Json(GrabPreviewForm {
+                    url: format!("magnet:?xt=urn:btih:{VALID_HASH}"),
+                    info_hash: VALID_HASH.into(),
+                    series_id: None,
+                    release_metadata: serde_json::Value::Null,
+                    indexer_id: None,
+                }),
+            )
+            .await;
+            assert!(
+                matches!(res, Err((StatusCode::GATEWAY_TIMEOUT, _))),
+                "got {res:?}"
+            );
+            assert_eq!(*client.deletes.lock().unwrap(), deletes);
+            assert_eq!(pending_grabs::count(&db).await.unwrap(), 0);
+        }
     }
 
     #[tokio::test]

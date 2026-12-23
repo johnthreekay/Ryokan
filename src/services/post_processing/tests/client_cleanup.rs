@@ -478,8 +478,9 @@ async fn sweep_removes_move_mode_rows_whose_sources_left_their_folder() {
 
 #[tokio::test]
 async fn sweep_waits_on_an_errored_item_and_on_a_missing_source_folder() {
-    // An errored state is never a reason on its own, and a source whose
-    // folder is gone reads as a dropped mount, even in move mode.
+    // An errored state is never a reason on its own, met seeding rules
+    // beside it or not, and a source whose folder is gone reads as a
+    // dropped mount, even in move mode.
     let db = in_memory_pool().await;
     let (root, downloads, _media) = temp_dirs("sweep-errored");
     std::fs::write(downloads.join(FILE), b"x").unwrap();
@@ -500,9 +501,11 @@ async fn sweep_waits_on_an_errored_item_and_on_a_missing_source_folder() {
     )
     .await
     .unwrap();
+    seed_imported(&db, "errdone").await;
     let client = Arc::new(CleanupClient::torrent(
         vec![
             item("errhash", &downloads, DownloadItemState::Errored, false),
+            item("errdone", &downloads, DownloadItemState::Errored, true),
             item("unmounted", &downloads, DownloadItemState::Seeding, false),
         ],
         vec![],
@@ -510,7 +513,7 @@ async fn sweep_waits_on_an_errored_item_and_on_a_missing_source_folder() {
 
     let report = sweep(&db, client.clone()).await;
 
-    assert_eq!(report.waiting, 2, "{report:?}");
+    assert_eq!(report.waiting, 3, "{report:?}");
     assert!(client.deletes().is_empty());
     assert!(client_removed_at(&db, errored).await.is_none());
     assert!(client_removed_at(&db, unmounted).await.is_none());
@@ -685,12 +688,16 @@ async fn sweep_removes_legacy_usenet_jobs_and_their_sources() {
     let (root, downloads, media) = temp_dirs("sweep-usenet");
     let source = downloads.join(FILE);
     std::fs::write(&source, b"x").unwrap();
+    // One the client finished into the library, in another series' folder.
+    let in_library = media.join("Another Show").join(FILE);
+    std::fs::create_dir_all(in_library.parent().unwrap()).unwrap();
+    std::fs::write(&in_library, b"x").unwrap();
     seed_config(&db, &media, "hardlink", true).await;
     let id = seed_imported(&db, "SABnzbd_nzo_old").await;
     grabbed_torrents::stamp_imported_source_paths(
         &db,
         id,
-        &[source.to_string_lossy().into_owned()],
+        &[&source, &in_library].map(|p| p.to_string_lossy().into_owned()),
     )
     .await
     .unwrap();
@@ -713,6 +720,7 @@ async fn sweep_removes_legacy_usenet_jobs_and_their_sources() {
     );
     assert!(!source.exists(), "SAB's leftover source is unlinked");
     assert!(!downloads.exists(), "the job folder is pruned");
+    assert!(in_library.exists(), "the library's file went with the job");
     assert!(client_removed_at(&db, id).await.is_some());
     let _ = std::fs::remove_dir_all(&root);
 }

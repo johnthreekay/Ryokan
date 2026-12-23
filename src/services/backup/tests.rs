@@ -493,9 +493,9 @@ async fn a_backup_from_a_database_with_more_migrations_is_refused() {
     cleanup(&paths);
 }
 
-#[test]
-fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
-    let paths = temp_paths("apply");
+/// A live database with a WAL, and a restore staged over it. Returns the
+/// staged manifest and database.
+fn stage_by_hand(paths: &BackupPaths) -> (BackupManifest, Vec<u8>) {
     fs::write(&paths.db_path, b"OLD DATABASE").unwrap();
     fs::write(suffixed(&paths.db_path, "-wal"), b"old wal").unwrap();
     let pending = paths.pending_dir();
@@ -521,6 +521,14 @@ fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
     fs::write(pending.join("ryokan.db"), &staged_db).unwrap();
     fs::write(pending.join(".ryokan-key"), [9u8; 32]).unwrap();
     fs::write(pending.join("artwork/blobs/bb.jpg"), b"new art").unwrap();
+    (manifest, staged_db)
+}
+
+#[test]
+fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
+    let paths = temp_paths("apply");
+    let (manifest, staged_db) = stage_by_hand(&paths);
+    let pending = paths.pending_dir();
 
     let applied = apply_pending_restore(&paths)
         .expect("apply")
@@ -573,6 +581,54 @@ fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
     // Nothing pending → nothing happens.
     assert!(apply_pending_restore(&paths).unwrap().is_none());
     cleanup(&paths);
+}
+
+/// Ryokan then starts on the database it had, which needs the key it had.
+#[cfg(unix)]
+#[test]
+fn a_restore_that_cannot_be_placed_changes_nothing() {
+    for (tag, staging_locked, staged_key, said) in [
+        ("key", true, true, "place restored key"),
+        ("db", true, false, "place restored database"),
+        ("wal", false, true, "ryokan.db-wal aside"),
+    ] {
+        let paths = temp_paths(&format!("unplaced-{tag}"));
+        let (_, staged_db) = stage_by_hand(&paths);
+        let pending = paths.pending_dir();
+        if !staged_key {
+            fs::remove_file(pending.join(".ryokan-key")).unwrap();
+        }
+        // Nothing leaves a folder that is not Ryokan's to write, and a file
+        // is not renamed onto a folder.
+        let mut _locked = None;
+        if staging_locked {
+            _locked = crate::test_support::LockedFolders::new(&[&pending]);
+            if _locked.is_none() {
+                cleanup(&paths);
+                continue;
+            }
+        } else {
+            let now = now_unix();
+            for second in now..now + 60 {
+                let aside = format!(".pre-restore-{second}-wal");
+                fs::create_dir(suffixed(&paths.db_path, &aside)).unwrap();
+            }
+        }
+
+        let err = apply_pending_restore(&paths).unwrap_err();
+
+        assert!(err.contains(said), "{tag}: {err}");
+        assert_eq!(fs::read(&paths.db_path).unwrap(), b"OLD DATABASE", "{tag}");
+        let wal = suffixed(&paths.db_path, "-wal");
+        assert_eq!(fs::read(wal).unwrap(), b"old wal", "{tag}");
+        assert_eq!(fs::read(&paths.key_path).unwrap(), [7u8; 32], "{tag}");
+        assert_eq!(fs::read(pending.join("ryokan.db")).unwrap(), staged_db);
+        if staged_key {
+            assert_eq!(fs::read(pending.join(".ryokan-key")).unwrap(), [9u8; 32]);
+        }
+        drop(_locked);
+        cleanup(&paths);
+    }
 }
 
 #[test]
