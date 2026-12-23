@@ -18,6 +18,7 @@ mod helpers;
 mod history;
 mod indexer;
 mod queue;
+mod release;
 mod schedule;
 mod series;
 mod system;
@@ -31,6 +32,7 @@ use indexer::{
 };
 pub use queue::queue;
 use queue::queue_details;
+use release::parse;
 use schedule::{calendar, wanted_missing};
 pub use series::{
     add_series, execute_command, get_series, list_series, series_lookup, update_series,
@@ -96,6 +98,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/api/v3/command",
             get(arr_system::list_commands).post(execute_command),
         )
+        .route("/api/v3/parse", get(parse))
         // Seerr's download-sync job reads this every minute.
         .route("/api/v3/queue", get(queue))
         // The dashboards.

@@ -360,6 +360,11 @@ async fn a_film_says_which_file_it_is_and_what_was_grabbed() {
         "[Group] Film 100 [BD]"
     );
 
+    let parsed = get_json(app.clone(), "/radarr/api/v3/parse?title=Film%20100").await;
+    assert_eq!(parsed["movie"]["tmdbId"], 777, "{parsed}");
+    let none = get_json(app.clone(), "/radarr/api/v3/parse?title=Film%20300").await;
+    assert!(none.get("movie").is_none(), "{none}");
+
     let body = json!({"name": "RescanMovie", "movieId": film});
     let (status, answer) = post_json(app, "/radarr/api/v3/command", body).await;
     assert_eq!(status, StatusCode::OK);

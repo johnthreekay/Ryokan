@@ -5,14 +5,17 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
+use serde_json::{Value, json};
 
 use crate::AppState;
-use crate::handlers::arr_shared::LookupQuery;
+use crate::handlers::arr_shared::{LookupQuery, ParseQuery};
 use crate::handlers::arr_system;
 use crate::handlers::arr_title_match::{self, Found, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
-use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
+use crate::services::{
+    anibridge, anilist, logger, monitoring as monitoring_service, release_title, rss,
+};
 
 use super::helpers::{
     build_radarr_movie_from_search, build_radarr_movie_from_tracked, cached_detail_for, film_file,
@@ -120,6 +123,33 @@ pub async fn get_movie(
     let mut movie = build_radarr_movie_from_tracked(&s, detail.as_ref(), tmdb_id, &cfg).await;
     movie.movie_file = film_file(&state.db, &cfg, &s).await;
     Ok(Json(movie))
+}
+
+/// GET /radarr/api/v3/parse: the film in the library a release title names.
+pub async fn parse(
+    State(state): State<AppState>,
+    Query(query): Query<ParseQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let title = query.title()?;
+    let read = release_title::parse(title);
+    let mut answer = json!({
+        "title": title,
+        "parsedMovieInfo": {
+            "movieTitle": read.title,
+            "releaseGroup": read.group,
+        },
+    });
+    anibridge::ensure_loaded().await;
+    let named = rss::series_named_by(&state.db, title)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some((row, _)) = named
+        && anibridge::resolve_tmdb_movie_id(row.anilist_id, row.mal_id).await > 0
+    {
+        let Json(movie) = get_movie(State(state), Path(row.id)).await?;
+        answer["movie"] = json!(movie);
+    }
+    Ok(Json(answer))
 }
 
 /// POST /radarr/api/v3/movie: add a film.

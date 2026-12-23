@@ -22,7 +22,9 @@ mod system;
 mod types;
 
 use history::history;
-pub use movie::{add_movie, execute_command, get_movie, list_movies, movie_lookup, update_movie};
+pub use movie::{
+    add_movie, execute_command, get_movie, list_movies, movie_lookup, parse, update_movie,
+};
 pub use queue::queue;
 pub use system::{
     create_tag, list_download_clients, list_tags, quality_profiles, root_folders, system_status,
@@ -59,6 +61,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/radarr/api/v3/movie/{id}", get(get_movie))
         .route("/radarr/api/v3/movie/lookup", get(movie_lookup))
         .route("/radarr/api/v3/history", get(history))
+        .route("/radarr/api/v3/parse", get(parse))
         .route("/radarr/api/v3/filesystem", get(arr_system::filesystem))
         .merge(aliased(
             &[

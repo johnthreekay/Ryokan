@@ -3953,6 +3953,27 @@ pub async fn match_library_title(
     Some((found.series, eps))
 }
 
+/// The library series a title names outright, and the series' own episodes
+/// it is of. The title can be a release's or no more than the show's name.
+pub async fn series_named_by(
+    db: &sqlx::SqlitePool,
+    title: &str,
+) -> Result<Option<(series::Series, Vec<i32>)>, sqlx::Error> {
+    let all_meta = series_metas(db, &series::get_all(db).await?).await;
+    let mut item = title_item(title);
+    // As it reads, else as all of the show.
+    for is_batch in [item.is_batch, true] {
+        item.is_batch = is_batch;
+        let found = identified_series_match(&item, &all_meta).found();
+        if let Some(found) = found.filter(|found| found.alias_score >= 1.0) {
+            let mut episodes: Vec<i32> = found.resolved_eps.into_iter().collect();
+            episodes.sort_unstable();
+            return Ok(Some((found.series, episodes)));
+        }
+    }
+    Ok(None)
+}
+
 /// A release the history holds for a logical item: its revision and
 /// group, so a later revision of the same item can be judged against
 /// the one already queued.

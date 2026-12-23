@@ -2,7 +2,12 @@
 //! change lands in both. Root folders, the series / movie payloads and
 //! the add bodies differ per shim and live with each.
 
-use axum::{Json, Router, http::HeaderValue, response::Response, routing::MethodRouter};
+use axum::{
+    Json, Router,
+    http::{HeaderValue, StatusCode},
+    response::Response,
+    routing::MethodRouter,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -262,6 +267,29 @@ pub struct DownloadClientEntry {
 #[derive(Deserialize)]
 pub struct TagBody {
     pub label: Option<String>,
+}
+
+/// `?title=` for `/parse`.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ParseQuery {
+    title: String,
+}
+
+impl ParseQuery {
+    /// The title to read. cross-seed puts ` S00E00` after a show's name,
+    /// which Sonarr needs an episode with, and means none by it.
+    pub(crate) fn title(&self) -> Result<&str, (StatusCode, String)> {
+        let title = self.title.trim();
+        let title = title.strip_suffix(" S00E00").unwrap_or(title);
+        if title.is_empty() || title.len() > crate::services::media::MAX_RELEASE_TITLE_BYTES {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "title is missing or too long".to_string(),
+            ));
+        }
+        Ok(title)
+    }
 }
 
 /// `?term=` for `/series/lookup` (Sonarr) and `/movie/lookup` (Radarr).
