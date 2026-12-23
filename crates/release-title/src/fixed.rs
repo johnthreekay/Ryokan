@@ -9,6 +9,19 @@ fn episodes(title: &str) -> Vec<i32> {
     eps
 }
 
+/// The number of a volume before the range of episodes in it is no
+/// episode. One inside the range is, as is one before a single episode.
+#[test]
+fn a_volume_holds_the_episodes_named_after_it() {
+    let volume = "[Ryuichi] Naruto (2002) - 06 - Arco de los Cinco del Sonido - Episodios 101-135,5 [JySzE 480p x264][FLAC JAP - HE-AAC EURSPA - FLAC ENG][SUBS CAT + EURSPA + ENG]";
+    assert_eq!(episodes(volume), (101..=135).collect::<Vec<_>>());
+    assert!(parse(volume).is_batch());
+    let volume = "[Ryuichi] Naruto (2002) - 13 - Relleno, parte 7 - Episodios 208 a 220 [JySzE 480p x264][FLAC JAP - HE-AAC EURSPA - FLAC ENG][SUBS CAT + EURSPA + ENG]";
+    assert_eq!(episodes(volume), (208..=220).collect::<Vec<_>>());
+    assert_eq!(episodes("[Group] Show - 12 (Episodes 1-12) [1080p]"), [12]);
+    assert_eq!(episodes("[Group] Show - 05 - Episode 3 [1080p]"), [5]);
+}
+
 /// An airing span with no episode claim is a whole-run pack.
 #[test]
 fn airing_span_pack() {

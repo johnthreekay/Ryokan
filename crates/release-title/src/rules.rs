@@ -275,14 +275,32 @@ impl Ctx<'_> {
         Some(self.extend_glued(b, m))
     }
 
-    /// `Ep. 1 to 11`, `Episode 1 to 12`: a range written with `to`, read
-    /// only after an episode marker.
+    /// `Ep. 1 to 11`, `Episodios 208 a 220`: a range written with a word,
+    /// read only after an episode marker.
     fn to_range(&self, k: usize) -> Option<(u32, usize)> {
         let (a, _, _) = self.num(k)?;
-        let to = self.next(k).filter(|&w| self.toks[w].lower == "to")?;
+        let to = self
+            .next(k)
+            .filter(|&w| matches!(self.toks[w].lower.as_str(), "to" | "a"))?;
         let m = self.next(to)?;
         let b = self.episode_num(m)?;
         (b > a).then_some((b, m))
+    }
+
+    /// Whether an episode word past the number `k` opens a range without
+    /// that number in it. The number is then a volume's, and the range is
+    /// what the volume holds (`- 06 - Arco de los Cinco del Sonido -
+    /// Episodios 101-135,5`).
+    fn is_a_volume_of_a_range(&self, k: usize) -> bool {
+        (k + 1..self.toks.len())
+            .filter(|&i| !self.skip[i] && self.class[i] == Class::EpisodeWord)
+            .filter_map(|i| self.next(i))
+            .any(|n| {
+                let range = self.range_after(n, true).or_else(|| self.to_range(n));
+                self.num(n).zip(self.num(k)).zip(range).is_some_and(
+                    |(((first, ..), (number, ..)), (last, _))| !(first..=last).contains(&number),
+                )
+            })
     }
 
     /// Follows a glued run of further numbers (`01-02-03`, `S01E05-06`).
@@ -697,7 +715,8 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
     // `Episode 23 - The Origin of Blind Obedience - 2`: past an episode mark
     // a dash's number is the episode title's, unless it is written like an
     // episode.
-    let mut by_dash = dash_claim(&ctx, false);
+    let mut by_dash = dash_claim(&ctx, false)
+        .filter(|(claim, k)| claim.first != claim.last || !ctx.is_a_volume_of_a_range(*k));
     let dash_number = by_dash.as_ref().map(|(_, k)| *k);
     let mut past_mark = None;
     let mut marks = Vec::new();
