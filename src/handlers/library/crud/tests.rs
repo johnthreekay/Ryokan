@@ -2085,14 +2085,12 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
     let base_url = "http://localhost:8080";
     let category = "ryokan-e2e-d1";
 
-    // One category per torrent: the upload helper returns the first hash
-    // in its category.
-    let cat_a = format!("{category}-a");
-    let cat_b = format!("{category}-b");
     let hash_a =
-        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, &cat_a, &torrent_a).await;
+        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, category, &torrent_a)
+            .await;
     let hash_b =
-        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, &cat_b, &torrent_b).await;
+        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, category, &torrent_b)
+            .await;
 
     let pool = test_support::in_memory_pool().await;
     let qbit: Arc<dyn DownloadClient> =
@@ -2144,13 +2142,8 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
         "D1: series row must be gone"
     );
 
-    // Looked up with one client per upload category.
-    for (scope_cat, hash) in [(cat_a.as_str(), &hash_a), (cat_b.as_str(), &hash_b)] {
-        let scoped_client = QbitClient::new(base_url, "admin", &pass, scope_cat);
-        let list = scoped_client
-            .list_scoped()
-            .await
-            .expect("list_scoped post-remove");
+    let list = qbit.list_scoped().await.expect("list_scoped post-remove");
+    for hash in [&hash_a, &hash_b] {
         assert!(
             !list.iter().any(|t| t.hash.eq_ignore_ascii_case(hash)),
             "D1: torrent {hash} must be deleted from qBit after remove_series"
