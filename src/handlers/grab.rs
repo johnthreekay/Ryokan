@@ -1517,53 +1517,6 @@ mod tests {
     };
     use async_trait::async_trait;
 
-    /// A `DownloadClient` that accepts every call.
-    struct NoopClient;
-
-    #[async_trait]
-    impl DownloadClient for NoopClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("noop".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
-        }
-    }
-
     // Passes `grab_preview`'s hash check.
     const VALID_HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
 
@@ -2115,7 +2068,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let state = build_test_app_state(
+            db.clone(),
+            Some(std::sync::Arc::new(crate::test_support::IdleClient)),
+        );
         let preview = |series_id: Option<i64>| {
             grab_preview(
                 State(state.clone()),
@@ -2197,10 +2153,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for SweptDuringAddClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("ok".into())
-        }
+    impl crate::test_support::FakeClient for SweptDuringAddClient {
         async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
             sqlx::query("DELETE FROM pending_grabs")
                 .execute(&self.db)
@@ -2208,39 +2161,11 @@ mod tests {
                 .unwrap();
             Ok(AddOutcome::Added)
         }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
             self.deletes
                 .lock()
                 .unwrap()
                 .push((hash.to_string(), delete_files));
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
             Ok(())
         }
         fn sonarr_impl_name(&self) -> &'static str {
@@ -2391,7 +2316,10 @@ mod tests {
             .await
             .unwrap();
 
-        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let state = build_test_app_state(
+            db.clone(),
+            Some(std::sync::Arc::new(crate::test_support::IdleClient)),
+        );
         let res = grab_confirm(
             State(state),
             Json(GrabConfirmForm {
@@ -2452,7 +2380,10 @@ mod tests {
             .await
             .unwrap();
 
-        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let state = build_test_app_state(
+            db.clone(),
+            Some(std::sync::Arc::new(crate::test_support::IdleClient)),
+        );
         let res = grab_confirm(
             State(state),
             Json(GrabConfirmForm {
@@ -2462,10 +2393,7 @@ mod tests {
             }),
         )
         .await;
-        assert!(
-            res.is_ok(),
-            "confirm should succeed with NoopClient: {res:?}"
-        );
+        assert!(res.is_ok(), "confirm should succeed: {res:?}");
 
         let is_batch: i64 =
             sqlx::query_scalar("SELECT is_batch FROM grabbed_torrents WHERE hash = ?")
@@ -2801,7 +2729,10 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let state = build_test_app_state(
+            db.clone(),
+            Some(std::sync::Arc::new(crate::test_support::IdleClient)),
+        );
         let res = grab_confirm(
             State(state),
             Json(GrabConfirmForm {
@@ -3078,7 +3009,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let state = build_test_app_state(db.clone(), Some(std::sync::Arc::new(NoopClient)));
+        let state = build_test_app_state(
+            db.clone(),
+            Some(std::sync::Arc::new(crate::test_support::IdleClient)),
+        );
         let preview = |series_id: Option<i64>| {
             grab_preview(
                 State(state.clone()),
@@ -3441,44 +3375,10 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for DeleteRecordingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("ok".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
+    impl crate::test_support::FakeClient for DeleteRecordingClient {
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
             self.deletes.lock().unwrap().push(hash.to_string());
             self.with_files.lock().unwrap().push(delete_files);
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
             Ok(())
         }
         fn sonarr_impl_name(&self) -> &'static str {

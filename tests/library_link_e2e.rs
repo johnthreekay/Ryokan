@@ -16,9 +16,7 @@ use ryokan::handlers::grab::{GrabConfirmForm, grab_confirm};
 use ryokan::handlers::search::{GrabForm, grab_release};
 use ryokan::models::{config, metadata_cache, pending_grabs, series};
 use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
-use ryokan::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
-};
+use ryokan::services::download_client::{DownloadFile, DownloadItem, DownloadItemState};
 use ryokan::services::grab_commit::commit_grab_and_expand;
 use ryokan::services::library_link::{
     LibraryLinkOutcome, ReleaseFiles, resolve_or_add_series_for_grab,
@@ -1592,21 +1590,7 @@ impl FilesClient {
 }
 
 #[async_trait]
-impl DownloadClient for FilesClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl ryokan::test_support::FakeClient for FilesClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         let Some((folder, _)) = &self.finished else {
             return Ok(vec![]);
@@ -1650,26 +1634,6 @@ impl DownloadClient for FilesClient {
                 },
             })
             .collect())
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
     fn protocol(&self) -> &'static str {
         if self.files.is_empty() {

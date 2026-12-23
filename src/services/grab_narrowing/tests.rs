@@ -4,7 +4,7 @@ use async_trait::async_trait;
 
 use super::*;
 use crate::models::grabbed_torrents::GrabAhead;
-use crate::services::download_client::{AddOutcome, DownloadItem};
+use crate::services::download_client::AddOutcome;
 use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
 const HASH: &str = "807a6cfa00112233445566778899aabbccddeeff";
@@ -68,10 +68,7 @@ impl PackClient {
 }
 
 #[async_trait]
-impl DownloadClient for PackClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
+impl crate::test_support::FakeClient for PackClient {
     async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
         self.called("add".into());
         match self.refuses {
@@ -84,7 +81,7 @@ impl DownloadClient for PackClient {
         url: &str,
         hash: &str,
     ) -> Result<(AddOutcome, String), String> {
-        let outcome = self.add_torrent(url, hash).await?;
+        let outcome = crate::test_support::FakeClient::add_torrent(self, url, hash).await?;
         Ok((outcome, self.holds.unwrap_or(hash).to_string()))
     }
     async fn add_torrent_with_file_filter(
@@ -111,20 +108,11 @@ impl DownloadClient for PackClient {
             Add::NeverAnswers => std::future::pending().await,
         }
     }
-    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(Vec::new())
-    }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(self.files.lock().unwrap().clone())
     }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
     async fn resume(&self, _hash: &str) -> Result<(), String> {
         self.called("start".into());
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
         Ok(())
     }
     async fn set_file_wanted(
@@ -142,9 +130,6 @@ impl DownloadClient for PackClient {
             files[i].wanted = wanted;
         }
         Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 

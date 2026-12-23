@@ -322,7 +322,6 @@ impl Indexer {
 mod tests {
     use super::*;
     use crate::test_support::in_memory_pool;
-    use sqlx::SqlitePool;
 
     fn sample_form<'a>() -> IndexerForm<'a> {
         IndexerForm {

@@ -1367,9 +1367,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
 mod tests {
     use super::*;
     use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-    };
+    use crate::services::download_client::{AddOutcome, DownloadClient, SelectiveOutcome};
     use crate::services::source::Resolution;
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
     use async_trait::async_trait;
@@ -1380,52 +1378,10 @@ mod tests {
     static UPGRADE_TEST_SERIALIZER: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-    /// A client that answers everything with success.
-    struct StubClient;
-
-    #[async_trait]
-    impl DownloadClient for StubClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("stub".into())
-        }
-        async fn add_torrent(&self, _u: &str, _h: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _u: &str,
-            _h: &str,
-            _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _h: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
-        }
-    }
-
     async fn install_default_client(state: &crate::AppState) {
         let mut clients: std::collections::HashMap<i64, Arc<dyn DownloadClient>> =
             std::collections::HashMap::new();
-        clients.insert(1, Arc::new(StubClient));
+        clients.insert(1, Arc::new(crate::test_support::IdleClient));
         let pool = crate::DownloadClientPool {
             clients,
             default_torrent_id: Some(1),
@@ -1818,7 +1774,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for FailingClient {
+    impl crate::test_support::FakeClient for FailingClient {
         async fn test(&self) -> Result<String, String> {
             if self.answers_test {
                 return Ok("v5.1.4".into());
@@ -1846,27 +1802,6 @@ mod tests {
         ) -> Result<SelectiveOutcome, String> {
             self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err(self.error.into())
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _h: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -2515,7 +2450,7 @@ mod tests {
             .unwrap();
         let pool = fixture.state.download_clients.read().await.clone();
         let mut clients = pool.clients.clone();
-        clients.insert(2, Arc::new(StubClient));
+        clients.insert(2, Arc::new(crate::test_support::IdleClient));
         *fixture.state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
             clients,
             default_torrent_id: Some(1),
@@ -2873,7 +2808,7 @@ mod tests {
     async fn add_reachable_indexer_route(state: &crate::AppState) {
         let pool = state.download_clients.read().await.clone();
         let mut clients = pool.clients.clone();
-        clients.insert(2, Arc::new(StubClient));
+        clients.insert(2, Arc::new(crate::test_support::IdleClient));
         *state.download_clients.write().await = Arc::new(crate::DownloadClientPool {
             clients,
             default_torrent_id: pool.default_torrent_id,

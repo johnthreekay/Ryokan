@@ -388,9 +388,7 @@ pub async fn dismiss_misgrab(
 mod tests {
     use super::*;
     use crate::models::series;
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-    };
+    use crate::services::download_client::{AddOutcome, DownloadItem};
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use async_trait::async_trait;
     use axum::http::StatusCode;
@@ -409,10 +407,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for RecordingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("fake".into())
-        }
+    impl crate::test_support::FakeClient for RecordingClient {
         async fn add_torrent(&self, url: &str, hash: &str) -> Result<AddOutcome, String> {
             if self.fail_add {
                 return Err("simulated refusal".into());
@@ -428,31 +423,11 @@ mod tests {
             url: &str,
             hash: &str,
         ) -> Result<(AddOutcome, String), String> {
-            let outcome = self.add_torrent(url, hash).await?;
+            let outcome = crate::test_support::FakeClient::add_torrent(self, url, hash).await?;
             Ok((outcome, self.new_id.unwrap_or(hash).to_string()))
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
         }
         async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
             Ok(vec![])
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
         }
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
             self.delete_calls
@@ -460,17 +435,6 @@ mod tests {
                 .unwrap()
                 .push((hash.to_string(), delete_files));
             Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 

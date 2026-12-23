@@ -1828,10 +1828,7 @@ mod handler_endpoints {
     }
 
     #[async_trait]
-    impl crate::services::download_client::DownloadClient for GrabRecordingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
+    impl crate::test_support::FakeClient for GrabRecordingClient {
         async fn add_torrent(
             &self,
             url: &str,
@@ -1843,45 +1840,6 @@ mod handler_endpoints {
                 .push((url.to_string(), info_hash.to_string()));
             tokio::time::sleep(self.add_takes).await;
             Ok(crate::services::download_client::AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-            Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(
-            &self,
-        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(
-            &self,
-            _hash: &str,
-        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -2694,10 +2652,7 @@ mod handler_endpoints {
     }
 
     #[async_trait]
-    impl crate::services::download_client::DownloadClient for AddRecorder {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
+    impl crate::test_support::FakeClient for AddRecorder {
         async fn add_torrent(
             &self,
             url: &str,
@@ -2717,11 +2672,6 @@ mod handler_endpoints {
             self.take(url, hash).await;
             Ok(crate::services::download_client::SelectiveOutcome::Filtered(vec![0]))
         }
-        async fn list_scoped(
-            &self,
-        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-            Ok(vec![])
-        }
         async fn list_all(
             &self,
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
@@ -2731,32 +2681,6 @@ mod handler_endpoints {
                 .iter()
                 .map(|hash| crate::test_support::seeding_item(hash))
                 .collect())
-        }
-        async fn get_files(
-            &self,
-            _hash: &str,
-        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 

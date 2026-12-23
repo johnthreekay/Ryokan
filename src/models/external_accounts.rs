@@ -549,7 +549,6 @@ impl ExternalAccountRaw {
 mod tests {
     use super::*;
     use crate::test_support::in_memory_pool;
-    use sqlx::SqlitePool;
 
     fn sample_anilist_request() -> LinkRequest {
         LinkRequest {

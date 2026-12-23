@@ -835,14 +835,12 @@ pub(crate) mod tests {
     }
 
     use crate::services::download_client::test_helpers::RtorrentItem;
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-    };
+    use crate::services::download_client::{DownloadClient, DownloadFile, DownloadItem};
     use crate::test_support::build_test_app_state;
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex};
 
-    struct FakeClient {
+    struct ClientWithFiles {
         files: Vec<DownloadFile>,
         files_error: bool,
         protocol: &'static str,
@@ -857,9 +855,9 @@ pub(crate) mod tests {
         states_at_delete: Mutex<Vec<String>>,
     }
 
-    impl FakeClient {
+    impl ClientWithFiles {
         fn with_files(names: &[&str]) -> Self {
-            FakeClient {
+            ClientWithFiles {
                 files: names
                     .iter()
                     .map(|n| DownloadFile {
@@ -884,23 +882,9 @@ pub(crate) mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for FakeClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("fake".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for ClientWithFiles {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            let all = self.list_all().await?;
+            let all = crate::test_support::FakeClient::list_all(self).await?;
             let elsewhere = self.elsewhere.load(std::sync::atomic::Ordering::SeqCst);
             Ok(if elsewhere { Vec::new() } else { all })
         }
@@ -932,12 +916,6 @@ pub(crate) mod tests {
                 Ok(self.files.clone())
             }
         }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
             if let Some(db) = &self.watch {
                 let state: String =
@@ -953,17 +931,6 @@ pub(crate) mod tests {
                 .unwrap()
                 .push((hash.to_string(), delete_files));
             Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
         fn protocol(&self) -> &'static str {
             self.protocol
@@ -991,7 +958,7 @@ pub(crate) mod tests {
         id
     }
 
-    async fn state_with(db: SqlitePool, client: Arc<FakeClient>) -> AppState {
+    async fn state_with(db: SqlitePool, client: Arc<ClientWithFiles>) -> AppState {
         build_test_app_state(db, Some(client as Arc<dyn DownloadClient>))
     }
 
@@ -1006,7 +973,7 @@ pub(crate) mod tests {
         )
         .await;
         let id = seed_grab(&db, sid, "[Group] Kowaremono Risa", 60).await;
-        let client = Arc::new(FakeClient::with_files(&[
+        let client = Arc::new(ClientWithFiles::with_files(&[
             "[Group] Kowaremono Risa The Animation 01-02/Kowaremono Risa The Animation - 01.mkv",
         ]));
         let state = state_with(db.clone(), client.clone()).await;
@@ -1065,7 +1032,9 @@ pub(crate) mod tests {
             60,
         )
         .await;
-        let client = Arc::new(FakeClient::with_files(&["[Judas] Nama-Anaru - S01E11.mkv"]));
+        let client = Arc::new(ClientWithFiles::with_files(&[
+            "[Judas] Nama-Anaru - S01E11.mkv",
+        ]));
         let state = state_with(db.clone(), client.clone()).await;
         let summary = sweep_once_with(&state, false).await.unwrap();
         assert_eq!((summary.verified, summary.misgrabs), (1, 0));
@@ -1178,7 +1147,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+        let client = Arc::new(ClientWithFiles::with_files(GRISAIA_FILES));
         let state = state_with(db.clone(), client.clone()).await;
 
         let summary = sweep_once_with(&state, false).await.unwrap();
@@ -1259,7 +1228,7 @@ pub(crate) mod tests {
             60,
         )
         .await;
-        let mut client = FakeClient::with_files(GRISAIA_FILES);
+        let mut client = ClientWithFiles::with_files(GRISAIA_FILES);
         client.watch = Some(db.clone());
         let client = Arc::new(client);
         let state = state_with(db.clone(), client.clone()).await;
@@ -1292,7 +1261,7 @@ pub(crate) mod tests {
         grabbed_torrents::set_indexer_attribution(&db, id, Some(1), true, false)
             .await
             .unwrap();
-        let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+        let client = Arc::new(ClientWithFiles::with_files(GRISAIA_FILES));
         let state = state_with(db.clone(), client.clone()).await;
         sweep_once_with(&state, false).await.unwrap();
         assert!(client.deletes().is_empty(), "seed rules keep the torrent");
@@ -1323,7 +1292,7 @@ pub(crate) mod tests {
             60,
         )
         .await;
-        let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+        let client = Arc::new(ClientWithFiles::with_files(GRISAIA_FILES));
         let state = state_with(db.clone(), client.clone()).await;
         let summary = sweep_once_with(&state, false).await.unwrap();
         assert_eq!((summary.misgrabs, summary.remediated), (1, 1));
@@ -1381,7 +1350,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+        let client = Arc::new(ClientWithFiles::with_files(GRISAIA_FILES));
         *client.listed.lock().unwrap() = Some(vec![HASH.to_uppercase()]);
         let state = state_with(db.clone(), client.clone()).await;
         let row = || async { grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap() };
@@ -1439,7 +1408,7 @@ pub(crate) mod tests {
             let sid = seed(&db, 21521, title, title).await;
             let release = "[Group] Grisaia Phantom Trigger The Animation";
             let id = seed_grab(&db, sid, release, 300).await;
-            let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+            let client = Arc::new(ClientWithFiles::with_files(GRISAIA_FILES));
             *client.listed.lock().unwrap() = listed;
             client
                 .elsewhere
@@ -1482,7 +1451,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         // The client has the files, and does not list the torrent yet.
-        let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+        let client = Arc::new(ClientWithFiles::with_files(GRISAIA_FILES));
         let state = state_with(db.clone(), client.clone()).await;
         let row = || async { grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap() };
 
@@ -1541,7 +1510,11 @@ pub(crate) mod tests {
             .unwrap();
         }
         let grab = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
-        let state = state_with(db.clone(), Arc::new(FakeClient::with_files(GRISAIA_FILES))).await;
+        let state = state_with(
+            db.clone(),
+            Arc::new(ClientWithFiles::with_files(GRISAIA_FILES)),
+        )
+        .await;
 
         remove_and_blocklist(&state, &grab, RemovedBy::Person)
             .await
@@ -1570,7 +1543,7 @@ pub(crate) mod tests {
         )
         .await;
         let young = seed_grab(&db, sid, "[G] Fresh", 60).await;
-        let client = Arc::new(FakeClient::with_files(&[]));
+        let client = Arc::new(ClientWithFiles::with_files(&[]));
         let state = state_with(db.clone(), client).await;
         let summary = sweep_once_with(&state, false).await.unwrap();
         assert_eq!(summary, MisgrabSweepSummary::default());
@@ -1608,7 +1581,7 @@ pub(crate) mod tests {
         )
         .await;
         let id = seed_grab(&db, sid, "[Group] Grisaia", 60).await;
-        let mut client = FakeClient::with_files(GRISAIA_FILES);
+        let mut client = ClientWithFiles::with_files(GRISAIA_FILES);
         client.protocol = "usenet";
         let client = Arc::new(client);
         let state = state_with(db.clone(), client.clone()).await;
@@ -1633,7 +1606,7 @@ pub(crate) mod tests {
         )
         .await;
         let id = seed_grab(&db, sid, "[G] Flaky", 60).await;
-        let mut client = FakeClient::with_files(GRISAIA_FILES);
+        let mut client = ClientWithFiles::with_files(GRISAIA_FILES);
         client.files_error = true;
         let state = state_with(db.clone(), Arc::new(client)).await;
         sweep_once_with(&state, false).await.unwrap();

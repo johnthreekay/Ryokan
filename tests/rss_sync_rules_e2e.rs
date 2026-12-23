@@ -10,7 +10,7 @@ use ryokan::models::{config, metadata_cache, rss};
 use ryokan::services::anibridge;
 use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
 use ryokan::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
+    AddOutcome, DownloadClient, DownloadItem, SelectiveOutcome,
 };
 use ryokan::services::library_root;
 use ryokan::services::rss::{SyncSummary, sync_once};
@@ -65,10 +65,7 @@ impl RecordingClient {
 }
 
 #[async_trait]
-impl DownloadClient for RecordingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
+impl ryokan::test_support::FakeClient for RecordingClient {
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         if self.refuse.lock().unwrap().iter().any(|u| u == url) {
             return Err("the client refused this release".to_string());
@@ -84,7 +81,7 @@ impl DownloadClient for RecordingClient {
         url: &str,
         info_hash: &str,
     ) -> Result<(AddOutcome, String), String> {
-        let outcome = self.add_torrent(url, info_hash).await?;
+        let outcome = ryokan::test_support::FakeClient::add_torrent(self, url, info_hash).await?;
         let id = if self.protocol == "usenet" {
             format!("SABnzbd_nzo_{}", self.add_calls.lock().unwrap().len())
         } else {
@@ -98,7 +95,7 @@ impl DownloadClient for RecordingClient {
         hash: &str,
         pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<SelectiveOutcome, String> {
-        self.add_torrent(url, hash).await?;
+        ryokan::test_support::FakeClient::add_torrent(self, url, hash).await?;
         let files = self.files.lock().unwrap().clone();
         let Some(kept) = pick(&files) else {
             return Ok(SelectiveOutcome::FullDownload);
@@ -111,29 +108,6 @@ impl DownloadClient for RecordingClient {
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(self.queue.lock().unwrap().clone())
-    }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
     fn protocol(&self) -> &'static str {
         self.protocol

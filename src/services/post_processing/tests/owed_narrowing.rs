@@ -10,7 +10,7 @@ use super::import_guards::{cache_detail, done_file, grab_state, landed, seeding}
 use super::run_once::{ImportFixture, install_pool, seed_import_fixture};
 use crate::models::{grabbed_torrents, metadata_cache, pending_grabs};
 use crate::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
+    DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
 };
 use crate::services::post_processing;
 
@@ -29,13 +29,7 @@ struct FinishedPack {
 }
 
 #[async_trait]
-impl DownloadClient for FinishedPack {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
+impl crate::test_support::FakeClient for FinishedPack {
     async fn add_torrent_with_file_filter(
         &self,
         _url: &str,
@@ -49,15 +43,6 @@ impl DownloadClient for FinishedPack {
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(self.files.lock().unwrap().clone())
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
     }
     async fn set_file_wanted(
         &self,

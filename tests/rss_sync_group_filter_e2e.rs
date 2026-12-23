@@ -50,48 +50,10 @@ struct RecordingClient {
 }
 
 #[async_trait]
-impl DownloadClient for RecordingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
+impl ryokan::test_support::FakeClient for RecordingClient {
     async fn add_torrent(&self, _url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         self.added.lock().unwrap().push(info_hash.to_string());
         Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        url: &str,
-        hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        self.add_torrent(url, hash).await?;
-        Ok(SelectiveOutcome::FullDownload)
-    }
-    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![])
-    }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 

@@ -843,9 +843,7 @@ mod tests {
     use super::super::RemoveSeriesForm;
     use super::super::crud::remove_series;
     use crate::models::{grabbed_torrents, pending_grabs};
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-    };
+    use crate::services::download_client::{AddOutcome, DownloadClient, DownloadItem};
     use crate::test_support::{
         build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series, seeding_item,
     };
@@ -876,53 +874,19 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for HoldingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
+    impl crate::test_support::FakeClient for HoldingClient {
         async fn add_torrent(&self, _url: &str, hash: &str) -> Result<AddOutcome, String> {
             self.held.lock().unwrap().insert(hash.to_string());
             Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             let held = self.held.lock().unwrap();
             Ok(held.iter().map(|hash| seeding_item(hash)).collect())
         }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
         async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
             self.held.lock().unwrap().remove(hash);
             self.deletes.lock().unwrap().push(hash.to_string());
             Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
-        }
-        fn protocol(&self) -> &'static str {
-            "torrent"
         }
     }
 

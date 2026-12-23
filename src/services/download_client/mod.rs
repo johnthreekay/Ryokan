@@ -949,50 +949,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl DownloadClient for SeedRecorder {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
-        }
-        fn protocol(&self) -> &'static str {
-            "torrent"
-        }
+    impl crate::test_support::FakeClient for SeedRecorder {
         async fn set_seed_rules(&self, hash: &str, rules: SeedRules) -> Result<(), String> {
             self.rules
                 .lock()

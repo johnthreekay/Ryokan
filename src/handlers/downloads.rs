@@ -660,9 +660,7 @@ pub async fn api_blocklist_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-    };
+    use crate::services::download_client::{DownloadClient, DownloadItem};
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -675,21 +673,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for QueueClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for QueueClient {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             if self.hang {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -713,29 +697,6 @@ mod tests {
                     seeding_done: false,
                 }]),
             }
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -825,21 +786,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for ActingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for ActingClient {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             Ok(self
                 .hash
@@ -860,9 +807,6 @@ mod tests {
                 .into_iter()
                 .collect())
         }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
         async fn pause(&self, hash: &str) -> Result<(), String> {
             self.note("pause", hash);
             Ok(())
@@ -877,17 +821,6 @@ mod tests {
                 return Err("connection refused".into());
             }
             Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 

@@ -3,9 +3,7 @@
 //! wrote, never another download of the same episode.
 
 use super::*;
-use crate::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
-};
+use crate::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
 use crate::services::notifications::NotificationEvent;
 use crate::services::source::{ClassificationResult, Resolution, Source};
 use crate::test_support::{
@@ -59,21 +57,7 @@ impl Recorder {
 }
 
 #[async_trait::async_trait]
-impl DownloadClient for Recorder {
-    async fn test(&self) -> Result<String, String> {
-        Ok("stub".into())
-    }
-    async fn add_torrent(&self, _u: &str, _h: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _u: &str,
-        _h: &str,
-        _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl crate::test_support::FakeClient for Recorder {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         if let Some(why) = self.unlisted {
             return Err(why.to_string());
@@ -89,24 +73,9 @@ impl DownloadClient for Recorder {
         }
         Ok([&self.items[..], &self.elsewhere[..]].concat())
     }
-    async fn get_files(&self, _h: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
     async fn delete(&self, hash: &str, _df: bool) -> Result<(), String> {
         self.deleted.lock().unwrap().push(hash.to_string());
         Ok(())
-    }
-    async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
     fn protocol(&self) -> &'static str {
         if self.usenet { "usenet" } else { "torrent" }

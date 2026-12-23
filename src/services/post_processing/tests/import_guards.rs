@@ -6,7 +6,7 @@ use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use crate::models::grabbed_torrents;
 use crate::services::download_client::test_helpers::RtorrentItem;
 use crate::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+    DownloadClient, DownloadFile, DownloadItem, DownloadItemState,
 };
 use crate::services::post_processing;
 use async_trait::async_trait;
@@ -122,21 +122,7 @@ impl ScriptedClient {
 }
 
 #[async_trait]
-impl DownloadClient for ScriptedClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl crate::test_support::FakeClient for ScriptedClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
             return Err("request failed: error sending request".to_string());
@@ -180,12 +166,6 @@ impl DownloadClient for ScriptedClient {
         }
         Ok(self.files.get(hash).cloned().unwrap_or_default())
     }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
     async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
         self.deletes
             .lock()
@@ -197,17 +177,6 @@ impl DownloadClient for ScriptedClient {
             held.go.notified().await;
         }
         Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
     fn protocol(&self) -> &'static str {
         self.protocol

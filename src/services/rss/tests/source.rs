@@ -132,7 +132,7 @@ async fn resolve_dispatch_for_item_finds_the_default_client() {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    let stub: Arc<dyn DownloadClient> = Arc::new(MinimalClient);
+    let stub: Arc<dyn DownloadClient> = Arc::new(crate::test_support::IdleClient);
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, Some(stub));
     let cfg = Config::default();
@@ -157,63 +157,4 @@ async fn resolve_dispatch_for_item_finds_the_default_client() {
         result.is_ok(),
         "Nyaa item with default torrent client must resolve"
     );
-}
-
-/// A pool entry for the default-client lookup. Never called.
-struct MinimalClient;
-
-#[async_trait::async_trait]
-impl crate::services::download_client::DownloadClient for MinimalClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(
-        &self,
-        _url: &str,
-        _hash: &str,
-    ) -> Result<crate::services::download_client::AddOutcome, String> {
-        Ok(crate::services::download_client::AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-        Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-    }
-    async fn list_scoped(
-        &self,
-    ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-        Ok(vec![])
-    }
-    async fn get_files(
-        &self,
-        _hash: &str,
-    ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
-    }
-    fn protocol(&self) -> &'static str {
-        "torrent"
-    }
 }

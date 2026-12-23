@@ -11,7 +11,7 @@
 use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use crate::models::grabbed_torrents;
 use crate::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+    DownloadClient, DownloadFile, DownloadItem, DownloadItemState,
 };
 use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
@@ -64,21 +64,7 @@ impl RecordingClient {
 }
 
 #[async_trait]
-impl DownloadClient for RecordingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl crate::test_support::FakeClient for RecordingClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         *self.list_calls.lock().unwrap() += 1;
         if self.list_fails {
@@ -88,31 +74,11 @@ impl DownloadClient for RecordingClient {
         }
     }
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
-        self.list_scoped().await
-    }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
+        crate::test_support::FakeClient::list_scoped(self).await
     }
     async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
         self.delete_calls.lock().unwrap().push(hash.to_string());
         Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 
@@ -1398,46 +1364,12 @@ pub(super) struct ImportingClient {
 }
 
 #[async_trait]
-impl DownloadClient for ImportingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl crate::test_support::FakeClient for ImportingClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(vec![self.torrent.clone()])
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(self.files.clone())
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 

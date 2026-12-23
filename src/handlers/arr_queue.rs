@@ -434,9 +434,7 @@ impl QueueQuery {
 pub(crate) mod test_client {
     use async_trait::async_trait;
 
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
-    };
+    use crate::services::download_client::{DownloadItem, DownloadItemState};
 
     pub(crate) struct QueueClient {
         pub items: Option<Vec<DownloadItem>>,
@@ -469,21 +467,7 @@ pub(crate) mod test_client {
     }
 
     #[async_trait]
-    impl DownloadClient for QueueClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for QueueClient {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             if self.hangs {
                 std::future::pending::<()>().await;
@@ -491,26 +475,6 @@ pub(crate) mod test_client {
             self.items
                 .clone()
                 .ok_or_else(|| "connection refused".to_string())
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
         }
         fn sonarr_impl_name(&self) -> &'static str {
             if self.protocol == "usenet" {

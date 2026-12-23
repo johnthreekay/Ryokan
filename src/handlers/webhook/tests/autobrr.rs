@@ -247,10 +247,7 @@ struct AcceptingClient {
 type NarrowedAdd = std::sync::Arc<std::sync::Mutex<Option<(String, Option<Vec<usize>>)>>>;
 
 #[async_trait::async_trait]
-impl crate::services::download_client::DownloadClient for AcceptingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("ok".into())
-    }
+impl crate::test_support::FakeClient for AcceptingClient {
     async fn add_torrent(
         &self,
         _u: &str,
@@ -273,11 +270,6 @@ impl crate::services::download_client::DownloadClient for AcceptingClient {
         *self.narrowed.lock().unwrap() = Some((u.to_string(), pick(&self.files)));
         Ok(SelectiveOutcome::FullDownload)
     }
-    async fn list_scoped(
-        &self,
-    ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-        Ok(vec![])
-    }
     async fn get_files(
         &self,
         _h: &str,
@@ -289,21 +281,6 @@ impl crate::services::download_client::DownloadClient for AcceptingClient {
             wanted: true,
         };
         Ok(self.files.iter().map(file).collect())
-    }
-    async fn pause(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 
@@ -330,10 +307,7 @@ struct WatchingClient {
 }
 
 #[async_trait::async_trait]
-impl crate::services::download_client::DownloadClient for WatchingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("ok".into())
-    }
+impl crate::test_support::FakeClient for WatchingClient {
     async fn add_torrent(
         &self,
         _u: &str,
@@ -359,32 +333,6 @@ impl crate::services::download_client::DownloadClient for WatchingClient {
     ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
         self.add_torrent(u, h).await?;
         Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-    }
-    async fn list_scoped(
-        &self,
-    ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-        Ok(vec![])
-    }
-    async fn get_files(
-        &self,
-        _h: &str,
-    ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 

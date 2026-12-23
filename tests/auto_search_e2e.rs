@@ -1369,7 +1369,7 @@ use async_trait::async_trait;
 use ryokan::DownloadClientPool;
 use ryokan::handlers::library::search::{AutoSearchQuery, auto_search_episode, auto_search_series};
 use ryokan::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+    AddOutcome, DownloadClient, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
 use std::sync::Mutex as StdMutex;
 
@@ -1406,10 +1406,7 @@ impl AutoSearchRecordingClient {
 }
 
 #[async_trait]
-impl DownloadClient for AutoSearchRecordingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
+impl ryokan::test_support::FakeClient for AutoSearchRecordingClient {
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         if let Some(error) = self.refused.lock().unwrap().get(info_hash) {
             return Err(error.clone());
@@ -1421,43 +1418,11 @@ impl DownloadClient for AutoSearchRecordingClient {
         tokio::time::sleep(self.add_takes).await;
         Ok(AddOutcome::Added)
     }
-    async fn add_torrent_with_file_filter(
-        &self,
-        url: &str,
-        info_hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        self.add_torrent(url, info_hash).await?;
-        Ok(SelectiveOutcome::FullDownload)
-    }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(self.listed.lock().unwrap().clone())
     }
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
-        self.list_scoped().await
-    }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
+        ryokan::test_support::FakeClient::list_scoped(self).await
     }
 }
 
@@ -3795,7 +3760,7 @@ const UNREACHABLE: &str =
     "qbit login failed: error sending request for url (http://127.0.0.1:9/api/v2/auth/login)";
 
 #[async_trait]
-impl DownloadClient for UnreachableClient {
+impl ryokan::test_support::FakeClient for UnreachableClient {
     async fn test(&self) -> Result<String, String> {
         let n = self.tests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if n < self.answered_tests {
@@ -3815,32 +3780,6 @@ impl DownloadClient for UnreachableClient {
     ) -> Result<SelectiveOutcome, String> {
         self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(UNREACHABLE.into())
-    }
-    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![])
-    }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 
@@ -8320,10 +8259,7 @@ impl RoutedClient {
 }
 
 #[async_trait]
-impl DownloadClient for RoutedClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
+impl ryokan::test_support::FakeClient for RoutedClient {
     async fn add_torrent(&self, url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
         self.adds.lock().unwrap().push(url.to_string());
         Ok(AddOutcome::Added)
@@ -8339,45 +8275,14 @@ impl DownloadClient for RoutedClient {
             self.answers.unwrap_or(info_hash).to_string(),
         ))
     }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(self.listed.lock().unwrap().clone())
     }
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
-        self.list_scoped().await
-    }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
+        ryokan::test_support::FakeClient::list_scoped(self).await
     }
     fn protocol(&self) -> &'static str {
         self.protocol
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "Mock"
     }
 }
 
@@ -12302,10 +12207,7 @@ struct PackClient {
 }
 
 #[async_trait]
-impl DownloadClient for PackClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
+impl ryokan::test_support::FakeClient for PackClient {
     async fn add_torrent(&self, url: &str, _info_hash: &str) -> Result<AddOutcome, String> {
         self.adds.lock().unwrap().push((url.to_string(), None));
         Ok(AddOutcome::Added)
@@ -12332,33 +12234,7 @@ impl DownloadClient for PackClient {
         Ok(SelectiveOutcome::Filtered(kept))
     }
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
-        self.list_scoped().await
-    }
-    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![])
-    }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
+        ryokan::test_support::FakeClient::list_scoped(self).await
     }
 }
 

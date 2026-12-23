@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::routing::get;
 use sqlx::SqlitePool;
@@ -15,7 +16,9 @@ use tokio::sync::RwLock;
 use crate::AppState;
 use crate::handlers;
 use crate::services::custom_formats::CompiledCfCache;
-use crate::services::download_client::DownloadClient;
+use crate::services::download_client::{
+    AddOutcome, DownloadClient, DownloadFile, DownloadItem, SeedRules, SelectiveOutcome,
+};
 use crate::services::notifications::{NotificationEvent, NotificationProvider, SendError};
 use crate::services::progress::ProgressRegistry;
 
@@ -83,6 +86,139 @@ pub async fn lockable_pool(dir: &std::path::Path) -> SqlitePool {
     load_schema(&db).await;
     db
 }
+
+/// A [`DownloadClient`] with only what a test is about written out. The rest
+/// is a client that takes every add, lists nothing and agrees to everything,
+/// but can't say what else it holds, as [`DownloadClient::list_all`]'s
+/// default can't.
+///
+/// A fake that needs one of the methods not here implements
+/// [`DownloadClient`] itself.
+#[async_trait]
+pub trait FakeClient: Send + Sync {
+    async fn test(&self) -> Result<String, String> {
+        Ok("fake".to_string())
+    }
+    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+        Ok(AddOutcome::Added)
+    }
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        let outcome = self.add_torrent(url, hash).await?;
+        Ok((outcome, hash.to_string()))
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        url: &str,
+        hash: &str,
+        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        self.add_torrent(url, hash).await?;
+        Ok(SelectiveOutcome::FullDownload)
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(Vec::new())
+    }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        Err("this client lists only Ryokan's downloads".to_string())
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(Vec::new())
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_seed_rules(&self, _hash: &str, _rules: SeedRules) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+    fn protocol(&self) -> &'static str {
+        "torrent"
+    }
+}
+
+#[async_trait]
+impl<T: FakeClient> DownloadClient for T {
+    async fn test(&self) -> Result<String, String> {
+        FakeClient::test(self).await
+    }
+    async fn add_torrent(&self, url: &str, hash: &str) -> Result<AddOutcome, String> {
+        FakeClient::add_torrent(self, url, hash).await
+    }
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        FakeClient::add_torrent_returning_id(self, url, hash).await
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        url: &str,
+        hash: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        FakeClient::add_torrent_with_file_filter(self, url, hash, pick).await
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        FakeClient::list_scoped(self).await
+    }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        FakeClient::list_all(self).await
+    }
+    async fn get_files(&self, hash: &str) -> Result<Vec<DownloadFile>, String> {
+        FakeClient::get_files(self, hash).await
+    }
+    async fn pause(&self, hash: &str) -> Result<(), String> {
+        FakeClient::pause(self, hash).await
+    }
+    async fn resume(&self, hash: &str) -> Result<(), String> {
+        FakeClient::resume(self, hash).await
+    }
+    async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+        FakeClient::delete(self, hash, delete_files).await
+    }
+    async fn set_file_wanted(
+        &self,
+        hash: &str,
+        files: &[usize],
+        wanted: bool,
+    ) -> Result<(), String> {
+        FakeClient::set_file_wanted(self, hash, files, wanted).await
+    }
+    async fn set_seed_rules(&self, hash: &str, rules: SeedRules) -> Result<(), String> {
+        FakeClient::set_seed_rules(self, hash, rules).await
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        FakeClient::sonarr_impl_name(self)
+    }
+    fn protocol(&self) -> &'static str {
+        FakeClient::protocol(self)
+    }
+}
+
+/// A client that takes every add and lists nothing.
+pub struct IdleClient;
+impl FakeClient for IdleClient {}
 
 /// An `AppState` for handler tests over `db`. `download_client`, when
 /// given, is client 1 and the torrent default. No media server, Custom
