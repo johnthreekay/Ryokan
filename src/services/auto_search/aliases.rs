@@ -905,9 +905,52 @@ pub fn names_before_a_number(detail: &AnimeDetail) -> Vec<String> {
     [franchise_names(detail), collect_extended_aliases(detail)].concat()
 }
 
-/// [`collect_extended_aliases`] for an automatic search for a film or a
-/// one-episode entry (`SearchTarget::Single`), without the pieces of a title
-/// that name less than the entry ([`EntryPieces::names_the_entry`]).
+/// Whether `synonym` is no name of a film, an OVA or a special that follows
+/// a series: a single word, with no number and no marker (`movie`), that the
+/// entry's titles don't have for their own. AniList lists the show's short
+/// name there ("Gochiusa", "HxH"), and the titles of an OVA's episodes:
+/// "Monster", of "Golden Kamuy 2nd Season OVA", is another show's name.
+fn names_the_show_or_an_episode(detail: &AnimeDetail, synonym: &str) -> bool {
+    let follows_a_series = || {
+        earlier_entries(detail)
+            .any(|rel| !media::EntryShape::of(&rel.format, rel.episodes).is_single())
+    };
+    if can_be_a_season(&detail.format, detail.episodes) || !follows_a_series() {
+        return false;
+    }
+    let name = normalize_title(synonym);
+    let is_marked = name.contains(|c: char| c.is_ascii_digit())
+        || name.split_whitespace().any(is_season_marker_token);
+    // A title in a script without spaces is one word, however long.
+    let is_one_word =
+        distinctive_words(&name).len() < 2 && (name.is_ascii() || name.chars().count() < 7);
+    let says = |title: &str| {
+        let title = normalize_title(title);
+        distinctive_words(&name)
+            .iter()
+            .any(|word| title.split_whitespace().any(|said| said == *word))
+    };
+    let is_its_own = || {
+        collect_aliases(detail).iter().any(|title| says(title))
+            && !related_anime(detail)
+                .flat_map(titles_of)
+                .any(|title| says(title))
+    };
+    is_one_word && !is_marked && !is_its_own()
+}
+
+/// [`collect_extended_aliases`] for an automatic search for an episode,
+/// without a synonym that is not the entry's name
+/// ([`names_the_show_or_an_episode`]).
+pub fn collect_extended_aliases_for_episode(detail: &AnimeDetail) -> Vec<String> {
+    let mut aliases = collect_extended_aliases(detail);
+    aliases.retain(|alias| !names_the_show_or_an_episode(detail, alias));
+    aliases
+}
+
+/// [`collect_extended_aliases_for_episode`] for a film or a one-episode
+/// entry (`SearchTarget::Single`), without the pieces of a title that name
+/// less than the entry either ([`EntryPieces::names_the_entry`]).
 ///
 /// An episode target can use such a piece, because the release has to carry
 /// the episode's number too. One release has none to check, so the piece
@@ -916,7 +959,7 @@ pub fn names_before_a_number(detail: &AnimeDetail) -> Vec<String> {
 pub fn collect_extended_aliases_for_single(detail: &AnimeDetail) -> Vec<String> {
     let synonyms: HashSet<String> = detail.synonyms.iter().map(|s| normalize_title(s)).collect();
     let pieces = EntryPieces::of(detail);
-    collect_extended_aliases(detail)
+    collect_extended_aliases_for_episode(detail)
         .into_iter()
         .filter(|alias| {
             let alias = normalize_title(alias);

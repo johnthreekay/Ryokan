@@ -31,9 +31,10 @@ use aliases::numbered_season_aliases;
 use aliases::{GatePrecompute, names_before_a_number};
 pub use aliases::{
     MatchOutcome, bracketed_words, can_be_a_season, classify_match_detailed, collect_aliases,
-    collect_extended_aliases, collect_extended_aliases_for_single, collect_sibling_aliases,
-    dedupe_strings, distinctive_overlap_ratio, entry_name_segments, entry_names_for_single,
-    franchise_names, is_generic_title_token, name_marks, name_words, names_beside_its_season,
+    collect_extended_aliases, collect_extended_aliases_for_episode,
+    collect_extended_aliases_for_single, collect_sibling_aliases, dedupe_strings,
+    distinctive_overlap_ratio, entry_name_segments, entry_names_for_single, franchise_names,
+    is_generic_title_token, name_marks, name_words, names_beside_its_season,
     names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
     sequel_variants_of, series_title_names_more, sole_bracket_group, token_overlap_ratio,
     token_set, with_alternate_titles,
@@ -1693,7 +1694,7 @@ pub async fn find_ranked_for_target(
     if !candidates.iter().any(admitted) {
         let extended = match target {
             SearchTarget::Single => collect_extended_aliases_for_single(detail),
-            SearchTarget::Episode(_) => collect_extended_aliases(detail),
+            SearchTarget::Episode(_) => collect_extended_aliases_for_episode(detail),
         };
         let respelled = respelled_aliases(&franchise, &aliases, detail);
         if !extended.is_empty() || !respelled.is_empty() {
@@ -6212,9 +6213,10 @@ mod one_episode_entry_tests {
         /// check.
         fn extended(entry: &AnimeDetail, target: &SearchTarget) -> Self {
             let mut search = Self::of(entry, target, &[]);
-            search
-                .aliases
-                .extend(aliases::collect_extended_aliases_for_single(entry));
+            search.aliases.extend(match target {
+                SearchTarget::Single => collect_extended_aliases_for_single(entry),
+                SearchTarget::Episode(_) => collect_extended_aliases_for_episode(entry),
+            });
             let franchise = search.gate.franchise().unwrap().clone();
             search.gate =
                 GatePrecompute::build_with_anchors(&search.aliases, &names_before_a_number(entry))
@@ -7773,6 +7775,95 @@ mod one_episode_entry_tests {
             "[Group] Go-toubun no Hanayome * - 01 [1080p]",
         ] {
             assert_eq!(refused(&quintuplets, title), None, "{title}");
+        }
+    }
+
+    /// AniList lists the titles of its three episodes as the OVA's synonyms,
+    /// and the show's short name as a film's.
+    #[test]
+    fn a_one_word_synonym_of_a_side_entry_is_not_its_name() {
+        let mut ova = detail(
+            (124756, "Golden Kamuy 2nd Season OVA", "OVA", 3, 2019),
+            vec![related(
+                "PARENT",
+                (102977, "Golden Kamuy 2nd Season", "TV", 12, 2018),
+            )],
+        );
+        ova.synonyms = vec![
+            "モンスター".into(),
+            "Monster".into(),
+            "Shidon Doubutsuki".into(),
+            "Golden Kamui 2nd Season OVA".into(),
+        ];
+        let first = SearchTarget::Episode(1);
+        let search = Search::extended(&ova, &first);
+        let takes = |title: &str| search.gate(&first, true, &hit(title, "")).0.is_some();
+        for title in [
+            "[sam] Monster (2004) - 01 (DVD 572p HEVC x265 10-bit AC-3) [Dual-Audio]",
+            "[Group] Monster - 01 [DVD 480p]",
+            "[Group] モンスター - 01 [DVD 480p]",
+        ] {
+            assert!(!takes(title), "{title}");
+        }
+        for title in [
+            "[Group] Golden Kamui 2nd Season OVA - 01 [1080p]",
+            "[Group] Shidon Doubutsuki - 01 [1080p]",
+        ] {
+            assert!(takes(title), "{title}");
+        }
+
+        let mut film = detail(
+            (21706, "High School Fleet Movie", "MOVIE", 1, 2020),
+            vec![related(
+                "PREQUEL",
+                (21514, "High School Fleet", "TV", 12, 2016),
+            )],
+        );
+        film.synonyms = vec!["Haifuri".into(), "Haifuri Movie".into()];
+        let search = Search::extended(&film, &SearchTarget::Single);
+        assert!(!search.takes("[Group] Haifuri [BD 1080p]"));
+        assert!(search.takes("[Group] Haifuri Movie [BD 1080p]"));
+    }
+
+    /// The word is a name where no series comes before the entry, where the
+    /// entry can be a season itself, and where only its own titles have it.
+    #[test]
+    fn a_one_word_synonym_names_an_entry_that_comes_beside_no_series() {
+        let relation = |id, title, format, episodes| {
+            vec![related("PREQUEL", (id, title, format, episodes, 1988))]
+        };
+        for (entry, synonym) in [
+            (
+                detail(
+                    (820, "Ginga Eiyuu Densetsu", "OVA", 110, 1988),
+                    relation(
+                        3014,
+                        "Ginga Eiyuu Densetsu: Waga Yuku wa Hoshi no Taikai",
+                        "MOVIE",
+                        1,
+                    ),
+                ),
+                "LoGH",
+            ),
+            (
+                detail(
+                    (5114, "Tensei Alpha 2", "TV", 12, 1990),
+                    relation(1, "Tensei Alpha", "TV", 12),
+                ),
+                "Tenal",
+            ),
+            (
+                detail(
+                    (1002, "Top wo Nerae 2! DIEBUSTER", "OVA", 6, 2004),
+                    relation(949, "Top wo Nerae! GunBuster", "OVA", 6),
+                ),
+                "DieBuster",
+            ),
+        ] {
+            let mut entry = entry;
+            entry.synonyms = vec![synonym.into()];
+            let aliases = collect_extended_aliases_for_episode(&entry);
+            assert!(aliases.iter().any(|alias| alias == synonym), "{synonym}");
         }
     }
 
