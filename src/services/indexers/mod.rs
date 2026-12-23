@@ -33,6 +33,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
+use crate::services::health;
+
 /// Standard torznab category id for anime.
 pub const TORZNAB_CAT_ANIME: i32 = 5070;
 
@@ -585,6 +587,12 @@ pub async fn fan_out_search(
         }
     });
     let outcomes = join_all(futures).await;
+    for outcome in &outcomes {
+        tell_health(
+            health::outcomes::Service::Indexer(outcome.indexer_id),
+            outcome.result.as_ref().err(),
+        );
+    }
     let failed: Vec<(i64, &String)> = outcomes
         .iter()
         .filter_map(|o| o.result.as_ref().err().map(|e| (o.indexer_id, e)))
@@ -597,6 +605,16 @@ pub async fn fan_out_search(
         }
     }
     outcomes
+}
+
+/// Whether a source answered, for System, Health. A cooldown Ryokan keeps
+/// says nothing about it.
+pub fn tell_health(source: health::outcomes::Service, error: Option<&String>) {
+    match error {
+        None => health::outcomes::worked(source),
+        Some(error) if error.starts_with("Indexer rate-limited") => {}
+        Some(error) => health::outcomes::failed(source, error),
+    }
 }
 
 impl Release {

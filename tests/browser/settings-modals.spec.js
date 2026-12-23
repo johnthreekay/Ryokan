@@ -272,7 +272,7 @@ test('a_client_test_warning_stays_and_is_whole', async ({ page }) => {
   const stops = await fakeQbittorrent({ max_ratio_enabled: true, max_ratio: 0, max_ratio_act: 0 });
   try {
     await press(removes);
-    await expect(toast).toContainText('choose to stop the torrent instead.');
+    await expect(toast).toContainText('set it to stop them instead.');
     await expect(toast).toHaveClass(/ryokan-toast-warn/);
     await page.clock.fastForward(60_000);
     await expect(toast).toBeVisible();

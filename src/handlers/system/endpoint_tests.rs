@@ -946,15 +946,42 @@ async fn an_unknown_section_goes_on_to_the_one_shown() {
 
     let plain = ask("/system?tab=general", false).await;
     assert_eq!(plain.status(), StatusCode::SEE_OTHER);
-    assert_eq!(plain.headers()["location"], "/system?tab=logs");
+    assert_eq!(plain.headers()["location"], "/system?tab=health");
 
     let boosted = ask("/system?tab=scoring", true).await;
     assert_eq!(boosted.status(), StatusCode::OK);
-    assert_eq!(boosted.headers()["hx-redirect"], "/system?tab=logs");
+    assert_eq!(boosted.headers()["hx-redirect"], "/system?tab=health");
 
     for shown in ["/system?tab=tasks", "/system"] {
         let page = ask(shown, false).await;
         assert_eq!(page.status(), StatusCode::OK, "{shown}");
         assert!(page.headers().get("location").is_none(), "{shown}");
     }
+}
+
+/// Check Now changes the list and its number in place. A redirect
+/// would load the whole page again, which flashes white.
+#[tokio::test]
+async fn check_now_answers_with_the_list_and_its_number() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let press = |is_htmx: bool| {
+        super::health_check_form(
+            axum::extract::State(state.clone()),
+            axum_htmx::HxRequest(is_htmx),
+        )
+    };
+    let answer = press(true).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(answer.headers().get("hx-redirect").is_none());
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+    for part in ["health-list", "health-count"] {
+        assert!(body.contains(&format!("id=\"{part}\"")), "{part}: {body}");
+    }
+    assert_eq!(body.matches("hx-swap-oob=\"true\"").count(), 1, "{body}");
+    assert!(!body.contains("<html"), "{body}");
+
+    let plain = press(false).await;
+    assert_eq!(plain.status(), StatusCode::SEE_OTHER);
+    assert_eq!(plain.headers()["location"], "/system?tab=health");
 }

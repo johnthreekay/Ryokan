@@ -308,6 +308,8 @@ fn title_for(event: &NotificationEvent) -> String {
         NotificationEvent::ExternalSyncReLinkRequired { provider } => {
             format!("Re-link required: {provider}")
         }
+        NotificationEvent::HealthIssue { .. } => "Health issue".to_string(),
+        NotificationEvent::HealthRestored { .. } => "Health issue resolved".to_string(),
         NotificationEvent::Health { message, .. } => message.clone(),
     }
 }
@@ -323,6 +325,9 @@ fn color_for(event: &NotificationEvent) -> u32 {
         | NotificationEvent::IndexerDown { .. }
         | NotificationEvent::DownloadClientUnreachable { .. }
         | NotificationEvent::ExternalSyncReLinkRequired { .. } => COLOR_FAILURE,
+        NotificationEvent::HealthIssue { level, .. } if level == "warning" => COLOR_NEEDS_REVIEW,
+        NotificationEvent::HealthIssue { .. } => COLOR_FAILURE,
+        NotificationEvent::HealthRestored { .. } => COLOR_GRABBED_OR_IMPORTED,
         NotificationEvent::Health { .. } => COLOR_HEALTH,
     }
 }
@@ -403,6 +408,10 @@ fn fields_for(event: &NotificationEvent) -> Vec<Value> {
         }
         NotificationEvent::ExternalSyncReLinkRequired { provider } => {
             vec![field("Provider", &code_wrap(provider), true)]
+        }
+        NotificationEvent::HealthIssue { message, .. }
+        | NotificationEvent::HealthRestored { message, .. } => {
+            vec![field("Problem", message, false)]
         }
         NotificationEvent::Health { kind, .. } => vec![field("Kind", &code_wrap(kind), true)],
     }

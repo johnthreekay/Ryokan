@@ -32,17 +32,17 @@ pub(super) fn in_the_way(
 
     if let Some(sorter) = active_sorter(sorters, misc, named) {
         found.push(format!(
-            "SABnzbd's {sorter} moves finished files of {of_category} into folders that downloads share, and Ryokan cannot import from those. Turn it off for that category in SABnzbd under Config, Sorting"
+            "SABnzbd's {sorter} sorts {of_category} into shared folders, which can't be imported from. Turn it off under Config, Sorting"
         ));
     }
     if makes_no_job_folder(categories, named) {
         found.push(format!(
-            "SABnzbd makes no folder per download for {of_category}, because its Folder ends in *, and Ryokan cannot tell its downloads apart. Remove the * in SABnzbd under Config, Categories"
+            "SABnzbd's Folder for {of_category} ends in *, so downloads share one folder. Remove the * under Config, Categories"
         ));
     }
     if keeps_no_finished_job(misc) {
         found.push(
-            "SABnzbd takes every finished download out of its history at once, so Ryokan cannot import any. Set History Retention to Keep all jobs in SABnzbd under Config, Switches"
+            "SABnzbd clears finished downloads from its history before they're imported. Set History Retention to Keep all jobs under Config, Switches"
                 .to_string(),
         );
     }

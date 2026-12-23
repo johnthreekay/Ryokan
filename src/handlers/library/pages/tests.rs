@@ -639,18 +639,18 @@ fn series_template_title_cell_is_always_clickable() {
 }
 
 #[test]
-fn normalize_system_tab_unknown_or_missing_defaults_to_logs() {
+fn normalize_system_tab_unknown_or_missing_defaults_to_health() {
     assert_eq!(
         crate::handlers::system::normalize_system_tab_for_test(None),
-        "logs"
+        "health"
     );
     assert_eq!(
         crate::handlers::system::normalize_system_tab_for_test(Some("garbage".into())),
-        "logs"
+        "health"
     );
     assert_eq!(
         crate::handlers::system::normalize_system_tab_for_test(Some("".into())),
-        "logs"
+        "health"
     );
 }
 

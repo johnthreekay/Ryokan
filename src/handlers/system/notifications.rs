@@ -228,6 +228,8 @@ fn event_label(kind: &str) -> &'static str {
         "IndexerDown" => "Indexer down",
         "DownloadClientUnreachable" => "Download client unreachable",
         "ExternalSyncReLinkRequired" => "Account re-link required",
+        "HealthIssue" => "Health issue",
+        "HealthRestored" => "Health issue resolved",
         "Health" => "Test",
         _ => "Unknown",
     }
@@ -247,6 +249,7 @@ fn event_description(kind: &str) -> &'static str {
         "ExternalSyncReLinkRequired" => {
             "The linked AniList or MyAnimeList account stopped working."
         }
+        "HealthIssue" => "A new problem under System, Health.",
         _ => "",
     }
 }

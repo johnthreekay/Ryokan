@@ -7,6 +7,7 @@ use std::{
 
 use regex_lite::Regex;
 
+use crate::services::health::outcomes::{self, Service};
 use crate::{
     AppState,
     models::log::LogCategory,
@@ -2132,6 +2133,12 @@ async fn fetch_all_sources(
 
     if nyaa_rss_enabled(cfg) {
         let (nyaa_items, failed) = fetch_feeds(cfg.allow_non_english, has_music_series).await;
+        // Some of its feeds are enough: Nyaa answers.
+        if nyaa_items.is_empty() && !failed.is_empty() {
+            outcomes::failed(Service::Nyaa, &failed.join(". "));
+        } else {
+            outcomes::worked(Service::Nyaa);
+        }
         items.extend(nyaa_items);
         if !failed.is_empty() {
             logger::warn(
@@ -2163,7 +2170,10 @@ async fn fetch_all_sources(
             .await;
             continue;
         };
-        match crate::services::indexers::fetch_indexer_rss(&*indexer, indexer_categories).await {
+        let fetched =
+            crate::services::indexers::fetch_indexer_rss(&*indexer, indexer_categories).await;
+        crate::services::indexers::tell_health(Service::Indexer(row.id), fetched.as_ref().err());
+        match fetched {
             Ok(fetched) => {
                 let count = fetched.len() as i32;
                 items.extend(fetched);
@@ -2199,7 +2209,9 @@ async fn fetch_all_sources(
             id: row.id,
             name: row.name.clone(),
         };
-        match feed::fetch_user_feed(&row.url, source).await {
+        let fetched = feed::fetch_user_feed(&row.url, source).await;
+        crate::services::indexers::tell_health(Service::Feed(row.id), fetched.as_ref().err());
+        match fetched {
             Ok(fetched) => {
                 let count = fetched.len() as i32;
                 items.extend(fetched);

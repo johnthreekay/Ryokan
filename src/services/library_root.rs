@@ -132,6 +132,23 @@ pub async fn media_root_is_there(db: &SqlitePool, cfg: &config::Config) -> bool 
     true
 }
 
+/// Make a file in `folder` and take it away again.
+pub async fn try_writing(folder: &Path) -> std::io::Result<()> {
+    // A random name: the PID is always 1 in Docker, so a PID-named probe
+    // a crash left behind would fail `create_new` forever.
+    let probe = folder.join(format!(
+        ".ryokan-write-test-{}",
+        hex::encode(rand::random::<[u8; 8]>())
+    ));
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .await?;
+    let _ = tokio::fs::remove_file(&probe).await;
+    Ok(())
+}
+
 /// Whether a series' folder says what the series has: it is not there at
 /// all, or every folder in it could be listed. A link that leads nowhere is
 /// there, and may be a mount that dropped. Only under a media root that

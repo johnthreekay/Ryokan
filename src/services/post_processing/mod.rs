@@ -8,6 +8,7 @@ use crate::models::{
     config, episode_tags, grabbed_torrents, local_metadata, metadata_cache, series,
 };
 use crate::services::download_client::DownloadClient;
+use crate::services::health::outcomes::{Unseen, download_unseen};
 use crate::services::jellyfin::MetadataFiles;
 use crate::services::library_root::media_root_is_there;
 use crate::services::notifications::script;
@@ -2788,6 +2789,14 @@ async fn import_torrent(
             .await
             .unwrap_or(true);
         if !any_visible {
+            let looked_for = expected.as_deref().unwrap_or(Path::new(&source_base));
+            download_unseen(
+                grab.id,
+                Unseen {
+                    client: grab.download_client_id,
+                    path: looked_for.display().to_string(),
+                },
+            );
             if logger::first_in_window(
                 &format!("import-source-missing:{}:{}", grab.id, grab.hash),
                 std::time::Duration::from_secs(6 * 3600),
@@ -2801,10 +2810,7 @@ async fn import_torrent(
                     ),
                     &format!(
                         "expected {}; check that the download folder is mounted and that the client's download path is set to where Ryokan sees it. Retrying every tick. hash={}",
-                        expected
-                            .as_deref()
-                            .unwrap_or(Path::new(&source_base))
-                            .display(),
+                        looked_for.display(),
                         grab.hash
                     ),
                 )

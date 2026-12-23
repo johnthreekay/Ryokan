@@ -36,7 +36,7 @@ use sqlx::SqlitePool;
 use time::Date;
 
 use crate::models::log::LogCategory;
-use crate::services::{datetime, logger};
+use crate::services::{datetime, health, logger};
 
 use helpers::Placed;
 pub use helpers::{is_valid_entry_id, remove_empty_folders};
@@ -250,7 +250,9 @@ pub async fn recycle(
         }
         Ok(Inner::Missing) => Ok(RecycleOutcome::Missing),
         Err(InnerErr::Unwritable(reason)) => {
-            RECYCLE_UNWRITABLE.store(true, Ordering::Relaxed);
+            if !RECYCLE_UNWRITABLE.swap(true, Ordering::Relaxed) {
+                health::ask();
+            }
             logger::warn(
                 db,
                 LogCategory::System,

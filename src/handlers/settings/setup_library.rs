@@ -18,7 +18,7 @@ use crate::handlers::secret_field;
 use crate::models::config;
 use crate::models::log::LogCategory;
 use crate::services::jellyfin::{JellyfinClient, MediaServerKind};
-use crate::services::logger;
+use crate::services::{library_root, logger};
 
 use super::CONFIG_WRITE_LOCK;
 
@@ -102,26 +102,11 @@ async fn check_media_root(path: &str) -> Result<(), String> {
             "Ryokan can't find the folder {path}. In Docker this is a path inside the container, on a mounted volume."
         ));
     }
-    // A random name: the PID is always 1 in Docker, so a PID-named probe
-    // a crash left behind would fail `create_new` forever.
-    let probe = root.join(format!(
-        ".ryokan-write-test-{}",
-        hex::encode(rand::random::<[u8; 8]>())
-    ));
-    match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .await
-    {
-        Ok(_) => {
-            let _ = tokio::fs::remove_file(&probe).await;
-            Ok(())
-        }
-        Err(e) => Err(format!(
+    library_root::try_writing(root).await.map_err(|e| {
+        format!(
             "Ryokan can't write to {path} ({e}). In Docker, the PUID and PGID the container runs as must own it."
-        )),
-    }
+        )
+    })
 }
 
 pub async fn setup_library_submit(

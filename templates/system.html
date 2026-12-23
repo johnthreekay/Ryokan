@@ -8,7 +8,24 @@
    list is in the sidebar (`nav_system_sub`). #}
 <div class="page-toolbar settings-toolbar">
     <h2>{{ crate::handlers::system::section_name(tab.as_str()) }}</h2>
-    {% if tab == "logs" %}
+    {% if tab == "health" %}
+    {# Most checks answer in a tenth of a second and find what was there
+       before. The icon turns once at least, so a press is seen to work,
+       and a line that stays is not replaced: a click held on its icon
+       would be lost. #}
+    <form method="post" action="/system/health/check" class="page-toolbar-end"
+          hx-post="/system/health/check" hx-target="#health-list" hx-swap="outerMorph"
+          hx-disable="find button[type=submit]"
+          hx-on::before:request="this.classList.add('is-checking')"
+          hx-on:animationiteration="this.matches('.htmx-request') || this.classList.remove('is-checking')"
+          hx-on::response:error="window.ryokanToast({kind: 'error', title: 'Check failed', body: 'Ryokan could not run the check.'})"
+          hx-on::error="window.ryokanToast({kind: 'error', title: 'Check failed', body: 'Ryokan could not be reached.'})">
+        <button type="submit" class="btn btn-flat btn-sm">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>Check Now</span>
+        </button>
+    </form>
+    {% else if tab == "logs" %}
     {# Outside `#logs-panel`, so a filter change or a page jump does not
        reset Live. #}
     <div class="page-toolbar-end">
@@ -60,13 +77,6 @@
    Tasks tables get the page's width. #}
 <div class="tabbed-page{% if tab == "logs" || tab == "tasks" %} subpage{% endif %}">
 
-{% if recycle_unwritable %}
-<div class="alert alert-warn" role="status">
-    <strong>Recycle bin is not writable. Deletes are refused until this is fixed.</strong>
-    Check the <a href="/settings?tab=general#recycle_bin_path">recycle bin path</a> and its permissions, or clear the path to delete permanently. The refused deletes are listed under <a href="/system?tab=logs">System &rarr; Logs</a>.
-</div>
-{% endif %}
-
 <div class="tabbed-layout">
 <div class="tabbed-content setting-list">
 
@@ -83,7 +93,10 @@
     {% if tab == "backup" %}<div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Backup">{{ err }}</div>{% endif %}
 {% endif %}
 
-{% if tab == "logs" %}
+{% if tab == "health" %}
+{% include "partials/system/health.html" %}
+
+{% else if tab == "logs" %}
 {# The Search page's shape. The form stays outside `#logs-panel`, the
    region that filters and page links swap (`hx-select`, URL pushed):
    the box filters as it is typed in (`filterLogsSoon`), and replacing
@@ -263,7 +276,7 @@
                     {# A mark only for the unusual: off, failed, warned or
                        still running. #}
                     {% for task in scheduled_tasks %}
-                    <tr>
+                    <tr id="task-{{ task.task_key }}">
                         <td class="task-name" title="{{ task.task_key }}">{{ task.display_name }}{% if !task.enabled %} <span class="pill pill-off">Disabled</span>{% endif %}</td>
                         <td class="task-schedule">{{ task.schedule_label }}</td>
                         {# The exact UTC stamp is the tooltip. A run not yet

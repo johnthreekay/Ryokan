@@ -1,6 +1,36 @@
 /* The System pages: Logs, RSS, Tasks, Needs Review, Notifications,
    Backup, Misgrabs. */
 
+/* ── Health ───────────────────────────────────────────────────── */
+.health-issue {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 8px;
+    padding-right: 8px;
+}
+
+.health-message {
+    flex: 1;
+    min-width: 0;
+}
+
+/* The row stays as tall as its text. */
+.health-issue .icon-btn {
+    flex: none;
+    margin-block: -12px;
+    color: var(--text-dim);
+}
+
+.health-issue .icon-btn:hover {
+    color: var(--text-bright);
+}
+
+/* Check Now, while it runs. */
+.is-checking svg {
+    animation: spin 0.8s linear infinite;
+}
+
 /* ── Logs ─────────────────────────────────────────────────────────
    Shaped like the Search page (`.search-bar`, `.results-table`). Only
    this form's layout and the log's columns are here. */

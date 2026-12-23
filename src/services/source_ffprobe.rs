@@ -368,6 +368,19 @@ async fn run_ffprobe_program(program: &OsStr, path: &Path) -> Run {
     run_ffprobe_once(program, path, None).await
 }
 
+/// Whether there is an ffprobe to run.
+pub async fn is_installed() -> bool {
+    let run = Command::new("ffprobe")
+        .arg("-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await;
+    !run.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// Spawn `ffprobe` once and capture its JSON output. Every other end is
 /// logged with its own warn.
 async fn run_ffprobe_once(program: &OsStr, path: &Path, analyze_us: Option<&str>) -> Run {

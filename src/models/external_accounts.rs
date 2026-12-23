@@ -152,6 +152,17 @@ pub async fn current_row(db: &SqlitePool) -> Result<Option<(i64, String, String)
     .map_err(|e| format!("external_accounts query failed: {e}"))
 }
 
+/// The linked account's provider, and whether its last sync failed on the
+/// sign-in ([`ExternalAccount::last_sync_auth_failed`]).
+pub async fn sign_in_failed(db: &SqlitePool) -> Result<Option<(String, bool)>, String> {
+    sqlx::query_as(
+        "SELECT provider, last_sync_auth_failed FROM external_accounts ORDER BY linked_at DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .map_err(|e| format!("external_accounts query failed: {e}"))
+}
+
 /// Link an account. Refused while another account is linked; callers
 /// `unlink` first to switch.
 ///

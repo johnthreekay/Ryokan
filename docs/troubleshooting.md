@@ -4,8 +4,9 @@ This page lists common problems and their fixes, grouped by where they show up: 
 
 ## Things to check first
 
-Most questions can be answered in one of three places:
+Most questions can be answered in one of four places:
 
+- **System → Health.** Lists what's wrong with your setup, such as a download client that doesn't answer or a folder Ryokan can't write to. See [Health](system.md#health).
 - **System → Logs.** Filter by the category for whatever went wrong: Grab, Auto Search, Nyaa, Download Client, Post-Process, AniList, and so on. See [Logs](system.md#logs).
 - **Test** in each download client and indexer under Settings. Click a client or indexer to open it.
 - **An episode's history.** Click an episode on its series page to see every release grabbed for it.

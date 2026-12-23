@@ -83,6 +83,18 @@ pub enum NotificationEvent {
     /// Watch-list sync lost its authorization (with the sticky
     /// `last_sync_auth_failed` flag). `provider` is `"anilist"` or `"mal"`.
     ExternalSyncReLinkRequired { provider: String },
+    /// System, Health lists a new problem. `check` names the check that
+    /// found it, `level` is `warning` or `error`. A problem with an event
+    /// of its own (`IndexerDown`, `DownloadClientUnreachable`,
+    /// `ExternalSyncReLinkRequired`) is not sent as this one too.
+    HealthIssue {
+        check: String,
+        level: String,
+        message: String,
+    },
+    /// The problem is gone, one with an event of its own included.
+    /// `message` is what the problem said.
+    HealthRestored { check: String, message: String },
     /// Used by Send test. Not fired by any production path.
     Health { kind: String, message: String },
 }
@@ -101,6 +113,8 @@ impl NotificationEvent {
             NotificationEvent::IndexerDown { .. } => "IndexerDown",
             NotificationEvent::DownloadClientUnreachable { .. } => "DownloadClientUnreachable",
             NotificationEvent::ExternalSyncReLinkRequired { .. } => "ExternalSyncReLinkRequired",
+            NotificationEvent::HealthIssue { .. } => "HealthIssue",
+            NotificationEvent::HealthRestored { .. } => "HealthRestored",
             NotificationEvent::Health { .. } => "Health",
         }
     }
@@ -117,6 +131,8 @@ pub const ALL_EVENT_KINDS: &[&str] = &[
     "IndexerDown",
     "DownloadClientUnreachable",
     "ExternalSyncReLinkRequired",
+    "HealthIssue",
+    "HealthRestored",
     "Health",
 ];
 
@@ -197,6 +213,17 @@ mod tests {
             .kind(),
             NotificationEvent::ExternalSyncReLinkRequired {
                 provider: String::new(),
+            }
+            .kind(),
+            NotificationEvent::HealthIssue {
+                check: String::new(),
+                level: String::new(),
+                message: String::new(),
+            }
+            .kind(),
+            NotificationEvent::HealthRestored {
+                check: String::new(),
+                message: String::new(),
             }
             .kind(),
             NotificationEvent::Health {

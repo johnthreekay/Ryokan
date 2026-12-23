@@ -36,6 +36,7 @@ pub mod grab_commit;
 pub mod grab_narrowing;
 pub mod grab_sweep;
 pub mod group_filter;
+pub mod health;
 pub mod healthcheck;
 pub mod identify;
 pub mod interactive_search_cache;

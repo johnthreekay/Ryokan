@@ -78,16 +78,16 @@ fn admit_log_event_zero_max_rejects_everything() {
 
 #[test]
 fn normalize_system_tab_recognized_values_pass_through() {
-    for tab in ["debug", "rss", "tasks", "review"] {
+    for tab in ["health", "logs", "debug", "rss", "tasks", "review"] {
         assert_eq!(normalize_system_tab(Some(tab.to_string())), tab);
     }
 }
 
 #[test]
-fn normalize_system_tab_unknown_or_missing_falls_back_to_logs() {
-    assert_eq!(normalize_system_tab(None), "logs");
-    assert_eq!(normalize_system_tab(Some("".to_string())), "logs");
-    assert_eq!(normalize_system_tab(Some("garbage".to_string())), "logs");
+fn normalize_system_tab_unknown_or_missing_falls_back_to_health() {
+    assert_eq!(normalize_system_tab(None), "health");
+    assert_eq!(normalize_system_tab(Some("".to_string())), "health");
+    assert_eq!(normalize_system_tab(Some("garbage".to_string())), "health");
 }
 
 // ── debug_settings_submit ────────────────────────────────────────

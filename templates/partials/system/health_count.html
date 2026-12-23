@@ -1,0 +1,3 @@
+{# The number on the sidebar's Health entry. `health_oob`: in Check Now's answer. #}
+{%- let (unwell, badly) = crate::services::health::count() -%}
+<span class="side-count side-count-{% if badly %}error{% else %}warning{% endif %}" id="health-count" title="{{ unwell }} problem{% if unwell != 1 %}s{% endif %}"{% if unwell == 0 %} hidden{% endif %}{% if health_oob %} hx-swap-oob="true"{% endif %}>{{ unwell }}</span>

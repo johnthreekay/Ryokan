@@ -25,8 +25,10 @@ pub mod webhook;
 mod wiremock_tests;
 
 pub use event::{ALL_EVENT_KINDS, DEFAULT_ON_EVENT_KINDS, NotificationEvent};
+pub use store::list_enabled;
 
 use crate::models::log::LogCategory;
+use crate::services::health::outcomes::{self, Service};
 
 /// Outer ceiling on one provider's send. The provider's own client
 /// timeout may be shorter.
@@ -165,7 +167,11 @@ pub async fn send_to(
         .cloned()
         .ok_or_else(|| format!("notification provider #{provider_id} not in cache"))?;
     match tokio::time::timeout(PROVIDER_SEND_TIMEOUT, provider.send(&event)).await {
-        Ok(r) => r.map_err(|e| e.to_string()),
+        Ok(Ok(())) => {
+            outcomes::worked(Service::Provider(provider_id));
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err(format!(
             "notification provider {} ({}) timed out after {}s",
             provider.name(),
@@ -262,6 +268,7 @@ async fn fan_out_one(
         tries += 1;
         match tokio::time::timeout(PROVIDER_SEND_TIMEOUT, provider.send(&event)).await {
             Ok(Ok(())) => {
+                outcomes::worked(Service::Provider(provider_id));
                 // A script's `send` only queues the run; its own worker
                 // logs how the run ended.
                 let message = if provider.kind() == "script" {
@@ -278,6 +285,7 @@ async fn fan_out_one(
                     tokio::time::sleep(wait).await;
                     continue;
                 }
+                outcomes::failed(Service::Provider(provider_id), &e.to_string());
                 crate::services::logger::warn(
                     &db,
                     LogCategory::Notifications,
@@ -288,6 +296,7 @@ async fn fan_out_one(
                 return;
             }
             Err(_) => {
+                outcomes::failed(Service::Provider(provider_id), "It didn't answer in time.");
                 crate::services::logger::warn(
                     &db,
                     LogCategory::Notifications,

@@ -1,5 +1,8 @@
 {# System section links in the app sidebar (base.html's `nav_system_sub` block,
    filled by templates/system.html). `tab` is the active `?tab=` value. #}
+<a href="/system?tab=health" class="side-link side-sub{% if tab == "health" %} active{% endif %}"{% if tab == "health" %} aria-current="page"{% endif %}>Health
+    {%- let health_oob = false -%}
+    {%- include "partials/system/health_count.html" -%}</a>
 <a href="/system?tab=logs" class="side-link side-sub{% if tab == "logs" %} active{% endif %}"{% if tab == "logs" %} aria-current="page"{% endif %}>Logs</a>
 <a href="/system?tab=rss" class="side-link side-sub{% if tab == "rss" %} active{% endif %}"{% if tab == "rss" %} aria-current="page"{% endif %}>RSS</a>
 <a href="/system?tab=tasks" class="side-link side-sub{% if tab == "tasks" %} active{% endif %}"{% if tab == "tasks" %} aria-current="page"{% endif %}>Scheduled Tasks</a>

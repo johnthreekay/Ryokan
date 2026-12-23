@@ -437,6 +437,27 @@ body {
     line-height: 18px;
 }
 
+/* System has a problem listed under Health: the mark its line has there. */
+.side-mark {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin-left: auto;
+    margin-right: 2px;
+    background: var(--yellow);
+    -webkit-mask: var(--icon-warn) center / contain no-repeat;
+    mask: var(--icon-warn) center / contain no-repeat;
+}
+
+.side-mark-error {
+    background: var(--red);
+    -webkit-mask-image: var(--icon-error);
+    mask-image: var(--icon-error);
+}
+
+.side-count-warning { color: var(--yellow); }
+.side-count-error { color: var(--red); }
+
 .sidebar-scrim {
     display: none;
 }

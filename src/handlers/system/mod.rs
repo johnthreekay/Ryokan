@@ -107,7 +107,6 @@ struct SystemTemplate {
     /// The recycle bin refused a delete because it isn't writable
     /// (`recycle::RECYCLE_UNWRITABLE`). A flag, not a probe: this page
     /// shouldn't wake a spun-down disk.
-    recycle_unwritable: bool,
     /// Loaded only on the backup tab.
     backup: Option<backup::BackupTabView>,
 }
@@ -206,6 +205,7 @@ pub struct DebugSettingsForm {
 
 fn normalize_system_tab(tab: Option<String>) -> String {
     match tab.as_deref() {
+        Some("logs") => "logs".to_string(),
         Some("debug") => "debug".to_string(),
         Some("rss") => "rss".to_string(),
         Some("tasks") => "tasks".to_string(),
@@ -213,13 +213,28 @@ fn normalize_system_tab(tab: Option<String>) -> String {
         Some("misgrabs") => "misgrabs".to_string(),
         Some("notifications") => "notifications".to_string(),
         Some("backup") => "backup".to_string(),
-        _ => "logs".to_string(),
+        _ => "health".to_string(),
     }
 }
 
 #[cfg(test)]
 pub(crate) fn normalize_system_tab_for_test(tab: Option<String>) -> String {
     normalize_system_tab(tab)
+}
+
+/// `/system` as it is opened from the sidebar.
+#[cfg(test)]
+pub(crate) async fn health_page_for_test(state: &AppState) -> String {
+    let uri: axum::http::Uri = "/system".parse().unwrap();
+    let response = system_page(
+        State(state.clone()),
+        HxRequest(false),
+        axum::http::HeaderMap::new(),
+        Query::try_from_uri(&uri).unwrap(),
+    )
+    .await;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    String::from_utf8(body.unwrap().to_vec()).unwrap()
 }
 
 /// A section's name as the sidebar lists it, for the page toolbar and
@@ -233,7 +248,8 @@ pub fn section_name(tab: &str) -> &'static str {
         "misgrabs" => "Misgrabs",
         "notifications" => "Notifications",
         "debug" => "Debug",
-        _ => "Logs",
+        "logs" => "Logs",
+        _ => "Health",
     }
 }
 
@@ -255,6 +271,22 @@ fn truncate_to_page<T, F: Fn(&T) -> i64>(
         None
     };
     (entries, older_id)
+}
+
+#[derive(Template)]
+#[template(path = "partials/system/health_checked.html")]
+struct HealthCheckedPartial;
+
+/// `POST /system/health/check`: Check Now on the Health section.
+pub async fn health_check_form(
+    State(state): State<AppState>,
+    HxRequest(is_htmx): HxRequest,
+) -> Response {
+    crate::services::health::look(&state, true).await;
+    if is_htmx {
+        return Html(HealthCheckedPartial.render().unwrap_or_default()).into_response();
+    }
+    crate::handlers::responses::htmx_aware_redirect(is_htmx, "/system?tab=health")
 }
 
 pub async fn system_page(
@@ -490,7 +522,6 @@ pub async fn system_page(
         &filter_to,
     );
     let (rss_recent, rss_older_id) = truncate_to_page(rss_recent, 200, |e| e.id);
-    let recycle_unwritable = crate::services::recycle::is_unwritable();
     let backup_view = if tab == "backup" {
         Some(backup::backup_tab_view(&state).await)
     } else {
@@ -501,7 +532,6 @@ pub async fn system_page(
         tab,
         force_mal_fallback,
         force_kitsu_fallback,
-        recycle_unwritable,
         backup: backup_view,
         debug_message: params.message,
         debug_error: params.error,
@@ -611,13 +641,11 @@ pub async fn debug_settings_submit(
         }
     };
 
-    let recycle_unwritable = crate::services::recycle::is_unwritable();
     let template = SystemTemplate {
         page: "system".to_string(),
         tab: "debug".to_string(),
         force_mal_fallback: cfg.force_mal_fallback,
         force_kitsu_fallback: cfg.force_kitsu_fallback,
-        recycle_unwritable,
         backup: None,
         debug_message: message,
         debug_error: error,

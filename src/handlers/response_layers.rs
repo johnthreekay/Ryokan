@@ -544,6 +544,23 @@ pub fn static_cache_control(query: Option<&str>, status: StatusCode) -> HeaderVa
     }
 }
 
+/// Has System, Health look again once a request that can change a setting
+/// is answered.
+pub async fn health_after_settings(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let settings = req.method() == Method::POST
+        && ["/settings", "/setup", "/system", "/api/notifications"]
+            .iter()
+            .any(|under| path.starts_with(under))
+        // Check Now looks by itself.
+        && path != "/system/health/check";
+    let response = next.run(req).await;
+    if settings {
+        crate::services::health::ask();
+    }
+    response
+}
+
 /// `axum::middleware::from_fn` handler for `/static`: sets
 /// [`static_cache_control`] unless the response carries its own.
 pub async fn apply_static_cache_control(req: Request, next: Next) -> Response {

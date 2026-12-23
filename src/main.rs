@@ -729,15 +729,7 @@ async fn async_main() {
         &db,
     )
     .await;
-    // Probe the download clients in the background, so the first visit to
-    // Settings > Connections shows their status at once. Not awaited: an
-    // unreachable client would delay the bind by ~5 s.
-    {
-        let prewarm_state = state.clone();
-        tokio::spawn(async move {
-            handlers::settings::download_clients::prewarm_dc_status_cache(&prewarm_state).await;
-        });
-    }
+    handlers::settings::download_clients::log_refused_labels(&state).await;
     if let Ok(Some(config)) = models::config::get_config(&db).await
         && let Some(client) = JellyfinClient::from_config(&config)
     {
@@ -1316,6 +1308,10 @@ async fn async_main() {
             "/system",
             get(handlers::system::system_page).post(handlers::system::debug_settings_submit),
         )
+        .route(
+            "/system/health/check",
+            post(handlers::system::health_check_form),
+        )
         .route("/api/rss/sync", post(handlers::system::api_rss_sync))
         .route(
             "/api/rss/clear-history",
@@ -1385,6 +1381,9 @@ async fn async_main() {
         // Behind auth: the OpenAPI document is a complete map of the
         // application for any scanner.
         .merge(SwaggerUi::new("/api-docs").url("/api-docs/openapi.json", api_doc()))
+        .layer(middleware::from_fn(
+            handlers::response_layers::health_after_settings,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::auth::require_auth,
@@ -2565,6 +2564,18 @@ async fn async_main() {
                         }
                     }
                 }
+            })
+            .await;
+        });
+    }
+
+    // System, Health.
+    {
+        let health_state = state.clone();
+        tokio::spawn(async move {
+            let registry = health_state.tasks.clone();
+            supervise(&registry, "health", move || {
+                services::health::watch(health_state.clone())
             })
             .await;
         });

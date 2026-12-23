@@ -3,6 +3,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use crate::services::health::outcomes;
+
 const NYAA_BASE_DEFAULT: &str = "https://nyaa.si";
 
 /// Nyaa's origin. `RYOKAN_NYAA_API_BASE` is a test-only override, re-read
@@ -536,12 +538,14 @@ async fn search_at(
 ) -> Result<SearchResponse, String> {
     search_inner(base, opts, page, order, form, asked)
         .await
+        .inspect(|_| outcomes::worked(outcomes::Service::Nyaa))
         .map_err(|failure| {
             let at = std::time::Instant::now();
             let mut last = LAST_SEARCH_FAILURE.lock().unwrap();
             let error = match failure {
                 Failure::Refused(error) => error,
                 Failure::Sent(error) => {
+                    outcomes::failed(outcomes::Service::Nyaa, &error);
                     last.sent = Some((at, error.clone()));
                     error
                 }

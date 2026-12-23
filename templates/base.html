@@ -331,7 +331,11 @@
         <div class="side-group side-group-rule">
             <a href="/settings" class="side-link{% if page == "settings" %} active-parent{% endif %}">Settings</a>
             {% block nav_settings_sub %}{% endblock %}
-            <a href="/system" class="side-link{% if page == "system" %} active-parent{% endif %}">System</a>
+            <a href="/system" class="side-link{% if page == "system" %} active-parent{% endif %}">System
+                {#- While System is open, the number on its Health entry
+                    stands for the mark. -#}
+                {%- let (unwell, badly) = crate::services::health::count() -%}
+                {%- if unwell > 0 && page != "system" %}<span class="side-mark{% if badly %} side-mark-error{% endif %}" role="img" title="{{ unwell }} problem{% if unwell != 1 %}s{% endif %}" aria-label="{{ unwell }} problem{% if unwell != 1 %}s{% endif %}"></span>{% endif %}</a>
             {% block nav_system_sub %}{% endblock %}
         </div>
     </nav>

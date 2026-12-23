@@ -1096,6 +1096,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 get(crate::handlers::system::system_page)
                     .post(crate::handlers::system::debug_settings_submit),
             )
+            .route(
+                "/system/health/check",
+                post(crate::handlers::system::health_check_form),
+            )
             // Inside the protected layer, as in `main.rs`: the auth
             // middleware reads the cookie before logout clears it.
             .route("/logout", post(crate::handlers::auth::logout))

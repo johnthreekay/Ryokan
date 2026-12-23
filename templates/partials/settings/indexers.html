@@ -37,7 +37,7 @@
             </thead>
             <tbody>
                 {% for feed in direct_rss_feeds %}
-                <tr>
+                <tr id="feed-{{ feed.id }}">
                     <td>{{ feed.name }}</td>
                     <td><code>{{ feed.url }}</code></td>
                     <td>

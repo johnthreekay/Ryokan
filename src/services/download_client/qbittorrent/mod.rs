@@ -972,9 +972,8 @@ impl DownloadClient for QbitClient {
         }
         let limits: QbitSeedingLimits = resp.json().await.ok()?;
         limits.can_outrun_the_import().then(|| {
-            "qBittorrent is set to remove torrents that reach a seeding limit, which can happen \
-             before Ryokan has imported them. In qBittorrent's options, under BitTorrent > \
-             Seeding Limits, choose to stop the torrent instead."
+            "qBittorrent removes torrents at a seeding limit, sometimes before they're imported. \
+             Under BitTorrent > Seeding Limits, set it to stop them instead."
                 .to_string()
         })
     }

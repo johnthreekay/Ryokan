@@ -281,79 +281,6 @@ async fn render_section(state: &AppState) -> Response {
     .into_html_ok()
 }
 
-/// Pre-warm the status cache at startup, probing every pooled client in
-/// parallel, so the first visit to Settings doesn't flash "Probing…".
-/// Runs in the background so a slow probe can't delay the listener.
-///
-/// A client that doesn't answer is probed again when the startup grace
-/// ends (`notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS`), and only
-/// then reported. A client started alongside Ryokan is often not
-/// listening yet within the first second; the second answer replaces the
-/// first in the cache, so the pill doesn't say "Unreachable" for the
-/// whole TTL.
-///
-/// A refused category is logged here too, whether or not its client answers.
-pub async fn prewarm_dc_status_cache(state: &AppState) {
-    log_refused_labels(state).await;
-    let pool = state.download_clients.read().await.clone();
-    let all: Vec<i64> = pool.clients.keys().copied().collect();
-    drop(pool);
-    let down = probe_into_status_cache(state, &all).await;
-    if down.is_empty() {
-        return;
-    }
-    // Already past the grace (never at a real start): the failures were
-    // reported as they came.
-    let Some(wait) = crate::services::notifications::dc_unreachable_grace_left(state) else {
-        return;
-    };
-    tokio::time::sleep(wait).await;
-    probe_into_status_cache(state, &down).await;
-}
-
-/// Probe these clients, store each answer in the status cache, and
-/// report each failure ("Download client unreachable": once an hour per
-/// client, not inside the startup grace). Returns the ids that did not
-/// answer. The pill answers from this cache for its TTL, so a failure
-/// stored here unreported would never be reported.
-async fn probe_into_status_cache(state: &AppState, ids: &[i64]) -> Vec<i64> {
-    let pool = state.download_clients.read().await.clone();
-    let probes: Vec<_> = ids
-        .iter()
-        .filter_map(|id| pool.clients.get(id).map(|client| (*id, client.clone())))
-        .map(|(id, client)| async move { (id, client.test().await) })
-        .collect();
-    drop(pool);
-    let results = futures_util::future::join_all(probes).await;
-    let mut down = Vec::new();
-    for (id, res) in &results {
-        let Err(reason) = res else { continue };
-        down.push(*id);
-        if let Ok(Some(row)) = get_by_id(&state.db, *id).await {
-            crate::services::notifications::emit_download_client_unreachable(
-                state, *id, &row.kind, reason,
-            )
-            .await;
-        }
-    }
-    let mut guard = state.dc_status_cache.lock().unwrap();
-    let now = std::time::Instant::now();
-    for (id, res) in results {
-        let entry = match res {
-            Ok(version) => crate::DcStatusEntry {
-                version: Some(version),
-                error: String::new(),
-            },
-            Err(e) => crate::DcStatusEntry {
-                version: None,
-                error: e,
-            },
-        };
-        guard.insert(id, (now, entry));
-    }
-    down
-}
-
 /// The status cache's entries still within TTL, evicting the stale ones
 /// on the way so the map can't grow without bound.
 pub(super) fn snapshot_fresh_dc_status(
@@ -799,7 +726,7 @@ fn check_label(kind: &str, label: &str) -> Result<(), &'static str> {
 
 /// Log each enabled client saved with a category its form would refuse now.
 /// The category is the user's to change.
-async fn log_refused_labels(state: &AppState) {
+pub async fn log_refused_labels(state: &AppState) {
     for row in list_enabled(&state.db).await.unwrap_or_default() {
         if let Err(e) = check_label(&row.kind, &row.label) {
             logger::warn(
@@ -1319,6 +1246,17 @@ mod tests {
         state
     }
 
+    /// What a start does: a look, and another once the grace is over.
+    async fn start_up(state: &AppState) {
+        log_refused_labels(state).await;
+        let mut watch = crate::services::health::Watch::default();
+        watch.look(state, false).await;
+        if let Some(left) = crate::services::notifications::dc_unreachable_grace_left(state) {
+            tokio::time::sleep(left).await;
+            watch.look(state, false).await;
+        }
+    }
+
     /// A client down when Ryokan started is reported: the startup probe's
     /// failure would otherwise sit in the cache unreported for its TTL.
     #[tokio::test]
@@ -1331,7 +1269,7 @@ mod tests {
         form.url = "http://127.0.0.1:1".to_string();
         let client_id = save_client(&state, &db, form).await;
 
-        prewarm_dc_status_cache(&state).await;
+        start_up(&state).await;
 
         let cached = state
             .dc_status_cache
@@ -1364,7 +1302,7 @@ mod tests {
 
         let probe = tokio::spawn({
             let state = state.clone();
-            async move { prewarm_dc_status_cache(&state).await }
+            async move { start_up(&state).await }
         });
         // The first try failed, shows on the pill, and sent nothing.
         let mut shown = false;
@@ -1453,7 +1391,7 @@ mod tests {
         form.url = sab.uri();
         let client_id = save_client(&state, &db, form).await;
 
-        prewarm_dc_status_cache(&state).await;
+        start_up(&state).await;
 
         let cached = state
             .dc_status_cache
@@ -1747,7 +1685,7 @@ mod tests {
         }
         crate::services::download_client::rebuild_clients_cache(&state.download_clients, &db).await;
 
-        prewarm_dc_status_cache(&state).await;
+        start_up(&state).await;
 
         let warned = "can&#39;t start or end with";
         let section = body(render_section(&state).await).await;

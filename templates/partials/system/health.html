@@ -1,0 +1,17 @@
+{# System, Health: the list. Check Now answers with it too
+   (`health_checked.html`). #}
+<div id="health-list">
+{% let issues = crate::services::health::current() %}
+{% for issue in issues.iter() %}
+<div id="health-{{ issue.check }}-{{ issue.about }}" class="alert health-issue{% if issue.level.as_str() == "error" %} alert-error{% else if issue.level.as_str() == "warning" %} alert-warn{% endif %}">
+    <span class="health-message">{{ issue.message }}</span>
+    {% if let Some(link) = issue.link %}
+    <a href="{{ link.href }}" class="icon-btn" title="Go to {{ link.name }}" aria-label="Go to {{ link.name }}">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+    </a>
+    {% endif %}
+</div>
+{% else %}
+<div class="empty-state"><p>No problems found.</p></div>
+{% endfor %}
+</div>

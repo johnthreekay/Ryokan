@@ -66,11 +66,7 @@ async fn test_warns_of_what_keeps_downloads_from_being_imported() {
     let (version, warnings) = split_test_warnings(&said);
     assert_eq!(version, "5.2.0");
     let warnings = warnings.expect("warnings");
-    for named in [
-        "Sorter 'Series Sorting'",
-        "Folder ends in *",
-        "History Retention",
-    ] {
+    for named in ["Sorter 'Series Sorting'", "ends in *", "History Retention"] {
         assert!(warnings.contains(named), "{named}: {warnings}");
     }
 }
