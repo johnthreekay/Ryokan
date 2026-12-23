@@ -15,25 +15,40 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 /// The bodies a receiver took, in order.
 type Taken = Arc<Mutex<Vec<serde_json::Value>>>;
 
-/// Discord's bucket for one webhook: 5 requests in 2 seconds, then 429.
+/// Discord's limit for one webhook: 5 places, one of them free again every
+/// 0.4 seconds. The 429 has a real one's two times: the header counts
+/// milliseconds until every place is free, the body seconds until the next.
 struct DiscordBucket {
-    window: Mutex<(Instant, usize)>,
+    all_free_at: Mutex<Instant>,
     taken: Taken,
+}
+
+impl DiscordBucket {
+    fn new(taken: &Taken) -> Self {
+        Self {
+            all_free_at: Mutex::new(Instant::now()),
+            taken: taken.clone(),
+        }
+    }
 }
 
 impl Respond for DiscordBucket {
     fn respond(&self, request: &Request) -> ResponseTemplate {
-        let mut window = self.window.lock().unwrap();
-        if window.0.elapsed() >= Duration::from_secs(2) {
-            *window = (Instant::now(), 0);
-        }
-        if window.1 == 5 {
-            let left = 2.0 - window.0.elapsed().as_secs_f64();
+        let place = Duration::from_millis(400);
+        let mut all_free_at = self.all_free_at.lock().unwrap();
+        let now = Instant::now();
+        let all_free_in = all_free_at.saturating_duration_since(now);
+        if all_free_in > place * 4 {
+            let next = (all_free_in - place * 4).as_secs_f64().max(0.3);
             return ResponseTemplate::new(429)
-                .insert_header("Retry-After", format!("{left:.3}"))
-                .set_body_string(r#"{"message":"You are being rate limited.","global":false}"#);
+                .insert_header("Retry-After", all_free_in.as_millis().to_string())
+                .set_body_json(serde_json::json!({
+                    "message": "You are being rate limited.",
+                    "retry_after": next,
+                    "global": false,
+                }));
         }
-        window.1 += 1;
+        *all_free_at = now + all_free_in + place;
         self.taken
             .lock()
             .unwrap()
@@ -131,11 +146,7 @@ async fn wait_for(taken: &Taken, count: usize) -> Vec<serde_json::Value> {
 #[tokio::test]
 async fn every_import_of_a_twelve_file_pack_reaches_discord_in_order() {
     let taken = Taken::default();
-    let server = receiver(DiscordBucket {
-        window: Mutex::new((Instant::now(), 0)),
-        taken: taken.clone(),
-    })
-    .await;
+    let server = receiver(DiscordBucket::new(&taken)).await;
     let db = in_memory_pool().await;
     let url = format!("{}/api/webhooks/123/abc", server.uri());
     let cache = saved(&db, DiscordProvider::new(1, "p".into(), url, db.clone())).await;
@@ -146,15 +157,84 @@ async fn every_import_of_a_twelve_file_pack_reaches_discord_in_order() {
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
 
-    let titles: Vec<String> = wait_for(&taken, 12)
-        .await
+    assert_eq!(titles(&wait_for(&taken, 12).await), pack());
+}
+
+/// The title of each Discord message.
+fn titles(messages: &[serde_json::Value]) -> Vec<String> {
+    messages
         .iter()
         .map(|body| body["embeds"][0]["title"].as_str().unwrap().to_string())
-        .collect();
-    let all: Vec<String> = (1..=12)
+        .collect()
+}
+
+/// The titles of the twelve imports.
+fn pack() -> Vec<String> {
+    (1..=12)
         .map(|episode| format!("Imported: FX Senshi Kurumi-chan E{episode:02}"))
-        .collect();
-    assert_eq!(titles, all);
+        .collect()
+}
+
+/// Another app posts to the same webhook meanwhile, faster than places
+/// come free, and takes most of the ones Discord names.
+#[tokio::test]
+async fn every_import_reaches_a_webhook_another_app_keeps_full() {
+    let taken = Taken::default();
+    let server = receiver(DiscordBucket::new(&taken)).await;
+    let db = in_memory_pool().await;
+    let url = format!("{}/api/webhooks/123/abc", server.uri());
+    let cache = saved(
+        &db,
+        DiscordProvider::new(1, "p".into(), url.clone(), db.clone()),
+    )
+    .await;
+
+    let other_app = tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        let message = serde_json::json!({"embeds": [{"title": "another app"}]});
+        for _ in 0..60 {
+            let _ = client.post(&url).json(&message).send().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    for episode in 1..=12 {
+        dispatch(&cache, db.clone(), imported(episode));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    other_app.await.unwrap();
+
+    let ours = || {
+        let mut titles = titles(&taken.lock().unwrap());
+        titles.retain(|title| title != "another app");
+        titles
+    };
+    for _ in 0..750 {
+        if ours().len() >= 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ours(), pack());
+}
+
+/// A 429 with a time no event can wait for, as Discord's header reads
+/// without its body, is tried again like one that names none.
+#[tokio::test]
+async fn a_wait_over_the_cap_does_not_give_the_event_up() {
+    let taken = Taken::default();
+    let server = receiver(OnceThenOk {
+        first: Mutex::new(Some(
+            ResponseTemplate::new(429).insert_header("Retry-After", "1755"),
+        )),
+        taken: taken.clone(),
+    })
+    .await;
+    let db = in_memory_pool().await;
+    let cache = saved(&db, webhook(&server)).await;
+    dispatch(&cache, db.clone(), imported(1));
+    let bodies = wait_for(&taken, 1).await;
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["data"]["episode_number"], 1);
 }
 
 #[tokio::test]

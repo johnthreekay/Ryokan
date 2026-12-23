@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
+use std::time::Duration;
 
 use super::{
     NotificationEvent, NotificationProvider, SendError, TestSendResult, retry_after, truncate,
@@ -189,11 +190,12 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         // Discord allows 5 requests per 2 s per webhook, plus a global
         // limit.
-        let retry_after = retry_after(&response);
+        let header = retry_after(&response);
+        let body = response.text().await.unwrap_or_default();
+        let retry_after = body_retry_after(&body).or(header);
         let asked = retry_after.map_or("not given".to_string(), |wait| {
             format!("{}s", wait.as_secs_f64())
         });
-        let body = response.text().await.unwrap_or_default();
         return Err(SendError::RateLimited {
             retry_after,
             reason: format!(
@@ -217,6 +219,15 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
         )
         .into())
     }
+}
+
+/// The time a 429's body names, in seconds, until the next message is
+/// taken. It goes before the `Retry-After` header, which on a webhook has
+/// been seen counting milliseconds, and until the whole limit is back:
+/// 1755 beside a body of 0.3.
+fn body_retry_after(body: &str) -> Option<Duration> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    Duration::try_from_secs_f64(body.get("retry_after")?.as_f64()?).ok()
 }
 
 /// Build the Discord webhook JSON envelope for a `NotificationEvent`.

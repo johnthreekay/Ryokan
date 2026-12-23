@@ -1,9 +1,10 @@
 //! Discord send outcomes: 204, 429 with and without Retry-After, and
 //! error bodies truncated.
 
-use crate::services::notifications::NotificationProvider;
 use crate::services::notifications::discord::DiscordProvider;
+use crate::services::notifications::{NotificationProvider, SendError};
 use sqlx::SqlitePool;
+use std::time::Duration;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -64,6 +65,34 @@ async fn discord_429_includes_retry_after_in_error_message() {
         err.contains("retry-after=2"),
         "Retry-After must be parsed and surfaced; got: {err}"
     );
+}
+
+/// Both times as a real webhook answered them.
+#[tokio::test]
+async fn discord_429_takes_the_time_in_the_body_over_the_header() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/webhooks/123/abc"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "1755")
+                .set_body_string(
+                    r#"{"message": "You are being rate limited.", "retry_after": 0.3, "global": false}"#,
+                ),
+        )
+        .mount(&server)
+        .await;
+    let provider = make_provider(&server).await;
+    match provider.send(&sample_event()).await {
+        Err(SendError::RateLimited {
+            retry_after,
+            reason,
+        }) => {
+            assert_eq!(retry_after, Some(Duration::from_millis(300)));
+            assert!(reason.contains("retry-after=0.3s"), "got: {reason}");
+        }
+        other => panic!("a 429 is a rate limit, got {other:?}"),
+    }
 }
 
 #[tokio::test]

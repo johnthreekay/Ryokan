@@ -23,10 +23,13 @@ pub(super) const LANE_CAPACITY: usize = 1024;
 
 /// How often one event is sent before it is given up.
 const MAX_TRIES: u32 = 5;
-/// The longest wait a receiver can ask for. Discord asks for up to a
-/// minute; hours are a ban, and would hold up everything behind it.
+/// The longest wait a receiver can ask for, since everything behind the
+/// event waits too. A longer one is read as no time given: it may well be
+/// milliseconds, and the event is given up soon enough if it is not.
 const MAX_WAIT: Duration = Duration::from_secs(5 * 60);
-/// The shortest, so a `Retry-After: 0` is not five requests at once.
+/// The shortest wait before the second send, doubled for each one after.
+/// The receiver names the time of its next free place, and something else
+/// that sends there can take it first.
 const MIN_WAIT: Duration = Duration::from_millis(500);
 
 /// A turn is this mutex; tokio's hands it on in the order asked for.
@@ -65,34 +68,42 @@ pub(super) fn retry_in(error: &SendError, tries: u32) -> Option<Duration> {
     if tries >= MAX_TRIES {
         return None;
     }
+    let doubled = 1 << (tries - 1);
     // ntfy names no time: 1, 2, 4 and 8 seconds, against its one request
     // every 5 once the burst is used up.
-    let asked = retry_after.unwrap_or(Duration::from_secs(1 << (tries - 1)));
-    (asked <= MAX_WAIT).then_some(asked.max(MIN_WAIT))
+    let asked = retry_after
+        .filter(|wait| *wait <= MAX_WAIT)
+        .unwrap_or(Duration::from_secs(1) * doubled);
+    Some(asked.max(MIN_WAIT * doubled))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn limited(secs: Option<u64>) -> SendError {
+    fn limited(secs: Option<f64>) -> SendError {
         SendError::RateLimited {
-            retry_after: secs.map(Duration::from_secs),
+            retry_after: secs.map(Duration::from_secs_f64),
             reason: "429".into(),
         }
+    }
+
+    /// The waits of an event refused every time, in seconds.
+    fn waits(asked: Option<f64>) -> Vec<f64> {
+        (1..=MAX_TRIES)
+            .map_while(|tries| retry_in(&limited(asked), tries))
+            .map(|wait| wait.as_secs_f64())
+            .collect()
     }
 
     #[test]
     fn only_a_rate_limit_is_waited_out() {
         assert_eq!(retry_in(&SendError::Failed("500".into()), 1), None);
-        assert_eq!(retry_in(&limited(Some(2)), 1), Some(Duration::from_secs(2)));
-        assert_eq!(retry_in(&limited(Some(0)), 1), Some(MIN_WAIT));
-        assert_eq!(retry_in(&limited(Some(6 * 3600)), 1), None, "a ban");
-        assert_eq!(retry_in(&limited(Some(2)), MAX_TRIES), None);
-        let unasked: Vec<u64> = (1..MAX_TRIES)
-            .map(|tries| retry_in(&limited(None), tries).unwrap().as_secs())
-            .collect();
-        assert_eq!(unasked, vec![1, 2, 4, 8]);
+        assert_eq!(waits(Some(60.0)), [60.0; 4]);
+        assert_eq!(waits(Some(0.3)), [0.5, 1.0, 2.0, 4.0]);
+        assert_eq!(waits(Some(0.0)), [0.5, 1.0, 2.0, 4.0]);
+        assert_eq!(waits(None), [1.0, 2.0, 4.0, 8.0]);
+        assert_eq!(waits(Some(1755.0)), waits(None), "over the longest wait");
     }
 
     #[test]
