@@ -238,6 +238,10 @@ async fn retire_and_swap(
 /// an unclassified tag row), so `ReleaseNames::release_of` finds it. The
 /// template's name has no source or group, and classifying it would read
 /// Unknown.
+///
+/// A pinned episode's file is recorded whatever its name. The classify scan
+/// leaves a pinned row alone, which would go on naming the file that was
+/// there before.
 async fn remember_own_name(
     db: &sqlx::SqlitePool,
     series_id: i64,
@@ -248,11 +252,15 @@ async fn remember_own_name(
     let Some(dest_name) = dest.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    if dest_name == file.file_name {
-        return;
-    }
+    let renamed = dest_name != file.file_name;
     let size = file.size_bytes as i64;
     for held in episode..episode + file.episode_count.max(1) {
+        let pinned = episode_tags::name_pinned_row(db, series_id, held, &file.file_name)
+            .await
+            .unwrap_or(false);
+        if !renamed && !pinned {
+            continue;
+        }
         let written = episode_tags::record_grab(
             db,
             series_id,
@@ -2379,6 +2387,59 @@ mod tests {
         assert!(tags[&1].manual_override);
         assert_eq!(tags[&1].quality_tag, "BD-1080p");
         assert_eq!(review_trix(&f, &format!("copy/{TRIX_1}")).await, pinned);
+    }
+
+    /// The file imported for a pinned episode is the one on record, under a
+    /// name of its own or the template's, whether the page or something else
+    /// deleted the file that was there. Once unpinned the row is all the new
+    /// file's.
+    #[tokio::test]
+    async fn a_file_imported_for_a_pinned_episode_is_on_record_as_itself() {
+        const SHOW: (i64, &str) = (100, "Show");
+        const OLD: &str = "Season 01/Show - S01E01.mkv";
+        for deleted_on_the_page in [true, false] {
+            for new in [
+                "[G] Show - 01 [BD 1080p].mkv",
+                "[G] Show - 13 [BD 1080p].mkv",
+            ] {
+                let case = format!("{new}, deleted on the page: {deleted_on_the_page}");
+                let f = fixture("hardlink", false).await;
+                let db = &f.state.db;
+                let (sid, folder) = library_from_before(&f, SHOW, 1, &[OLD]).await;
+                episode_tags::mark_grab_history_completed(db, sid, 1, "Show - S01E01.mkv", 1)
+                    .await
+                    .unwrap();
+                episode_tags::set_manual_override(db, sid, 1, "DVD", "480p", false, false, "")
+                    .await
+                    .unwrap();
+                fs::remove_file(folder.join(OLD)).unwrap();
+                if deleted_on_the_page {
+                    episode_tags::clear_episode_tag(db, sid, 1).await.unwrap();
+                    episode_tags::mark_grab_history_removed(db, sid, 1)
+                        .await
+                        .unwrap();
+                }
+
+                let report = import_one(&f, SHOW, 1, new).await;
+
+                assert_eq!(report.files_written, 1, "{case}: {report:?}");
+                let row = || async {
+                    let tag = episode_tags::get_for_series(db, sid)
+                        .await
+                        .unwrap()
+                        .remove(&1)
+                        .unwrap();
+                    (tag.quality_tag, tag.release_title)
+                };
+                let expected = |quality: &str| (quality.to_string(), new.to_string());
+                assert_eq!(row().await, expected("DVD-480p"), "{case}");
+
+                episode_tags::set_manual_override(db, sid, 1, "", "", false, false, "")
+                    .await
+                    .unwrap();
+                assert_eq!(row().await, expected("BD-1080p"), "{case}, unpinned");
+            }
+        }
     }
 
     /// The pinned episode's next file is on its way. The grab leaves the

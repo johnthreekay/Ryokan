@@ -664,8 +664,10 @@ pub struct GroupSuggestion {
 
 /// (group, source) pairs with at least `min_count` manual overrides that
 /// are unmapped or mapped to another source, most-supported first. Rows
-/// with no `release_group` (files Ryokan never grabbed) are skipped. Two
-/// is the smallest sensible `min_count`: one override is noise.
+/// with no `release_group` are skipped: a file Ryokan never grabbed, or one
+/// that landed after the pin (`episode_tags::name_pinned_row`). So is a row
+/// that names a download over the file the user pinned. Two is the smallest
+/// sensible `min_count`: one override is noise.
 pub async fn compute_suggestions(
     db: &SqlitePool,
     min_count: i64,
@@ -681,6 +683,7 @@ pub async fn compute_suggestions(
                 ON g.group_name = t.release_group COLLATE NOCASE
          WHERE COALESCE(t.manual_override, 0) = 1
            AND t.release_group != ''
+           AND t.displaced_tag IS NULL
            AND t.source != ''
          GROUP BY t.release_group COLLATE NOCASE, t.source
          HAVING cnt >= ?

@@ -30,7 +30,7 @@ Seeded at startup from a built-in table; seeded rows are re-upserted on every bo
 
 A group is seeded only for a source its titles leave out: a group that ships more than one and says when it is a BD (NH, Raws-Maji, Ohys-Raws) has no row. "Raws" in the name is no sign of BD: Lilith-Raws and NC-Raws are web, Pandoratv-Raws is TV.
 
-When editing seeding logic: do not overwrite user edits. A seed that is removed or changed leaves the verdicts it decided on the tag rows; `reset_overruled_group_verdicts` is the one-shot that sent those back to the classify sweep. When touching the suggestion query: it reads from `episode_quality_tags` rows with `manual_override = 1`.
+When editing seeding logic: do not overwrite user edits. A seed that is removed or changed leaves the verdicts it decided on the tag rows; `reset_overruled_group_verdicts` is the one-shot that sent those back to the classify sweep. When touching the suggestion query: it reads from `episode_quality_tags` rows with `manual_override = 1`, whose group has to be the one the user pinned. A file that lands after the pin leaves the group empty (`episode_tags::name_pinned_row`), and a row naming a download over the pinned file is skipped.
 
 The `group_source_map` table owns its own `CREATE TABLE` next to its model module (not in `migrations.rs`) and uses a one-shot `schema_migrations` ledger entry for any data rewrite — see `models/group_source_map.rs`.
 

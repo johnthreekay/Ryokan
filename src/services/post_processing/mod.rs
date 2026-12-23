@@ -3919,7 +3919,7 @@ async fn import_torrent(
             }),
             _ => None,
         };
-        let name_ctx = episode_name_context(
+        let mut name_ctx = episode_name_context(
             ctx,
             tag.as_ref(),
             ep_num,
@@ -3928,6 +3928,11 @@ async fn import_torrent(
             filename_only,
             ext,
         );
+        // Often only the torrent's title names the group.
+        if name_ctx.release_group.is_empty() {
+            name_ctx.release_group =
+                crate::services::release_title::release_fields(&grab.torrent_name).group;
+        }
         let episode_name = naming::episode_file(&cfg.episode_file_format, &name_ctx);
         if episode_name.truncated {
             logger::info(

@@ -1660,43 +1660,54 @@ async fn an_upgrade_refused_for_a_pin_is_wanted_again_once_unpinned() {
 }
 
 /// A release picked by hand replaces a pinned file. The quality stays the
-/// user's; the release and its group, in the row and in the file's name,
-/// are the new file's.
+/// user's, and the release is the new file's. So is the group in the file's
+/// name and the history, also when only the torrent's title names one, but
+/// not in the row: the user's quality is no word on that group. Once
+/// unpinned the row is the new release's altogether.
 #[tokio::test]
 async fn a_release_picked_over_a_pinned_file_is_recorded_as_its_own() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let (fx, _) = worse_release_over_a_better_file("pickedpin", false).await;
-    pin_episode_1(&fx, "720p").await;
-    sqlx::query(
-        "UPDATE config SET episode_file_format = \
-         '[{group}] {series.title} - {episode.number:00} [{quality.full}]{ext}'",
-    )
-    .execute(&fx.db)
-    .await
-    .unwrap();
-
-    run_recording_deletes(
-        &fx,
-        "pickedpin",
-        &["[New] Show Title - 01 (480p WEB-DL).mkv"],
-    )
-    .await;
-
-    assert_eq!(library_bodies(&fx), vec!["video content"]);
-    assert_eq!(landed(&fx), vec!["[New] Show Title - 01 [720p WEB].mkv"]);
-    assert_eq!(
-        tag_of_episode_1(&fx).await,
-        (
-            "completed".to_string(),
-            "WEB-720p".to_string(),
-            WEB_480_TITLE.to_string()
+    let with_group = "[New] Show Title - 01 (480p WEB-DL).mkv";
+    for file in [with_group, "Show Title - 01.mkv"] {
+        let (fx, _) = worse_release_over_a_better_file("pickedpin", false).await;
+        std::fs::rename(fx.source_dir.join(with_group), fx.source_dir.join(file)).unwrap();
+        pin_episode_1(&fx, "720p").await;
+        sqlx::query(
+            "UPDATE config SET episode_file_format = \
+             '[{group}] {series.title} - {episode.number:00} [{quality.full}]{ext}'",
         )
-    );
-    let group: String = sqlx::query_scalar("SELECT release_group FROM episode_quality_tags")
-        .fetch_one(&fx.db)
+        .execute(&fx.db)
         .await
         .unwrap();
-    assert_eq!(group, "New");
+
+        run_recording_deletes(&fx, "pickedpin", &[file]).await;
+
+        assert_eq!(library_bodies(&fx), vec!["video content"], "{file}");
+        assert_eq!(
+            landed(&fx),
+            vec!["[New] Show Title - 01 [720p WEB].mkv"],
+            "{file}"
+        );
+        let expected = |quality: &str| {
+            (
+                "completed".to_string(),
+                quality.to_string(),
+                WEB_480_TITLE.to_string(),
+            )
+        };
+        assert_eq!(tag_of_episode_1(&fx).await, expected("WEB-720p"), "{file}");
+        let groups = "SELECT t.release_group, h.release_group FROM episode_quality_tags t \
+                      JOIN episode_grab_history h ON h.release_title = t.release_title";
+        let group_of = || sqlx::query_as::<_, (String, String)>(groups).fetch_one(&fx.db);
+        let pinned = group_of().await.unwrap();
+        assert_eq!(pinned, (String::new(), "New".to_string()), "{file}");
+
+        pin_episode_1(&fx, "").await;
+
+        let own = crate::services::source::classify_release_sync(WEB_480_TITLE, None).label();
+        assert_eq!(tag_of_episode_1(&fx).await, expected(&own), "{file}");
+        assert_eq!(group_of().await.unwrap().0, "New", "{file}");
+    }
 }
 
 /// Nothing changed, or nothing that decides an upgrade did: it lands.

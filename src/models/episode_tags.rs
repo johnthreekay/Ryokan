@@ -904,8 +904,8 @@ const STILL_DOWNLOADING: &str = "EXISTS (SELECT 1 FROM grabbed_torrents g
 ///   (which leaves the row alone when it grabs). The row becomes the
 ///   landed file's, release and group included.
 ///
-/// A pinned row keeps its classification and leaves `grabbed`. Its release
-/// is the landed file's all the same: the pin is on the quality.
+/// A pinned row keeps its classification and takes the landed file's
+/// release ([`name_pinned_row`]).
 pub async fn record_landed(
     db: &SqlitePool,
     series_id: i64,
@@ -981,21 +981,41 @@ pub async fn record_landed(
             > 0;
     }
     if !written {
-        sqlx::query(
-            "UPDATE episode_quality_tags
-             SET release_title = ?, release_group = ?,
-                 state = CASE state WHEN 'grabbed' THEN 'completed' ELSE state END,
-                 displaced_tag = NULL, updated_at = CURRENT_TIMESTAMP
-             WHERE series_id = ? AND episode_number = ?",
-        )
-        .bind(release_title)
-        .bind(release_group)
-        .bind(series_id)
-        .bind(episode_number)
-        .execute(&mut *tx)
-        .await?;
+        name_pinned_row(&mut *tx, series_id, episode_number, release_title).await?;
     }
     tx.commit().await
+}
+
+/// Name a pinned episode's row after the file that landed for it. The pin is
+/// on the quality, which stays, and the row leaves `grabbed`. `false` when
+/// the episode has no pinned row.
+///
+/// The group is dropped, unless the pin was set on this very release with no
+/// file under it. The user chose the quality for the file that was there,
+/// and `group_source_map::compute_suggestions` takes a pinned row's group
+/// and source for their word on that group.
+pub async fn name_pinned_row<'e>(
+    db: impl sqlx::SqliteExecutor<'e>,
+    series_id: i64,
+    episode_number: i32,
+    release_title: &str,
+) -> Result<bool, sqlx::Error> {
+    let named = sqlx::query(
+        "UPDATE episode_quality_tags
+         SET release_title = ?1,
+             release_group = CASE WHEN release_title = ?1 AND displaced_tag IS NULL
+                 THEN release_group ELSE '' END,
+             state = CASE state WHEN 'grabbed' THEN 'completed' ELSE state END,
+             displaced_tag = NULL, updated_at = CURRENT_TIMESTAMP
+         WHERE series_id = ?2 AND episode_number = ?3
+           AND COALESCE(manual_override, 0) = 1",
+    )
+    .bind(release_title)
+    .bind(series_id)
+    .bind(episode_number)
+    .execute(db)
+    .await?;
+    Ok(named.rows_affected() > 0)
 }
 
 /// What an import landed for one episode, for [`complete_grab_history`].
@@ -2920,9 +2940,10 @@ mod grab_history_state_tests {
     }
 
     /// What lands for a pinned episode gives the row its release and
-    /// leaves the quality: a `v1` whose `v2` the row was already about, a
-    /// release picked by hand over the pinned file, and the next file of
-    /// an episode whose pinned one was deleted.
+    /// leaves the quality, which is no word on the new group: a `v1` whose
+    /// `v2` the row was already about, a release picked by hand over the
+    /// pinned file, and the next file of an episode whose pinned one was
+    /// deleted.
     #[tokio::test]
     async fn a_file_landing_for_a_pinned_episode_gives_the_row_its_release() {
         let db = in_memory_pool().await;
@@ -2960,9 +2981,9 @@ mod grab_history_state_tests {
         }
 
         for (ep, expected) in [
-            (1, row("WEB-480p", "completed", v1, "A")),
-            (2, row("WEB-480p", "completed", picked, "C")),
-            (3, row("WEB-480p", "", picked, "C")),
+            (1, row("WEB-480p", "completed", v1, "")),
+            (2, row("WEB-480p", "completed", picked, "")),
+            (3, row("WEB-480p", "", picked, "")),
         ] {
             assert_eq!(
                 <[String; 4]>::from(named(&db, sid, ep).await),
@@ -2970,6 +2991,83 @@ mod grab_history_state_tests {
                 "episode {ep}"
             );
         }
+    }
+
+    /// Suggested mappings takes a pin for the user's word on a group. A pin
+    /// set for the file that was there says nothing of the group whose
+    /// release replaced it, or is about to.
+    #[tokio::test]
+    async fn a_pin_is_no_word_on_the_group_that_lands_after_it() {
+        use crate::models::group_source_map::compute_suggestions;
+        let db = in_memory_pool().await;
+        let sid = seed_series(&db, 1, "Show").await;
+        let web = quality(source::Source::Web, source::Resolution::R1080p);
+        let bd = quality(source::Source::BluRay, source::Resolution::R1080p);
+        let grab = |ep, class: &ClassificationResult, group: &'static str| {
+            let (db, class) = (db.clone(), class.clone());
+            async move {
+                let title = format!("[{group}] Show");
+                record_grab(&db, sid, ep, &class, &title, group, 1, true)
+                    .await
+                    .unwrap();
+            }
+        };
+        let pin = |ep| {
+            let db = db.clone();
+            async move {
+                set_manual_override(&db, sid, ep, "Web", "1080p", false, false, "")
+                    .await
+                    .unwrap();
+            }
+        };
+        let land = |ep, group: &'static str| {
+            let (db, bd) = (db.clone(), bd.clone());
+            async move {
+                record_landed(&db, sid, ep, &bd, &format!("[{group}] Show"), group)
+                    .await
+                    .unwrap();
+            }
+        };
+        // Two episodes each: a file pinned and left alone, one pinned and
+        // then replaced by hand, one pinned while its upgrade downloads,
+        // and a first download pinned before it lands.
+        for ep in 1..=6 {
+            grab(ep, &web, if ep <= 2 { "Kept" } else { "Old" }).await;
+            mark_completed(&db, sid, &[ep]).await.unwrap();
+        }
+        for ep in [5, 6] {
+            grab(ep, &bd, "Upgrade").await;
+        }
+        for ep in [7, 8] {
+            grab(ep, &bd, "First").await;
+        }
+        for ep in 1..=8 {
+            pin(ep).await;
+        }
+        for ep in [3, 4] {
+            grab(ep, &bd, "Picked").await;
+            land(ep, "Picked").await;
+        }
+        let suggested = || async {
+            let mut all: Vec<(String, &str, i64)> = compute_suggestions(&db, 2)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.group_name, s.source.as_str(), s.episode_count))
+                .collect();
+            all.sort();
+            all
+        };
+        let right = vec![
+            ("First".to_string(), "Web", 2),
+            ("Kept".to_string(), "Web", 2),
+        ];
+        assert_eq!(suggested().await, right, "while the upgrade downloads");
+
+        for (ep, group) in [(5, "Upgrade"), (6, "Upgrade"), (7, "First"), (8, "First")] {
+            land(ep, group).await;
+        }
+        assert_eq!(suggested().await, right, "once everything landed");
     }
 
     /// Unpinning an episode reads the release its row names. Another one
