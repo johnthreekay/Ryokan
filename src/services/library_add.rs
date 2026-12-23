@@ -537,6 +537,24 @@ pub fn start_hydration_group(
         .collect()
 }
 
+/// [`start_hydration_group`] for the ones of `added` whose metadata a
+/// Library Import asked for itself and did not get.
+pub async fn start_missing_hydration(
+    state: &AppState,
+    added: &[series::Series],
+    force_fallback: bool,
+) {
+    let mut owed = Vec::new();
+    for row in added {
+        let known = what_is_known(&state.db, row.id).await;
+        // The setting asks for MAL's data, so there is no more to come.
+        if known == Known::Nothing || known == Known::Part && !force_fallback {
+            owed.push(row.clone());
+        }
+    }
+    drop(start_hydration_group(state, &owed));
+}
+
 /// Start again the background work of the adds a stop cut short, and of the
 /// ones whose metadata could not be fetched. Called once, at startup.
 ///

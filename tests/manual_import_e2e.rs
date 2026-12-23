@@ -3305,6 +3305,49 @@ mod imports {
         stop_franchises().await;
     }
 
+    /// No provider answers while the import runs: the new series' details are
+    /// asked for again, as those of any other add.
+    #[tokio::test]
+    async fn the_details_of_a_new_series_are_asked_for_again() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        put(&l.src.join("Death Note/Death Note - 01.mkv"));
+        let id = scan(&l, ImportMode::Copy).await;
+        stop_franchises().await;
+        unsafe {
+            for base in [
+                "RYOKAN_ANILIST_API_BASE",
+                "JIKAN_API_BASE",
+                "RYOKAN_KITSU_API_BASE",
+            ] {
+                std::env::set_var(base, "http://127.0.0.1:9");
+            }
+        }
+
+        let opts = ImportOptions {
+            hydrate_metadata: true,
+        };
+        let report = import::run_import(l.state.clone(), id, opts).await.unwrap();
+
+        assert_eq!(report.files_written, 1, "{:?}", report.groups);
+        let mut owed = Vec::new();
+        for _ in 0..100 {
+            owed = series::with_hydration_pending(&l.state.db).await.unwrap();
+            if !owed.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let owed: Vec<i64> = owed.iter().map(|(s, _)| s.anilist_id).collect();
+        assert_eq!(owed, [1535]);
+        unsafe {
+            std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        }
+        anilist::reset_state_for_tests();
+    }
+
     /// The files under the media root by path, less the name of the show's
     /// own folder.
     fn placed(l: &Library) -> Vec<String> {

@@ -34,8 +34,8 @@ use crate::services::notifications::script;
 use crate::services::post_processing::old_files::OldFiles;
 use crate::services::recycle;
 use crate::services::{
-    library_link, library_root, logger, media, metadata_sync, nfo, plexmatch, post_processing,
-    progress,
+    library_add, library_link, library_root, logger, media, metadata_sync, nfo, plexmatch,
+    post_processing, progress,
 };
 
 /// One import at a time (`try_lock`: a second confirm gets "already
@@ -305,7 +305,7 @@ async fn resolve_series_row(
         &entry.title_romaji,
         &entry.title_native,
     );
-    let (id, created) = crate::services::library_add::upsert_series(
+    let (id, created) = library_add::upsert_series(
         db,
         series::SeriesCore {
             anilist_id: entry.id,
@@ -379,8 +379,9 @@ struct Touched {
 /// file. No network, so a cancel between files loses nothing. Phase 2
 /// finishes each touched series: metadata for new series (the slow part),
 /// episode NFOs, the classify scan and the sidecars. The scan runs even
-/// after a cancel so what landed is tagged; hydration and sidecars are
-/// skipped and the periodic tasks catch up.
+/// after a cancel so what landed is tagged; the sidecars are left to the
+/// periodic tasks, and metadata that is not in to the background, as for
+/// any add.
 ///
 /// Sets the session to `Done(report)` itself, so an awaiting caller sees
 /// what the page does.
@@ -1061,6 +1062,12 @@ pub async fn run_import(
                 let _ = crate::services::airing_refresh::refresh_for_series(&db, sid).await;
             });
         }
+    }
+
+    if opts.hydrate_metadata {
+        let created = touched.iter().filter(|t| t.created);
+        let created: Vec<_> = created.map(|t| t.row.clone()).collect();
+        library_add::start_missing_hydration(state, &created, cfg.force_mal_fallback).await;
     }
 
     let summary = format!(
