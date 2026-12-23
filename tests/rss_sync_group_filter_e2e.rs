@@ -8,9 +8,7 @@ use async_trait::async_trait;
 use ryokan::models::config::Config;
 use ryokan::models::direct_rss_feeds::{self, DirectRssFeedForm};
 use ryokan::models::rss;
-use ryokan::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-};
+use ryokan::services::download_client::{AddOutcome, DownloadClient};
 use ryokan::services::rss::sync_once;
 use ryokan::test_support::{build_test_app_state, in_memory_pool, seed_series};
 use std::sync::{Arc, Mutex};

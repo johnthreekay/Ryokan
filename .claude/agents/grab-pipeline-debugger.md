@@ -11,7 +11,7 @@ The authoritative description of every stage is in the `AGENTS.md` files. The ro
 
 ## The pipeline
 
-**1. Something writes a grab row** (`grabbed_torrents::record_grab`, `src/models/grabbed_torrents/mod.rs`). Callers, each with its own title gate and client resolution:
+**1. Something sends a release and writes its grab row**, through `src/services/grab_send.rs` (`Grab::begin`, `Begun::send`, `Sent::record`, `Recorded::finish`). The row is written before the client is asked, except for a hashless grab, the Search page and the picker. Callers, each with its own title gate and client resolution:
 
 | Entry point | Where |
 |---|---|
@@ -27,12 +27,12 @@ The grab stamps `download_client_id` (routing back to the same client later), `s
 
 **2. Misgrab verification** (`src/services/misgrab/`). `grabbed_torrents.verification` is written once: NULL → `verified` / `misgrab` / `unverifiable` / `whitelisted`. Three writers race for it: the grab-time wait in `auto_expand::expand_from_files`, the import path (`import_torrent` judges an unjudged grab before importing), and the `misgrab_sweep` task (60s). A `misgrab` verdict means `remediate`: client delete unless seed rules apply, `mark_failed_by_hash_with_reason("misgrab")` (the failed row is the blocklist entry), a re-search gated by `RESEARCH_LOOP_BREAKER` (3 per series per 24h), or flag-and-hold when `config.misgrab_auto_remove` is off. `get_all_pending` excludes misgrab rows, so post-processing never sees one.
 
-**3. Post-processing** (`src/services/post_processing/mod.rs::run_once`, under `POST_PROC_LOCK`). Per pending grab: resolve the client, `list_scoped`, match by hash, `import_torrent`:
+**3. Post-processing** (`src/services/post_processing/mod.rs::run_once`, under `POST_PROC_LOCK`). `listings.rs` lists each client once and finds each grab's download (`Found::Here` / `Unknown` / `Gone`; the series page's poll and Cancel ask it too). One found is imported (`import_torrent`, stages in `import/`):
    - file list from the client (`get_files`), or a walk of the save path when the client returns nothing (SAB history);
    - reject unsafe path fragments; wait until every wanted video is complete (`NotReady`);
    - batch preflight `validate_batch_episode_map` (every file resolved to its episode span before any mutation; version and single-vs-range ranking; the whole pack fails only on a true tie);
    - per file: episode span from the name (`media::parse_episode_span`, offsets from routes or `cumulative_prior_episodes`), the `grab_claims_episode` stranger guard, the destination name from `services::naming`, existing files by span overlap, the same-episodes refusal, place-then-swap for upgrades (#202: `.<name>.ryokan-new`), `recycle::recycle` for the old file, one tag + history row per held episode, the NFO;
-   - outcome `Imported` / `PartiallyImported` / `AllFailed` / `NotReady`. `AllFailed` → `mark_failed` (blocklist). `NotReady` for longer than `config.import_stall_hours` (24 by default, measured from `completed_seen_at`, quiet for `IMPORT_STALL_BOOT_GRACE_SECS` after boot) → failed with `failure_reason = 'import_stalled'`.
+   - outcome `Imported` / `PartiallyImported` / `AllFailed` / `NotReady`. `AllFailed` → `grab_end::end` with `End::Failed` (blocklist). Every grab that ends without an import ends in `src/services/grab_end.rs`: its own row, and the episode rows it wrote. `NotReady` for longer than `config.import_stall_hours` (24 by default, measured from `completed_seen_at`, quiet for `IMPORT_STALL_BOOT_GRACE_SECS` after boot) → failed with `failure_reason = 'import_stalled'`.
 
 **4. Client cleanup** (`src/services/post_processing/client_cleanup.rs`). `remove_after_import` on `Imported` when the client row has `remove_completed` (usenet jobs and move-mode torrents leave the client at once, `client_removed_at` stamped); `sweep_finished_seeds` after every tick (5-min throttle, `SEED_SWEEP_LOCK`) removes torrents whose `DownloadItem::seeding_done` rule says so. Rules per client are in `download_client/AGENTS.md`.
 
