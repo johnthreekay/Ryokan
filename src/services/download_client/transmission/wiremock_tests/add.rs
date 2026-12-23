@@ -616,7 +616,61 @@ async fn a_link_ryokan_cannot_open_is_left_to_transmission() {
         err.contains("403 Forbidden") && err.contains("404: Not Found"),
         "{err}"
     );
+    assert!(is_link_error(&err), "{err}");
     assert!(!client_unreachable(&err), "{err}");
+}
+
+/// The link's server answered that it has nothing to give, or not now. It
+/// would tell Transmission the same.
+#[tokio::test]
+async fn a_link_that_answers_with_an_error_sends_transmission_nothing() {
+    for status in [404, 429, 503] {
+        let (server, client) = new_fixture().await;
+        Mock::given(method("GET"))
+            .and(path("/release.torrent"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let link = format!("{}/release.torrent", server.uri());
+
+        let err = client.add_torrent(&link, HASH).await.unwrap_err();
+
+        assert!(err.contains(&status.to_string()), "{err}");
+        assert!(is_link_error(&err), "{err}");
+        assert!(!client_unreachable(&err), "{err}");
+        assert!(calls_to(&server, "torrent-add").await.is_empty());
+    }
+}
+
+/// Transmission still waits on the link when its own time is up. A second
+/// add would wait on it as long again.
+#[tokio::test]
+async fn a_link_neither_can_open_in_time_is_the_links_doing() {
+    let (server, mut client) = new_fixture().await;
+    client.add_timeout = Duration::from_millis(300);
+    Mock::given(method("GET"))
+        .and(path("/release.torrent"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .and(header("x-transmission-session-id", TEST_SESSION_ID))
+        .and(body_partial_json(json!({"method": "torrent-add"})))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .mount(&server)
+        .await;
+    install_rpc(&server, "torrent-get", json!({"torrents": []})).await;
+    let link = format!("{}/release.torrent", server.uri());
+
+    let err = client
+        .add_torrent_with_file_filter(&link, HASH, &mut |_| None)
+        .await
+        .unwrap_err();
+
+    assert!(is_link_error(&err), "{err}");
+    assert_eq!(calls_to(&server, "torrent-add").await.len(), 1);
 }
 
 /// A login page in the torrent's place is no torrent to Transmission

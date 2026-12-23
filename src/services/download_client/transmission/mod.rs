@@ -485,6 +485,7 @@ impl TransmissionClient {
                 return Err(super::link_error("it is a web page"));
             }
             Err(LinkError::TooSlow) => return Err(super::link_too_slow(self.link_timeout)),
+            Err(e @ LinkError::Refused(_)) => return Err(super::link_error(&e.to_string())),
             // Transmission may be on a network that reaches it.
             Err(e) => return Ok(AddSource::Link { why: e.to_string() }),
         };
@@ -532,23 +533,16 @@ impl TransmissionClient {
             // The answer was lost, not the add: a daemon that is only slow
             // has the torrent by now. Whether it had it before the add is
             // not known, so it is not called new.
-            (Err(e), _) if e.starts_with(REQUEST_FAILED) => {
-                let Some(hash) = known_hash else {
-                    return Err(e);
-                };
-                if self.get_torrent(&hash, &["labels"]).await.is_err() {
-                    return Err(e);
+            (Err(e), unread) if e.starts_with(REQUEST_FAILED) => {
+                if let Some(hash) = known_hash
+                    && self.get_torrent(&hash, &["labels"]).await.is_ok()
+                {
+                    self.adopt(&hash).await?;
+                    return Ok((AddOutcome::AlreadyPresent, hash));
                 }
-                self.adopt(&hash).await?;
-                return Ok((AddOutcome::AlreadyPresent, hash));
+                return Err(super::link_unread(unread, "Transmission", e));
             }
-            (Err(e), Some(why)) => {
-                return Err(format!(
-                    "Ryokan could not read the release's link ({why}), and neither could \
-                     Transmission: {e}"
-                ));
-            }
-            (Err(e), None) => return Err(e),
+            (Err(e), unread) => return Err(super::link_unread(unread, "Transmission", e)),
         };
 
         // `arguments` holds `torrent-added` or `torrent-duplicate`, with

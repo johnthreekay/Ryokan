@@ -246,7 +246,35 @@ async fn a_link_ryokan_cannot_open_is_left_to_deluge() {
         err.contains("403 Forbidden") && err.contains("404 Not Found"),
         "{err}"
     );
+    assert!(is_link_error(&err), "{err}");
     assert!(!crate::services::upgrade::client_unreachable(&err));
+}
+
+/// The link's server answered that it has nothing to give, or not now. It
+/// would tell Deluge the same.
+#[tokio::test]
+async fn a_link_that_answers_with_an_error_sends_deluge_nothing() {
+    for status in [404, 429, 503] {
+        let (server, client) = new_fixture().await;
+        Mock::given(method("GET"))
+            .and(path("/release.torrent"))
+            .respond_with(ResponseTemplate::new(status))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let link = format!("{}/release.torrent", server.uri());
+
+        let err = client.add_torrent(&link, HASH).await.unwrap_err();
+
+        assert!(err.contains(&status.to_string()), "{err}");
+        assert!(is_link_error(&err), "{err}");
+        assert!(!crate::services::upgrade::client_unreachable(&err));
+        let calls = methods_called(&server).await;
+        assert!(
+            !calls.iter().any(|m| m.starts_with("core.add_torrent")),
+            "{calls:?}"
+        );
+    }
 }
 
 /// A login page in the torrent's place is no torrent to Deluge either.

@@ -94,6 +94,17 @@ pub(crate) fn link_too_slow(limit: Duration) -> String {
     ))
 }
 
+/// The error of an add for which `client` was handed a link that Ryokan
+/// could not read (`unread` says why). `error` as it is for any other add.
+pub(crate) fn link_unread(unread: Option<String>, client: &str, error: String) -> String {
+    match unread {
+        Some(why) => link_error(&format!(
+            "Ryokan could not read it ({why}), and neither could {client}: {error}"
+        )),
+        None => error,
+    }
+}
+
 /// Whether a failed add is the link's doing. The same link again would
 /// fail again.
 pub(crate) fn is_link_error(err: &str) -> bool {

@@ -1067,6 +1067,7 @@ impl DelugeClient {
                 return Err(super::link_error("it is a web page"));
             }
             Err(LinkError::TooSlow) => return Err(super::link_too_slow(self.link_timeout)),
+            Err(e @ LinkError::Refused(_)) => return Err(super::link_error(&e.to_string())),
             // Deluge may be on a network that reaches it.
             Err(e) => return Ok(AddSource::Link { why: e.to_string() }),
         };
@@ -1108,11 +1109,12 @@ impl DelugeClient {
         // empty one: labeling "" only errors.
         let caller_hash = Some(info_hash.to_ascii_lowercase()).filter(|h| !h.is_empty());
 
-        let (answer, known_hash) = match self.read_release(url).await? {
+        let (answer, known_hash, unread) = match self.read_release(url).await? {
             AddSource::Magnet(uri) => (
                 self.connected_rpc("core.add_torrent_magnet", json!([uri, options]))
                     .await,
                 torrent_file::magnet_info_hash(&uri).or(caller_hash),
+                None,
             ),
             // With no file name, a copy Deluge is set to keep is named
             // after the torrent.
@@ -1120,6 +1122,7 @@ impl DelugeClient {
                 self.connected_rpc("core.add_torrent_file", json!(["", dump, options]))
                     .await,
                 Some(hash),
+                None,
             ),
             AddSource::Link { why } => (
                 self.connected_rpc_within(
@@ -1127,18 +1130,9 @@ impl DelugeClient {
                     "core.add_torrent_url",
                     json!([url, options, Value::Null]),
                 )
-                .await
-                .map_err(|e| {
-                    if is_duplicate_add_error(&e) || e.starts_with(REQUEST_FAILED) {
-                        e
-                    } else {
-                        format!(
-                            "Ryokan could not read the release's link ({why}), and neither could \
-                             Deluge: {e}"
-                        )
-                    }
-                }),
+                .await,
                 caller_hash,
+                Some(why),
             ),
         };
 
@@ -1155,18 +1149,15 @@ impl DelugeClient {
             // The answer was lost, not the add: a daemon that is only slow
             // has the torrent by now.
             Err(msg) if msg.starts_with(REQUEST_FAILED) => {
-                let Some(hash) = known_hash else {
-                    return Err(msg);
-                };
-                return match self.held_label(&hash).await {
-                    Ok(Some(_)) => {
-                        self.adopt(&hash).await?;
-                        Ok((AddOutcome::AlreadyPresent, hash))
-                    }
-                    _ => Err(msg),
-                };
+                if let Some(hash) = known_hash
+                    && let Ok(Some(_)) = self.held_label(&hash).await
+                {
+                    self.adopt(&hash).await?;
+                    return Ok((AddOutcome::AlreadyPresent, hash));
+                }
+                return Err(super::link_unread(unread, "Deluge", msg));
             }
-            Err(msg) => return Err(msg),
+            Err(msg) => return Err(super::link_unread(unread, "Deluge", msg)),
         };
 
         // A labeling failure doesn't fail the grab (the torrent is in the
