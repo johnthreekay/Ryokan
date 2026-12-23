@@ -150,9 +150,21 @@ if (!window.__ryokanSettingsTriggerListeners) {
     window.__ryokanSettingsTriggerListeners = true;
     // Test results arrive as HX-Trigger events with an empty body (so the
     // modal footer doesn't grow to fit the message) and show as a toast.
+    // A warning or an error stays until closed, so each answer takes the
+    // place of the same form's last one.
+    const testAnswers = new WeakMap();
+    const showTestAnswer = function (ev, toast) {
+        const form = ev.target.closest('form');
+        const said = JSON.stringify(toast);
+        const last = form && testAnswers.get(form);
+        // The same answer again is counted on its own toast.
+        if (last && last.said !== said) last.toast.dismiss();
+        const shown = window.ryokanToast(toast);
+        if (form) testAnswers.set(form, { said: said, toast: shown });
+    };
     document.body.addEventListener('ryokan-dc-test-result', function (ev) {
         const detail = ev.detail || {};
-        window.ryokanToast({
+        showTestAnswer(ev, {
             kind: !detail.ok ? 'error' : (detail.warned ? 'warn' : 'success'),
             // A warning is a setting to go and change: it stays to be read.
             sticky: !!detail.warned,
@@ -174,7 +186,7 @@ if (!window.__ryokanSettingsTriggerListeners) {
     });
     document.body.addEventListener('ryokan-indexer-test-result', function (ev) {
         const detail = ev.detail || {};
-        window.ryokanToast({
+        showTestAnswer(ev, {
             kind: detail.ok ? 'success' : 'error',
             category: 'indexer',
             title: detail.ok ? 'Indexer reachable' : 'Indexer test failed',

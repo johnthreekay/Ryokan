@@ -255,8 +255,8 @@ async function fakeQbittorrent(limits) {
 }
 
 // A Test answer that asks for a setting to be changed is 40 words long: it
-// stays until it is closed, whole at the foot of a full sidebar. A plain
-// answer goes by itself.
+// stays until it is closed or the form is tested again, whole at the foot of a
+// full sidebar. A plain answer goes by itself.
 test('a_client_test_warning_stays_and_is_whole', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.clock.install();
@@ -291,11 +291,12 @@ test('a_client_test_warning_stays_and_is_whole', async ({ page }) => {
     expect(seen.above, 'the card starts inside the stack').toBeLessThanOrEqual(0);
     expect(seen.below, 'and ends inside the window').toBeLessThanOrEqual(0);
     expect(seen.cut).toBe(false);
-    await toast.locator('.ryokan-toast-close').click();
-    await page.clock.fastForward(1_000);
-    await expect(toast).toHaveCount(0);
-
+    // The same answer is counted, another one takes its place.
+    await press(removes);
+    await expect(toast.locator('.ryokan-toast-count')).toBeVisible();
     await press(stops);
+    await page.clock.fastForward(1_000);
+    await expect(toast).toHaveCount(1);
     await expect(toast).toHaveClass(/ryokan-toast-success/);
     await page.clock.fastForward(5_000);
     await expect(toast).toHaveCount(0);
