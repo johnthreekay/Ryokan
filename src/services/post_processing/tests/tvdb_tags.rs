@@ -10,6 +10,7 @@ use super::import_guards::{
 use super::run_once::{
     ImportFixture, install_pool, seed_import_fixture, state_and_reason, write_sources,
 };
+use crate::models::grabbed_torrents;
 use crate::services::download_client::DownloadClient;
 use crate::services::library_link::{self, LibraryLinkOutcome};
 use crate::services::{anibridge, cour_tags, library_add, metadata_sync, post_processing};
@@ -971,7 +972,7 @@ async fn make_one_entry_show(
 /// holds as episode 1. The same before the refresh after an add.
 #[tokio::test]
 async fn a_later_seasons_tag_of_one_entry_lands_as_the_entrys_own_episode() {
-    use cour_tags::fixtures::{DRAGON_BALL, NARUTO, ONE_PIECE, SHIPPUDEN};
+    use cour_tags::fixtures::{DRAGON_BALL, DRAGON_BALL_SUPER, NARUTO, ONE_PIECE, SHIPPUDEN};
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
     for (id, name, episodes, before, release, tagged, own) in [
@@ -1001,6 +1002,15 @@ async fn a_later_seasons_tag_of_one_entry_lands_as_the_entrys_own_episode() {
             "Dragon Ball (1986) - S03E01 - The Roaming Lake [DVD-480p][Opus 1.0][AV1]-BlackRabbit",
             1,
             29,
+        ),
+        (
+            DRAGON_BALL_SUPER,
+            "Dragon Ball Super",
+            Some(131),
+            Some(444),
+            "DRAGON BALL SUPER S02 E03 - Pan is Born",
+            3,
+            17,
         ),
         (
             NARUTO,
@@ -1047,6 +1057,88 @@ async fn a_later_seasons_tag_of_one_entry_lands_as_the_entrys_own_episode() {
     }
 }
 
+/// Crunchyroll's `S14E16` is a recap of 2024 and TVDB's is episode 497. With
+/// nothing in the release to say it is TVDB's, no episode the library holds
+/// is replaced: not that one, and not the tag's own number.
+#[tokio::test]
+async fn a_later_seasons_tag_nothing_agrees_with_replaces_no_episode() {
+    use cour_tags::fixtures::{ONE_PIECE, SHIPPUDEN};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for (id, name, before, release, tagged, tvdbs) in [
+        (
+            ONE_PIECE,
+            "ONE PIECE",
+            0,
+            "One Piece S14E16 Unwavering Justice The Navys Proud Log 1080p CR WEB-DL.AAC2.0 H 264-VARYG",
+            16,
+            497,
+        ),
+        (
+            SHIPPUDEN,
+            "Naruto: Shippuden",
+            220,
+            "[Group] Naruto Shippuden - S02E05 (480p)",
+            5,
+            37,
+        ),
+    ] {
+        let file = format!("{release}.mkv");
+        let files = [file.as_str()];
+        let fx = seed_import_fixture("oneentryrecap", release, &[], false, &files).await;
+        make_one_entry_show(&fx, id, name, None, Some(before)).await;
+        cour_tags::fixtures::seed_episodes(&fx.db, fx.series_id, id).await;
+        let day = crate::services::datetime::parse_date("2024-09-29").unwrap();
+        grabbed_torrents::set_posted(&fx.db, fx.grab_id, day)
+            .await
+            .unwrap();
+        write_sources(&fx, &files);
+        let held = [tagged, tvdbs].map(|episode| write_library_episode(&fx, episode));
+
+        import_offline(&fx).await;
+
+        assert_ne!(
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            "imported",
+            "{release}"
+        );
+        for path in held {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), OLD_BODY);
+        }
+        assert_eq!(landed(&fx).len(), 2, "{release}");
+    }
+}
+
+/// Grabbed while the show was still being added, with no episode recorded:
+/// the import has the air dates, and the day the release was posted.
+#[tokio::test]
+async fn a_later_seasons_tag_is_told_by_the_day_it_was_posted() {
+    use cour_tags::fixtures::ONE_PIECE;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let release = "[Yameii] ONE PIECE - S23E01 [English Dub] [CR WEB-DL 720p H264 AAC] [ACF8D8C0]";
+    let file = format!("{release}.mkv");
+    let files = [file.as_str()];
+    for (posted, expected) in [(Some("2026-10-20"), "imported"), (None, "pending")] {
+        let fx = seed_import_fixture("oneentryday", release, &[], false, &files).await;
+        make_one_entry_show(&fx, ONE_PIECE, "ONE PIECE", None, Some(0)).await;
+        cour_tags::fixtures::seed_episodes(&fx.db, fx.series_id, ONE_PIECE).await;
+        if let Some(day) = posted.and_then(crate::services::datetime::parse_date) {
+            grabbed_torrents::set_posted(&fx.db, fx.grab_id, day)
+                .await
+                .unwrap();
+        }
+        write_sources(&fx, &files);
+
+        import_offline(&fx).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, expected);
+        let landed = landed(&fx);
+        assert_eq!(landed.len(), usize::from(posted.is_some()), "{landed:?}");
+        assert!(landed.iter().all(|name| name.contains("S01E1156")));
+    }
+}
+
 /// The whole of TVDB's season 2: its twenty-one episodes are the entry's 33
 /// to 53, and the first season the library holds stays.
 #[tokio::test]
@@ -1070,6 +1162,103 @@ async fn a_later_seasons_pack_of_one_entry_lands_past_the_first_season() {
         assert_eq!(landed(&fx).len(), 22);
         assert_eq!(episode_body(&fx, 33), "tvdb S02E01");
         assert_eq!(episode_body(&fx, 53), "tvdb S02E21");
+    }
+}
+
+/// AniList counts these entries' episode 0, which TVDB has with the specials.
+/// Their one season then starts at AniList's episode 2, and is theirs all the
+/// same.
+#[tokio::test]
+async fn a_season_short_of_the_entrys_episode_zero_lands_whole() {
+    use cour_tags::fixtures::{DXD_HERO, KIMI_NI_TODOKE_2, SAEKANO_FLAT};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let yurasuka = |tag: &str| {
+        format!("High.School.DxD.{tag}.1080p.BluRay.10-Bit.Dual-Audio.FLAC5.1.x265-YURASUKA.mkv")
+    };
+    let iahd = |tag: &str| {
+        format!("High.School.DxD.{tag}.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD.mkv")
+    };
+    let kawatare = |tag: &str| {
+        format!(
+            "Saekano.How.to.Raise.a.Boring.Girlfriend.{tag}.1080p.BluRay.FLAC2.0.x265-Kawatare.mkv"
+        )
+    };
+    let noeffort = |tag: &str| {
+        format!(
+            "Kimi.ni.Todoke.From.Me.to.You.{tag}.1080p.Blu-ray.Opus2.0.x264.10-bit-NoEffort.mkv"
+        )
+    };
+    type Named<'a> = &'a dyn Fn(&str) -> String;
+    let hero = (DXD_HERO, "High School DxD Hero", 13, 36);
+    let flat = (
+        SAEKANO_FLAT,
+        "Saekano: How to Raise a Boring Girlfriend .flat",
+        12,
+        12,
+    );
+    let todoke = (
+        KIMI_NI_TODOKE_2,
+        "Kimi ni Todoke: From Me to You Season 2",
+        13,
+        25,
+    );
+    let one = "High.School.DxD.S04E01.1080p.BluRay.10-Bit.Dual-Audio.FLAC5.1.x265-YURASUKA";
+    for (show, title, name, extra, season, count) in [
+        (
+            hero,
+            "High.School.DxD.S04.1080p.BluRay.10-Bit.Dual-Audio.FLAC5.1.x265-YURASUKA (High School DxD HERO - 4th Season)",
+            &yurasuka as Named<'_>,
+            Some("S00E18"),
+            4,
+            12,
+        ),
+        (
+            hero,
+            "High.School.DxD.S04.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+            &iahd,
+            Some("S04E00"),
+            4,
+            12,
+        ),
+        (
+            flat,
+            "[Kawatare] Saekano: How to Raise a Boring Girlfriend S02 (BD 1080p FLAC x265) | Saenai Heroine no Sodatekata Flat",
+            &kawatare,
+            Some("S00E02"),
+            2,
+            11,
+        ),
+        (
+            todoke,
+            "[NoEffort] Kimi ni Todoke: From Me to You - Season 2 (S02) (BD 1080p x264 10-bit Hi10P Opus 2.0) [Dual-Audio] | Kimi ni Todoke 2nd Season",
+            &noeffort,
+            None,
+            2,
+            12,
+        ),
+        // One episode by itself.
+        (hero, one, &yurasuka, None, 4, 1),
+    ] {
+        let (id, series, episodes, before) = show;
+        let tag = |n: i32| format!("S{season:02}E{n:02}");
+        let mut files: Vec<String> = extra.into_iter().map(name).collect();
+        files.extend((1..=count).map(|n| name(&tag(n))));
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let fx = seed_import_fixture("episodezero", title, &[], count > 1, &files).await;
+        make_one_entry_show(&fx, id, series, Some(episodes), Some(before)).await;
+        write_sources_in_folders(&fx, &files);
+
+        import_offline(&fx).await;
+
+        let landed = landed(&fx);
+        assert_eq!(landed.len(), count as usize, "{title}: {landed:?}");
+        let folder = fx.media_root.path().join("Show Title").join("Season 01");
+        for (n, file) in (1..).zip(&landed) {
+            assert!(file.contains(&format!("S01E{n:02}")), "{title}: {file}");
+            let body = std::fs::read_to_string(folder.join(file)).unwrap();
+            assert_eq!(body, name(&tag(n)), "{title}");
+        }
     }
 }
 
@@ -1216,16 +1405,14 @@ async fn picked_state(fx: &ImportFixture) -> String {
         .unwrap()
 }
 
-/// Sixteen of Hunter x Hunter's 78 files of TVDB's season 2, or seven of a
-/// disc of it: `S02E63` is episode 121, which the first 58 files say, and
-/// not the show's own 63.
+/// Sixteen of Hunter x Hunter's 78 files of TVDB's season 2: `S02E63` is
+/// episode 121, which the first 58 files say, and not the show's own 63.
 #[tokio::test]
 async fn a_later_season_ticked_in_part_lands_as_the_whole_of_it_would() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
     for (names, ticked, own) in [
         (tagged(2, 1..=78), 62..78, 121..=136),
-        (tagged(2, 42..=65), 17..24, 117..=123),
         (tagged(2, 1..=78), 69..70, 128..=128),
         (tagged(2, 1..=78), 0..10, 59..=68),
     ] {
@@ -1260,16 +1447,16 @@ async fn a_pack_of_several_seasons_shows_what_it_files() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
     let hunter = [(1, 1..=58, 0), (2, 1..=78, 58), (3, 1..=12, 136)];
-    let hunters_discs = [(1, 55..=58, 0), (2, 1..=5, 58), (2, 61..=65, 58)];
+    let hunters_discs = [(1, 55..=58, 0), (2, 1..=78, 58)];
     // After Naruto's 220: no first season, whose import leaves later ones.
-    let shippuden = [(1, 28..=32, 0), (2, 1..=5, 32)];
+    let shippuden = [(1, 28..=32, 0), (2, 1..=21, 32)];
     for (id, episodes, before, seasons, ticked) in [
         (HUNTER_2011, 148, 0, &hunter[..], vec![120]),
         (HUNTER_2011, 148, 0, &hunter, vec![0, 57, 58, 120, 136]),
-        (HUNTER_2011, 148, 0, &hunters_discs, (0..14).collect()),
+        (HUNTER_2011, 148, 0, &hunters_discs, (0..82).collect()),
         (SHIPPUDEN, 500, 220, &shippuden, vec![4, 5]),
         (SHIPPUDEN, 500, 220, &shippuden, vec![5]),
-        (SHIPPUDEN, 500, 220, &shippuden, (0..10).collect()),
+        (SHIPPUDEN, 500, 220, &shippuden, (0..26).collect()),
     ] {
         let names: Vec<String> = seasons
             .iter()
@@ -1391,7 +1578,7 @@ async fn a_season_nothing_places_is_left_beside_one_that_is_read() {
 async fn a_first_seasons_pack_lands_but_for_the_season_nothing_places() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
-    let names = [tagged(1, 55..=58), tagged(2, 1..=5), tagged(3, 5..=13)].concat();
+    let names = [tagged(1, 55..=58), tagged(2, 1..=78), tagged(3, 5..=13)].concat();
     let files: Vec<&str> = names.iter().map(String::as_str).collect();
     let title = "[Group] Show Title (BD 1080p)";
     let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
@@ -1401,15 +1588,15 @@ async fn a_first_seasons_pack_lands_but_for_the_season_nothing_places() {
 
     let picked = pick_and_import(&fx, title, &names, 0..names.len()).await;
 
-    let own: Vec<i32> = (55..=63).collect();
+    let own: Vec<i32> = (55..=136).collect();
     assert_eq!(picked.shown, own);
     assert_eq!(picked.recorded, own);
-    assert_eq!(library_bodies(&fx).len(), 9);
+    assert_eq!(library_bodies(&fx).len(), own.len());
     for (episode, tag) in [
         (55, "S01E55"),
         (58, "S01E58"),
         (59, "S02E01"),
-        (63, "S02E05"),
+        (136, "S02E78"),
     ] {
         assert_eq!(episode_body(&fx, episode), format!("tvdb {tag}"));
     }
@@ -1626,21 +1813,29 @@ async fn an_earlier_cours_files_ticked_alone_are_not_the_later_ones() {
 }
 
 /// A season with more files than TVDB's is split some other way, which ten
-/// of them ticked alone don't show. Neither TVDB's place for them nor their
-/// own number is filed, whether or not episodes come before the show.
+/// of them ticked alone don't show, and a disc of it can be. Neither TVDB's
+/// place for them nor their own number is filed, whether or not episodes come
+/// before the show.
 #[tokio::test]
-async fn a_part_of_a_season_longer_than_tvdbs_is_not_filed() {
-    use cour_tags::fixtures::{NARUTO, SHIPPUDEN};
+async fn a_part_of_a_season_that_is_not_all_of_tvdbs_is_not_filed() {
+    use cour_tags::fixtures::{HUNTER_2011, NARUTO, SHIPPUDEN};
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
-    for (id, count, before, start) in [(NARUTO, 60, 0, 36), (SHIPPUDEN, 30, 220, 33)] {
-        let names = tagged(2, 1..=count);
+    for (id, list, before, held) in [
+        (NARUTO, 1..=60, 0, [1, 36]),
+        (SHIPPUDEN, 1..=30, 220, [1, 33]),
+        (HUNTER_2011, 42..=65, 0, [42, 100]),
+        // Netflix's season 2.
+        (HUNTER_2011, 1..=12, 0, [1, 59]),
+    ] {
+        let names = tagged(2, list);
         let files: Vec<&str> = names.iter().map(String::as_str).collect();
         let title = "[Group] Show Title S02 (WEB 1080p)";
         let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
         make_one_entry_show(&fx, id, "Show Title", Some(500), Some(before)).await;
-        write_library_episode(&fx, 1);
-        write_library_episode(&fx, start);
+        for episode in held {
+            write_library_episode(&fx, episode);
+        }
 
         let picked = pick_and_import(&fx, title, &names, 0..10).await;
 

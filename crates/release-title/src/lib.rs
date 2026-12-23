@@ -380,6 +380,21 @@ pub fn named_season(name: &str) -> Option<i32> {
     }
 }
 
+/// What a name writes right behind its season tag, which can say of itself
+/// which episode the tag means.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BesideTag {
+    /// The number in a bracket of its own: 52 in `S02E27 (052)`.
+    pub number: Option<i32>,
+    /// The episode's title, up to a bracket or the metadata: `Pan is Born`
+    /// in `S02E03 Pan is Born 1080p`. Empty when there is none.
+    pub title: String,
+}
+
+pub fn beside_tag(name: &str) -> BesideTag {
+    rules::beside_tag(name)
+}
+
 /// Every season the name of a disc, or of a folder of them, says is in it:
 /// [`named_season`]'s, each one of a box (`Show S1+S2 [BDMV]`, `Season 1 &
 /// 2`) and a disc tag's (`Show.S02D01`). For a reader that must not miss
@@ -2270,6 +2285,58 @@ mod tests {
             ),
         ] {
             assert_eq!(years(title), expected, "{title}");
+        }
+    }
+
+    #[test]
+    fn what_stands_beside_a_tag_is_its_number_or_its_title() {
+        for (name, number, title) in [
+            (
+                "[Group] Show S02E27 (052) (BD 1080p HEVC).mkv",
+                Some(52),
+                "",
+            ),
+            ("[Group] Show - S11E01 (0382) [1080p].mkv", Some(382), ""),
+            ("[Group] Show S18E30 (0720) [1080p].mkv", Some(720), ""),
+            ("[Group] Show S02E01-E02 (014-015).mkv", Some(14), ""),
+            // A year, a height, a lone digit and a checksum are no episode.
+            ("Show S02E27 (2019) 1080p.mkv", None, ""),
+            ("Show S02E27 [720] [Group].mkv", None, ""),
+            ("Show S02E27 (2) [Group].mkv", None, ""),
+            ("[Group] Show - S02E27 [83629107].mkv", None, ""),
+            (
+                "One Piece S14E16 Unwavering Justice The Navys Proud Log 1080p CR WEB-DL.AAC2.0 H 264-VARYG (Multi-Subs)",
+                None,
+                "Unwavering Justice The Navys Proud Log",
+            ),
+            (
+                "S11E01 - Kakashi Hatake, the Hokage.mkv",
+                None,
+                "Kakashi Hatake, the Hokage",
+            ),
+            (
+                "DRAGON BALL SUPER S02 E03 - Pan is Born 1080p.mkv",
+                None,
+                "Pan is Born",
+            ),
+            (
+                "[Yameii] ONE PIECE - S23E01 [English Dub] [CR WEB-DL 720p H264 AAC] [ACF8D8C0]",
+                None,
+                "",
+            ),
+            (
+                "Dragon.Ball.Super.S04E24.DUBBED.720p.HDTV.x264-CRiMSON",
+                None,
+                "",
+            ),
+            ("[Group] Show - 05 (052) [1080p].mkv", None, ""),
+        ] {
+            let beside = super::beside_tag(name);
+            assert_eq!(
+                (beside.number, beside.title.trim_matches(['-', ' '])),
+                (number, title),
+                "{name}"
+            );
         }
     }
 

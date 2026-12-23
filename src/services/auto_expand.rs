@@ -979,6 +979,7 @@ async fn expand(
                 whole_list: &names_left_to_the_parent(whole_list, &owners),
                 listed,
                 claimed: parent_episode_numbers,
+                posted: None,
                 // One file ticked of a pack is still a pack's.
                 is_batch: whole_list
                     .iter()
@@ -1280,6 +1281,7 @@ async fn expand(
                 whole_list: &[],
                 listed: &[],
                 claimed: &[],
+                posted: None,
                 is_batch: true,
                 left_over: true,
             };

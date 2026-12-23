@@ -920,6 +920,7 @@ pub async fn grab_preview_status(
                 whole_list: &[],
                 listed: &names,
                 claimed: &[],
+                posted: None,
                 is_batch: extract_release_is_batch(&row.release_metadata_json)
                     .unwrap_or(names.len() > 1),
                 left_over: own_names != names,

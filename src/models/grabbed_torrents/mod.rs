@@ -3380,6 +3380,29 @@ pub async fn set_source_url(db: &SqlitePool, id: i64, url: &str) -> Result<(), s
     Ok(())
 }
 
+/// Keep the day the release was posted, for a grab whose episode only that
+/// day can tell once the series' air dates are in.
+pub async fn set_posted(db: &SqlitePool, id: i64, day: time::Date) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET posted = ? WHERE id = ?")
+        .bind(crate::services::datetime::format_date(day))
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The day the grab's release was posted, `None` where nothing kept it.
+pub async fn posted(db: &SqlitePool, id: i64) -> Option<time::Date> {
+    let day: Option<String> =
+        sqlx::query_scalar("SELECT posted FROM grabbed_torrents WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .ok()?
+            .flatten();
+    crate::services::datetime::parse_date(&day?)
+}
+
 /// Blocklisted by hash (as in [`is_blocklisted_for`]) or by exact
 /// release title for this series. Every `failed` row is a blocklist
 /// entry; one that says only that its own download broke lets the other

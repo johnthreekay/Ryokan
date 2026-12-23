@@ -589,6 +589,14 @@ fn plan_batch<N: Into<Numbering> + Copy>(
             skipped.insert(*file_idx, SKIP_UNREAD_TAG);
             continue;
         }
+        if span.season.or(span.marked_season).is_some()
+            && route_offset.is_none()
+            && tags == SeasonTags::AsRead
+            && facts.get(series_id).is_some_and(|f| f.unread_tags)
+        {
+            skipped.insert(*file_idx, SKIP_UNREAD_TAG);
+            continue;
+        }
         // A later season's tag for a series that can only be a first
         // season (`first_season_only`): another season's episode, not
         // this series' (`S02E01` is no episode 1 here), unless this
@@ -599,14 +607,6 @@ fn plan_batch<N: Into<Numbering> + Copy>(
             && facts.get(series_id).is_some_and(|f| f.first_season_only)
         {
             skipped.insert(*file_idx, SKIP_OTHER_SEASON);
-            continue;
-        }
-        if span.season.or(span.marked_season).is_some()
-            && route_offset.is_none()
-            && tags == SeasonTags::AsRead
-            && facts.get(series_id).is_some_and(|f| f.unread_tags)
-        {
-            skipped.insert(*file_idx, SKIP_UNREAD_TAG);
             continue;
         }
         named.push(Named {
@@ -3054,7 +3054,7 @@ async fn import_torrent(
 
     // How this download's files are numbered for the grab's own series: as
     // the series is, unless the release numbers a later cour's season its
-    // own way. `None` when a pack's tags can't be read for it. The files left
+    // own way. `None` when its tags can't be read for it. A pack's files left
     // out of the download show that too, and another entry's never do.
     let own_numbering = match series::get_by_id(&state.db, grab.series_id).await {
         Ok(Some(row)) => {
@@ -3075,6 +3075,7 @@ async fn import_torrent(
                 whole_list: &own_list,
                 listed,
                 claimed: &grab.episode_numbers,
+                posted: grabbed_torrents::posted(&state.db, grab.id).await,
                 is_batch: grab.is_batch,
                 left_over: names.len() < video_files.len(),
             };
@@ -3799,14 +3800,20 @@ async fn import_torrent(
                 }
                 continue;
             };
-            // The preflight's season rules for a lone file: a later
-            // season's tag is no episode of a first season, and one file
+            // The preflight's season rules for a lone file: a tag nobody can
+            // read, a later season's tag for a first season, and one file
             // ticked of several seasons is of the season it names.
             let numbering = numbering_of(&ctx.series);
+            let is_unread = own_numbering.is_none()
+                && ctx.series.id == grab.series_id
+                && !routes_by_file.contains_key(file_idx)
+                && span.season.or(span.marked_season).is_some();
             let is_of_a_later_season = span
                 .season
                 .is_some_and(|season| season > 1 && !numbering.tag_counts_on(season));
-            let other_season = if ctx.first_season_only && is_of_a_later_season {
+            let other_season = if is_unread {
+                Some(SKIP_UNREAD_TAG)
+            } else if ctx.first_season_only && is_of_a_later_season {
                 Some(SKIP_OTHER_SEASON)
             } else {
                 name_span

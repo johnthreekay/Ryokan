@@ -216,6 +216,21 @@ fn a_later_season_pack_never_matches_a_series_named_by_no_season() {
 }
 
 #[test]
+fn a_later_seasons_tag_never_matches_a_show_kept_as_one_entry() {
+    // Crunchyroll's season 14 is not TVDB's, and a feed item says no more
+    // than its name. The show's own numbers match.
+    let meta = vec![SeriesMeta::from_series(&series(1, "ONE PIECE", 1200, 0))];
+    for title in [
+        "One Piece S14E16 Unwavering Justice The Navys Proud Log 1080p CR WEB-DL.AAC2.0 H 264-VARYG (Multi-Subs)",
+        "[Yameii] ONE PIECE - S23E01 [English Dub] [CR WEB-DL 720p H264 AAC] [ACF8D8C0]",
+    ] {
+        assert!(best_series_match(&item(title), &meta).is_none(), "{title}");
+    }
+    let found = best_series_match(&item("[Group] One Piece - 497 (1080p)"), &meta);
+    assert_eq!(resolved(&found.expect("its own number")), [497]);
+}
+
+#[test]
 fn a_part_dash_episode_scores_as_a_season_dash_episode() {
     let item = item("[Group] Show Part 2 - 05 (1080p)");
     assert_eq!(parse_release(&item).parse_mode, "season_dash_episode");

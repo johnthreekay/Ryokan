@@ -257,7 +257,10 @@ async fn read_episodes(db: &SqlitePool, series_id: i64, held: &HeldGrab) {
                 .await
                 .0
         }
-        None => library_link::episodes_of_linked(db, &row, title, grab.is_batch).await,
+        None => {
+            let posted = grabbed_torrents::posted(db, grab.id).await;
+            library_link::episodes_of_linked(db, &row, title, grab.is_batch, posted).await
+        }
     };
     if episodes.is_empty() {
         return;

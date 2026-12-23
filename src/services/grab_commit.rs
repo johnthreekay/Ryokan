@@ -15,11 +15,10 @@ use crate::models::grabbed_torrents;
 use crate::models::log::LogCategory;
 use crate::models::pending_grabs::PendingGrab;
 use crate::models::series::Series;
-use crate::services::anibridge::TvdbPlacement;
 use crate::services::anilist;
 use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::auto_search;
-use crate::services::cour_tags;
+use crate::services::cour_tags::{self, OneEntry, Single, TagReading, Tagged};
 use crate::services::identify::Franchise;
 use crate::services::library_add::{self, HeldGrab};
 use crate::services::logger;
@@ -365,6 +364,7 @@ pub(crate) async fn read_pick(
         whole_list: &own_list,
         listed: whole_list,
         claimed: &[],
+        posted: None,
         is_batch,
         left_over: own_files != *kept,
     };
@@ -628,8 +628,11 @@ pub(crate) struct GrabSeries {
     own_season: Option<i32>,
     /// The part the series' names give (`Stone Ocean Part 2`).
     own_part: Option<i32>,
-    /// The TVDB seasons the entry sits in (`cour_tags::later_season`).
-    placements: Vec<TvdbPlacement>,
+    /// For a show in one entry over several TVDB seasons, what their tags
+    /// are read with.
+    one_entry: Option<Arc<OneEntry>>,
+    /// The day the release was posted, where the grab knows it.
+    posted: Option<time::Date>,
     /// For an entry that is no TV series, to tell its number among the
     /// show's specials from another's (`cour_tags::are_the_targets`).
     franchise: Option<Arc<Franchise>>,
@@ -728,7 +731,8 @@ impl GrabSeries {
             own_names,
             earlier_words: HashSet::new(),
             earlier_titles: HashSet::new(),
-            placements: Vec::new(),
+            one_entry: None,
+            posted: None,
             franchise: None,
         }
     }
@@ -737,7 +741,7 @@ impl GrabSeries {
     /// what tells the show's specials apart.
     pub(crate) async fn of(db: &SqlitePool, row: &Series) -> Self {
         Self {
-            placements: cour_tags::placements_of(row).await,
+            one_entry: OneEntry::of(db, row).await.map(Arc::new),
             franchise: cour_tags::franchise_for_specials(db, row).await,
             ..Self::from_row(row)
                 .with_earlier_names(&auto_search::franchise_aliases_for_row(db, row).await)
@@ -770,6 +774,12 @@ impl GrabSeries {
             cour_tags::are_the_targets(franchise, &names, before, numbers.len() as i32, false)
         };
         (before == 0 || self.franchise.as_ref().is_some_and(are_own)).then_some(before)
+    }
+
+    /// For reading a release posted on `day`.
+    pub(crate) fn posted(mut self, day: Option<time::Date>) -> Self {
+        self.posted = day;
+        self
     }
 
     /// Read with `numbering` instead of the row's own: how one release
@@ -1090,6 +1100,7 @@ pub(crate) fn relative_title_episodes(
     searched: Option<i32>,
 ) -> Vec<i32> {
     relative_episodes(title, &release_title::parse(title), series, searched, true)
+        .unwrap_or_default()
 }
 
 /// [`relative_title_episodes`] over an already parsed title. A real tag
@@ -1107,18 +1118,20 @@ pub(crate) fn relative_title_episodes(
 /// That is `Reading::Either`. A series with one reading reads every bare run
 /// that way, tags aside: a split part's `- 07` is its episode 6 whatever was
 /// searched, and `01-12` is `1-11` with 1st STAGE's `01` dropped.
+///
+/// `None` for a tag that can't be read ([`TagReading::Unsure`]).
 fn relative_episodes(
     title: &str,
     parsed: &release_title::ParsedTitle,
     series: &GrabSeries,
     searched: Option<i32>,
     pack: bool,
-) -> Vec<i32> {
+) -> Option<Vec<i32>> {
     let numbers = parsed.for_series(&series.anchors).episodes;
     let mut raw: Vec<i32> = numbers.iter().copied().collect();
     raw.sort_unstable();
     let (Some(&first), Some(&last)) = (raw.first(), raw.last()) else {
-        return raw;
+        return Some(raw);
     };
     let cumulative = series.numbering.offset;
     let claim = parsed.episodes.as_ref();
@@ -1127,10 +1140,24 @@ fn relative_episodes(
     // two seasons, which has no one count.
     let later = tag
         .filter(|_| parsed.seasons.numbers.len() == 1)
-        .and_then(|season| cour_tags::later_season(&series.placements, season, first, last));
+        .zip(series.one_entry.as_ref())
+        .map(|(season, entry)| {
+            let tagged = Tagged {
+                name: title,
+                first,
+                last,
+            };
+            let single = Single {
+                title,
+                claimed: searched.as_slice(),
+                posted: series.posted,
+            };
+            entry.read(season, &[tagged], (!pack).then_some(single))
+        });
     let numbering = match later {
-        Some(_) => series.numbering.with_tag_season(later),
-        None => series.numbering,
+        Some(TagReading::Unsure) => return None,
+        Some(TagReading::CountsOn(tags)) => series.numbering.with_tag_season(Some(tags)),
+        Some(TagReading::AsEver) | None => series.numbering,
     };
     let bound_and_fits = !pack
         && claim.is_some_and(|c| c.season.is_some())
@@ -1164,12 +1191,14 @@ fn relative_episodes(
     let counts_on = series.numbering.reading == Reading::Absolute
         || tag.is_some_and(|season| numbering.tag_counts_on(season));
     if counts_on && !pack && first - offset <= 0 {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    raw.into_iter()
-        .map(|n| n - offset)
-        .filter(|n| *n > 0)
-        .collect()
+    Some(
+        raw.into_iter()
+            .map(|n| n - offset)
+            .filter(|n| *n > 0)
+            .collect(),
+    )
 }
 
 /// The episodes a grab records (the row's list and its `grabbed` tags),
@@ -1178,7 +1207,8 @@ fn relative_episodes(
 /// around it (`- 05-06`, one file holding both), else that episode alone. A
 /// pack: the episodes its title names, else every episode of the series (up to
 /// [`WHOLE_SERIES_CAP`]), unless the title is a special, an extra or a half
-/// episode. A [`GrabFor::Single`] release that names nothing is episode 1.
+/// episode. A [`GrabFor::Single`] release that names nothing is episode 1. A
+/// release whose tag can't be read records only the episode it was picked for.
 ///
 /// For a batch the searched episode does not pick the numbering: the
 /// import's pack preflight reads every file without it.
@@ -1195,7 +1225,9 @@ pub(crate) fn grab_episode_list(
         GrabFor::Episode(ep) if !is_batch => Some(ep),
         _ => None,
     };
-    let relative = relative_episodes(title, &parsed, series, searched, is_batch);
+    let Some(relative) = relative_episodes(title, &parsed, series, searched, is_batch) else {
+        return searched.into_iter().collect();
+    };
     let names_no_slot = parsed.extra
         || parsed.half_episode
         || (parsed.is_special_for(&series.anchors) && !series.anchors.specials_are_episodes());
@@ -1230,6 +1262,25 @@ pub(crate) fn grab_episode_list(
         GrabFor::Whole if series.episode_count == Some(1) => vec![1],
         GrabFor::Single | GrabFor::Whole => Vec::new(),
     }
+}
+
+/// The episodes of `row` that a release holds whose tag only the day it was
+/// `posted` explains. None for one that is read without it, or not at all.
+pub(crate) async fn episodes_by_day(
+    db: &SqlitePool,
+    row: &Series,
+    title: &str,
+    posted: Option<time::Date>,
+) -> Vec<i32> {
+    if posted.is_none() {
+        return Vec::new();
+    }
+    let series = GrabSeries::of(db, row).await;
+    let parsed = release_title::parse(title);
+    if relative_episodes(title, &parsed, &series, None, false).is_some() {
+        return Vec::new();
+    }
+    grab_episode_list(title, &series.posted(posted), GrabFor::Whole, false)
 }
 
 /// Which numbering a grab's recorded episode list is in, against the
@@ -2978,12 +3029,13 @@ mod tests {
         use crate::services::anibridge;
         use crate::services::cour_tags::fixtures::*;
         let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
-        for (id, name, episodes, title, is_batch, expected) in [
+        for (id, name, episodes, title, posted, is_batch, expected) in [
             (
                 ONE_PIECE,
                 "ONE PIECE",
                 None,
                 "[AnoZu] One Piece S23E01 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264 | One Piece",
+                Some("2026-10-20"),
                 false,
                 vec![1156],
             ),
@@ -2992,6 +3044,7 @@ mod tests {
                 "Dragon Ball",
                 Some(153),
                 "Dragon Ball (1986) - S03E01 - The Roaming Lake [DVD-480p][Opus 1.0][AV1]-BlackRabbit",
+                None,
                 false,
                 vec![29],
             ),
@@ -3000,6 +3053,7 @@ mod tests {
                 "Naruto",
                 Some(220),
                 "Naruto (2002) - S04E01 - For a Friend [DVD-480p][Opus 2.0][AV1]-BlackRabbit",
+                None,
                 false,
                 vec![132],
             ),
@@ -3007,9 +3061,10 @@ mod tests {
                 ONE_PIECE,
                 "ONE PIECE",
                 None,
-                "[Group] One Piece S23E09-E12 (1080p)",
+                "[Group] One Piece S22E01-E70 (1080p)",
+                None,
                 true,
-                (1164..=1167).collect(),
+                (1086..=1155).collect(),
             ),
             // The show's own number stands, whatever season it is under.
             (
@@ -3017,6 +3072,7 @@ mod tests {
                 "ONE PIECE",
                 None,
                 "One Piece S31E1156 The Long-sought Elbaph The Big Reunion Banquet 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)",
+                None,
                 false,
                 vec![1156],
             ),
@@ -3025,6 +3081,7 @@ mod tests {
                 "ONE PIECE",
                 None,
                 "[Group] One Piece S01E05 (1080p)",
+                None,
                 false,
                 vec![5],
             ),
@@ -3032,10 +3089,81 @@ mod tests {
             let db = in_memory_pool().await;
             let series_id = seed_series(&db, id, name).await;
             make_one_entry_show(&db, series_id, id, name, episodes).await;
-            let show = GrabSeries::load(&db, series_id).await;
+            seed_episodes(&db, series_id, id).await;
+            let posted = posted.and_then(crate::services::datetime::parse_date);
+            let show = GrabSeries::load(&db, series_id).await.posted(posted);
             let list = |target| grab_episode_list(title, &show, target, is_batch);
             assert_eq!(list(GrabFor::Whole), expected, "{title}");
             assert_eq!(list(GrabFor::Episode(expected[0])), expected, "{title}");
+        }
+    }
+
+    /// Crunchyroll's `S14E16` is a recap, and nothing says that a part of a
+    /// pack counts by TVDB. Neither is recorded as an episode, its tag's own
+    /// number included, unless a person picked it for one.
+    #[tokio::test]
+    async fn a_later_seasons_tag_nothing_agrees_with_records_no_episode() {
+        use crate::services::anibridge;
+        use crate::services::cour_tags::fixtures::*;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, ONE_PIECE, "ONE PIECE").await;
+        make_one_entry_show(&db, series_id, ONE_PIECE, "ONE PIECE", Some(1200)).await;
+        seed_episodes(&db, series_id, ONE_PIECE).await;
+        let recap = "One Piece S14E16 Unwavering Justice The Navys Proud Log 1080p CR WEB-DL.AAC2.0 H 264-VARYG (Multi-Subs)";
+        let day = crate::services::datetime::parse_date("2024-09-29");
+        let show = GrabSeries::load(&db, series_id).await.posted(day);
+        let list = |title, target, is_batch| grab_episode_list(title, &show, target, is_batch);
+        assert_eq!(list(recap, GrabFor::Whole, false), Vec::<i32>::new());
+        assert_eq!(list(recap, GrabFor::Episode(497), false), [497]);
+        assert_eq!(list(recap, GrabFor::Episode(3), false), [3]);
+        let part = "[Group] One Piece S14E09-E16 (1080p)";
+        assert_eq!(list(part, GrabFor::Whole, true), Vec::<i32>::new());
+
+        let row = crate::models::series::get_by_id(&db, series_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let dub = "[Yameii] ONE PIECE - S23E01 [English Dub] [CR WEB-DL 720p H264 AAC] [ACF8D8C0]";
+        let by_day = async |title: &str, day: &str| {
+            let day = crate::services::datetime::parse_date(day);
+            episodes_by_day(&db, &row, title, day).await
+        };
+        assert_eq!(by_day(dub, "2026-10-20").await, [1156]);
+        assert_eq!(by_day(dub, "").await, Vec::<i32>::new());
+        assert_eq!(by_day(recap, "2024-09-29").await, Vec::<i32>::new());
+    }
+
+    /// AniList counts High School DxD Hero's episode 0 and TVDB does not,
+    /// which makes its season 4 no part of a longer entry.
+    #[tokio::test]
+    async fn a_season_the_entry_begins_records_its_tags_own_numbers() {
+        use crate::services::cour_tags::fixtures::*;
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let name = "High School DxD Hero";
+        let series_id = seed_series(&db, DXD_HERO, name).await;
+        make_one_entry_show(&db, series_id, DXD_HERO, name, Some(13)).await;
+        let show = GrabSeries::load(&db, series_id).await;
+        for (title, is_batch, expected) in [
+            (
+                "[Group] High School DxD - S04E01 (BD 1080p)",
+                false,
+                vec![1],
+            ),
+            (
+                "[Group] High School DxD - S04E02 (BD 1080p)",
+                false,
+                vec![2],
+            ),
+            (
+                "[Group] High School DxD - S04E01-E12 (BD 1080p)",
+                true,
+                (1..=12).collect(),
+            ),
+        ] {
+            let list = grab_episode_list(title, &show, GrabFor::Whole, is_batch);
+            assert_eq!(list, expected, "{title}");
         }
     }
 

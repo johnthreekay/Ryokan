@@ -2874,6 +2874,68 @@ fn is_volume_label(word: &str) -> bool {
     )
 }
 
+/// What `name` writes behind its first `S02E05` tag, or `S02 E05`:
+/// [`super::BesideTag`].
+pub(super) fn beside_tag(name: &str) -> super::BesideTag {
+    let norm = normalize(name);
+    let toks = lex(&norm.text).toks;
+    let tag_ends_at = |at: usize| match classify(&toks[at]) {
+        Class::Tag { .. } => Some(at + 1),
+        Class::SeasonShort(_) => {
+            let number = toks.get(at + 1).map(classify);
+            matches!(number, Some(Class::EpPrefix(..))).then_some(at + 2)
+        }
+        _ => None,
+    };
+    let Some(end) = (0..toks.len()).find_map(tag_ends_at) else {
+        return super::BesideTag::default();
+    };
+    let behind = &toks[end..];
+
+    // `(052)`, or the first of `(052-053)`.
+    let bracket = match behind {
+        [open, number, rest @ ..] if matches!(open.kind, Kind::Open(_)) => match rest {
+            [end, ..] if matches!(end.kind, Kind::Close(_)) => number.num(),
+            [to, last, end, ..]
+                if to.kind == Kind::RangeOp
+                    && last.num().is_some()
+                    && matches!(end.kind, Kind::Close(_)) =>
+            {
+                number.num()
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let number = bracket
+        .filter(|(value, digits, _)| {
+            let padded = value.checked_ilog10().map_or(1, |log| log + 1) < u32::from(*digits);
+            // A year, or a picture's height. More digits are a checksum's.
+            let other = matches!(value, 1900..=2099)
+                || matches!(value, 480 | 540 | 576 | 720 | 1080 | 1440 | 2160);
+            (2..=4).contains(digits) && (padded || !other)
+        })
+        .map(|(value, ..)| value as i32);
+
+    let ends_the_title = |tok: &Tok| {
+        matches!(tok.kind, Kind::Open(_) | Kind::Close(_) | Kind::Alt) || classify(tok).is_meta()
+    };
+    let title: Vec<&Tok> = behind
+        .iter()
+        .take_while(|tok| !ends_the_title(tok))
+        .collect();
+    let title = match (title.first(), title.last()) {
+        (Some(first), Some(last)) => norm
+            .text
+            .chars()
+            .skip(first.start)
+            .take(last.end - first.start)
+            .collect(),
+        _ => String::new(),
+    };
+    super::BesideTag { number, title }
+}
+
 /// The seasons a disc's or box's name gives that no release rule reads: a
 /// disc tag's (`S02D01`, `S01D01-S02D04`) and the bare numbers after a
 /// season's (`S01+02`, `Season 1 and 2`). Not a count: `S01 + 2 OVAs`.

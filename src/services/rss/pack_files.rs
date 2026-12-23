@@ -87,6 +87,7 @@ pub(super) async fn check(
         whole_list: &[],
         listed: &videos,
         claimed: &[],
+        posted: None,
         is_batch: true,
         left_over: false,
     };

@@ -113,6 +113,7 @@ function grabRelease(url, btn) {
     if (row) {
         if (row.dataset.name) payload.title = row.dataset.name;
         if (row.dataset.infoHash) payload.info_hash = row.dataset.infoHash;
+        if (row.dataset.date) payload.posted = row.dataset.date;
         payload.is_batch = isBatch;
         // The result's indexer, for per-indexer client routing (the
         // server falls back to the Nyaa pin).

@@ -657,6 +657,10 @@ pub struct GrabForm {
     /// its client pin. `None` is Nyaa, which routes through the Nyaa pin.
     #[serde(default)]
     indexer_id: Option<i64>,
+    /// When the release was posted, as the listing gives it (`2026-11-30
+    /// 12:34`). It can tell which episode a season number means.
+    #[serde(default)]
+    posted: Option<String>,
 }
 
 /// The search options, with the scoring preferences from config.
@@ -952,6 +956,10 @@ async fn send_release(
     // nzo_id), never the pre-add hash, or a SAB grab never imports.
     let title = form.title.clone().unwrap_or_default();
     let is_batch = form.is_batch.unwrap_or(false);
+    let posted = form
+        .posted
+        .as_deref()
+        .and_then(|day| crate::services::datetime::parse_date(day.get(..10)?));
     let hash = canonical_id.clone();
     // Not an OK: the download runs with nothing to import it. Sent again, the
     // release is found in the client and only recorded.
@@ -1000,7 +1008,16 @@ async fn send_release(
                 let being_added = being_added.contains(&series.id);
                 let read_later = being_added
                     && !crate::services::grab_commit::is_its_one_episode(series, episode_numbers);
-                let episode_numbers = if read_later { &[][..] } else { episode_numbers };
+                let mut episode_numbers = episode_numbers.clone();
+                if read_later {
+                    episode_numbers.clear();
+                } else if episode_numbers.is_empty() && !is_batch {
+                    episode_numbers = crate::services::grab_commit::episodes_by_day(
+                        &state.db, series, &title, posted,
+                    )
+                    .await;
+                }
+                let episode_numbers = &episode_numbers[..];
                 let grab_id = crate::models::grabbed_torrents::record_grab(
                     &state.db,
                     &hash,
@@ -1016,6 +1033,10 @@ async fn send_release(
                     let _ =
                         crate::models::grabbed_torrents::set_source_url(&state.db, gid, &form.url)
                             .await;
+                    if let Some(day) = posted {
+                        let _ =
+                            crate::models::grabbed_torrents::set_posted(&state.db, gid, day).await;
+                    }
                 }
                 if let Some(gid) = grab_id {
                     let _ = crate::models::grabbed_torrents::set_download_client(
@@ -1378,6 +1399,7 @@ mod tests {
                     info_hash: Some(bad.clone()),
                     is_batch: None,
                     indexer_id: None,
+                    posted: None,
                 }),
             )
             .await;

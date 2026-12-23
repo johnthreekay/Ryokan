@@ -241,8 +241,33 @@ impl LaterSeason {
                 id: base.id,
                 start: 0,
             },
+            Place::Unknown if parts.is_empty() && self.is_the_shows_number(base, &placed).await => {
+                Place::At {
+                    id: base.id,
+                    start: 0,
+                }
+            }
             place => place,
         }
+    }
+
+    /// Whether the number behind a season TVDB does not have counts the
+    /// whole show, `base` being one entry over all of its seasons (`One Piece
+    /// S31E1156`): when it is past the longest of them.
+    async fn is_the_shows_number(&self, base: &AnimeEntry, placed: &[TvdbPlacement]) -> bool {
+        let mut seasons = placed.iter().filter(|p| p.season > 0);
+        let longest = seasons.clone().filter_map(|p| p.last).max();
+        let (Some(first), Some(longest), Some(show)) = (self.first, longest, seasons.next()) else {
+            return false;
+        };
+        first > longest
+            && seasons.next().is_some()
+            && self.fits_the_count_of(base)
+            && anibridge::lookup_tvdb_seasons(show.tvdb_id)
+                .await
+                .iter()
+                .filter(|(season, _)| *season > 0)
+                .all(|(_, ids)| ids.anilist_id == Some(base.id))
     }
 
     /// The entry of one TVDB season that holds the release, `parts` being
@@ -599,6 +624,38 @@ mod tests {
         let found = entry_of(title, &hits_for(first)).await;
         crate::services::anibridge::clear_cache_for_tests().await;
         assert_eq!(found, expected, "{title}");
+    }
+
+    /// Web rips write One Piece's own number behind a season of their own
+    /// site's. TVDB has no season 31, and none of its seasons 1,156 episodes.
+    #[tokio::test]
+    async fn a_shows_own_number_behind_a_season_tvdb_has_not_is_the_shows() {
+        let _guard = TEST_CACHE_LOCK.lock().await;
+        let seasons = [
+            (21, 81797, 1, 1, 8),
+            (21, 81797, 21, -890, 194),
+            (21, 81797, 22, -1084, 70),
+        ];
+        let hits = [
+            hit(21, "ONE PIECE", "ONE PIECE", 0),
+            hit(900, "ONE PIECE Next", "", 200),
+        ];
+        let elbaph = "One Piece S31E1156 The Long-sought Elbaph The Big Reunion Banquet 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)";
+        // Another entry in one of the show's seasons can be the one meant.
+        let shared: Vec<_> = seasons
+            .into_iter()
+            .chain([(900, 81797, 23, 1, 200)])
+            .collect();
+        for (seasons, title, expected) in [
+            (&seasons[..], elbaph, Some(21)),
+            (&seasons, "[Group] One Piece S31E16 (1080p)", None),
+            (&seasons, "[Group] One Piece S31 (1080p)", None),
+            (&shared, elbaph, None),
+        ] {
+            seed_tvdb_ranges_for_tests(seasons).await;
+            assert_eq!(entry_of(title, &hits).await, expected, "{title}");
+        }
+        crate::services::anibridge::clear_cache_for_tests().await;
     }
 
     /// A pack of one TVDB season, for entries that are more than that season.

@@ -1129,7 +1129,8 @@ async fn a_later_seasons_tag_adds_and_links_that_season() {
 }
 
 /// AniList keeps One Piece as one entry over every TVDB season. The grab is
-/// for the entry's own episode, not for the number inside the season.
+/// for the entry's own episode, not for the number inside the season, once
+/// the day it was posted says that the season is TVDB's.
 #[tokio::test]
 async fn a_later_seasons_tag_of_one_entry_is_its_own_episode() {
     let _gate = ENV_LOCK.lock().await;
@@ -1138,6 +1139,7 @@ async fn a_later_seasons_tag_of_one_entry_is_its_own_episode() {
     anibridge::seed_mappings_for_tests(
         r#"{"anilist:21": {
             "tvdb_show:81797:s1": {"1-8": "1-8"},
+            "tvdb_show:81797:s14": {"482-516": "1-35"},
             "tvdb_show:81797:s22": {"1086-1155": "1-70"},
             "tvdb_show:81797:s23": {"1156-": "1-"}
         }}"#,
@@ -1155,19 +1157,50 @@ async fn a_later_seasons_tag_of_one_entry_is_its_own_episode() {
             ..
         } => {
             assert_eq!(series.anilist_id, 21);
-            assert_eq!(episode_numbers, vec![1156]);
+            // Its air dates are not in yet: the import reads the file.
+            assert_eq!(episode_numbers, Vec::<i32>::new());
         }
         other => panic!("expected One Piece to be added, got {other:?}"),
     }
 
-    let db = in_memory_pool().await;
-    let state = build_test_app_state(db.clone(), None);
-    seed_series(&db, 21, "ONE PIECE").await;
-    match resolve_or_add_series_for_grab(&state, title, false, ReleaseFiles::Listed(vec![])).await {
-        LibraryLinkOutcome::LinkedByAnilist {
-            episode_numbers, ..
-        } => assert_eq!(episode_numbers, vec![1156]),
-        other => panic!("expected LinkedByAnilist, got {other:?}"),
+    let recap = "One Piece S14E16 Unwavering Justice The Navys Proud Log 1080p CR WEB-DL.AAC2.0 H 264-VARYG (Multi-Subs)";
+    let own_number = "One Piece S31E1156 The Long-sought Elbaph The Big Reunion Banquet 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)";
+    for (title, posted, episodes) in [
+        (title, "2026-10-20 15:03", "[1156]"),
+        // With no day given, as a script calls it.
+        (title, "", "[]"),
+        // Crunchyroll's season 14: a recap, and not episode 497.
+        (recap, "2024-09-29 04:10", "[]"),
+        (own_number, "2026-10-20 15:03", "[1156]"),
+    ] {
+        let db = in_memory_pool().await;
+        let client = FilesClient::listing(&[]);
+        let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+        let one_piece = seed_series(&db, 21, "ONE PIECE").await;
+        for (number, aired) in [(497, "2011-05-08"), (1156, "2026-04-05")] {
+            sqlx::query(
+                "INSERT INTO series_episode_metadata (series_id, episode_number, aired) \
+                 VALUES (?, ?, ?)",
+            )
+            .bind(one_piece)
+            .bind(number)
+            .bind(aired)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let mut form = grab_form_json(title, false);
+        form["posted"] = json!(posted);
+        let form = serde_json::from_value(form).unwrap();
+        let Json(answer) = grab_release(State(state), Json(form)).await.expect("grab");
+        assert_eq!(answer["link_status"], "linked", "{title}");
+        let recorded: String =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE series_id = ?")
+                .bind(one_piece)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(recorded, episodes, "{title} posted {posted:?}");
     }
     teardown();
 }
@@ -1806,13 +1839,16 @@ async fn send_directly(state: &ryokan::AppState, title: &str, is_batch: bool) ->
 }
 
 fn grab_form(title: &str, is_batch: bool) -> GrabForm {
-    serde_json::from_value(json!({
+    serde_json::from_value(grab_form_json(title, is_batch)).unwrap()
+}
+
+fn grab_form_json(title: &str, is_batch: bool) -> serde_json::Value {
+    json!({
         "url": format!("magnet:?xt=urn:btih:{HASH}"),
         "title": title,
         "info_hash": HASH,
         "is_batch": is_batch,
-    }))
-    .unwrap()
+    })
 }
 
 async fn count_grabs(db: &sqlx::SqlitePool) -> i64 {

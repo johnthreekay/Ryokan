@@ -241,6 +241,10 @@ impl FromIterator<(i32, Date)> for AirDates {
 }
 
 impl AirDates {
+    pub(crate) fn of(&self, episode: i32) -> Option<Date> {
+        self.0.get(&episode).copied()
+    }
+
     /// The day before which `episode` has not aired: its own date, or with
     /// none known the last known one of the episodes before it.
     fn no_earlier_than(&self, episode: i32) -> Option<Date> {

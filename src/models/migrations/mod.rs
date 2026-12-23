@@ -2800,6 +2800,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The day the release was posted (`YYYY-MM-DD`), where the grab knew it
+    // (`grabbed_torrents::set_posted`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN posted TEXT")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

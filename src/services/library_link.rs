@@ -769,13 +769,14 @@ pub async fn wait_for_named_adds(db: &sqlx::SqlitePool, title: &str) -> Vec<i64>
 }
 
 /// The episodes of the library series `row` that the release `title` holds,
-/// for a grab linked to it before its metadata was in. None when the release
-/// is another entry's after all.
+/// for a grab linked to it before its metadata was in, `posted` that day. None
+/// when the release is another entry's after all.
 pub(crate) async fn episodes_of_linked(
     db: &sqlx::SqlitePool,
     row: &series::Series,
     title: &str,
     is_batch: bool,
+    posted: Option<time::Date>,
 ) -> Vec<i32> {
     let release = release_title::parse(title);
     if let Some((named, episodes)) = rss::match_library_title(db, title, is_batch).await {
@@ -789,7 +790,7 @@ pub(crate) async fn episodes_of_linked(
     if is_another_entrys_than_row(db, &release, row).await {
         return Vec::new();
     }
-    let grab_series = GrabSeries::of(db, row).await;
+    let grab_series = GrabSeries::of(db, row).await.posted(posted);
     grab_episode_list(title, &grab_series, GrabFor::Whole, is_batch)
 }
 

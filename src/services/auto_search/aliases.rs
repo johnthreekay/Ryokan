@@ -2412,6 +2412,24 @@ mod tests {
         assert!(!takes("Tetsuwan Birdy Decode:02", birdy, 5, true));
     }
 
+    /// Crunchyroll's season 14 is not TVDB's, so no search takes its tag for
+    /// an episode of a show AniList keeps as one entry, by either number.
+    #[test]
+    fn a_later_seasons_tag_is_no_episode_of_a_show_kept_as_one_entry() {
+        let aliases = vec!["ONE PIECE".to_string()];
+        let gate = GatePrecompute::build(&aliases);
+        let takes = |title: &str, episode, allow_batch| {
+            let target = SearchTarget::Episode(episode);
+            matches_target(title, &aliases, &gate, &target, 0, allow_batch, 0)
+        };
+        let recap = "One Piece S14E16 Unwavering Justice The Navys Proud Log 1080p CR WEB-DL.AAC2.0 H 264-VARYG (Multi-Subs)";
+        for allow_batch in [false, true] {
+            assert!(!takes(recap, 16, allow_batch));
+            assert!(!takes(recap, 497, allow_batch));
+        }
+        assert!(takes("[Group] One Piece - 497 (1080p)", 497, false));
+    }
+
     #[test]
     fn matches_target_rejects_unrelated_show_sharing_short_alias_token() {
         // A one-token alias tolerates one surplus content token
