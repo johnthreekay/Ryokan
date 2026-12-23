@@ -615,13 +615,14 @@ impl Pass<'_> {
         // Every video, wanted or not: a subtitle named after
         // one left unticked is still that one's, and the lone
         // video rule must not fire for a pack narrowed to one.
-        let videos: Vec<&Path> = self
+        let videos: Vec<PathBuf> = self
             .download
             .files
             .iter()
             .filter(|f| is_video_file(&f.name))
-            .map(|f| Path::new(&f.name))
+            .map(|f| Path::new(&self.download.source_base).join(&f.name))
             .collect();
+        let videos: Vec<&Path> = videos.iter().map(PathBuf::as_path).collect();
         let report = extras::import_subtitles(
             &cfg.post_processing_mode,
             &video.src,

@@ -186,18 +186,27 @@ fn carries_name(name: &str, video_stem: &str) -> bool {
             .is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
 }
 
+/// How many folders the paths of two files share, from the top.
+fn folders_shared(a: &Path, b: &Path) -> usize {
+    a.components()
+        .zip(b.components())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
 /// The subtitle files among `candidates` (the download's own files
 /// with a wanted extension) that belong to `video_src`: by the video
 /// name the file carries, or its parent folder (a pack's
 /// `Subs/<episode>/`), by the episode either one numbers, or, when
 /// nothing matched and the download holds at most one video, all of
 /// them. `video_span` is the span the video's own name parsed to with
-/// `anchors`, the names of its series; `videos` are the download's
-/// videos, this one included.
+/// `anchors`, the names of its series; `videos` are the full paths of the
+/// download's videos, this one included.
 ///
 /// A name is asked before a number, because one number is several
 /// videos' in a pack: `[SP01]`, `[01]` and the next season's `S2 [01]`
-/// all read as 1.
+/// all read as 1. Of videos with one name (`Season 1/01.mkv`,
+/// `Season 2/01.mkv`) the nearest takes the subtitle.
 pub fn find_subtitles(
     video_src: &Path,
     video_span: Option<media::EpisodeSpan>,
@@ -207,15 +216,21 @@ pub fn find_subtitles(
 ) -> Vec<PathBuf> {
     let video_stem = stem_of(video_src);
     let video_dir = video_src.parent();
-    let video_stems: Vec<String> = videos.iter().map(|v| stem_of(v)).collect();
+    let videos: Vec<(String, &Path)> = videos.iter().map(|v| (stem_of(v), *v)).collect();
     // Whose name it is, the longest one winning (`Show - 01` begins
     // `Show - 01 OVA.ass` too). `None` when it carries no video's.
-    let is_named_after_video = |name: &str| -> Option<bool> {
-        video_stems
+    let is_named_after_video = |name: &str, path: &Path| -> Option<bool> {
+        let (named, _) = videos
             .iter()
-            .filter(|stem| carries_name(name, stem))
-            .max_by_key(|stem| stem.len())
-            .map(|stem| *stem == video_stem)
+            .filter(|(stem, _)| carries_name(name, stem))
+            .max_by_key(|(stem, _)| stem.len())?;
+        let nearness = folders_shared(video_src, path);
+        Some(
+            *named == video_stem
+                && !videos.iter().any(|(stem, other)| {
+                    *stem == video_stem && folders_shared(other, path) > nearness
+                }),
+        )
     };
     // A special by its name or by its place, as the import files it.
     let is_special =
@@ -243,8 +258,8 @@ pub fn find_subtitles(
                 .and_then(|dir| dir.file_name())
                 .and_then(|n| n.to_str())
                 .map(str::to_ascii_lowercase);
-            is_named_after_video(&stem)
-                .or_else(|| folder.as_deref().and_then(is_named_after_video))
+            is_named_after_video(&stem, p)
+                .or_else(|| folder.as_deref().and_then(|f| is_named_after_video(f, p)))
                 .unwrap_or_else(|| {
                     numbers_video(&stem, p)
                         || folder.is_some_and(|folder| numbers_video(&folder, p))
@@ -374,10 +389,11 @@ mod tests {
     ) -> Vec<String> {
         let root = Path::new("/downloads/pack");
         let candidates: Vec<PathBuf> = subtitles.iter().map(|n| root.join(n)).collect();
-        let videos: Vec<&Path> = std::iter::once(&video)
+        let videos: Vec<PathBuf> = std::iter::once(&video)
             .chain(others)
-            .map(|n| Path::new(*n))
+            .map(|n| root.join(n))
             .collect();
+        let videos: Vec<&Path> = videos.iter().map(PathBuf::as_path).collect();
         let span = media::parse_file_path_for(video, anchors);
         find_subtitles(&root.join(video), span, anchors, &candidates, &videos)
             .iter()
@@ -441,6 +457,33 @@ mod tests {
             ),
             ["Show - 01 OVA.ass", "Subs/Show - 01 OVA/eng.ass"]
         );
+    }
+
+    #[test]
+    fn of_two_videos_with_one_name_the_nearest_takes_the_subtitle() {
+        let anchors = named("Show Title");
+        let videos = ["Season 1/01.mkv", "Season 2/01.mkv"];
+        let subtitles = [
+            "Season 1/01.ass",
+            "Season 1/Subs/01/eng.ass",
+            "Season 2/01.ass",
+            "Season 2/Subs/01.eng.ass",
+        ];
+        assert_eq!(
+            taken(&anchors, videos[0], &videos[1..], &subtitles),
+            subtitles[..2]
+        );
+        assert_eq!(
+            taken(&anchors, videos[1], &videos[..1], &subtitles),
+            subtitles[2..]
+        );
+        // As near to one as to the other: both keep it.
+        for (video, other) in [(0, 1), (1, 0)] {
+            assert_eq!(
+                taken(&anchors, videos[video], &[videos[other]], &["Subs/01.ass"]),
+                ["Subs/01.ass"]
+            );
+        }
     }
 
     /// No video carries these names, so the number decides, and a

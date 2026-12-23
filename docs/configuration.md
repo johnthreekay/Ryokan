@@ -27,7 +27,7 @@ A dimmed setting doesn't do anything because a setting it depends on is off. Hov
     - its folder is named after the video, as in a pack's `Subs/` layout
     - it has the same episode number (a special's number isn't an episode's) and isn't named after another video in the download
 
-    Otherwise, if a download has only one video, every subtitle goes with it. Ryokan numbers duplicates.
+    Otherwise, if a download has only one video, every subtitle goes with it. When two videos have the same name in different folders, a subtitle goes with the nearer one. Ryokan numbers duplicates.
 
 - **Give up on stuck imports after (hours)**: if Ryokan still can't find a video file to import this long after a download finished, it marks the download failed and puts the release on the blocklist under **Activity → Blocklist**. Remove it from there to grab it again. Default 24. `0` means it never gives up. The usual cause is that Ryokan can't see the download folder. The same limit applies to a grab Ryokan can't match to a download in the client, which can happen when an indexer gives no info hash. Ryokan then stops waiting for it without blocklisting the release, leaves the client alone, and the episode can be searched for again.
 
