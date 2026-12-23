@@ -2814,6 +2814,14 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+
+    // When the client last listed the download under Ryokan's category or
+    // label (`grabbed_torrents::label_seen`). NULL: not since the grab.
+    // Empty: it was taken off there (`label_taken_off`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN label_seen_at TEXT")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

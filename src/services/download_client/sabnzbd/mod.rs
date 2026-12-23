@@ -146,6 +146,15 @@ impl SabClient {
         q
     }
 
+    /// Whether `list_scoped` lists a job of this category. With none set up,
+    /// every job. A job with no category too: SAB can drop a `cat=` it
+    /// doesn't know, and leaving those out would mark Ryokan's own fresh jobs
+    /// removed. Another tool's jobs without one show up as well.
+    fn lists_category(&self, of_job: &str) -> bool {
+        let (ours, of_job) = (self.category.trim(), of_job.trim());
+        ours.is_empty() || of_job.is_empty() || of_job.eq_ignore_ascii_case(ours)
+    }
+
     /// Queue states: `Queued`, `Grabbing`, `Downloading`, `Paused`,
     /// `Verifying`, `Repairing`, `Extracting`, `Moving`, `Running`. History
     /// adds `Completed` and `Failed`.
@@ -371,25 +380,11 @@ impl DownloadClient for SabClient {
         let history_total = history.slots.len();
         let mut out: Vec<DownloadItem> = Vec::with_capacity(queue_total + history_total);
 
-        // No category configured: everything. Otherwise a case-insensitive
-        // match, plus slots with no category: SAB can drop a `cat=` it
-        // doesn't know, and filtering those out would mark Ryokan's own
-        // fresh jobs removed. Another tool's uncategorized jobs show up too.
-        let configured = self.category.trim();
-        let want_lower = configured.to_ascii_lowercase();
-        let category_matches = |slot_cat: &str| -> bool {
-            if configured.is_empty() {
-                return true;
-            }
-            let s = slot_cat.trim();
-            s.is_empty() || s.eq_ignore_ascii_case(&want_lower)
-        };
-
         // For the debug line below when every slot is dropped.
         let mut dropped_cats: Vec<String> = Vec::new();
 
         for slot in queue.slots {
-            if category_matches(&slot.cat) {
+            if self.lists_category(&slot.cat) {
                 out.push(DownloadItem {
                     hash: slot.nzo_id,
                     name: slot.filename,
@@ -411,7 +406,7 @@ impl DownloadClient for SabClient {
             }
         }
         for slot in history.slots {
-            if !category_matches(&slot.category) {
+            if !self.lists_category(&slot.category) {
                 dropped_cats.push(slot.category);
                 continue;
             }
@@ -449,7 +444,7 @@ impl DownloadClient for SabClient {
                 dropped_cats.iter().map(String::as_str).collect();
             tracing::debug!(
                 "sab list_scoped: dropped every slot via category filter — configured_category={:?} queue_slots={} history_slots={} seen_categories={:?}",
-                configured,
+                self.category,
                 queue_total,
                 history_total,
                 unique,
@@ -457,6 +452,10 @@ impl DownloadClient for SabClient {
         }
 
         Ok(out)
+    }
+
+    async fn is_listed(&self, item: &DownloadItem) -> Result<bool, String> {
+        Ok(self.lists_category(&item.category))
     }
 
     /// What a client with no category lists.

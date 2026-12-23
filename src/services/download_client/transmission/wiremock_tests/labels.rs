@@ -323,13 +323,17 @@ async fn a_label_lost_when_the_daemon_was_killed_is_put_back() {
     }
     assert_eq!(listed(&client).await, Vec::<String>::new());
 
-    assert_eq!(client.why_unlisted(HASH, 75).await, Ok(Unlisted::LostLabel));
+    let answer = client.why_unlisted(HASH, 75).await;
+    assert!(matches!(answer, Ok(Unlisted::LostLabel)), "{answer:?}");
     client.label_again(HASH).await.expect("label");
     assert_eq!(listed(&client).await, [HASH]);
     // For the other of the two that ask, whose list is older.
-    assert_eq!(client.why_unlisted(HASH, 76).await, Ok(Unlisted::Listed));
+    let answer = client.why_unlisted(HASH, 76).await;
+    assert!(matches!(answer, Ok(Unlisted::Listed)), "{answer:?}");
 }
 
+/// Under another label it is still there. Only a daemon without it says
+/// that it is gone.
 #[tokio::test]
 async fn it_tells_a_restart_since_a_given_moment() {
     let (_server, client, held) = daemon("4.1.5", 19, "ryokan-anime").await;
@@ -339,14 +343,14 @@ async fn it_tells_a_restart_since_a_given_moment() {
 }
 
 #[tokio::test]
-async fn a_torrent_someone_else_has_claimed_is_not_ours() {
-    for (added, labels, up_for_secs) in [
+async fn a_torrent_someone_else_has_claimed_is_elsewhere() {
+    for (added, labels, up_for_secs, category) in [
         // Another app's label, or the person's.
-        (true, vec!["movies".to_string()], 20),
+        (true, vec!["movies".to_string()], 20, Some("movies")),
         // Cleared by hand: the daemon has been up since before the grab.
-        (true, vec![], 86_400),
+        (true, vec![], 86_400, Some("")),
         // Removed in the client.
-        (false, vec![], 20),
+        (false, vec![], 20, None),
     ] {
         let (_server, client, held) = daemon("4.1.5", 19, "ryokan-anime").await;
         {
@@ -356,10 +360,15 @@ async fn a_torrent_someone_else_has_claimed_is_not_ours() {
             held.up_for_secs = up_for_secs;
         }
 
-        assert_eq!(
-            client.why_unlisted(HASH, 75).await,
-            Ok(Unlisted::NotOurs),
-            "{added} {labels:?} {up_for_secs}"
-        );
+        let found = client.held(HASH).await.expect("answers");
+        assert_eq!(found.map(|item| item.category).as_deref(), category);
+        let answer = client.why_unlisted(HASH, 75).await;
+        match (&answer, category) {
+            (Ok(Unlisted::Gone), None) => {}
+            (Ok(Unlisted::Elsewhere(item)), Some(label)) => {
+                assert_eq!((item.hash.as_str(), item.category.as_str()), (HASH, label));
+            }
+            _ => panic!("{added} {labels:?} {up_for_secs}: {answer:?}"),
+        }
     }
 }

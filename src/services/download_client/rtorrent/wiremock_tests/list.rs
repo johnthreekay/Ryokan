@@ -92,6 +92,17 @@ async fn list_scoped_filters_on_custom1_equal_to_label() {
     let all = client.list_all().await.expect("list_all");
     let paths: Vec<&str> = all.iter().map(|item| item.content_path.as_str()).collect();
     assert_eq!(paths, ["/downloads/Ours", "/downloads/Theirs"]);
+
+    let theirs = client
+        .held("bbccddeeff00112233445566778899aabbccddee")
+        .await
+        .expect("answers");
+    assert_eq!(theirs.expect("held").category, "some-other-label");
+    let gone = client
+        .held("ccddeeff00112233445566778899aabbccddeeff")
+        .await
+        .expect("answers");
+    assert!(gone.is_none());
 }
 
 #[tokio::test]

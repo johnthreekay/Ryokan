@@ -472,6 +472,9 @@ mod tests {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             Ok(vec![])
         }
+        async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+            Ok(vec![])
+        }
         async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
             Ok(vec![])
         }

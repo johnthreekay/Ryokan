@@ -203,6 +203,11 @@ impl FakeWeb {
                     .map(|(hash, held)| (hash.clone(), json!({"hash": hash, "label": held})));
                 Ok(Value::Object(under.collect()))
             }
+            ("core.get_torrent_status", Some(on))
+                if self.torrents_on.is_some_and(|daemon| daemon != on) =>
+            {
+                Ok(json!({}))
+            }
             ("core.get_torrent_status", Some(on)) => Ok(match self.torrents.get(&first_param) {
                 Some(held) if self.label_on.contains(&on) => {
                     json!({"hash": first_param, "label": held})
@@ -579,6 +584,69 @@ async fn another_daemon_is_not_taken_for_one_that_is_down() {
     assert_eq!(web.lock().unwrap().on, None);
 }
 
+/// The web UI moved to the other daemon in the browser. That one says of
+/// every hash that it doesn't have it, which is no word on Ryokan's.
+#[tokio::test]
+async fn another_daemon_says_nothing_of_a_torrent() {
+    let mut fake = two_daemons(Some("host-a"));
+    fake.torrents = BTreeMap::from([(RELEASE_HASH.to_string(), "ryokan-test".to_string())]);
+    fake.torrents_on = Some("host-a");
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.list_scoped().await.expect("the first list");
+    assert!(client.held(RELEASE_HASH).await.expect("held").is_some());
+
+    web.lock().unwrap().on = Some("host-b");
+    let err = client.held(RELEASE_HASH).await.unwrap_err();
+    assert!(err.contains("can't tell"), "{err}");
+
+    // Removed on its own daemon.
+    {
+        let mut web = web.lock().unwrap();
+        web.on = Some("host-a");
+        web.torrents.clear();
+    }
+    let held = client.held(RELEASE_HASH).await.expect("back on it");
+    assert!(held.is_none());
+    let never_seen = client.held(&"c".repeat(40)).await;
+    assert!(never_seen.is_err(), "it may be on the other one");
+}
+
+/// The only daemon taken out of the Connection Manager and put in again,
+/// which gives it a new id.
+#[tokio::test]
+async fn a_daemon_that_was_listed_again_is_the_same_one() {
+    let mut fake = FakeWeb::new(Some("host-a"));
+    fake.torrents = BTreeMap::from([(RELEASE_HASH.to_string(), "ryokan-test".to_string())]);
+    let (server, web) = serve(fake).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    client.list_scoped().await.expect("the first list");
+
+    {
+        let mut web = web.lock().unwrap();
+        web.hosts = vec!["host-c"];
+        web.running = vec!["host-c"];
+        web.label_on = vec!["host-c"];
+        web.on = Some("host-c");
+    }
+    let never_seen = client.held(&"c".repeat(40)).await;
+    assert!(never_seen.expect("the only one").is_none());
+
+    // Known by its new id from the next list on that asks.
+    *client.daemon_asked.lock().unwrap() = None;
+    client.list_scoped().await.expect("a later list");
+    {
+        let mut web = web.lock().unwrap();
+        web.hosts = vec!["host-b", "host-c"];
+        web.running = vec!["host-b", "host-c"];
+        web.torrents.clear();
+    }
+    let held = client.held(RELEASE_HASH).await.expect("still on it");
+    assert!(held.is_none());
+    web.lock().unwrap().on = Some("host-b");
+    assert!(client.held(RELEASE_HASH).await.is_err());
+}
+
 /// Two daemons listed by a name with several addresses, and the web UI on
 /// the second.
 fn two_daemons_by_name() -> FakeWeb {
@@ -938,6 +1006,25 @@ async fn a_grab_after_a_switch_away_from_a_silent_daemon_is_not_left_behind() {
 
     assert_eq!(saved.grab_after_a_pass().await, "pending");
     assert_eq!(saved.on(), Some("host-b"));
+}
+
+/// The daemon the web UI was moved to says nothing of a grab on the one
+/// before, also when a newer grab went to it and Ryokan has started since.
+#[tokio::test]
+async fn a_grab_on_the_daemon_before_is_not_ended_by_the_new_one() {
+    let mut saved = Saved::new(two_daemons(Some("host-b"))).await;
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    saved.switch_in_the_browser("host-a");
+    saved.grab_another().await;
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    saved.start_ryokan().await;
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+
+    // Its own daemon is believed.
+    saved.switch_in_the_browser("host-b");
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    saved.web.lock().unwrap().torrents.clear();
+    assert_eq!(saved.grab_after_a_pass().await, "removed");
 }
 
 /// One Ryokan connected itself, which the web UI doesn't name. A grab on it

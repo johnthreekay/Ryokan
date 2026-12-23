@@ -6,7 +6,7 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 use super::fixture::{new_fixture, new_with_category};
-use crate::services::download_client::{DownloadClient, DownloadItemState};
+use crate::services::download_client::{DownloadClient, DownloadItemState, Unlisted};
 use crate::services::post_processing::client_cleanup::DownloadDeleter;
 
 fn seeded_torrents() -> serde_json::Value {
@@ -84,6 +84,63 @@ async fn list_all_lists_every_category_past_the_cache() {
     assert_eq!(listed[2].content_path, "/downloads/By hand");
     assert_eq!(client.list_scoped().await.expect("list_scoped").len(), 2);
     assert_eq!(client.list_all().await.expect("list_all").len(), 3);
+}
+
+/// One torrent asked for by its hash, in any category. Only an answer
+/// without it says that it is gone.
+#[tokio::test]
+async fn a_torrent_in_another_category_is_held() {
+    const HELD: &str = "640d6cd00829d60772a57b708e82bde28c955a34";
+    const GONE: &str = "4cb540c1e333616f203a899488b8ab6b3cc0d512";
+    const UNANSWERED: &str = "aabbccddeeff00112233445566778899aabbccdd";
+    let (server, client) = new_with_category("anime").await;
+    let mut torrent = seeded_torrents()[1].clone();
+    torrent["hash"] = HELD.into();
+    for (hash, answer) in [
+        (HELD, serde_json::json!([torrent])),
+        (GONE, serde_json::json!([])),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param("hashes", hash))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
+
+    let held = client.held(&HELD.to_uppercase()).await.expect("answers");
+    assert_eq!(held.expect("held").category, "ryokan-test");
+    let answer = client.why_unlisted(HELD, 3600).await;
+    assert!(matches!(answer, Ok(Unlisted::Elsewhere(_))), "{answer:?}");
+    let answer = client.why_unlisted(GONE, 3600).await;
+    assert!(matches!(answer, Ok(Unlisted::Gone)), "{answer:?}");
+    let answer = client.why_unlisted(UNANSWERED, 3600).await;
+    assert!(answer.is_err(), "{answer:?}");
+}
+
+/// qBittorrent answers an add before the torrent is in its session, and the
+/// list is kept for two seconds. One that appeared in between is Ryokan's.
+#[tokio::test]
+async fn a_torrent_newer_than_the_kept_list_is_not_elsewhere() {
+    const HASH: &str = "640d6cd00829d60772a57b708e82bde28c955a34";
+    let (server, client) = new_with_category("ryokan-test").await;
+    let mut torrent = seeded_torrents()[1].clone();
+    torrent["hash"] = HASH.into();
+    for (asked, answer) in [
+        (("category", "ryokan-test"), serde_json::json!([])),
+        (("hashes", HASH), serde_json::json!([torrent])),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .and(query_param(asked.0, asked.1))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
+    assert!(client.list_scoped().await.expect("the list").is_empty());
+
+    let answer = client.why_unlisted(HASH, 0).await;
+    assert!(matches!(answer, Ok(Unlisted::Listed)), "{answer:?}");
 }
 
 #[tokio::test]

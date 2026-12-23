@@ -25,10 +25,16 @@ use sqlx::SqlitePool;
 use tokio::sync::RwLock;
 
 use services::{
-    custom_formats::CompiledCfCache, download_client::DownloadClient, indexers::Indexer,
-    interactive_search_cache::InteractiveSearchCache, jellyfin::JellyfinClient,
-    manual_import::ImportSessionStore, notifications::NotificationProviders,
-    oauth_state::OAuthStateStore, progress::ProgressRegistry, task_registry::TaskRegistry,
+    custom_formats::CompiledCfCache,
+    download_client::{DownloadClient, LeftThere, Unlisted},
+    indexers::Indexer,
+    interactive_search_cache::InteractiveSearchCache,
+    jellyfin::JellyfinClient,
+    manual_import::ImportSessionStore,
+    notifications::NotificationProviders,
+    oauth_state::OAuthStateStore,
+    progress::ProgressRegistry,
+    task_registry::TaskRegistry,
 };
 
 /// Indexer clients, swapped whole on Settings → Indexers edits. The inner
@@ -413,6 +419,61 @@ impl AppState {
         let id = usenet.or(pool.default_torrent_id)?;
         let client = pool.clients.get(&id)?.clone();
         Some((id, client))
+    }
+
+    /// The client to delete a pending grab's download from, or why it is left
+    /// there.
+    ///
+    /// For a grab that names no client it is the one that has the download,
+    /// looked for as the import does: the default would answer the delete of
+    /// a hash it never had with success. A torrent under another category or
+    /// label may be somebody else's by now. A usenet job is always Ryokan's,
+    /// by its id.
+    pub(crate) async fn client_to_delete_from(
+        &self,
+        grab: &models::grabbed_torrents::GrabbedTorrent,
+    ) -> Result<(i64, Arc<dyn DownloadClient>), LeftThere> {
+        let pool = self.download_clients.read().await.clone();
+        let ids = match grab.download_client_id {
+            Some(id) if pool.clients.contains_key(&id) => vec![id],
+            // Only turned off: it still has the download.
+            Some(id) if self.client_name(id).await.is_some() => Vec::new(),
+            _ => pool.could_hold(&grab.hash),
+        };
+        let one = ids.len() == 1;
+        let mut left = None;
+        for id in ids {
+            let client = pool.clients[&id].clone();
+            let usenet = client.protocol() == "usenet";
+            if one && usenet {
+                return Ok((id, client));
+            }
+            // With 0 a label that a crash took counts as changed too. The
+            // next pass puts it back.
+            match client.why_unlisted(&grab.hash, 0).await {
+                Ok(Unlisted::Gone) => {}
+                Ok(Unlisted::Listed) => return Ok((id, client)),
+                Ok(_) if usenet => return Ok((id, client)),
+                Ok(_) => left = Some(LeftThere::FiledElsewhere),
+                Err(e) => {
+                    left.get_or_insert(LeftThere::NoAnswer(e));
+                }
+            }
+        }
+        if let Some(left) = left {
+            return Err(left);
+        }
+        // Nobody has it, so there is nothing to delete.
+        match self
+            .resolve_grab_client_with_id(grab.download_client_id, &grab.hash)
+            .await
+        {
+            Some(client) => Ok(client),
+            None => {
+                let why = self.why_no_grab_client(grab.download_client_id).await;
+                Err(LeftThere::NoClient(why))
+            }
+        }
     }
 
     /// Why [`Self::resolve_grab_client`] found no client for a grab, to

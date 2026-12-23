@@ -10,7 +10,7 @@ use wiremock::{Mock, ResponseTemplate};
 use super::connect::{FakeWeb, serve};
 use super::fixture::{install_handshake, install_rpc, install_rpc_error, new_fixture};
 use crate::services::download_client::deluge::DelugeClient;
-use crate::services::download_client::{DownloadClient, DownloadItemState};
+use crate::services::download_client::{DownloadClient, DownloadItemState, Unlisted};
 
 fn torrent_dict(include_inner_hash: bool) -> serde_json::Value {
     let inner_hash = if include_inner_hash {
@@ -314,6 +314,32 @@ async fn a_label_removed_in_deluge_is_put_back_on_its_torrents() {
     assert_eq!(web.torrents[SECOND], "tv-sonarr");
     assert_eq!(web.torrents[SONARRS], "tv-sonarr");
     assert_eq!(web.torrents[by_hand], "");
+}
+
+/// The label removed there and added again by hand before Ryokan looked: it
+/// is there and no torrent has it, so nothing is put back and the list is
+/// empty. Each of them is still in Deluge.
+#[tokio::test]
+async fn a_torrent_whose_label_was_made_again_by_hand_is_held() {
+    let (_server, web, client) = two_downloads().await;
+    {
+        let mut web = web.lock().unwrap();
+        web.remove_label("ryokan-test");
+        web.labels.push("ryokan-test".to_string());
+    }
+    assert!(listed(&client).await.is_empty());
+
+    for (hash, label) in [(FIRST, ""), (SONARRS, "tv-sonarr")] {
+        match client.why_unlisted(&hash.to_uppercase(), 3600).await {
+            Ok(Unlisted::Elsewhere(item)) => {
+                assert_eq!((item.hash.as_str(), item.category.as_str()), (hash, label));
+            }
+            answer => panic!("{hash}: {answer:?}"),
+        }
+    }
+    web.lock().unwrap().torrents.remove(SECOND);
+    let answer = client.why_unlisted(SECOND, 3600).await;
+    assert!(matches!(answer, Ok(Unlisted::Gone)), "{answer:?}");
 }
 
 /// A client with no downloads has an empty list, and no error.

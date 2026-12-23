@@ -28,7 +28,7 @@ const RELEASE: &str =
 pub(super) struct Restarted {
     pub(super) item: Mutex<DownloadItem>,
     /// What it says of its unlabeled torrent.
-    answer: Result<Unlisted, String>,
+    pub(super) answer: Result<Unlisted, String>,
     /// `None`: it does not say.
     pub(super) up_for_secs: Mutex<Option<i64>>,
     pub(super) labeled: Mutex<bool>,
@@ -218,7 +218,7 @@ async fn a_download_that_only_lost_its_label_stays_the_grabs() {
 async fn a_download_the_client_does_not_have_is_ended_and_one_it_cannot_say_waits() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     for (answer, state) in [
-        (Ok(Unlisted::NotOurs), "removed"),
+        (Ok(Unlisted::Gone), "removed"),
         (Err("no answer".to_string()), "pending"),
     ] {
         let (fx, client) = missing_grab(answer).await;
@@ -234,9 +234,9 @@ async fn a_download_the_client_does_not_have_is_ended_and_one_it_cannot_say_wait
 /// The open series page asks every few seconds, before the import pass.
 #[tokio::test]
 async fn the_series_page_takes_it_back_too() {
-    for (answer, state) in [
-        (Unlisted::LostLabel, "pending"),
-        (Unlisted::NotOurs, "removed"),
+    for (answer, state, rows) in [
+        (Unlisted::LostLabel, "pending", 1),
+        (Unlisted::Gone, "removed", 0),
     ] {
         let (fx, _client) = missing_grab(Ok(answer)).await;
         let poll = || episode_download_progress(State(fx.state.clone()), Path(fx.series_id));
@@ -246,7 +246,7 @@ async fn the_series_page_takes_it_back_too() {
 
         assert_eq!(grab_state(&fx, fx.grab_id).await, state);
         let shown = poll().await.expect("poll").0;
-        assert_eq!(shown.len(), usize::from(answer == Unlisted::LostLabel));
+        assert_eq!(shown.len(), rows);
     }
 }
 

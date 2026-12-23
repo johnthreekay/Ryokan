@@ -25,6 +25,8 @@ const PACK: &str = "[BD] Lifecycle Show (Batch)";
 /// A client that lists fixed items and writes down every delete.
 struct Recorder {
     items: Vec<DownloadItem>,
+    /// Those it has outside Ryokan's category.
+    elsewhere: Vec<DownloadItem>,
     deleted: Mutex<Vec<String>>,
     usenet: bool,
     /// A statement run when the listing is asked for, to stand in for
@@ -42,6 +44,7 @@ impl Recorder {
     fn holding(items: Vec<DownloadItem>) -> Self {
         Self {
             items,
+            elsewhere: Vec::new(),
             deleted: Mutex::new(Vec::new()),
             usenet: false,
             on_list: None,
@@ -78,6 +81,12 @@ impl DownloadClient for Recorder {
             sqlx::query(*sql).execute(db).await.unwrap();
         }
         Ok(self.items.clone())
+    }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        if let Some(why) = self.unlisted {
+            return Err(why.to_string());
+        }
+        Ok([&self.items[..], &self.elsewhere[..]].concat())
     }
     async fn get_files(&self, _h: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(vec![])
@@ -322,7 +331,54 @@ async fn the_poll_ends_no_torrent_grab_on_a_usenet_clients_word() {
     assert_eq!(grab_state(&db, grab).await, "removed");
 }
 
+/// The category in Ryokan's client settings was changed while the download
+/// ran, or its label was in the client.
+#[tokio::test]
+async fn the_poll_shows_a_download_the_client_has_elsewhere_and_ends_nothing() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9051, "Lifecycle Show").await;
+    let grab = in_flight(&db, series_id, &[2], UPGRADE, HASH_B).await;
+    let client = Arc::new(Recorder {
+        elsewhere: vec![item(HASH_B, UPGRADE)],
+        ..Recorder::holding(vec![item(HASH_A, ON_DISK)])
+    });
+    let state = build_test_app_state(db.clone(), Some(client));
+
+    let shown = poll(&state, 9051).await;
+
+    assert_eq!(grab_state(&db, grab).await, "pending");
+    let shown: Vec<_> = shown
+        .iter()
+        .map(|p| (p.episode, p.hash.as_str(), p.imported))
+        .collect();
+    assert_eq!(shown, [(2, HASH_B, false)]);
+    assert_eq!(tag(&db, series_id, 2).await.unwrap().0, "grabbed");
+}
+
 // ─── Cancel download ────────────────────────────────────────────────
+
+/// It may be somebody else's by now: the grab ends, and the person is told
+/// that the torrent is still there.
+#[tokio::test]
+async fn cancel_leaves_a_torrent_the_client_has_elsewhere() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9052, "Lifecycle Show").await;
+    let grab = in_flight(&db, series_id, &[2], UPGRADE, HASH_B).await;
+    let client = Arc::new(Recorder {
+        elsewhere: vec![item(HASH_B, UPGRADE)],
+        ..Recorder::holding(vec![])
+    });
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    let (status, body) = cancel(&state, 9052, 2, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1);
+    let told = body["torrent_failures"][0].as_str().unwrap_or_default();
+    assert!(told.contains("left alone"), "{body}");
+    assert!(client.deleted().is_empty(), "{:?}", client.deleted());
+    assert_eq!(grab_state(&db, grab).await, "removed");
+}
 
 #[tokio::test]
 async fn cancel_leaves_the_episodes_imported_download_alone() {
@@ -740,6 +796,7 @@ async fn a_grab_imported_while_the_poll_listed_stays_imported() {
     let series_id = seed_series(&db, 9024, "Lifecycle Show").await;
     let grab = in_flight(&db, series_id, &[1], UPGRADE, HASH_B).await;
     let client = Arc::new(Recorder {
+        elsewhere: Vec::new(),
         items: vec![],
         deleted: Mutex::new(Vec::new()),
         usenet: false,
@@ -771,6 +828,7 @@ async fn the_poll_follows_a_job_that_was_retried_under_a_new_id() {
     let series_id = seed_series(&db, 9025, "Lifecycle Show").await;
     let grab = in_flight(&db, series_id, &[1], UPGRADE, "nzo-first").await;
     let client = Arc::new(Recorder {
+        elsewhere: Vec::new(),
         items: vec![item("nzo-retried", UPGRADE)],
         deleted: Mutex::new(Vec::new()),
         usenet: true,
@@ -798,6 +856,7 @@ async fn the_poll_knows_a_retried_job_by_the_name_the_client_gave_it() {
     let named = "lifecycle.show.e01.repost";
     let listing = |id: &str| {
         Arc::new(Recorder {
+            elsewhere: Vec::new(),
             items: vec![item(id, named)],
             deleted: Mutex::new(Vec::new()),
             usenet: true,
@@ -915,6 +974,7 @@ impl Library {
 
 fn usenet_client() -> Arc<Recorder> {
     Arc::new(Recorder {
+        elsewhere: Vec::new(),
         items: vec![],
         deleted: Mutex::new(Vec::new()),
         usenet: true,
@@ -1441,6 +1501,7 @@ async fn cancel_leaves_a_download_that_was_imported_since_it_looked() {
     .unwrap();
     let newer = in_flight(&db, series_id, &[12], UPGRADE, "").await;
     let client = Arc::new(Recorder {
+        elsewhere: Vec::new(),
         items: vec![item(HASH_C, UPGRADE)],
         deleted: Mutex::new(Vec::new()),
         usenet: false,

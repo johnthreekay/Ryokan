@@ -10,7 +10,7 @@ You add clients under **Settings → Download Clients → Add download client**.
 
 The URLs below use the service name from a compose file, such as `http://qbittorrent:8080`. That works when Ryokan and the client are in the same compose file. Otherwise use the address you open the client with in a browser.
 
-Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks at downloads with that category.
+Give Ryokan its own category or label, such as `ryokan-anime`. Ryokan only looks at downloads with that category, and at the ones it started itself. If you change the category while a download is running, Ryokan still imports that download. It then leaves the download in the client, since it no longer has Ryokan's category.
 
 If a torrent client already has a release under another category or label, such as Sonarr's, Ryokan leaves it alone. The grab fails with a message that names that category or label.
 
@@ -115,7 +115,7 @@ These boxes are on by default:
 
 Ryokan never removes downloads that were only partly imported, or torrents you paused yourself.
 
-To keep seeding a torrent for good, move it to another category once Ryokan has imported it. Ryokan then leaves it in the client, even when you delete the episode or a better release replaces it. In qBittorrent, a subcategory of Ryokan's category counts as another category.
+To keep seeding a torrent for good, move it to another category once Ryokan has imported it. Ryokan then leaves it in the client, even when you delete the episode or a better release replaces it. In qBittorrent, a subcategory of Ryokan's category counts as another category. A torrent you move before it has finished is still imported. Ryokan leaves its files in place then, even in Move mode, and **Cancel download** doesn't remove it from the client.
 
 !!! note "Let Ryokan do the removing"
     The client has to keep a finished download until Ryokan has imported it. Set torrent clients to pause or stop at their limit, not to delete, and set SABnzbd to keep completed jobs in its history. If the client removes a download first, Ryokan never sees it finish. For qBittorrent, **Test** warns you about this setting.

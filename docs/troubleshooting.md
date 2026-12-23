@@ -22,7 +22,7 @@ Most questions can be answered in one of three places:
 
 Open the SABnzbd client under Settings → Download Clients and click **Test**. It checks for the two usual causes:
 
-- **SABnzbd doesn't have the category Ryokan uses.** It put the download in its default category, where Ryokan doesn't look. Ryokan creates the category when you click Test, and again before a grab if you remove it in SABnzbd.
+- **SABnzbd doesn't have the category Ryokan uses.** It put the download in its default category, so the download isn't in Ryokan's queue. Ryokan still imports it, but leaves it in SABnzbd. Ryokan creates the category when you click Test, and again before a grab if you remove it in SABnzbd.
 - **SABnzbd keeps no finished downloads in its history**, so Ryokan never sees them finish. In SABnzbd, set **History Retention** under **Config → Switches** to keep all jobs.
 
 If the test reports `SAB rejected category creation: HTTP 403`, you gave Ryokan the NZB key. Use the full API key from SABnzbd's **Config → General → Security**.

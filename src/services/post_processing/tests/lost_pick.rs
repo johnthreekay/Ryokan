@@ -11,7 +11,7 @@ use super::run_once::{ImportFixture, install_pool};
 use super::seed_rules::tracker;
 use super::unlabeled::{Restarted, library, picked_grab};
 use crate::models::{episode_tags, grabbed_torrents};
-use crate::services::download_client::DownloadItemState;
+use crate::services::download_client::{DownloadItemState, Unlisted};
 use crate::services::post_processing;
 
 /// The picker's grab after the kill. `change` is what sets this case apart.
@@ -144,6 +144,31 @@ async fn files_a_person_unticked_in_the_client_are_left_so() {
         assert_eq!(grab_state(&fx, fx.grab_id).await, "pending", "{case}");
         let said = usize::from(case == "sent already");
         assert_eq!(said_lost(&fx).await.len(), said, "{case}");
+    }
+}
+
+/// Under another label it may be somebody else's by now.
+#[tokio::test]
+async fn a_torrent_filed_elsewhere_is_told_nothing() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for enabled in [1, 0] {
+        let (fx, client) = killed(&[2], |client| {
+            let item = client.item.lock().unwrap().clone();
+            client.answer = Ok(Unlisted::Elsewhere(Box::new(item)));
+            *client.labeled.lock().unwrap() = false;
+        })
+        .await;
+        sqlx::query("UPDATE config SET post_processing_enabled = ?")
+            .bind(enabled)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+
+        post_processing::run_once(&fx.state).await;
+
+        assert!(wanted(&client).is_empty(), "{enabled}");
+        assert!(!*client.labeled.lock().unwrap(), "{enabled}");
+        assert!(said_lost(&fx).await.is_empty(), "{enabled}");
     }
 }
 

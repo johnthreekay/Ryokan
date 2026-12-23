@@ -41,6 +41,8 @@ pub(super) struct ScriptedClient {
     unanswered_file_lists: Mutex<u32>,
     /// While set, the client does not answer for its downloads.
     pub(super) silent: std::sync::atomic::AtomicBool,
+    /// While set, its downloads are filed outside Ryokan's category.
+    pub(super) filed_elsewhere: std::sync::atomic::AtomicBool,
     /// When set, the first delete says it has been asked for and answers
     /// once it is let go.
     hold_first_delete: Mutex<Option<Held>>,
@@ -66,6 +68,7 @@ impl ScriptedClient {
             files_delay: Duration::ZERO,
             unanswered_file_lists: Mutex::new(0),
             silent: std::sync::atomic::AtomicBool::new(false),
+            filed_elsewhere: std::sync::atomic::AtomicBool::new(false),
             hold_first_delete: Mutex::new(None),
         }
     }
@@ -94,6 +97,10 @@ impl ScriptedClient {
             f.wanted = wanted.contains(&i);
         }
         self
+    }
+
+    pub(super) fn set_items(&self, items: Vec<DownloadItem>) {
+        *self.items.lock().unwrap() = items;
     }
 
     pub(super) fn deleted(&self) -> Vec<String> {
@@ -143,7 +150,19 @@ impl DownloadClient for ScriptedClient {
         if first {
             self.run(&self.after_first_list).await;
         }
+        if self
+            .filed_elsewhere
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(vec![]);
+        }
         Ok(items)
+    }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        if self.silent.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("request failed: error sending request".to_string());
+        }
+        Ok(self.items.lock().unwrap().clone())
     }
     async fn get_files(&self, hash: &str) -> Result<Vec<DownloadFile>, String> {
         self.run(&self.on_get_files).await;

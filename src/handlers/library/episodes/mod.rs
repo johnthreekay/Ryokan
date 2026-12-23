@@ -1150,7 +1150,7 @@ pub async fn cancel_pending_episode(
             Ok((client_id, client, hash)) => {
                 delete_with_files(&state, client_id, &client, &hash).await
             }
-            Err(why) => Err(why.to_string()),
+            Err(why) => Err(why),
         };
         match &removed {
             Ok(Some(FilesLeft::At(path))) => files_left.push(path.display().to_string()),
@@ -1211,11 +1211,14 @@ pub async fn cancel_pending_episode(
 /// The download a cancelled grab is, and the client holding it. `Err` means
 /// no client was asked, and the download, if any, is still there.
 ///
+/// * A torrent the client has filed outside Ryokan's category or label is an
+///   `Err` too: it may be somebody else's by now. A usenet job is always
+///   Ryokan's own, by its id.
 /// * The client is the one the grab was sent to. A switched-off one still
 ///   holds the download, so no other is asked in its place (the torrent
-///   default answers a delete of an unknown hash with success). Only a
-///   grab with no client, or whose client row is gone, goes through
-///   `resolve_grab_client`.
+///   default answers a delete of an unknown hash with success). For a grab
+///   with no client, or whose client row is gone, it is the one that has
+///   the download (`AppState::client_to_delete_from`).
 /// * A hashless grab is found as post-processing finds it
 ///   (`post_processing::hashless_download`): the one download of its name
 ///   that is no other grab's, or the one its magnet names. Two candidates,
@@ -1229,30 +1232,34 @@ async fn download_to_remove(
         std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
         String,
     ),
-    &'static str,
+    String,
 > {
     const NO_CLIENT: &str = "no download client is set up to ask";
+    const NO_ANSWER: &str = "its download client did not answer";
+    if !grab.hash.is_empty() {
+        use crate::services::download_client::LeftThere;
+        let (client_id, client) =
+            state
+                .client_to_delete_from(grab)
+                .await
+                .map_err(|left| match left {
+                    LeftThere::NoClient(why) => why,
+                    LeftThere::NoAnswer(_) => NO_ANSWER.to_string(),
+                    LeftThere::FiledElsewhere => format!("{left} there, so it was left alone"),
+                })?;
+        return Ok((client_id, client, grab.hash.clone()));
+    }
     let pool = state.download_clients.read().await.clone();
     let its_client = match grab.download_client_id {
         Some(id) => match pool.clients.get(&id) {
             Some(client) => Some((id, client.clone())),
             None => match crate::models::download_clients::get_by_id(&state.db, id).await {
                 Ok(None) => None,
-                _ => return Err("its download client is turned off"),
+                _ => return Err("its download client is turned off".to_string()),
             },
         },
         None => None,
     };
-    if !grab.hash.is_empty() {
-        let (client_id, client) = match its_client {
-            Some(client) => client,
-            None => state
-                .resolve_grab_client_with_id(None, &grab.hash)
-                .await
-                .ok_or(NO_CLIENT)?,
-        };
-        return Ok((client_id, client, grab.hash.clone()));
-    }
     let candidates: Vec<(
         i64,
         std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
@@ -1265,7 +1272,7 @@ async fn download_to_remove(
             .collect(),
     };
     if candidates.is_empty() {
-        return Err(NO_CLIENT);
+        return Err(NO_CLIENT.to_string());
     }
     let mut listed: Vec<(usize, crate::services::download_client::DownloadItem)> = Vec::new();
     for (at, (_, client)) in candidates.iter().enumerate() {
@@ -1274,8 +1281,8 @@ async fn download_to_remove(
             client.list_scoped(),
         )
         .await
-        .map_err(|_| "its download client did not answer")?
-        .map_err(|_| "its download client did not answer")?;
+        .map_err(|_| NO_ANSWER)?
+        .map_err(|_| NO_ANSWER)?;
         listed.extend(items.into_iter().map(|item| (at, item)));
     }
     let items: Vec<&crate::services::download_client::DownloadItem> =
@@ -1610,6 +1617,7 @@ async fn download_progress_within(
     };
     // A client that doesn't answer within `client_limit` is a failed
     // listing, so its grabs are not reconciled.
+    let listed_at = std::time::Instant::now();
     let listings =
         futures_util::future::join_all(to_list.into_iter().map(|(id, client)| async move {
             let listing = tokio::time::timeout(client_limit, client.list_scoped())
@@ -1618,7 +1626,7 @@ async fn download_progress_within(
             (id, listing)
         }))
         .await;
-    let listed_at = crate::services::datetime::now_unix();
+    let listed_at_unix = crate::services::datetime::now_unix();
     let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
     let mut failed_clients: HashSet<i64> = HashSet::new();
     for (client_id, listing) in listings {
@@ -1685,7 +1693,12 @@ async fn download_progress_within(
                 .find(|t| t.name.eq_ignore_ascii_case(&grab.torrent_name))
         };
 
-        let Some(t) = torrent else {
+        use crate::services::post_processing::unlabeled::{self, Missing};
+        let filed_elsewhere;
+        let t = if let Some(t) = torrent {
+            unlabeled::listed(&state.db, grab, listed_at).await;
+            t
+        } else {
             // Not found by name is not this poll's to judge: the client
             // names a torrent from its metadata, not the indexer's title.
             if grab.hash.is_empty() {
@@ -1721,63 +1734,26 @@ async fn download_progress_within(
             {
                 continue;
             }
-            let stale = crate::services::post_processing::grab_is_stale(&grab.grabbed_at, 30);
-            if listing_came_back
-                && stale
-                && let Some(client) = grab.download_client_id.and_then(|id| pool.clients.get(&id))
-                && crate::services::post_processing::unlabeled::take_back(
-                    &state.db, &**client, grab,
-                )
-                .await
+            if !listing_came_back
+                || !crate::services::post_processing::grab_is_stale(&grab.grabbed_at, 30)
             {
                 continue;
             }
-            // Only a still-pending grab: post-processing may have imported
-            // it since this poll read it, and `removed` over `imported`
-            // would take the episode's tags.
-            if listing_came_back
-                && stale
-                && !grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
-                && crate::models::grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
-                    .await
-                    .unwrap_or(false)
-            {
-                // Only the rows this grab wrote, for each series it feeds.
-                let _ = episode_tags::end_rows_of_grab(
-                    &state.db,
-                    grab.id,
-                    grab.series_id,
-                    &grab.torrent_name,
-                    episode_tags::GrabEnd::Removed,
-                )
-                .await;
-                // Last: the page can be left while the client answers, which
-                // ends this request where it stands.
-                let client = grab.download_client_id.and_then(|id| pool.clients.get(&id));
-                let warning = match client {
-                    Some(client) => crate::services::post_processing::why_gone(
-                        &state.db, &**client, grab.id, listed_at,
-                    )
-                    .await
-                    .unwrap_or_default(),
-                    None => String::new(),
-                };
-                logger::info(
-                    &state.db,
-                    LogCategory::DownloadClient,
-                    &format!(
-                        "Torrent removed in download client — reconciling '{}'",
-                        grab.torrent_name
-                    ),
-                    format!(
-                        "series_id={} grab_id={} hash={} {warning}",
-                        grab.series_id, grab.id, grab.hash
-                    )
-                    .trim_end(),
-                )
-                .await;
+            let holders: Vec<_> = holders
+                .into_iter()
+                .filter_map(|id| Some((id, pool.clients.get(&id)?.clone())))
+                .collect();
+            match unlabeled::ask(&state.db, &holders, grab).await {
+                Missing::Elsewhere(_, item) => {
+                    filed_elsewhere = *item;
+                    &filed_elsewhere
+                }
+                Missing::Wait => continue,
+                Missing::Gone => {
+                    end_removed_in_client(&state, &pool, grab, listed_at_unix).await;
+                    continue;
+                }
             }
-            continue;
         };
 
         // An import pass busy with a long copy may not see the job before
@@ -1799,6 +1775,58 @@ async fn download_progress_within(
     }
 
     Ok(Json(results))
+}
+
+/// End a grab whose client says it no longer has the download. Only a
+/// still-pending one: post-processing may have imported it since the poll
+/// read it, and `removed` over `imported` would take the episode's tags.
+async fn end_removed_in_client(
+    state: &AppState,
+    pool: &crate::DownloadClientPool,
+    grab: &grabbed_torrents::GrabbedTorrent,
+    listed_at: i64,
+) {
+    if grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
+        || !grabbed_torrents::end_if_gone(&state.db, grab)
+            .await
+            .unwrap_or(false)
+    {
+        return;
+    }
+    // Only the rows this grab wrote, for each series it feeds.
+    let _ = episode_tags::end_rows_of_grab(
+        &state.db,
+        grab.id,
+        grab.series_id,
+        &grab.torrent_name,
+        episode_tags::GrabEnd::Removed,
+    )
+    .await;
+    // Last: the page can be left while the client answers, which ends this
+    // request where it stands.
+    let client = grab.download_client_id.and_then(|id| pool.clients.get(&id));
+    let warning = match client {
+        Some(client) => {
+            crate::services::post_processing::why_gone(&state.db, &**client, grab.id, listed_at)
+                .await
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
+    logger::info(
+        &state.db,
+        LogCategory::DownloadClient,
+        &format!(
+            "Torrent removed in download client — reconciling '{}'",
+            grab.torrent_name
+        ),
+        format!(
+            "series_id={} grab_id={} hash={} {warning}",
+            grab.series_id, grab.id, grab.hash
+        )
+        .trim_end(),
+    )
+    .await;
 }
 
 #[derive(Serialize, utoipa::ToSchema)]

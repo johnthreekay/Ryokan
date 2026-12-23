@@ -117,22 +117,21 @@ pub async fn remove_failed_from_client(state: &AppState, grab: &GrabbedTorrent) 
         .await;
         return;
     }
-    let Some(client) = state
-        .resolve_grab_client(grab.download_client_id, &grab.hash)
-        .await
-    else {
-        logger::warn(
-            &state.db,
-            LogCategory::DownloadClient,
-            &format!(
-                "Leaving failed download '{}' where it is: {}",
-                grab.torrent_name,
-                state.why_no_grab_client(grab.download_client_id).await
-            ),
-            &grab.hash,
-        )
-        .await;
-        return;
+    let client = match state.client_to_delete_from(grab).await {
+        Ok((_, client)) => client,
+        Err(left) => {
+            logger::warn(
+                &state.db,
+                LogCategory::DownloadClient,
+                &format!(
+                    "Leaving failed download '{}' where it is: {left}",
+                    grab.torrent_name
+                ),
+                &grab.hash,
+            )
+            .await;
+            return;
+        }
     };
     if client.protocol() != "usenet"
         && grabbed_torrents::respects_seed_rules(&state.db, &grab.hash).await

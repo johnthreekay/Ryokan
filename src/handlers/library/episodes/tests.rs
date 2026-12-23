@@ -696,6 +696,11 @@ mod episodes_ci {
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
             Ok(self.0.clone())
         }
+        async fn list_all(
+            &self,
+        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
+            self.list_scoped().await
+        }
         async fn get_files(
             &self,
             _h: &str,

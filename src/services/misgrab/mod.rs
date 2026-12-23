@@ -397,11 +397,8 @@ pub async fn remove_and_blocklist(
         .await
         .map_err(|e| format!("blocklist misgrab: {e}"))?;
     let mut action = MisgrabAction::Removed;
-    match state
-        .resolve_grab_client(grab.download_client_id, &grab.hash)
-        .await
-    {
-        Some(client) if client.protocol() != "usenet" => {
+    match state.client_to_delete_from(grab).await {
+        Ok((_, client)) if client.protocol() != "usenet" => {
             if grabbed_torrents::respects_seed_rules(&state.db, &grab.hash).await {
                 logger::info(
                     &state.db,
@@ -428,15 +425,14 @@ pub async fn remove_and_blocklist(
                 action = MisgrabAction::RemovedNoDelete;
             }
         }
-        Some(_) => action = MisgrabAction::RemovedNoDelete,
-        None => {
+        Ok(_) => action = MisgrabAction::RemovedNoDelete,
+        Err(left) => {
             logger::warn(
                 &state.db,
                 LogCategory::DownloadClient,
                 &format!(
-                    "Leaving misgrab '{}' where it is: {}",
-                    grab.torrent_name,
-                    state.why_no_grab_client(grab.download_client_id).await
+                    "Leaving misgrab '{}' where it is: {left}",
+                    grab.torrent_name
                 ),
                 &grab.hash,
             )
@@ -571,7 +567,14 @@ async fn settle_held_misgrabs_that_left(state: &AppState) {
         let Some(Some(hashes)) = listed.get(&client_id) else {
             continue;
         };
-        if hashes.contains(&grab.hash.to_lowercase())
+        if hashes.contains(&grab.hash.to_lowercase()) {
+            continue;
+        }
+        // Not under Ryokan's category or label is not deleted.
+        let Some(client) = state.client_by_id(client_id).await else {
+            continue;
+        };
+        if !matches!(client.held(&grab.hash).await, Ok(None))
             || !grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "misgrab")
                 .await
                 .unwrap_or(false)
@@ -820,6 +823,8 @@ mod tests {
         protocol: &'static str,
         /// The hashes `list_scoped` answers with; `None` is an error.
         listed: Mutex<Option<Vec<String>>>,
+        /// It has them outside Ryokan's category.
+        elsewhere: std::sync::atomic::AtomicBool,
         delete_calls: Mutex<Vec<(String, bool)>>,
         /// When set, the grab's state as it stood each time the client
         /// was asked to delete.
@@ -842,6 +847,7 @@ mod tests {
                 files_error: false,
                 protocol: "torrent",
                 listed: Mutex::new(Some(Vec::new())),
+                elsewhere: std::sync::atomic::AtomicBool::new(false),
                 delete_calls: Mutex::new(Vec::new()),
                 watch: None,
                 states_at_delete: Mutex::new(Vec::new()),
@@ -869,6 +875,11 @@ mod tests {
             Ok(SelectiveOutcome::FullDownload)
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+            let all = self.list_all().await?;
+            let elsewhere = self.elsewhere.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(if elsewhere { Vec::new() } else { all })
+        }
+        async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
             let listed = self.listed.lock().unwrap().clone();
             Ok(listed
                 .ok_or("simulated list error")?
@@ -1359,6 +1370,14 @@ mod tests {
         sweep_once_with(&state, false).await.unwrap();
         assert_eq!(row().await.state, "pending");
 
+        // Under another category it is not deleted.
+        *client.listed.lock().unwrap() = Some(vec![HASH.to_uppercase()]);
+        client
+            .elsewhere
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        sweep_once_with(&state, false).await.unwrap();
+        assert_eq!(row().await.state, "pending", "still in the client");
+
         *client.listed.lock().unwrap() = Some(Vec::new());
         sweep_once_with(&state, false).await.unwrap();
         assert_eq!(row().await.state, "failed", "it is over");
@@ -1379,6 +1398,41 @@ mod tests {
             .await
             .unwrap();
         assert!(again.is_some_and(|new| new != id), "{again:?}");
+    }
+
+    /// Auto-remove takes a misgrab out of the client only while it is
+    /// Ryokan's there. The release is on the blocklist either way.
+    #[tokio::test]
+    async fn a_misgrab_the_client_has_elsewhere_is_blocklisted_and_left_there() {
+        for (listed, elsewhere, deleted) in [
+            (Some(vec![HASH.to_string()]), false, 1),
+            (Some(vec![HASH.to_string()]), true, 0),
+            (None, false, 0),
+        ] {
+            let db = pool().await;
+            let title = "Kowaremono: Risa THE ANIMATION";
+            let sid = seed(&db, 21521, title, title).await;
+            let release = "[Group] Grisaia Phantom Trigger The Animation";
+            let id = seed_grab(&db, sid, release, 300).await;
+            let client = Arc::new(FakeClient::with_files(GRISAIA_FILES));
+            *client.listed.lock().unwrap() = listed;
+            client
+                .elsewhere
+                .store(elsewhere, std::sync::atomic::Ordering::SeqCst);
+            let state = state_with(db.clone(), client.clone()).await;
+
+            sweep_once_with(&state, false).await.unwrap();
+
+            let row = grabbed_torrents::get_by_id(&db, id).await.unwrap().unwrap();
+            assert_eq!(row.state, "failed");
+            assert_eq!(client.deletes().len(), deleted, "{elsewhere}");
+            let action = if deleted == 1 {
+                "removed"
+            } else {
+                "removed_no_delete"
+            };
+            assert_eq!(row.misgrab_action.as_deref(), Some(action));
+        }
     }
 
     /// A held misgrab too young to be listed yet is not judged gone.

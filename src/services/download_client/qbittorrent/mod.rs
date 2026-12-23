@@ -553,17 +553,24 @@ impl QbitClient {
     /// The torrent as qBittorrent lists it, in any category, or `None`
     /// when it does not hold it or the lookup failed.
     async fn lookup(&self, info_hash: &str) -> Option<QbitRawTorrent> {
+        self.try_lookup(info_hash).await.ok().flatten()
+    }
+
+    /// [`lookup`](Self::lookup), with a failed one told from "not here".
+    async fn try_lookup(&self, info_hash: &str) -> Result<Option<QbitRawTorrent>, String> {
         let hash_lc = info_hash.to_ascii_lowercase();
         let lookup = format!("/api/v2/torrents/info?hashes={hash_lc}");
-        let resp = self.do_get(&lookup).await.ok()?;
+        let resp = self.do_get(&lookup).await?;
         if !resp.status().is_success() {
-            return None;
+            return Err(format!("qBittorrent returned HTTP {}", resp.status()));
         }
-        resp.json::<Vec<QbitRawTorrent>>()
+        let found: Vec<QbitRawTorrent> = resp
+            .json()
             .await
-            .ok()?
+            .map_err(|e| format!("failed to parse torrents: {e}"))?;
+        Ok(found
             .into_iter()
-            .find(|t| t.hash.eq_ignore_ascii_case(&hash_lc))
+            .find(|t| t.hash.eq_ignore_ascii_case(&hash_lc)))
     }
 
     /// Whether an add of `info_hash` would find it already there:
@@ -1158,6 +1165,15 @@ impl DownloadClient for QbitClient {
             .await
             .map_err(|e| format!("failed to parse torrents: {e}"))?;
         Ok(raw.into_iter().map(to_download_item).collect())
+    }
+
+    async fn held(&self, info_hash: &str) -> Result<Option<DownloadItem>, String> {
+        super::check_info_hash(info_hash)?;
+        Ok(self.try_lookup(info_hash).await?.map(to_download_item))
+    }
+
+    async fn is_listed(&self, item: &DownloadItem) -> Result<bool, String> {
+        Ok(self.category.is_empty() || item.category == self.category)
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {

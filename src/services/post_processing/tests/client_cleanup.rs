@@ -81,6 +81,9 @@ impl DownloadClient for CleanupClient {
             Ok(self.items.clone())
         }
     }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        self.list_scoped().await
+    }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(self.files.clone())
     }

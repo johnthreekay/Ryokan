@@ -116,6 +116,7 @@ pub async fn record_grab(
              picked_files = NULL,
              picked_sent_at = NULL,
              own_files = NULL,
+             label_seen_at = NULL,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
                                 THEN verified_at END,
@@ -436,6 +437,13 @@ pub struct AheadGrab {
 /// so that none is left when the process dies while a client is asked.
 static BEING_SENT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(usize, i64)>>> =
     std::sync::LazyLock::new(Default::default);
+
+/// Whether the grab's client is still being asked for the release. What it
+/// holds under that hash by now can be another app's, and the add about to
+/// be refused.
+pub(crate) fn is_being_sent(db: &SqlitePool, grab_id: i64) -> bool {
+    BEING_SENT.lock().unwrap().contains(&gate_key(db, grab_id))
+}
 
 /// A row's place in [`BEING_SENT`].
 struct BeingSent((usize, i64));
@@ -1766,6 +1774,61 @@ pub async fn may_get_its_client_back(db: &SqlitePool, grab_id: i64) -> bool {
     .map_or(true, |row| row.is_some())
 }
 
+/// The client listed the grab's download under Ryokan's category or label
+/// `secs_ago`. Kept to within [`LABEL_SEEN_EVERY_SECS`], so that the passes
+/// and the open series page don't write each time.
+pub async fn label_seen(db: &SqlitePool, grab_id: i64, secs_ago: i64) -> Result<(), sqlx::Error> {
+    if label_seen_at(db, grab_id)
+        .await?
+        .and_then(|at| crate::services::datetime::sqlite_age_secs(&at))
+        .is_some_and(|age| age < LABEL_SEEN_EVERY_SECS)
+    {
+        return Ok(());
+    }
+    sqlx::query("UPDATE grabbed_torrents SET label_seen_at = datetime('now', ?) WHERE id = ?")
+        .bind(format!("-{secs_ago} seconds"))
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+const LABEL_SEEN_EVERY_SECS: i64 = 300;
+
+/// The download is without Ryokan's label though its client lost none:
+/// somebody took it off or gave it another.
+pub async fn label_taken_off(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    if label_seen_at(db, grab_id).await?.as_deref() == Some("") {
+        return Ok(());
+    }
+    sqlx::query("UPDATE grabbed_torrents SET label_seen_at = '' WHERE id = ?")
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// How long ago the grab's download was last known to have Ryokan's label. A
+/// client that started since can have lost it. 0 for one it was
+/// [taken off](label_taken_off), also when that can't be read.
+pub async fn label_age_secs(db: &SqlitePool, grab: &GrabbedTorrent) -> i64 {
+    match label_seen_at(db, grab.id).await {
+        Ok(Some(at)) => crate::services::datetime::sqlite_age_secs(&at),
+        Ok(None) => crate::services::datetime::sqlite_age_secs(&grab.grabbed_at),
+        Err(_) => None,
+    }
+    .unwrap_or(0)
+}
+
+async fn label_seen_at(db: &SqlitePool, grab_id: i64) -> Result<Option<String>, sqlx::Error> {
+    let at: Option<Option<String>> =
+        sqlx::query_scalar("SELECT label_seen_at FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(at.flatten())
+}
+
 /// Whether a `pending` or `imported` grab has `info_hash`.
 pub async fn is_known_hash(db: &SqlitePool, info_hash: &str) -> bool {
     if info_hash.is_empty() {
@@ -2057,7 +2120,7 @@ pub async fn mark_removed_if_pending(db: &SqlitePool, id: i64) -> Result<bool, s
 /// it since: the list is older than the download, and nobody would record
 /// it again.
 pub async fn end_if_gone(db: &SqlitePool, grab: &GrabbedTorrent) -> Result<bool, sqlx::Error> {
-    if BEING_SENT.lock().unwrap().contains(&gate_key(db, grab.id)) {
+    if is_being_sent(db, grab.id) {
         return Ok(false);
     }
     let result = sqlx::query(

@@ -11,6 +11,7 @@ mod client_cleanup;
 mod cut_short;
 mod ended_grab_rows;
 mod file_ops;
+mod filed_elsewhere;
 mod filenames;
 mod film_extras;
 mod film_in_a_pack;
@@ -18,6 +19,7 @@ mod grab_claims_episode;
 mod hashless;
 mod import_guards;
 mod import_places;
+mod label_by_hand;
 mod library_import_at_once;
 mod library_names;
 #[cfg(unix)]

@@ -1129,6 +1129,31 @@ async fn completed_seen_stamp_is_first_writer_wins_and_reactivation_clears_it() 
     );
 }
 
+/// The new download starts with its label, whatever became of the old one's.
+#[tokio::test]
+async fn a_grab_again_forgets_that_the_label_was_taken_off() {
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Show").await;
+    let grab = || record_grab(&db, "label", "[G] Show - 01", sid, &[1], false);
+    let id = grab().await.unwrap().unwrap();
+    label_taken_off(&db, id).await.unwrap();
+    mark_imported(&db, id).await.unwrap();
+    assert_eq!(grab().await.unwrap(), Some(id));
+
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-1 hour')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let row = get_by_id(&db, id).await.unwrap().unwrap();
+    assert!(label_age_secs(&db, &row).await >= 3600);
+
+    // The first sighting in five minutes is the one that is kept.
+    label_seen(&db, id, 100).await.unwrap();
+    label_seen(&db, id, 0).await.unwrap();
+    let age = label_age_secs(&db, &row).await;
+    assert!((100..300).contains(&age), "{age}");
+}
+
 #[tokio::test]
 async fn mark_failed_with_reason_sets_state_and_reason() {
     let db = misgrab_pool().await;

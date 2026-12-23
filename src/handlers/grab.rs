@@ -1380,12 +1380,9 @@ const GRAB_ARRIVAL_SECS: i64 = 5;
 /// has ended the row yet. Asked before the release is added again, which
 /// puts the hash back and hides the loss from every reconcile.
 ///
-/// `None` when in doubt: a list that failed (a client restarting), or a
+/// `None` when in doubt: a client that can't say (it is restarting), or a
 /// grab that went to another client. A held misgrab is the misgrab
 /// sweep's to end.
-///
-/// The client's whole list is read, not Ryokan's part of it: a torrent
-/// that has lost its label is still there.
 async fn grab_without_download(
     db: &sqlx::SqlitePool,
     client: &dyn crate::services::download_client::DownloadClient,
@@ -1406,13 +1403,7 @@ async fn grab_without_download(
     {
         return None;
     }
-    let gone = || async {
-        client.list_all().await.is_ok_and(|items| {
-            !items
-                .iter()
-                .any(|item| item.hash.eq_ignore_ascii_case(info_hash))
-        })
-    };
+    let gone = || async { matches!(client.held(info_hash).await, Ok(None)) };
     if !gone().await {
         return None;
     }
@@ -1433,7 +1424,7 @@ async fn grab_without_download(
 /// plainly and all of a pack would download.
 ///
 /// The picker also waits for its add to call the release new. An add that
-/// narrows does not say, so this goes by the client's list alone.
+/// narrows does not say, so this goes by the client's word alone.
 pub(crate) async fn end_own_grab_if_lost(
     db: &sqlx::SqlitePool,
     client: &dyn crate::services::download_client::DownloadClient,

@@ -1440,6 +1440,9 @@ impl DownloadClient for AutoSearchRecordingClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(self.listed.lock().unwrap().clone())
     }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        self.list_scoped().await
+    }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(vec![])
     }
@@ -8106,6 +8109,9 @@ impl DownloadClient for RoutedClient {
     }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(self.listed.lock().unwrap().clone())
+    }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        self.list_scoped().await
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(vec![])

@@ -110,6 +110,10 @@ async fn list_scoped_merges_queue_and_history_filtered_by_category() {
         ids,
         ["SABnzbd_nzo_q1", "SABnzbd_nzo_other", "SABnzbd_nzo_h1"]
     );
+    let other = client.held("SABnzbd_nzo_other").await.expect("answers");
+    assert!(other.is_some(), "in another category it is still there");
+    let gone = client.held("SABnzbd_nzo_gone").await.expect("answers");
+    assert!(gone.is_none());
 }
 
 #[tokio::test]

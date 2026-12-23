@@ -289,8 +289,13 @@ impl TransmissionClient {
         }
     }
 
-    /// The torrents that carry `label`, or every torrent for `None`.
-    async fn fetch_torrents(&self, label: Option<&str>) -> Result<Vec<DownloadItem>, String> {
+    /// The torrents that carry `label`, or every torrent for `None`. With
+    /// `hash`, only that one is asked for.
+    async fn fetch_torrents(
+        &self,
+        label: Option<&str>,
+        hash: Option<&str>,
+    ) -> Result<Vec<DownloadItem>, String> {
         // No server-side label filter: fetch all, filter here.
         let fields = [
             "id",
@@ -313,7 +318,11 @@ impl TransmissionClient {
             "files",
             "fileStats",
         ];
-        let args = self.send("torrent-get", json!({"fields": fields})).await?;
+        let mut query = json!({"fields": fields});
+        if let Some(hash) = hash {
+            query["ids"] = json!([hash.to_ascii_lowercase()]);
+        }
+        let args = self.send("torrent-get", query).await?;
         // The daemon's ratio limit, for torrents in mode 0. Best effort:
         // without it a 3.x global ratio stop reads as still seeding, the
         // safe direction.
@@ -699,18 +708,26 @@ impl DownloadClient for TransmissionClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        self.fetch_torrents(Some(&self.label)).await
+        self.fetch_torrents(Some(&self.label), None).await
     }
 
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
-        self.fetch_torrents(None).await
+        self.fetch_torrents(None, None).await
+    }
+
+    async fn held(&self, info_hash: &str) -> Result<Option<DownloadItem>, String> {
+        super::check_info_hash(info_hash)?;
+        let found = self.fetch_torrents(None, Some(info_hash)).await?;
+        Ok(found
+            .into_iter()
+            .find(|item| item.hash.eq_ignore_ascii_case(info_hash)))
     }
 
     /// A label counts as lost only on a torrent with none at all, in a
-    /// daemon that started after the grab. A label set by another app or
-    /// by hand stands, and so does one cleared by hand on a daemon that
-    /// has been up since.
-    async fn why_unlisted(&self, info_hash: &str, grab_age_secs: i64) -> Result<Unlisted, String> {
+    /// daemon that started after the label was last seen. A label set by
+    /// another app or by hand stands, and so does one cleared by hand on a
+    /// daemon that has been up since: that torrent is elsewhere.
+    async fn why_unlisted(&self, info_hash: &str, label_age_secs: i64) -> Result<Unlisted, String> {
         super::check_info_hash(info_hash)?;
         let hash_lc = info_hash.to_ascii_lowercase();
         let args = self
@@ -726,19 +743,16 @@ impl DownloadClient for TransmissionClient {
             .iter()
             .find(|t| t.hash_string.eq_ignore_ascii_case(&hash_lc))
         else {
-            return Ok(Unlisted::NotOurs);
+            return Ok(Unlisted::Gone);
         };
         if torrent.labels.contains(&self.label) {
             return Ok(Unlisted::Listed);
         }
-        if !torrent.labels.is_empty() {
-            return Ok(Unlisted::NotOurs);
+        if torrent.labels.is_empty() && self.started_within(label_age_secs).await? {
+            return Ok(Unlisted::LostLabel);
         }
-        Ok(if self.started_within(grab_age_secs).await? {
-            Unlisted::LostLabel
-        } else {
-            Unlisted::NotOurs
-        })
+        let item = self.held(info_hash).await?;
+        Ok(item.map_or(Unlisted::Gone, |item| Unlisted::Elsewhere(Box::new(item))))
     }
 
     async fn started_within(&self, secs: i64) -> Result<bool, String> {

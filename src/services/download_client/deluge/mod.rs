@@ -87,6 +87,10 @@ const METHODS_WAIT: Duration = Duration::from_secs(2);
 /// [`REQUEST_TIMEOUT`].
 const WEB_CONNECTED_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often a list asks which daemon it came from. One that can't be
+/// reached would slow every list down.
+const DAEMON_NOTED_EVERY: Duration = Duration::from_secs(60);
+
 /// How long one answer vouches for the daemon connection. Past it, the
 /// next call asks `web.connected` first.
 const CONNECTION_FRESH_FOR: Duration = Duration::from_secs(5);
@@ -122,6 +126,11 @@ pub struct DelugeClient {
     /// The daemon last used, for a web UI that lists several and has lost
     /// its connection. `None` when it isn't known.
     last_daemon: std::sync::Mutex<Option<LastDaemon>>,
+    /// The daemon each of Ryokan's torrents was last seen on, by its id.
+    /// Not in it: that can't be told, or not since the start.
+    daemon_of: std::sync::Mutex<HashMap<String, String>>,
+    /// When a list last asked which daemon it came from.
+    daemon_asked: std::sync::Mutex<Option<Instant>>,
     /// The client's row, which keeps the daemon across a restart. `None`
     /// for a client that isn't saved, such as the Test button's.
     row: Option<(SqlitePool, i64)>,
@@ -195,6 +204,26 @@ struct DelugeRawTorrent {
     file_progress: Vec<f64>,
 }
 
+/// [`DelugeRawTorrent`]'s fields by Deluge's names.
+const STATUS_KEYS: [&str; 16] = [
+    "hash",
+    "name",
+    "state",
+    "save_path",
+    "progress",
+    "download_payload_rate",
+    "eta",
+    "total_size",
+    "is_finished",
+    "stop_at_ratio",
+    "stop_ratio",
+    "ratio",
+    "label",
+    "files",
+    "file_priorities",
+    "file_progress",
+];
+
 #[derive(Debug, Deserialize, Default)]
 struct DelugeRawFile {
     #[serde(default)]
@@ -227,6 +256,8 @@ impl DelugeClient {
             connected: Arc::new(AtomicBool::new(false)),
             last_answer: std::sync::Mutex::new(None),
             last_daemon: std::sync::Mutex::new(None),
+            daemon_of: std::sync::Mutex::new(HashMap::new()),
+            daemon_asked: std::sync::Mutex::new(None),
             row: None,
             labeled: std::sync::Mutex::new(HashSet::new()),
             label_owed: AtomicBool::new(false),
@@ -402,12 +433,15 @@ impl DelugeClient {
     /// Looks which daemon a download has just gone to. The web UI can have
     /// been switched in the browser since the login, and giving it the
     /// earlier one back would read as that download removed.
-    async fn note_daemon_of_add(&self) {
+    async fn note_daemon_of_add(&self, hash: &str) {
         let last = self.last_daemon.lock().unwrap().clone();
         let mut switched = false;
         if let Some(last) = last.filter(|d| d.named) {
             match self.host_status(&last.id).await.as_deref() {
-                Some("Connected") => return,
+                Some("Connected") => {
+                    self.seen_on(std::iter::once(hash), Some(&last.id));
+                    return;
+                }
                 Some(_) => switched = true,
                 // Off or only slow. Another that is named now settles it.
                 None => {}
@@ -415,9 +449,57 @@ impl DelugeClient {
         }
         // One the web UI never named can still be it when none is named now.
         let now = self.current_daemon().await;
+        self.seen_on(std::iter::once(hash), now.as_ref().map(|d| d.id.as_str()));
         if switched || now.is_some() {
             self.remember_daemon(now).await;
         }
+    }
+
+    /// Notes which daemon a list came from, once a minute. The web UI can
+    /// be moved to another one in the browser, with no word to Ryokan.
+    async fn note_daemon_of_list(&self, listed: &HashSet<String>) {
+        {
+            let mut asked = self.daemon_asked.lock().unwrap();
+            if listed.is_empty() || asked.is_some_and(|at| at.elapsed() < DAEMON_NOTED_EVERY) {
+                return;
+            }
+            *asked = Some(Instant::now());
+        }
+        let daemon = self.current_daemon().await.map(|d| d.id);
+        self.seen_on(listed.iter().map(String::as_str), daemon.as_deref());
+    }
+
+    fn seen_on<'a>(&self, hashes: impl Iterator<Item = &'a str>, daemon: Option<&str>) {
+        let mut daemon_of = self.daemon_of.lock().unwrap();
+        for hash in hashes {
+            match daemon {
+                Some(id) => daemon_of.insert(hash.to_ascii_lowercase(), id.to_string()),
+                None => daemon_of.remove(&hash.to_ascii_lowercase()),
+            };
+        }
+    }
+
+    /// An error unless the web UI is on the daemon this torrent was last
+    /// seen on. Another one has none of Ryokan's earlier downloads and says
+    /// so of each, also when newer ones have gone to it since.
+    async fn check_same_daemon(&self, info_hash: &str) -> Result<(), String> {
+        if self.hosts().await?.len() == 1 {
+            return Ok(());
+        }
+        let hash = info_hash.to_ascii_lowercase();
+        let seen_on = self.daemon_of.lock().unwrap().get(&hash).cloned();
+        if let Some(seen_on) = seen_on
+            && let Some(now) = self.current_daemon().await
+            && now.id == seen_on
+        {
+            return Ok(());
+        }
+        Err(
+            "Deluge's web UI lists more than one daemon, and Ryokan can't tell that it is on the \
+             one with this download. Connect the web UI to that one, and remove those that \
+             aren't used"
+                .into(),
+        )
     }
 
     /// The daemon the web UI is set to start with.
@@ -1005,7 +1087,7 @@ impl DelugeClient {
         add_paused: bool,
     ) -> Result<(AddOutcome, String), String> {
         let added = self.add_labeled(url, info_hash, add_paused).await?;
-        self.note_daemon_of_add().await;
+        self.note_daemon_of_add(&added.1).await;
         Ok(added)
     }
 
@@ -1328,7 +1410,9 @@ impl DownloadClient for DelugeClient {
             Some(map) => map,
             None => self.list_after_repair().await?,
         };
-        *self.labeled.lock().unwrap() = map.keys().map(|h| h.to_ascii_lowercase()).collect();
+        let listed: HashSet<String> = map.keys().map(|h| h.to_ascii_lowercase()).collect();
+        self.note_daemon_of_list(&listed).await;
+        *self.labeled.lock().unwrap() = listed;
 
         // The dict is keyed by infohash. Fill `hash` from the key when the
         // status omits it, or post-processing can't match any grab.
@@ -1359,6 +1443,25 @@ impl DownloadClient for DelugeClient {
                 ..to_download_item(raw)
             })
             .collect())
+    }
+
+    async fn held(&self, info_hash: &str) -> Result<Option<DownloadItem>, String> {
+        self.check_settled().await?;
+        // An unknown hash is an empty answer. As in `list_scoped`, not
+        // `connected_rpc`.
+        let raw = self
+            .rpc(
+                "core.get_torrent_status",
+                json!([info_hash.to_ascii_lowercase(), STATUS_KEYS]),
+            )
+            .await?;
+        if raw.get("hash").is_none() {
+            self.check_same_daemon(info_hash).await?;
+            return Ok(None);
+        }
+        let raw: DelugeRawTorrent = serde_json::from_value(raw)
+            .map_err(|e| format!("Deluge torrent status parse failed: {e}"))?;
+        Ok(Some(to_download_item(raw)))
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {

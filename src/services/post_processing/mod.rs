@@ -5961,9 +5961,10 @@ async fn import_pending(
             let _ = grabbed_torrents::set_download_client(&state.db, grab.id, Some(*id)).await;
             grab.download_client_id = Some(*id);
         }
-        let grab = &grab;
-
-        let Some((grab_client_id, client, torrent)) = hit else {
+        // In the client but not among Ryokan's (`unlabeled`): imported, and
+        // left alone otherwise.
+        let elsewhere = hit.is_none();
+        if elsewhere {
             if !all_listed {
                 continue;
             }
@@ -5972,7 +5973,7 @@ async fn import_pending(
                 .iter()
                 .filter_map(|cid| by_hash_per_client.get(cid))
                 .flat_map(|items| items.values());
-            if retried::follow(&state.db, grab, listed).await {
+            if retried::follow(&state.db, &grab, listed).await {
                 continue;
             }
             let listed_at = candidate_ids
@@ -5980,7 +5981,26 @@ async fn import_pending(
                 .filter_map(|cid| listed_at.get(cid))
                 .min()
                 .copied();
-            end_if_gone_from_client(state, grab, listed_at).await;
+            let could_have_it = candidate_ids
+                .iter()
+                .filter_map(|cid| Some((*cid, clients.get(cid)?.clone())))
+                .collect::<Vec<_>>();
+            let Some((id, item)) =
+                find_or_end_missing(state, &grab, &could_have_it, listed_at).await
+            else {
+                continue;
+            };
+            // In this copy only. The row is not stamped for a client that
+            // has the download as somebody else's.
+            grab.download_client_id = Some(id);
+            hit = clients.get(&id).map(|client| (id, client.clone(), item));
+        } else if let Some((id, _, _)) = &hit
+            && let Some(taken_at) = listed_at.get(id)
+        {
+            unlabeled::listed(&state.db, &grab, *taken_at).await;
+        }
+        let grab = &grab;
+        let Some((grab_client_id, client, torrent)) = hit else {
             continue;
         };
 
@@ -5999,7 +6019,7 @@ async fn import_pending(
             continue;
         }
 
-        if lost_pick::send_again(&state.db, &*client, grab, torrent).await {
+        if !elsewhere && lost_pick::send_again(&state.db, &*client, grab, torrent).await {
             continue;
         }
 
@@ -6037,6 +6057,18 @@ async fn import_pending(
         let Some(_filing) = files_into(grab.series_id) else {
             continue;
         };
+        // A move would take the files out from under a torrent that is not
+        // Ryokan's to stop.
+        let not_moved;
+        let import_cfg = if elsewhere && cfg.post_processing_mode == "move" {
+            not_moved = config::Config {
+                post_processing_mode: "hardlink".to_string(),
+                ..cfg.clone()
+            };
+            &not_moved
+        } else {
+            &cfg
+        };
         // Held from when the import begins placing files until the outcome
         // is on the row, so a cancel cannot fall between
         // (`grabbed_torrents::begin_filing`).
@@ -6055,7 +6087,7 @@ async fn import_pending(
         } else {
             let outcome = import_torrent(
                 state,
-                &cfg,
+                import_cfg,
                 grab,
                 &torrent.hash,
                 &local_save_path,
@@ -6082,7 +6114,7 @@ async fn import_pending(
                 any_imported = true;
                 // State and mode in one write; nothing follows unless it
                 // landed.
-                if !record_import(state, grab, &cfg.post_processing_mode).await {
+                if !record_import(state, grab, &import_cfg.post_processing_mode).await {
                     continue;
                 }
                 // The outcome is on the row; what follows asks the
@@ -6100,8 +6132,10 @@ async fn import_pending(
                     ),
                 )
                 .await;
-                client_cleanup::remove_after_import(state, &cfg, grab, grab_client_id, &client)
-                    .await;
+                if !elsewhere {
+                    client_cleanup::remove_after_import(state, &cfg, grab, grab_client_id, &client)
+                        .await;
+                }
                 // Tags completed in `import_torrent`, per routed series;
                 // what the grab claimed and no file holds fails here.
                 fail_grab_tags_not_on_disk(state, &cfg, grab).await;
@@ -6778,18 +6812,6 @@ async fn give_up_if_never_told_apart(
     .await;
 }
 
-/// Whether the grab's own client still has its download and only stopped
-/// listing it as Ryokan's ([`unlabeled::take_back`]).
-async fn lost_its_label(state: &AppState, grab: &grabbed_torrents::GrabbedTorrent) -> bool {
-    let Some(id) = grab.download_client_id else {
-        return false;
-    };
-    match state.client_by_id(id).await {
-        Some(client) => unlabeled::take_back(&state.db, &*client, grab).await,
-        None => false,
-    }
-}
-
 /// The client's own setting that may have taken a grab's download, gone
 /// from the list the client gave at `listed_at` (unix seconds). A seeding
 /// limit takes only a finished torrent, so it is not named for one last
@@ -6810,7 +6832,9 @@ pub(crate) async fn why_gone(
     client.settings_warning().await
 }
 
-/// End a grab that is not in its client's list: one over a minute old was
+/// A grab that no list has: found under another category or label in one
+/// of `clients`, all it could be in, which is the answer with that client's
+/// id, or ended. One over a minute old that they say they don't have was
 /// removed there, or never arrived. Not one whose client's entry was just
 /// deleted (`may_get_its_client_back`).
 ///
@@ -6819,23 +6843,30 @@ pub(crate) async fn why_gone(
 /// downloaded (its row is written before the client is asked). A grab whose
 /// client has yet to answer is left alone (`grabbed_torrents::end_if_gone`).
 /// Tags are cleared only when the write landed.
-async fn end_if_gone_from_client(
+async fn find_or_end_missing(
     state: &AppState,
     grab: &grabbed_torrents::GrabbedTorrent,
+    clients: &[(i64, std::sync::Arc<dyn DownloadClient>)],
     listed_at: Option<std::time::Instant>,
-) {
+) -> Option<(i64, crate::services::download_client::DownloadItem)> {
     let listing_age_secs = listed_at.map_or(0, |taken| taken.elapsed().as_secs() as i64);
     let listed_at_unix = crate::services::datetime::now_unix() - listing_age_secs;
     let stale_when_listed =
         state::sqlite_age_secs(&grab.grabbed_at).is_some_and(|age| age - listing_age_secs > 60);
-    if !stale_when_listed
-        || grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
-        || lost_its_label(state, grab).await
+    if !stale_when_listed {
+        return None;
+    }
+    match unlabeled::ask(&state.db, clients, grab).await {
+        unlabeled::Missing::Elsewhere(id, item) => return Some((id, *item)),
+        unlabeled::Missing::Wait => return None,
+        unlabeled::Missing::Gone => {}
+    }
+    if grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
         || !grabbed_torrents::end_if_gone(&state.db, grab)
             .await
             .unwrap_or(false)
     {
-        return;
+        return None;
     }
     // Only this grab's rows, never by episode number.
     let _ = episode_tags::end_rows_of_grab(
@@ -6861,6 +6892,7 @@ async fn end_if_gone_from_client(
         &detail,
     )
     .await;
+    None
 }
 
 /// Whether the client reports the download as failed, or as never got from
@@ -7009,6 +7041,7 @@ async fn advance_state_without_import(
         std::collections::BTreeMap::new();
 
     for grab in &pending {
+        let mut grab = grab.clone();
         // A grab whose client's row is gone can be in any client of its
         // kind, as one that never had a client can (`could_hold`). A client
         // that is only switched off keeps its grabs.
@@ -7028,16 +7061,19 @@ async fn advance_state_without_import(
         // when one of them did not come, which sorts first, or no client
         // could hold it: then a download that is not listed may still be
         // there.
-        let its_lists = match its_client {
-            Some(id) => listed_at.get(&id).copied().flatten(),
-            None => pool
-                .could_hold(&grab.hash)
-                .iter()
-                .map(|id| listed_at.get(id).copied().flatten())
-                .min()
-                .flatten(),
-        };
-        let hash = if grab.hash.is_empty() {
+        let could_have_it: Vec<(i64, std::sync::Arc<dyn DownloadClient>)> = match its_client {
+            Some(id) => vec![id],
+            None => pool.could_hold(&grab.hash),
+        }
+        .into_iter()
+        .filter_map(|id| Some((id, pool.clients.get(&id)?.clone())))
+        .collect();
+        let its_lists = could_have_it
+            .iter()
+            .map(|(id, _)| listed_at.get(id).copied().flatten())
+            .min()
+            .flatten();
+        if grab.hash.is_empty() {
             // As in the import pass (`hashless`).
             let in_its_client =
                 |listed: &&Listed| its_client.is_none_or(|id| id == listed.client_id);
@@ -7050,39 +7086,66 @@ async fn advance_state_without_import(
                 .iter()
                 .filter(in_its_client)
                 .all(|listed| !listed.from_usenet);
-            match hashless::look_for(state, grab, &listed, from_torrent_client).await {
-                hashless::Hashless::Is(hash) => hash,
+            match hashless::look_for(state, &grab, &listed, from_torrent_client).await {
+                hashless::Hashless::Is(hash) => grab.hash = hash,
                 hashless::Hashless::NotThere => {
                     if its_lists.is_some() {
-                        end_if_gone_from_client(state, grab, its_lists).await;
+                        find_or_end_missing(state, &grab, &could_have_it, its_lists).await;
                     }
                     continue;
                 }
                 hashless::Hashless::MayBeThere => {
                     if its_lists.is_some() {
-                        give_up_if_never_told_apart(state, cfg, grab).await;
+                        give_up_if_never_told_apart(state, cfg, &grab).await;
                     }
                     continue;
                 }
             }
-        } else {
-            grab.hash.to_lowercase()
-        };
-        let Some(listed) = by_hash.get(&hash).copied() else {
-            if its_lists.is_some()
-                && !retried::follow(&state.db, grab, all_torrents.iter().map(|l| &l.item)).await
-            {
-                end_if_gone_from_client(state, grab, its_lists).await;
+        }
+        let filed_elsewhere;
+        let listed_as_ours = by_hash.get(&grab.hash.to_lowercase()).copied();
+        let elsewhere = listed_as_ours.is_none();
+        let listed = match listed_as_ours {
+            Some(listed) => {
+                if let Some(taken_at) = listed_at.get(&listed.client_id).copied().flatten() {
+                    unlabeled::listed(&state.db, &grab, taken_at).await;
+                }
+                listed
             }
-            continue;
+            None => {
+                if its_lists.is_none()
+                    || retried::follow(&state.db, &grab, all_torrents.iter().map(|l| &l.item)).await
+                {
+                    continue;
+                }
+                let Some((client_id, item)) =
+                    find_or_end_missing(state, &grab, &could_have_it, its_lists).await
+                else {
+                    continue;
+                };
+                let row = crate::models::download_clients::get_by_id(&state.db, client_id).await;
+                filed_elsewhere = Listed {
+                    client_id,
+                    item,
+                    from_usenet: pool
+                        .clients
+                        .get(&client_id)
+                        .is_some_and(|client| client.protocol() == "usenet"),
+                    download_path: row
+                        .ok()
+                        .flatten()
+                        .map(|r| r.download_path)
+                        .unwrap_or_default(),
+                };
+                &filed_elsewhere
+            }
         };
         let torrent = &listed.item;
-        retried::remember(&state.db, grab, torrent).await;
+        retried::remember(&state.db, &grab, torrent).await;
         let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, torrent.secs_left()).await;
 
         if reports_failure(torrent) && its_client.is_none_or(|id| id == listed.client_id) {
-            let mut grab = grab.clone();
-            // The client's own spelling, not the lookup key: SABnzbd takes
+            // The client's own spelling, not the row's: SABnzbd takes
             // an id only as it wrote it, and says yes to one it doesn't know.
             grab.hash = torrent.hash.clone();
             grab.download_client_id = Some(listed.client_id);
@@ -7092,9 +7155,10 @@ async fn advance_state_without_import(
             continue;
         }
 
-        if its_client.is_none_or(|id| id == listed.client_id)
+        if !elsewhere
+            && its_client.is_none_or(|id| id == listed.client_id)
             && let Some(client) = pool.clients.get(&listed.client_id)
-            && lost_pick::send_again(&state.db, &**client, grab, torrent).await
+            && lost_pick::send_again(&state.db, &**client, &grab, torrent).await
         {
             continue;
         }

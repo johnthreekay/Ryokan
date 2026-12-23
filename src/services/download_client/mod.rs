@@ -141,14 +141,39 @@ pub(crate) fn check_release_url(url: &str) -> Result<(), String> {
     }
 }
 
-/// Why a grab's torrent is not among the ones its client lists as
+/// Why a grab's download is not deleted from its client
+/// ([`crate::AppState::client_to_delete_from`]), to follow its name.
+#[derive(Debug)]
+pub(crate) enum LeftThere {
+    /// There is no client to ask, and why.
+    NoClient(String),
+    /// It is under another category or label by now.
+    FiledElsewhere,
+    /// The client's error.
+    NoAnswer(String),
+}
+
+impl std::fmt::Display for LeftThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoClient(why) => f.write_str(why),
+            Self::FiledElsewhere => f.write_str("it is no longer under Ryokan's category or label"),
+            Self::NoAnswer(e) => write!(f, "its download client did not answer: {e}"),
+        }
+    }
+}
+
+/// Why a grab's download is not among the ones its client lists as
 /// Ryokan's ([`DownloadClient::why_unlisted`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Unlisted {
-    /// The client does not have it, or another app or the person has
-    /// claimed it since.
-    NotOurs,
-    /// It is listed now: labeled again since the list was taken.
+    /// The client says it does not have it.
+    Gone,
+    /// The client has it, filed under something other than Ryokan's
+    /// category or label: the setting was changed since the grab, or the
+    /// label was, by a person or another app.
+    Elsewhere(Box<DownloadItem>),
+    /// It is Ryokan's: labeled again, or added, since the list was taken.
     Listed,
     /// The client stopped uncleanly and came back with the bare torrent.
     /// Whatever else Ryokan had asked for is lost with the label: the
@@ -246,11 +271,12 @@ pub trait DownloadClient: Send + Sync {
 
     /// Everything the client holds, in any category or label: other apps'
     /// downloads and the user's own. Only for showing that something is not
-    /// there: another app's claim on files before Ryokan deletes them, or the
-    /// download of a grab picked again. What Ryokan follows, shows or removes
-    /// is [`list_scoped`](Self::list_scoped).
+    /// there: another app's claim on files before Ryokan deletes them, or a
+    /// grab's download ([`held`](Self::held)). What is Ryokan's to remove is
+    /// [`list_scoped`](Self::list_scoped).
     ///
-    /// The default is an error, so that a client without it keeps the files.
+    /// The default is an error, so that a client without it keeps the files
+    /// and the grab.
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
         Err("this client lists only Ryokan's downloads".to_string())
     }
@@ -263,14 +289,33 @@ pub trait DownloadClient: Send + Sync {
         Ok(None)
     }
 
-    /// Why [`list_scoped`](Self::list_scoped) missed a torrent grabbed
-    /// `grab_age_secs` ago. The default is a client that loses nothing.
-    async fn why_unlisted(
-        &self,
-        _info_hash: &str,
-        _grab_age_secs: i64,
-    ) -> Result<Unlisted, String> {
-        Ok(Unlisted::NotOurs)
+    /// One download by its id, whatever its category or label. `Ok(None)`
+    /// is the client saying that it does not have it, which is what ends a
+    /// grab, so anything less certain is an `Err`.
+    async fn held(&self, id: &str) -> Result<Option<DownloadItem>, String> {
+        let all = self.list_all().await?;
+        Ok(all.into_iter().find(|i| i.hash.eq_ignore_ascii_case(id)))
+    }
+
+    /// Whether `item`, just answered by [`held`](Self::held), is one
+    /// [`list_scoped`](Self::list_scoped) lists. The default takes the list
+    /// again, which is no good for a client that answers it from a cache.
+    async fn is_listed(&self, item: &DownloadItem) -> Result<bool, String> {
+        let ours = self.list_scoped().await?;
+        Ok(ours.iter().any(|i| i.hash.eq_ignore_ascii_case(&item.hash)))
+    }
+
+    /// Why [`list_scoped`](Self::list_scoped) missed a download last known to
+    /// have its label `label_age_secs` ago. With 0 no label counts as lost.
+    /// The default is a client that loses none.
+    async fn why_unlisted(&self, id: &str, _label_age_secs: i64) -> Result<Unlisted, String> {
+        let Some(item) = self.held(id).await? else {
+            return Ok(Unlisted::Gone);
+        };
+        Ok(match self.is_listed(&item).await? {
+            true => Unlisted::Listed,
+            false => Unlisted::Elsewhere(Box::new(item)),
+        })
     }
 
     /// Whether the client started less than `secs` ago. The default is a

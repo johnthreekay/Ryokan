@@ -1175,6 +1175,10 @@ impl DownloadClient for RtorrentClient {
         Ok(items)
     }
 
+    async fn is_listed(&self, item: &DownloadItem) -> Result<bool, String> {
+        Ok(item.category == self.label)
+    }
+
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
         let getters = &[
             "d.hash=",
