@@ -4,7 +4,7 @@ use axum::{Json, extract::State};
 
 use crate::AppState;
 use crate::handlers::arr_shared::{
-    DownloadClientEntry, QualityProfile, SystemStatus, Tag, TagBody,
+    DownloadClientEntry, QualityProfile, RADARR_VERSION, SystemStatus, Tag, TagBody,
 };
 use crate::models::config;
 
@@ -12,10 +12,7 @@ use super::types::RadarrRootFolder;
 
 /// GET /radarr/api/v3/system/status
 pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatus> {
-    // Radarr's 6.x version and the `/radarr/` url base; the rest is the
-    // shared default.
-    let mut s = SystemStatus::default_with_name("Ryokan", state.start_time);
-    s.version = "6.1.1.10360".to_string();
+    let mut s = SystemStatus::new("Ryokan", RADARR_VERSION, state.start_time);
     s.url_base = "/radarr".to_string();
     Json(s)
 }

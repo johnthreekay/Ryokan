@@ -8,8 +8,7 @@ use serde_json::json;
 use tower::ServiceExt;
 
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, radarr_router_with_movie, seed_radarr_enabled,
-    seed_series,
+    build_test_app_state, in_memory_pool, radarr_router, seed_radarr_enabled, seed_series,
 };
 
 const KEY: &str = "test-radarr-key-01234567";
@@ -92,7 +91,7 @@ async fn movie_lookup_by_tmdb_returns_stub_when_anibridge_has_no_mapping() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
     let body = get_json(app, "/radarr/api/v3/movie/lookup?term=tmdb:0").await;
     assert!(body.is_array());
     assert_eq!(body.as_array().unwrap().len(), 1);
@@ -105,7 +104,7 @@ async fn movie_lookup_by_tmdb_with_non_numeric_id_returns_400() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
     let status = get_status(app, "/radarr/api/v3/movie/lookup?term=tmdb:notanumber").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
@@ -117,7 +116,7 @@ async fn list_movies_returns_empty_array_for_empty_library() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
     let body = get_json(app, "/radarr/api/v3/movie").await;
     assert_eq!(body, json!([]));
 }
@@ -129,7 +128,7 @@ async fn list_movies_returns_one_entry_per_tracked_row() {
     seed_series(&db, 1101, "Movie A").await;
     seed_series(&db, 1102, "Movie B").await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
     let body = get_json(app, "/radarr/api/v3/movie").await;
     let arr = body.as_array().expect("array");
     assert_eq!(arr.len(), 2);
@@ -146,7 +145,7 @@ async fn get_movie_returns_payload_for_tracked_id() {
     seed_radarr_enabled(&db, KEY).await;
     let series_id = seed_series(&db, 2101, "Solo Movie").await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let body = get_json(app, &format!("/radarr/api/v3/movie/{series_id}")).await;
     assert_eq!(body["title"], "Solo Movie");
@@ -163,7 +162,7 @@ async fn get_movie_returns_404_for_unknown_id() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let status = get_status(app, "/radarr/api/v3/movie/9999").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -177,7 +176,7 @@ async fn update_movie_flips_monitor_mode_to_none_when_unmonitored() {
     seed_radarr_enabled(&db, KEY).await;
     let series_id = seed_series(&db, 3101, "Movie").await;
     let state = build_test_app_state(db.clone(), None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, _body) = put_json(
         app,
@@ -210,7 +209,7 @@ async fn update_movie_flips_monitor_mode_to_all_when_monitored_true() {
         .await
         .unwrap();
     let state = build_test_app_state(db.clone(), None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, _body) = put_json(
         app,
@@ -236,7 +235,7 @@ async fn update_movie_returns_404_for_unknown_id() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, _body) = put_json(
         app,
@@ -259,7 +258,7 @@ async fn command_movies_search_returns_queued_envelope() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, body) = post_json(
         app,
@@ -283,7 +282,7 @@ async fn command_with_no_name_returns_envelope_with_empty_name() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, body) = post_json(app, "/radarr/api/v3/command", json!({})).await;
     assert_eq!(status, StatusCode::OK);

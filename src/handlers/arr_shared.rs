@@ -2,7 +2,42 @@
 //! change lands in both. Root folders, the series / movie payloads and
 //! the add bodies differ per shim and live with each.
 
+use axum::{Json, Router, http::HeaderValue, response::Response, routing::MethodRouter};
 use serde::{Deserialize, Serialize};
+
+use crate::AppState;
+
+/// The Sonarr and Radarr versions the shims go by. Seerr doesn't gate on
+/// them, Prowlarr wants a Sonarr of 3.0.5 or later, and Bazarr reads an
+/// episode's file from its list only from 4.0.9. Bump them with upstream
+/// releases.
+pub const SONARR_VERSION: &str = "4.0.17.2952";
+pub const RADARR_VERSION: &str = "6.1.1.10360";
+
+/// `X-Application-Version`, which both apps put on every answer and
+/// Prowlarr's connection test reads.
+pub fn with_version(mut response: Response, version: &'static str) -> Response {
+    response
+        .headers_mut()
+        .insert("x-application-version", HeaderValue::from_static(version));
+    response
+}
+
+/// One handler at several paths, for the case variants the other apps ask
+/// for (`qualityprofile` / `qualityProfile`): Sonarr's own routes ignore
+/// case.
+pub fn aliased(paths: &[&str], handler: MethodRouter<AppState>) -> Router<AppState> {
+    let mut router = Router::new();
+    for path in paths {
+        router = router.route(path, handler.clone());
+    }
+    router
+}
+
+/// `GET /api`: which API versions there are. Homarr's connection test.
+pub async fn api_info() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "current": "v3", "deprecated": [] }))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,15 +86,13 @@ pub struct SystemStatus {
 }
 
 impl SystemStatus {
-    /// Sonarr-shaped status payload. The fields Seerr reads: `app_name`
-    /// (its status pill), `os_name` (path separator for root-folder
-    /// checks) and `start_time` (uptime; pass `state.start_time`).
-    pub fn default_with_name(app_name: &str, start_time: time::UtcDateTime) -> Self {
+    /// The status payload of the app at `version`. The fields Seerr reads:
+    /// `app_name` (its status pill), `os_name` (path separator for
+    /// root-folder checks) and `start_time` (uptime; pass
+    /// `state.start_time`).
+    pub fn new(app_name: &str, version: &str, start_time: time::UtcDateTime) -> Self {
         Self {
-            // A current Sonarr v4 release (the Radarr shim overrides it
-            // with a v6 one). Seerr doesn't gate on it; bump it with
-            // upstream releases so Seerr shows a current version.
-            version: "4.0.17.2952".to_string(),
+            version: version.to_string(),
             build_time: "2024-01-01T00:00:00Z".to_string(),
             is_debug: false,
             is_production: true,

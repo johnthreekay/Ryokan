@@ -13,8 +13,8 @@ use ryokan::models::series;
 use ryokan::services::anibridge;
 use ryokan::services::anilist;
 use ryokan::test_support::{
-    build_test_app_state, in_memory_pool, radarr_router_with_movie, seed_radarr_enabled,
-    seed_sonarr_enabled, sonarr_router_with_series,
+    build_test_app_state, in_memory_pool, radarr_router, seed_radarr_enabled, seed_sonarr_enabled,
+    sonarr_router,
 };
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -140,7 +140,7 @@ async fn sonarr_add_series_creates_db_row_and_returns_payload() {
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
     let state = build_test_app_state(db.clone(), None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, body) = post_json(
         app,
@@ -183,7 +183,7 @@ async fn sonarr_add_series_returns_400_when_no_mapping_and_no_title() {
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, _body) = post_json(
         app,
@@ -230,7 +230,7 @@ async fn sonarr_add_series_pins_monitor_mode_to_none_when_seerr_unmonitors() {
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
     let state = build_test_app_state(db.clone(), None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, _body) = post_json(
         app,
@@ -296,7 +296,7 @@ async fn sonarr_series_report_the_tvdb_id_seerr_resolves_them_by() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, added) = post_json(
         app.clone(),
         "/api/v3/series",
@@ -362,7 +362,7 @@ async fn a_series_added_in_ryokan_reports_its_mapped_tvdb_id() {
     )
     .await
     .unwrap();
-    let app = sonarr_router_with_series(build_test_app_state(db, None));
+    let app = sonarr_router(build_test_app_state(db, None));
     let listed = get_json(app, "/api/v3/series", SONARR_KEY).await;
     assert_eq!(listed[0]["tvdbId"], 4242);
     assert_eq!(listed[0]["tmdbId"], 9191);
@@ -378,7 +378,7 @@ async fn a_tvdb_id_that_only_matches_some_animes_tmdb_id_is_not_that_anime() {
     anibridge::seed_external_mappings_for_tests(&[], &[(7070, 1, Some(55555), None)]).await;
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
 
     let found = get_json(
         app.clone(),
@@ -444,7 +444,7 @@ async fn a_show_the_mappings_lack_keeps_the_tvdb_id_seerr_added_it_under() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db, None));
+    let app = sonarr_router(build_test_app_state(db, None));
     let (status, body) = post_json(
         app.clone(),
         "/api/v3/series",
@@ -512,7 +512,7 @@ async fn a_specials_entry_is_season_zero_of_its_show() {
     )
     .await
     .unwrap();
-    let app = sonarr_router_with_series(build_test_app_state(db, None));
+    let app = sonarr_router(build_test_app_state(db, None));
 
     let listed = get_json(app.clone(), "/api/v3/series", SONARR_KEY).await;
     assert_eq!(listed[0]["tvdbId"], 4242);
@@ -623,7 +623,7 @@ async fn a_specials_only_request_adds_the_specials_and_nothing_else() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/api/v3/series",
@@ -672,7 +672,7 @@ async fn a_specials_only_request_adds_the_specials_only_mal_lists() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/api/v3/series",
@@ -712,7 +712,7 @@ async fn a_request_naming_no_season_adds_the_seasons_without_the_specials() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/api/v3/series",
@@ -786,7 +786,7 @@ async fn a_request_for_one_season_leaves_the_shows_other_seasons_alone() {
     .await
     .unwrap();
 
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/api/v3/series",
@@ -829,7 +829,7 @@ async fn a_request_for_several_seasons_adds_and_monitors_each() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/api/v3/series",
@@ -883,7 +883,7 @@ async fn a_request_whose_season_is_not_listed_adds_nothing() {
         .execute(&db)
         .await
         .unwrap();
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, _) = post_json(app, "/api/v3/series", SONARR_KEY, seerr_request(4300, &[])).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST, "Seerr shows it as failed");
@@ -957,7 +957,7 @@ async fn a_season_only_tmdb_numbers_adds_its_own_entry() {
         point_providers_at(&mock);
         let db = in_memory_pool().await;
         seed_sonarr_state(&db).await;
-        let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+        let app = sonarr_router(build_test_app_state(db.clone(), None));
 
         let (listed, status, body) = request_season_as_seerr(&app, tvdb_id, season).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1021,7 +1021,7 @@ async fn a_request_for_a_series_already_here_keeps_its_monitor_choices() {
         .await
         .unwrap();
 
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     for season in [1, 2] {
         let (status, body) = post_json(
             app.clone(),
@@ -1072,7 +1072,7 @@ async fn a_series_added_by_request_gets_its_metadata_fetched() {
     seed_sonarr_state(&db).await;
     let state = build_test_app_state(db.clone(), None);
     let (status, body) = post_json(
-        sonarr_router_with_series(state.clone()),
+        sonarr_router(state.clone()),
         "/api/v3/series",
         SONARR_KEY,
         seerr_request(4300, &[1]),
@@ -1082,7 +1082,7 @@ async fn a_series_added_by_request_gets_its_metadata_fetched() {
     // Each seed writes the whole settings row, so one shim at a time.
     seed_radarr_state(&db).await;
     let (status, body) = post_json(
-        radarr_router_with_movie(state),
+        radarr_router(state),
         "/radarr/api/v3/movie",
         RADARR_KEY,
         json!({ "tmdbId": 5300, "title": "Fan Film", "monitored": true }),
@@ -1121,7 +1121,7 @@ async fn a_show_mapped_only_under_specials_still_resolves_without_a_season() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/api/v3/series",
@@ -1177,7 +1177,7 @@ async fn a_later_request_never_moves_a_series_to_another_season() {
 
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
-    let app = sonarr_router_with_series(build_test_app_state(db, None));
+    let app = sonarr_router(build_test_app_state(db, None));
     for (season, answer) in [(1, StatusCode::OK), (2, StatusCode::NOT_FOUND)] {
         let (status, body) = post_json(
             app.clone(),
@@ -1231,8 +1231,8 @@ async fn an_id_is_not_resolved_by_guesswork_while_the_mappings_are_down() {
     seed_sonarr_state(&db).await;
     seed_radarr_state(&db).await;
     let state = build_test_app_state(db.clone(), None);
-    let sonarr = sonarr_router_with_series(state.clone());
-    let radarr = radarr_router_with_movie(state);
+    let sonarr = sonarr_router(state.clone());
+    let radarr = radarr_router(state);
 
     let (status, _) = post_json(
         sonarr.clone(),
@@ -1303,7 +1303,7 @@ async fn radarr_add_movie_creates_db_row_and_returns_payload() {
     let db = in_memory_pool().await;
     seed_radarr_state(&db).await;
     let state = build_test_app_state(db.clone(), None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, body) = post_json(
         app,
@@ -1374,7 +1374,7 @@ async fn radarr_resolves_a_movie_id_among_the_movies_never_the_shows() {
     )
     .await
     .unwrap();
-    let app = radarr_router_with_movie(build_test_app_state(db.clone(), None));
+    let app = radarr_router(build_test_app_state(db.clone(), None));
 
     let found = get_json(
         app.clone(),
@@ -1433,7 +1433,7 @@ async fn radarr_add_movie_returns_400_when_no_mapping_and_no_title() {
     let db = in_memory_pool().await;
     seed_radarr_state(&db).await;
     let state = build_test_app_state(db, None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, _body) = post_json(
         app,
@@ -1472,7 +1472,7 @@ async fn radarr_add_movie_pins_monitor_mode_to_none_when_seerr_unmonitors() {
     let db = in_memory_pool().await;
     seed_radarr_state(&db).await;
     let state = build_test_app_state(db.clone(), None);
-    let app = radarr_router_with_movie(state);
+    let app = radarr_router(state);
 
     let (status, _body) = post_json(
         app,
@@ -1603,7 +1603,7 @@ async fn sonarr_add_never_lands_on_a_sibling_sharing_the_mal_id() {
     seed_sonarr_state(&db).await;
     let (_mock, first) = anilist_down_with_first_stage_tracked(&db).await;
 
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/api/v3/series",
@@ -1632,7 +1632,7 @@ async fn radarr_add_never_lands_on_a_sibling_sharing_the_mal_id() {
     seed_radarr_state(&db).await;
     let (_mock, first) = anilist_down_with_first_stage_tracked(&db).await;
 
-    let app = radarr_router_with_movie(build_test_app_state(db.clone(), None));
+    let app = radarr_router(build_test_app_state(db.clone(), None));
     let (status, body) = post_json(
         app,
         "/radarr/api/v3/movie",
@@ -1745,7 +1745,7 @@ async fn monitored_episodes(db: &SqlitePool, anilist_id: i64) -> Vec<i32> {
 }
 
 async fn request_seasons(db: &SqlitePool, tvdb_id: i64, seasons: &[i32]) -> serde_json::Value {
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let request = seerr_request(tvdb_id, seasons);
     let (status, body) = post_json(app, "/api/v3/series", SONARR_KEY, request).await;
     assert_eq!(status, StatusCode::OK, "TVDB {tvdb_id} {seasons:?}: {body}");
@@ -1958,7 +1958,7 @@ async fn a_title_guess_leaves_a_requested_part_alone() {
         .unwrap();
     // A show the mappings lack, whose title search lands on One Piece: that
     // one has a TVDB id of its own, so the request is not for it.
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let request = seerr_request(999_999, &[1]);
     let (status, _) = post_json(app, "/api/v3/series", SONARR_KEY, request).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2014,7 +2014,7 @@ async fn the_lookup_offers_a_season_only_tmdb_numbers() {
     let db = in_memory_pool().await;
     seed_sonarr_state(&db).await;
 
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let found = get_json(app, "/api/v3/series/lookup?term=tvdb:72", SONARR_KEY).await;
     let numbers: Vec<i64> = found[0]["seasons"]
         .as_array()
@@ -2091,7 +2091,7 @@ async fn mock_title_search(hits: &'static [Hit]) -> MockServer {
 /// What Seerr posts for season 1 of a show it found nothing about in the
 /// lookup, and the answer's status.
 async fn request_show(db: &SqlitePool, tvdb_id: i64, title: &str, kind: &str) -> StatusCode {
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
     let request = json!({
         "tvdbId": tvdb_id,
         "title": title,
@@ -2106,7 +2106,7 @@ async fn request_show(db: &SqlitePool, tvdb_id: i64, title: &str, kind: &str) ->
 }
 
 async fn request_film(db: &SqlitePool, tmdb_id: i64, title: &str, year: i32) -> StatusCode {
-    let app = radarr_router_with_movie(build_test_app_state(db.clone(), None));
+    let app = radarr_router(build_test_app_state(db.clone(), None));
     let request = json!({
         "title": title,
         "titleSlug": tmdb_id.to_string(),

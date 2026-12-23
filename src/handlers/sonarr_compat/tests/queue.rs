@@ -15,7 +15,7 @@ use crate::services::anibridge;
 use crate::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
 use crate::test_support::{
     build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series, seed_sonarr_enabled,
-    sonarr_router_with_series,
+    sonarr_router,
 };
 
 const KEY: &str = "test-sonarr-key-01234567";
@@ -72,7 +72,7 @@ async fn an_empty_queue_is_still_the_paging_envelope() {
     // Seerr reads `response.data.records`; a bare `[]` fails the sync.
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
-    let app = sonarr_router_with_series(build_test_app_state(db, None));
+    let app = sonarr_router(build_test_app_state(db, None));
     let body = get_json(app, "/api/v3/queue?includeEpisode=true").await;
     insta::assert_json_snapshot!("sonarr_queue_empty", body);
 }
@@ -92,7 +92,7 @@ async fn a_download_is_one_record_in_sonarrs_shape() {
         0.25,
         DownloadItemState::Downloading,
     );
-    let app = sonarr_router_with_series(build_test_app_state(db, client(Some(vec![downloading]))));
+    let app = sonarr_router(build_test_app_state(db, client(Some(vec![downloading]))));
 
     let body = get_json(app.clone(), "/api/v3/queue?includeEpisode=true").await;
     assert_eq!(body["records"][0]["seriesId"], series_id);
@@ -122,7 +122,7 @@ async fn a_download_is_reported_under_every_row_of_its_tvdb_show() {
     let other = seed_listed(&db, 300, "Other", 777, 1).await;
     seed_grab(&db, second, HASH, "[Group] Show Part 2 - 03", &[3]).await;
     let downloading = item(HASH, "x", 0.5, DownloadItemState::Downloading);
-    let app = sonarr_router_with_series(build_test_app_state(db, client(Some(vec![downloading]))));
+    let app = sonarr_router(build_test_app_state(db, client(Some(vec![downloading]))));
 
     let body = get_json(app, "/api/v3/queue?includeEpisode=true").await;
     let records = body["records"].as_array().unwrap();
@@ -171,7 +171,7 @@ async fn an_entry_spanning_several_tvdb_seasons_reports_each_episode_in_its_own(
     )
     .await;
     let downloading = item(HASH, "pack", 0.5, DownloadItemState::Downloading);
-    let app = sonarr_router_with_series(build_test_app_state(db, client(Some(vec![downloading]))));
+    let app = sonarr_router(build_test_app_state(db, client(Some(vec![downloading]))));
 
     let body = get_json(app, "/api/v3/queue?includeEpisode=true").await;
     let records = body["records"].as_array().unwrap();
@@ -209,7 +209,7 @@ async fn an_episode_number_past_every_count_still_lists() {
         .unwrap();
     seed_grab(&db, series_id, HASH, "[Group] Show [1080p]", &[i32::MAX]).await;
     let downloading = item(HASH, "Show", 0.5, DownloadItemState::Downloading);
-    let app = sonarr_router_with_series(build_test_app_state(db, client(Some(vec![downloading]))));
+    let app = sonarr_router(build_test_app_state(db, client(Some(vec![downloading]))));
 
     let body = get_json(app, "/api/v3/queue?includeEpisode=true").await;
     assert_eq!(body["records"].as_array().unwrap().len(), 1, "{body}");
@@ -234,7 +234,7 @@ async fn a_pack_is_a_record_per_episode_sharing_one_download_id() {
     )
     .await;
     let downloading = item(HASH, "pack", 0.5, DownloadItemState::Downloading);
-    let app = sonarr_router_with_series(build_test_app_state(db, client(Some(vec![downloading]))));
+    let app = sonarr_router(build_test_app_state(db, client(Some(vec![downloading]))));
 
     let body = get_json(app, "/api/v3/queue?includeEpisode=true").await;
     let records = body["records"].as_array().unwrap();
@@ -267,7 +267,7 @@ async fn a_client_that_is_down_does_not_fail_the_sync() {
     seed_sonarr_enabled(&db, KEY).await;
     let series_id = seed_listed(&db, 100, "Show", 4242, 1).await;
     seed_grab(&db, series_id, HASH, "[Group] Show - 03", &[3]).await;
-    let app = sonarr_router_with_series(build_test_app_state(db, client(None)));
+    let app = sonarr_router(build_test_app_state(db, client(None)));
 
     let body = get_json(app, "/api/v3/queue?includeEpisode=true").await;
     let record = &body["records"][0];

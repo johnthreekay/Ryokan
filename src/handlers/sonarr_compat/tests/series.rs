@@ -9,8 +9,7 @@ use serde_json::json;
 use tower::ServiceExt;
 
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, seed_series, seed_sonarr_enabled,
-    sonarr_router_with_series,
+    build_test_app_state, in_memory_pool, seed_series, seed_sonarr_enabled, sonarr_router,
 };
 
 const KEY: &str = "test-sonarr-key-01234567";
@@ -95,7 +94,7 @@ async fn series_lookup_by_tvdb_returns_stub_when_anibridge_has_no_mapping() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
     let body = get_json(app, "/api/v3/series/lookup?term=tvdb:0").await;
     assert!(body.is_array());
     assert_eq!(body.as_array().unwrap().len(), 1);
@@ -109,7 +108,7 @@ async fn series_lookup_by_tvdb_with_non_numeric_id_returns_400() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
     let status = get_status(app, "/api/v3/series/lookup?term=tvdb:notanumber").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
@@ -121,7 +120,7 @@ async fn list_series_returns_empty_array_for_empty_library() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
     let body = get_json(app, "/api/v3/series").await;
     assert_eq!(body, json!([]));
 }
@@ -133,7 +132,7 @@ async fn list_series_returns_one_entry_per_tracked_row() {
     seed_series(&db, 1001, "Show A").await;
     seed_series(&db, 1002, "Show B").await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
     let body = get_json(app, "/api/v3/series").await;
     let arr = body.as_array().expect("array");
     assert_eq!(arr.len(), 2);
@@ -150,7 +149,7 @@ async fn get_series_returns_payload_for_tracked_id() {
     seed_sonarr_enabled(&db, KEY).await;
     let series_id = seed_series(&db, 2001, "Solo Show").await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let body = get_json(app, &format!("/api/v3/series/{series_id}")).await;
     assert_eq!(body["title"], "Solo Show");
@@ -166,7 +165,7 @@ async fn get_series_returns_404_for_unknown_id() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let status = get_status(app, "/api/v3/series/9999").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -180,7 +179,7 @@ async fn update_series_flips_monitor_mode_to_none_when_unmonitored() {
     seed_sonarr_enabled(&db, KEY).await;
     let series_id = seed_series(&db, 3001, "Show").await;
     let state = build_test_app_state(db.clone(), None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, _body) = put_json(
         app,
@@ -214,7 +213,7 @@ async fn update_series_flips_monitor_mode_to_all_when_monitored_true() {
         .await
         .unwrap();
     let state = build_test_app_state(db.clone(), None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, _body) = put_json(
         app,
@@ -251,7 +250,7 @@ async fn update_series_leaves_a_series_that_is_already_monitored() {
     crate::models::monitoring::set_episode_monitored(&db, series_id, 2, false)
         .await
         .unwrap();
-    let app = sonarr_router_with_series(build_test_app_state(db.clone(), None));
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
 
     let (status, _body) = put_json(
         app,
@@ -279,7 +278,7 @@ async fn update_series_returns_404_for_unknown_id() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, _body) = put_json(
         app,
@@ -301,7 +300,7 @@ async fn update_series_with_no_monitored_field_is_a_noop_on_state() {
     seed_sonarr_enabled(&db, KEY).await;
     let series_id = seed_series(&db, 3003, "Show").await;
     let state = build_test_app_state(db.clone(), None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, _body) = put_json(
         app,
@@ -332,7 +331,7 @@ async fn command_series_search_returns_queued_envelope() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, body) = post_json(
         app,
@@ -360,7 +359,7 @@ async fn command_with_no_name_returns_envelope_with_empty_name() {
     let db = in_memory_pool().await;
     seed_sonarr_enabled(&db, KEY).await;
     let state = build_test_app_state(db, None);
-    let app = sonarr_router_with_series(state);
+    let app = sonarr_router(state);
 
     let (status, body) = post_json(app, "/api/v3/command", json!({})).await;
     assert_eq!(status, StatusCode::OK);

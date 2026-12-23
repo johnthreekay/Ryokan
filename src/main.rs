@@ -250,16 +250,6 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc
 }
 
-/// One handler at several paths, for the shims' case variants
-/// (`qualityprofile` / `qualityProfile`: Seerr versions differ).
-fn aliased(paths: &[&str], handler: axum::routing::MethodRouter<AppState>) -> Router<AppState> {
-    let mut router = Router::new();
-    for path in paths {
-        router = router.route(path, handler.clone());
-    }
-    router
-}
-
 /// Run a background task forever. Each run of `make_fut()` gets its own
 /// `tokio::spawn`, so a panic ends that run, not the task: it is logged
 /// and the task restarts after a backoff.
@@ -1393,109 +1383,9 @@ async fn async_main() {
             handlers::auth::require_auth,
         ));
 
-    // Sonarr v3 shim for Seerr, authenticated by API key, not cookie.
-    let sonarr_routes = Router::new()
-        .route(
-            "/api/v3/system/status",
-            get(handlers::sonarr_compat::system_status),
-        )
-        .merge(aliased(
-            &["/api/v3/qualityprofile", "/api/v3/qualityProfile"],
-            get(handlers::sonarr_compat::quality_profiles),
-        ))
-        .merge(aliased(
-            &["/api/v3/rootfolder", "/api/v3/rootFolder"],
-            get(handlers::sonarr_compat::root_folders),
-        ))
-        .merge(aliased(
-            &["/api/v3/languageprofile", "/api/v3/languageProfile"],
-            get(handlers::sonarr_compat::language_profiles),
-        ))
-        .route(
-            "/api/v3/tag",
-            get(handlers::sonarr_compat::list_tags).post(handlers::sonarr_compat::create_tag),
-        )
-        .merge(aliased(
-            &["/api/v3/downloadclient", "/api/v3/downloadClient"],
-            get(handlers::sonarr_compat::list_download_clients),
-        ))
-        .route(
-            "/api/v3/series",
-            get(handlers::sonarr_compat::list_series)
-                .post(handlers::sonarr_compat::add_series)
-                .put(handlers::sonarr_compat::update_series),
-        )
-        .route(
-            "/api/v3/series/{id}",
-            get(handlers::sonarr_compat::get_series),
-        )
-        .route(
-            "/api/v3/series/lookup",
-            get(handlers::sonarr_compat::series_lookup),
-        )
-        .route(
-            "/api/v3/command",
-            post(handlers::sonarr_compat::execute_command),
-        )
-        // Seerr's download-sync job reads this every minute.
-        .route("/api/v3/queue", get(handlers::sonarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::sonarr_compat::require_api_key,
-        ));
-
-    // Radarr v3 shim for anime movies, under the URL base `/radarr` that
-    // Seerr is configured with.
-    let radarr_routes = Router::new()
-        .route(
-            "/radarr/api/v3/system/status",
-            get(handlers::radarr_compat::system_status),
-        )
-        .merge(aliased(
-            &[
-                "/radarr/api/v3/qualityprofile",
-                "/radarr/api/v3/qualityProfile",
-            ],
-            get(handlers::radarr_compat::quality_profiles),
-        ))
-        .merge(aliased(
-            &["/radarr/api/v3/rootfolder", "/radarr/api/v3/rootFolder"],
-            get(handlers::radarr_compat::root_folders),
-        ))
-        .route(
-            "/radarr/api/v3/tag",
-            get(handlers::radarr_compat::list_tags).post(handlers::radarr_compat::create_tag),
-        )
-        .merge(aliased(
-            &[
-                "/radarr/api/v3/downloadclient",
-                "/radarr/api/v3/downloadClient",
-            ],
-            get(handlers::radarr_compat::list_download_clients),
-        ))
-        .route(
-            "/radarr/api/v3/movie",
-            get(handlers::radarr_compat::list_movies)
-                .post(handlers::radarr_compat::add_movie)
-                .put(handlers::radarr_compat::update_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie/{id}",
-            get(handlers::radarr_compat::get_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie/lookup",
-            get(handlers::radarr_compat::movie_lookup),
-        )
-        .route(
-            "/radarr/api/v3/command",
-            post(handlers::radarr_compat::execute_command),
-        )
-        .route("/radarr/api/v3/queue", get(handlers::radarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::radarr_compat::require_api_key,
-        ));
+    // The Sonarr and Radarr shims, authenticated by API key, not cookie.
+    let sonarr_routes = handlers::sonarr_compat::routes(state.clone());
+    let radarr_routes = handlers::radarr_compat::routes(state.clone());
 
     // autobrr webhook, outside cookie auth: the handler checks its own key
     // (`X-Api-Key` or `?apikey=`) rather than a middleware.

@@ -1437,43 +1437,44 @@ pub fn autobrr_webhook_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// A minimal Sonarr shim router: the system-tier `/api/v3/*` endpoints
-/// behind the real `require_api_key`.
+/// The Sonarr shim, behind the real `require_api_key`.
 pub fn sonarr_router(state: AppState) -> Router {
-    use axum::middleware;
+    with_test_peer(handlers::sonarr_compat::routes(state.clone()).with_state(state))
+}
 
-    let routes = Router::new()
-        .route(
-            "/api/v3/system/status",
-            get(handlers::sonarr_compat::system_status),
-        )
-        .route(
-            "/api/v3/qualityprofile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/qualityProfile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/rootfolder",
-            get(handlers::sonarr_compat::root_folders),
-        )
-        .route(
-            "/api/v3/languageprofile",
-            get(handlers::sonarr_compat::language_profiles),
-        )
-        .route("/api/v3/tag", get(handlers::sonarr_compat::list_tags))
-        .route(
-            "/api/v3/downloadclient",
-            get(handlers::sonarr_compat::list_download_clients),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::sonarr_compat::require_api_key,
-        ));
+/// The Radarr shim, under its `/radarr` prefix.
+pub fn radarr_router(state: AppState) -> Router {
+    with_test_peer(handlers::radarr_compat::routes(state.clone()).with_state(state))
+}
 
-    with_test_peer(Router::new().merge(routes).with_state(state))
+/// Ask a shim as one of the tools does: the answer's status, headers and
+/// body (`Null` when it isn't JSON).
+pub async fn ask_shim(
+    app: &Router,
+    key: &str,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (
+    axum::http::StatusCode,
+    axum::http::HeaderMap,
+    serde_json::Value,
+) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-api-key", key);
+    if body.is_some() {
+        request = request.header("content-type", "application/json");
+    }
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let request = request.body(axum::body::Body::from(body)).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (head, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (head.status, head.headers, json)
 }
 
 /// Give a test router its own client address, as the real server's TCP
@@ -1492,162 +1493,4 @@ fn with_test_peer(router: Router) -> Router {
     router.layer(axum::Extension(axum::extract::ConnectInfo(
         SocketAddr::from((ip, 40000)),
     )))
-}
-
-/// [`sonarr_router`] plus the series and command routes. Separate so the
-/// system-tier tests need no anibridge state.
-pub fn sonarr_router_with_series(state: AppState) -> Router {
-    use axum::middleware;
-    use axum::routing::{post, put};
-
-    let routes = Router::new()
-        .route(
-            "/api/v3/system/status",
-            get(handlers::sonarr_compat::system_status),
-        )
-        .route(
-            "/api/v3/qualityprofile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/qualityProfile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/rootfolder",
-            get(handlers::sonarr_compat::root_folders),
-        )
-        .route(
-            "/api/v3/languageprofile",
-            get(handlers::sonarr_compat::language_profiles),
-        )
-        .route("/api/v3/tag", get(handlers::sonarr_compat::list_tags))
-        .route(
-            "/api/v3/downloadclient",
-            get(handlers::sonarr_compat::list_download_clients),
-        )
-        .route(
-            "/api/v3/series",
-            get(handlers::sonarr_compat::list_series).post(handlers::sonarr_compat::add_series),
-        )
-        .route(
-            "/api/v3/series/lookup",
-            get(handlers::sonarr_compat::series_lookup),
-        )
-        .route(
-            "/api/v3/series/{id}",
-            get(handlers::sonarr_compat::get_series),
-        )
-        .route(
-            "/api/v3/series",
-            put(handlers::sonarr_compat::update_series),
-        )
-        .route(
-            "/api/v3/command",
-            post(handlers::sonarr_compat::execute_command),
-        )
-        .route("/api/v3/queue", get(handlers::sonarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::sonarr_compat::require_api_key,
-        ));
-
-    with_test_peer(Router::new().merge(routes).with_state(state))
-}
-
-/// [`sonarr_router`] for the Radarr shim, under the production
-/// `/radarr/api/v3/*` prefix.
-pub fn radarr_router(state: AppState) -> Router {
-    use axum::middleware;
-
-    let routes = Router::new()
-        .route(
-            "/radarr/api/v3/system/status",
-            get(handlers::radarr_compat::system_status),
-        )
-        .route(
-            "/radarr/api/v3/qualityprofile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/qualityProfile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/rootfolder",
-            get(handlers::radarr_compat::root_folders),
-        )
-        .route(
-            "/radarr/api/v3/tag",
-            get(handlers::radarr_compat::list_tags),
-        )
-        .route(
-            "/radarr/api/v3/downloadclient",
-            get(handlers::radarr_compat::list_download_clients),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::radarr_compat::require_api_key,
-        ));
-
-    with_test_peer(Router::new().merge(routes).with_state(state))
-}
-
-/// [`radarr_router`] plus the movie and command routes.
-pub fn radarr_router_with_movie(state: AppState) -> Router {
-    use axum::middleware;
-    use axum::routing::{post, put};
-
-    let routes = Router::new()
-        .route(
-            "/radarr/api/v3/system/status",
-            get(handlers::radarr_compat::system_status),
-        )
-        .route(
-            "/radarr/api/v3/qualityprofile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/qualityProfile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/rootfolder",
-            get(handlers::radarr_compat::root_folders),
-        )
-        .route(
-            "/radarr/api/v3/tag",
-            get(handlers::radarr_compat::list_tags),
-        )
-        .route(
-            "/radarr/api/v3/downloadclient",
-            get(handlers::radarr_compat::list_download_clients),
-        )
-        .route(
-            "/radarr/api/v3/movie",
-            get(handlers::radarr_compat::list_movies).post(handlers::radarr_compat::add_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie/lookup",
-            get(handlers::radarr_compat::movie_lookup),
-        )
-        .route(
-            "/radarr/api/v3/movie/{id}",
-            get(handlers::radarr_compat::get_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie",
-            put(handlers::radarr_compat::update_movie),
-        )
-        .route(
-            "/radarr/api/v3/command",
-            post(handlers::radarr_compat::execute_command),
-        )
-        .route("/radarr/api/v3/queue", get(handlers::radarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::radarr_compat::require_api_key,
-        ));
-
-    with_test_peer(Router::new().merge(routes).with_state(state))
 }

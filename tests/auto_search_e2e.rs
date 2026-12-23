@@ -12888,7 +12888,7 @@ async fn a_seerr_request_for_one_season_of_one_piece_searches_that_season() {
         "seriesType": "anime",
         "addOptions": {"ignoreEpisodesWithFiles": true, "searchForMissingEpisodes": true},
     });
-    let response = ryokan::test_support::sonarr_router_with_series(state)
+    let response = ryokan::test_support::sonarr_router(state)
         .oneshot(
             axum::http::Request::builder()
                 .method("POST")

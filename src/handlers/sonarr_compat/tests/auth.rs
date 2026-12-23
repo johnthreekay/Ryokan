@@ -184,3 +184,18 @@ async fn case_variant_quality_profile_route_accepts_same_key() {
     assert_eq!(lower.status(), StatusCode::OK);
     assert_eq!(upper.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn every_answer_names_the_version_and_the_root_lists_v3() {
+    use crate::test_support::ask_shim;
+    let db = in_memory_pool().await;
+    seed_sonarr_enabled(&db, "test-sonarr-key-version").await;
+    let app = sonarr_router(build_test_app_state(db, None));
+    let (status, headers, body) =
+        ask_shim(&app, "test-sonarr-key-version", "GET", "/api", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["current"], "v3");
+    assert!(headers.contains_key("x-application-version"));
+    let (status, _, _) = ask_shim(&app, "wrong", "GET", "/api", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
