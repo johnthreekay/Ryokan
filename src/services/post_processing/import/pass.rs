@@ -702,19 +702,30 @@ impl<'a> Pass<'a> {
         // A one-episode entry's one video is its film when its number
         // is a film's: `Made in Abyss Movie 3 - Dawn of the Deep Soul`
         // is the franchise's third film, not an episode 3 the grab
-        // never claimed. It takes the slot as it stands. Any other
-        // number stays a stranger: a TV single of the same name must
+        // never claimed. It takes the slot as it stands. So does an episode
+        // 0 with the film's title behind it (`S06E00 Show Recap Part 2`). Any
+        // other number stays a stranger: a TV single of the same name must
         // not replace the entry's file.
-        let the_film = is_alone
+        let may_be_the_film = is_alone
             && !grab.is_batch
             && ctx.series.id == grab.series_id
             && grab.episode_numbers == [1]
-            && ctx.known_episode_count() == 1
-            && video.span.is_some_and(|span| {
-                span.first == span.last
-                    && span.first != 1
-                    && film_number_explained(&ctx.series, video.name, span.first)
-            });
+            && ctx.known_episode_count() == 1;
+        let the_film = may_be_the_film
+            && match video.span {
+                Some(span) if (span.first, span.last) == (0, 0) => {
+                    let files = single_entry::PackFile::all_of([video.file.name.as_str()]);
+                    single_entry::read_for_series(&state.db, &ctx.series, files)
+                        .await
+                        .is_some_and(|read| read.entry.is_some())
+                }
+                Some(span) => {
+                    span.first == span.last
+                        && span.first != 1
+                        && film_number_explained(&ctx.series, video.name, span.first)
+                }
+                None => false,
+            };
         let parsed = if the_film {
             Some(media::EpisodeSpan::single(None, 1))
         } else {

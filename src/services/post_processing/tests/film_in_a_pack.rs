@@ -1716,6 +1716,75 @@ async fn a_lone_special_of_another_name_does_not_replace_the_film() {
     }
 }
 
+/// VARYG numbers both recap films `S06E00`. Behind the number is which one
+/// it is, and one that is not the grab's film stays in the download.
+#[tokio::test]
+async fn an_episode_zero_is_the_film_whose_title_follows_it() {
+    const RECAP: [&str; 2] = [
+        "BOCCHI THE ROCK S06E00 BOCCHI THE ROCK Recap Part 1 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+        "BOCCHI THE ROCK S06E00 BOCCHI THE ROCK Recap Part 2 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+    ];
+    const SECOND: (&str, &str) = ("Bocchi the Rock! Re:Re:", "BOCCHI THE ROCK! Recap Part 2");
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let zero = "BOCCHI THE ROCK S01E00 1080p CR WEB-DL AAC2.0 H 264-VARYG";
+    for (hash, name, is_batch, lands) in [
+        ("recaptwo", RECAP[1], false, true),
+        ("recaptwobatch", RECAP[1], true, true),
+        ("recapone", RECAP[0], false, false),
+        ("recapnone", zero, false, false),
+    ] {
+        let file = format!("{name}.mkv");
+        let fx = seed_import_fixture(hash, RECAP[1], &[1], is_batch, &[&file]).await;
+        let mut show = relation(
+            130003,
+            "Bocchi the Rock!",
+            "Bocchi the Rock!",
+            "TV",
+            "PARENT",
+        );
+        show.episodes = Some(12);
+        let first = relation(
+            165253,
+            "Bocchi the Rock! Re:",
+            "BOCCHI THE ROCK! Recap Part 1",
+            "MOVIE",
+            "PREQUEL",
+        );
+        become_entry(
+            &fx,
+            fx.series_id,
+            171099,
+            SECOND,
+            "MOVIE",
+            1,
+            2024,
+            vec![show, first],
+        )
+        .await;
+        write_sources(&fx, &[&file]);
+
+        import(&fx, hash, &[&file]).await;
+
+        let landed = names_in(&fx, SECOND.1);
+        let said: Vec<String> =
+            sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Nothing of %'")
+                .fetch_all(&fx.db)
+                .await
+                .unwrap();
+        if lands {
+            assert_eq!(landed.len(), 1, "{hash}: {landed:?}");
+            assert!(landed[0].contains("S01E01"), "{hash}: {landed:?}");
+            assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+            assert!(said.is_empty(), "{hash}: {said:?}");
+        } else {
+            assert_eq!(landed, Vec::<String>::new(), "{hash}");
+            assert_eq!(grab_state(&fx, fx.grab_id).await, "pending", "{hash}");
+            assert_eq!(said.len(), 1, "{hash}: {said:?}");
+            assert!(said[0].contains(&file), "{hash}: {said:?}");
+        }
+    }
+}
+
 /// MoodiSubs' pack (AnimeTosho 685194): the three episodes of Lord of
 /// Mysteries Specials are TVDB's `S00E18` to `E20`. With a gap in the run
 /// nothing says which episode a file is, and it keeps its number.

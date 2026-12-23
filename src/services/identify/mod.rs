@@ -1915,20 +1915,24 @@ pub fn names_the_target_all_the_same(
 /// entry with several episodes has a name that ends so: `Ephemeral Bond`,
 /// from a file that leaves the show out.
 pub fn ends_a_name_of_the_target(franchise: &Franchise, title: &str) -> bool {
-    let words: Vec<String> = reading::split(&franchise.apart, &NameForm::of(title).latin);
+    let title = NameForm::of(title);
+    let words: Vec<String> = reading::split(&franchise.apart, &title.latin);
     !words.is_empty()
-        && has_a_name_ending_in(franchise.target(), &words)
-        && !franchise
-            .entries
-            .iter()
-            .any(|entry| !entry.is_single_entry() && has_a_name_ending_in(entry, &words))
+        && has_a_name_ending_in(franchise.target(), &words, title.part)
+        && !franchise.entries.iter().any(|entry| {
+            !entry.is_single_entry() && has_a_name_ending_in(entry, &words, title.part)
+        })
 }
 
-fn has_a_name_ending_in(entry: &EntryCard, words: &[String]) -> bool {
+/// Whether a name of the entry ends in a title's `words`. They hold no part
+/// number (`NameForm`), so `Recap Part 2` is told from `Recap Part 1` by
+/// `part`.
+fn has_a_name_ending_in(entry: &EntryCard, words: &[String], part: Option<i32>) -> bool {
+    let is_another_part = |form: &NameForm| part.zip(form.part).is_some_and(|(a, b)| a != b);
     NameFields::ALL
         .iter()
         .flat_map(|field| entry.names.get(*field))
-        .any(|form| form.latin.ends_with(words))
+        .any(|form| form.latin.ends_with(words) && !is_another_part(form))
 }
 
 /// Whether a name the title lists beside its own is word for word another

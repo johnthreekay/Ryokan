@@ -173,6 +173,7 @@ impl Pass<'_> {
             && self.refused.specials.is_empty()
             && self.refused.kept.is_empty()
         {
+            self.say_none_is_its_own(&left).await;
             return ImportOutcome::NotReady;
         }
         // The grab ends here, and what is still `grabbed` ends with it.
@@ -244,6 +245,39 @@ impl Pass<'_> {
             settings_changed: refused.by_settings
                 && grabbed_torrents::upgrade_settings_changed(&state.db, grab.id).await,
         }
+    }
+
+    /// A download that holds none of what it was grabbed for waits until the
+    /// stall timer ends it, and its files were settled without a word. Not
+    /// in the folder every usenet job shares, whose other files say nothing of
+    /// this one's.
+    async fn say_none_is_its_own(&self, left: &[String]) {
+        let Import { state, grab, .. } = self.import;
+        if !left.is_empty()
+            || self.download.files_from_walk
+            || !self.import.first_said_of_this_grab("import-none-its-own")
+        {
+            return;
+        }
+        let files: Vec<&str> = self
+            .reading
+            .videos
+            .iter()
+            .map(|(_, file)| file.name.as_str())
+            .collect();
+        logger::warn(
+            &state.db,
+            LogCategory::PostProcess,
+            &format!(
+                "Nothing of '{}' was imported: none of its files reads as the episode it was grabbed for",
+                grab.torrent_name
+            ),
+            &format!(
+                "series_id={} grab_episodes={:?} files={files:?}",
+                grab.series_id, grab.episode_numbers
+            ),
+        )
+        .await;
     }
 
     async fn undo_unticked(&self) {

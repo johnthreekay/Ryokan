@@ -25,8 +25,9 @@
 //!
 //! TVDB counts a show's films and OVAs through as season 0, so the number
 //! there is of no use: `Show - S00E08 - The Harbor` is told by the title after
-//! it (`identify::special_of`). An entry's only special is its episode 1
-//! whatever it is called (`cour_tags::own_specials`).
+//! it (`identify::special_of`), and so is a season's episode 0 (`S06E00`). An
+//! entry's only special is its episode 1 whatever it is called
+//! (`cour_tags::own_specials`).
 //!
 //! A run of films (`01` to `08`, each its own entry) gives the entry one
 //! file, and the rest are never its episodes 2 and 3
@@ -324,13 +325,18 @@ fn read_files(
         .collect();
     // Its name on one of the show's specials, whatever the number.
     if !named.iter().any(|v| v.wanted) {
-        let one_special = |v: &Video| v.span.filter(|s| s.season == Some(0) && s.first == s.last);
+        let is_a_special = |s: &media::EpisodeSpan| {
+            s.first == s.last && (s.season == Some(0) || s.season.is_some() && s.first == 0)
+        };
+        let one_special = |v: &Video| v.span.filter(is_a_special);
         let specials: Vec<&Video> = videos
             .iter()
             .filter(|v| {
                 let named_so = |f: &Franchise| {
                     identify::special_of(f, v.file) == Some(SpecialOf::Target)
-                        || !in_a_run(v) && identify::names_only_the_target(f, &v.parsed)
+                        || v.span.is_some_and(|s| s.season == Some(0))
+                            && !in_a_run(v)
+                            && identify::names_only_the_target(f, &v.parsed)
                 };
                 !v.parsed.half_episode
                     && one_special(v).is_some()

@@ -606,6 +606,30 @@ fn a_shows_special_is_told_by_the_title_after_its_number() {
     }
 }
 
+/// Both films are episode 0 of a season no entry is, and their names differ
+/// by the part alone.
+#[test]
+fn an_episode_zero_is_told_by_its_title_and_part() {
+    let show = graph(
+        &[
+            tv(1, "Show Title", "", 12, 2022),
+            movie(2, "Show Title Recap Part 1", 2024),
+            movie(3, "Show Title Recap Part 2", 2024),
+        ],
+        &[(2, 1), (3, 2)],
+    );
+    let of = |id, file| special_of(&show.build(id, &[]).unwrap(), file);
+    let second = "Show Title S06E00 Show Title Recap Part 2 1080p.mkv";
+    assert_eq!(of(3, second), Some(SpecialOf::Target));
+    assert_eq!(of(2, second), Some(SpecialOf::Another));
+    let either = "Show Title S06E00 Show Title Recap 1080p.mkv";
+    assert_eq!(of(3, either), None);
+    assert_eq!(of(3, "Show Title S06E00 1080p.mkv"), None);
+    // An episode 10 has its zero behind another digit.
+    let tenth = "Show Title S06E10 Show Title Recap Part 2 1080p.mkv";
+    assert_eq!(of(3, tenth), None);
+}
+
 /// The entries' names have a word that one of them writes apart in its
 /// pieces, so the file's title is read the same way.
 #[test]

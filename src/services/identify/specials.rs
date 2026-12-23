@@ -17,10 +17,13 @@ use super::graph::Franchise;
 use super::names::{self, NameForm};
 use super::{has_a_name_ending_in, other_single_entries, reading};
 
-/// Season 0's tag in a file name, with what parts it from the title.
-static SEASON_ZERO_TAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[\s._\[(-])s0{1,2}[\s._-]?e\d{1,3}(?:v\d)?[\s._)\]-]*")
-        .expect("SEASON_ZERO_TAG compiles")
+/// A special's tag in a file name, with what parts it from the title: season
+/// 0's, or the episode 0 of any season (`S06E00`).
+static SPECIAL_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[\s._\[(-])s(?:0{1,2}[\s._-]?e\d{1,3}(?:v\d)?|\d{1,2}[\s._-]?e0{1,3}(?:v\d)?(?:[\s._)\]-]|$))[\s._)\]-]*",
+    )
+    .expect("SPECIAL_TAG compiles")
 });
 
 /// Which entry a show's special is, by what its file is called.
@@ -30,11 +33,11 @@ pub enum SpecialOf {
     Another,
 }
 
-/// Whose film or special `file` is by the title it writes after a season 0
+/// Whose film or special `file` is by the title it writes after a special's
 /// tag: `Show - S00E08 - The Harbor` is "Show the Movie: The Harbor". `None`
 /// when the title is no entry's, or could be two's.
 pub fn special_of(franchise: &Franchise, file: &str) -> Option<SpecialOf> {
-    titled_as(franchise, &file[SEASON_ZERO_TAG.find(file)?.end()..])
+    titled_as(franchise, &file[SPECIAL_TAG.find(file)?.end()..])
 }
 
 /// Whether `after`, what a numbered file's name has behind its number, is
@@ -55,7 +58,8 @@ fn titled_as(franchise: &Franchise, after: &str) -> Option<SpecialOf> {
         .strip_prefix('[')
         .and_then(|text| text.split_once(']'));
     let title = release_title::parse(in_brackets.map_or(after, |(title, _)| title)).series_title?;
-    let words: Vec<String> = reading::split(&franchise.apart, &NameForm::of(&title).latin);
+    let title = NameForm::of(&title);
+    let words: Vec<String> = reading::split(&franchise.apart, &title.latin);
     // `OVA 2` ends many names and picks none of them.
     let says_which =
         |word: &String| !names::says_no_entry(word) && word.chars().any(char::is_alphabetic);
@@ -64,8 +68,8 @@ fn titled_as(franchise: &Franchise, after: &str) -> Option<SpecialOf> {
     }
     let target = franchise.target();
     let mut others = franchise.entries.iter().filter(|e| e.id != target.id);
-    let anothers = others.any(|e| has_a_name_ending_in(e, &words));
-    match (has_a_name_ending_in(target, &words), anothers) {
+    let anothers = others.any(|e| has_a_name_ending_in(e, &words, title.part));
+    match (has_a_name_ending_in(target, &words, title.part), anothers) {
         (true, false) => Some(SpecialOf::Target),
         (false, true) => Some(SpecialOf::Another),
         _ => None,
