@@ -1209,6 +1209,7 @@ mod tests {
             let html = html(series).await;
             assert!(
                 html.contains(&format!("id=\"recycle-total-entries\">{shown}<"))
+                    && html.contains("id=\"recycle-total-noun\">items<")
                     && html.contains(&format!("id=\"recycle-total-size\">{size}<")),
                 "filter {series:?}: the summary counts what is shown: {html}"
             );

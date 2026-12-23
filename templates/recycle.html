@@ -41,7 +41,7 @@
 <div class="recycle-summary">
     <div class="recycle-summary-main">
         <span class="recycle-summary-text">
-            <strong id="recycle-total-entries">{{ total_entries }}</strong> item{% if total_entries != 1 %}s{% endif %},
+            <strong id="recycle-total-entries">{{ total_entries }}</strong> <span id="recycle-total-noun">{% if total_entries == 1 %}item{% else %}items{% endif %}</span>,
             <strong id="recycle-total-size">{{ total_size }}</strong>
         </span>
         <span class="recycle-summary-path" title="{{ bin_path }}"><code>{{ bin_path }}</code></span>

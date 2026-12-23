@@ -100,8 +100,10 @@ function recycleRefreshSummary() {
     var bytes = 0;
     rows.forEach(function (r) { bytes += Number(r.getAttribute('data-bytes')) || 0; });
     var countEl = document.getElementById('recycle-total-entries');
+    var nounEl = document.getElementById('recycle-total-noun');
     var sizeEl = document.getElementById('recycle-total-size');
     if (countEl) countEl.textContent = String(count);
+    if (nounEl) nounEl.textContent = count === 1 ? 'item' : 'items';
     if (sizeEl) sizeEl.textContent = recycleHumanBytes(bytes);
     var emptyBtn = document.getElementById('recycle-empty-btn');
     var binIsEmpty = recycleBinTotals().entries === 0;
