@@ -4053,7 +4053,7 @@ mod tests {
             indexer_name: String::new(),
         };
 
-        let aliases = vec!["Monogatari".to_string()];
+        let aliases = vec!["Nisemonogatari".to_string()];
         let gate = GatePrecompute::build(&aliases);
         let preferred_groups: Vec<String> = Vec::new();
         let target = SearchTarget::Single;
@@ -7420,6 +7420,88 @@ mod one_episode_entry_tests {
             // A person still sees it.
             let later = "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]";
             assert!(search.listed(&SearchTarget::Single, later).is_some());
+        }
+    }
+
+    /// The first recap film is called `Re:`, which the word `Recap` in the
+    /// second one's releases begins with. A tag before the film's own name
+    /// keeps its part from `identify`.
+    #[test]
+    fn an_automatic_search_takes_no_second_recap_for_the_first() {
+        let show = related("PARENT", (130003, "Bocchi the Rock!", "TV", 12, 2022));
+        let film = |id, title: &str, english: &str, synonyms: [&str; 3], relations| {
+            let mut film = detail((id, title, "MOVIE", 1, 2024), relations);
+            film.title_english = english.to_string();
+            film.synonyms = synonyms.map(String::from).to_vec();
+            film
+        };
+        let as_related = |relation, film: &AnimeDetail| {
+            let entry = (film.id, film.title_romaji.as_str(), "MOVIE", 1, 2024);
+            let mut entry = related(relation, entry);
+            entry.title_english = film.title_english.clone();
+            entry
+        };
+        let mut first = film(
+            165253,
+            "Bocchi the Rock! Re:",
+            "BOCCHI THE ROCK! Recap Part 1",
+            [
+                "Gekijou Soushuu-hen Bocchi the Rock! - Zenpen",
+                "BOCCHI THE ROCK! Movie 1",
+                "BOCCHI THE ROCK! THEATER COMPILATION",
+            ],
+            vec![show.clone()],
+        );
+        let mut second = film(
+            171099,
+            "Bocchi the Rock! Re:Re:",
+            "BOCCHI THE ROCK! Recap Part 2",
+            [
+                "Gekijou Soushuu-hen Bocchi the Rock! - Kouhen",
+                "BOCCHI THE ROCK! Movie 2",
+                "BOCCHI THE ROCK! THEATER COMPILATION",
+            ],
+            vec![show],
+        );
+        let sequel = as_related("SEQUEL", &second);
+        second.relations.push(as_related("PREQUEL", &first));
+        first.relations.push(sequel);
+
+        for (title, part) in [
+            (
+                "BOCCHI THE ROCK S06E00 BOCCHI THE ROCK Recap Part 1 1080p CR WEB-DL AAC2.0 H 264-VARYG (Bocchi the Rock!, Multi-Subs)",
+                1,
+            ),
+            (
+                "BOCCHI THE ROCK S06E00 BOCCHI THE ROCK Recap Part 2 1080p CR WEB-DL AAC2.0 H 264-VARYG (Bocchi the Rock!, Multi-Subs)",
+                2,
+            ),
+            (
+                "[ToonsHub] BOCCHI THE ROCK! Recap Part 1 (2024) 1080p CR WEB-DL AAC2.0 H.264 (Bocchi the Rock! Re:, Multi-Subs)",
+                1,
+            ),
+            (
+                "[ToonsHub] BOCCHI THE ROCK! Recap Part 2 (2024) 1080p CR WEB-DL AAC2.0 H.264 (Bocchi the Rock! Re:Re:, Multi-Subs)",
+                2,
+            ),
+            (
+                "Bocchi the Rock! Re (2024) 1080p WEB H.265 E-AC-3 -Tsundere-Raws (AMZN) (VOSTFR, Multi-Subs, Bocchi the Rock! Movie)",
+                1,
+            ),
+            (
+                "Bocchi the Rock! Re Re (2024) 1080p WEB H.265 E-AC-3 -Tsundere-Raws (AMZN) (VOSTFR, Multi-Subs, Bocchi the Rock! Movie)",
+                2,
+            ),
+        ] {
+            for (film, own) in [(&first, 1), (&second, 2)] {
+                let search = Search::of(film, &SearchTarget::Single, &[]);
+                assert_eq!(search.takes(title), part == own, "film {own}: {title}");
+                assert_eq!(
+                    takes_by_any_name(film, title),
+                    part == own,
+                    "film {own}: {title}"
+                );
+            }
         }
     }
 

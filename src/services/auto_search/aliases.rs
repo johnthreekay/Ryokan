@@ -30,15 +30,24 @@ pub fn normalize_title(input: &str) -> String {
     let lower = input.to_lowercase();
     let mut cleaned = String::with_capacity(lower.len());
     let mut in_brackets = 0i32;
+    let mut previous = ' ';
 
     for ch in lower.chars() {
         match ch {
             '[' | '(' | '{' => in_brackets += 1,
-            ']' | ')' | '}' => in_brackets = (in_brackets - 1).max(0),
-            _ if in_brackets > 0 => continue,
+            ']' | ')' | '}' => {
+                in_brackets = (in_brackets - 1).max(0);
+                // A year parts what stands around it (`Kanata(2013)HDTV`), a
+                // letter does not (`Gi(a)rlish Number`).
+                if previous.is_ascii_digit() {
+                    cleaned.push(' ');
+                }
+            }
+            _ if in_brackets > 0 => {}
             _ if ch.is_alphanumeric() || ch.is_whitespace() => cleaned.push(ch),
             _ => cleaned.push(' '),
         }
+        previous = ch;
     }
 
     let mut words = cleaned.split_whitespace().peekable();
@@ -1589,7 +1598,7 @@ pub(super) fn best_alias_match(
             continue;
         }
         let alias_tokens = token_set(&normalized_alias);
-        if title.normalized.contains(&normalized_alias) {
+        if holds_name(&title.normalized, &normalized_alias) {
             if !policy.surplus_check
                 || passes_content_surplus_check(
                     title.weighed_against(&normalized_alias, &alias_tokens),
@@ -1627,6 +1636,29 @@ pub(super) fn best_alias_match(
         }
     }
     best
+}
+
+/// Whether `title` has `name` in it, both normalized, without cutting a word
+/// in two: "bocchi the rock re" is not in "bocchi the rock recap part 2".
+///
+/// Only a cut between two letters counts. The variant `show s03` ends inside
+/// the tag of `show s03e06`, `show ova` before the number of `show ova1`, and
+/// kanji and kana have no word breaks. A tag glued to the name (`erasedv2`,
+/// `shows01e05`) is no part of its last word.
+pub(super) fn holds_name(title: &str, name: &str) -> bool {
+    let ends_in_letter = |text: &str| text.ends_with(|c: char| c.is_ascii_alphabetic());
+    let word_goes_on = |rest: &str| {
+        let letters = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let tag = letters <= 2 && rest[letters..].starts_with(|c: char| c.is_ascii_digit());
+        letters > 0 && !tag
+    };
+    title.match_indices(name).any(|(start, _)| {
+        let (before, rest) = (&title[..start], &title[start + name.len()..]);
+        let cut_at_start =
+            ends_in_letter(before) && name.starts_with(|c: char| c.is_ascii_alphabetic());
+        let cut_at_end = ends_in_letter(name) && word_goes_on(rest);
+        !cut_at_start && !cut_at_end
+    })
 }
 
 /// Whether the release names something beyond the series: its series title
@@ -3666,6 +3698,8 @@ mod tests {
             "oshi no ko 05"
         );
         assert_eq!(normalize_title("[]"), "");
+        assert_eq!(normalize_title("Mai-HiME(2004)Blu-ray"), "mai hime blu ray");
+        assert_eq!(normalize_title("Gi(a)rlish Number"), "girlish number");
     }
 
     #[test]
@@ -3696,6 +3730,57 @@ mod tests {
         let title = TitleWords::of(title, &release_title::parse(title));
         assert!(best_alias_match(&title, &aliases, STRICT_ALIAS_POLICY).is_none());
         assert!(best_alias_match(&title, &aliases, RELAXED_ALIAS_POLICY).is_none());
+    }
+
+    #[test]
+    fn a_name_is_not_found_inside_a_word() {
+        for (title, name, held) in [
+            // The last word goes on.
+            (
+                "BOCCHI THE ROCK S06E00 BOCCHI THE ROCK Recap Part 2 1080p CR WEB-DL AAC2.0 H 264-VARYG (Bocchi the Rock!, Multi-Subs)",
+                "Bocchi the Rock! Re:",
+                false,
+            ),
+            (
+                "[Shiniori-Raws] K-ON Batch (BD 1920x1080 x265 10bit FLAC)",
+                "C",
+                false,
+            ),
+            (
+                "[CyC] R-15 Season 1 (BD 1080p x264 Hi10P FLAC)",
+                "EAS",
+                false,
+            ),
+            // One whole place among several is enough.
+            (
+                "[Group] Bocchi the Rock! Recap - Bocchi the Rock! Re [1080p]",
+                "Bocchi the Rock! Re:",
+                true,
+            ),
+            // A number or a tag right behind the name.
+            ("[Group] Show S03E06 [1080p]", "Show S03", true),
+            ("[Group] Show OVA1 [1080p]", "Show OVA", true),
+            (
+                "[Arid] ERASEDv2 [Dual-Audio][BDRip 1920x1080 x264 FLAC]",
+                "ERASED",
+                true,
+            ),
+            ("[Group] ShowS01E05 [1080p]", "Show", true),
+            (
+                "Kyoukai.no.Kanata(2013)HDTV.h264.720p[UTW]",
+                "Kyoukai no Kanata",
+                true,
+            ),
+            // A script without word breaks.
+            (
+                "[Group] 劇場版ぼっち・ざ・ろっく！総集編 [1080p]",
+                "ぼっち・ざ・ろっく！",
+                true,
+            ),
+        ] {
+            let (title, name) = (normalize_title(title), normalize_title(name));
+            assert_eq!(holds_name(&title, &name), held, "{name} in {title}");
+        }
     }
 
     fn jjk_franchise(target: i64) -> Arc<Franchise> {

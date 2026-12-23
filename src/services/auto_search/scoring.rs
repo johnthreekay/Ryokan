@@ -12,6 +12,7 @@ use crate::services::scoring::ScoreComponent;
 use crate::services::seadex;
 use crate::services::source::{self, ClassificationResult, Resolution, Source};
 
+use super::aliases::holds_name;
 use super::{
     IdentityVerdict, MatchKind, SearchTarget, distinctive_overlap_ratio, normalize_title, token_set,
 };
@@ -248,7 +249,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
             let normalized_alias = normalize_title(alias);
             if normalized_alias.is_empty() {
                 0.0
-            } else if normalized_title.contains(&normalized_alias) {
+            } else if holds_name(&normalized_title, &normalized_alias) {
                 1.0
             } else {
                 // The title gate's ratio, so the two agree.
