@@ -1441,6 +1441,9 @@ pub(super) struct TitleWords {
     /// The words of the show's name alone (`release_title`'s
     /// `series_title`).
     name: HashSet<String>,
+    /// The names the title gives the show, normalized: more than one when
+    /// it writes `Name / Other Name`.
+    names: Vec<String>,
     year: Option<String>,
 }
 
@@ -1455,6 +1458,12 @@ impl TitleWords {
                 .as_deref()
                 .map(|name| token_set(&normalize_title(name)))
                 .unwrap_or_default(),
+            names: release
+                .name_zones()
+                .names
+                .iter()
+                .map(|name| normalize_title(name))
+                .collect(),
             year: release.year.map(|year| year.to_string()),
         }
     }
@@ -1463,6 +1472,20 @@ impl TitleWords {
     fn say(&self, name: &str) -> bool {
         let name = normalize_title(name);
         !name.is_empty() && format!(" {} ", self.normalized).contains(&format!(" {name} "))
+    }
+
+    /// Whether every name of the title that has the alias opens with a number
+    /// right before it, which the alias doesn't have: `91 Days` is not DAYS.
+    fn numbers_it_first(&self, alias: &str) -> bool {
+        let mut first = self.names.iter().filter_map(|name| {
+            let ahead = &name[..name.find(alias)?];
+            let numbers = ahead.ends_with(' ')
+                && ahead.split_whitespace().all(|word| {
+                    word.bytes().all(|b| b.is_ascii_digit()) && self.year.as_deref() != Some(word)
+                });
+            Some(numbers)
+        });
+        first.next() == Some(true) && first.all(|numbers| numbers)
     }
 
     /// The words that can make the release another show's: those of the
@@ -1605,11 +1628,12 @@ pub(super) fn best_alias_match(
         let alias_tokens = token_set(&normalized_alias);
         if holds_name(&title.normalized, &normalized_alias) {
             if !policy.surplus_check
-                || passes_content_surplus_check(
-                    title.weighed_against(&normalized_alias, &alias_tokens),
-                    &alias_tokens,
-                    SurplusBudget::FullAlias,
-                )
+                || !title.numbers_it_first(&normalized_alias)
+                    && passes_content_surplus_check(
+                        title.weighed_against(&normalized_alias, &alias_tokens),
+                        &alias_tokens,
+                        SurplusBudget::FullAlias,
+                    )
             {
                 return Some(AliasMatch {
                     kind: MatchKind::Verbatim,
@@ -2610,6 +2634,23 @@ mod tests {
             "[yolerejiju] 91 Days S01 1080p BD AAC 2.0 Hi10P x264 [Audio: DUAL] [Sub: Multi]",
             SearchTarget::Single
         ));
+
+        // Nor with few words around it, unless a second name lacks the number.
+        for (title, target) in [
+            (
+                "[HorribleSubs] 91 Days - 05 [1080p].mkv",
+                SearchTarget::Episode(5),
+            ),
+            (
+                "[HorribleSubs] 91 Days [Unofficial Batch] [480p]",
+                SearchTarget::Single,
+            ),
+        ] {
+            assert!(!takes(&["DAYS"], title, target.clone()), "{title}");
+            assert!(takes(&["91 Days"], title, target), "{title}");
+        }
+        let two_names = "[Group] 2 Shortname / Shortname - 05 [1080p]";
+        assert!(takes(&["Shortname"], two_names, SearchTarget::Episode(5)));
 
         // Another show that has the word in its name, or in an episode's.
         for title in [
