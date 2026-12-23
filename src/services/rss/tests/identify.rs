@@ -1541,24 +1541,56 @@ fn a_season_numbered_on_through_its_parts_reaches_the_later_one() {
 /// older row, and nobody's while the first is not in the library.
 #[test]
 fn a_pack_of_both_parts_is_handed_to_the_first() {
-    let graph: FranchiseGraph = serde_json::from_str(include_str!(
-        "../../../../tests/fixtures/franchises/mushoku-tensei.json"
-    ))
-    .unwrap();
-    let release = item("[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]");
-    /// An AniList id and the episodes before it.
-    type Row = (i64, i32);
-    // The rows in the order they were added.
-    let cases: [(&[Row], Option<i64>); 3] = [
-        (&[(146065, 23), (166873, 12)], Some(146065)),
-        (&[(166873, 12), (146065, 23)], Some(146065)),
-        (&[(166873, 12), (108465, 0), (127720, 11)], None),
+    let mushoku = include_str!("../../../../tests/fixtures/franchises/mushoku-tensei.json");
+    let titan = include_str!("../../../../tests/fixtures/franchises/shingeki-no-kyojin.json");
+    let of_mushoku = (
+        mushoku,
+        "Mushoku Tensei Season 2",
+        "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
+    );
+    // Two seasons before its own, so the second part starts at 50 in the show
+    // and at 13 in the season.
+    let of_titan = (
+        titan,
+        "",
+        "[Group] Shingeki no Kyojin S3 (01-22) (1080p) [Batch]",
+    );
+    // The rows in the order they were added, each with the episodes before it
+    // in the show and in its TVDB season.
+    type Row = (i64, i32, Option<(i32, i32)>);
+    let cases: [(_, &[Row], Option<i64>); 5] = [
+        (
+            of_mushoku,
+            &[(146065, 23, None), (166873, 12, None)],
+            Some(146065),
+        ),
+        (
+            of_mushoku,
+            &[(166873, 12, None), (146065, 23, None)],
+            Some(146065),
+        ),
+        (
+            of_mushoku,
+            &[(166873, 12, None), (108465, 0, None), (127720, 11, None)],
+            None,
+        ),
+        (
+            of_titan,
+            &[(99147, 37, None), (104578, 49, Some((3, 12)))],
+            Some(99147),
+        ),
+        (
+            of_titan,
+            &[(104578, 49, Some((3, 12))), (99147, 37, None)],
+            Some(99147),
+        ),
     ];
-    for (rows, want) in cases {
+    for ((franchise, alternate, release), rows, want) in cases {
+        let graph: FranchiseGraph = serde_json::from_str(franchise).unwrap();
         let library: Vec<SeriesMeta> = rows
             .iter()
             .zip(1..)
-            .map(|(&(anilist_id, before), id)| {
+            .map(|(&(anilist_id, before, in_season), id)| {
                 let node = graph.nodes.iter().find(|n| n.id == anilist_id).unwrap();
                 let mut row = series(
                     id,
@@ -1568,20 +1600,22 @@ fn a_pack_of_both_parts_is_handed_to_the_first() {
                     node.season_year.unwrap(),
                 );
                 row.title_english = node.title_english.clone();
-                row.alternate_titles = "Mushoku Tensei Season 2".to_string();
+                row.alternate_titles = alternate.to_string();
                 row.cumulative_prior_episodes = before;
+                row.cumulative_offset_season = in_season.map(|(season, _)| season);
+                row.cumulative_offset_season_prior = in_season.map(|(_, prior)| prior);
                 meta(&row, &graph)
             })
             .collect();
         // Matched, and not refused as a later part's (`Gates::judge`).
-        let taken = identified_series_match(&release, &library)
+        let taken = identified_series_match(&item(release), &library)
             .found()
             .filter(|m| {
                 let row = library.iter().find(|r| r.series.id == m.series.id);
                 !row.unwrap().joins_a_pack_late(&m.parsed.title)
             })
             .map(|m| m.series.anilist_id);
-        assert_eq!(taken, want, "{rows:?}");
+        assert_eq!(taken, want, "{release}: {rows:?}");
     }
 }
 

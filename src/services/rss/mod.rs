@@ -4848,8 +4848,9 @@ fn is_entry(row: &series::Series, franchise: &identify::Franchise, entry: i64) -
 
 /// The first part of a season in two entries, for a pack of both parts that
 /// the matcher gave the second. The season's name names both, so the row
-/// added first wins, and as the second part it can't take the pack
-/// (`Gates::judge`).
+/// added first wins. The second part is refused the pack (`Gates::judge`),
+/// or gets nothing of it where the files have bare numbers. Grabbed for the
+/// first, the import files both parts.
 ///
 /// Only a row of the same franchise that the pack is known to begin with. One
 /// that is merely not refused can be another show the title fits: `Lupin the
@@ -4863,7 +4864,11 @@ fn first_part_of_pack(
     all_meta
         .iter()
         .find(|m| m.series.id == winner.series.id)
-        .filter(|m| m.joins_a_pack_late(title))?;
+        .filter(|m| {
+            let numbers = title.for_series(&m.anchors).episodes;
+            m.joins_a_pack_late(title)
+                || m.series.numbering().pack_spans_its_season(title, &numbers)
+        })?;
     best_series_match_among(item, all_meta, |m| {
         m.begins_a_two_part_pack(title)
             && m.franchise.as_ref().is_some_and(|f| {

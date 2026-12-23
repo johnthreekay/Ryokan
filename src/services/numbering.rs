@@ -818,6 +818,35 @@ impl Numbering {
             && self.own_count.is_some_and(|count| last > count)
     }
 
+    /// [`Numbering::pack_spans_entries`] by the season `release` gives, which
+    /// counts from its own start: `S2 (01-25)` holds the thirteen episodes
+    /// before Re:Zero 2nd Season Part 2 and its twelve, 38 episodes into the
+    /// show. A title that names a part as well is that part's own (`2nd
+    /// Season Part 2 (01-14)`, two extras at the end).
+    ///
+    /// It says where the pack begins, not that the series can't take it:
+    /// where its files give the season (`S02E14`), the import places them.
+    pub fn pack_spans_its_season(
+        &self,
+        release: &crate::services::release_title::ParsedTitle,
+        numbers: &HashSet<i32>,
+    ) -> bool {
+        let (Some(&first), Some(&last)) = (numbers.iter().min(), numbers.iter().max()) else {
+            return false;
+        };
+        let seasons = &release.seasons;
+        let names_a_part =
+            seasons.part.is_some() && !seasons.part_is_volume && seasons.parts.is_empty();
+        let before = release
+            .season_hint()
+            .filter(|_| !seasons.hint_only && !names_a_part)
+            .and_then(|season| self.tag_prior(season));
+        release.is_batch()
+            && season_tag(release).is_none()
+            && before.is_some_and(|before| first <= before && last.saturating_sub(before) >= first)
+            && self.own_count.is_some_and(|count| last > count)
+    }
+
     /// True when a release whose seasons `parsed` reads may be this
     /// series under the season gate: its own `expected` season, or the
     /// TVDB season its tags count on in (`S06E07` for Steel Ball Run 2nd -
@@ -954,6 +983,46 @@ mod tests {
         assert!(!spans(Numbering::relative().with_own_count(Some(12)), both));
         let split = Numbering::resolve(12, OffsetSource::Split, NumberingSetting::Automatic);
         assert!(!spans(split.with_own_count(Some(12)), both));
+    }
+
+    #[test]
+    fn a_pack_of_the_named_season_spans_its_parts() {
+        let second_part = Numbering::either(38)
+            .with_own_count(Some(12))
+            .with_tag_season(Some(TagSeason {
+                season: 2,
+                prior: 13,
+            }));
+        let spans = |title: &str| {
+            let release = crate::services::release_title::parse(title);
+            let anchors = crate::services::release_title::SeriesAnchors::default();
+            let numbers = release.for_series(&anchors).episodes;
+            assert!(numbers.len() > 2, "{title}");
+            second_part.pack_spans_its_season(&release, &numbers)
+        };
+        for title in [
+            "[Group] Show S2 (01-25) (1080p) [Batch]",
+            "[Group] Show 2nd Season (01-25) (1080p) [Batch]",
+            "[Group] Show S2 Part 1+2 (01-25) (1080p) [Batch]",
+        ] {
+            assert!(spans(title), "{title}");
+        }
+        for title in [
+            // Its own episodes, counted from the season's start, the part's
+            // and the show's.
+            "[Group] Show S2 (14-25) (1080p) [Batch]",
+            "[Group] Show S2 (01-12) (1080p) [Batch]",
+            "[Group] Show S2 (39-50) (1080p) [Batch]",
+            // With two extras at the end.
+            "[Group] Show 2nd Season Part 2 (01-14) [Batch]",
+            // The first part's.
+            "[Group] Show S2 (01-13) (1080p) [Batch]",
+            // The first season's, which has as many.
+            "[Group] Show S1 (01-25) (1080p) [Batch]",
+            "[Group] Show (01-25) (1080p) [Batch]",
+        ] {
+            assert!(!spans(title), "{title}");
+        }
     }
 
     #[test]

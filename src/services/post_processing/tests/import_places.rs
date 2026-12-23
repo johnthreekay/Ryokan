@@ -1135,7 +1135,9 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
     use crate::services::anilist::RelatedEntry;
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The entry, the season before it, and the season's other half.
+    // The entry, the season before it, the season's other half, and the
+    // episodes before that in the show and in the season where it is in the
+    // library already.
     let cases = [
         (
             "mushoku",
@@ -1143,7 +1145,11 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             "[SubsPlease] Mushoku Tensei S2 - {}v2 (1080p).mkv",
             ("Mushoku Tensei: Jobless Reincarnation Season 2", 12, 23),
             ("Mushoku Tensei: Jobless Reincarnation Cour 2", 12),
-            "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+            (
+                "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+                12,
+                None,
+            ),
         ),
         (
             "jojo",
@@ -1151,7 +1157,23 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             "[G] JoJo's Bizarre Adventure - Stardust Crusaders - {} [720p].mkv",
             ("JoJo's Bizarre Adventure: Stardust Crusaders", 24, 26),
             ("JoJo's Bizarre Adventure (TV)", 26),
-            "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+            (
+                "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+                24,
+                None,
+            ),
+        ),
+        (
+            "rezero",
+            "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 (01-25) (1080p) [Batch]",
+            "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 - {} (1080p).mkv",
+            ("Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season", 13, 25),
+            ("Re:Zero kara Hajimeru Isekai Seikatsu", 25),
+            (
+                "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2",
+                12,
+                Some((38, 13)),
+            ),
         ),
     ];
     // Nothing here reaches a provider.
@@ -1162,8 +1184,8 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
     ] {
         unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
     }
-    for (hash, pack, file, (title, count, offset), before, after) in cases {
-        let names: Vec<String> = (1..=2 * count)
+    for (hash, pack, file, (title, count, offset), before, (after, rest, in_library)) in cases {
+        let names: Vec<String> = (1..=count + rest)
             .map(|n| file.replace("{}", &format!("{n:02}")))
             .collect();
         let files: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -1209,11 +1231,27 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
         };
         detail.relations = vec![
             related(2, before.0, before.1, "PREQUEL"),
-            related(3, after, count, "SEQUEL"),
+            related(3, after, rest, "SEQUEL"),
         ];
         metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
             .await
             .unwrap();
+
+        if let Some((in_show, in_season)) = in_library {
+            let second = crate::test_support::seed_series(&fx.db, 3, after).await;
+            sqlx::query(
+                "UPDATE series SET format = 'TV', episodes = ?, cumulative_prior_episodes = ?, \
+                 cumulative_offset_known = 1, cumulative_offset_source = 'walk', \
+                 cumulative_offset_season = 2, cumulative_offset_season_prior = ? WHERE id = ?",
+            )
+            .bind(rest)
+            .bind(in_show)
+            .bind(in_season)
+            .bind(second)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        }
 
         post_processing::run_once(&fx.state).await;
 
@@ -1222,7 +1260,7 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             "imported",
             "{pack}"
         );
-        for anilist_id in [1, 3] {
+        for (anilist_id, count) in [(1, count), (3, rest)] {
             let landed: Vec<i32> = sqlx::query_scalar(
                 "SELECT t.episode_number FROM episode_quality_tags t \
                  JOIN series s ON s.id = t.series_id \
@@ -1232,7 +1270,8 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             .fetch_all(&fx.db)
             .await
             .unwrap();
-            assert_eq!(landed, own, "{pack}: entry {anilist_id}");
+            let whole: Vec<i32> = (1..=count).collect();
+            assert_eq!(landed, whole, "{pack}: entry {anilist_id}");
         }
     }
 }

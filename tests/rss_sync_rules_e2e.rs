@@ -4789,29 +4789,74 @@ async fn a_tagged_range_past_a_later_parts_end_is_not_sent_for_it() {
     }
 }
 
-/// AniList has Mushoku Tensei's second season as two entries of twelve:
-/// each with its id, title and the episodes before it.
-const FIRST_PART: (i64, &str, i32) = (146065, "Mushoku Tensei: Jobless Reincarnation Season 2", 23);
-const SECOND_PART: (i64, &str, i32) = (
-    166873,
-    "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
-    12,
-);
-const BOTH_PARTS: &str = "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]";
+/// One of the two entries AniList has a season as.
+#[derive(Clone, Copy)]
+struct Part {
+    id: i64,
+    title: &'static str,
+    episodes: i32,
+    /// The episodes before it in the show, and in its season.
+    before: i32,
+    in_season: i32,
+}
+
+/// A second season in two parts and a pack of both.
+struct TwoParts {
+    first: Part,
+    second: Part,
+    pack: &'static str,
+}
+
+const MUSHOKU_TENSEI_2: TwoParts = TwoParts {
+    first: Part {
+        id: 146065,
+        title: "Mushoku Tensei: Jobless Reincarnation Season 2",
+        episodes: 12,
+        before: 23,
+        in_season: 0,
+    },
+    second: Part {
+        id: 166873,
+        title: "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+        episodes: 12,
+        before: 12,
+        in_season: 12,
+    },
+    pack: "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
+};
+/// Its second part counts from another number in the show than in the season.
+const RE_ZERO_2: TwoParts = TwoParts {
+    first: Part {
+        id: 108632,
+        title: "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season",
+        episodes: 13,
+        before: 25,
+        in_season: 0,
+    },
+    second: Part {
+        id: 119661,
+        title: "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2",
+        episodes: 12,
+        before: 38,
+        in_season: 13,
+    },
+    pack: "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 (01-25) (1080p) [Batch]",
+};
 
 /// Adds one of the two parts, the other its `relation`.
-async fn add_part(
-    rig: &Rig,
-    own: (i64, &str, i32),
-    other: (i64, &str, i32),
-    relation: &str,
-) -> i64 {
-    let id = rig.series(own.0, own.1, 12, "FINISHED").await;
+async fn add_part(rig: &Rig, own: Part, other: Part, relation: &str) -> i64 {
+    let id = rig
+        .series(own.id, own.title, own.episodes, "FINISHED")
+        .await;
+    let in_season = (own.in_season > 0).then_some(own.in_season);
     sqlx::query(
         "UPDATE series SET format = 'TV', cumulative_prior_episodes = ?, \
-         cumulative_offset_known = 1, cumulative_offset_source = 'walk' WHERE id = ?",
+         cumulative_offset_known = 1, cumulative_offset_source = 'walk', \
+         cumulative_offset_season = ?, cumulative_offset_season_prior = ? WHERE id = ?",
     )
-    .bind(own.2)
+    .bind(own.before)
+    .bind(in_season.map(|_| 2))
+    .bind(in_season)
     .bind(id)
     .execute(&rig.db)
     .await
@@ -4819,11 +4864,11 @@ async fn add_part(
     cache_detail(
         rig,
         id,
-        own.0,
-        own.1,
+        own.id,
+        own.title,
         "TV",
         2023,
-        (other.0, other.1, "TV", 12, 2024, relation),
+        (other.id, other.title, "TV", other.episodes, 2024, relation),
     )
     .await;
     let mut detail = ryokan::models::metadata_cache::get_by_series_id(&rig.db, id)
@@ -4831,8 +4876,8 @@ async fn add_part(
         .unwrap()
         .unwrap()
         .detail;
-    detail.episodes = Some(12);
-    ryokan::models::metadata_cache::upsert(&rig.db, id, own.0, None, &detail)
+    detail.episodes = Some(own.episodes);
+    ryokan::models::metadata_cache::upsert(&rig.db, id, own.id, None, &detail)
         .await
         .unwrap();
     id
@@ -4842,24 +4887,29 @@ async fn add_part(
 /// season and this one has the same numbers.
 #[tokio::test]
 async fn a_pack_of_a_season_in_two_entries_goes_to_the_first() {
+    let TwoParts {
+        first,
+        second,
+        pack,
+    } = MUSHOKU_TENSEI_2;
     for (own, other, relation, taken) in [
-        (FIRST_PART, SECOND_PART, "SEQUEL", true),
-        (SECOND_PART, FIRST_PART, "PREQUEL", false),
+        (first, second, "SEQUEL", true),
+        (second, first, "PREQUEL", false),
     ] {
         let rig = Rig::new().await;
         add_part(&rig, own, other, relation).await;
-        rig.serve(&[item(BOTH_PARTS, &hash(0x77))]).await;
+        rig.serve(&[item(pack, &hash(0x77))]).await;
         rig.sync().await;
         let want: Vec<String> = taken.then(|| hash(0x77)).into_iter().collect();
         let decisions = rig.decisions().await;
-        assert_eq!(rig.client.added(), want, "{}\n{decisions:#?}", own.1);
+        assert_eq!(rig.client.added(), want, "{}\n{decisions:#?}", own.title);
         assert_eq!(
             decisions
                 .iter()
                 .any(|d| d.contains("Holds earlier seasons too")),
             !taken,
             "{}\n{decisions:#?}",
-            own.1
+            own.title
         );
     }
 }
@@ -4868,40 +4918,48 @@ async fn a_pack_of_a_season_in_two_entries_goes_to_the_first() {
 /// added first, and only when the first wants it.
 #[tokio::test]
 async fn a_pack_of_both_parts_is_the_firsts_whichever_was_added_first() {
-    for second_added_first in [false, true] {
-        for unmonitored in [None, Some(SECOND_PART.0), Some(FIRST_PART.0)] {
-            let rig = Rig::new().await;
-            let second = async || add_part(&rig, SECOND_PART, FIRST_PART, "PREQUEL").await;
-            if second_added_first {
-                second().await;
-            }
-            let first = add_part(&rig, FIRST_PART, SECOND_PART, "SEQUEL").await;
-            if !second_added_first {
-                second().await;
-            }
-            sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE anilist_id = ?")
-                .bind(unmonitored)
-                .execute(&rig.db)
-                .await
-                .unwrap();
-            rig.serve(&[item(BOTH_PARTS, &hash(0x78))]).await;
-            rig.sync().await;
+    for TwoParts {
+        first,
+        second,
+        pack,
+    } in [MUSHOKU_TENSEI_2, RE_ZERO_2]
+    {
+        for second_added_first in [false, true] {
+            for unmonitored in [None, Some(second.id), Some(first.id)] {
+                let rig = Rig::new().await;
+                let add_second = async || add_part(&rig, second, first, "PREQUEL").await;
+                if second_added_first {
+                    add_second().await;
+                }
+                let first_row = add_part(&rig, first, second, "SEQUEL").await;
+                if !second_added_first {
+                    add_second().await;
+                }
+                sqlx::query("UPDATE series SET monitor_mode = 'none' WHERE anilist_id = ?")
+                    .bind(unmonitored)
+                    .execute(&rig.db)
+                    .await
+                    .unwrap();
+                rig.serve(&[item(pack, &hash(0x78))]).await;
+                rig.sync().await;
 
-            let taken_for: Vec<i64> = sqlx::query_scalar("SELECT series_id FROM grabbed_torrents")
-                .fetch_all(&rig.db)
-                .await
-                .unwrap();
-            let want = if unmonitored == Some(FIRST_PART.0) {
-                vec![]
-            } else {
-                vec![first]
-            };
-            let decisions = rig.decisions().await;
-            assert_eq!(
-                taken_for, want,
-                "second first: {second_added_first}, unmonitored: {unmonitored:?}\n{decisions:#?}"
-            );
-            assert_eq!(rig.client.added().len(), want.len());
+                let taken_for: Vec<i64> =
+                    sqlx::query_scalar("SELECT series_id FROM grabbed_torrents")
+                        .fetch_all(&rig.db)
+                        .await
+                        .unwrap();
+                let want = if unmonitored == Some(first.id) {
+                    vec![]
+                } else {
+                    vec![first_row]
+                };
+                let decisions = rig.decisions().await;
+                assert_eq!(
+                    taken_for, want,
+                    "{pack}, second first: {second_added_first}, unmonitored: {unmonitored:?}\n{decisions:#?}"
+                );
+                assert_eq!(rig.client.added().len(), want.len());
+            }
         }
     }
 }
