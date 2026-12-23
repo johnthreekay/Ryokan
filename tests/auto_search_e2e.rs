@@ -6148,6 +6148,87 @@ async fn the_batch_auto_grab_takes_only_an_allowed_groups_pack() {
             "Group not in the group filter: Other".to_string()
         )]
     );
+
+    // Its pack failed before (Mark failed, or a misgrab).
+    const PACK: &str = "[Group] Pack Show 01-12 (1080p) [Batch]";
+    const HASH: &str = "f330f330f330f330f330f330f330f330f330f330";
+    let series_id: i64 = sqlx::query_scalar("SELECT id FROM series")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    let grab =
+        ryokan::test_support::seed_grabbed_torrent(&state.db, series_id, HASH, PACK, &[1]).await;
+    ryokan::test_support::mark_failed(&state.db, grab, "misgrab")
+        .await
+        .unwrap();
+    let (best, _) = ryokan::services::auto_search::find_best_batch_for_target(
+        &state.db,
+        &detail,
+        &default_config(),
+        &SearchTarget::Single,
+        &cfs,
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(best.map(|b| b.title), None);
+    unset_nyaa_base();
+}
+
+/// The settings that keep a release out of an automatic search, however it
+/// ranks: a Custom Format minimum (there is no format here, so every
+/// release totals 0), and BluRay only for a finished series.
+#[tokio::test]
+async fn an_automatic_search_takes_nothing_the_settings_rule_out() {
+    const EPISODE: &str = "[Group] Rule Show - 03 (1080p) [WEB-DL].mkv";
+    const PACK: &str = "[Group] Rule Show 01-12 (1080p WEB-DL) [Batch]";
+    let _gate = ENV_LOCK.lock().await;
+    let rows = [
+        ("0a30a30a30a30a30a30a30a30a30a30a30a30a30", EPISODE),
+        ("0b30b30b30b30b30b30b30b30b30b30b30b30b30", PACK),
+    ]
+    .map(|(hash, title)| nyaa_row(hash, 360, title, "4.0 GiB", 50))
+    .concat();
+    let (_server, state) = mock_every_query(&rows, 3313, "Rule Show", "").await;
+    let detail = detail_for(3313, "Rule Show");
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    for (minimum, finished, taken) in [
+        (0, "same_as_airing", true),
+        (600, "same_as_airing", false),
+        (0, "bd_only", false),
+    ] {
+        let cfg = Config {
+            custom_format_minimum_score: minimum,
+            finished_series_quality: finished.into(),
+            ..default_config()
+        };
+        let episode = find_best_for_target(
+            &state.db,
+            &detail,
+            &cfg,
+            &SearchTarget::Episode(3),
+            false,
+            false,
+            &cfs,
+            &state.indexers,
+            None,
+            Asked::Automatically,
+        )
+        .await;
+        let (pack, _) = ryokan::services::auto_search::find_best_batch_for_target(
+            &state.db,
+            &detail,
+            &cfg,
+            &SearchTarget::Single,
+            &cfs,
+            &state.indexers,
+        )
+        .await;
+        assert_eq!(
+            [episode, pack].map(|best| best.map(|b| b.title)),
+            [EPISODE, PACK].map(|title| taken.then(|| title.to_string())),
+            "minimum {minimum}, {finished}"
+        );
+    }
     unset_nyaa_base();
 }
 
@@ -7467,7 +7548,8 @@ async fn the_batch_button_grabs_no_pack_that_brings_nothing() {
 }
 
 /// With "Upgrades from private trackers" off, the button names that setting
-/// only for a pack that would be an upgrade without it.
+/// only for a pack that would be an upgrade without it. With the series'
+/// Upgrades off, no pack is one.
 #[tokio::test]
 async fn the_batch_button_says_when_only_the_private_tracker_is_in_the_way() {
     let _gate = ENV_LOCK.lock().await;
@@ -7488,10 +7570,11 @@ async fn the_batch_button_says_when_only_the_private_tracker_is_in_the_way() {
     let private = "It has no episode you're missing. It has an upgrade for the ones you have, but \
                    it is from a private tracker, and Upgrades from private trackers is off for \
                    this series.";
-    for (on_disk, allowed, refused) in [
-        (worse, false, Some(private)),
-        (better, false, Some(no_upgrade)),
-        (worse, true, None),
+    for (on_disk, upgrades, private_upgrades, refused) in [
+        (worse, true, false, Some(private)),
+        (better, true, false, Some(no_upgrade)),
+        (worse, false, true, Some(no_upgrade)),
+        (worse, true, true, None),
     ] {
         let files = [(1, on_disk), (2, on_disk), (3, on_disk)];
         let cfg = Config {
@@ -7522,7 +7605,10 @@ async fn the_batch_button_says_when_only_the_private_tracker_is_in_the_way() {
         .await
         .unwrap();
         ryokan::services::indexers::refresh_cache_in_place(&state.indexers, &state.db).await;
-        ryokan::models::series::update_allow_pt_upgrades(&state.db, series_id, allowed)
+        ryokan::models::series::update_allow_upgrades(&state.db, series_id, upgrades)
+            .await
+            .unwrap();
+        ryokan::models::series::update_allow_pt_upgrades(&state.db, series_id, private_upgrades)
             .await
             .unwrap();
         let pressed = ryokan::handlers::library::search::search_batch_releases(
@@ -9682,6 +9768,51 @@ async fn a_seadex_pick_of_another_episode_is_not_grabbed_for_this_one() {
     }
 }
 
+#[tokio::test]
+async fn an_episode_search_takes_no_pack_of_seadexs_or_an_indexers() {
+    let _gate = ENV_LOCK.lock().await;
+    const PACK: &str = "[Grp] Dex Show - 02-03 [BD 1080p][Batch]";
+    let tracker = MockServer::start().await;
+    let listed = torznab_items(&[(PACK, format!("{:040x}", 0x8210))]);
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(listed))
+        .mount(&tracker)
+        .await;
+    for (anilist_id, curated) in [(9832, true), (9833, false)] {
+        let _nyaa = nyaa_listing(&[]).await;
+        let cfg = Config {
+            seadex_enabled: curated,
+            ..default_config()
+        };
+        let (state, series_id, client, _root) =
+            series_on_disk(anilist_id, "Dex Show", &[], cfg).await;
+        if curated {
+            let hash = format!("{:040x}", 0x8211);
+            let mut pick = seadex_pick(PACK, &hash);
+            pick.is_batch = true;
+            warm_seadex(&state.db, anilist_id, &hash, &[pick]).await;
+        } else {
+            add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+        }
+
+        let axum::response::Json(report) = auto_search_episode(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((series_id, 2)),
+            axum::extract::Query(AutoSearchQuery::default()),
+        )
+        .await
+        .expect("episode search");
+        assert!(
+            report.grabbed.is_empty(),
+            "curated={curated} {report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+        assert!(client.add_calls().is_empty());
+    }
+    unset_nyaa_base();
+}
+
 // ─── Base scoring of indexer results, and the subs preference ──────
 
 /// A torznab answer holding `items` (`(title, info hash)`), 22 seeders
@@ -10548,6 +10679,36 @@ async fn a_series_search_leaves_an_episode_another_path_grabbed_meanwhile() {
     unset_nyaa_base();
 }
 
+/// Nothing could record the download, so it is not begun.
+#[tokio::test]
+async fn a_release_chosen_for_a_series_removed_meanwhile_is_not_sent() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[("[Grp] Gone Show - 02 [BD 1080p].mkv", 0x8821)]).await;
+    let (state, series_id, client, _root) =
+        series_on_disk(9886, "Gone Show", &[(2, "(720p) [WEB]")], default_config()).await;
+    ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, 2, true)
+        .await
+        .unwrap();
+    // The removal comes between the choice, which is logged, and the grab.
+    sqlx::query(
+        "CREATE TRIGGER removed AFTER INSERT ON logs WHEN NEW.message LIKE '%: upgrading (%' \
+         BEGIN DELETE FROM series; END",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    let report = search_series(&state, series_id).await;
+
+    assert!(
+        report.cancelled && report.grabbed.is_empty(),
+        "{report:?}\n{}",
+        dump_logs(&state.db).await
+    );
+    assert!(client.add_calls().is_empty());
+    unset_nyaa_base();
+}
+
 #[tokio::test]
 async fn the_upgrade_sweep_leaves_an_episode_another_path_grabbed_meanwhile() {
     let _gate = ENV_LOCK.lock().await;
@@ -10899,8 +11060,16 @@ async fn a_subtitle_file_is_not_taken_as_a_pack() {
     // is not grabbed and doesn't end the series search.
     let _gate = ENV_LOCK.lock().await;
     let _nyaa = nyaa_listing(&[("[Grp] Sub Show 01-02.ass", 0x8601)]).await;
+    let tracker = MockServer::start().await;
+    let listed = torznab_items(&[("[Grp2] Sub Show 01-02.srt", format!("{:040x}", 0x8602))]);
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(listed))
+        .mount(&tracker)
+        .await;
     let (state, series_id, client, _root) =
         series_on_disk(9860, "Sub Show", &[], default_config()).await;
+    add_torznab(&state, "Prowlarr", &tracker.uri()).await;
     for episode in [1, 2] {
         ryokan::models::monitoring::set_episode_monitored(&state.db, series_id, episode, true)
             .await
@@ -12416,7 +12585,15 @@ async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
         .mount(&server)
         .await;
     set_nyaa_base(&server.uri());
+    let tracker = MockServer::start().await;
+    let listed = torznab_items(&[(special, "3".repeat(40)), (pack, "4".repeat(40))]);
+    Mock::given(method("GET"))
+        .and(path("/api"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(listed))
+        .mount(&tracker)
+        .await;
     let state = build_state().await;
+    add_torznab(&state, "Prowlarr", &tracker.uri()).await;
     let mut detail = detail_for(137667, "Guimi Zhi Zhu: Xiaochou Pian");
     detail.title_english = "Lord of Mysteries".into();
     detail.format = "ONA".into();

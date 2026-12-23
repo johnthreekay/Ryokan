@@ -834,6 +834,28 @@ async fn the_series_list_lifts_the_global_block_for_its_groups() {
 }
 
 #[tokio::test]
+async fn a_push_under_the_custom_format_minimum_is_skipped() {
+    // No Custom Format here, so the total is 0.
+    let (app, db, seen) = watched_app(Answer::Accept).await;
+    for (minimum, grabs) in [(600, 0), (0, 1)] {
+        sqlx::query("UPDATE config SET custom_format_minimum_score = ? WHERE id = 1")
+            .bind(minimum)
+            .execute(&db)
+            .await
+            .unwrap();
+        let (status, body) = post_payload(app.clone(), &push_from("GroupA")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            body.contains("Custom Format score 0 is under the minimum of 600"),
+            grabs == 0,
+            "body: {body}"
+        );
+        assert_eq!(seen.lock().unwrap().is_empty(), grabs == 0);
+        assert_eq!(grab_rows(&db).await.len(), grabs, "body: {body}");
+    }
+}
+
+#[tokio::test]
 async fn a_pushed_dub_is_skipped_only_when_subs_are_preferred() {
     let dub = push("[GroupA] Test Show - 04 [English Dub] [1080p]", 'a');
     let (app, db, seen) = watched_app(Answer::Accept).await;

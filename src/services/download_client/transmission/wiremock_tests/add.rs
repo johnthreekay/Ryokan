@@ -257,6 +257,45 @@ async fn add_with_file_filter_adds_running_and_narrows_to_the_pick() {
     );
 }
 
+/// A pack an earlier grab narrowed to its first file gains the pick, and
+/// the first file stays wanted.
+#[tokio::test]
+async fn narrowing_again_only_adds_to_the_wanted_files() {
+    let (server, client) = new_fixture().await;
+    let added = json!({"torrent-duplicate": {"id": 1, "name": "t", "hashString": HASH}});
+    install_rpc(&server, "torrent-add", added).await;
+    install_rpc(&server, "torrent-start", json!({})).await;
+    install_rpc(&server, "torrent-set", json!({})).await;
+    install_rpc(
+        &server,
+        "torrent-get",
+        json!({
+            "torrents": [{
+                "hashString": HASH,
+                "files": [
+                    {"name": "pack/Show - 01.mkv", "length": 1, "bytesCompleted": 1},
+                    {"name": "pack/Show - 02.mkv", "length": 1, "bytesCompleted": 0},
+                    {"name": "pack/Show - 03.mkv", "length": 1, "bytesCompleted": 0},
+                ],
+                "fileStats": [{"wanted": true}, {"wanted": false}, {"wanted": false}],
+            }],
+        }),
+    )
+    .await;
+
+    client
+        .add_torrent_with_file_filter(MAGNET, HASH, &mut |_| Some(vec![1]))
+        .await
+        .expect("narrowing again");
+
+    let picks: Vec<serde_json::Value> = calls_to(&server, "torrent-set")
+        .await
+        .into_iter()
+        .filter(|arguments| arguments.to_string().contains("files-"))
+        .collect();
+    assert_eq!(picks, [json!({"ids": [HASH], "files-wanted": [1]})]);
+}
+
 #[tokio::test]
 async fn add_error_result_string_propagates_to_caller() {
     let (server, client) = new_fixture().await;

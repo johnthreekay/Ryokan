@@ -310,6 +310,58 @@ fn a_private_trackers_item_replaces_nothing_unless_the_series_allows_it() {
 }
 
 #[test]
+fn a_file_that_is_unclear_pinned_or_holds_more_is_not_replaced() {
+    // A BluRay for a WEB file, taken when nothing else is known of the
+    // file.
+    let policy = bluray_policy();
+    let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
+    let found = series("RELEASING");
+    let item = item_with("[Group] Test Series - 01 (BD 1080p)", false);
+    let decide = |last: i32, pinned: bool, unclear: &HashSet<i32>| {
+        let mut file = disk_file(1, "WEB-1080p");
+        file.episode_last = last;
+        let (ep, mut tag) = web_tag(1);
+        tag.manual_override = pinned;
+        evaluate_candidate(
+            &found,
+            &item,
+            &incoming,
+            &[file],
+            &HashSet::from([1]),
+            &HashSet::from([1]),
+            &UpgradeGate {
+                unclear,
+                ..gate(&policy, &item)
+            },
+            &HashMap::from([(ep, tag)]),
+        )
+        .reject_reason
+    };
+
+    assert_eq!(decide(1, false, &NONE_UNCLEAR), None);
+    for (last, pinned, unclear, why) in [
+        (
+            1,
+            false,
+            HashSet::from([1]),
+            "Existing file may not be this series' episode",
+        ),
+        (1, true, HashSet::new(), "Existing file is pinned"),
+        (
+            2,
+            false,
+            HashSet::new(),
+            "Existing file holds episodes this release does not cover",
+        ),
+    ] {
+        assert_eq!(
+            decide(last, pinned, &unclear),
+            Some(format!("Episode is already on disk: {why}"))
+        );
+    }
+}
+
+#[test]
 fn batch_with_full_coverage_is_accepted() {
     // Every covered episode actionable: 1 upgradeable, 2 and 3 missing.
     let policy = bluray_policy();

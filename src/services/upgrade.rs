@@ -2383,37 +2383,66 @@ mod tests {
         assert_eq!(summary.episodes_checked, 3);
     }
 
-    /// Write episode 1's tag row for `title`: BluRay 1080p Remux, above
-    /// the pack on offer, pinned or not.
-    async fn tag_first_episode_as_remux(db: &sqlx::SqlitePool, title: &str, pinned: bool) {
-        sqlx::query(
-            "INSERT INTO episode_quality_tags \
-             (series_id, episode_number, quality_tag, source, resolution, is_remux, is_bdmv, \
-              manual_override, state) \
-             SELECT id, 1, 'BluRay-1080p Remux', 'BluRay', '1080p', 1, 0, ?, 'completed' \
-             FROM series WHERE title = ?",
-        )
-        .bind(pinned)
-        .bind(title)
-        .execute(db)
-        .await
-        .unwrap();
-    }
-
     #[tokio::test]
     async fn a_pack_is_judged_against_every_episode_it_covers() {
-        // Episode 1 is a pinned Remux in one series and an unpinned Remux
-        // in another; episodes 2 and 3 are under the cutoff. The 01-03
-        // pack must be judged against episode 1 too.
+        // The 01-03 pack betters every file but one: episode 1 is pinned,
+        // or a Remux, or may be another season's, or the last file holds an
+        // episode the pack lacks.
         let _serial = UPGRADE_TEST_SERIALIZER.lock().await;
         let fixture = failing_client_fixture(
-            &["Pin Show", "Remux Show", "Plain Show"],
+            &[
+                "Pin Show",
+                "Remux Show",
+                "Span Show",
+                "Tag Show",
+                "Plain Show",
+            ],
             "qbit add rejected url=magnet:?xt=urn:btih:x: qBit returned 'Fails.'",
             true,
         )
         .await;
-        tag_first_episode_as_remux(&fixture.db, "Pin Show", true).await;
-        tag_first_episode_as_remux(&fixture.db, "Remux Show", false).await;
+        for (title, tag, source, resolution, remux, pinned) in [
+            ("Pin Show", "WEB-720p", "Web", "720p", false, true),
+            (
+                "Remux Show",
+                "BluRay-1080p Remux",
+                "BluRay",
+                "1080p",
+                true,
+                false,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO episode_quality_tags \
+                 (series_id, episode_number, quality_tag, source, resolution, is_remux, is_bdmv, \
+                  manual_override, state) \
+                 SELECT id, 1, ?, ?, ?, ?, 0, ?, 'completed' FROM series WHERE title = ?",
+            )
+            .bind(tag)
+            .bind(source)
+            .bind(resolution)
+            .bind(remux)
+            .bind(pinned)
+            .bind(title)
+            .execute(&fixture.db)
+            .await
+            .unwrap();
+        }
+        for (show, file, renamed) in [("Span Show", "03", "03-04"), ("Tag Show", "01", "S02E01")] {
+            let folder = fixture._media_root.path().join(show);
+            std::fs::rename(
+                folder.join(format!("{show} - {file} (720p) [WEB].mkv")),
+                folder.join(format!("{show} - {renamed} (720p) [WEB].mkv")),
+            )
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE series_metadata_cache SET detail_json = json_set(detail_json, '$.episodes', 4) \
+             WHERE provider_id = 7202",
+        )
+        .execute(&fixture.db)
+        .await
+        .unwrap();
 
         let (summary, _) = fixture.run().await;
         let attempts: Vec<String> = sqlx::query_scalar(
@@ -2429,7 +2458,7 @@ mod tests {
             "{}",
             summary.detail
         );
-        assert_eq!(fixture.client.sent(), [7102]);
+        assert_eq!(fixture.client.sent(), [7104]);
     }
 
     #[tokio::test]

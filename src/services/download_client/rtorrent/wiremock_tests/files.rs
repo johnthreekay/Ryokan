@@ -4,7 +4,7 @@
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::{install_xmlrpc, int_response, new_fixture};
+use super::fixture::{array_response, calls, install_xmlrpc, int_response, new_fixture};
 use crate::services::download_client::test_helpers::RtorrentItem;
 use crate::services::download_client::{DownloadClient, compute_content_path};
 
@@ -244,4 +244,53 @@ async fn a_narrowed_pack_is_picked_from_by_the_names_get_files_gives() {
         .collect();
     assert_eq!(offered, listed);
     assert_eq!(offered[0], format!("{PACK}/{}", PACK_FILES[0]));
+}
+
+/// Each file is told by its own index: the pick is wanted and the rest are
+/// not. A pack an earlier grab narrowed only gains the pick.
+#[tokio::test]
+async fn narrowing_wants_the_picked_file_and_leaves_an_earlier_pick_wanted() {
+    for (priorities, told) in [
+        ([1, 1, 1], vec![(0, 0), (1, 1), (2, 0)]),
+        ([1, 0, 0], vec![(1, 1)]),
+    ] {
+        let item = RtorrentItem::pack(HASH_LC, "/downloads", PACK, PACK_FILES);
+        let (server, client) = item.serve().await;
+        let rows = priorities.map(|priority| {
+            format!(
+                "<array><data><value><string>a.mkv</string></value><value><i8>13</i8></value>\
+                 <value><i8>{priority}</i8></value><value><i8>0</i8></value>\
+                 <value><i8>1</i8></value></data></array>"
+            )
+        });
+        Mock::given(body_string_contains("<methodName>f.multicall</methodName>"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(array_response(&rows)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        client
+            .add_torrent_with_file_filter(
+                &format!("magnet:?xt=urn:btih:{HASH_LC}"),
+                HASH_LC,
+                &mut |_| Some(vec![1]),
+            )
+            .await
+            .expect("narrowing");
+
+        let expected: Vec<(String, String)> = told
+            .iter()
+            .map(|(i, p)| {
+                (
+                    format!("<string>{HASH_UC}:f{i}</string>"),
+                    format!("<i8>{p}</i8>"),
+                )
+            })
+            .collect();
+        let sent = calls(&server, "f.priority.set").await;
+        assert_eq!(sent.len(), expected.len(), "{sent:#?}");
+        for (body, (file, priority)) in sent.iter().zip(&expected) {
+            assert!(body.contains(file) && body.contains(priority), "{body}");
+        }
+    }
 }

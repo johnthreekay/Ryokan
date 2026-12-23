@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use serde_json::json;
+use serde_json::{Value, json};
 use wiremock::matchers::{body_partial_json, method, path};
-use wiremock::{Mock, ResponseTemplate};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::fixture::{
     install_rpc, install_rpc_error, methods_called, new_fixture, serve_torrent, torrent_file,
@@ -654,6 +654,18 @@ async fn narrowing_a_paused_duplicate_starts_it() {
         ["core.get_torrent_status", "core.resume_torrent"],
         "{calls:?}"
     );
+    // The first film stays wanted beside the new one.
+    assert_eq!(priorities_set(&server).await, [json!([4, 0, 4])]);
+}
+
+/// The `file_priorities` the client was given, in order.
+async fn priorities_set(server: &MockServer) -> Vec<Value> {
+    let requests = server.received_requests().await.unwrap_or_default();
+    requests
+        .iter()
+        .filter_map(|req| req.body_json::<Value>().ok())
+        .filter_map(|body| body["params"][1].get("file_priorities").cloned())
+        .collect()
 }
 
 /// A torrent Ryokan has just added runs by itself.
@@ -682,6 +694,7 @@ async fn narrowing_a_new_torrent_resumes_nothing() {
         !calls.contains(&"core.resume_torrent".to_string()),
         "{calls:?}"
     );
+    assert_eq!(priorities_set(&server).await, [json!([4, 0])]);
 }
 
 /// The file picker's Confirm, and the sweep for a picker that was left: the
