@@ -507,6 +507,39 @@ pub async fn seed_grabbed_torrent(
     .last_insert_rowid()
 }
 
+/// Set a grab to imported with no import mode, as a row from before that
+/// column has it. The import itself writes `mark_imported_as`.
+pub async fn mark_imported(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'imported', imported_at = CURRENT_TIMESTAMP \
+          WHERE id = ? AND state = 'pending'",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn stamp_import_mode(db: &SqlitePool, id: i64, mode: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET import_mode = ? WHERE id = ?")
+        .bind(mode)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Put a grab on the blocklist whatever state it is in. An empty `reason`
+/// is an import failure.
+pub async fn mark_failed(db: &SqlitePool, id: i64, reason: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET state = 'failed', failure_reason = ? WHERE id = ?")
+        .bind(reason)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Count `grabbed_torrents` rows for a series.
 pub async fn count_grabs_for_series(db: &SqlitePool, series_id: i64) -> i64 {
     sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM grabbed_torrents WHERE series_id = ?")

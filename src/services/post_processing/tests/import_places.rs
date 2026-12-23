@@ -180,7 +180,9 @@ async fn library_with_a_waiting_download(
                 .await
                 .unwrap()
                 .unwrap();
-        grabbed_torrents::mark_imported(&fx.db, grab).await.unwrap();
+        crate::test_support::mark_imported(&fx.db, grab)
+            .await
+            .unwrap();
         episode_tags::record_grab(
             &fx.db,
             fx.series_id,
@@ -2201,7 +2203,7 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let ova = "[A] Show Title - OVA (1080p) [BH10K001].mkv";
     let fx = seed_import_fixture("ovanolist", ova, &[], false, &[]).await;
-    grabbed_torrents::mark_imported(&fx.db, fx.grab_id)
+    crate::test_support::mark_imported(&fx.db, fx.grab_id)
         .await
         .unwrap();
     sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
@@ -2215,7 +2217,9 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
         .await
         .unwrap()
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, id).await.unwrap();
+    crate::test_support::mark_imported(&fx.db, id)
+        .await
+        .unwrap();
     write_library_episode(&fx, 4);
     let root = fx.media_root.path().to_string_lossy().to_string();
     let files = media::scan_series_folder(&root, "Show Title").await;
@@ -2227,7 +2231,9 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
         .await
         .unwrap()
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, id).await.unwrap();
+    crate::test_support::mark_imported(&fx.db, id)
+        .await
+        .unwrap();
     let names = ReleaseNames::load(&fx.db, fx.series_id).await;
     assert_eq!(names.release_of(&files[0]), Some(batch));
 }

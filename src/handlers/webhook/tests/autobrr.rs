@@ -183,7 +183,7 @@ async fn blocklisted_hash_skips_with_200() {
     .await
     .unwrap()
     .expect("record_grab returns id");
-    crate::models::grabbed_torrents::mark_failed(&db, grab_id)
+    crate::test_support::mark_failed(&db, grab_id, "")
         .await
         .unwrap();
     let state = build_test_app_state(db, None);
@@ -1630,7 +1630,9 @@ async fn a_push_of_a_release_marked_failed_is_skipped_under_another_hash() {
         .await
         .unwrap()
         .unwrap();
-    gt::mark_failed(&state.db, failed).await.unwrap();
+    crate::test_support::mark_failed(&state.db, failed, "")
+        .await
+        .unwrap();
 
     let (status, body) =
         post_payload(autobrr_webhook_router(state.clone()), &push(title, 'b')).await;

@@ -447,8 +447,10 @@ pub(super) async fn seed_imported_grab(
     grabbed_torrents::set_download_client(&fx.db, id, Some(1))
         .await
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, id).await.unwrap();
-    grabbed_torrents::stamp_import_mode(&fx.db, id, import_mode)
+    crate::test_support::mark_imported(&fx.db, id)
+        .await
+        .unwrap();
+    crate::test_support::stamp_import_mode(&fx.db, id, import_mode)
         .await
         .unwrap();
     id

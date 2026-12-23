@@ -1016,15 +1016,6 @@ pub async fn import_mode(db: &SqlitePool, id: i64) -> Option<String> {
         .flatten()
 }
 
-pub async fn stamp_import_mode(db: &SqlitePool, id: i64, mode: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE grabbed_torrents SET import_mode = ? WHERE id = ?")
-        .bind(mode)
-        .bind(id)
-        .execute(db)
-        .await?;
-    Ok(())
-}
-
 pub async fn client_removed_at(db: &SqlitePool, id: i64) -> Option<String> {
     sqlx::query_scalar::<_, Option<String>>(
         "SELECT client_removed_at FROM grabbed_torrents WHERE id = ?",
@@ -1037,21 +1028,9 @@ pub async fn client_removed_at(db: &SqlitePool, id: i64) -> Option<String> {
     .flatten()
 }
 
-/// Only a `pending` grab becomes `imported`: a copy can run for minutes,
-/// and a cancel meanwhile marks the grab `removed`, which must stick.
-pub async fn mark_imported(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE grabbed_torrents SET state = 'imported', imported_at = CURRENT_TIMESTAMP \
-          WHERE id = ? AND state = 'pending'",
-    )
-    .bind(id)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
-/// [`mark_imported`] plus the import mode, in one statement; `true` when
-/// the grab was still `pending`.
+/// End a grab as imported under `mode`; `true` when it was still
+/// `pending`. A copy can run for minutes, and a cancel meanwhile marks the
+/// grab `removed`, which must stick.
 ///
 /// One statement on purpose: a partial import left `imported` with no
 /// mode reads to the finished-seed sweep as a whole import, and it would
@@ -1072,7 +1051,7 @@ pub async fn mark_imported_as(db: &SqlitePool, id: i64, mode: &str) -> Result<bo
 /// Finish a grab with post-processing off: `imported`, so polling stops,
 /// but `imported_at` stays NULL because Ryokan moved no file.
 ///
-/// Only a `pending` grab, as in [`mark_imported`]; `true` when it was. A
+/// Only a `pending` grab, as in [`mark_imported_as`]; `true` when it was. A
 /// download cancelled between the pass's read and this write must stay
 /// cancelled.
 pub async fn mark_completed_no_import(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
@@ -1168,28 +1147,6 @@ pub async fn filed_in_part(
             .await?
             .flatten();
     Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
-}
-
-/// `(grab_id, imported_source_paths_json)` for the series' imported
-/// grabs. The delete fallback when no grab claims an episode whose file
-/// exists: another grab may have imported it, and the caller matches by
-/// inode against these paths.
-pub async fn imported_source_paths_for_series(
-    db: &SqlitePool,
-    series_id: i64,
-) -> Result<Vec<(i64, String)>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, COALESCE(imported_source_paths, '') FROM grabbed_torrents \
-         WHERE series_id = ? AND state = 'imported' \
-         AND COALESCE(imported_source_paths, '') != ''",
-    )
-    .bind(series_id)
-    .fetch_all(db)
-    .await?;
-    Ok(rows
-        .iter()
-        .map(|row| (row.get::<i64, _>(0), row.get::<String, _>(1)))
-        .collect())
 }
 
 /// The library folders of the series a grab was for: its own, and each one
@@ -1289,29 +1246,6 @@ pub async fn stamp_client_content_path(
     .bind(id)
     .execute(db)
     .await?;
-    Ok(())
-}
-
-pub async fn mark_failed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE grabbed_torrents SET state = 'failed' WHERE id = ?")
-        .bind(id)
-        .execute(db)
-        .await?;
-    Ok(())
-}
-
-/// `mark_failed` plus a `failure_reason` the Downloads page and the
-/// blocklist can tell apart from a client error or a misgrab.
-pub async fn mark_failed_with_reason(
-    db: &SqlitePool,
-    id: i64,
-    reason: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE grabbed_torrents SET state = 'failed', failure_reason = ? WHERE id = ?")
-        .bind(reason)
-        .bind(id)
-        .execute(db)
-        .await?;
     Ok(())
 }
 
@@ -2205,17 +2139,6 @@ pub async fn respects_seed_rules(db: &SqlitePool, info_hash: &str) -> bool {
     .is_some()
 }
 
-/// Fail every `pending` grab, which takes their hashes out of the partial
-/// UNIQUE index so they can be grabbed again. Returns the count. No
-/// `failure_reason` is written.
-pub async fn mark_all_pending_failed(db: &SqlitePool) -> Result<u64, sqlx::Error> {
-    let result =
-        sqlx::query("UPDATE grabbed_torrents SET state = 'failed' WHERE state = 'pending'")
-            .execute(db)
-            .await?;
-    Ok(result.rows_affected())
-}
-
 pub async fn mark_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE grabbed_torrents SET state = 'removed' WHERE id = ?")
         .bind(id)
@@ -2263,11 +2186,12 @@ pub async fn end_if_gone(db: &SqlitePool, grab: &GrabbedTorrent) -> Result<bool,
     Ok(result.rows_affected() > 0)
 }
 
-/// [`mark_failed_with_reason`] for the import pass, whose pending list
-/// is read when the pass begins: only a `pending` grab fails; `true`
-/// when one did. A download cancelled during the pass must not land on
-/// the blocklist. An empty `reason` is an import failure, as
-/// [`mark_failed`] writes it.
+/// End a grab as failed, which puts its release on the blocklist, for the
+/// import pass, whose pending list is read when the pass begins: only a
+/// `pending` grab fails; `true` when one did. A download cancelled during
+/// the pass must not land on the blocklist. `reason` is what the Downloads
+/// page tells apart (a client error, a stall, a misgrab); empty is an
+/// import failure.
 pub async fn mark_failed_if_pending(
     db: &SqlitePool,
     id: i64,
@@ -2746,22 +2670,6 @@ pub async fn unblock_by_hash(
     .bind(replaced_by)
     .bind(hash)
     .bind(series_id)
-    .execute(db)
-    .await?;
-    Ok(result.rows_affected())
-}
-
-/// Mark a grabbed torrent as failed (blocklisted) by matching torrent name and series.
-pub async fn mark_failed_by_name(
-    db: &SqlitePool,
-    series_id: i64,
-    torrent_name: &str,
-) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query(
-        "UPDATE grabbed_torrents SET state = 'failed' WHERE series_id = ? AND torrent_name = ? AND state IN ('pending', 'imported')",
-    )
-    .bind(series_id)
-    .bind(torrent_name)
     .execute(db)
     .await?;
     Ok(result.rows_affected())

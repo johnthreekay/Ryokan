@@ -211,7 +211,7 @@ async fn a_grab_with_no_hash_never_takes_another_grabs_download() {
         .await
         .unwrap()
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, other)
+    crate::test_support::mark_imported(&fx.db, other)
         .await
         .unwrap();
 
@@ -312,7 +312,7 @@ async fn a_second_grab_found_by_its_link_takes_the_hash_over() {
         .await
         .unwrap()
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, first)
+    crate::test_support::mark_imported(&fx.db, first)
         .await
         .unwrap();
 
@@ -344,7 +344,7 @@ async fn with_post_processing_off_another_grabs_download_does_not_finish_it() {
         .await
         .unwrap()
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, other)
+    crate::test_support::mark_imported(&fx.db, other)
         .await
         .unwrap();
 

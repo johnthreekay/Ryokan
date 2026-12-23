@@ -1096,7 +1096,7 @@ mod tests {
         let series = seed_series(&db, 2104, "Moved Out").await;
         for (hash, episode) in [("hash-moved", 1), ("hash-ours", 2)] {
             let id = seed_grabbed_torrent(&db, series, hash, "[G] Moved Out", &[episode]).await;
-            grabbed_torrents::mark_imported(&db, id).await.unwrap();
+            crate::test_support::mark_imported(&db, id).await.unwrap();
         }
         let (state, client) = state_with(&db);
         client.hold("hash-ours");
@@ -1197,7 +1197,7 @@ mod tests {
         };
         crate::models::config::save_config(&db, &cfg).await.unwrap();
         let old = seed_grabbed_torrent(&db, id, "old", "[G] Late Grab - 01", &[1]).await;
-        grabbed_torrents::mark_imported(&db, old).await.unwrap();
+        crate::test_support::mark_imported(&db, old).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TRIGGER during AFTER INSERT ON logs \
              WHEN NEW.message = 'Recycle bin not configured. Deleted permanently.' \
@@ -1829,7 +1829,7 @@ mod shared_folder_tests {
         let grab =
             crate::test_support::seed_grabbed_torrent(&library.db, library.id, "b", pack, &all)
                 .await;
-        crate::models::grabbed_torrents::mark_imported(&library.db, grab)
+        crate::test_support::mark_imported(&library.db, grab)
             .await
             .unwrap();
         // Episode 10 as the import records it. The grab did not know the
@@ -1894,7 +1894,7 @@ mod shared_folder_tests {
                 assert_eq!(again.await.unwrap(), Some(grab));
             }
             Since::Unblocked => {
-                grabbed_torrents::mark_failed(&library.db, grab)
+                crate::test_support::mark_failed(&library.db, grab, "")
                     .await
                     .unwrap();
                 grabbed_torrents::remove(&library.db, grab).await.unwrap();

@@ -1148,7 +1148,7 @@ async fn an_upgrade_leaves_a_first_seasons_file_the_scan_filed_under_a_release()
     let pack = "[Group] Youjo Senki II (Batch) [480p]";
     let eps = [1, 2];
     let grab = crate::test_support::seed_grabbed_torrent(&fx.db, fx.series_id, "pack", pack, &eps);
-    crate::models::grabbed_torrents::mark_imported(&fx.db, grab.await)
+    crate::test_support::mark_imported(&fx.db, grab.await)
         .await
         .unwrap();
     post_processing::scan_library_for_unclassified(&fx.state).await;

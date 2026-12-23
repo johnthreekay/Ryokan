@@ -70,7 +70,7 @@ impl Library {
         .await
         .unwrap()
         .unwrap();
-        grabbed_torrents::mark_imported(&self.db, grab)
+        crate::test_support::mark_imported(&self.db, grab)
             .await
             .unwrap();
         let class = source::classify_release_sync(release, None);
@@ -887,7 +887,7 @@ async fn an_import_during_the_scan_keeps_its_own_quality() {
             let grab = lib.downloading(10, WEB_720).await;
             std::fs::remove_file(&old).unwrap();
             lib.put(&format!("Season 01/{new_name}"), 20);
-            grabbed_torrents::mark_imported(&lib.db, grab)
+            crate::test_support::mark_imported(&lib.db, grab)
                 .await
                 .unwrap();
             let class = source::classify_release_sync(WEB_720, None);

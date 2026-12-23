@@ -3469,7 +3469,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        crate::models::grabbed_torrents::mark_failed(&db, grab_id)
+        crate::test_support::mark_failed(&db, grab_id, "")
             .await
             .unwrap();
         pending_grabs::create(
@@ -3512,7 +3512,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        crate::models::grabbed_torrents::mark_failed(&db, stale)
+        crate::test_support::mark_failed(&db, stale, "")
             .await
             .unwrap();
 
@@ -3726,9 +3726,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        crate::models::grabbed_torrents::mark_imported(&db, old)
-            .await
-            .unwrap();
+        crate::test_support::mark_imported(&db, old).await.unwrap();
         sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-3 days')")
             .execute(&db)
             .await

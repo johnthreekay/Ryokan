@@ -1,5 +1,6 @@
 use super::*;
 use crate::models::series;
+use crate::test_support::{mark_failed, mark_imported};
 
 /// Routes round-trip with their `episode_offset`.
 #[tokio::test]
@@ -293,7 +294,7 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
 
     // A failed row is outside the index: a re-grab is a new row, and
     // the blocklist entry stays.
-    mark_failed(&db, id1).await.expect("mark failed");
+    mark_failed(&db, id1, "").await.expect("mark failed");
     let id4 = record_grab(&db, "racehash", "release d", series_id, &[1], false)
         .await
         .expect("fourth record_grab")
@@ -937,9 +938,7 @@ async fn unblocking_a_hash_for_one_series_keeps_another_series_misgrab_block() {
         .await
         .unwrap()
         .unwrap();
-    mark_failed_with_reason(&db, z_failed, "client_error")
-        .await
-        .unwrap();
+    mark_failed(&db, z_failed, "client_error").await.unwrap();
     let z_fresh = record_grab(&db, "eeee", "[G] Show Z - 01", z, &[1], false)
         .await
         .unwrap()
@@ -1174,16 +1173,18 @@ async fn an_older_list_does_not_undo_what_is_known_of_a_label() {
 }
 
 #[tokio::test]
-async fn mark_failed_with_reason_sets_state_and_reason() {
+async fn a_failed_grab_keeps_its_reason_and_is_blocklisted() {
     let db = misgrab_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let id = record_grab(&db, "stall2", "[G] Show - 02", sid, &[2], false)
         .await
         .unwrap()
         .unwrap();
-    mark_failed_with_reason(&db, id, "import_stalled")
-        .await
-        .unwrap();
+    assert!(
+        mark_failed_if_pending(&db, id, "import_stalled")
+            .await
+            .unwrap()
+    );
     let (state, reason): (String, String) =
         sqlx::query_as("SELECT state, failure_reason FROM grabbed_torrents WHERE id = ?")
             .bind(id)
@@ -1228,9 +1229,7 @@ async fn only_another_series_live_grab_keeps_a_hash_in_use() {
     let b = crate::test_support::seed_series(&db, 1202, "Show B").await;
     let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
     let b_grab = crate::test_support::seed_grabbed_torrent(&db, b, hash, "rel", &[1]).await;
-    mark_failed_with_reason(&db, b_grab, "misgrab")
-        .await
-        .unwrap();
+    mark_failed(&db, b_grab, "misgrab").await.unwrap();
     let a_grab = crate::test_support::seed_grabbed_torrent(&db, a, hash, "rel", &[1]).await;
     assert!(!hash_in_use_elsewhere(&db, hash, a, a_grab).await);
     for dead in ["removed", "replaced"] {
@@ -1245,7 +1244,7 @@ async fn only_another_series_live_grab_keeps_a_hash_in_use() {
 
     // The other way round, B's live grab keeps it, whatever state A's
     // own row is in and however the hash is cased.
-    mark_failed(&db, a_grab).await.unwrap();
+    mark_failed(&db, a_grab, "").await.unwrap();
     sqlx::query("UPDATE grabbed_torrents SET state = 'imported' WHERE id = ?")
         .bind(b_grab)
         .execute(&db)
@@ -2476,7 +2475,7 @@ async fn a_failed_usenet_job_does_not_blocklist_the_torrent_of_its_title() {
         ("not_an_upgrade", true),
         ("", true),
     ] {
-        mark_failed_with_reason(&db, id, reason).await.unwrap();
+        mark_failed(&db, id, reason).await.unwrap();
         assert_eq!(blocked(None).await, torrent_blocked, "{reason}");
         // Nothing is known of either post: the failed one again.
         assert!(blocked(Some(&UsenetPost::default())).await, "{reason}");
@@ -2493,9 +2492,7 @@ async fn a_failed_torrent_does_not_blocklist_the_usenet_post_of_its_title() {
         .await
         .unwrap()
         .unwrap();
-    mark_failed_with_reason(&db, id, "client_error")
-        .await
-        .unwrap();
+    mark_failed(&db, id, "client_error").await.unwrap();
     let post = UsenetPost::default();
     assert!(!is_blocklisted_release(&db, sid, "", title, Some(&post)).await);
     // The same release under another hash stays blocked, as it was.
@@ -2572,7 +2569,7 @@ async fn a_failed_usenet_grab_keeps_out_its_own_post() {
             // same files.
             ("import_stalled", true),
         ] {
-            mark_failed_with_reason(&db, id, reason).await.unwrap();
+            mark_failed(&db, id, reason).await.unwrap();
             assert_eq!(
                 is_blocklisted_release(&db, sid, "", title, Some(offered)).await,
                 expected,

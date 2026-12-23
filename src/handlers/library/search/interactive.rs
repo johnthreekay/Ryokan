@@ -723,7 +723,7 @@ async fn search_and_send_batch(
     // Filter to batches before picking the best, not after: the top
     // result of a popular show is usually a weekly single episode.
     let search_started = std::time::Instant::now();
-    let (best, looked_close) = auto_search::find_best_batch_for_target_with_diag(
+    let (best, looked_close) = auto_search::find_best_batch_for_target(
         &state.db,
         &detail,
         &cfg,
@@ -1222,16 +1222,9 @@ pub async fn interactive_search_episode(
     // Single for single-entry media, as in `auto_search_episode`.
     let target = auto_search::SearchTarget::for_episode(&detail, episode_number);
     let started = std::time::Instant::now();
-    let mut results = auto_search::find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        false,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let mut results =
+        auto_search::find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers)
+            .await;
     // Before the cache: an outage's empty list would otherwise be
     // served for the next five minutes.
     if let Some(response) = search_failure_response(

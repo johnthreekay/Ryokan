@@ -69,7 +69,7 @@ impl Library {
         .await
         .unwrap()
         .unwrap();
-        grabbed_torrents::mark_imported(&self.db, grab)
+        crate::test_support::mark_imported(&self.db, grab)
             .await
             .unwrap();
         episode_tags::record_grab(

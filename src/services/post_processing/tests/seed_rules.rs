@@ -517,7 +517,7 @@ async fn nothing_is_owed_once_the_indexer_or_the_torrent_is_gone() {
             // Still pending: it may be on its way.
             post_processing::run_once(&fx.state).await;
             assert!(owed(&fx).await);
-            grabbed_torrents::mark_imported(&fx.db, fx.grab_id)
+            crate::test_support::mark_imported(&fx.db, fx.grab_id)
                 .await
                 .unwrap();
         }

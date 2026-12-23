@@ -3757,7 +3757,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        crate::models::grabbed_torrents::mark_imported(&f.state.db, grab)
+        crate::test_support::mark_imported(&f.state.db, grab)
             .await
             .unwrap();
         let dvd_class = source::classify_release_sync(dvd, None);

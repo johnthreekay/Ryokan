@@ -324,7 +324,7 @@ async fn seed_imported(db: &sqlx::SqlitePool, hash: &str) -> i64 {
         .await
         .unwrap()
         .unwrap();
-    grabbed_torrents::mark_imported(db, id).await.unwrap();
+    crate::test_support::mark_imported(db, id).await.unwrap();
     grabbed_torrents::set_download_client(db, id, Some(1))
         .await
         .unwrap();
@@ -467,7 +467,7 @@ async fn sweep_removes_move_mode_rows_whose_sources_left_their_folder() {
     let (root, downloads, _media) = temp_dirs("sweep-move");
     seed_config(&db, &std::env::temp_dir(), "hardlink", true).await;
     let stamped_move = seed_imported(&db, "stampedmove").await;
-    grabbed_torrents::stamp_import_mode(&db, stamped_move, "move")
+    crate::test_support::stamp_import_mode(&db, stamped_move, "move")
         .await
         .unwrap();
     let legacy = seed_imported(&db, "legacymove").await;
@@ -554,7 +554,7 @@ async fn sweep_keeps_a_hardlink_row_after_the_mode_is_switched_to_move() {
     let (root, downloads, _media) = temp_dirs("sweep-switched");
     seed_config(&db, &std::env::temp_dir(), "move", true).await;
     let id = seed_imported(&db, "wasHardlink").await;
-    grabbed_torrents::stamp_import_mode(&db, id, "hardlink")
+    crate::test_support::stamp_import_mode(&db, id, "hardlink")
         .await
         .unwrap();
     grabbed_torrents::stamp_imported_source_paths(
@@ -624,7 +624,7 @@ async fn sweep_never_touches_a_partial_import() {
     let (root, downloads, _media) = temp_dirs("sweep-partial");
     seed_config(&db, &std::env::temp_dir(), "move", true).await;
     let id = seed_imported(&db, "partialhash").await;
-    grabbed_torrents::stamp_import_mode(&db, id, "partial")
+    crate::test_support::stamp_import_mode(&db, id, "partial")
         .await
         .unwrap();
     grabbed_torrents::stamp_imported_source_paths(

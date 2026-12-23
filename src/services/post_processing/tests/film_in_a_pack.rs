@@ -428,8 +428,10 @@ async fn film_of_its_own(fx: &ImportFixture, film: i64, title: &str) -> i64 {
     grabbed_torrents::set_download_client(&fx.db, old, Some(1))
         .await
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, old).await.unwrap();
-    grabbed_torrents::stamp_import_mode(&fx.db, old, "hardlink")
+    crate::test_support::mark_imported(&fx.db, old)
+        .await
+        .unwrap();
+    crate::test_support::stamp_import_mode(&fx.db, old, "hardlink")
         .await
         .unwrap();
     let source = crate::services::source::classify_release_sync(title, None);

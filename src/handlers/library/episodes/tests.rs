@@ -1225,7 +1225,7 @@ mod episodes_ci {
             &[2],
         )
         .await;
-        crate::models::grabbed_torrents::mark_imported(&db, seeding)
+        crate::test_support::mark_imported(&db, seeding)
             .await
             .unwrap();
         let state = build_test_app_state(db, None);
@@ -1307,7 +1307,7 @@ mod episodes_ci {
         ] {
             let id =
                 crate::test_support::seed_grabbed_torrent(&db, series_id, hash, "pack", eps).await;
-            crate::models::grabbed_torrents::mark_imported(&db, id)
+            crate::test_support::mark_imported(&db, id)
                 .await
                 .expect("mark imported");
         }

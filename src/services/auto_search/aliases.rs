@@ -2089,8 +2089,9 @@ pub fn classify_match_detailed(
     }
 }
 
-/// [`classify_match_detailed`] for callers that need only the match.
-pub fn classify_match(
+/// [`classify_match_detailed`] for a test that needs only the match.
+#[cfg(test)]
+pub(super) fn classify_match(
     title: &str,
     aliases: &[String],
     gate: &GatePrecompute,
@@ -2114,7 +2115,8 @@ pub fn classify_match(
 }
 
 /// Boolean form of [`classify_match`].
-pub fn matches_target(
+#[cfg(test)]
+pub(super) fn matches_target(
     title: &str,
     aliases: &[String],
     gate: &GatePrecompute,

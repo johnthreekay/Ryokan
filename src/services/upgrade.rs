@@ -893,7 +893,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 Some(left) => left,
                 None => {
                     // batch_episode_match=true so BD season packs can match episode targets.
-                    let (ranked, _) = auto_search::find_ranked_for_target_with_diag(
+                    let (ranked, _) = auto_search::find_ranked_for_target(
                         &state.db,
                         &detail,
                         &cfg,

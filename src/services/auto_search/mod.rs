@@ -29,14 +29,16 @@ mod search_target;
 
 use aliases::{GatePrecompute, names_before_a_number};
 pub use aliases::{
-    MatchOutcome, bracketed_words, can_be_a_season, classify_match, classify_match_detailed,
-    collect_aliases, collect_extended_aliases, collect_extended_aliases_for_single,
-    collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio, entry_name_segments,
-    entry_names_for_single, franchise_names, is_generic_title_token, matches_target, name_marks,
-    name_words, names_beside_its_season, names_more_than_the_series, normalize_title,
-    season_variant_aliases, sequel_base, sequel_variants_of, series_title_names_more,
-    sole_bracket_group, token_overlap_ratio, token_set, with_alternate_titles,
+    MatchOutcome, bracketed_words, can_be_a_season, classify_match_detailed, collect_aliases,
+    collect_extended_aliases, collect_extended_aliases_for_single, collect_sibling_aliases,
+    dedupe_strings, distinctive_overlap_ratio, entry_name_segments, entry_names_for_single,
+    franchise_names, is_generic_title_token, name_marks, name_words, names_beside_its_season,
+    names_more_than_the_series, normalize_title, season_variant_aliases, sequel_base,
+    sequel_variants_of, series_title_names_more, sole_bracket_group, token_overlap_ratio,
+    token_set, with_alternate_titles,
 };
+#[cfg(test)]
+use aliases::{classify_match, matches_target};
 pub(crate) use aliases::{distinctive_words, is_season_marker_token, normalized_parts};
 use indexer_queries::{indexer_queries, native_script_wanted, title_query};
 pub use pack_detection::{
@@ -598,7 +600,6 @@ pub async fn find_all_for_target(
     detail: &AnimeDetail,
     config: &Config,
     target: &SearchTarget,
-    _allow_batch: bool,
     cfs: &[CompiledCustomFormat],
     indexers: &crate::IndexerCache,
 ) -> Vec<SearchResult> {
@@ -916,100 +917,6 @@ fn mark_unnumbered_packs(candidates: &mut [SearchResult], anchors: &release_titl
     }
 }
 
-/// `memo`: the series' [`SearchMemo`] when the caller searches several
-/// targets of one series. `asked`: whether a person waits on the search,
-/// which sends it to Nyaa during a cooldown that was running when it began.
-#[allow(clippy::too_many_arguments)]
-pub async fn find_best_for_target(
-    db: &SqlitePool,
-    detail: &AnimeDetail,
-    config: &Config,
-    target: &SearchTarget,
-    allow_batch: bool,
-    batch_episode_match: bool,
-    cfs: &[CompiledCustomFormat],
-    indexers_cache: &crate::IndexerCache,
-    memo: Option<&SearchMemo>,
-    asked: nyaa::Asked,
-) -> Option<SearchResult> {
-    find_best_for_target_with_diag(
-        db,
-        detail,
-        config,
-        target,
-        allow_batch,
-        batch_episode_match,
-        cfs,
-        indexers_cache,
-        memo,
-        asked,
-    )
-    .await
-    .0
-}
-
-/// `find_best_for_target` plus what the title gate turned away
-/// ([`GateDiagnostics`]), so the caller can tell the user what it saw.
-#[allow(clippy::too_many_arguments)]
-pub async fn find_best_for_target_with_diag(
-    db: &SqlitePool,
-    detail: &AnimeDetail,
-    config: &Config,
-    target: &SearchTarget,
-    allow_batch: bool,
-    batch_episode_match: bool,
-    cfs: &[CompiledCustomFormat],
-    indexers_cache: &crate::IndexerCache,
-    memo: Option<&SearchMemo>,
-    asked: nyaa::Asked,
-) -> (Option<SearchResult>, GateDiagnostics) {
-    let (scored, fuzzy_only) = find_ranked_for_target_with_diag(
-        db,
-        detail,
-        config,
-        target,
-        allow_batch,
-        batch_episode_match,
-        cfs,
-        indexers_cache,
-        memo,
-        asked,
-    )
-    .await;
-    (scored.into_iter().next(), fuzzy_only)
-}
-
-/// Every release `find_best_for_target_with_diag` chose from, best
-/// first, for a caller that may have to pass over the best one
-/// (`upgrade::judge_release_coverage`).
-#[allow(clippy::too_many_arguments)]
-pub async fn find_ranked_for_target_with_diag(
-    db: &SqlitePool,
-    detail: &AnimeDetail,
-    config: &Config,
-    target: &SearchTarget,
-    allow_batch: bool,
-    batch_episode_match: bool,
-    cfs: &[CompiledCustomFormat],
-    indexers_cache: &crate::IndexerCache,
-    memo: Option<&SearchMemo>,
-    asked: nyaa::Asked,
-) -> (Vec<SearchResult>, GateDiagnostics) {
-    collect_scored_for_target(
-        db,
-        detail,
-        config,
-        target,
-        allow_batch,
-        batch_episode_match,
-        cfs,
-        indexers_cache,
-        memo,
-        asked,
-    )
-    .await
-}
-
 /// One hit of the episode-set interactive search: the release plus the
 /// wanted episodes its title names, in the series' own numbering.
 #[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
@@ -1026,25 +933,10 @@ pub const EPISODE_SET_PROBE_CAP: usize = 12;
 
 /// Interactive search for several episodes of one series in one sweep
 /// (the Wanted page's "Episodes 3-11" entry): the series-level queries
-/// plus up to `EPISODE_SET_PROBE_CAP` per-episode probes, keeping every
-/// non-batch release that names a wanted episode. Batches are left out on
-/// purpose: the batch list is its own menu entry. The per-episode search
-/// stays more thorough (extended-alias, preferred-group and franchise
-/// passes).
-pub async fn find_all_for_episodes(
-    db: &SqlitePool,
-    detail: &AnimeDetail,
-    config: &Config,
-    episodes: &[i32],
-    cfs: &[CompiledCustomFormat],
-    indexers: &crate::IndexerCache,
-) -> Vec<EpisodeSetHit> {
-    let results = search_episode_set(db, detail, config, episodes, cfs, indexers).await;
-    select_episode_set(db, detail, config, results, episodes).await
-}
-
-/// The search half of `find_all_for_episodes`, before any selection. The
-/// interactive handler caches this part.
+/// plus up to [`EPISODE_SET_PROBE_CAP`] per-episode probes. The handler
+/// caches these results and runs [`select_episode_set`] over them. The
+/// per-episode search stays more thorough (extended-alias, preferred-group
+/// and franchise passes).
 pub async fn search_episode_set(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -1074,7 +966,8 @@ pub async fn search_episode_set(
     results
 }
 
-/// The selection half of `find_all_for_episodes`, over fetched results.
+/// The releases of an episode-set search that name a wanted episode.
+/// Batches are left out on purpose: the batch list is its own menu entry.
 pub async fn select_episode_set(
     db: &SqlitePool,
     detail: &AnimeDetail,
@@ -1141,24 +1034,6 @@ pub(crate) fn select_episode_set_hits(
             .then_with(|| b.result.score.cmp(&a.result.score))
     });
     hits
-}
-
-/// The best batch release for a target. Non-batches are dropped before
-/// selection (picking the best and then filtering returned `None` whenever
-/// a weekly single topped the list), and batch-probe queries ("X batch",
-/// "X complete") run beside the standard sweep, since page 1 of a plain
-/// title query on a popular show is all weekly singles.
-pub async fn find_best_batch_for_target(
-    db: &SqlitePool,
-    detail: &AnimeDetail,
-    config: &Config,
-    target: &SearchTarget,
-    cfs: &[CompiledCustomFormat],
-    indexers_cache: &crate::IndexerCache,
-) -> Option<SearchResult> {
-    find_best_batch_for_target_with_diag(db, detail, config, target, cfs, indexers_cache)
-        .await
-        .0
 }
 
 /// Packs whose file lists the search for one series looks into, best first.
@@ -1229,10 +1104,14 @@ impl LaterPartPacks {
     }
 }
 
-/// `find_best_batch_for_target` plus what the gate turned away. For a later
-/// part of a season, an earlier part's pack is passed over
-/// ([`LaterPartPacks`]).
-pub async fn find_best_batch_for_target_with_diag(
+/// The best batch release for a target, plus what the gate turned away.
+/// Non-batches are dropped before selection (picking the best and then
+/// filtering returned `None` whenever a weekly single topped the list), and
+/// batch-probe queries ("X batch", "X complete") run beside the standard
+/// sweep, since page 1 of a plain title query on a popular show is all
+/// weekly singles. For a later part of a season, an earlier part's pack is
+/// passed over ([`LaterPartPacks`]).
+pub async fn find_best_batch_for_target(
     db: &SqlitePool,
     detail: &AnimeDetail,
     config: &Config,
@@ -1658,9 +1537,16 @@ pub async fn collect_scored_batches_for_target_with_diag(
 
 /// The full auto-search sweep (primary, extended aliases, preferred
 /// groups, BD probe, franchise), each candidate classified once, filtered
-/// by BD only and the release filter, rescored and sorted best first.
+/// by BD only and the release filter, rescored and sorted best first. The
+/// whole list, since a caller may have to pass over the best one
+/// (`upgrade::judge_release_coverage`), plus what the title gate turned
+/// away, so the caller can tell the user what it saw.
+///
+/// `memo`: the series' [`SearchMemo`] when the caller searches several
+/// targets of one series. `asked`: whether a person waits on the search,
+/// which sends it to Nyaa during a cooldown that was running when it began.
 #[allow(clippy::too_many_arguments)]
-async fn collect_scored_for_target(
+pub async fn find_ranked_for_target(
     db: &SqlitePool,
     detail: &AnimeDetail,
     config: &Config,

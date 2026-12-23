@@ -4054,9 +4054,7 @@ mod tests {
                 let eps = [episode];
                 let grab =
                     crate::test_support::seed_grabbed_torrent(&db, id, "376", release, &eps).await;
-                crate::models::grabbed_torrents::mark_imported(&db, grab)
-                    .await
-                    .unwrap();
+                crate::test_support::mark_imported(&db, grab).await.unwrap();
             }
             crate::models::episode_tags::record_grab(
                 &db, id, episode, &unknown, release, group, 1, false,

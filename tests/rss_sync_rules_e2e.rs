@@ -505,7 +505,7 @@ async fn record_in_library(db: &sqlx::SqlitePool, series_id: i64, episode: i32, 
     .await
     .unwrap()
     .unwrap();
-    grabbed_torrents::mark_imported(db, grab).await.unwrap();
+    ryokan::test_support::mark_imported(db, grab).await.unwrap();
     let class = ryokan::services::source::classify_release_sync(name, None);
     episode_tags::record_grab(db, series_id, episode, &class, name, "", 5, false)
         .await
@@ -2001,7 +2001,7 @@ async fn a_failed_nzb_keeps_the_feeds_nzb_out_and_not_its_torrent() {
         &[8],
     )
     .await;
-    ryokan::models::grabbed_torrents::mark_failed_with_reason(&rig.db, grab, "client_error")
+    ryokan::test_support::mark_failed(&rig.db, grab, "client_error")
         .await
         .unwrap();
 

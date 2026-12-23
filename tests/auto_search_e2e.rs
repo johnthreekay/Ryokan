@@ -8,9 +8,14 @@
 use ryokan::AppState;
 use ryokan::models::config::Config;
 use ryokan::services::anilist::AnimeDetail;
-use ryokan::services::auto_search::{SearchTarget, find_all_for_target};
-use ryokan::services::nyaa::Asked;
+use ryokan::services::auto_search::{
+    EpisodeSetHit, GateDiagnostics, SearchMemo, SearchTarget, find_all_for_target,
+    find_ranked_for_target, search_episode_set, select_episode_set,
+};
+use ryokan::services::custom_formats::CompiledCustomFormat;
+use ryokan::services::nyaa::{Asked, SearchResult};
 use ryokan::test_support::{build_test_app_state, in_memory_pool};
+use sqlx::SqlitePool;
 use std::sync::LazyLock;
 use tokio::sync::Mutex;
 use wiremock::matchers::{method, path, query_param};
@@ -204,6 +209,79 @@ async fn build_state() -> AppState {
     build_test_app_state(db, None)
 }
 
+/// The best of what an automatic search ranks, and what its gate turned
+/// away.
+#[allow(clippy::too_many_arguments)]
+async fn find_best_for_target_with_diag(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    target: &SearchTarget,
+    allow_batch: bool,
+    batch_episode_match: bool,
+    cfs: &[CompiledCustomFormat],
+    indexers: &ryokan::IndexerCache,
+    memo: Option<&SearchMemo>,
+    asked: Asked,
+) -> (Option<SearchResult>, GateDiagnostics) {
+    let (ranked, diag) = find_ranked_for_target(
+        db,
+        detail,
+        config,
+        target,
+        allow_batch,
+        batch_episode_match,
+        cfs,
+        indexers,
+        memo,
+        asked,
+    )
+    .await;
+    (ranked.into_iter().next(), diag)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn find_best_for_target(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    target: &SearchTarget,
+    allow_batch: bool,
+    batch_episode_match: bool,
+    cfs: &[CompiledCustomFormat],
+    indexers: &ryokan::IndexerCache,
+    memo: Option<&SearchMemo>,
+    asked: Asked,
+) -> Option<SearchResult> {
+    find_best_for_target_with_diag(
+        db,
+        detail,
+        config,
+        target,
+        allow_batch,
+        batch_episode_match,
+        cfs,
+        indexers,
+        memo,
+        asked,
+    )
+    .await
+    .0
+}
+
+/// The Wanted page's episode-set search, whole.
+async fn find_all_for_episodes(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    episodes: &[i32],
+    cfs: &[CompiledCustomFormat],
+    indexers: &ryokan::IndexerCache,
+) -> Vec<EpisodeSetHit> {
+    let results = search_episode_set(db, detail, config, episodes, cfs, indexers).await;
+    select_episode_set(db, detail, config, results, episodes).await
+}
+
 /// Points the Nyaa seam at the wiremock. Hold `ENV_LOCK`.
 fn set_nyaa_base(uri: &str) {
     unsafe {
@@ -285,7 +363,6 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
         &detail,
         &cfg,
         &SearchTarget::Episode(1),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -308,7 +385,6 @@ async fn a_nyaa_error_page_is_a_failed_search_not_an_empty_one() {
         &detail,
         &cfg,
         &SearchTarget::Episode(1),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -577,16 +653,8 @@ async fn find_all_for_target_returns_matching_release_from_nyaa() {
     let target = SearchTarget::Episode(1);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
 
     assert!(
         !results.is_empty(),
@@ -647,16 +715,8 @@ async fn find_all_for_target_returns_empty_when_nyaa_returns_no_rows() {
     let target = SearchTarget::Episode(5);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
     assert!(
         results.is_empty(),
         "no Nyaa rows must produce no candidates: got {results:?}"
@@ -701,16 +761,8 @@ async fn find_all_for_target_filters_unrelated_titles_via_alias_match() {
     let target = SearchTarget::Episode(3);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
 
     // At minimum the matching row is present, and the unrelated one doesn't
     // outrank it.
@@ -764,16 +816,8 @@ async fn find_all_for_target_drops_episode_mismatches_for_single_episode_targets
     let target = SearchTarget::Episode(3);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
 
     assert!(
         results.iter().any(|r| r.title.contains(" - 03 ")),
@@ -819,16 +863,8 @@ async fn find_all_for_target_runs_group_query_pass_when_preferred_groups_configu
     let target = SearchTarget::Episode(2);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let _results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let _results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
 
     unset_nyaa_base();
 }
@@ -884,16 +920,8 @@ async fn find_all_for_target_skips_group_pass_when_restrict_user_active() {
     let target = SearchTarget::Episode(4);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let _results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let _results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
 
     unset_nyaa_base();
 }
@@ -1019,16 +1047,8 @@ async fn find_all_for_target_runs_franchise_pass_when_absolute_offset_set() {
     let target = SearchTarget::Episode(9);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let _results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let _results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
 
     // The `.expect(N)` constraints are checked at server drop.
 
@@ -1063,16 +1083,8 @@ async fn find_all_for_target_dedups_same_info_hash_across_query_passes() {
     let target = SearchTarget::Episode(7);
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
 
     let matching: Vec<_> = results
         .iter()
@@ -1114,7 +1126,6 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
     // answering. Checked for both the interactive (`find_all_for_target`) and
     // automatic (`find_best_for_target`) collectors, with both sources'
     // releases coming back.
-    use ryokan::services::auto_search::find_best_for_target;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     const NYAA_DELAY: Duration = Duration::from_millis(500);
@@ -1215,16 +1226,8 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
         torznab_first.saturating_duration_since(nyaa_first)
     };
 
-    let results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let results =
+        find_all_for_target(&state.db, &detail, &cfg, &target, &cfs, &state.indexers).await;
     let gap = first_gap(&nyaa_arrivals, &torznab_arrivals);
     assert!(
         gap < NYAA_DELAY,
@@ -1268,7 +1271,6 @@ async fn nyaa_and_the_indexers_are_searched_at_the_same_time() {
 /// automatic grab. The interactive list still shows it.
 #[tokio::test]
 async fn an_adult_upload_is_listed_for_a_person_but_never_taken_by_a_search() {
-    use ryokan::services::auto_search::find_best_for_target;
     use std::sync::Arc;
 
     let _gate = ENV_LOCK.lock().await;
@@ -1332,16 +1334,7 @@ async fn an_adult_upload_is_listed_for_a_person_but_never_taken_by_a_search() {
     let detail = detail_for(1107, "Shingeki no Kyojin");
     let cfg = default_config();
     let target = SearchTarget::Episode(1);
-    let listed = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &target,
-        true,
-        &[],
-        &state.indexers,
-    )
-    .await;
+    let listed = find_all_for_target(&state.db, &detail, &cfg, &target, &[], &state.indexers).await;
     let best = find_best_for_target(
         &state.db,
         &detail,
@@ -3487,7 +3480,6 @@ async fn a_persons_list_asks_for_a_relatives_spelling_beside_loose_matches() {
         &detail,
         &cfg,
         &SearchTarget::Episode(12),
-        true,
         &[],
         &state.indexers,
     )
@@ -3507,15 +3499,8 @@ async fn a_persons_list_asks_for_a_relatives_spelling_beside_loose_matches() {
     assert_eq!(respelled_queries(&server).await, respelled);
 
     // The Wanted page's list of several episodes.
-    let hits = ryokan::services::auto_search::find_all_for_episodes(
-        &state.db,
-        &detail,
-        &cfg,
-        &[11, 12],
-        &[],
-        &state.indexers,
-    )
-    .await;
+    let hits =
+        find_all_for_episodes(&state.db, &detail, &cfg, &[11, 12], &[], &state.indexers).await;
     for title in AOASHI_2_APART {
         assert!(hits.iter().any(|h| h.result.title == title), "{hits:#?}");
     }
@@ -3527,7 +3512,6 @@ async fn a_persons_list_asks_for_a_relatives_spelling_beside_loose_matches() {
         &detail,
         &cfg,
         &SearchTarget::Episode(12),
-        true,
         &[],
         &state.indexers,
     )
@@ -3556,7 +3540,6 @@ async fn a_persons_list_asks_for_a_relatives_spelling_beside_exact_matches() {
         &detail,
         &cfg,
         &SearchTarget::Episode(5),
-        true,
         &[],
         &state.indexers,
     )
@@ -3565,15 +3548,7 @@ async fn a_persons_list_asks_for_a_relatives_spelling_beside_exact_matches() {
     assert_eq!(sorted_titles(&rows), on_nyaa);
     assert_eq!(respelled_queries(&server).await, ["ao ashi 05"]);
 
-    let hits = ryokan::services::auto_search::find_all_for_episodes(
-        &state.db,
-        &detail,
-        &cfg,
-        &[5, 6],
-        &[],
-        &state.indexers,
-    )
-    .await;
+    let hits = find_all_for_episodes(&state.db, &detail, &cfg, &[5, 6], &[], &state.indexers).await;
     let rows: Vec<_> = hits.into_iter().map(|hit| hit.result).collect();
     assert_eq!(sorted_titles(&rows), on_nyaa);
     unset_nyaa_base();
@@ -3653,6 +3628,7 @@ async fn a_batch_search_asks_for_a_relatives_spelling() {
             &state.indexers,
         )
         .await
+        .0
         .map(|b| b.title);
         let queries = respelled_queries(&server).await;
         if best.as_deref() != grabbed || queries.len() != asked {
@@ -5601,7 +5577,6 @@ async fn find_all_for_target_labels_a_rival_and_drops_one_its_names_give_away() 
         &original,
         &default_config(),
         &SearchTarget::Episode(5),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -5885,7 +5860,6 @@ async fn find_all_for_target_queries_a_split_part_by_its_absolute_number() {
         &detail,
         &default_config(),
         &SearchTarget::Episode(6),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -5945,7 +5919,7 @@ async fn auto_search_takes_only_a_group_the_series_filter_allows() {
     let detail = detail_for(3301, "Filter Show");
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+    let (best, diag) = find_best_for_target_with_diag(
         &state.db,
         &detail,
         &default_config(),
@@ -5984,7 +5958,7 @@ async fn auto_search_reports_releases_the_group_filter_refused() {
     };
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+    let (best, diag) = find_best_for_target_with_diag(
         &state.db,
         &detail,
         &cfg,
@@ -6019,7 +5993,6 @@ async fn interactive_search_lists_refused_groups_below_the_rest() {
         &detail,
         &default_config(),
         &SearchTarget::Episode(3),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -6061,7 +6034,7 @@ async fn auto_search_leaves_a_dub_alone_when_subs_are_preferred() {
     let detail = detail_for(3320, "Magical Explorer");
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
     let find = async |cfg: &Config| {
-        ryokan::services::auto_search::find_best_for_target_with_diag(
+        find_best_for_target_with_diag(
             &state.db,
             &detail,
             cfg,
@@ -6092,7 +6065,6 @@ async fn auto_search_leaves_a_dub_alone_when_subs_are_preferred() {
         &detail,
         &subs,
         &SearchTarget::Episode(13),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -6174,7 +6146,7 @@ async fn a_refused_groups_bluray_does_not_skip_the_bd_probe() {
     };
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let best = ryokan::services::auto_search::find_best_for_target(
+    let best = find_best_for_target(
         &state.db,
         &detail,
         &cfg,
@@ -6220,7 +6192,7 @@ async fn the_batch_auto_grab_takes_only_an_allowed_groups_pack() {
     let detail = detail_for(3311, "Pack Show");
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let (best, diag) = ryokan::services::auto_search::find_best_batch_for_target_with_diag(
+    let (best, diag) = ryokan::services::auto_search::find_best_batch_for_target(
         &state.db,
         &detail,
         &default_config(),
@@ -6264,7 +6236,7 @@ async fn the_batch_auto_grab_leaves_a_season_the_series_is_not() {
     // A series just added knows its sequel and nothing further, so no entry
     // of the franchise is the third season and none claims its pack.
     use ryokan::services::auto_search::{
-        BatchList, collect_scored_batches_for_target, find_best_batch_for_target_with_diag,
+        BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
     };
     const THIRD: &str =
         "[Judas] Sousou no Frieren (Season 3) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)";
@@ -6293,7 +6265,7 @@ async fn the_batch_auto_grab_leaves_a_season_the_series_is_not() {
     let cfg = default_config();
 
     let (_server, state) = mock_every_query(&third, 154587, "Sousou no Frieren", "").await;
-    let (best, diag) = find_best_batch_for_target_with_diag(
+    let (best, diag) = find_best_batch_for_target(
         &state.db,
         &detail,
         &cfg,
@@ -6310,7 +6282,7 @@ async fn the_batch_auto_grab_leaves_a_season_the_series_is_not() {
 
     let both = format!("{third}{first}");
     let (_server, state) = mock_every_query(&both, 154587, "Sousou no Frieren", "").await;
-    let (best, _) = find_best_batch_for_target_with_diag(
+    let (best, _) = find_best_batch_for_target(
         &state.db,
         &detail,
         &cfg,
@@ -6366,7 +6338,7 @@ async fn the_episode_set_lists_refused_groups_last_within_each_episode() {
     let detail = detail_for(3313, "Filter Show");
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let hits = ryokan::services::auto_search::find_all_for_episodes(
+    let hits = find_all_for_episodes(
         &state.db,
         &detail,
         &default_config(),
@@ -6567,7 +6539,7 @@ async fn search_episodes_3_and_4(
     };
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
     for ep in [3, 4] {
-        ryokan::services::auto_search::find_best_for_target(
+        find_best_for_target(
             &state.db,
             detail,
             &cfg,
@@ -6822,7 +6794,7 @@ async fn a_series_search_does_not_flood_an_indexer() {
     let memo = ryokan::services::auto_search::SearchMemo::default();
     let mut found = Vec::new();
     for episode in 3..=8 {
-        let best = ryokan::services::auto_search::find_best_for_target(
+        let best = find_best_for_target(
             &state.db,
             &detail,
             &default_config(),
@@ -6950,7 +6922,7 @@ async fn taken_from_a_cut_page(indexer_id: i64, titles: Vec<(String, i32)>) -> V
     let memo = ryokan::services::auto_search::SearchMemo::default();
     let mut taken = Vec::new();
     for episode in [3, 4] {
-        let best = ryokan::services::auto_search::find_best_for_target(
+        let best = find_best_for_target(
             &state.db,
             &detail,
             &default_config(),
@@ -7071,7 +7043,7 @@ async fn a_native_title_is_searched_in_the_english_category_unless_the_setting_s
     let search = |cfg: Config| {
         let (state, detail, cfs) = (&state, &detail, &cfs);
         async move {
-            ryokan::services::auto_search::find_best_for_target(
+            find_best_for_target(
                 &state.db,
                 detail,
                 &cfg,
@@ -7153,7 +7125,6 @@ async fn a_persons_search_reads_the_html_page_and_an_automatic_one_the_rss_form(
     // the batch list) take the HTML page, the newest listing.
     use ryokan::services::auto_search::{
         BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
-        find_best_for_target,
     };
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
@@ -7186,16 +7157,8 @@ async fn a_persons_search_reads_the_html_page_and_an_automatic_one_the_rss_form(
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
     let episode = SearchTarget::Episode(3);
 
-    let results = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &episode,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let results =
+        find_all_for_target(&state.db, &detail, &cfg, &episode, &cfs, &state.indexers).await;
     assert!(
         results.iter().any(|r| r.title.contains("Form Show - 03")),
         "{results:?}"
@@ -7356,7 +7319,6 @@ async fn during_a_nyaa_cooldown_a_persons_search_goes_out_and_an_automatic_one_w
         &detail_for(9701, "Cooldown Show"),
         &default_config(),
         &SearchTarget::Episode(3),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -9601,7 +9563,6 @@ async fn an_interactive_pick_of_a_usenet_post_is_remembered_as_that_post() {
         &detail_for(9832, "Picked Show"),
         &default_config(),
         &SearchTarget::Episode(3),
-        true,
         &[],
         &state.indexers,
     )
@@ -9901,7 +9862,6 @@ async fn an_indexers_results_get_the_base_score_nyaas_do() {
         &detail_for(9840, "Base Show"),
         &default_config(),
         &SearchTarget::Episode(3),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -9968,7 +9928,6 @@ async fn a_series_search_scores_by_the_saved_subs_preference() {
         &detail_for(9850, "Voice Show"),
         &cfg,
         &SearchTarget::Episode(3),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -10814,7 +10773,7 @@ async fn a_2160p_release_ranked_first_does_not_hide_the_upgrade_behind_it() {
         .await
         .unwrap()
         .unwrap();
-    let (ranked, _) = ryokan::services::auto_search::find_ranked_for_target_with_diag(
+    let (ranked, _) = ryokan::services::auto_search::find_ranked_for_target(
         &state.db,
         &detail,
         &saved,
@@ -11319,7 +11278,6 @@ async fn the_films_own_search_button_leaves_it_and_the_interactive_list_keeps_it
         &detail,
         &default_config(),
         &SearchTarget::Single,
-        true,
         &cfs,
         &state.indexers,
     )
@@ -11426,7 +11384,6 @@ async fn a_sequel_named_zoku_hen_by_anilist_lists_its_own_releases() {
         &sequel,
         &default_config(),
         &SearchTarget::Episode(1),
-        true,
         &cfs,
         &state.indexers,
     )
@@ -11801,7 +11758,7 @@ async fn best_episode(
     Option<String>,
     ryokan::services::auto_search::GateDiagnostics,
 ) {
-    let (best, diag) = ryokan::services::auto_search::find_best_for_target_with_diag(
+    let (best, diag) = find_best_for_target_with_diag(
         &state.db,
         detail,
         &Config {
@@ -12026,7 +11983,6 @@ async fn a_number_counted_on_from_season_1_is_not_the_sequels_own_episode() {
         &detail,
         &default_config(),
         &SearchTarget::Episode(12),
-        true,
         &[],
         &state.indexers,
     )
@@ -12088,7 +12044,6 @@ async fn the_franchise_pass_takes_no_number_of_the_sequels_own_season() {
         &detail,
         &default_config(),
         &SearchTarget::Episode(1),
-        true,
         &[],
         &state.indexers,
     )
@@ -12257,7 +12212,7 @@ async fn record_in_library(db: &sqlx::SqlitePool, series_id: i64, episode: i32, 
     .await
     .unwrap()
     .unwrap();
-    grabbed_torrents::mark_imported(db, grab).await.unwrap();
+    ryokan::test_support::mark_imported(db, grab).await.unwrap();
     let class = ryokan::services::source::classify_release_sync(name, None);
     episode_tags::record_grab(db, series_id, episode, &class, name, "", 5, false)
         .await
@@ -12565,7 +12520,6 @@ async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
     // still sees it on episode 1's list.
     use ryokan::services::auto_search::{
         BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
-        find_best_for_target,
     };
     use ryokan::services::custom_formats::CompiledCustomFormat;
     let _gate = ENV_LOCK.lock().await;
@@ -12609,7 +12563,7 @@ async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
     )
     .await;
     assert!(best.is_none(), "{best:?}");
-    let best = find_best_batch_for_target(
+    let (best, _) = find_best_batch_for_target(
         &state.db,
         &detail,
         &cfg,
@@ -12620,16 +12574,8 @@ async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
     .await;
     assert!(best.is_none(), "{best:?}");
 
-    let listed = find_all_for_target(
-        &state.db,
-        &detail,
-        &cfg,
-        &episode,
-        true,
-        &cfs,
-        &state.indexers,
-    )
-    .await;
+    let listed =
+        find_all_for_target(&state.db, &detail, &cfg, &episode, &cfs, &state.indexers).await;
     assert!(listed.iter().any(|r| r.title == special), "{listed:?}");
     let batches = collect_scored_batches_for_target(
         &state.db,
@@ -12648,7 +12594,6 @@ async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
 #[tokio::test]
 async fn an_automatic_search_for_a_one_episode_entry_leaves_the_next_entrys_episodes() {
     // The first stage is one episode, and the group counts through.
-    use ryokan::services::auto_search::find_best_for_target;
     use ryokan::services::custom_formats::CompiledCustomFormat;
     let _gate = ENV_LOCK.lock().await;
     let sixth = "[Some-Stuffs] Steel Ball Run - JoJo's Bizarre Adventure 06 (1080p) [3D378B86]";
@@ -12979,7 +12924,7 @@ async fn ssa_files_on_disk(
     .await
     .unwrap()
     .unwrap();
-    ryokan::models::grabbed_torrents::mark_imported(&state.db, grab)
+    ryokan::test_support::mark_imported(&state.db, grab)
         .await
         .unwrap();
     for episode in [1, 2] {

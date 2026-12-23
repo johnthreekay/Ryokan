@@ -669,7 +669,7 @@ async fn run_auto_search_targets_with_upgrades(
         } = match left {
             Some(left) => left,
             None => {
-                let (ranked, fuzzy_only) = auto_search::find_ranked_for_target_with_diag(
+                let (ranked, fuzzy_only) = auto_search::find_ranked_for_target(
                     &state.db,
                     &detail,
                     &cfg,
