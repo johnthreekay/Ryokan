@@ -1028,6 +1028,26 @@ fn a_mark_glued_to_a_half_episodes_number_is_no_whole_episode() {
     }
 }
 
+/// Behind the episode of a dotted name stand the audio's channels and the
+/// episode's title as well.
+#[test]
+fn a_dotted_number_behind_an_episode_is_no_half_of_it() {
+    for (title, half) in [
+        ("Show.Title.S01E02.5.1.AAC.1080p.WEB-DL.H.264.mkv", false),
+        ("Show.Title.S01E02.7.1.TrueHD.1080p.BluRay.x264.mkv", false),
+        ("Show.Title.S01E02.3v3.1080p.WEB-DL.H.264.mkv", false),
+        ("Show.Title.E02.3v3.1080p.WEB-DL.H.264.mkv", false),
+        ("Show.Title.S01E02.5.1080p.WEB-DL.H.264.mkv", true),
+        ("Show.Title.S01E02.9.1080p.WEB-DL.H.264.mkv", true),
+        ("Show.Title.S01E02.5v2.1080p.WEB-DL.H.264.mkv", true),
+    ] {
+        assert_eq!(parse(title).half_episode, half, "{title}");
+        let span = super::file_mode::parse_episode_span(&title.to_lowercase());
+        let whole = (!half).then_some((2, 2));
+        assert_eq!(span.map(|s| (s.first, s.last)), whole, "{title}");
+    }
+}
+
 /// Such a mark says nothing of a release that names what it holds, and a
 /// dotted name may only look like it holds one.
 #[test]

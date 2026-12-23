@@ -519,7 +519,8 @@ fn tag(lower: &str) -> Option<Class> {
     after = after.strip_prefix('p').unwrap_or(after);
     if let Some((int, frac)) = after.split_once('.') {
         digits(int)?;
-        if frac.starts_with('5') {
+        // `S01E02.5.1`: the audio's channels.
+        if frac == "5" {
             return Some(Class::HalfTag(season));
         }
         after = int;

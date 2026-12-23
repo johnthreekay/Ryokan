@@ -588,7 +588,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
             && tok.lower.starts_with('s')
             && tok
                 .lower
-                .rsplit_once('.')
+                .split_once('.')
                 .is_some_and(|(_, f)| matches!(f.as_bytes(), [b'1'..=b'9']))
             && lexed.toks.get(i + 1).is_none_or(|n| {
                 n.kind != Kind::RangeOp && !(n.sep == Sep::Dot && n.num().is_some())
@@ -2132,11 +2132,11 @@ fn half_episode(ctx: &Ctx) -> bool {
 
 /// Whether a version or a part's letter follows the fraction of token `i`
 /// (`Ep12.5v2`, `S01E16.5A`): the lexer reads no decimal there and leaves
-/// the fraction to the next token.
+/// the fraction to the next token. `3v3` is a contest in the episode's title.
 fn split_fraction(toks: &[Tok], i: usize) -> bool {
     toks.get(i + 1).is_some_and(|n| {
         n.sep == Sep::Dot
-            && (matches!(n.num(), Some((1..=9, 1, Some(_))))
+            && (matches!(n.num(), Some((digit @ 1..=9, 1, Some(version))) if digit != version)
                 || matches!(n.lower.as_bytes(), [b'5', b'a'..=b'd']))
     })
 }
