@@ -533,16 +533,25 @@ async fn delete_with_files_leaves_a_folder_another_torrent_is_in() {
     }
 }
 
-/// `write_file`, last written an hour ago.
-fn an_older_copy(folder: &std::path::Path, file: &str) -> std::path::PathBuf {
+/// `write_file`, last written at `time`.
+fn write_file_at(
+    folder: &std::path::Path,
+    file: &str,
+    time: std::time::SystemTime,
+) -> std::path::PathBuf {
     let path = write_file(folder, file);
-    let hour = std::time::Duration::from_secs(3600);
     std::fs::File::options()
         .write(true)
         .open(&path)
-        .and_then(|f| f.set_modified(std::time::SystemTime::now() - hour))
+        .and_then(|f| f.set_modified(time))
         .unwrap();
     path
+}
+
+/// `write_file`, last written an hour ago.
+fn an_older_copy(folder: &std::path::Path, file: &str) -> std::path::PathBuf {
+    let hour = std::time::Duration::from_secs(3600);
+    write_file_at(folder, file, std::time::SystemTime::now() - hour)
 }
 
 /// The Download path is filled in with rtorrent's own path. Nothing is
@@ -591,34 +600,137 @@ async fn delete_with_files_of_a_complete_download_in_temp_leaves_an_older_copy()
 }
 
 /// The finish-move fails on a folder that is there, and rtorrent has set the
-/// torrent's folder to it by then. Only what this torrent wrote goes. One
-/// that was never started wrote nothing.
+/// torrent's folder to it by then: the kept copy stays, and so do the new
+/// files in `temp`, which rtorrent no longer names. With a Download path and
+/// with none, for a pack and a single file.
 #[tokio::test]
 async fn delete_with_files_leaves_the_copy_a_finish_move_failed_on() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
-    let done = tmp.path().join("complete/ryokan").join(TWIN);
-    let copy = an_older_copy(&done, "Show - 01.mkv");
-    let new = write_file(&done, "Show - 20.mkv");
-    let pack = pack_row(HASH_UC, DONE, TWIN);
-    delete_through(tmp.path(), &[started(pack.clone(), 0)]).await;
-    assert!(copy.exists() && new.exists(), "never started");
-    delete_through(tmp.path(), &[started(pack, a_minute_ago())]).await;
-    assert!(copy.exists(), "the kept copy is gone");
-    assert!(!new.exists());
+    let done = tmp.path().join("complete/ryokan");
+    let temp = tmp.path().join("temp");
+    let files = [
+        an_older_copy(&done.join(TWIN), "Show - 01.mkv"),
+        an_older_copy(&done.join(TWIN), "Show - 20.mkv"),
+        an_older_copy(&done, "Show - 13.mkv"),
+        write_file(&temp.join(TWIN), "Show - 01.mkv"),
+        write_file(&temp.join(TWIN), "Show - 20.mkv"),
+        write_file(&temp, "Show - 13.mkv"),
+    ];
+    let same_paths = done.to_string_lossy().into_owned();
+    for (save, download_path) in [
+        (DONE, tmp.path()),
+        (same_paths.as_str(), std::path::Path::new("")),
+    ] {
+        let single = format!("{save}/Show - 13.mkv");
+        for row in [
+            pack_row(HASH_UC, save, TWIN),
+            delete_row(&single, save, "Show - 13.mkv", false),
+        ] {
+            delete_through(download_path, &[started(row, a_minute_ago())]).await;
+        }
+        for file in &files {
+            assert!(file.exists(), "{save}: {} is gone", file.display());
+        }
+    }
+}
+
+/// A torrent added again over files of its own first run: what it wrote this
+/// time goes, and what was there stays. One that was never started wrote
+/// nothing.
+#[tokio::test]
+async fn delete_with_files_leaves_what_was_there_before_the_start() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let done = tmp.path().join("complete/ryokan");
+    let same_paths = done.to_string_lossy().into_owned();
+    for (save, download_path) in [
+        (DONE, tmp.path()),
+        (same_paths.as_str(), std::path::Path::new("")),
+    ] {
+        let old = an_older_copy(&done.join(TWIN), "Show - 01.mkv");
+        let new = write_file(&done.join(TWIN), "Show - 20.mkv");
+        let pack = pack_row(HASH_UC, save, TWIN);
+        delete_through(download_path, &[started(pack.clone(), 0)]).await;
+        assert!(old.exists() && new.exists(), "{save}: never started");
+        delete_through(download_path, &[started(pack, a_minute_ago())]).await;
+        assert!(old.exists(), "{save}: the older file is gone");
+        assert!(!new.exists(), "{save}: its own file stays");
+    }
 }
 
 /// A finished download, its files written after its start, goes: from a
-/// folder Ryokan sees and from the top of the Download path.
+/// folder Ryokan sees, from the top of the Download path, and with none set.
+/// An import that hardlinked a file keeps its link.
 #[tokio::test]
 async fn delete_with_files_removes_what_was_written_after_the_start() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
-    let done = tmp.path().join("complete/ryokan").join(TWIN);
-    for (at, save) in [(done, DONE), (tmp.path().join(TWIN), "/downloads")] {
-        write_file(&at, "Show - 01.mkv");
+    let done = tmp.path().join("complete/ryokan");
+    let imported = tmp.path().join("library.mkv");
+    let same_paths = done.to_string_lossy().into_owned();
+    for (folder, save, download_path) in [
+        (done.as_path(), DONE, tmp.path()),
+        (tmp.path(), "/downloads", tmp.path()),
+        (
+            done.as_path(),
+            same_paths.as_str(),
+            std::path::Path::new(""),
+        ),
+    ] {
+        let episode = write_file(&folder.join(TWIN), "Show - 01.mkv");
+        std::fs::hard_link(&episode, &imported).unwrap();
         let pack = started(pack_row(HASH_UC, save, TWIN), a_minute_ago());
-        delete_through(tmp.path(), &[pack]).await;
-        assert!(!at.exists(), "{save}");
+        delete_through(download_path, &[pack]).await;
+        assert!(!folder.join(TWIN).exists(), "{save}: the pack stays");
+
+        // Stopped, so rtorrent gives no base path.
+        let single = write_file(folder, "Show - 13.mkv");
+        let row = started(delete_row("", save, "Show - 13.mkv", false), a_minute_ago());
+        delete_through(download_path, &[row]).await;
+        assert!(!single.exists(), "{save}: the single file stays");
+        std::fs::remove_file(&imported).expect("the library's link");
     }
+}
+
+/// The same for one that is still downloading in `temp`, or has files
+/// skipped, where Ryokan sees `temp` without a Download path. The finished
+/// copy of an earlier grab is not in its way.
+#[tokio::test]
+async fn delete_with_files_removes_an_unfinished_download_without_a_download_path() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let temp = tmp.path().join("temp");
+    let kept = an_older_copy(
+        &tmp.path().join("complete/ryokan").join(TWIN),
+        "Show - 01.mkv",
+    );
+    write_file(&temp.join(TWIN), "Show - 01.mkv");
+    write_file(&temp.join(TWIN), "Show - 20.mkv");
+    let pack = unfinished(pack_row(HASH_UC, &temp.to_string_lossy(), TWIN));
+    delete_through(std::path::Path::new(""), &[started(pack, a_minute_ago())]).await;
+    assert!(!temp.join(TWIN).exists());
+    assert!(kept.exists());
+}
+
+/// The start is a whole second, so a file of that second is the torrent's.
+/// It is measured against the start and not against now: a download from
+/// long ago goes as well.
+#[tokio::test]
+async fn delete_with_files_compares_files_with_the_second_of_the_start() {
+    use std::time::Duration;
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let start = a_minute_ago() - 30 * 24 * 3600;
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(start);
+    let before = write_file_at(
+        &tmp.path().join(TWIN),
+        "Show - 01.mkv",
+        at - Duration::from_millis(1),
+    );
+    let own = write_file_at(&tmp.path().join(TWIN), "Show - 20.mkv", at);
+    let pack = started(
+        pack_row(HASH_UC, &tmp.path().to_string_lossy(), TWIN),
+        start,
+    );
+    delete_through(std::path::Path::new(""), &[pack]).await;
+    assert!(before.exists(), "older than the start");
+    assert!(!own.exists(), "of the start's second");
 }
 
 /// Files that were not found are told apart: with no folder where they

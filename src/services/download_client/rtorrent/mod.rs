@@ -799,12 +799,10 @@ impl ItemData {
             Ok(rest) if !rest.as_os_str().is_empty() => local.join(rest),
             _ => local.clone(),
         };
-        // Without a Download path these are the paths rTorrent itself uses.
-        let mapped = !download_path.trim().is_empty();
         let mut older = false;
         for file in &self.files {
             let at = seen_at(file);
-            if mapped && self.was_there_before(&at) {
+            if self.was_there_before(&at) {
                 older = true;
             } else {
                 let _ = std::fs::remove_file(at);
@@ -820,6 +818,8 @@ impl ItemData {
     /// first started the item. rTorrent makes an item's files at that start
     /// and the move to its finished folder keeps their times, so an older
     /// file is another download's: a copy kept after its torrent went, say.
+    /// Seeing rTorrent's own paths doesn't rule that out: when that move
+    /// fails on a folder that is there, rTorrent still gives it as the item's.
     fn was_there_before(&self, at: &Path) -> bool {
         let Some(started) = self.started.and_then(|s| u64::try_from(s).ok()) else {
             return false;

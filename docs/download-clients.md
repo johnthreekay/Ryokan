@@ -64,6 +64,8 @@ If a torrent client already has a release under another category or label, such 
     !!! note "Give each torrent its own folder"
         When Ryokan removes a torrent from rTorrent it also deletes the torrent's files, because rTorrent doesn't. Ryokan never deletes the download folder itself. If a multi-file torrent was saved straight into that folder, with no folder of its own, Ryokan removes the torrent from rTorrent and leaves its files on disk.
 
+    Ryokan never removes files that were there before rTorrent started the download. If you add a torrent again over files you already have, removing it leaves them on disk.
+
     A magnet link without trackers can take up to a minute to start in rTorrent.
 
     Ryokan downloads the `.torrent` file itself and hands it to rTorrent, so Ryokan has to be able to open your indexers' download links.
@@ -130,8 +132,6 @@ Ryokan replaces the start of each path the client reports with this value.
 Use the folder that holds unfinished downloads as well as finished ones. The rTorrent image above keeps them in `temp` and `complete`, so use the folder with both in it. With only `complete`, imports work, but removing an unfinished download leaves its files on disk.
 
 Ryokan also leaves them when rTorrent has another name for that folder and saves straight into it, with no `temp` or other folder inside, because it can't be sure it sees the right files. A torrent you took only some of the files from counts as unfinished here.
-
-With a Download path set, Ryokan never removes files that were there before rTorrent started the download. If you add a torrent again over files you already have, removing it leaves them on disk.
 
 Leave it empty when both use the same path, as in the [quick start](quick-start.md).
 
