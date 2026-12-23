@@ -65,6 +65,11 @@
 //!   Ball Z - S06E21`, which is Dragon Ball Z's. And a TV series' pack with
 //!   no episode of it holds no special of it, but for one with its exact
 //!   title (`Overlord S00E45`).
+//! - **The show's seasons are not a specials entry's**
+//!   (`is_of_the_shows_seasons`). TVDB has Break Time 2nd Season among Re:Zero's
+//!   specials, and `ReZERO - S02E05` is an episode of the show's second season,
+//!   not of that one. Only a pack of several seasons says so, and a file that
+//!   names the shorts is theirs under any tag.
 //! - **`FileOwner::Unclear`** is another entry's file that no single entry
 //!   answers to (that one, or `Love Live! 2nd Season` with two). It is left,
 //!   never guessed: a place in a range of numbers does not claim it either
@@ -210,8 +215,8 @@ struct File {
     /// The TVDB shows that have the target at this episode of the season the
     /// name states, the first when it states none.
     target_in: HashSet<i64>,
-    /// Whether the number has no season tag to count within.
-    bare: bool,
+    /// The season of the tag its number counts within.
+    tag: Option<i32>,
 }
 
 /// For each file of a download, what it belongs to when that is not the
@@ -319,6 +324,7 @@ pub fn files_of_other_entries(
         .zip(&owners)
         .filter_map(|(f, owner)| Some((&f.name.0, (*owner)??)))
         .collect();
+    let mut has_the_shows_seasons = false;
     for (owner, f) in owners.iter_mut().zip(&files) {
         if f.other.is_none()
             && !f.states_season
@@ -326,6 +332,10 @@ pub fn files_of_other_entries(
             && f.titled.is_some_and(|id| given.contains(&(&f.name.0, id)))
         {
             *owner = Some(f.titled);
+        }
+        if owner.is_none() && is_of_the_shows_seasons(franchise, f, &files) {
+            *owner = Some(None);
+            has_the_shows_seasons = true;
         }
     }
     let goes_by = |entry: &EntryCard| {
@@ -362,7 +372,7 @@ pub fn files_of_other_entries(
     // A pack with no episode of the series has no special of it either, but
     // for one with its exact title.
     let target = franchise.target();
-    if target.is_tv() {
+    if target.is_tv() && !has_the_shows_seasons {
         let special: Vec<Option<bool>> = names
             .iter()
             .map(|name| span_of(name).map(|span| span.special))
@@ -572,7 +582,7 @@ fn give_back_earlier_episodes(
         return begins_after;
     }
     let of_a_run = |f: &File, owner: &Option<Option<i64>>| {
-        owner.is_none() && f.bare && !f.verbatim && !f.states_marker && !f.states_season
+        owner.is_none() && f.tag.is_none() && !f.verbatim && !f.states_marker && !f.states_season
     };
     let mut runs: HashMap<&Name, (Option<i64>, BTreeSet<i32>)> = HashMap::new();
     for (f, _) in files
@@ -833,7 +843,7 @@ fn read(franchise: &Franchise, index: usize, path: &str) -> Option<File> {
     Some(File {
         index,
         target_in,
-        bare: span.season.is_none(),
+        tag: span.season,
         episodes: (span.first, span.last),
         other,
         states_marker: own.names_stated_marker,
@@ -1083,6 +1093,30 @@ fn at_home(entry: &EntryCard, of: &EntryCard, season: i32) -> bool {
         .tvdb
         .iter()
         .any(|p| p.season == season && of.frames.tvdb.iter().any(|o| o.show == p.show))
+}
+
+/// Whether `file` is of a numbered season of the show, for a target that TVDB
+/// has among the specials alone: it goes by another entry's title, and TVDB
+/// has an entry at that episode of the season its tag gives. `ReZERO - S02E05`
+/// is no episode of Break Time 2nd Season, whose own `2` counts the shorts.
+///
+/// Only a download with several seasons among its `files` says so: one that
+/// has a single season can be the target's own, numbered as a group likes.
+fn is_of_the_shows_seasons(franchise: &Franchise, file: &File, files: &[File]) -> bool {
+    let (Some(season), Some(show)) = (
+        file.tag.filter(|season| *season > 0),
+        file.titled.and_then(|id| franchise.entry(id)),
+    ) else {
+        return false;
+    };
+    franchise.among_specials
+        && franchise.target().frames.tvdb.is_empty()
+        && files
+            .iter()
+            .any(|f| f.tag.is_some_and(|tag| tag > 0 && tag != season))
+        && franchise.entries().iter().any(|entry| {
+            at_home(entry, show, season) && holds(entry, season, file.episodes.0) == Some(true)
+        })
 }
 
 /// Whether nothing but a place in another TVDB show than the target's makes
@@ -1455,6 +1489,40 @@ mod tests {
             run("[G] Love Live! 2nd Season - {}.mkv", 1..=13),
         ];
         assert_eq!(owners(&franchise(1, &entries), &files), [None, Some(0)]);
+    }
+
+    /// Shorts that TVDB has among the show's specials: the `2` of their name
+    /// is not the show's, and its seasons are none of theirs.
+    #[test]
+    fn a_shows_seasons_are_not_an_entrys_among_its_specials() {
+        let entries = [
+            (1, "Show", 25),
+            (2, "Show 2nd Season", 13),
+            (3, "Show Break Time", 11),
+            (4, "Show Break Time 2nd Season", 13),
+        ];
+        let specials = [(1, 1, 0), (2, 2, 0), (3, 0, 0), (4, 0, 29)];
+        let season_1 = run("Show - S01E{}.mkv", 1..=25);
+        let season_2 = run("Show - S02E{}.mkv", 1..=13);
+        let shorts = run("Show Break Time - S02E{}.mkv", 1..=13);
+        for target in [3, 4] {
+            let franchise = placed(target, &entries, &specials);
+            let own = |files: &[Vec<String>]| -> Vec<bool> {
+                let owned = owners(&franchise, files);
+                owned.iter().map(Option::is_none).collect()
+            };
+            let both = [season_1.clone(), season_2.clone()];
+            assert_eq!(own(&both), [false, false], "{target}");
+            // As a group can number any entry.
+            assert_eq!(own(std::slice::from_ref(&season_1)), [true], "{target}");
+        }
+        let files = [season_1.clone(), season_2.clone(), shorts];
+        let franchise = placed(4, &entries, &specials);
+        assert_eq!(owners(&franchise, &files)[2], None);
+        // With a season of its own there, the tag can be the target's.
+        let placed_there = [(1, 1, 0), (2, 2, 0), (3, 0, 0), (4, 2, 13)];
+        let franchise = placed(4, &entries, &placed_there);
+        assert_eq!(owners(&franchise, &[season_1, season_2])[1], None);
     }
 
     /// From (entry, season, episodes of the season before its own).

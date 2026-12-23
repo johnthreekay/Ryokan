@@ -794,6 +794,55 @@ async fn a_pack_of_every_part_confirmed_for_the_second_goes_to_no_later_series()
     }
 }
 
+/// Break Time is shorts TVDB keeps with Re:Zero's specials. Confirmed for one
+/// of them, the show's own seasons stay out of it, also when only one file is
+/// ticked and nothing else is there for its episode. The specials still land.
+#[tokio::test]
+async fn a_shows_seasons_confirmed_for_its_shorts_are_not_filed_for_them() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (show, first, second) = (21355, 21780, 120700);
+    let files: Vec<String> = [(0, 12), (1, 25), (2, 25)]
+        .into_iter()
+        .flat_map(|(season, last)| {
+            (1..=last).map(move |n| format!("Season {season}/ReZERO - S{season:02}E{n:02}.mkv"))
+        })
+        .collect();
+    for (hash, target, ticked, of_the_show, specials) in [
+        (
+            "shortsboth",
+            second,
+            &["S01E05", "S02E05"][..],
+            &["S01E05"][..],
+            0,
+        ),
+        ("shortsone", second, &["S02E05"][..], &[][..], 0),
+        (
+            "shortsfirst",
+            first,
+            &["S00", "S01E05", "S02E05"][..],
+            &[][..],
+            12,
+        ),
+    ] {
+        let title = "[Group] Re Zero S1+S2+OVAs+Movies [BD][1080p]";
+        let release = (title.to_string(), files.clone());
+        let pack = grabbed_as(hash, target, &[], release, &[]).await;
+        let is_ticked = |name: &str| ticked.iter().any(|tag| name.contains(tag));
+        let (landed, episodes) = confirm_and_import(&pack, target, is_ticked).await;
+
+        assert_eq!(landed[&target], Vec::<String>::new(), "{hash}");
+        assert_eq!(episodes, BTreeMap::new(), "{hash}");
+        let theirs = landed.get(&show).cloned().unwrap_or_default();
+        let expected: Vec<String> = of_the_show
+            .iter()
+            .map(|tag| format!("ReZERO - {tag}.mkv"))
+            .collect();
+        assert_eq!(theirs, expected, "{hash}");
+        let in_specials = landed_in(&pack.fx, "Specials").await;
+        assert_eq!(in_specials[&target].len(), specials, "{hash}");
+    }
+}
+
 /// A usenet job's folder can hold other jobs' episodes. They are no pack that
 /// the one grabbed belongs to, also when one of them is another season's by
 /// its name and the files are looked through again for it.
