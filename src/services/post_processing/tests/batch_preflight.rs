@@ -485,11 +485,19 @@ fn special_of_a_tv_series_is_set_aside_instead_of_colliding() {
             0,
             "pack/Specials/[Group] Show - 01 (BD 1080p).mkv".to_string(),
         ),
+        (3, 42, None, 0, "pack/[Group] Show - S01OVA.mkv".to_string()),
+        (
+            4,
+            42,
+            None,
+            0,
+            "pack/[Group] Show - S01SP01.mkv".to_string(),
+        ),
     ];
     let plan = validate_batch_episode_map(&files2, &tv).unwrap();
     let mut specials: Vec<usize> = plan.specials.iter().copied().collect();
     specials.sort_unstable();
-    assert_eq!(specials, vec![1, 2]);
+    assert_eq!(specials, vec![1, 2, 3, 4]);
     assert_eq!(plan.slots.len(), 1);
 
     let err = validate_batch_episode_map(&files[..2], &HashSet::new()).unwrap_err();

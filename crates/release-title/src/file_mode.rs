@@ -23,13 +23,13 @@ pub(crate) static RE_NUM_THEN_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
     .expect("RE_NUM_THEN_SPECIAL compiles")
 });
 
-/// A bare marker segment with no number (`Show - OVA (BD 1080p)`,
-/// `Show [OVA]`). Only past the first ` - ` or in brackets, so `Special
-/// A - 01` keeps its name. `sp` counts only as a dash segment: `[SP]` is a
-/// subtitle-track tag on plenty of ordinary episodes.
+/// A bare marker segment with no number (`Show - OVA (BD 1080p)`, `Show -
+/// S01OVA`, `Show [OVA]`). Only past the first ` - ` or in brackets, so
+/// `Special A - 01` keeps its name. `sp` counts only as a dash segment:
+/// `[SP]` is a subtitle-track tag on plenty of ordinary episodes.
 pub(crate) static RE_BARE_SPECIAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:\s-\s(?:ova|oad|sp|specials?)|[\[\(](?:ova|oad|specials?))(?:\s*[\]\)\[\(]|\s*-\s|\.[a-z0-9]{2,4}$|$)",
+        r"(?:\s-\s(?:s\d{1,2})?(?:ova|oad|sp|specials?)|[\[\(](?:ova|oad|specials?))(?:\s*[\]\)\[\(]|\s*-\s|\.[a-z0-9]{2,4}$|$)",
     )
     .expect("RE_BARE_SPECIAL compiles")
 });

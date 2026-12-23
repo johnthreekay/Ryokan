@@ -18,7 +18,7 @@
 //! - `~` between numbers is a range operator, spaced or not (`01 ~ 12`).
 //! - Digits glued to CJK text split off (`ユーフォニアム3`, `第01`), and a
 //!   number glued to `END`, `FIN` or `TV` splits too (`12END`, `001-293TV`),
-//!   as does `Part2`, which is `Part 2`.
+//!   as do `Part2`, which is `Part 2`, and `S02OVA01`, which is `S02 OVA01`.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Sep {
@@ -447,10 +447,24 @@ fn next_significant(chars: &[char], from: usize) -> Option<char> {
         .find(|c| !c.is_whitespace() && *c != '_')
 }
 
+/// Where the marker starts in a special's tag with its season glued to it
+/// (`S02OVA01`, `S01SP01`, `S01OVA`).
+fn season_glued_to_special(word: &str) -> Option<usize> {
+    let number = word.strip_prefix(['S', 's'])?;
+    let marked = number.trim_start_matches(|c: char| c.is_ascii_digit());
+    let marker = marked.trim_end_matches(|c: char| c.is_ascii_digit());
+    let is_tag = (1..=2).contains(&(number.len() - marked.len()))
+        && marked.len() - marker.len() <= 2
+        && ["ova", "oad", "sp"]
+            .iter()
+            .any(|m| marker.eq_ignore_ascii_case(m));
+    is_tag.then(|| word.len() - marked.len())
+}
+
 /// Splits one word run into tokens: a digit run becomes a number (with a
 /// glued `v2`), a decimal becomes a decimal, a number glued to `END`,
-/// `FIN` or `TV` splits off, and `Part2` / `Cour2` is the word and its
-/// number. Anything else stays one word.
+/// `FIN` or `TV` splits off, `Part2` / `Cour2` is the word and its number,
+/// and `S02OVA01` the season and its special. Anything else stays one word.
 fn split_word(word: &str) -> Vec<(Kind, String)> {
     let bytes = word.as_bytes();
     let digit_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
@@ -470,6 +484,12 @@ fn split_word(word: &str) -> Vec<(Kind, String)> {
                     },
                     number.to_string(),
                 ),
+            ];
+        }
+        if let Some(at) = season_glued_to_special(word) {
+            return vec![
+                (Kind::Word, word[..at].to_string()),
+                (Kind::Word, word[at..].to_string()),
             ];
         }
         return vec![(Kind::Word, word.to_string())];
@@ -610,6 +630,22 @@ mod tests {
         assert_eq!(
             kinds("Party2 Part2nd part+2"),
             ["W:Party2", "W:Part2nd", "W:part", "Plus", "N:2"]
+        );
+    }
+
+    #[test]
+    fn a_season_glued_to_its_special_is_two_words() {
+        assert_eq!(
+            kinds("Clannad - S02OVA01"),
+            ["W:Clannad", "SD", "W:S02", "W:OVA01"]
+        );
+        assert_eq!(
+            kinds("S01SP06 S01OVA"),
+            ["W:S01", "W:SP06", "W:S01", "W:OVA"]
+        );
+        assert_eq!(
+            kinds("S01-S02OVA S1Spain SOVA01"),
+            ["W:S01-S02OVA", "W:S1Spain", "W:SOVA01"]
         );
     }
 

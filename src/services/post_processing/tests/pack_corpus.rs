@@ -981,6 +981,44 @@ async fn a_seasons_ova_lands_in_that_seasons_specials() {
     }
 }
 
+/// `[Judas] Clannad (Seasons 1-2 + OVAs)`: its specials are tagged `S02OVA01`,
+/// in one word. Two entries of their own have the OVAs' names, and no file does.
+#[tokio::test]
+async fn an_ova_glued_to_its_season_lands_in_that_seasons_specials() {
+    const FIRST: i64 = 2167;
+    const SECOND: i64 = 4181;
+    const TOMOYO: i64 = 4059;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[Judas] Clannad (Seasons 1-2 + OVAs) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)";
+    let folder =
+        "[Judas] Clannad (Season 1-2 + OVAs) [BD1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs]";
+    let ovas = |season: i32| [1, 2].map(|n| format!("[Judas] Clannad - S{season:02}OVA{n:02}.mkv"));
+    let mut files = Vec::new();
+    for (season, episodes) in [(1, 22), (2, 23)] {
+        let folder = format!("{folder}/[Judas] Clannad S{season}");
+        files.extend(
+            (1..=episodes).map(|n| format!("{folder}/[Judas] Clannad - S{season:02}E{n:02}.mkv")),
+        );
+        files.extend(ovas(season).map(|name| format!("{folder}/Extras/{name}")));
+    }
+    for (hash, target, others, episodes) in [
+        ("clannadfirst", FIRST, [SECOND, TOMOYO], 23),
+        ("clannadsecond", SECOND, [FIRST, TOMOYO], 24),
+    ] {
+        let release = (title.to_string(), files.clone());
+        let episodes: Vec<i32> = (1..=episodes).collect();
+        let pack = grabbed_as(hash, target, &others, release, &episodes).await;
+        let landed = import_downloaded(&pack, |_| true).await;
+        assert_eq!((landed[&FIRST].len(), landed[&SECOND].len()), (22, 23));
+        assert_eq!(landed[&TOMOYO], Vec::<String>::new(), "{hash}");
+        let specials = landed_in(&pack.fx, "Specials").await;
+        assert_eq!(specials[&FIRST], ovas(1), "{hash}");
+        assert_eq!(specials[&SECOND], ovas(2), "{hash}");
+        let state = state_and_reason(&pack.fx.db, pack.fx.grab_id).await.0;
+        assert_eq!(state, "imported", "{hash}");
+    }
+}
+
 /// `Mushoku Tensei` fits every entry of the franchise, and no file is called
 /// anything else. The numbers alone say where the second cour begins.
 #[tokio::test]

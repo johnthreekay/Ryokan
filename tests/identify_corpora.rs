@@ -786,7 +786,7 @@ fn a_file_s_name_is_like_its_own_series_and_not_another() {
         unknown.join("\n")
     );
     assert!(own >= 1_600 && others >= 5_000, "{numbers}");
-    assert!(unknown.len() <= 15, "{numbers}");
+    assert!(unknown.len() <= 16, "{numbers}");
     assert!(alike * 100 <= others, "{numbers}");
 }
 

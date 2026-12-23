@@ -1708,12 +1708,21 @@ mod tests {
         );
     }
 
-    // ── Special / SP marker (no SxxExx, out-of-scope) ────────────────
+    // ── A special's tag with its season ──────────────────────────────
 
     #[test]
-    fn s03sp_special_marker_returns_none() {
-        // `S01SP01` is a special: never mapped to a numbered slot.
-        assert_eq!(parse("[Judas] Seitsu - S01SP01.mkv"), None);
+    fn a_special_tagged_with_its_season_is_a_special() {
+        for (name, number) in [
+            ("[Judas] Seitsu - S01SP01.mkv", 1),
+            ("[Judas] Clannad - S02OVA02.mkv", 2),
+        ] {
+            let span = super::parse_episode_span(&name.to_lowercase()).unwrap();
+            assert_eq!((span.season, span.first), (None, number), "{name}");
+            assert!(span.special, "{name}");
+        }
+        let unnumbered = "[Judas] Sora no Otoshimono - S01OVA.mkv".to_lowercase();
+        assert_eq!(super::parse_episode_span(&unnumbered), None);
+        assert!(super::has_special_marker(&unnumbered));
     }
 
     // ── Underscore-delimited filenames (normalization) ───────────────
