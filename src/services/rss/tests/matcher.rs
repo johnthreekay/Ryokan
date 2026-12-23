@@ -3143,11 +3143,11 @@ fn a_pack_with_an_episode_zero_is_the_seasons_not_the_next_parts() {
     let season_first = [(1, SEASON), (2, PART_TWO)];
     let part_first = [(1, PART_TWO), (2, SEASON)];
     let mut wrong = Vec::new();
-    for (title, first) in [
-        ("[SubsPlease] One-Punch Man S3 (00-12) (1080p) [Batch]", 0),
-        ("[Group] One-Punch Man S3 (01-12) (1080p) [Batch]", 1),
+    for title in [
+        "[SubsPlease] One-Punch Man S3 (00-12) (1080p) [Batch]",
+        "[Group] One-Punch Man S3 (01-12) (1080p) [Batch]",
     ] {
-        let season = Some((SEASON, (first..=12).collect::<Vec<i32>>()));
+        let season = Some((SEASON, (1..=12).collect::<Vec<i32>>()));
         for (rows, out, expected) in [
             (season_first, Some(0), &season),
             (part_first, Some(0), &season),
@@ -3160,6 +3160,96 @@ fn a_pack_with_an_episode_zero_is_the_seasons_not_the_next_parts() {
             if got != *expected {
                 wrong.push(format!("{title} {rows:?} {out:?}: {got:?}"));
             }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A pack that names no season has its numbers alone to fit the series, and
+/// the episode 0 it brings is outside every count.
+#[test]
+fn a_pack_with_an_episode_zero_needs_no_season_in_its_title() {
+    const GATE: i64 = 9253;
+    const GATE_0: i64 = 21127;
+    const FATE: i64 = 356;
+    const FILM: i64 = 6922;
+    const WORKS: i64 = 19603;
+    const NIKKO: i64 = 204650;
+    const TERRA: i64 = 1;
+    let gates = small_graph(
+        &[
+            (GATE, "Steins;Gate", "Steins;Gate", "TV", 24, 2011),
+            (GATE_0, "Steins;Gate 0", "Steins;Gate 0", "TV", 23, 2018),
+        ],
+        &[],
+    );
+    let anki = small_graph(
+        &[(
+            NIKKO,
+            "Tougen Anki: Nikko\u{30fb}Kegon no Taki-hen",
+            "TOUGEN ANKI: Nikko Kegon Falls Arc",
+            "TV",
+            12,
+            2026,
+        )],
+        &[],
+    );
+    let terra = small_graph(
+        &[(TERRA, "Terra Formars", "Terra Formars", "TV", 13, 2014)],
+        &[],
+    );
+    let fate = franchise_graph("fate-zero");
+    let deadfish = "[DeadFish]Steins;Gate 0 - 00-23 [720p][AAC][MP4]";
+    let utw = "[UTW]_Fate_stay_night_Unlimited_Blade_Works_-_00-12_[BD][h264-1080p][FLAC]";
+    let mut wrong = Vec::new();
+    for (graph, title, rows, expected) in [
+        (&gates, deadfish, &[GATE_0][..], Some((GATE_0, 23))),
+        (&gates, deadfish, &[GATE, GATE_0], Some((GATE_0, 23))),
+        (&gates, deadfish, &[GATE_0, GATE], Some((GATE_0, 23))),
+        (&gates, deadfish, &[GATE], None),
+        (&fate, utw, &[WORKS], Some((WORKS, 12))),
+        (&fate, utw, &[FATE, FILM, WORKS], Some((WORKS, 12))),
+        (&fate, utw, &[FATE], None),
+        (&fate, utw, &[FILM], None),
+        // An episode more than the series has, and the 0 alone.
+        (&gates, "[Group] Steins;Gate (00-25) [1080p]", &[GATE], None),
+        (&gates, "[Group] Steins;Gate - 00 [1080p]", &[GATE], None),
+        // The 0 is the other show's name.
+        (&gates, "[Group] Steins;Gate 0 - 05 [1080p]", &[GATE], None),
+        // One file each: parts 1 and 2 of an episode 0, and an OVA's first.
+        (
+            &anki,
+            "[Doomdos] - TOUGEN ANKI: Nikko Kegon Falls Arc - 第0-1话 - [1080p BILIBILI COM WEB-DL]",
+            &[NIKKO],
+            None,
+        ),
+        (
+            &anki,
+            "[Doomdos] - TOUGEN ANKI: Nikko Kegon Falls Arc - 第0-2话 - [1080p BILIBILI COM WEB-DL]",
+            &[NIKKO],
+            None,
+        ),
+        (
+            &terra,
+            "[RKnF]Terra Formars - 00-01 [CFEB1131].mkv",
+            &[TERRA],
+            None,
+        ),
+        (&gates, "[Group] Steins;Gate (00-02) [1080p]", &[GATE], None),
+        (
+            &gates,
+            "[Group] Steins;Gate (00-03) [1080p]",
+            &[GATE],
+            Some((GATE, 3)),
+        ),
+    ] {
+        let rows: Vec<(i64, i64)> = (1..).zip(rows.iter().copied()).collect();
+        let got = identified_series_match(&item(title), &fixture_metas(graph, &rows))
+            .found()
+            .filter(|m| m.alias_score >= 1.0 && m.resolution_mode != CLAIMED_BY_ANOTHER)
+            .map(|m| (m.series.anilist_id, resolved(&m)));
+        if got != expected.map(|(id, last)| (id, (1..=last).collect())) {
+            wrong.push(format!("{title} {rows:?}: {got:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

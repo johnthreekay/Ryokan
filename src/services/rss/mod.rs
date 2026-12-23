@@ -4780,7 +4780,7 @@ fn match_against(
     // shares the alias and holds that episode wins the tie. Before the
     // oldest row, one with something out: an announced cour that was
     // added first would hold back every weekly of the cour on the air.
-    // An episode 0 is no number past the count. Else `S3 (00-12)` is the
+    // An episode 0 is no number past the count. Else `S3 - 00` is the
     // announced cour's, which has no count to be past.
     let placed = !resolved_eps.is_empty()
         && meta
@@ -5322,6 +5322,10 @@ const PAST_THE_END: &str = "past_the_end";
 /// this one. A series named by its season (`2nd Season`) takes no
 /// unbound number at or below that offset: `Show - 05` is the first
 /// season's.
+///
+/// The episode 0 of a pack (`00-12`, three others or more) is left out, as
+/// `identify` and the searches' episode list do: no count has it and the
+/// import files none.
 fn resolve_episode_numbers(
     parsed: &ParsedRelease,
     reading: &HashSet<i32>,
@@ -5334,6 +5338,13 @@ fn resolve_episode_numbers(
     if single && !reading.is_empty() && !nothing_else_claims() {
         return (HashSet::new(), CLAIMED_BY_ANOTHER);
     }
+    let without_zero: HashSet<i32> = reading.iter().copied().filter(|n| *n != 0).collect();
+    // Two left can be one file: an episode 0 in parts (`第0-2话`).
+    let reading = if without_zero.len() > 2 {
+        &without_zero
+    } else {
+        reading
+    };
     // Under a single absolute reading (a split part) every number
     // counts on from the earlier parts; only a tag of another season
     // counts within it. A tag of the TVDB season the series starts

@@ -3556,6 +3556,95 @@ async fn a_first_part_counted_from_zero_is_not_the_second_parts_pack() {
     assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
 }
 
+/// A pack that brings an episode 0 and names no season is the series', from
+/// the feed or pushed. The 0 is no episode of the series, so the grab
+/// doesn't record it.
+#[tokio::test]
+async fn a_pack_counted_from_zero_is_taken_as_the_series_own_episodes() {
+    let title = "[Group] Umamusume - Cinderella Gray (00-13) [1080p]";
+    let own: Vec<i32> = (1..=GRAY.episodes).collect();
+    let rig = Rig::new().await;
+    let id = just_added(&rig, &GRAY).await;
+    let cfg = config::get_config(&rig.db).await.unwrap().unwrap();
+    let pushed = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", None)
+        .await
+        .map(|grab| (grab.series.id, grab.episodes));
+    assert_eq!(pushed, Ok((id, own.clone())));
+
+    rig.serve(&[item(title, &hash(0xda))]).await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), vec![hash(0xda)], "{decisions:#?}");
+    let recorded: String =
+        sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE series_id = ?")
+            .bind(id)
+            .fetch_one(&rig.db)
+            .await
+            .unwrap();
+    let mut recorded: Vec<i32> = serde_json::from_str(&recorded).unwrap();
+    recorded.sort_unstable();
+    assert_eq!(recorded, own);
+}
+
+/// `第0-2话` is one file, part 2 of an episode 0. Taken for episodes 1 and 2
+/// on the eve of the premiere, it would hold back the real episode 1.
+#[tokio::test]
+async fn an_episode_zero_in_parts_does_not_take_the_first_episodes_place() {
+    const NIKKO: Entry = Entry {
+        id: 204650,
+        romaji: "Tougen Anki: Nikko\u{30fb}Kegon no Taki-hen",
+        english: "TOUGEN ANKI: Nikko Kegon Falls Arc",
+        episodes: 12,
+        year: 2026,
+    };
+    let rig = Rig::new().await;
+    let id = just_added(&rig, &NIKKO).await;
+    let now = ryokan::services::datetime::now_unix();
+    let premiere = async |status: &str, airing_at: i64| {
+        sqlx::query("UPDATE series SET status = ?, end_year = NULL WHERE id = ?")
+            .bind(status)
+            .bind(id)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT OR REPLACE INTO episode_airings (series_id, episode, airing_at) \
+             VALUES (?, 1, ?)",
+        )
+        .bind(id)
+        .bind(airing_at)
+        .execute(&rig.db)
+        .await
+        .unwrap();
+    };
+
+    premiere("NOT_YET_RELEASED", now + 23 * 3_600).await;
+    rig.serve(&[
+        item(
+            "[Doomdos] - TOUGEN ANKI: Nikko Kegon Falls Arc - 第0-1话 - [1080p BILIBILI COM WEB-DL]",
+            &hash(0xdb),
+        ),
+        item(
+            "[Doomdos] - TOUGEN ANKI: Nikko Kegon Falls Arc - 第0-2话 - [1080p BILIBILI COM WEB-DL]",
+            &hash(0xdc),
+        ),
+    ])
+    .await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+
+    premiere("RELEASING", now - 1_800).await;
+    rig.serve(&[item(
+        "[SubsPlease] Tougen Anki - Nikko Kegon no Taki-hen - 01 (1080p) [E8DAF239].mkv",
+        &hash(0xdd),
+    )])
+    .await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), vec![hash(0xdd)], "{decisions:#?}");
+}
+
 const SLIME_2_BATCH: &str = "[Erai-raws] Tensei shitara Slime Datta Ken 2nd Season - 01 ~ 12 [1080p][BATCH][Multiple Subtitle]";
 const SLIME_2_PART_2_BATCH: &str = "[Erai-raws] Tensei shitara Slime Datta Ken 2nd Season Part 2 - 01 ~ 12 [1080p][BATCH][Multiple Subtitle]";
 
