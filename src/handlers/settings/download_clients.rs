@@ -879,9 +879,10 @@ pub async fn settings_download_clients_test(
             &password,
             form.label.trim(),
         )),
-        KIND_DELUGE => {
-            std::sync::Arc::new(deluge::DelugeClient::new(url, &password, form.label.trim()))
-        }
+        KIND_DELUGE => std::sync::Arc::new(
+            deluge::DelugeClient::new(url, &password, form.label.trim())
+                .with_last_daemon(stored.as_ref().map_or("", |r| &r.deluge_daemon)),
+        ),
         KIND_TRANSMISSION => std::sync::Arc::new(transmission::TransmissionClient::new(
             url,
             form.username.trim(),

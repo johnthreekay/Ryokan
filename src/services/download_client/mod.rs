@@ -682,11 +682,11 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
     let mut all_usenet_ids: Vec<i64> = Vec::new();
     for row in rows {
         let client: Option<Arc<dyn DownloadClient>> = match row.kind.as_str() {
-            "deluge" if !row.url.is_empty() => Some(Arc::new(deluge::DelugeClient::new(
-                &row.url,
-                &row.password,
-                &row.label,
-            ))),
+            "deluge" if !row.url.is_empty() => Some(Arc::new(
+                deluge::DelugeClient::new(&row.url, &row.password, &row.label)
+                    .with_last_daemon(&row.deluge_daemon)
+                    .saved_as(db, row.id),
+            )),
             "transmission" if !row.url.is_empty() => {
                 Some(Arc::new(transmission::TransmissionClient::new(
                     &row.url,

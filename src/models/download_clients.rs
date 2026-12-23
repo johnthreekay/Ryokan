@@ -30,6 +30,10 @@ pub struct DownloadClientRow {
     /// the client for a look; the grab still fails and blocklists.
     /// Set through `set_remove_failed`.
     pub remove_failed: bool,
+    /// The daemon a Deluge client last used, by its id in the web UI's
+    /// Connection Manager. Empty when it isn't known. Written by the client
+    /// itself through `set_deluge_daemon`, never by the form.
+    pub deluge_daemon: String,
 }
 
 pub struct DownloadClientForm<'a> {
@@ -46,7 +50,7 @@ pub struct DownloadClientForm<'a> {
 
 const SELECT_COLS: &str = "id, name, kind, url, username, password, label, \
                            download_path, enabled, is_default, remove_completed, \
-                           remove_failed";
+                           remove_failed, deluge_daemon";
 
 /// `torrent` or `usenet` for a client kind. Duplicates
 /// `services::download_client::protocol_for_client_kind` so models don't
@@ -86,6 +90,7 @@ fn map_row(r: sqlx::sqlite::SqliteRow) -> DownloadClientRow {
             .try_get::<i64, _>("remove_failed")
             .map(|v| v != 0)
             .unwrap_or(true),
+        deluge_daemon: r.try_get("deluge_daemon").unwrap_or_default(),
     }
 }
 
@@ -254,6 +259,18 @@ pub async fn set_remove_failed(db: &SqlitePool, id: i64, on: bool) -> Result<(),
          WHERE id = ?",
     )
     .bind(if on { 1_i64 } else { 0_i64 })
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The daemon a Deluge client uses ([`DownloadClientRow::deluge_daemon`]).
+pub async fn set_deluge_daemon(db: &SqlitePool, id: i64, daemon: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE download_clients SET deluge_daemon = ?1 WHERE id = ?2 AND deluge_daemon != ?1",
+    )
+    .bind(daemon)
     .bind(id)
     .execute(db)
     .await?;
@@ -623,6 +640,24 @@ mod tests {
         assert_eq!(row.username, "u");
         assert_eq!(row.password, "p");
         assert_eq!(row.label, "ryokan");
+    }
+
+    /// The client writes it, so a save of the form leaves it.
+    #[tokio::test]
+    async fn a_save_keeps_the_deluge_daemon() {
+        let db = in_memory_pool().await;
+        let id = insert(&db, form("Deluge", "deluge", "http://1"))
+            .await
+            .unwrap();
+        let daemon = || async { get_by_id(&db, id).await.unwrap().unwrap().deluge_daemon };
+        assert_eq!(daemon().await, "");
+        set_deluge_daemon(&db, id, "4352a0b7").await.unwrap();
+        update(&db, id, form("Renamed", "deluge", "http://1"))
+            .await
+            .unwrap();
+        assert_eq!(daemon().await, "4352a0b7");
+        set_deluge_daemon(&db, id, "").await.unwrap();
+        assert_eq!(daemon().await, "");
     }
 
     #[tokio::test]

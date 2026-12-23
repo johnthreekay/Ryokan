@@ -9,8 +9,11 @@ use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::fixture::install_rpc;
-use crate::services::download_client::DownloadClient;
+use crate::AppState;
+use crate::models::download_clients::DownloadClientForm;
 use crate::services::download_client::deluge::DelugeClient;
+use crate::services::download_client::{DownloadClient, rebuild_clients_cache};
+use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
 
 #[tokio::test]
 async fn test_connects_via_full_handshake_and_returns_ok_string() {
@@ -55,8 +58,9 @@ async fn web_get_hosts_empty_returns_descriptive_error() {
 pub(super) struct FakeWeb {
     /// The daemons' ids, in list order.
     hosts: Vec<&'static str>,
-    /// The list has them by host name, not by IP address.
-    by_name: bool,
+    /// Those listed by a name with several addresses, as `localhost` is.
+    /// The web process never says "Connected" of them.
+    by_name: Vec<&'static str>,
     /// Those that don't answer when asked for their status.
     silent: Vec<&'static str>,
     /// Those that are running.
@@ -76,6 +80,8 @@ pub(super) struct FakeWeb {
     pub(super) labels: Vec<String>,
     /// Every daemon's torrents and their labels, "" for none.
     pub(super) torrents: BTreeMap<String, String>,
+    /// The one daemon that has `torrents`, when not every one does.
+    torrents_on: Option<&'static str>,
     /// Every method asked for, in order.
     calls: Vec<String>,
 }
@@ -84,7 +90,7 @@ impl FakeWeb {
     pub(super) fn new(on: Option<&'static str>) -> Self {
         Self {
             hosts: vec!["host-a"],
-            by_name: false,
+            by_name: Vec::new(),
             silent: Vec::new(),
             running: vec!["host-a"],
             on,
@@ -94,6 +100,7 @@ impl FakeWeb {
             connections: usize::from(on.is_some()),
             labels: vec!["ryokan-test".to_string()],
             torrents: BTreeMap::new(),
+            torrents_on: None,
             calls: Vec::new(),
         }
     }
@@ -122,7 +129,7 @@ impl FakeWeb {
             ("web.get_hosts", _) => Ok((1..)
                 .zip(&self.hosts)
                 .map(|(n, id)| {
-                    let address = if self.by_name {
+                    let address = if self.by_name.contains(id) {
                         format!("{id}.lan")
                     } else {
                         format!("10.0.0.{n}")
@@ -133,11 +140,10 @@ impl FakeWeb {
             ("web.get_host_status", _) if self.silent.contains(&first_param.as_str()) => {
                 Err(("no answer", 3))
             }
-            // The daemon's IP address is compared with what the list says,
-            // so one listed by name is never "Connected".
             ("web.get_host_status", on) => Ok(json!([
                 first_param,
-                if !self.by_name && on == Some(first_param.as_str()) {
+                if on == Some(first_param.as_str()) && !self.by_name.contains(&first_param.as_str())
+                {
                     "Connected"
                 } else if self.running.contains(&first_param.as_str()) {
                     "Online"
@@ -192,6 +198,7 @@ impl FakeWeb {
                 let under = self
                     .torrents
                     .iter()
+                    .filter(|_| self.torrents_on.is_none_or(|daemon| daemon == on))
                     .filter(|(_, held)| self.label_on.contains(&on) && *held == label)
                     .map(|(hash, held)| (hash.clone(), json!({"hash": hash, "label": held})));
                 Ok(Value::Object(under.collect()))
@@ -541,10 +548,10 @@ async fn a_web_ui_that_lost_its_daemon_gets_the_same_one_back() {
     assert_eq!(web.lock().unwrap().on, Some("host-b"));
 }
 
-/// With nothing used yet, the daemon the web UI is set to start with comes
-/// before the first of the list.
+/// With nothing used yet, the daemon the web UI is set to start with is the
+/// one to take.
 #[tokio::test]
-async fn the_web_uis_own_default_daemon_comes_before_the_first() {
+async fn the_web_uis_own_default_daemon_is_taken_when_none_was_used() {
     let mut fake = two_daemons(None);
     fake.default_daemon = "host-b";
     let (server, web) = serve(fake).await;
@@ -561,7 +568,8 @@ async fn another_daemon_is_not_taken_for_one_that_is_down() {
     let mut fake = two_daemons(None);
     fake.running = vec!["host-b"];
     let (server, web) = serve(fake).await;
-    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    let client =
+        DelugeClient::new(&server.uri(), "hunter2", "ryokan-test").with_last_daemon("host-a");
     let err = client.list_scoped().await.unwrap_err();
     assert!(
         err.starts_with("Deluge daemon not connected. The one at 10.0.0.1:58846"),
@@ -571,11 +579,29 @@ async fn another_daemon_is_not_taken_for_one_that_is_down() {
     assert_eq!(web.lock().unwrap().on, None);
 }
 
-/// Two daemons listed by host name, and the web UI on the second.
+/// Two daemons listed by a name with several addresses, and the web UI on
+/// the second.
 fn two_daemons_by_name() -> FakeWeb {
     let mut fake = two_daemons(Some("host-b"));
-    fake.by_name = true;
+    fake.by_name = vec!["host-a", "host-b"];
     fake
+}
+
+/// A client Ryokan has never used, as in the Add form, and a web UI with
+/// several daemons and on none. Taking the first would be a guess.
+#[tokio::test]
+async fn several_daemons_and_none_known_is_an_error() {
+    let (server, web) = serve(two_daemons(None)).await;
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test");
+    let err = client.test().await.unwrap_err();
+    assert!(
+        err.starts_with("Deluge daemon not connected. Deluge's web UI lists more than one"),
+        "{err}"
+    );
+    assert!(crate::services::upgrade::client_unreachable(&err));
+    let web = web.lock().unwrap();
+    assert_eq!(web.on, None);
+    assert_eq!(web.count("web.connect"), 0);
 }
 
 /// Both run and are listed by name, so Deluge doesn't say which one the web
@@ -655,6 +681,279 @@ async fn a_daemon_ryokan_connected_is_given_back() {
         web.on = None;
         web.default_daemon = "";
     }
+    client.get_files("aa").await.expect("a call after it");
+    assert_eq!(web.lock().unwrap().on, Some("host-b"));
+}
+
+const RELEASE: &str = "[ASW] Tantei wa Mou, Shindeiru. S2 - 01 [1080p HEVC x265 10Bit][AAC]";
+const RELEASE_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// A saved client and a grab of it that downloads on the second daemon.
+struct Saved {
+    server: MockServer,
+    web: Arc<Mutex<FakeWeb>>,
+    state: AppState,
+    client_id: i64,
+    grab: i64,
+    _media: tempfile::TempDir,
+}
+
+impl Saved {
+    async fn new(mut fake: FakeWeb) -> Self {
+        fake.torrents = BTreeMap::from([(RELEASE_HASH.to_string(), "ryokan-test".to_string())]);
+        fake.torrents_on = Some("host-b");
+        let (server, web) = serve(fake).await;
+        let db = in_memory_pool().await;
+        let media = tempfile::tempdir().unwrap();
+        sqlx::query(
+            "INSERT INTO config (id, post_processing_enabled, media_root) VALUES (1, 1, ?1) \
+             ON CONFLICT(id) DO UPDATE SET post_processing_enabled = 1, media_root = ?1",
+        )
+        .bind(media.path().to_string_lossy().as_ref())
+        .execute(&db)
+        .await
+        .unwrap();
+        let client_id = crate::models::download_clients::insert(
+            &db,
+            DownloadClientForm {
+                name: "Deluge",
+                kind: "deluge",
+                url: &server.uri(),
+                username: "",
+                password: "hunter2",
+                label: "ryokan-test",
+                download_path: "",
+                enabled: true,
+                is_default: true,
+            },
+        )
+        .await
+        .unwrap();
+        let series = seed_series(&db, 1, "Tantei wa Mou, Shindeiru. S2").await;
+        let grab = crate::models::grabbed_torrents::record_grab(
+            &db,
+            RELEASE_HASH,
+            RELEASE,
+            series,
+            &[1],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        sqlx::query(
+            "UPDATE grabbed_torrents \
+             SET grabbed_at = datetime('now', '-5 minutes'), download_client_id = ? WHERE id = ?",
+        )
+        .bind(client_id)
+        .bind(grab)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut saved = Self {
+            server,
+            web,
+            state: build_test_app_state(db, None),
+            client_id,
+            grab,
+            _media: media,
+        };
+        saved.start_ryokan().await;
+        saved
+    }
+
+    /// A start of Ryokan, or a save of any client: the client objects are
+    /// new ones.
+    async fn start_ryokan(&mut self) {
+        self.state = build_test_app_state(self.state.db.clone(), None);
+        rebuild_clients_cache(&self.state.download_clients, &self.state.db).await;
+    }
+
+    /// A restart of Deluge's web UI: it comes back on no daemon.
+    fn restart_the_web_ui(&self) {
+        self.web.lock().unwrap().on = None;
+    }
+
+    fn switch_in_the_browser(&self, to: &'static str) {
+        self.web.lock().unwrap().on = Some(to);
+    }
+
+    fn on(&self) -> Option<&'static str> {
+        self.web.lock().unwrap().on
+    }
+
+    /// Settings > Test on the saved client.
+    async fn press_test(&self) -> (bool, String) {
+        use crate::handlers::settings::download_clients::{
+            DownloadClientTestForm, settings_download_clients_test,
+        };
+        let answer = settings_download_clients_test(
+            axum::extract::State(self.state.clone()),
+            axum::Form(DownloadClientTestForm {
+                id: Some(self.client_id),
+                kind: "deluge".into(),
+                url: self.server.uri(),
+                username: String::new(),
+                password: String::new(),
+                label: "ryokan-test".into(),
+            }),
+        )
+        .await;
+        let trigger = answer.headers()["HX-Trigger"].to_str().unwrap();
+        let result: Value = serde_json::from_str(trigger).unwrap();
+        let result = &result["ryokan-dc-test-result"];
+        (
+            result["ok"].as_bool().unwrap(),
+            result["message"].as_str().unwrap().to_string(),
+        )
+    }
+
+    /// What the grab is after a post-processing pass.
+    async fn grab_after_a_pass(&self) -> String {
+        crate::services::post_processing::run_once(&self.state).await;
+        sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+            .bind(self.grab)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap()
+    }
+
+    async fn grab_another(&self) {
+        let client = self.state.client_by_id(self.client_id).await.unwrap();
+        let hash = "b".repeat(40);
+        client
+            .add_torrent(&format!("magnet:?xt=urn:btih:{hash}"), &hash)
+            .await
+            .expect("the add");
+    }
+}
+
+/// Deluge's web UI restarted and Test is pressed before Ryokan's own next
+/// call. The client's row says which daemon it was.
+#[tokio::test]
+async fn the_test_button_goes_back_to_the_daemon_in_use() {
+    let saved = Saved::new(two_daemons(Some("host-b"))).await;
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    saved.restart_the_web_ui();
+
+    let (ok, message) = saved.press_test().await;
+
+    assert!(ok, "{message}");
+    assert_eq!(saved.on(), Some("host-b"));
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+}
+
+/// Ryokan can't tell which daemon it was, and says so. Test says the same,
+/// where a connect to the first would mark every download removed.
+#[tokio::test]
+async fn the_test_button_takes_no_daemon_ryokan_does_not_know() {
+    let saved = Saved::new(two_daemons_by_name()).await;
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    saved.restart_the_web_ui();
+
+    let (ok, message) = saved.press_test().await;
+
+    assert!(!ok);
+    assert!(
+        message.starts_with("Deluge daemon not connected.") && message.ends_with("aren't used."),
+        "{message}"
+    );
+    assert_eq!(saved.on(), None);
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+
+    // Connected by hand, as the message says.
+    saved.switch_in_the_browser("host-b");
+    assert!(saved.press_test().await.0);
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+}
+
+/// Both restarted, as after a reboot of the server.
+#[tokio::test]
+async fn a_start_goes_back_to_the_daemon_in_use() {
+    let mut saved = Saved::new(two_daemons(Some("host-b"))).await;
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    saved.restart_the_web_ui();
+    saved.start_ryokan().await;
+
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    assert_eq!(saved.on(), Some("host-b"));
+}
+
+#[tokio::test]
+async fn a_start_takes_no_daemon_ryokan_does_not_know() {
+    let mut saved = Saved::new(two_daemons_by_name()).await;
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    saved.restart_the_web_ui();
+    saved.start_ryokan().await;
+
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    assert_eq!(saved.on(), None);
+}
+
+/// The web UI was switched in the browser, and a grab went to the other
+/// daemon. That one is the one to go back to, not the one from the login.
+#[tokio::test]
+async fn a_grab_after_a_switch_in_the_browser_is_not_left_behind() {
+    let mut saved = Saved::new(two_daemons(Some("host-a"))).await;
+    saved.press_test().await;
+    saved.grab_another().await;
+    saved.switch_in_the_browser("host-b");
+    saved.grab_another().await;
+    saved.restart_the_web_ui();
+    saved.start_ryokan().await;
+
+    saved.grab_another().await;
+    assert_eq!(saved.on(), Some("host-b"));
+}
+
+/// The same with a daemon the web UI never names: no longer the first, so
+/// it isn't known.
+#[tokio::test]
+async fn a_switch_to_a_daemon_deluge_does_not_name_forgets_the_earlier_one() {
+    let mut fake = two_daemons(Some("host-a"));
+    fake.by_name = vec!["host-b"];
+    let mut saved = Saved::new(fake).await;
+    saved.grab_another().await;
+    saved.switch_in_the_browser("host-b");
+    saved.grab_another().await;
+    saved.restart_the_web_ui();
+    saved.start_ryokan().await;
+
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    assert_eq!(saved.on(), None);
+}
+
+/// The daemon left behind doesn't answer, which is why the web UI was
+/// switched. It is back by the time Deluge's web UI restarts.
+#[tokio::test]
+async fn a_grab_after_a_switch_away_from_a_silent_daemon_is_not_left_behind() {
+    let mut saved = Saved::new(two_daemons(Some("host-a"))).await;
+    saved.grab_another().await;
+    saved.switch_in_the_browser("host-b");
+    saved.web.lock().unwrap().silent = vec!["host-a"];
+    saved.grab_another().await;
+    saved.web.lock().unwrap().silent.clear();
+    saved.restart_the_web_ui();
+    saved.start_ryokan().await;
+
+    assert_eq!(saved.grab_after_a_pass().await, "pending");
+    assert_eq!(saved.on(), Some("host-b"));
+}
+
+/// One Ryokan connected itself, which the web UI doesn't name. A grab on it
+/// is no reason to forget it.
+#[tokio::test]
+async fn a_grab_keeps_a_daemon_deluge_does_not_name() {
+    let mut fake = two_daemons_by_name();
+    fake.on = None;
+    let (server, web) = serve(fake).await;
+    let client =
+        DelugeClient::new(&server.uri(), "hunter2", "ryokan-test").with_last_daemon("host-b");
+    client
+        .add_torrent(&format!("magnet:?xt=urn:btih:{RELEASE_HASH}"), RELEASE_HASH)
+        .await
+        .expect("the add");
+    web.lock().unwrap().on = None;
     client.get_files("aa").await.expect("a call after it");
     assert_eq!(web.lock().unwrap().on, Some("host-b"));
 }

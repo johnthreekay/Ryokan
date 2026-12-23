@@ -1411,6 +1411,7 @@ async fn client_removal_columns_exist_with_defaults() {
     for (table, col) in [
         ("download_clients", "remove_completed"),
         ("download_clients", "remove_failed"),
+        ("download_clients", "deluge_daemon"),
         ("grabbed_torrents", "client_removed_at"),
         ("grabbed_torrents", "import_mode"),
     ] {

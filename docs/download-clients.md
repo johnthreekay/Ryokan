@@ -36,7 +36,7 @@ If a torrent client already has a release under another category or label, such 
 
     Ryokan turns on Deluge's Label plugin the first time it connects. If Test says the daemon isn't connected, Deluge's web UI is up but `deluged` isn't. Ryokan reconnects by itself once it's back. When Deluge has just started, the Downloads page can say for up to 30 seconds that Ryokan can't reach it, because Deluge is still loading its torrents.
 
-    If Deluge's Connection Manager lists more than one daemon, Ryokan uses the one the web UI is connected to. Remove the ones you don't use. If Ryokan can't tell which one it was using, open Deluge's web UI and connect it to the right one.
+    If Deluge's Connection Manager lists more than one daemon, Ryokan uses the one the web UI is connected to. Remove the ones you don't use. If Test says Ryokan can't tell which one to use, open Deluge's web UI and connect it to the right one.
 
 === "Transmission"
 
