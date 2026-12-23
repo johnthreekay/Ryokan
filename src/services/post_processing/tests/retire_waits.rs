@@ -174,6 +174,71 @@ async fn a_pack_with_an_episode_that_is_there_already_needs_no_bin() {
     assert_only_the_new_episode_lands(&fx, NEW_BODY).await;
 }
 
+/// The commentary kept beside an episode is not among the files a pack
+/// replaces, so the pack does not wait to retire it. The episode's own file
+/// stays too here: `01.mkv` does not say which show it is of.
+#[tokio::test]
+async fn a_pack_waits_for_no_commentary_beside_its_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const COPY: &str = "Show Title - S01E01 [Commentary].mkv";
+    let commentary = "the commentary";
+
+    let (fx, held) = half_new_pack("bincommentary").await;
+    std::fs::rename(&held, held.with_file_name("01.mkv")).unwrap();
+    std::fs::write(held.with_file_name(COPY), commentary).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(
+        library_bodies(&fx),
+        vec![OLD_BODY, commentary, NEW_BODY, NEW_BODY]
+    );
+
+    // The pack holds the commentary, and the library has it already.
+    let (fx, held) = half_new_pack("bincommentaryagain").await;
+    std::fs::hard_link(fx.source_dir.join(PACK[0]), held.with_file_name(COPY)).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec![NEW_BODY, OLD_BODY, NEW_BODY]);
+
+    // Alone it is the episode's file: the pack replaces it, once it can go.
+    let (fx, held) = half_new_pack("binlonecommentary").await;
+    std::fs::rename(&held, held.with_file_name(COPY)).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_waiting(&fx, "binlonecommentary").await;
+    use_bin(&fx, &fx.media_root.path().join("bin")).await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(library_bodies(&fx), vec![NEW_BODY, NEW_BODY]);
+}
+
+/// The bin gets the episode's old file and not its commentary, also where
+/// the old file has another name than the new one.
+#[tokio::test]
+async fn a_pack_leaves_the_commentary_beside_the_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, old) in [
+        ("packcommentary1", "Show Title - S01E01.mkv"),
+        ("packcommentary2", "Show Title - S01E01 [DVD 480p].mkv"),
+    ] {
+        let (fx, held) = half_new_pack(hash).await;
+        std::fs::rename(&held, held.with_file_name(old)).unwrap();
+        let copy = held.with_file_name("Show Title - S01E01 - Commentary.mkv");
+        std::fs::write(&copy, "the commentary").unwrap();
+        let bin = fx.media_root.path().join("bin");
+        use_bin(&fx, &bin).await;
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert!(copy.exists(), "the commentary went with {old}");
+        assert_eq!(
+            library_bodies(&fx),
+            vec!["the commentary", NEW_BODY, NEW_BODY]
+        );
+        let entries = recycle::list_entries(bin.to_str().unwrap()).await.unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn an_automatic_pack_that_may_not_replace_the_file_needs_no_bin() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

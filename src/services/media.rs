@@ -6,9 +6,9 @@ use std::path::Path;
 // `release_title::file_mode`; these re-exports keep its call sites.
 pub use crate::services::release_title::file_mode::{
     EpisodeSpan, MAX_FILE_SPAN, ReleaseRevision, has_special_marker, is_special_release,
-    is_special_release_for, parse_episode_number, parse_episode_span, parse_episode_span_for,
-    parse_file_path, parse_file_path_for, parse_release_revision, parse_release_version,
-    parse_special_span_for, path_names_extras, path_names_side_specials,
+    is_special_release_for, names_a_commentary, parse_episode_number, parse_episode_span,
+    parse_episode_span_for, parse_file_path, parse_file_path_for, parse_release_revision,
+    parse_release_version, parse_special_span_for, path_names_extras, path_names_side_specials,
 };
 pub(crate) use crate::services::release_title::file_mode::{library_span, parse_library_name};
 
@@ -83,6 +83,13 @@ impl EpisodeFile {
     /// True when `episode` is one of the episodes this file holds.
     pub fn holds(&self, episode: i32) -> bool {
         self.episodes().contains(&episode)
+    }
+
+    /// The file is marked as the commentary of its episode. Beside another
+    /// file of the episode it is not the one that stands for it, and alone
+    /// it is the episode as any other file is.
+    pub fn is_commentary(&self) -> bool {
+        names_a_commentary(self.filename.rsplit('/').next().unwrap_or(&self.filename))
     }
 
     /// The season the file's own name gives in an `SxxEyy` tag.

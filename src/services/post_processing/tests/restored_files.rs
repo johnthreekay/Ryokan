@@ -346,3 +346,48 @@ async fn a_restored_namesake_of_an_import_that_is_gone_stays_another_file() {
     let path = format!("Season 01/{}", name.to_str().unwrap());
     assert!(!names.is_the_import(&path, 1));
 }
+
+/// A commentary that came in as the episode and is back beside it. The rows
+/// stay the episode's, or the next import would take the commentary for its
+/// old file.
+#[tokio::test]
+async fn a_restored_commentary_leaves_the_episode_its_row() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const COPY: &str = "Flower and Asura - S01E01 [Commentary].mkv";
+    let library = Library::with_bluray_over(&WEB_BATCH).await;
+    library.delete().await;
+    let copy = library.file().with_file_name(COPY);
+    std::fs::write(&copy, "the commentary").unwrap();
+    let (db, id) = (&library.fx.db, library.fx.series_id);
+    sqlx::query(
+        "INSERT INTO episode_grab_history \
+         (series_id, episode_number, quality_tag, release_title, release_group, file_name, \
+          size_bytes, state) \
+         VALUES (?, 1, 'WEB-1080p', ?, 'ASW', ?, 14, 'completed')",
+    )
+    .bind(id)
+    .bind(WEB_EPISODE.title)
+    .bind(COPY)
+    .execute(db)
+    .await
+    .unwrap();
+    library.delete().await;
+    assert!(!copy.exists());
+    library.restore(&BLURAY).await;
+
+    let entry = recycle::list_entries(library.bin.path().to_str().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.dir.join(COPY).exists())
+        .unwrap();
+    assert_eq!(entry.manifest.release.as_deref(), Some(WEB_EPISODE.title));
+    let restored = restore(State(library.fx.state.clone()), Path(entry.entry_id)).await;
+    assert_eq!(restored.status(), StatusCode::OK);
+
+    assert!(copy.exists());
+    library.holds(&BLURAY).await;
+    assert_eq!(library.rows_of_files_on_disk().await, 1);
+    let names = ReleaseNames::load(db, id).await;
+    assert!(!names.is_the_import(&format!("Season 01/{COPY}"), 1));
+}

@@ -13,7 +13,7 @@ use std::path::Path;
 
 use sqlx::SqlitePool;
 
-use super::{SeriesFiles, base_name, names_a_later_part, read_files, run_of};
+use super::{SeriesFiles, base_name, is_commentary_among, names_a_later_part, read_files, run_of};
 use crate::models::series::Series;
 use crate::services::media::EpisodeFile;
 use crate::services::post_processing::ReleaseNames;
@@ -113,6 +113,20 @@ impl TakenNames {
     pub(crate) fn unclear(&self) -> impl Iterator<Item = &EpisodeFile> {
         let read = &self.read;
         read.unclear.iter().filter(|f| !read.is_unplaced(f))
+    }
+
+    /// [`SeriesFiles::is_commentary_beside`] for one of [`Self::own`], as the
+    /// folder is `now`.
+    pub(crate) fn is_commentary_beside(
+        &self,
+        file: &EpisodeFile,
+        now: &[EpisodeFile],
+        imports: &ReleaseNames,
+    ) -> bool {
+        file.is_commentary() && {
+            let own = self.own(now, imports);
+            is_commentary_among(file, own.iter().chain(&self.read.unclear))
+        }
     }
 
     /// Whether the file at `path` is the one Ryokan imported for one of

@@ -2240,6 +2240,149 @@ async fn a_file_ryokan_imported_is_deleted_whatever_its_name() {
     }
 }
 
+/// Twelve episodes, each with its commentary beside it as `named` gives the
+/// two. Which of two files the folder lists first is the disk's to say, so
+/// they are written in turns.
+async fn with_commentaries(
+    anilist_id: i64,
+    named: fn(i32) -> [String; 2],
+) -> (Library, Vec<[String; 2]>) {
+    let lib = library(anilist_id).await;
+    let pairs: Vec<[String; 2]> = (1..=12).map(named).collect();
+    let files: Vec<&str> = pairs
+        .iter()
+        .enumerate()
+        .flat_map(|(at, [episode, copy])| match at % 2 {
+            0 => [episode.as_str(), copy],
+            _ => [copy.as_str(), episode],
+        })
+        .collect();
+    lib.becomes("Princess Principal", 12, &files).await;
+    (lib, pairs)
+}
+
+fn by_the_template(n: i32) -> [String; 2] {
+    ["", " [Commentary]"].map(|tag| format!("Princess Principal - S01E{n:02}{tag}.mkv"))
+}
+
+/// The commentary names the show, and the episode does not.
+fn only_the_copy_names_the_show(n: i32) -> [String; 2] {
+    match n {
+        ..=6 => [
+            format!("{n:02}.mkv"),
+            format!("Princess Principal - {n:02} (Audio Commentary) [BD].mkv"),
+        ],
+        _ => [
+            format!("{n:02} [1080p BluRay].mkv"),
+            format!("Princess Principal - S01E{n:02} [480p] [Commentary].mkv"),
+        ],
+    }
+}
+
+/// The page names the episode and not its commentary, Delete takes that file
+/// with its torrent, and Undo puts it back beside the commentary. With only
+/// the commentary left, that is the episode's file.
+#[tokio::test]
+async fn a_delete_takes_the_episode_and_leaves_its_commentary() {
+    let (lib, pairs) = with_commentaries(9054, by_the_template).await;
+    let mut cfg = config::get_config(&lib.db).await.unwrap().unwrap();
+    cfg.recycle_bin_path = lib._tmp.path().join("bin").to_string_lossy().into_owned();
+    config::save_config(&lib.db, &cfg).await.unwrap();
+    on_disk(&lib.db, lib.series_id, 5, ON_DISK, HASH_A).await;
+    let client = Recorder::listing(vec![item(HASH_A, ON_DISK)]);
+    let state = build_test_app_state(lib.db.clone(), Some(client.clone()));
+
+    let Ok(Json(rows)) = series_episodes_json(State(state.clone()), Path(lib.anilist_id)).await
+    else {
+        panic!("the page's episodes could not be read");
+    };
+    let named: Vec<&str> = (1..=12)
+        .map(|n| rows.iter().find(|row| row.number == n).unwrap())
+        .map(|row| row.filename.as_str())
+        .collect();
+    let episodes: Vec<&str> = pairs.iter().map(|[episode, _]| episode.as_str()).collect();
+    assert_eq!(named, episodes);
+
+    for (at, [episode, copy]) in pairs.iter().enumerate() {
+        let answer = delete_episode_file(
+            State(state.clone()),
+            HxRequest(false),
+            Path((lib.anilist_id, at as i32 + 1)),
+        )
+        .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["deleted"], *episode);
+        assert!(lib.file.with_file_name(copy).exists(), "deleted {copy}");
+        // One of each order. Restore answers 409 while an import runs, and
+        // under `cargo test` another test's can.
+        if at > 1 {
+            continue;
+        }
+        let entry = body["recycle_entry_id"].as_str().unwrap().to_string();
+        let undone =
+            crate::handlers::library::recycle::restore(State(state.clone()), Path(entry)).await;
+        assert_eq!(undone.status(), StatusCode::OK, "{episode}");
+        assert!(lib.file.with_file_name(episode).exists());
+    }
+    assert_eq!(client.deleted(), [HASH_A]);
+
+    let (status, left) = lib.delete(12).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!left.contains(&pairs[11][1]));
+}
+
+/// The row the scan writes for files Ryokan did not import is about the
+/// episode: the page shows its quality, and an upgrade is judged by it.
+#[tokio::test]
+async fn the_scan_describes_the_episode_and_not_its_commentary() {
+    let mut wrong = Vec::new();
+    for (id, named) in [
+        (9055, by_the_template as fn(i32) -> [String; 2]),
+        (9056, only_the_copy_names_the_show),
+    ] {
+        let (lib, pairs) = with_commentaries(id, named).await;
+        let state = build_test_app_state(lib.db.clone(), None);
+        crate::services::post_processing::scan_library_for_unclassified(&state).await;
+        let tags = episode_tags::get_for_series(&lib.db, lib.series_id)
+            .await
+            .unwrap();
+        for (tag, [episode, _]) in (1..=12).map(|n| &tags[&n]).zip(&pairs) {
+            let stated = if episode.contains("1080p") {
+                "1080p"
+            } else {
+                "Unknown"
+            };
+            if tag.release_title != *episode || tag.resolution != stated {
+                wrong.push(format!(
+                    "{episode}: {} {}",
+                    tag.release_title, tag.resolution
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "not described: {wrong:#?}");
+}
+
+/// A commentary that is all there is of its episode is described as any
+/// other file is.
+#[tokio::test]
+async fn the_scan_describes_a_commentary_with_no_episode_beside_it() {
+    let lib = library(9057).await;
+    let copy = "Princess Principal - S01E02 [480p] [Commentary].mkv";
+    lib.becomes("Princess Principal", 12, &["01.mkv", copy])
+        .await;
+    let state = build_test_app_state(lib.db.clone(), None);
+    crate::services::post_processing::scan_library_for_unclassified(&state).await;
+    let tags = episode_tags::get_for_series(&lib.db, lib.series_id)
+        .await
+        .unwrap();
+    assert_eq!(tags[&2].release_title, copy);
+}
+
 /// The library scan and Reclassify write a history row of their own for a
 /// file they find in an episode's place. Such a row is no import.
 #[tokio::test]

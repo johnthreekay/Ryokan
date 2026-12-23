@@ -102,6 +102,8 @@ pub(super) struct Claimed<'a> {
 struct Replacing {
     source: PathBuf,
     old_files: Vec<PathBuf>,
+    /// The commentaries kept beside them, which stay.
+    commentaries: Vec<PathBuf>,
 }
 
 /// [`refusal`] for all a pack replaces, read once before any file is placed.
@@ -142,7 +144,10 @@ async fn without_those_there(
     same: fn(&Path, &Path) -> bool,
 ) -> Vec<Replacing> {
     tokio::task::spawn_blocking(move || {
-        replacing.retain(|r| !r.old_files.iter().any(|old| same(&r.source, old)));
+        replacing.retain(|r| {
+            let mut there = r.old_files.iter().chain(&r.commentaries);
+            !there.any(|file| same(&r.source, file))
+        });
         replacing
     })
     .await
@@ -179,7 +184,10 @@ async fn replaced_by_a_pack(
                 && f.episode_last >= slot.episode
                 && !known.is_something_else(&f.filename, slot.episodes(), &files, &imports)
         };
-        let mut held = known.own(&files, &imports);
+        let (commentaries, mut held): (Vec<_>, Vec<_>) = known
+            .own(&files, &imports)
+            .into_iter()
+            .partition(|f| known.is_commentary_beside(f, &files, &imports));
         held.retain(|f| claimed().any(|c| is_in(f, c.slot)));
         let (named, _) = split_by_own_name(db, &row, held).await;
         if named.is_empty() {
@@ -218,6 +226,11 @@ async fn replaced_by_a_pack(
                 replacing.push(Replacing {
                     source: source.clone(),
                     old_files: there.iter().map(|f| folder.join(&f.filename)).collect(),
+                    commentaries: commentaries
+                        .iter()
+                        .filter(|f| slot.episodes().any(|n| f.holds(n)))
+                        .map(|f| folder.join(&f.filename))
+                        .collect(),
                 });
             }
         }

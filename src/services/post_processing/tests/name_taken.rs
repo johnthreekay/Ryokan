@@ -130,6 +130,7 @@ async fn a_picked_release_recycles_the_old_file_with_an_unread_name() {
             "OVA 01.mkv",
             "Picture Drama 01.mkv",
             "[Old] Show Title S2 - 01.mkv",
+            "Show Title - S01E01 [Commentary].mkv",
         ];
         for name in beside {
             std::fs::write(dir.join(name), name).unwrap();

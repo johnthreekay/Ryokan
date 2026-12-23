@@ -4066,11 +4066,16 @@ async fn import_torrent(
         // replaced, and nothing can be placed over it (`name_held`). Else it
         // is among them even when the scan reads nothing off it: unlisted it
         // would be overwritten, unjudged and past the recycle bin.
+        // A commentary kept beside the episode stays
+        // (`SeriesFiles::is_commentary_beside`), and so beside a file under
+        // that name.
         // NFOs and subtitles go with their file through the recycle bin's
         // companion sweep. A `.strm` stub counts as the episode's file.
         let mut name_held = false;
         // The files read as the episode that may be another one.
         let mut left_unsure: Vec<PathBuf> = Vec::new();
+        // The commentaries kept beside it.
+        let mut commentaries: Vec<PathBuf> = Vec::new();
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
             let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
             let files = media::scan_series_folders_batch(
@@ -4095,16 +4100,6 @@ async fn import_torrent(
             };
             let is_else =
                 |path: &str| known.is_something_else(path, ep_num..=ep_last, &files, &names);
-            let (unsure, holding): (Vec<_>, Vec<_>) = known
-                .own(&files, &names)
-                .into_iter()
-                .filter(|f| f.episode_number <= ep_last && f.episode_last >= ep_num)
-                .partition(|f| is_else(&f.filename));
-            let new_name = dest_video.with_extension("");
-            let (by_template, mut others): (Vec<_>, Vec<_>) = holding.into_iter().partition(|f| {
-                series_root.join(&f.filename).with_extension("") == new_name
-                    || named_by_the_template(cfg, ctx, &names, f, &joined_titles(f.episodes()))
-            });
             // Links are not followed, and only "not found" means the name is
             // free: a link whose drive is offline is still the episode's
             // file, and placing the new one would replace the link.
@@ -4112,6 +4107,25 @@ async fn import_torrent(
                 Ok(meta) => !meta.is_dir(),
                 Err(e) => e.kind() != std::io::ErrorKind::NotFound,
             };
+            // Before the rest are told apart: a commentary's name says it is
+            // the episode, and nothing of the `02.mkv` beside it.
+            let (beside, holding): (Vec<_>, Vec<_>) = known
+                .own(&files, &names)
+                .into_iter()
+                .filter(|f| f.episode_number <= ep_last && f.episode_last >= ep_num)
+                .partition(|f| {
+                    series_root.join(&f.filename) != dest_video
+                        && (known.is_commentary_beside(f, &files, &names)
+                            || taken && f.is_commentary())
+                });
+            commentaries.extend(beside.iter().map(|f| series_root.join(&f.filename)));
+            let (unsure, holding): (Vec<_>, Vec<_>) =
+                holding.into_iter().partition(|f| is_else(&f.filename));
+            let new_name = dest_video.with_extension("");
+            let (by_template, mut others): (Vec<_>, Vec<_>) = holding.into_iter().partition(|f| {
+                series_root.join(&f.filename).with_extension("") == new_name
+                    || named_by_the_template(cfg, ctx, &names, f, &joined_titles(f.episodes()))
+            });
             let mut existing: Vec<media::EpisodeFile> = Vec::new();
             if taken || !by_template.is_empty() {
                 let own_name = dest_video
@@ -4196,7 +4210,8 @@ async fn import_torrent(
         // The file is in the library already (same inode or same bytes: a
         // release grabbed again). It is no upgrade of itself: it stays
         // under the name it has, and the bookkeeping runs as for a file
-        // that landed.
+        // that landed. A commentary beside the episode is asked too:
+        // grabbed again, it would replace the episode.
         let already_there: Option<PathBuf> = {
             let src = src.clone();
             let candidates: Vec<PathBuf> = existing_for_ep
@@ -4204,6 +4219,7 @@ async fn import_torrent(
                 .map(|(path, _)| path.clone())
                 .chain(left_unsure)
                 .chain(name_held.then(|| dest_video.clone()))
+                .chain(commentaries)
                 .collect();
             tokio::task::spawn_blocking(move || {
                 candidates

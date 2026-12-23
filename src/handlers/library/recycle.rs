@@ -258,8 +258,9 @@ async fn bin_path(state: &AppState) -> Result<(String, String), Box<Response>> {
 /// was cleared and the history marked `removed`. The history first gets the
 /// row of the file's own `release` back, then the reclassify core re-tags
 /// the file under it (every episode it holds). A pinned row only gets its
-/// state and release back. Best-effort: the restore already succeeded, so
-/// failures only log.
+/// state and release back. A commentary that is back beside its episode
+/// changes none of it: the rows are about the episode. Best-effort: the
+/// restore already succeeded, so failures only log.
 async fn retag_restored_episode(
     state: &AppState,
     media_root: &str,
@@ -293,7 +294,14 @@ async fn retag_restored_episode(
             if files.another_entrys.iter().any(|f| is_it(&f)) {
                 return;
             }
-            files.held().find(is_it).cloned()
+            let restored = files.held().find(is_it).cloned();
+            if restored
+                .as_ref()
+                .is_some_and(|f| files.is_commentary_beside(f))
+            {
+                return;
+            }
+            restored
         }
         _ => None,
     };
@@ -390,6 +398,8 @@ async fn file_holding_its_episode(
                     && !read.is_unplaced(f)
                     && (!by_season || f.season_number == restored.season_number)
                     && f.episodes().any(|episode| restored.holds(episode))
+                    // An episode and its commentary are no two copies.
+                    && f.is_commentary() == restored.is_commentary()
                     && !doubts.about(f)
             })
             .map(|f| f.filename.clone())

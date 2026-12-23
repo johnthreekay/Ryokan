@@ -126,6 +126,144 @@ async fn an_automatic_upgrade_retires_only_the_episode_s_own_file() {
     );
 }
 
+/// An automatic upgrade when `automatic`, else a person's pick, over
+/// `files` in the season folder, written in that order (which of two files a
+/// folder lists first is the disk's to say). The library scan has put the
+/// episode on record first. Returns how the grab ended, and the videos that
+/// are there after it with whether each is the new one.
+async fn upgraded_over(
+    hash: &str,
+    automatic: bool,
+    files: &[&str],
+) -> (String, Vec<(String, bool)>) {
+    let fx = episode_1_grab(hash).await;
+    sqlx::query("DELETE FROM episode_quality_tags")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    if automatic {
+        sqlx::query(
+            "UPDATE config SET cutoff_source = 'bluray', cutoff_resolution = '1080' WHERE id = 1",
+        )
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        crate::models::grabbed_torrents::mark_automatic(&fx.db, fx.grab_id)
+            .await
+            .unwrap();
+    }
+    let season = fx.media_root.path().join("Show Title/Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    for name in files {
+        std::fs::write(season.join(name), format!("another video: {name}")).unwrap();
+    }
+    post_processing::scan_library_for_unclassified(&fx.state).await;
+    // An import's file has a name without a quality, and its row has one.
+    sqlx::query(
+        "UPDATE episode_quality_tags SET source = 'Web', resolution = '720p',
+             web_kind = 'WEB-DL', quality_tag = 'WEB-720p' WHERE source = 'Unknown'",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    let mut left: Vec<(String, bool)> = std::fs::read_dir(&season)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext != "nfo"))
+        .map(|path| {
+            let is_new = std::fs::read(&path).unwrap() == b"video content";
+            (
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                is_new,
+            )
+        })
+        .collect();
+    left.sort();
+    (state_and_reason(&fx.db, fx.grab_id).await.0, left)
+}
+
+/// The commentary of an episode kept beside it stays, whoever chose the
+/// release and whatever the two files are named. The episode's old file goes
+/// if its name says it is the episode.
+#[tokio::test]
+async fn an_upgrade_leaves_the_commentary_beside_the_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    const NEW: &str = "Show Title - S01E01.mkv";
+    let copies = [
+        "Show Title - S01E01 [Commentary].mkv",
+        "Show Title - S01E01 - A Title - Commentary.mkv",
+        "Show Title - S01E01 [1080p BluRay] [Commentary].mkv",
+        "Show Title - 01 (Audio Commentary) [BD].mkv",
+        "[Old] Show Title 01 [DVD 480p].Audio Commentary.mp4",
+    ];
+    let mut wrong = Vec::new();
+    for (at, copy) in copies.into_iter().enumerate() {
+        for (which, (old, goes)) in [
+            // By the name the new file gets, and by another.
+            (NEW, true),
+            ("Show Title - S01E01 [DVD 480p].mkv", true),
+            ("01 [DVD 480p].mkv", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for automatic in [false, true] {
+                let files = match (at + which) % 2 {
+                    0 => [old, copy],
+                    _ => [copy, old],
+                };
+                let hash = format!("commentary{at}{which}{automatic}");
+                let left = upgraded_over(&hash, automatic, &files).await;
+                let mut expected = vec![(NEW.to_string(), true), (copy.to_string(), false)];
+                expected.extend((!goes).then(|| (old.to_string(), false)));
+                expected.sort();
+                if left != ("imported".to_string(), expected) {
+                    wrong.push(format!("automatic={automatic} {files:?}: {left:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// With no other file of the episode, the commentary is the episode's file
+/// for the page and for Delete, and so for an upgrade.
+#[tokio::test]
+async fn an_upgrade_replaces_a_commentary_with_no_episode_beside_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let beside = "Show Title - S01E02 [DVD 480p].mkv";
+    for automatic in [false, true] {
+        let copy = "Show Title - S01E01 [DVD 480p] [Commentary].mkv";
+        let hash = format!("lonecommentary{automatic}");
+        let left = upgraded_over(&hash, automatic, &[copy, beside]).await;
+        let expected = [("Show Title - S01E01.mkv", true), (beside, false)];
+        let expected = expected.map(|(name, new)| (name.to_string(), new)).to_vec();
+        assert_eq!(left, ("imported".to_string(), expected));
+    }
+}
+
+/// The download is the commentary itself, which is in the library: it is
+/// not put in the episode's place.
+#[tokio::test]
+async fn a_commentary_grabbed_again_does_not_replace_the_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = episode_1_grab("commentaryagain").await;
+    let copy = "Show Title - S01E01 [Commentary].mkv";
+    let dir = flat_library(&fx, &[]);
+    std::fs::write(dir.join(copy), b"video content").unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let old = dir.join("[Old] Show Title - 01 [DVD 480p].mkv");
+    assert_eq!(std::fs::read_to_string(old).unwrap(), OLD_BODY);
+    assert!(dir.join(copy).exists());
+    assert!(!dir.join("Season 01/Show Title - S01E01.mkv").exists());
+}
+
 /// An unrelated show's episode 1 in the folder, tagged or not, is no old
 /// file of the series' episode 1, for a person's pick or an automatic one.
 #[tokio::test]

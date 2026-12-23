@@ -754,7 +754,7 @@ pub async fn run_import(
                 for left in before
                     .in_slot(&episodes)
                     .into_iter()
-                    .filter(|f| !old_files.contains(&f.path))
+                    .filter(|f| !f.commentary && !old_files.contains(&f.path))
                 {
                     post_processing::log_left_in_folder(
                         &state.db,
@@ -2152,6 +2152,61 @@ mod tests {
             .unwrap();
         assert_eq!(tags[&2].release_title, NEW);
         assert_eq!(tags[&2].quality_tag, "BD-1080p");
+    }
+
+    /// The commentary of an episode kept beside it stays. With no other file
+    /// of the episode it is the episode's, and is replaced as one.
+    #[tokio::test]
+    async fn a_replace_leaves_the_commentary_beside_the_episode() {
+        const SHOW: (i64, &str) = (98505, "Princess Principal");
+        const NEW: &str = "[Sav1or] Princess Principal - S01E02 - case1 Dancy Conspiracy [BD][1080p][AV1][OPUS][Dual Audio].mkv";
+        const COPIES: [&str; 2] = [
+            "Princess Principal - 02 (Audio Commentary) [BD].mkv",
+            "Season 01/Princess Principal - S01E02 [Commentary].mkv",
+        ];
+        for copy in COPIES {
+            for old in [
+                "[HorribleSubs] Princess Principal - 02 [1080p].mkv",
+                "Season 01/Princess Principal - S01E02.mkv",
+            ] {
+                for files in [[old, copy], [copy, old]] {
+                    let f = fixture("hardlink", false).await;
+                    let (_, folder) = library_from_before(&f, SHOW, 2, &files).await;
+                    let report = import_one(&f, SHOW, 2, NEW).await;
+                    assert_eq!(
+                        (report.files_replaced, report.files_failed),
+                        (1, 0),
+                        "{files:?}: {report:?}"
+                    );
+                    assert!(!folder.join(old).exists(), "{files:?}");
+                    assert!(folder.join(copy).exists(), "{copy} was deleted with {old}");
+                    assert!(folder.join("Season 01").join(NEW).exists());
+                }
+            }
+            let f = fixture("hardlink", false).await;
+            let (_, folder) = library_from_before(&f, SHOW, 2, &[copy]).await;
+            let report = import_one(&f, SHOW, 2, NEW).await;
+            assert_eq!(report.files_replaced, 1, "{copy}: {report:?}");
+            assert!(!folder.join(copy).exists());
+        }
+
+        // The commentary's name says it is the episode, and nothing of the
+        // file under the name the template gives. Only a file with another
+        // number in its name gets that one.
+        const RENUMBERED: &str = "[Group] Princess Principal - 14 [BD 1080p].mkv";
+        for old in ["Season 01/02.mkv", "Season 01/02.mp4"] {
+            let f = fixture("hardlink", false).await;
+            let mut cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
+            cfg.episode_file_format = BARE.into();
+            save_config(&f.state.db, &cfg).await.unwrap();
+            let (_, folder) = library_from_before(&f, SHOW, 2, &[old, COPIES[0]]).await;
+            let report = import_one(&f, SHOW, 2, RENUMBERED).await;
+            assert_eq!(report.files_replaced, 1, "{old}: {report:?}");
+            let landed = folder.join("Season 01/02.mkv");
+            assert_eq!(fs::read_to_string(landed).unwrap(), RENUMBERED);
+            assert!(!folder.join("Season 01/02.mp4").exists());
+            assert!(folder.join(COPIES[0]).exists(), "deleted with {old}");
+        }
     }
 
     /// The scan reads both files as episode 2, and the second is episode 23,

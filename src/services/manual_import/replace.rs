@@ -37,10 +37,14 @@ pub struct LibraryFile {
     /// unclear.
     own: bool,
     /// Its name says it is the episode (`post_processing::split_by_own_name`),
-    /// and it is not `unsure`.
+    /// and it is neither `unsure` nor a `commentary`.
     pub named: bool,
     /// It is or may be something else than its name says ([`TakenNames`]).
     pub unsure: bool,
+    /// A commentary kept beside its episode
+    /// ([`TakenNames::is_commentary_beside`]) or beside a file under the new
+    /// one's name. It stays, and says nothing of the other files.
+    pub commentary: bool,
 }
 
 /// What importing a file that beats the library's quality does.
@@ -103,6 +107,14 @@ pub async fn library_files(
     let root = Path::new(media_root).join(&row.folder_name);
     let mut found = Vec::new();
     let own_files = known.own(&scanned, &imports);
+    let is_beside_the_name = |f: &EpisodeFile| {
+        f.is_commentary()
+            && wanted.iter().any(|(episodes, dest)| {
+                holds_any(f, episodes)
+                    && *dest != root.join(&f.filename)
+                    && post_processing::name_is_taken(dest)
+            })
+    };
     let unclear = known.unclear().cloned().collect();
     for (files, own) in [(own_files, true), (unclear, false)] {
         let holding = files
@@ -114,11 +126,14 @@ pub async fn library_files(
             found.extend(files.into_iter().map(|file| {
                 let unsure =
                     known.is_something_else(&file.filename, file.episodes(), &scanned, &imports);
+                let commentary = known.is_commentary_beside(&file, &scanned, &imports)
+                    || is_beside_the_name(&file);
                 LibraryFile {
                     path: root.join(&file.filename),
                     own,
-                    named: named && !unsure,
+                    named: named && !unsure && !commentary,
                     unsure,
+                    commentary,
                     file,
                 }
             }));
@@ -221,6 +236,7 @@ pub fn decide(
         gives_the_name
             && path.with_extension("") == dest.with_extension("")
             && !library.something_else.contains(path)
+            && !slot.iter().any(|l| l.commentary && l.path == path)
     };
     let mut old: Vec<(&Path, Range<i32>)> = slot
         .iter()

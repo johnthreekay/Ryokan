@@ -1166,6 +1166,16 @@ pub struct SeriesFiles {
     shows_all: bool,
 }
 
+/// Whether `file` is a commentary and one of `files` that is none holds an
+/// episode of it.
+fn is_commentary_among<'a>(
+    file: &EpisodeFile,
+    mut files: impl Iterator<Item = &'a EpisodeFile>,
+) -> bool {
+    file.is_commentary()
+        && files.any(|f| !f.is_commentary() && f.episodes().any(|episode| file.holds(episode)))
+}
+
 impl SeriesFiles {
     /// The files the pages show.
     pub fn shown(&self) -> impl Iterator<Item = &EpisodeFile> {
@@ -1202,6 +1212,16 @@ impl SeriesFiles {
     /// nothing may delete or replace it as the series' episode.
     pub fn is_unplaced(&self, file: &EpisodeFile) -> bool {
         self.unplaced.iter().any(|f| f.filename == file.filename)
+    }
+
+    /// Whether `file` is a commentary ([`EpisodeFile::is_commentary`]) kept
+    /// beside its episode. An import that replaces the episode leaves it
+    /// where it is. One with no such file beside it is the episode's file
+    /// and is replaced as any other. The file beside it need not be known
+    /// to be the series', since a copy kept for nothing costs less than one
+    /// deleted.
+    pub fn is_commentary_beside(&self, file: &EpisodeFile) -> bool {
+        is_commentary_among(file, self.held())
     }
 
     /// Adds the files whose name says nothing the series goes by, as `read`
@@ -1512,8 +1532,10 @@ impl Doubts {
 
 /// `files` with those that read as one episode in the order they are to be
 /// taken for it: first the ones known to be the series' by their name or
-/// Ryokan's import, last the ones in doubt ([`Doubts`]). The scan's own order
-/// says nothing, and the page, Reclassify and Delete each take the first.
+/// Ryokan's import, then the ones not known to be, then a commentary kept
+/// beside its episode ([`EpisodeFile::is_commentary`]), last the ones in
+/// doubt ([`Doubts`]). The scan's own order says nothing, and the page,
+/// Reclassify, Delete and the classify scan each take the first.
 pub async fn surest_first(db: &SqlitePool, series_id: i64, mut files: SeriesFiles) -> SeriesFiles {
     let mut copies: HashMap<i32, usize> = HashMap::new();
     for episode in files.held().flat_map(|f| f.episodes()) {
@@ -1532,15 +1554,23 @@ pub async fn surest_first(db: &SqlitePool, series_id: i64, mut files: SeriesFile
     };
     let doubts = Doubts::load(db, &row).await;
     let (in_doubt, clear): (Vec<_>, Vec<_>) = shared.into_iter().partition(|f| doubts.about(f));
+    let (commentary, clear): (Vec<_>, Vec<_>) =
+        clear.into_iter().partition(EpisodeFile::is_commentary);
     let (_, others) = post_processing::split_by_own_name(db, &row, clear).await;
     let others = others
         .into_iter()
         .filter(|f| !doubts.imports.imported_for_sure(f));
     let rank: HashMap<String, u8> = others
         .map(|f| (f.filename, 1))
-        .chain(in_doubt.into_iter().map(|f| (f.filename, 2)))
+        .chain(commentary.into_iter().map(|f| (f.filename, 2)))
+        .chain(in_doubt.into_iter().map(|f| (f.filename, 3)))
         .collect();
-    for list in [&mut files.own, &mut files.unclear, &mut files.unconfirmed] {
+    for list in [
+        &mut files.own,
+        &mut files.unclear,
+        &mut files.unconfirmed,
+        &mut files.unplaced_shown,
+    ] {
         list.sort_by_key(|f| rank.get(&f.filename).copied().unwrap_or(0));
     }
     // The page leaves most unclear files out. The ones it shows go first, so
@@ -2785,6 +2815,132 @@ mod tests {
             .iter()
             .map(|name| EpisodeFile::at(name).unwrap_or_else(|| panic!("{name}")))
             .collect()
+    }
+
+    /// The commentary of an episode kept beside it. The page, Reclassify and
+    /// Delete take the plain file, in whatever order the scan lists the two.
+    /// A copy that is all there is of its episode is the episode.
+    #[tokio::test]
+    async fn a_commentary_copy_never_stands_for_the_episode_beside_it() {
+        let db = in_memory_pool().await;
+        let mut wrong = Vec::new();
+        for (at, (title, episode, copy)) in [
+            // Named by a template of the number alone, or with a tag.
+            (
+                "YU-SANCHi! from YU-HACHi",
+                "Season 01/10.mkv",
+                "Season 01/10 [Commentary].mkv",
+            ),
+            (
+                "YU-SANCHi! from YU-HACHi",
+                "Season 01/10 [1080p WEB-DL].mkv",
+                "Season 01/10 [Commentary].mkv",
+            ),
+            (
+                "YU-SANCHi! from YU-HACHi",
+                "Season 01/10 [Tsundere-Raws].mkv",
+                "Season 01/10 [Commentary].mkv",
+            ),
+            // By the default template.
+            (
+                "Princess Principal",
+                "Season 01/Princess Principal - S01E02.mkv",
+                "Season 01/Princess Principal - S01E02 [Commentary].mkv",
+            ),
+            (
+                "Princess Principal",
+                "Season 01/Princess Principal - S01E02 - case1 Dancy Conspiracy.mkv",
+                "Season 01/Princess Principal - S01E02 - Commentary.mkv",
+            ),
+            (
+                "Princess Principal",
+                "Season 01/Princess Principal - S01E02 - case1 Dancy Conspiracy.mkv",
+                "Princess Principal - 02 (Audio Commentary) [BD].mkv",
+            ),
+            // The copy says the show, and the episode does not.
+            (
+                "Princess Principal",
+                "02.mkv",
+                "Princess Principal - 02 (Audio Commentary) [BD].mkv",
+            ),
+            // A name the series is not known to go by, which the page shows.
+            (
+                "Princess Principal",
+                "[Group] Purinpuri - 02.mkv",
+                "[Group] Purinpuri - 02 [Commentary].mkv",
+            ),
+            (
+                "DARLING in the FRANXX",
+                "[Beatrice-Raws] Darling in the Franxx 01 [BDRip 1920x1080 x264 FLAC].mkv",
+                "Audio Commentary/[Beatrice-Raws] Darling in the Franxx 01 \
+                 [BDRip 1920x1080 x264 FLAC].Audio Commentary.mp4",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = seed_series(&db, 7_441_000 + at as i64, title).await;
+            set(
+                &db,
+                id,
+                "format = 'TV', episodes = 24, cumulative_offset_known = 1",
+            )
+            .await;
+            let first = |names: Vec<&'static str>| {
+                let db = db.clone();
+                async move {
+                    let read = read_files(&db, id, 24, named(&names)).await;
+                    let read = surest_first(&db, id, read).await;
+                    let shown = read.shown().next().map(|f| f.filename.clone());
+                    let held = read.held().next().map(|f| f.filename.clone());
+                    (shown, held)
+                }
+            };
+            for names in [vec![episode, copy], vec![copy, episode]] {
+                let want = Some(episode.to_string());
+                if first(names.clone()).await != (want.clone(), want) {
+                    wrong.push(format!("{names:?}: {:?}", first(names.clone()).await));
+                }
+            }
+            let alone = Some(copy.to_string());
+            if first(vec![copy]).await != (alone.clone(), alone) {
+                wrong.push(format!("alone {copy}: {:?}", first(vec![copy]).await));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What an import that replaces the episode leaves: a commentary with
+    /// another file of its episode in the folder, also when nothing says for
+    /// sure that this one is the series'.
+    #[tokio::test]
+    async fn a_commentary_is_kept_beside_any_other_file_of_its_episode() {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 7_441_100, "Princess Principal").await;
+        set(&db, id, "format = 'TV', episodes = 12").await;
+        const COPY: &str = "Princess Principal - S01E02 [Commentary].mkv";
+        const LONG_COPY: &str = "Princess Principal - S01E01-E02 [Commentary].mkv";
+        for (copy, beside, kept) in [
+            (COPY, "Princess Principal - S01E02.mkv", true),
+            (COPY, "Princess Principal - S01E02-E03.mkv", true),
+            (LONG_COPY, "Princess Principal - S01E02.mkv", true),
+            (COPY, "02.mkv", true),
+            (COPY, "[Group] Purinpuri - 02.mkv", true),
+            // Of a season that may be the series' or another's.
+            (COPY, "Princess Principal - S02E02.mkv", true),
+            // No file of its episode.
+            (COPY, "Princess Principal - S01E03.mkv", false),
+            (COPY, "Princess Principal - Special 02.mkv", false),
+            (COPY, "Princess Principal - 02 (Commentary) [BD].mkv", false),
+        ] {
+            for names in [[copy, beside], [beside, copy]] {
+                let read = read_files(&db, id, 12, named(&names)).await;
+                let copy = named(&[copy]).remove(0);
+                assert_eq!(read.is_commentary_beside(&copy), kept, "{names:?}");
+                let beside = read.held().find(|f| f.filename == beside);
+                assert!(!beside.is_some_and(|f| kept && read.is_commentary_beside(f)));
+            }
+        }
     }
 
     /// The episode each own file of `names` is read as, then the ones the

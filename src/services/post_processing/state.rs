@@ -533,6 +533,7 @@ async fn scan_for_unclassified(
                 disk_files.clone(),
             )
             .await;
+            let files = crate::services::own_season::surest_first(&state.db, row.id, files).await;
             let present = files.own_or_maybe();
             settle_rows_with_no_download(state, &cfg, row, Some(&series_root), &present, dead_rows)
                 .await;
@@ -562,7 +563,8 @@ async fn scan_for_unclassified(
 
             // Where several files read as one episode, its row is about one
             // whose name says it is the episode, not about the `Picture
-            // Drama 02` beside it.
+            // Drama 02` beside it. A commentary's name says so too, and it
+            // leaves the row to a `02.mkv`.
             let mut copies: HashMap<i32, usize> = HashMap::new();
             for ep in files.held().flat_map(|f| f.episodes()) {
                 *copies.entry(ep).or_default() += 1;
@@ -572,11 +574,12 @@ async fn scan_for_unclassified(
                 .filter(|f| f.episodes().any(|ep| copies[&ep] > 1))
                 .cloned()
                 .collect();
-            let (named, doubtful) = if shared.is_empty() {
+            let (mut named, doubtful) = if shared.is_empty() {
                 Default::default()
             } else {
                 super::split_by_own_name(&state.db, row, shared).await
             };
+            named.retain(|f| !f.is_commentary());
 
             // Another season's file and a special's are not in `held`. One
             // that may yet turn out to be keeps a row that is there and

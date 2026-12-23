@@ -324,6 +324,38 @@ pub fn path_names_side_specials(path: &str) -> bool {
     })
 }
 
+/// Whether a file's name marks it as the commentary of its episode: after
+/// the number comes a bracket that says only that (`- 02 (Audio Commentary)
+/// [BD]`, `10 [Commentary]`), or the name ends on it (`S01E02 -
+/// Commentary`). An episode can be titled that way, so like
+/// `ParsedTitle::label_follows_number` this only tells two files of one
+/// episode apart. A word before the number is the show's, and `[Dual Audio +
+/// Commentary]` is the episode with one more track.
+pub fn names_a_commentary(base: &str) -> bool {
+    use super::lexer::{Kind, Tok, lex};
+    let toks = lex(&super::normalize::normalize(base).text).toks;
+    let Some(at) = toks.iter().rposition(|t| t.lower == "commentary") else {
+        return false;
+    };
+    let is_numbered = |t: &Tok| t.text.contains(|c: char| c.is_ascii_digit());
+    let (before, after) = (&toks[..at], &toks[at + 1..]);
+    let opens = before.iter().rfind(|t| t.lower != "audio");
+    // `Commentary Track`, and the second of two (`Audio Commentary_2`).
+    let ends = after.iter().find(|t| {
+        !matches!(t.lower.as_str(), "track" | "tracks") && !matches!(t.kind, Kind::Num { .. })
+    });
+    let stands_alone = if toks[at].depth > 0 {
+        opens.is_some_and(|t| matches!(t.kind, Kind::Open(_)))
+            && ends.is_none_or(|t| matches!(t.kind, Kind::Close(_)))
+    } else {
+        opens.is_some_and(|t| is_numbered(t) || matches!(t.kind, Kind::SegDash | Kind::Close(_)))
+            && ends.is_none_or(|t| {
+                matches!(t.kind, Kind::Open(_)) || super::normalize::is_metadata(&t.lower)
+            })
+    };
+    stands_alone && before.iter().any(is_numbered)
+}
+
 /// [`parse_episode_span`] given a path: only the file's own name is read
 /// (a folder's `01-12` is no file's), and a file under an extras folder
 /// holds no episode unless its name marks a special.
@@ -510,6 +542,43 @@ mod tests {
 
     fn first(name: &str, aliases: &[&str]) -> Option<i32> {
         parse_episode_span_for(&name.to_lowercase(), &SeriesAnchors::new(aliases)).map(|s| s.first)
+    }
+
+    #[test]
+    fn a_name_that_marks_the_commentary_of_its_episode() {
+        for name in [
+            "10 [Commentary].mkv",
+            "01 [1080p BluRay] [Commentary].mkv",
+            "Princess Principal - 02 (Audio Commentary) [BD].mkv",
+            "[G] Show - 04 (Commentary) [BD].mkv",
+            "Show - S01E04 - A Title [commentary].mkv",
+            "Show - S01E04 - Commentary.mkv",
+            "Show - S01E04 - A Title - Audio Commentary.mkv",
+            "Show - S01E04 Commentary Track (BD 1080p).mkv",
+            "Show.S01E04.Audio.Commentary.1080p.BluRay.x264-GRP.mkv",
+            "[Beatrice-Raws] Darling in the Franxx 19 [BDRip 1920x1080 x264 FLAC].Audio Commentary.mp4",
+            "[Beatrice-Raws] Darling in the Franxx 19 [BDRip 1920x1080 x264 FLAC].Audio Commentary_2.mp4",
+            "The Ancient Magus` Bride Episode 08 Commentary.mkv",
+        ] {
+            assert!(super::names_a_commentary(name), "{name}");
+        }
+        for name in [
+            "10.mkv",
+            "10 [Tsundere-Raws].mkv",
+            // The show's name.
+            "[scub22] Oreimo Animated Commentary - 01 (BD 1080p x264 Hi10P FLAC).mkv",
+            "[Oreimo Animated Commentary][01][BD 1080p].mkv",
+            "Commentary - 01.mkv",
+            // The episode, with one more track.
+            "Cherry Magic! Thirty Years of Virginity Can Make You a Wizard?! (2024) S01E01 \
+             [1080p JPBD Remux] [Dual Audio + Commentary] [Multiple Subtitles].mkv",
+            "Owarimonogatari S2 - 01 [with Audio Commentary + Translation] [10bit].mkv",
+            // The episode's title.
+            "Show - S01E04 - Color Commentary.mkv",
+            "Show - 04 - Commentary on a Case [1080p].mkv",
+        ] {
+            assert!(!super::names_a_commentary(name), "{name}");
+        }
     }
 
     #[test]
