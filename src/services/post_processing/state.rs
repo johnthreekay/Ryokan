@@ -302,9 +302,7 @@ impl ReleaseNames {
             .map(|row| row.release_title.as_str())
     }
 
-    /// Whether `row`, one of [`Self::under_a_release`]'s, says for sure that
-    /// an import left the file. An import's own does while it stands: once its
-    /// file is gone, what has the name can be another.
+    /// Whether an import wrote `row`, one of [`Self::under_a_release`]'s.
     ///
     /// One with no mark can be the scan's, which writes no group, where a
     /// grab's row has its release's. Without one it counts where its title is
@@ -313,7 +311,7 @@ impl ReleaseNames {
     /// to another series, its blocklist entry removed), so the other files are
     /// asked too.
     fn is_an_imports(&self, row: &episode_tags::FileRecord) -> bool {
-        row.written_by == "import" && row.state == "completed"
+        row.written_by == "import"
             || !row.release_group.is_empty()
             || self
                 .grab_titles
@@ -341,11 +339,19 @@ impl ReleaseNames {
     }
 
     /// [`Self::imported`] by a row only an import can have written, for a
-    /// file whose name leaves its episode open.
+    /// file whose name leaves its episode open. Once the import's file is
+    /// gone, what has its name can be another, so then the size has to be the
+    /// file's too. A pack's row has the pack's, and two stubs are often equally
+    /// long.
     pub(crate) fn imported_for_sure(&self, file: &media::EpisodeFile) -> bool {
         let episode = file.episode_number;
+        let is_back = |row: &episode_tags::FileRecord| {
+            file.size_bytes > 0
+                && u64::try_from(row.size_bytes) == Ok(file.size_bytes)
+                && !media::is_stream_stub(&file.filename)
+        };
         self.under_a_release(&file.filename, episode)
-            .any(|row| self.is_an_imports(row))
+            .any(|row| self.is_an_imports(row) && (row.state == "completed" || is_back(row)))
     }
 
     /// Whether the file at `path` is the one an import left for `episode`,

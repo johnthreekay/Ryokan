@@ -1742,6 +1742,61 @@ mod shared_folder_tests {
         anibridge::clear_cache_for_tests().await;
     }
 
+    /// TVDB's first season of SPY x FAMILY is two entries, whose files can
+    /// have one name: Ryokan numbers the second from 1. Once its import is
+    /// gone, a file of that name is the first entry's, unless it has the
+    /// import's very size.
+    #[tokio::test]
+    async fn a_file_that_took_a_deleted_imports_name_outlives_the_series() {
+        const IMPORT: &str = "Season 1/S01E05.mkv";
+        const LATER: &str = "Season 1/S01E14.mkv";
+        let release = "[G] SPY x FAMILY Part 2 - 05 (1080p)";
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (140960, 405920, 1, 1, 12),
+            (142838, 405920, 1, 13, 25),
+        ])
+        .await;
+        for (deleted, size, taken) in [
+            (false, 900, true),
+            (true, 900, false),
+            (true, 1024, true),
+            (false, 1024, true),
+        ] {
+            let library = Library::with(&[IMPORT, LATER], false).await;
+            sqlx::query(
+                "UPDATE series SET anilist_id = 142838, title = 'SPY×FAMILY Part 2', \
+                 title_romaji = 'SPY×FAMILY Part 2', title_english = 'SPY x FAMILY Cour 2', \
+                 format = 'TV', episodes = 13, cumulative_prior_episodes = 12, \
+                 cumulative_offset_known = 1 WHERE id = ?",
+            )
+            .bind(library.id)
+            .execute(&library.db)
+            .await
+            .unwrap();
+            let landed = episode_tags::LandedFile {
+                release_title: release,
+                release_group: "G",
+                quality_tag: "WEBDL-1080p",
+                file_name: "S01E05.mkv",
+                size_bytes: size,
+                is_batch: false,
+            };
+            episode_tags::complete_grab_history(&library.db, library.id, 5, &landed)
+                .await
+                .unwrap();
+            if deleted {
+                episode_tags::mark_file_history_removed(&library.db, library.id, 5)
+                    .await
+                    .unwrap();
+            }
+            library.remove().await;
+            let left: &[&str] = if taken { &[] } else { &["Season 1", IMPORT] };
+            assert_eq!(library.left(), left, "deleted: {deleted}, size: {size}");
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
     /// Both seasons in one folder, and only the second in the library. An
     /// older version's grab of it left no history, so the scan files the first
     /// season's episode 5 under that release, and another show's 7. What the
