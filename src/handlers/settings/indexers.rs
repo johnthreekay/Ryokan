@@ -948,7 +948,7 @@ fn indexer_test_trigger(ok: bool, message: &str) -> Response {
 /// cooldown (`services::indexers::cooldown`): negative, so never a saved
 /// row's, and derived from what is tested, so one address's 429 doesn't
 /// block the Test of another.
-fn transient_indexer_id(kind: &str, url: &str) -> i64 {
+pub(crate) fn transient_indexer_id(kind: &str, url: &str) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (kind, url).hash(&mut hasher);
@@ -958,7 +958,7 @@ fn transient_indexer_id(kind: &str, url: &str) -> i64 {
 /// A transient TorznabIndexer built from the form, like `from_row`, so an
 /// unsaved configuration can be probed. Its id is
 /// [`transient_indexer_id`]; it never goes through the dedup pass.
-fn build_transient_indexer(
+pub(crate) fn build_transient_indexer(
     id: i64,
     kind: &str,
     url: &str,

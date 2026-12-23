@@ -13,11 +13,16 @@ use crate::AppState;
 use crate::handlers::arr_shared::{self, SONARR_VERSION, aliased};
 
 mod helpers;
+mod indexer;
 mod queue;
 mod series;
 mod system;
 mod types;
 
+use indexer::{
+    add_indexer, delete_indexer, get_indexer, indexer_schema, list_indexers, test_indexer,
+    update_indexer,
+};
 pub use queue::queue;
 pub use series::{
     add_series, execute_command, get_series, list_series, series_lookup, update_series,
@@ -49,6 +54,14 @@ pub fn routes(state: AppState) -> Router<AppState> {
             &["/api/v3/downloadclient", "/api/v3/downloadClient"],
             get(list_download_clients),
         ))
+        // Prowlarr's sync.
+        .route("/api/v3/indexer", get(list_indexers).post(add_indexer))
+        .route(
+            "/api/v3/indexer/{id}",
+            get(get_indexer).put(update_indexer).delete(delete_indexer),
+        )
+        .route("/api/v3/indexer/schema", get(indexer_schema))
+        .route("/api/v3/indexer/test", post(test_indexer))
         // Bazarr asks for the list with a slash at the end.
         .merge(aliased(
             &["/api/v3/series", "/api/v3/series/"],

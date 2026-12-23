@@ -254,6 +254,27 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// The settings each row was sent with through the Sonarr shim, as JSON
+/// (`sonarr_compat::indexer::Synced`). Rows added by hand are left out.
+pub async fn synced_settings(
+    db: &SqlitePool,
+) -> Result<std::collections::HashMap<i64, String>, sqlx::Error> {
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, synced_settings FROM indexers WHERE synced_settings != ''")
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn set_synced_settings(db: &SqlitePool, id: i64, json: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE indexers SET synced_settings = ? WHERE id = ?")
+        .bind(json)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
 /// Store a caps response and stamp `caps_refreshed_at`.
 pub async fn update_caps(db: &SqlitePool, id: i64, caps_json: &str) -> Result<(), sqlx::Error> {
     sqlx::query(

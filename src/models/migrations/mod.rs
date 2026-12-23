@@ -2143,6 +2143,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // What Prowlarr sent with an indexer it added and Ryokan has no setting
+    // for, as JSON, so the shim can answer it back.
+    sqlx::query("ALTER TABLE indexers ADD COLUMN synced_settings TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
 
     // RENAME keeps every column, the download_client_id FK included.
     sqlx::query("ALTER TABLE rss_feeds RENAME TO direct_rss_feeds")
