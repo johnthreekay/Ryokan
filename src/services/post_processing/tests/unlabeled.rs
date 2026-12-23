@@ -25,13 +25,15 @@ const RELEASE: &str =
     "[Erai-raws] Sousou no Frieren 2nd Season - 10 [480p CR WEB-DL AVC AAC][MultiSub][CB03FE4F]";
 
 /// Lists its torrent only while that is labeled.
-struct Restarted {
-    item: DownloadItem,
+pub(super) struct Restarted {
+    pub(super) item: Mutex<DownloadItem>,
     /// What it says of its unlabeled torrent.
     answer: Result<Unlisted, String>,
-    labeled: Mutex<bool>,
-    ratio: Mutex<Option<f64>>,
-    files: Mutex<Vec<DownloadFile>>,
+    /// `None`: it does not say.
+    pub(super) up_for_secs: Mutex<Option<i64>>,
+    pub(super) labeled: Mutex<bool>,
+    pub(super) ratio: Mutex<Option<f64>>,
+    pub(super) files: Mutex<Vec<DownloadFile>>,
     /// The grab's `narrowing_owed` when the label was put back.
     owed_at_the_label: Mutex<Option<i64>>,
     db: sqlx::SqlitePool,
@@ -43,8 +45,9 @@ struct Restarted {
 impl Restarted {
     fn new(fx: &ImportFixture, item: DownloadItem, answer: Result<Unlisted, String>) -> Self {
         Self {
-            item,
+            item: Mutex::new(item),
             answer,
+            up_for_secs: Mutex::new(Some(60)),
             labeled: Mutex::new(false),
             ratio: Mutex::new(None),
             files: Mutex::new(vec![]),
@@ -54,7 +57,7 @@ impl Restarted {
         }
     }
 
-    fn set_wanted(&self, ids: &[usize], wanted: bool) {
+    pub(super) fn set_wanted(&self, ids: &[usize], wanted: bool) {
         let mut files = self.files.lock().unwrap();
         for &id in ids {
             files[id].wanted = wanted;
@@ -84,7 +87,10 @@ impl DownloadClient for Restarted {
         if let Some((state, series_id)) = page {
             let _ = episode_download_progress(State(state), Path(series_id)).await;
         }
-        Ok(labeled.then(|| self.item.clone()).into_iter().collect())
+        Ok(labeled
+            .then(|| self.item.lock().unwrap().clone())
+            .into_iter()
+            .collect())
     }
     async fn why_unlisted(&self, hash: &str, grab_age_secs: i64) -> Result<Unlisted, String> {
         assert_eq!(hash, HASH);
@@ -93,6 +99,10 @@ impl DownloadClient for Restarted {
             return Ok(Unlisted::Listed);
         }
         self.answer.clone()
+    }
+    async fn started_within(&self, secs: i64) -> Result<bool, String> {
+        let up_for = self.up_for_secs.lock().unwrap();
+        up_for.map(|up| up < secs).ok_or("no answer".to_string())
     }
     async fn label_again(&self, _hash: &str) -> Result<(), String> {
         let owed = sqlx::query_scalar("SELECT narrowing_owed FROM grabbed_torrents")
@@ -110,6 +120,10 @@ impl DownloadClient for Restarted {
         Ok(())
     }
     async fn resume(&self, _hash: &str) -> Result<(), String> {
+        let mut item = self.item.lock().unwrap();
+        if item.state_kind == DownloadItemState::Paused {
+            item.state_kind = DownloadItemState::Downloading;
+        }
         Ok(())
     }
     async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
@@ -156,10 +170,13 @@ async fn missing_grab(answer: Result<Unlisted, String>) -> (ImportFixture, Arc<R
 }
 
 async fn grabbed_five_minutes_ago(fx: &ImportFixture) {
-    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes')")
-        .execute(&fx.db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes'), \
+             picked_sent_at = datetime('now', '-5 minutes')",
+    )
+    .execute(&fx.db)
+    .await
+    .unwrap();
 }
 
 /// The warnings that say a label was lost.
@@ -254,10 +271,10 @@ const PACK_FILES: [&str; 3] = [
     "Show Title - 03 (480p).mkv",
 ];
 
-/// The client comes back wanting every file. The ones a person had unticked
-/// must not land over the better copies the library has.
-#[tokio::test]
-async fn files_unticked_in_the_picker_stay_out_after_the_client_forgot_the_choice() {
+/// [`PACK`] grabbed in the file picker five minutes ago with these of its
+/// files ticked, for a library that has better copies of episodes 1 and 2.
+/// Every file of it is on disk.
+pub(super) async fn picked_grab(ticked: &[usize]) -> (ImportFixture, Restarted) {
     // A confirm starts auto-expand, which asks the metadata providers.
     for base in [
         "RYOKAN_ANILIST_API_BASE",
@@ -266,26 +283,23 @@ async fn files_unticked_in_the_picker_stay_out_after_the_client_forgot_the_choic
     ] {
         unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
     }
-    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    for (ticked, state, from_the_pack) in [(vec![2], "removed", 0), (vec![0, 1, 2], "imported", 3)]
-    {
-        let fx = seed_import_fixture("other", PACK, &[1], true, &[]).await;
-        sqlx::query("DELETE FROM grabbed_torrents")
-            .execute(&fx.db)
-            .await
-            .unwrap();
-        let season = fx.media_root.path().join("Show Title").join("Season 01");
-        std::fs::create_dir_all(&season).unwrap();
-        for ep in 1..=2 {
-            let name = format!("Show Title - S01E0{ep} [Bluray-1080p].mkv");
-            std::fs::write(season.join(name), b"my own bluray").unwrap();
-        }
-        std::fs::create_dir_all(&fx.source_dir).unwrap();
-        for name in PACK_FILES {
-            std::fs::write(fx.source_dir.join(name), b"from the pack").unwrap();
-        }
-        let answer = Ok(Unlisted::LostLabel);
-        let client = Arc::new(Restarted::new(&fx, seeding(HASH, &fx.source_dir), answer));
+    let mut fx = seed_import_fixture("other", PACK, &[1], true, &[]).await;
+    sqlx::query("DELETE FROM grabbed_torrents")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    let season = fx.media_root.path().join("Show Title").join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    for ep in 1..=2 {
+        let name = format!("Show Title - S01E0{ep} [Bluray-1080p].mkv");
+        std::fs::write(season.join(name), b"my own bluray").unwrap();
+    }
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    for name in PACK_FILES {
+        std::fs::write(fx.source_dir.join(name), b"from the pack").unwrap();
+    }
+    let client = || {
+        let client = Restarted::new(&fx, seeding(HASH, &fx.source_dir), Ok(Unlisted::LostLabel));
         *client.files.lock().unwrap() = PACK_FILES
             .iter()
             .map(|name| DownloadFile {
@@ -295,58 +309,82 @@ async fn files_unticked_in_the_picker_stay_out_after_the_client_forgot_the_choic
                 wanted: true,
             })
             .collect();
-        install_pool(&fx.state, vec![(1, client.clone(), true)]).await;
+        client
+    };
+    install_pool(&fx.state, vec![(1, Arc::new(client()), true)]).await;
 
-        let release = serde_json::json!({"title": PACK, "is_batch": true}).to_string();
-        let listed = serde_json::json!(PACK_FILES.map(|name| serde_json::json!({
-            "name": name, "size": 13
-        })));
-        pending_grabs::create(
-            &fx.db,
-            "picked",
-            HASH,
-            "Transmission",
-            None,
-            Some(fx.series_id),
-            &release,
-            true,
-            Some(1),
-        )
+    let release = serde_json::json!({"title": PACK, "is_batch": true}).to_string();
+    let listed = serde_json::json!(PACK_FILES.map(|name| serde_json::json!({
+        "name": name, "size": 13
+    })));
+    pending_grabs::create(
+        &fx.db,
+        "picked",
+        HASH,
+        "Transmission",
+        None,
+        Some(fx.series_id),
+        &release,
+        true,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    pending_grabs::set_file_list(&fx.db, "picked", &listed.to_string())
         .await
         .unwrap();
-        pending_grabs::set_file_list(&fx.db, "picked", &listed.to_string())
-            .await
-            .unwrap();
-        let _ = grab_confirm(
-            State(fx.state.clone()),
-            Json(GrabConfirmForm {
-                preview_id: "picked".into(),
-                wanted_indices: ticked.clone(),
-                unblock: false,
-            }),
-        )
+    let _ = grab_confirm(
+        State(fx.state.clone()),
+        Json(GrabConfirmForm {
+            preview_id: "picked".into(),
+            wanted_indices: ticked.to_vec(),
+            unblock: false,
+        }),
+    )
+    .await
+    .expect("confirm");
+    grabbed_five_minutes_ago(&fx).await;
+    let restarted = client();
+    fx.grab_id = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+        .fetch_one(&fx.db)
         .await
-        .expect("confirm");
-        grabbed_five_minutes_ago(&fx).await;
-        client.set_wanted(&[0, 1, 2], true);
+        .unwrap();
+    (fx, restarted)
+}
+
+/// What each file in the library's season folder holds.
+pub(super) fn library(fx: &ImportFixture) -> Vec<String> {
+    let season = fx.media_root.path().join("Show Title").join("Season 01");
+    landed(fx)
+        .iter()
+        .map(|name| std::fs::read_to_string(season.join(name)).unwrap())
+        .collect()
+}
+
+/// The client comes back wanting every file. The ones a person had unticked
+/// must not land over the better copies the library has.
+#[tokio::test]
+async fn files_unticked_in_the_picker_stay_out_after_the_client_forgot_the_choice() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (ticked, state, from_the_pack) in [(vec![2], "removed", 0), (vec![0, 1, 2], "imported", 3)]
+    {
+        let (fx, client) = picked_grab(&ticked).await;
+        install_pool(&fx.state, vec![(1, Arc::new(client), true)]).await;
 
         for _ in 0..2 {
             post_processing::run_once(&fx.state).await;
         }
 
-        let grab: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents")
-            .fetch_one(&fx.db)
-            .await
-            .unwrap();
-        let landed: Vec<String> = landed(&fx)
-            .iter()
-            .map(|name| std::fs::read_to_string(season.join(name)).unwrap())
-            .collect();
-        let packed = landed.iter().filter(|held| *held == "from the pack");
+        let held = library(&fx);
+        let packed = held.iter().filter(|held| *held == "from the pack");
         assert_eq!(
-            (grab.as_str(), packed.count(), landed.len()),
+            (
+                grab_state(&fx, fx.grab_id).await.as_str(),
+                packed.count(),
+                held.len()
+            ),
             (state, from_the_pack, from_the_pack.max(2)),
-            "{ticked:?} {landed:?}"
+            "{ticked:?} {held:?}"
         );
         assert_eq!(
             said_lost(&fx).await.len(),

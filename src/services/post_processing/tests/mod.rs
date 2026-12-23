@@ -27,6 +27,7 @@ mod library_use;
 #[cfg(unix)]
 mod linked_library;
 mod lone_video;
+mod lost_pick;
 mod media_server_files;
 mod name_taken;
 mod owed_narrowing;

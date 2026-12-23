@@ -227,6 +227,10 @@ pub async fn commit_grab_and_expand(
     if joined || picked.kept.iter().any(|name| name.is_empty()) {
         let _ = grabbed_torrents::mark_files_picked(&state.db, grab_id, joined).await;
     }
+    let ticked: Vec<usize> = (0..picked.kept.len())
+        .filter(|&id| !picked.kept[id].is_empty())
+        .collect();
+    let _ = grabbed_torrents::set_picked_files(&state.db, grab_id, &ticked, joined).await;
 
     // The grab's own episodes read as downloading from here on, so the Wanted
     // page stops listing them. Auto-expand only fills what the grab didn't
@@ -1734,9 +1738,9 @@ mod tests {
         assert_eq!(tagged_elsewhere, 0);
     }
 
-    /// Which files were ticked is only in the client, so the grab says that
-    /// there was a choice. A pick that joins a grab under way skips
-    /// nothing: only where that one was narrowed is there one.
+    /// The grab says whether there was a choice, and which files were
+    /// ticked: a client can forget them. A pick that joins a grab under way
+    /// skips nothing: only where that one was narrowed is there a choice.
     #[tokio::test]
     async fn commit_says_whether_a_person_chose_among_the_files() {
         // A commit starts auto-expand, which asks the metadata providers.
@@ -1750,12 +1754,13 @@ mod tests {
         const TITLE: &str = "[G] Show 01-02 [1080p]";
         let one = ["", "[G] Show - 02.mkv"];
         let both = ["[G] Show - 01.mkv", "[G] Show - 02.mkv"];
-        // (files, what the grab it joins says of its narrowing, chosen)
-        for (files, joins, chosen) in [
-            (one, None, true),
-            (both, None, false),
-            (one, Some(0), false),
-            (both, Some(2), true),
+        // (files, what the grab it joins says of its narrowing, chosen,
+        // the ticked files)
+        for (files, joins, chosen, ticked) in [
+            (one, None, true, Some(vec![1])),
+            (both, None, false, Some(vec![0, 1])),
+            (one, Some(0), false, None),
+            (both, Some(2), true, None),
         ] {
             let db = in_memory_pool().await;
             let series_id = seed_series(&db, 300, "Show").await;
@@ -1782,6 +1787,19 @@ mod tests {
                 chosen,
                 "{joins:?} {chosen}"
             );
+            let on_the_row = || async {
+                let pick = grabbed_torrents::pick_of(&db, id).await.unwrap();
+                pick.and_then(|pick| pick.files)
+            };
+            assert_eq!(on_the_row().await, ticked, "{joins:?} {chosen}");
+            // Picked once more while it downloads.
+            let more = vec!["[G] Show - 01.mkv".to_string(), String::new()];
+            commit_grab_and_expand(&state, &row, more, TITLE, true)
+                .await
+                .unwrap()
+                .expect("join");
+            let with_more = ticked.map(|_| vec![0, 1]);
+            assert_eq!(on_the_row().await, with_more, "{joins:?} {chosen}");
 
             // Grabbed afresh after its import, it starts with no choice.
             sqlx::query("UPDATE grabbed_torrents SET state = 'imported'")
@@ -1793,6 +1811,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(!grabbed_torrents::files_were_picked(&db, id).await.unwrap());
+            assert_eq!(on_the_row().await, None);
         }
     }
 

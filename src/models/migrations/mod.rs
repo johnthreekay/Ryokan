@@ -2773,12 +2773,24 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .await
         .ok();
     }
-    // A person chose among the pack's files in the picker, and only the
-    // client knows which (`grabbed_torrents::mark_files_picked`).
+    // A person chose among the pack's files in the picker
+    // (`grabbed_torrents::mark_files_picked`).
     sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN files_picked INTEGER NOT NULL DEFAULT 0")
         .execute(db)
         .await
         .ok();
+    // The files ticked in the picker, as a JSON list of the client's
+    // indices, and when the client was last told them
+    // (`grabbed_torrents::set_picked_files`). An empty list: a person has
+    // unticked them all in the client since (`drop_pick`).
+    for column in ["picked_files TEXT", "picked_sent_at TEXT"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE grabbed_torrents ADD COLUMN {column}"
+        )))
+        .execute(db)
+        .await
+        .ok();
+    }
     // The files of the download that are this grab's, as a JSON list of the
     // client's indices, when an earlier grab of the torrent took others
     // (`services::grab_narrowing`). NULL: every wanted file.

@@ -271,6 +271,12 @@ pub trait DownloadClient: Send + Sync {
         Ok(Unlisted::NotOurs)
     }
 
+    /// Whether the client started less than `secs` ago. The default is a
+    /// client that loses nothing.
+    async fn started_within(&self, _secs: i64) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Give a torrent that [lost its label](Unlisted::LostLabel) Ryokan's
     /// again.
     async fn label_again(&self, _info_hash: &str) -> Result<(), String> {

@@ -13,10 +13,11 @@ use crate::services::{datetime, logger};
 /// lacks it. `true` when it is not to be ended now: the client has it and
 /// it is Ryokan's again, or the answer is not in.
 ///
-/// Not for a grab whose files a person picked. Which ones is only in the
-/// client, which came back wanting them all, and a hand-picked grab
-/// replaces what the library holds: the files they had unticked would land
-/// over better ones.
+/// Not for a grab whose files a person picked. A client that lost the label
+/// wants every file, and a hand-picked grab replaces what the library
+/// holds: the files they had unticked would land over better ones. The
+/// picker's own add leaves the label saved, and what is lost then is only
+/// the pick (`lost_pick`).
 pub(crate) async fn take_back(
     db: &sqlx::SqlitePool,
     client: &dyn DownloadClient,

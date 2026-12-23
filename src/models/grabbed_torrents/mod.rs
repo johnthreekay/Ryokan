@@ -112,6 +112,8 @@ pub async fn record_grab(
              routed_files_only = 0,
              narrowing_owed = 0,
              files_picked = 0,
+             picked_files = NULL,
+             picked_sent_at = NULL,
              own_files = NULL,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
@@ -1496,10 +1498,9 @@ pub async fn owe_what_the_client_lost(db: &SqlitePool, grab_id: i64) -> Result<(
     Ok(())
 }
 
-/// Record that a person chose among the grab's files in the picker. The
-/// choice itself is only in the client. `joined`: the pick added files to a
-/// grab under way and skipped none, so there is a choice to lose only when
-/// that grab's download was narrowed.
+/// Record that a person chose among the grab's files in the picker.
+/// `joined`: the pick added files to a grab under way and skipped none, so
+/// there is a choice to lose only when that grab's download was narrowed.
 pub async fn mark_files_picked(
     db: &SqlitePool,
     grab_id: i64,
@@ -1524,6 +1525,88 @@ pub async fn files_were_picked(db: &SqlitePool, grab_id: i64) -> Result<bool, sq
             .fetch_optional(db)
             .await?;
     Ok(picked.is_some_and(|v| v != 0))
+}
+
+/// What a grab's row says of the files a person ticked in the picker.
+#[derive(Debug)]
+pub struct Pick {
+    /// The client's indices, never an empty list: Transmission reads one as
+    /// every file. `None` when the row only says that there was a choice.
+    pub files: Option<Vec<usize>>,
+    /// When the client was last told them.
+    pub sent_at: String,
+}
+
+/// Record the files ticked in the picker, which the client was just told.
+/// `joined`: they come on top of those of a grab under way. One that did
+/// not come from the picker stays without a list, which would leave out
+/// the files it had wanted all along, and so does one whose pick was
+/// [dropped](drop_pick).
+pub async fn set_picked_files(
+    db: &SqlitePool,
+    grab_id: i64,
+    ticked: &[usize],
+    joined: bool,
+) -> Result<(), sqlx::Error> {
+    let mut files = ticked.to_vec();
+    if joined {
+        let Some(earlier) = pick_of(db, grab_id).await?.and_then(|pick| pick.files) else {
+            return Ok(());
+        };
+        files.extend(earlier);
+    }
+    files.sort_unstable();
+    files.dedup();
+    if files.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE grabbed_torrents SET picked_files = ?, picked_sent_at = CURRENT_TIMESTAMP \
+         WHERE id = ?",
+    )
+    .bind(serde_json::json!(files).to_string())
+    .bind(grab_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A person has unticked every file in the client since the pick: what they
+/// ticked in the picker no longer counts. That there was a choice still does
+/// ([`files_were_picked`]).
+pub async fn drop_pick(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET picked_files = ? WHERE id = ?")
+        .bind(DROPPED_PICK)
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// `picked_files` after [`drop_pick`].
+const DROPPED_PICK: &str = "[]";
+
+/// The grab's pick ([`set_picked_files`]), or `None` for a grab that did
+/// not come from the picker or whose pick was [dropped](drop_pick).
+pub async fn pick_of(db: &SqlitePool, grab_id: i64) -> Result<Option<Pick>, sqlx::Error> {
+    let row: Option<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT files_picked, picked_files, COALESCE(picked_sent_at, grabbed_at) \
+         FROM grabbed_torrents WHERE id = ?",
+    )
+    .bind(grab_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row
+        .filter(|(chosen, files, _)| match files.as_deref() {
+            Some(files) => files != DROPPED_PICK,
+            None => *chosen != 0,
+        })
+        .map(|(_, files, sent_at)| Pick {
+            files: files
+                .and_then(|json| serde_json::from_str::<Vec<usize>>(&json).ok())
+                .filter(|files| !files.is_empty()),
+            sent_at,
+        }))
 }
 
 /// A pending grab still to be narrowed. A misgrab held for the person to

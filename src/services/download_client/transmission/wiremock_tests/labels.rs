@@ -331,6 +331,14 @@ async fn a_label_lost_when_the_daemon_was_killed_is_put_back() {
 }
 
 #[tokio::test]
+async fn it_tells_a_restart_since_a_given_moment() {
+    let (_server, client, held) = daemon("4.1.5", 19, "ryokan-anime").await;
+    held.lock().unwrap().up_for_secs = 20;
+    assert_eq!(client.started_within(75).await, Ok(true));
+    assert_eq!(client.started_within(20).await, Ok(false));
+}
+
+#[tokio::test]
 async fn a_torrent_someone_else_has_claimed_is_not_ours() {
     for (added, labels, up_for_secs) in [
         // Another app's label, or the person's.

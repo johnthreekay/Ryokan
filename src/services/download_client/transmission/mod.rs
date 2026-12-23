@@ -29,7 +29,9 @@
 //! - Labels, file selection and seed limits are saved minutes after they
 //!   are set (352 s measured on 4.1.5) or at a clean stop. A daemon
 //!   killed before that comes back with the bare torrent; see
-//!   `why_unlisted`.
+//!   `why_unlisted`. Stopping a torrent saves it at once, so one from the
+//!   picker comes back labeled and with no file wanted; see
+//!   `post_processing::lost_pick`.
 //! - A paused magnet never fetches its file list: a stopped torrent
 //!   opens no peer connections. Both adds that wait for the list (the
 //!   picker's and the narrowing one) add running.
@@ -732,15 +734,19 @@ impl DownloadClient for TransmissionClient {
         if !torrent.labels.is_empty() {
             return Ok(Unlisted::NotOurs);
         }
-        let stats = self.send("session-stats", json!({})).await?;
-        let up_for = stats
-            .pointer("/current-stats/secondsActive")
-            .and_then(|v| v.as_i64());
-        Ok(if up_for.is_some_and(|secs| secs < grab_age_secs) {
+        Ok(if self.started_within(grab_age_secs).await? {
             Unlisted::LostLabel
         } else {
             Unlisted::NotOurs
         })
+    }
+
+    async fn started_within(&self, secs: i64) -> Result<bool, String> {
+        let stats = self.send("session-stats", json!({})).await?;
+        Ok(stats
+            .pointer("/current-stats/secondsActive")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|up_for| up_for < secs))
     }
 
     async fn label_again(&self, info_hash: &str) -> Result<(), String> {

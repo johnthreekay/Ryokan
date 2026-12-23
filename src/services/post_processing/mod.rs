@@ -25,6 +25,7 @@ mod film;
 mod hashless;
 mod library_refuses;
 mod library_use;
+mod lost_pick;
 pub(crate) mod other_files;
 mod playable;
 mod retire;
@@ -5772,6 +5773,10 @@ async fn import_pending(
             continue;
         }
 
+        if lost_pick::send_again(&state.db, &*client, grab, torrent).await {
+            continue;
+        }
+
         if !torrent.state_kind.is_complete() {
             continue;
         }
@@ -6799,6 +6804,13 @@ async fn advance_state_without_import(
             if end_failed_download(state, &grab, torrent).await {
                 to_replace.entry(grab.series_id).or_default().push(grab);
             }
+            continue;
+        }
+
+        if its_client.is_none_or(|id| id == listed.client_id)
+            && let Some(client) = pool.clients.get(&listed.client_id)
+            && lost_pick::send_again(&state.db, &**client, grab, torrent).await
+        {
             continue;
         }
 
