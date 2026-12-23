@@ -6,6 +6,7 @@ use std::{
 };
 
 use regex_lite::Regex;
+use sqlx::SqlitePool;
 
 use crate::services::health::outcomes::{self, Service};
 use crate::{
@@ -618,6 +619,44 @@ struct PendingCandidate {
     /// The item's source classification, computed once in the upgrade
     /// gate and reused by the grab.
     classification: ClassificationResult,
+}
+
+impl PendingCandidate {
+    /// Record what the sync made of this release.
+    async fn decide(&self, db: &SqlitePool, decision: &str, reason: &str) {
+        let series = Some(&self.found.series);
+        record_item(db, &self.item, &self.item_key, series, decision, reason).await;
+    }
+}
+
+/// Record what the sync made of an item, for the page and the next sync
+/// (`rss::record_decision`). `series` is the one it was matched to.
+async fn record_item(
+    db: &SqlitePool,
+    item: &RssItem,
+    item_key: &str,
+    series: Option<&series::Series>,
+    decision: &str,
+    reason: &str,
+) {
+    let (source, source_id) = source_dedup_key(&item.source);
+    let _ = rss::record_decision(
+        db,
+        rss::DecisionRecord {
+            item_key,
+            title: &item.title,
+            link: &item.link,
+            series_id: series.map(|s| s.id),
+            series_title: series.map_or("", |s| s.title.as_str()),
+            group_name: &item.group,
+            is_batch: item.is_batch,
+            decision,
+            reason,
+            source,
+            source_id,
+        },
+    )
+    .await;
 }
 
 impl SeriesMeta {
@@ -2344,23 +2383,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
 
         if auto_search::names_a_non_video_file(&item.title) {
             skipped += 1;
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: None,
-                    series_title: "",
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "skipped",
-                    reason: NOT_A_VIDEO,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
+            record_item(&state.db, &item, &item_key, None, "skipped", NOT_A_VIDEO).await;
             continue;
         }
 
@@ -2375,21 +2398,13 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     rival.reason,
                     build_match_diag(&item, Some(&winner), 0)
                 );
-                let _ = rss::record_decision(
+                record_item(
                     &state.db,
-                    rss::DecisionRecord {
-                        item_key: &item_key,
-                        title: &item.title,
-                        link: &item.link,
-                        series_id: Some(winner.series.id),
-                        series_title: &winner.series.title,
-                        group_name: &item.group,
-                        is_batch: item.is_batch,
-                        decision: "rejected",
-                        reason: &reason,
-                        source: src_str,
-                        source_id: src_id,
-                    },
+                    &item,
+                    &item_key,
+                    Some(&winner.series),
+                    "rejected",
+                    &reason,
                 )
                 .await;
                 continue;
@@ -2397,21 +2412,13 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             SeriesMatch::Tied { winner, reason } => {
                 skipped += 1;
                 let reason = format!("{reason} | {}", build_match_diag(&item, Some(&winner), 0));
-                let _ = rss::record_decision(
+                record_item(
                     &state.db,
-                    rss::DecisionRecord {
-                        item_key: &item_key,
-                        title: &item.title,
-                        link: &item.link,
-                        series_id: Some(winner.series.id),
-                        series_title: &winner.series.title,
-                        group_name: &item.group,
-                        is_batch: item.is_batch,
-                        decision: "rejected",
-                        reason: &reason,
-                        source: src_str,
-                        source_id: src_id,
-                    },
+                    &item,
+                    &item_key,
+                    Some(&winner.series),
+                    "rejected",
+                    &reason,
                 )
                 .await;
                 continue;
@@ -2422,23 +2429,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             skipped += 1;
             let diag = build_match_diag(&item, None, 0);
             let reason = format!("No tracked series match | {}", diag);
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: None,
-                    series_title: "",
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "skipped",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
+            record_item(&state.db, &item, &item_key, None, "skipped", &reason).await;
             continue;
         };
         item.is_batch = gates.is_pack(&item, &found);
@@ -2457,21 +2448,13 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 "Title does not name the series exactly | {}",
                 build_match_diag(&item, Some(&found), 0)
             );
-            let _ = rss::record_decision(
+            record_item(
                 &state.db,
-                rss::DecisionRecord {
-                    item_key: &item_key,
-                    title: &item.title,
-                    link: &item.link,
-                    series_id: Some(found.series.id),
-                    series_title: &found.series.title,
-                    group_name: &item.group,
-                    is_batch: item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
+                &item,
+                &item_key,
+                Some(&found.series),
+                "rejected",
+                &reason,
             )
             .await;
             continue;
@@ -2486,21 +2469,13 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             Err(reason) => {
                 skipped += 1;
                 let reason = format!("{} | {}", reason, build_match_diag(&item, Some(&found), 0));
-                let _ = rss::record_decision(
+                record_item(
                     &state.db,
-                    rss::DecisionRecord {
-                        item_key: &item_key,
-                        title: &item.title,
-                        link: &item.link,
-                        series_id: Some(found.series.id),
-                        series_title: &found.series.title,
-                        group_name: &item.group,
-                        is_batch: item.is_batch,
-                        decision: "rejected",
-                        reason: &reason,
-                        source: src_str,
-                        source_id: src_id,
-                    },
+                    &item,
+                    &item_key,
+                    Some(&found.series),
+                    "rejected",
+                    &reason,
                 )
                 .await;
                 continue;
@@ -2557,24 +2532,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 cfg.custom_format_minimum_score,
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let (src_str, src_id) = source_dedup_key(&cand.item.source);
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "rejected", &reason).await;
             continue;
         }
         scored.push(cand);
@@ -2611,24 +2569,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 "Download client is not configured | {}",
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let (src_str, src_id) = source_dedup_key(&cand.item.source);
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "rejected", &reason).await;
         }
         let detail = format!(
             "Processed {} items | Matched {} | Grabbed {} | Skipped {}",
@@ -2655,7 +2596,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
         let Some(cand) = pending[idx].take() else {
             continue;
         };
-        let (cand_src_str, cand_src_id) = source_dedup_key(&cand.item.source);
         let bucket = logical_bucket_key(&cand);
         if taken.contains(&bucket) {
             skipped += 1;
@@ -2663,23 +2603,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 "Lower score than selected candidate for the same logical episode | {}",
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: cand_src_str,
-                    source_id: cand_src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "rejected", &reason).await;
             continue;
         }
         // Another item sent earlier in this sweep holds some of this
@@ -2691,23 +2615,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 "A release grabbed in this sync already holds episodes of this one | {}",
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: cand_src_str,
-                    source_id: cand_src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "rejected", &reason).await;
             continue;
         }
 
@@ -2738,24 +2646,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     why,
                     build_match_diag(&cand.item, Some(&cand.found), cand.score)
                 );
-                let (src_str, src_id) = source_dedup_key(&cand.item.source);
-                let _ = rss::record_decision(
-                    &state.db,
-                    rss::DecisionRecord {
-                        item_key: &cand.item_key,
-                        title: &cand.item.title,
-                        link: &cand.item.link,
-                        series_id: Some(cand.found.series.id),
-                        series_title: &cand.found.series.title,
-                        group_name: &cand.item.group,
-                        is_batch: cand.item.is_batch,
-                        decision: "rejected",
-                        reason: &reason,
-                        source: src_str,
-                        source_id: src_id,
-                    },
-                )
-                .await;
+                cand.decide(&state.db, "rejected", &reason).await;
                 continue;
             }
         };
@@ -2796,23 +2687,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     why,
                     build_match_diag(&cand.item, Some(&cand.found), cand.score)
                 );
-                let _ = rss::record_decision(
-                    &state.db,
-                    rss::DecisionRecord {
-                        item_key: &cand.item_key,
-                        title: &cand.item.title,
-                        link: &cand.item.link,
-                        series_id: Some(cand.found.series.id),
-                        series_title: &cand.found.series.title,
-                        group_name: &cand.item.group,
-                        is_batch: cand.item.is_batch,
-                        decision: "rejected",
-                        reason: &reason,
-                        source: cand_src_str,
-                        source_id: cand_src_id,
-                    },
-                )
-                .await;
+                cand.decide(&state.db, "rejected", &reason).await;
                 continue;
             }
         }
@@ -2841,24 +2716,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 "Blocklisted release | {}",
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let (src_str, src_id) = source_dedup_key(&cand.item.source);
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: src_str,
-                    source_id: src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "rejected", &reason).await;
             continue;
         }
         // A pack that is another library series' download: nothing could
@@ -2875,23 +2733,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 "Already downloading for another series | {}",
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: cand_src_str,
-                    source_id: cand_src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "rejected", &reason).await;
             continue;
         }
         if let Some(err) = unreachable.get(&dispatch_client_id) {
@@ -2901,23 +2743,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 err,
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "error",
-                    reason: &reason,
-                    source: cand_src_str,
-                    source_id: cand_src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "error", &reason).await;
             continue;
         }
         // What is downloading was read when the sync started. The
@@ -2934,23 +2760,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 "Grabbed by another search while the sync ran ({other}) | {}",
                 build_match_diag(&cand.item, Some(&cand.found), cand.score)
             );
-            let _ = rss::record_decision(
-                &state.db,
-                rss::DecisionRecord {
-                    item_key: &cand.item_key,
-                    title: &cand.item.title,
-                    link: &cand.item.link,
-                    series_id: Some(cand.found.series.id),
-                    series_title: &cand.found.series.title,
-                    group_name: &cand.item.group,
-                    is_batch: cand.item.is_batch,
-                    decision: "rejected",
-                    reason: &reason,
-                    source: cand_src_str,
-                    source_id: cand_src_id,
-                },
-            )
-            .await;
+            cand.decide(&state.db, "rejected", &reason).await;
             continue;
         }
         // Nyaa and a direct feed have no indexer row.
@@ -3008,23 +2818,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     )
                 };
                 gates.history.insert(&cand.found, &cand.item.title);
-                let _ = rss::record_decision(
-                    &state.db,
-                    rss::DecisionRecord {
-                        item_key: &cand.item_key,
-                        title: &cand.item.title,
-                        link: &cand.item.link,
-                        series_id: Some(cand.found.series.id),
-                        series_title: &cand.found.series.title,
-                        group_name: &cand.item.group,
-                        is_batch: cand.item.is_batch,
-                        decision: "grabbed",
-                        reason: &reason,
-                        source: cand_src_str,
-                        source_id: cand_src_id,
-                    },
-                )
-                .await;
+                cand.decide(&state.db, "grabbed", &reason).await;
                 let ep_list = recorded_episodes(
                     &state.db,
                     &cand.found.series,
@@ -3065,23 +2859,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     err,
                     build_match_diag(&cand.item, Some(&cand.found), cand.score)
                 );
-                let _ = rss::record_decision(
-                    &state.db,
-                    rss::DecisionRecord {
-                        item_key: &cand.item_key,
-                        title: &cand.item.title,
-                        link: &cand.item.link,
-                        series_id: Some(cand.found.series.id),
-                        series_title: &cand.found.series.title,
-                        group_name: &cand.item.group,
-                        is_batch: cand.item.is_batch,
-                        decision: "error",
-                        reason: &reason,
-                        source: cand_src_str,
-                        source_id: cand_src_id,
-                    },
-                )
-                .await;
+                cand.decide(&state.db, "error", &reason).await;
             }
         }
     }

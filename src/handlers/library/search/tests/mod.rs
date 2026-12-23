@@ -1,5 +1,3 @@
-use sqlx::SqlitePool;
-
 use super::super::reconcile::maybe_hydrate_cumulative_offset;
 
 use crate::models::{episode_tags, grabbed_torrents, series};
