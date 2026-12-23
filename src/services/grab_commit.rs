@@ -351,7 +351,7 @@ pub(crate) async fn read_pick(
         return (episodes, series.numbering);
     };
     // The ticked files but those the picker shows as another entry's.
-    let own_list = auto_expand::without_other_entries(db, row, whole_list).await;
+    let own_list = auto_expand::without_other_entries(db, row, whole_list, release_title).await;
     let mut own_files = kept.clone();
     for ((file, listed), own) in own_files.iter_mut().zip(whole_list).zip(&own_list) {
         if own != listed {

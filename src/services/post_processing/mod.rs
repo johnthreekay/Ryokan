@@ -2856,6 +2856,12 @@ async fn import_torrent(
     } else {
         &whole_list
     };
+    // Nor are they a pack that its title was given to.
+    let pack_title = if files_from_walk && !grab.is_batch {
+        ""
+    } else {
+        &grab.torrent_name
+    };
     if let Ok(Some(row)) = series::get_by_id(&state.db, grab.series_id).await {
         let anchors = crate::services::grab_commit::series_anchors(&row);
         pack_numbering.other_seasons =
@@ -2881,6 +2887,7 @@ async fn import_torrent(
                 row.as_ref(),
                 &cached.detail,
                 &whole_list,
+                pack_title,
             )
             .await
         }

@@ -646,6 +646,93 @@ async fn a_pack_counted_from_the_first_season_is_split_where_the_second_begins()
     assert_eq!(of(third, "Family S2 - "), (1..=12).collect::<Vec<_>>());
 }
 
+/// `[Coalgirls]_Aikatsu_001-114` has the first show's name on every file and
+/// stops thirteen episodes into the third.
+#[tokio::test]
+async fn a_pack_under_the_first_shows_name_is_split_where_each_begins() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second, third) = (15061, 20181, 20794);
+    let starts = "[Coalgirls]_Aikatsu_001-114";
+    let (landed, state) = import("aikatsupack", second, &[], starts).await;
+    assert_eq!(state, "imported");
+    let of = |id| numbers(&landed, id, "Aikatsu_");
+    assert_eq!(of(first), (1..=50).collect::<Vec<_>>());
+    assert_eq!(of(second), (51..=101).collect::<Vec<_>>());
+    assert_eq!(of(third), (102..=114).collect::<Vec<_>>());
+    assert_eq!(landed.len(), 3, "{landed:?}");
+}
+
+/// Two seasons under one name, in packs of the second, which its number 25
+/// ends. One is confirmed in the picker.
+#[tokio::test]
+async fn a_pack_of_two_seasons_under_one_name_is_split_where_the_second_begins() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, first, second, show, before, picked) in [
+        ("fatethrough", 10087, 11741, "Fate/Zero", 13, true),
+        ("spythrough", 140960, 142838, "Spy x Family", 12, false),
+    ] {
+        let title = format!("[Group] {show} (01-25) (1080p) [Batch]");
+        let show = show.replace('/', " ");
+        let files = (1..=25).map(|n| format!("[Group] {show} - {n:02} (1080p).mkv"));
+        let release = (title, files.collect());
+        let pack = grabbed_as(hash, second, &[], release, &[]).await;
+        let landed = if picked {
+            let (landed, episodes) = confirm_and_import(&pack, second, |_| true).await;
+            assert_eq!(
+                episodes.into_keys().collect::<Vec<_>>(),
+                Vec::from_iter(1..=12)
+            );
+            landed
+        } else {
+            import_downloaded(&pack, |_| true).await
+        };
+        let of = |id| numbers(&landed, id, &format!("{show} - "));
+        assert_eq!(landed.keys().collect::<Vec<_>>(), [&first, &second]);
+        assert_eq!(of(first), (1..=before).collect::<Vec<_>>());
+        assert_eq!(of(second), (before + 1..=25).collect::<Vec<_>>());
+    }
+}
+
+/// A usenet job's folder can hold other jobs' episodes. They are no pack that
+/// the one grabbed belongs to.
+#[tokio::test]
+async fn a_single_episode_is_not_judged_by_other_jobs_files() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (113813, 124410);
+    let name = |n: i32| format!("[Group] Kanojo, Okarishimasu - {n:02} (1080p).mkv");
+    for (hash, others, grabbed) in [
+        ("SABnzbd_nzo_few", 5..=12, 14),
+        ("SABnzbd_nzo_all", 1..=16, 17),
+    ] {
+        let title = format!("[Group] Kanojo, Okarishimasu - {grabbed} (1080p)");
+        let release = (title, vec![name(grabbed)]);
+        let pack = grabbed_as(hash, second, &[], release, &[grabbed - 12]).await;
+        let fx = &pack.fx;
+        sqlx::query("UPDATE grabbed_torrents SET is_batch = 0")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        std::fs::create_dir_all(&fx.source_dir).unwrap();
+        for n in others.chain([grabbed]) {
+            std::fs::write(fx.source_dir.join(name(n)), name(n)).unwrap();
+        }
+        let mut client = ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]);
+        client.protocol = "usenet";
+        install_pool(
+            &fx.state,
+            vec![(1, Arc::new(client) as Arc<dyn DownloadClient>, true)],
+        )
+        .await;
+        post_processing::run_once(&fx.state).await;
+
+        let landed = landed_by_series(fx).await;
+        assert!(!landed.contains_key(&first), "{landed:?}");
+        if grabbed == 14 {
+            assert_eq!(numbers(&landed, second, "Okarishimasu - "), [14]);
+        }
+    }
+}
+
 /// `Clannad After Story 2x01` to `2x24` is the target's by name, however many
 /// episodes Clannad has before it. `2x25` is an entry of its own on AniList.
 #[tokio::test]
@@ -801,7 +888,7 @@ async fn a_pack_of_both_cours_under_one_name_is_split_by_its_numbers() {
 #[tokio::test]
 async fn a_pack_from_the_first_season_on_adds_nothing_after_the_second() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let second = 124410;
+    let (first, second) = (113813, 124410);
     let title = "[Group] Kanojo, Okarishimasu (01-24) (1080p) [Batch]";
     let files: Vec<String> = (1..=24)
         .map(|n| format!("{title}/[Group] Kanojo, Okarishimasu - {n:02} (1080p).mkv"))
@@ -810,7 +897,10 @@ async fn a_pack_from_the_first_season_on_adds_nothing_after_the_second() {
     let pack = grabbed_as("kanokaripack", second, &[], release, &[]).await;
     let landed = import_downloaded(&pack, |_| true).await;
 
-    assert_eq!(landed.keys().collect::<Vec<_>>(), [&second]);
+    let of = |id| numbers(&landed, id, "Okarishimasu - ");
+    assert_eq!(landed.keys().collect::<Vec<_>>(), [&first, &second]);
+    assert_eq!(of(first), (1..=12).collect::<Vec<_>>());
+    assert_eq!(of(second), (13..=24).collect::<Vec<_>>());
 }
 
 /// `[BlueLobster] Bananya (01-26)` (nyaa.si/view/1208412, posted in 2019) is

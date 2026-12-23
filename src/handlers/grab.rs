@@ -911,9 +911,13 @@ pub async fn grab_preview_status(
     let (series, tags_are_read) = match &series_row {
         Some(series_row) => {
             let names = own_names;
-            own_names =
-                crate::services::auto_expand::without_other_entries(&state.db, series_row, &names)
-                    .await;
+            own_names = crate::services::auto_expand::without_other_entries(
+                &state.db,
+                series_row,
+                &names,
+                &release_title,
+            )
+            .await;
             let release = crate::services::cour_tags::Release {
                 title: &release_title,
                 files: &own_names,

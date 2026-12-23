@@ -4681,7 +4681,7 @@ fn a_relatives_file_is_told_by_a_name_written_apart() {
         let first = g.build(4898, &[]).unwrap();
         assert!(another_series_by_name(&first, &arc[4]).is_some());
         assert!(another_series_by_name(&first, &own[4]).is_none());
-        let owners = files_of_other_entries(&first, &[&own[..], &arc[..]].concat(), 0);
+        let owners = files_of_other_entries(&first, &[&own[..], &arc[..]].concat(), "", 0);
         assert!(owners[..13].iter().all(Option::is_none), "{owners:?}");
         assert!(
             owners[13..]

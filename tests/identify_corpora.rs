@@ -557,7 +557,7 @@ fn a_packs_files_go_to_the_entries_their_names_say() {
         };
         let franchise = index.franchise(*target).unwrap();
         let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
-        for owner in identify::files_of_other_entries(&franchise, files, 0) {
+        for owner in identify::files_of_other_entries(&franchise, files, starts, 0) {
             match owner {
                 Some(identify::FileOwner::Entry(e)) => *counts.entry(e.id).or_default() += 1,
                 Some(identify::FileOwner::Unclear) => *counts.entry(0).or_default() += 1,

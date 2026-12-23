@@ -137,12 +137,14 @@ pub async fn expand_from_files_at_import(
 
 /// For each file of a download, the franchise entry its name gives it to when
 /// that is not the series the download was grabbed for
-/// (`identify::files_of_other_entries`). `names` is the client's whole list.
+/// (`identify::files_of_other_entries`). `names` is the client's whole list,
+/// `release` the title it was grabbed under.
 pub async fn files_of_other_entries(
     db: &SqlitePool,
     row: Option<&series::Series>,
     detail: &AnimeDetail,
     names: &[String],
+    release: &str,
 ) -> Vec<Option<FileOwner>> {
     // Which file is a film's or a one-episode entry's is `single_entry`'s to
     // say, and a series packed with one is not added by it.
@@ -161,9 +163,9 @@ pub async fn files_of_other_entries(
         .map(series::Series::numbering)
         .filter(|numbering| numbering.reading == Reading::Either)
         .map_or(0, |numbering| numbering.offset);
-    let names = names.to_vec();
+    let (names, release) = (names.to_vec(), release.to_string());
     let count = names.len();
-    let read = move || identify::files_of_other_entries(&franchise, &names, counts_on);
+    let read = move || identify::files_of_other_entries(&franchise, &names, &release, counts_on);
     tokio::task::spawn_blocking(read)
         .await
         .unwrap_or_else(|_| vec![None; count])
@@ -176,9 +178,12 @@ pub(crate) async fn without_other_entries(
     db: &SqlitePool,
     row: &series::Series,
     names: &[String],
+    release: &str,
 ) -> Vec<String> {
     let owners = match metadata_cache::get_by_series_id(db, row.id).await {
-        Ok(Some(cached)) => files_of_other_entries(db, Some(row), &cached.detail, names).await,
+        Ok(Some(cached)) => {
+            files_of_other_entries(db, Some(row), &cached.detail, names, release).await
+        }
         _ => Vec::new(),
     };
     names_left_to_the_parent(names, &owners)
@@ -961,7 +966,14 @@ async fn expand(
     // absolute-numbered file lands in its relative slot. The anchors are the
     // import's own (`series_anchors`), so both read a file alike.
     let parent_row = series::get_by_id(db, parent_series_id).await.ok().flatten();
-    let owners = files_of_other_entries(db, parent_row.as_ref(), &walked.parent, whole_list).await;
+    let owners = files_of_other_entries(
+        db,
+        parent_row.as_ref(),
+        &walked.parent,
+        whole_list,
+        torrent_title,
+    )
+    .await;
     let named_elsewhere = |i: usize| owners.get(i).is_some_and(Option::is_some);
     let parents_names = names_left_to_the_parent(filenames, &owners);
     // The import's list can hold other downloads' files. It has judged the
@@ -2709,10 +2721,11 @@ mod tests {
             async move { series::get_by_id(db, id).await.unwrap() }
         };
 
-        let owners = files_of_other_entries(&db, row(film).await.as_ref(), &of_film, &files).await;
+        let owners =
+            files_of_other_entries(&db, row(film).await.as_ref(), &of_film, &files, "").await;
         assert!(owners.iter().all(Option::is_none), "{owners:?}");
         let owners =
-            files_of_other_entries(&db, row(first).await.as_ref(), &of_first, &files).await;
+            files_of_other_entries(&db, row(first).await.as_ref(), &of_first, &files, "").await;
         assert!(owners[..13].iter().all(Option::is_none), "{owners:?}");
         assert!(
             owners[13..]

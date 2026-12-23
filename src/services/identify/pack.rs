@@ -5,14 +5,15 @@
 //! 01`). [`super::identify`] answers for a release title. Here the files of
 //! one download answer for each other: a name is held against the target only
 //! beside files that name another entry than it does, so a pack whose files
-//! all carry one name is the release's own business, however it spells it.
+//! all carry one name is the release's own business, however it spells it. Its
+//! numbers can still say that it begins with an earlier season.
 //!
 //! # The rules
 //!
 //! `identify` answers for a release title. The files of one download also
 //! answer for each other, and `pack.rs` uses that both ways: a file is
 //! another entry's only beside files that are not (a pack with one name
-//! throughout is never judged, whatever it is called), and then weaker
+//! throughout is judged by its numbers alone, below), and then weaker
 //! evidence is enough.
 //!
 //! - **The name counts, never the number.** `13` to `24` can be the target's
@@ -78,10 +79,18 @@
 //!   starts at or below the target's offset (`counts_on`, 0 unless its
 //!   numbers are read either way) and ends past its own last number. Under an
 //!   earlier entry's exact title, ending where the target does and with no
-//!   gap behind the offset, it is split there; any other such run is
-//!   `Unclear`. A run that names the target is left alone, since its numbers
-//!   can go on into the next entry, and a pack with one name throughout is
-//!   not judged here either.
+//!   gap behind the offset, it is split where each season begins; any other
+//!   such run is `Unclear`. A run that names the target is left alone, since
+//!   its numbers can go on into the next entry.
+//! - **The release and its folders have a say in that** (`is_named_for`). With
+//!   one name on every file nothing is split unless they go by the first
+//!   season too (`Show 2nd Season (01-24)` can be the second and the third),
+//!   and the seasons before the target add up to `counts_on` (`reach`): the
+//!   second half of a fourth season counts on from its first half alone. The
+//!   run may then also end inside a season (`Aikatsu 001-114`, thirteen into
+//!   the third show), but not within `A_COUNT_OFF` of a border it misses:
+//!   there AniList and the release count differently. Folders that each count
+//!   from 1 are no such run.
 //! - **A special goes with the episodes written like it**
 //!   (`give_specials_to_their_season`): `Show S2 [SP01]` beside `Show S2
 //!   [01]` is the second season's, whichever the pack was taken for.
@@ -211,10 +220,12 @@ struct File {
 /// hold stays the target's.
 ///
 /// `counts_on` is how many earlier episodes a file of the target may count on
-/// from, where its numbers are read either way; 0 where they are not.
+/// from, where its numbers are read either way; 0 where they are not. `release`
+/// is the title the download was grabbed under.
 pub fn files_of_other_entries(
     franchise: &Franchise,
     names: &[String],
+    release: &str,
     counts_on: i32,
 ) -> Vec<Option<FileOwner>> {
     let mut out = vec![None; names.len()];
@@ -293,8 +304,10 @@ pub fn files_of_other_entries(
             })
         })
         .collect();
-    // One name throughout: nothing to compare.
-    if owners.windows(2).all(|pair| pair[0] == pair[1]) {
+    // One name throughout: nothing to compare. Only its numbers can still say
+    // that an earlier season is in the pack.
+    let one_name = owners.windows(2).all(|pair| pair[0] == pair[1]);
+    if one_name && owners.first() != Some(&None) {
         return out;
     }
     // `Dragon Ball Z - S01E01` could be Dragon Ball Z Kai's. Beside a
@@ -313,7 +326,17 @@ pub fn files_of_other_entries(
             *owner = Some(f.titled);
         }
     }
-    give_back_earlier_episodes(franchise, &files, &mut owners, counts_on);
+    let goes_by = |entry: &EntryCard| {
+        let in_the_first = files.iter().filter(|f| f.episodes.0 <= counts_on);
+        let folders = in_the_first.flat_map(|f| names[f.index].split(['/', '\\']).rev().skip(1));
+        counts_each_number_once(&files, names)
+            && is_named_for(franchise, entry, release)
+            && !folders
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .any(|folder| says_a_later_season(franchise, folder))
+    };
+    give_back_earlier_episodes(franchise, &files, &mut owners, counts_on, one_name, goes_by);
     for (file, owner) in files.iter().zip(owners) {
         let Some(entry) = owner else {
             continue;
@@ -496,22 +519,41 @@ fn episodes_beside<'a>(
     files.iter().filter(move |f| is_in(folder, f))
 }
 
+/// How far from a season's border a run can end and still mean it: the release
+/// counts an episode AniList does not, or lacks one.
+const A_COUNT_OFF: i32 = 3;
+
+/// A season with its first and last number in a run.
+struct Place {
+    id: i64,
+    from: i32,
+    to: i32,
+}
+
 /// `Fate/Zero - 01` to `- 25` in a pack of the second season: twelve episodes
 /// after thirteen. The run begins below `counts_on` and ends past the target's
 /// own last number, so it is not in the target's numbers. Filed by them, the
 /// first season would land as the second and the rest as a third.
 ///
 /// Under an earlier entry's exact title, and ending where the target does, the
-/// run is the show counted from its first episode, and what is past `counts_on`
-/// is the target's. Any other run of this kind is not known. One that names the
+/// run is the show counted from its first episode: what is past `counts_on` is
+/// the target's. It may end elsewhere when the whole pack `goes_by` that title,
+/// but not near a season's end, where a count that is off by one would move
+/// every number. Any other run of this kind is not known. One that names the
 /// target is left alone: its numbers can run on into the next entry.
+///
+/// In a pack with `one_name` no file speaks for the target. It is left alone
+/// unless all of it `goes_by` the first of the seasons the target counts on.
 fn give_back_earlier_episodes(
     franchise: &Franchise,
     files: &[File],
     owners: &mut [Option<Option<i64>>],
     counts_on: i32,
+    one_name: bool,
+    goes_by: impl Fn(&EntryCard) -> bool,
 ) {
-    let Some(count) = franchise.target().episodes.filter(|n| *n > 0) else {
+    let target = franchise.target();
+    let Some(count) = target.episodes.filter(|n| *n > 0) else {
         return;
     };
     if counts_on <= 0 {
@@ -520,43 +562,148 @@ fn give_back_earlier_episodes(
     let of_a_run = |f: &File, owner: &Option<Option<i64>>| {
         owner.is_none() && f.bare && !f.verbatim && !f.states_marker && !f.states_season
     };
-    let mut runs: HashMap<&Name, BTreeSet<i32>> = HashMap::new();
+    let mut runs: HashMap<&Name, (Option<i64>, BTreeSet<i32>)> = HashMap::new();
     for (f, _) in files
         .iter()
         .zip(owners.iter())
         .filter(|(f, owner)| of_a_run(f, owner))
     {
-        let numbers = runs.entry(&f.name).or_default();
+        let (titled, numbers) = runs.entry(&f.name).or_default();
+        *titled = f.titled;
         numbers.extend(f.episodes.0..=f.episodes.1);
     }
-    // A disc can hold one episode more than AniList counts.
-    runs.retain(|_, numbers| {
-        numbers.first().is_some_and(|first| *first <= counts_on)
-            && numbers
-                .last()
-                .is_some_and(|last| *last > counts_on.max(count + 1))
-    });
     let last = counts_on + count;
-    for (f, owner) in files.iter().zip(owners) {
-        let Some(numbers) = runs.get(&f.name).filter(|_| of_a_run(f, owner)) else {
+    // The seasons each run is counted through, none where that is not known.
+    let mut read: HashMap<&Name, Vec<Place>> = HashMap::new();
+    for (name, (titled, numbers)) in &runs {
+        let (Some(&first), Some(&end)) = (numbers.first(), numbers.last()) else {
             continue;
         };
-        let counted_from = f
-            .titled
-            .and_then(|id| franchise.entry(id))
-            .filter(|_| numbers.last() == Some(&last))
-            .filter(|_| (counts_on + 1..=last).all(|n| numbers.contains(&n)));
-        *owner = match counted_from {
-            Some(_) if f.episodes.0 > counts_on => None,
-            Some(entry)
-                if entry.frames.absolute == 0
-                    && entry.episodes.is_some_and(|n| f.episodes.1 <= n) =>
-            {
-                Some(Some(entry.id))
-            }
+        // A disc can hold one episode more than AniList counts.
+        if first > counts_on || end <= counts_on.max(count + 1) {
+            continue;
+        }
+        let show = titled.and_then(|id| franchise.entry(id));
+        let seasons = show.map_or(Vec::new(), |show| counted_from(franchise, show, counts_on));
+        let through = reach(&seasons, counts_on) && show.is_some_and(&goes_by);
+        if one_name && !(through && files.iter().all(|f| f.name == **name)) {
+            continue;
+        }
+        let whole = (counts_on + 1..=last.min(end)).all(|n| numbers.contains(&n));
+        let ends_there = end == last || through && ends_in_one(&seasons, end);
+        let known = if whole && ends_there {
+            seasons
+        } else {
+            Vec::new()
+        };
+        read.insert(name, known);
+    }
+    for (f, owner) in files.iter().zip(owners) {
+        let Some(seasons) = read.get(&f.name).filter(|_| of_a_run(f, owner)) else {
+            continue;
+        };
+        let mut holding = seasons
+            .iter()
+            .filter(|s| s.from <= f.episodes.0 && f.episodes.1 <= s.to);
+        *owner = match (holding.next(), holding.next()) {
+            (Some(season), None) if season.id == target.id => None,
+            (Some(season), None) => Some(Some(season.id)),
             _ => Some(None),
         };
     }
+}
+
+/// The places of `show`, the target and the TV seasons between and after them
+/// in a run counted from the show's first episode. The offsets count nothing
+/// else, and a season with none begins a count of its own.
+fn counted_from(franchise: &Franchise, show: &EntryCard, counts_on: i32) -> Vec<Place> {
+    let target = franchise.target();
+    let place = |e: &EntryCard, before: i32| {
+        let count = e.episodes.filter(|n| *n > 0)?;
+        Some(Place {
+            id: e.id,
+            from: before + 1,
+            to: before + count,
+        })
+    };
+    let counts_on_too = |e: &EntryCard| e.format == "TV" && e.frames.absolute > 0;
+    let own = place(target, counts_on);
+    let last = own.as_ref().map_or(0, |own| own.to);
+    let leads_to_target =
+        |e: &EntryCard| franchise.seasons_after(e).iter().any(|e| e.id == target.id);
+    let between = franchise.seasons_after(show).into_iter();
+    let between = between.filter(|e| e.id != target.id && leads_to_target(e));
+    let after = franchise.seasons_after(target).into_iter();
+    let after = after.filter(|e| e.id != show.id && e.frames.absolute >= last);
+    std::iter::once(show)
+        .filter(|e| e.frames.absolute == 0)
+        .chain(between.chain(after).filter(|e| counts_on_too(e)))
+        .filter_map(|e| place(e, e.frames.absolute))
+        .chain(own)
+        .collect()
+}
+
+/// Whether the seasons follow each other from 1 up to `counts_on`. The target
+/// can also count on from a later one (the second half of a fourth season).
+fn reach(seasons: &[Place], counts_on: i32) -> bool {
+    let mut end = 0;
+    while let Some(next) = seasons
+        .iter()
+        .find(|s| s.from == end + 1 && s.to <= counts_on)
+    {
+        end = next.to;
+    }
+    end == counts_on
+}
+
+/// Whether a run up to `end` stops where one of the seasons does, or well
+/// inside one.
+fn ends_in_one(seasons: &[Place], end: i32) -> bool {
+    let near = |border: i32| (end - border).abs() <= A_COUNT_OFF;
+    let inside = seasons.iter().any(|s| (s.from..=s.to).contains(&end));
+    seasons.iter().any(|s| s.to == end)
+        || inside && !seasons.iter().any(|s| near(s.from - 1) || near(s.to))
+}
+
+/// Whether a release's title is `entry`'s and no other's, a tag of the first
+/// season aside, and says nothing of a later one: `Fate/Zero 2nd Season (01-25)`
+/// can go on into a third.
+fn is_named_for(franchise: &Franchise, entry: &EntryCard, release: &str) -> bool {
+    let parsed = release_title::parse(release);
+    let view = TitleView::of(&parsed);
+    let names = view.exact_in(franchise);
+    // The parser takes the slash of `Fate/Zero` for one between two names.
+    let whole = parsed.series_title.as_deref().map(clean_title);
+    let is_titled = |e: &EntryCard| {
+        TitleView::is_exactly(&names, e)
+            || whole
+                .as_ref()
+                .is_some_and(|name| e.exact_names.contains(name))
+    };
+    let mut entries = franchise.entries().iter();
+    !says_a_later_season(franchise, release) && entries.all(|e| is_titled(e) == (e.id == entry.id))
+}
+
+/// Seasons in folders of their own can each count from 1 under the show's name.
+/// A `v2` beside its first is the same episode.
+fn counts_each_number_once(files: &[File], names: &[String]) -> bool {
+    let folder = |f: &File| {
+        let path = names[f.index].rsplit_once(['/', '\\']);
+        path.map(|(folder, _)| folder)
+    };
+    let mut held_in = HashMap::new();
+    files
+        .iter()
+        .all(|f| *held_in.entry(f.episodes).or_insert(folder(f)) == folder(f))
+}
+
+fn says_a_later_season(franchise: &Franchise, name: &str) -> bool {
+    let parsed = release_title::parse(name);
+    let claims = TitleView::of(&parsed).claims;
+    !claims.seasons.is_empty() && !claims.seasons.contains(&1)
+        || claims.part.is_some_and(|part| part > 1)
+        || claims.final_season
+        || Written::of(name, &parsed).is_some_and(|name| name.is_titled(franchise.target()))
 }
 
 fn span_of(path: &str) -> Option<media::EpisodeSpan> {
@@ -1031,15 +1178,16 @@ mod tests {
     /// Who the files of `runs` belong to, one answer for each run: `None`
     /// for the target, 0 for another entry that is not known.
     fn owners(franchise: &Franchise, runs: &[Vec<String>]) -> Vec<Option<i64>> {
-        owners_counting_on(franchise, runs, 0)
+        owners_counting_on(franchise, runs, "", 0)
     }
 
     fn owners_counting_on(
         franchise: &Franchise,
         runs: &[Vec<String>],
+        release: &str,
         counts_on: i32,
     ) -> Vec<Option<i64>> {
-        let owners = files_of_other_entries(franchise, &runs.concat(), counts_on);
+        let owners = files_of_other_entries(franchise, &runs.concat(), release, counts_on);
         let mut from = 0;
         runs.iter()
             .map(|run| {
@@ -1434,7 +1582,10 @@ mod tests {
         let tagged = |name: &str, episodes| {
             let mut files = run("Show Next - {}.mkv", 1..=12);
             files.extend(run(name, episodes));
-            match files_of_other_entries(&franchise, &files, 0).pop().unwrap() {
+            match files_of_other_entries(&franchise, &files, "", 0)
+                .pop()
+                .unwrap()
+            {
                 Some(FileOwner::Entry(owner)) => (owner.id, owner.tagged),
                 other => panic!("{other:?}"),
             }
@@ -1497,7 +1648,7 @@ mod tests {
         ];
         assert_eq!(owners(&franchise, &files), [Some(1), None]);
         let Some(FileOwner::Entry(first)) =
-            &files_of_other_entries(&franchise, &files.concat(), 0)[12]
+            &files_of_other_entries(&franchise, &files.concat(), "", 0)[12]
         else {
             unreachable!()
         };
@@ -1524,7 +1675,7 @@ mod tests {
         };
         let both = pack("Fate Zero - {}.mkv", 25);
         let owners =
-            |files: &[Vec<String>], counts_on| owners_counting_on(&franchise, files, counts_on);
+            |files: &[Vec<String>], counts_on| owners_counting_on(&franchise, files, "", counts_on);
         assert_eq!(owners(&both, 13), [Some(1), None, Some(3)]);
         // Numbers the target reads as its own say nothing of an earlier season.
         assert_eq!(owners(&both, 0), [None, None, Some(3)]);
@@ -1537,6 +1688,126 @@ mod tests {
         // The target's own name can run on into the next entry.
         let named = pack("Fate Zero 2nd Season - {}.mkv", 25);
         assert_eq!(owners(&named, 13), [None, None, Some(3)]);
+        // With one name on every file, the release has to say so too.
+        let alone = &both[..2];
+        let release = "[Group] Fate/Zero (01-25) [1080p]";
+        assert_eq!(owners(alone, 13), [None, None]);
+        assert_eq!(
+            owners_counting_on(&franchise, alone, release, 13),
+            [Some(1), None]
+        );
+    }
+
+    /// One name on every file, in a pack of the second of three seasons.
+    #[test]
+    fn a_pack_under_the_first_seasons_name_is_counted_through_the_seasons() {
+        let seasons = [
+            (1, "Show", "TV", 50),
+            (2, "Show 2nd Season", "TV", 51),
+            (3, "Show 3rd Season", "TV", 51),
+        ];
+        let franchise = franchise(2, &seasons);
+        let pack = |name: &str, last: i32| -> Vec<Vec<String>> {
+            [1..=50, 51..=last.min(101), 102..=last]
+                .into_iter()
+                .filter(|numbers| !numbers.is_empty())
+                .map(|numbers| run(name, numbers))
+                .collect()
+        };
+        let owners = |release: &str, files: &[Vec<String>]| {
+            owners_counting_on(&franchise, files, release, 50)
+        };
+        let (name, release) = ("[Group] Show - {}.mkv", "[Group] Show (Batch)");
+        let (first, target, third, unclear) = (Some(1), None, Some(3), Some(0));
+
+        // With a season's end, or well inside one.
+        for last in [101, 114, 152] {
+            assert_eq!(
+                owners(release, &pack(name, last)),
+                [first, target, third][..if last > 101 { 3 } else { 2 }],
+                "{last}"
+            );
+        }
+        assert_eq!(owners(release, &pack(name, 90)), [first, target]);
+        // Next to one, a count can be off. Past them all, one is missing.
+        for last in [53, 98, 100, 103, 151, 153, 170] {
+            let owners = owners(release, &pack(name, last));
+            assert!(owners.iter().all(|o| *o == unclear), "{last}: {owners:?}");
+        }
+        let mut gap = pack(name, 114);
+        gap[1].remove(3);
+        assert_eq!(owners(release, &gap), [unclear; 3]);
+
+        // What the pack goes by is a later season, or says nothing.
+        let whole = pack(name, 101);
+        for release in [
+            "",
+            "[Group] Another Show (001-101)",
+            "[Group] Show 2nd Season (001-101)",
+            "[Group] Show S2 (001-101)",
+            "[Group] Show S2+S3 (001-101)",
+            "[Group] Show Part 2 (001-101)",
+        ] {
+            assert_eq!(owners(release, &whole), [target; 2], "{release}");
+        }
+        for release in [
+            "[Group] Show (S1+S2) (001-101)",
+            "[Group] Show S01 (001-101)",
+        ] {
+            assert_eq!(owners(release, &whole), [first, target], "{release}");
+        }
+        let folder = pack("[Group] Show S2/Show - {}.mkv", 101);
+        assert_eq!(owners(release, &folder), [target; 2]);
+        // Files of another name, which can be a show of their own.
+        let two = [pack(name, 101), vec![run("Show Two - {}.mkv", 1..=13)]].concat();
+        assert_eq!(owners(release, &two), [target; 3]);
+        // Each season in its own folder, and the numbers go on.
+        let folders = [
+            run("Season 1/Show - {}.mkv", 1..=50),
+            run("Season 2/Show - {}.mkv", 51..=101),
+        ];
+        assert_eq!(owners(release, &folders), [first, target]);
+    }
+
+    /// Together their numbers can look like one run of the show.
+    #[test]
+    fn seasons_that_each_count_from_one_are_not_split() {
+        let seasons = [
+            (1, "Show", "TV", 12),
+            (2, "Show 2nd Season", "TV", 12),
+            (3, "Show 3rd Season", "TV", 24),
+        ];
+        let franchise = franchise(2, &seasons);
+        let owners = |files: &[Vec<String>]| {
+            owners_counting_on(&franchise, files, "[Group] Show (Batch)", 12)
+        };
+        let discs = [
+            run("Disc 1/Show - {}.mkv", 1..=12),
+            run("Disc 2/Show - {}.mkv", 1..=12),
+            run("Disc 3/Show - {}.mkv", 1..=24),
+        ];
+        assert_eq!(owners(&discs), [None; 3]);
+        // The same number again in one folder is another version of it.
+        let mut again = vec![run("Show - {}.mkv", 1..=12), run("Show - {}.mkv", 13..=24)];
+        again[1].push("Show - 20v2.mkv".to_string());
+        assert_eq!(owners(&again), [Some(1), None]);
+    }
+
+    /// The second half of a fourth season counts on from the first half alone,
+    /// so its numbers say nothing of the first season.
+    #[test]
+    fn a_target_that_counts_on_from_a_later_season_splits_nothing_of_the_first() {
+        // The film between them ends the count of the first season.
+        let seasons = [
+            (1, "Show", "TV", 13),
+            (2, "Show Movie", "MOVIE", 1),
+            (3, "Show IV", "TV", 11),
+            (4, "Show IV Part 2", "TV", 11),
+        ];
+        let franchise = franchise(4, &seasons);
+        let files = [run("[Group] Show - {}.mkv", 1..=13)];
+        let owners = owners_counting_on(&franchise, &files, "[Group] Show (Batch)", 11);
+        assert_eq!(owners, [None]);
     }
 
     /// Every season of a disc set numbers its specials from 1.
