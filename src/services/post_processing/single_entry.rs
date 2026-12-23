@@ -448,6 +448,9 @@ fn read_files(
     }
 }
 
+/// The show's name as a run's files write it, and each file's number.
+type Run<'v, 'f> = (String, Vec<(i32, &'v Video<'f>)>);
+
 /// Reads a pack in which every run can be of films (`Movie 1` to `Movie 5`).
 /// The entry is the file with its own number or its own words, or the one
 /// file ticked. The rest are other entries', never its episodes 2 and 3.
@@ -456,7 +459,7 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
     let Some(franchise) = franchise else {
         return undecided;
     };
-    let mut runs: HashMap<String, (String, Vec<(i32, &Video)>)> = HashMap::new();
+    let mut runs: HashMap<String, Run> = HashMap::new();
     for v in videos.iter().filter(|v| !v.show.1) {
         if let Some((show, number)) = v.place_in_a_run() {
             runs.entry(normalize_title(&show))
@@ -1443,7 +1446,7 @@ mod tests {
             let show = franchise(*film, &gundam);
             for ticked in 1..files.len() {
                 let read = one_ticked(&files, ticked, title, &show);
-                let entry = Some(ticked).filter(|_| ticked == own);
+                let entry = (ticked == own).then_some(ticked);
                 let refused = (1..files.len()).filter(|idx| Some(*idx) != entry);
                 assert_eq!(read.entry, entry, "{title}: {ticked}");
                 assert_eq!(read.others, refused.collect(), "{title}: {ticked}");

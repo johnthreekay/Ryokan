@@ -3945,7 +3945,8 @@ mod tests {
                 is_special: true,
                 ..EpisodeFile::at(special).unwrap()
             };
-            let delete = files_to_delete(&db, id, named(&[own]), &[special.clone()], &[]).await;
+            let specials = std::slice::from_ref(&special);
+            let delete = files_to_delete(&db, id, named(&[own]), specials, &[]).await;
             assert_eq!(delete.foreign_others, stays, "{}", special.filename);
         }
 

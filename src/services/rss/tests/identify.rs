@@ -1546,8 +1546,10 @@ fn a_pack_of_both_parts_is_handed_to_the_first() {
     ))
     .unwrap();
     let release = item("[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]");
-    // The rows in the order they were added, each with the episodes before it.
-    let cases: [(&[(i64, i32)], Option<i64>); 3] = [
+    /// An AniList id and the episodes before it.
+    type Row = (i64, i32);
+    // The rows in the order they were added.
+    let cases: [(&[Row], Option<i64>); 3] = [
         (&[(146065, 23), (166873, 12)], Some(146065)),
         (&[(166873, 12), (146065, 23)], Some(146065)),
         (&[(166873, 12), (108465, 0), (127720, 11)], None),
