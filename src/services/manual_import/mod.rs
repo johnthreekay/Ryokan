@@ -1186,7 +1186,7 @@ fn split_off_numbered_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
             }
             _ => {
                 let reads_zero = number == 0
-                    && media::parse_file_path_for(&f.rel_path, &entry_anchors(&entry))
+                    && span_for(&f, &entry, &entry_anchors(&entry))
                         .is_some_and(|span| span.first == 0);
                 if reads_zero {
                     a_lone_zero = true;
@@ -1237,7 +1237,7 @@ fn the_only_file(g: &SeriesGroup) -> Option<usize> {
     });
     let (at, f) = videos.next().filter(|_| videos.next().is_none())?;
     let name = release_title::parse(&f.file_name);
-    let is_something_else = has_a_number(f, &anchors)
+    let is_something_else = span_for(f, entry, &anchors).is_some()
         || name.half_episode
         || !name.seasons.numbers.is_empty()
         || f.season.is_some_and(|n| n > 1)
@@ -1248,10 +1248,21 @@ fn the_only_file(g: &SeriesGroup) -> Option<usize> {
     (!is_something_else).then_some(at)
 }
 
-/// Whether a file's name has an episode number, for the entry `anchors`
-/// name.
-fn has_a_number(f: &CandidateFile, anchors: &SeriesAnchors) -> bool {
-    media::parse_file_path_for(&f.rel_path, anchors).is_some()
+/// The episodes a file's name says, for `entry`, which `anchors` name. A
+/// number that `entry` has behind a `#` in its own name is none:
+/// `Marginal#4 - 07 Title` is episode 7.
+fn span_for(
+    f: &CandidateFile,
+    entry: &AnimeEntry,
+    anchors: &SeriesAnchors,
+) -> Option<media::EpisodeSpan> {
+    let without_its_number = matching::title_slots(entry)
+        .find_map(|name| parse::without_number_of(&f.file_name, name))
+        .map(|name| Path::new(&f.rel_path).with_file_name(name));
+    let rel_path = without_its_number
+        .as_deref()
+        .map_or(f.rel_path.as_str().into(), Path::to_string_lossy);
+    media::parse_file_path_for(&rel_path, anchors)
 }
 
 /// Make [`the_only_file`] the entry's one episode. Says whether there is one.
@@ -1397,17 +1408,8 @@ async fn reread_with_pick(g: &mut SeriesGroup) {
             f.episode = None;
             continue;
         };
-        // `Marginal#4 - 07 Title` reads as episode 4.
-        let without_its_number = entry
-            .iter()
-            .flat_map(matching::title_slots)
-            .find_map(|name| parse::without_number_of(&f.file_name, name))
-            .map(|name| Path::new(&f.rel_path).with_file_name(name));
-        let rel_path = without_its_number
-            .as_deref()
-            .map_or(f.rel_path.as_str().into(), Path::to_string_lossy);
-        let read = match &anchors {
-            Some(anchors) => media::parse_file_path_for(&rel_path, anchors).filter(|_| {
+        let read = match entry.as_ref().zip(anchors.as_ref()) {
+            Some((entry, anchors)) => span_for(f, entry, anchors).filter(|_| {
                 release_title::parse(&f.file_name).extra_number(anchors) != ExtraNumber::Certain
             }),
             None => Some(plain),
@@ -2332,6 +2334,8 @@ mod tests {
             "Movie Title/Season 2/Movie Title [BD 1080p].mkv",
             "Movie Title/Movie Title - NCOP [BD 1080p].mkv",
             "Movie Title/Movie Title - PV [BD 1080p].mkv",
+            "Movie Title/Menu.mkv",
+            "Movie Title/Trailer.mkv",
             "Movie Title/Movie Title (2010) (Audio Commentary) [BD 1080p].mkv",
             "Movie Title/Extras/Movie Title [BD 1080p].mkv",
         ] {
@@ -2504,6 +2508,53 @@ mod tests {
                 (20559, "Uchuu Kyoudai #0".to_string(), vec![Some(1)]),
             ]
         );
+    }
+
+    /// The matched entry, the episode and whether the file is ticked and its
+    /// match sure, for a file by itself.
+    async fn alone(path: &str, candidates: &[AnimeEntry]) -> (i64, Option<i32>, bool, bool) {
+        let g = scanned_group(&[path], candidates.to_vec());
+        let mut groups: Vec<_> = split_off_marked_names(g)
+            .into_iter()
+            .flat_map(split_off_numbered_names)
+            .collect();
+        let [g] = &mut groups[..] else {
+            panic!("{path}: {} cards", groups.len());
+        };
+        reread_with_pick(g).await;
+        take_the_only_file(g);
+        let f = &g.files[0];
+        (
+            g.picked().unwrap().id,
+            f.episode,
+            f.selected,
+            !g.low_confidence,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_number_behind_a_mark_in_a_films_own_name_is_not_its_episode() {
+        let films = [
+            entry(20737, "PERSONA 3 THE MOVIE: #3 Falling Down", "", 1),
+            entry(14407, "PERSONA 3 THE MOVIE: #1 Spring of Birth", "", 1),
+            entry(21248, "PERSONA 3 THE MOVIE: #4 Winter of Rebirth", "", 1),
+        ];
+        for (path, id) in [
+            (
+                "[Commie] Persona 3 the Movie #4 - Winter of Rebirth [BD 720p AAC] [CE7F9D9E].mkv",
+                21248,
+            ),
+            (
+                "[jhuebert95] Persona 3 The Movie #1 - Spring of Birth [BD 1080p][Hi10][7ABBE720].mkv",
+                14407,
+            ),
+        ] {
+            assert_eq!(
+                alone(path, &films).await,
+                (id, Some(1), true, true),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]

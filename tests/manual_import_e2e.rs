@@ -1486,6 +1486,7 @@ const SEARCHES: &[(&str, &[i64])] = &[
     ("Tenchi Muyo! Ryo-Ohki", &[539]),
     ("Evangelion", &[32, 30]),
     ("Neon Genesis Evangelion - The End of Evangelion", &[32]),
+    ("Neon Genesis Evangelion", &[30, 32]),
     ("Attack on Titan", &[16498, 20811]),
     ("Shingeki no Kyojin: Kuinaki Sentaku", &[20811]),
     ("Re Zero kara Hajimeru Break Time", &[21780]),
@@ -2446,6 +2447,30 @@ async fn a_film_in_a_folder_with_part_of_the_shows_name_is_the_film() {
         false,
     )])
     .await;
+}
+
+/// The usual name of a film has no number.
+#[tokio::test]
+async fn a_film_without_a_number_is_the_film_wherever_it_is_kept() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let _mock = start_franchises().await;
+    let film = "Neon Genesis Evangelion - The End of Evangelion";
+    let series = "Neon Genesis Evangelion/Season 01/Neon Genesis Evangelion - S01E01.mkv";
+    for folder in [
+        film,
+        "Neon Genesis Evangelion",
+        "Neon Genesis Evangelion/Movies",
+        "Neon Genesis Evangelion/Specials",
+        "Neon Genesis Evangelion/Season 00",
+        "Evangelion/Specials",
+    ] {
+        let path = format!("{folder}/{film} [BD 1080p].mkv");
+        let mut got = ticked(&[series, &path]).await;
+        got.sort_unstable();
+        assert_eq!(got, [(30, Some(1), true), (32, Some(1), true)], "{path}");
+    }
+    stop_franchises().await;
 }
 
 /// In such a folder a number is the match's own only when the match can be
