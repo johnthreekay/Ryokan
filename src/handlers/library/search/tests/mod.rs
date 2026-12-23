@@ -1501,7 +1501,7 @@ mod handler_endpoints {
             .await
             .unwrap();
 
-        let library = super::super::LibraryIds::load(&db).await;
+        let library = super::super::LibraryIds::load(&db, &[]).await;
         let html = super::super::build_search_results_partial(
             vec![
                 entry(21, None, "Tracked", "al"),
@@ -1576,7 +1576,12 @@ mod handler_endpoints {
         };
         let found = |library: super::super::LibraryIds, anilist_id| library.find(&part(anilist_id));
 
-        let before = super::super::LibraryIds::load(&db).await;
+        let both = [part(190327), part(210482)];
+        for part in &both {
+            let seen = super::super::LibraryIds::load(&db, &both).await;
+            assert_eq!(seen.find(part), None, "both are in the results");
+        }
+        let before = super::super::LibraryIds::load(&db, &both[..1]).await;
         assert_eq!(found(before, 190327), Some(id), "no split known yet");
         let row = crate::models::series::get_by_id(&db, id)
             .await
@@ -1585,9 +1590,9 @@ mod handler_endpoints {
         crate::models::mal_entry_titles::mark_split(&db, &row)
             .await
             .unwrap();
-        let after = super::super::LibraryIds::load(&db).await;
+        let after = super::super::LibraryIds::load(&db, &[]).await;
         assert_eq!(found(after, 190327), None);
-        let after = super::super::LibraryIds::load(&db).await;
+        let after = super::super::LibraryIds::load(&db, &[]).await;
         assert_eq!(found(after, -61469), Some(id), "the MAL result is this row");
     }
 
@@ -1621,7 +1626,7 @@ mod handler_endpoints {
             .execute(&db)
             .await
             .unwrap();
-        let library = super::super::LibraryIds::load(&db).await;
+        let library = super::super::LibraryIds::load(&db, &[]).await;
 
         let html = super::super::build_search_results_partial(
             vec![

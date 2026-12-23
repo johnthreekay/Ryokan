@@ -233,8 +233,8 @@ struct SearchResultRow {
 /// two, so two rows can share one. As in `series::get_by_mal_id_for_entry`,
 /// an AniList result matches its AniList id, and its MAL id only in a row
 /// added through the MAL fallback (`by_mal_fallback`), unless AniList is
-/// known to split that MAL entry. A MAL result matches any row holding its
-/// MAL id (`by_mal`).
+/// known to split that MAL entry. Two of the results on one MAL id say so
+/// too. A MAL result matches any row holding its MAL id (`by_mal`).
 #[derive(Default)]
 pub(crate) struct LibraryIds {
     by_anilist: std::collections::HashMap<i64, i64>,
@@ -243,16 +243,24 @@ pub(crate) struct LibraryIds {
 }
 
 impl LibraryIds {
-    pub(crate) async fn load(db: &sqlx::SqlitePool) -> Self {
+    pub(crate) async fn load(db: &sqlx::SqlitePool, results: &[anilist::AnimeEntry]) -> Self {
         let mut ids = Self::default();
-        let split = crate::models::mal_entry_titles::all(db).await;
+        let known = crate::models::mal_entry_titles::all(db).await;
+        let is_split = |mal: i64| {
+            let on_it = |r: &&anilist::AnimeEntry| r.id > 0 && r.id_mal == Some(mal);
+            let mut parts = results.iter().filter(on_it).map(|r| r.id);
+            known.contains_key(&mal)
+                || parts
+                    .next()
+                    .is_some_and(|first| parts.any(|id| id != first))
+        };
         for s in crate::models::series::get_all(db).await.unwrap_or_default() {
             if s.anilist_id > 0 {
                 ids.by_anilist.insert(s.anilist_id, s.id);
             }
             if let Some(mal) = s.mal_id {
                 ids.by_mal.insert(mal, s.id);
-                if s.anilist_id <= 0 && !split.contains_key(&mal) {
+                if s.anilist_id <= 0 && !is_split(mal) {
                     ids.by_mal_fallback.insert(mal, s.id);
                 }
             }
@@ -472,7 +480,7 @@ pub async fn anilist_search(
             Some(lang @ ("english" | "romaji" | "native")) => lang.to_string(),
             _ => crate::models::config::get_title_language(&state.db).await,
         };
-        let library = LibraryIds::load(&state.db).await;
+        let library = LibraryIds::load(&state.db, &results).await;
         let partial = build_search_results_partial(results, &lang, &library);
         let html = partial
             .render()
