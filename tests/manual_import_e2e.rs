@@ -4734,6 +4734,9 @@ async fn a_number_sign_apart_from_the_name_is_still_the_shows() {
         ),
         ("Marginal #4 - Kiss kara Tsukuru Big Bang - 05.mkv", 5),
         ("Marginal#4 - 07 Title.mkv", 7),
+        ("[G] MARGINAL #4 the Animation - 04.mkv", 4),
+        // Only the folder has the name.
+        ("MARGINAL #4 the Animation BD 1080p/01.mkv", 1),
     ] {
         assert_proposed(&[(path, 21645, episode)]).await;
         assert_eq!(unticked(&[path]).await, 0, "{path}");

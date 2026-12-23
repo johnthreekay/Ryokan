@@ -1044,8 +1044,10 @@ fn split_off_marked_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
         return vec![g];
     };
     let title = g.parsed_title.clone();
+    // From the file, or the folder its title is read from.
     let number_in = |f: &CandidateFile| {
-        parse::number_after_title(&f.file_name, &title).map(|own| own.number.to_string())
+        let own = |name| parse::number_after_title(name, &title).map(|own| own.number.to_string());
+        f.rel_path.rsplit('/').find_map(own)
     };
     let other_number = |f: &CandidateFile| {
         if f.special || f.special_by_place {
@@ -1138,7 +1140,8 @@ fn split_off_marked_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
 /// one called exactly that. A number beside others in the same folder is
 /// counting episodes (`Show 1.mkv`, `Show 2.mkv`), and so is any under a
 /// season. A lone 0 that is no candidate's is flagged and unticked: a series
-/// has an episode 0 far less often than a name ends in one.
+/// has an episode 0 far less often than a name ends in one. The same goes for
+/// a lone `#0`.
 fn split_off_numbered_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
     let Some(pick) = g.pick else {
         return vec![g];
@@ -1147,14 +1150,26 @@ fn split_off_numbered_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
         let path = f.rel_path.rsplit_once('/');
         path.map_or(String::new(), |(folder, _)| folder.to_string())
     };
+    // `Show #0`, where no file has another number behind the `#`.
+    let marked = |f: &CandidateFile| {
+        parse::number_after_title(&f.file_name, &g.parsed_title)
+            .map(|own| (own.number == "0", own.cut_out().to_lowercase()))
+    };
+    let only_zeros = g.files.iter().filter_map(marked).all(|(zero, _)| zero);
+    let is_marked_zero = |f: &CandidateFile| {
+        only_zeros && marked(f).is_some_and(|(_, rest)| media::parse_episode_span(&rest).is_none())
+    };
     let bare: Vec<(String, Option<i32>)> = g
         .files
         .iter()
         .map(|f| {
             let title = release_title::parse(&f.file_name);
-            let number = title
-                .ambiguous_number
-                .filter(|_| title.episodes.is_none() && f.season.is_none() && !f.special);
+            let number = if is_marked_zero(f) {
+                Some(0)
+            } else {
+                title.ambiguous_number.filter(|_| title.episodes.is_none())
+            };
+            let number = number.filter(|_| f.season.is_none() && !f.special);
             (folder(f), number)
         })
         .collect();
@@ -2554,6 +2569,35 @@ mod tests {
                 (id, Some(1), true, true),
                 "{path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lone_zero_behind_a_mark_is_the_films_and_not_an_episode() {
+        let tv = entry(12431, "Uchuu Kyoudai", "Space Brothers", 99);
+        let film = entry(20559, "Uchuu Kyoudai #0", "Space Brothers #0", 1);
+        let both = [tv.clone(), film.clone()];
+        for path in [
+            "[G] Space Brothers #0 (BD 1080p).mkv",
+            "Uchuu Kyoudai #0/Uchuu Kyoudai #0.mkv",
+        ] {
+            let taken = (20559, Some(1), true, true);
+            assert_eq!(alone(path, &both).await, taken, "{path}");
+            assert_eq!(
+                alone(path, std::slice::from_ref(&film)).await,
+                taken,
+                "{path}"
+            );
+            // The search does not have the film.
+            let series = alone(path, std::slice::from_ref(&tv)).await;
+            assert_eq!(series, (12431, Some(0), false, false), "{path}");
+        }
+        // One of a run, and one with its season.
+        let run = &["Show/Show #0.mkv", "Show/Show #1.mkv"][..];
+        for paths in [run, &["Show/Show #0 - S01E00.mkv"]] {
+            let g = scanned_group(paths, vec![entry(1, "Show", "", 12)]);
+            let groups = split_off_numbered_names(g);
+            assert!(groups[0].files.iter().all(|f| f.selected), "{paths:?}");
         }
     }
 
