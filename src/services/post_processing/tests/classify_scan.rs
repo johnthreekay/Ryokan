@@ -577,6 +577,59 @@ async fn a_pinned_row_with_no_download_gets_its_files_release_back() {
     );
 }
 
+/// Unpinned while a release picked by hand downloads for it, a file is
+/// what its own release says. That names no source here, so the scan reads
+/// the file again although it did before the pin.
+#[tokio::test]
+async fn an_unpinned_file_is_read_again_and_not_for_the_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let own = "[SubsPlease] Rilakkuma - 37 (1080p) [352CD88B].mkv";
+    let picked = "RILAKKUMA S01E37 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG";
+    lib.put("Season 01/Show Title - S01E37.mkv", 37);
+    lib.imported(37, own, "Show Title - S01E37.mkv", 37).await;
+    sqlx::query(
+        "UPDATE episode_quality_tags SET source = 'Web', quality_tag = 'WEB-1080p',
+             classification_attempted_at = CURRENT_TIMESTAMP",
+    )
+    .execute(&lib.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE episode_grab_history SET grabbed_at = datetime('now', '-1 day')")
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    let pin = |source: &'static str, resolution: &'static str| {
+        episode_tags::set_manual_override(
+            &lib.db,
+            lib.series_id,
+            37,
+            source,
+            resolution,
+            false,
+            false,
+            "",
+        )
+    };
+    let quality = || async {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT release_title, source, web_kind FROM episode_quality_tags",
+        )
+        .fetch_one(&lib.db)
+        .await
+        .unwrap()
+    };
+    let expected = |source: &str| (own.to_string(), source.to_string(), String::new());
+    pin("Web", "720p").await.unwrap();
+    lib.downloading(37, picked).await;
+
+    pin("", "").await.unwrap();
+    assert_eq!(quality().await, expected("Unknown"));
+
+    lib.scan().await;
+    assert_eq!(quality().await, expected("Web"));
+}
+
 /// A pack that failed or was removed after writing rows for a series with
 /// no folder yet: the rows end as the grab did.
 #[tokio::test]
