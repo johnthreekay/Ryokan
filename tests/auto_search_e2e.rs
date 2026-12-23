@@ -12264,8 +12264,9 @@ async fn a_search_that_finds_a_deleted_pack_again_takes_only_its_own_film() {
             format!("https://nyaa.si/download/{}.torrent", 0x9202),
             Some(vec![file(2)]),
         );
+        let adds = client.adds.lock().unwrap().clone();
         assert_eq!(
-            *client.adds.lock().unwrap(),
+            adds,
             vec![narrowed; 2],
             "{title}\n{}",
             dump_logs(&state.db).await
