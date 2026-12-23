@@ -10,9 +10,11 @@ use regex_lite::Regex;
 use crate::services::health::outcomes::{self, Service};
 use crate::{
     AppState,
+    models::grabbed_torrents::ChosenBy,
     models::log::LogCategory,
     models::{config, episode_tags, local_metadata, mal_entry_titles, monitoring, rss, series},
     services::grab_commit::{GrabFor, GrabSeries, grab_episode_list},
+    services::grab_send::{About, Grab},
     services::group_filter::GroupFilter,
     services::scoring,
     services::source::{self, ClassificationResult, Resolution, Source},
@@ -2956,59 +2958,37 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             RssSource::Indexer { id, .. } => Some(*id),
             RssSource::Nyaa | RssSource::UserFeed { .. } => None,
         };
-        // The row first, then the client (`AheadGrab`): a process that
-        // dies between the two leaves a grab that is found again, not a
-        // download nobody knows about.
-        let ahead = crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
-            &state.db,
-            crate::models::grabbed_torrents::GrabAhead {
-                hash: &info_hash,
-                torrent_name: &cand.item.title,
-                series_id: cand.found.series.id,
-                is_batch: cand.item.is_batch,
-                download_client_id: Some(dispatch_client_id),
-                source_url: &grab_url,
-                // Ryokan's own pick: the import replaces a file with it
-                // only as an upgrade.
-                automatic: true,
-                indexer_id: source_indexer,
-                usenet_post: usenet_post.as_ref(),
-            },
-            gates.chosen_under(&cand.found.series),
-        )
-        .await;
-        // Removed while the sync ran: nothing could record the grab.
-        if ahead.series_gone() {
+        let grab = Grab {
+            client: &client,
+            client_id: dispatch_client_id,
+            series_id: Some(cand.found.series.id),
+            title: &cand.item.title,
+            info_hash: &info_hash,
+            url: &grab_url,
+            is_batch: cand.item.is_batch,
+            indexer_id: source_indexer,
+            usenet_post: usenet_post.as_ref(),
+            chosen_by: ChosenBy::Ryokan,
+            chosen_under: gates.chosen_under(&cand.found.series),
+        };
+        // The series removed, or the release another series' download,
+        // since the looks above. The next sync judges the item again.
+        let Ok(begun) = grab.begin(&state.db).await else {
             skipped += 1;
             continue;
-        }
+        };
         // A pack that holds other series' films or seasons brings only this
         // one's.
-        let narrow_by = if grab_narrowing::is_downloading(&state.db, &ahead, &info_hash).await {
-            None
-        } else {
-            grab_narrowing::detail_to_narrow_by(
-                &state.db,
-                &*client,
-                &info_hash,
-                cand.found.series.id,
-                cand.item.is_batch,
-            )
-            .await
-        };
-        match grab_narrowing::add(
+        let narrow_by = grab_narrowing::detail_to_narrow_by(
             &state.db,
             &*client,
-            &ahead,
-            &grab_url,
             &info_hash,
-            &cand.item.title,
-            narrow_by.as_ref(),
+            cand.found.series.id,
+            cand.item.is_batch,
         )
-        .await
-        {
-            Ok(added) => {
-                let canonical_id = added.hash.clone();
+        .await;
+        match begun.send(&state.db, narrow_by.as_ref()).await {
+            Ok(sent) => {
                 grabbed += 1;
                 taken.insert(bucket);
                 let action = if cand.is_upgrade { "upgrade" } else { "new" };
@@ -3045,8 +3025,6 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     },
                 )
                 .await;
-                // The client's own id (the hash, or SABnzbd's nzo_id), which
-                // post-processing matches on.
                 let ep_list = recorded_episodes(
                     &state.db,
                     &cand.found.series,
@@ -3055,162 +3033,29 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                     cand.item.is_batch,
                 )
                 .await;
-                let grab_id = ahead
-                    .sent(
-                        &canonical_id,
-                        &cand.item.title,
-                        cand.found.series.id,
-                        &ep_list,
-                        cand.item.is_batch,
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                gates.grabs_seen.add_own(grab_id);
-                if let Some(detail) = &narrow_by {
-                    added
-                        .recorded(&state.db, &client, grab_id, &cand.item.title, detail)
-                        .await;
-                }
-                // Tag rows only with a grab behind them: this one's own
-                // row, or the pending grab of this series the release
-                // already is.
-                let recorded = grab_id.is_some()
-                    || crate::models::grabbed_torrents::join_pending_grab(
-                        &state.db,
-                        &canonical_id,
-                        cand.found.series.id,
-                        &ep_list,
-                        crate::models::grabbed_torrents::ChosenBy::Ryokan,
-                    )
-                    .await
-                    .is_ok_and(|joined| joined.is_some());
-                // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
-                if let Some(gid) = grab_id {
-                    let _ =
-                        crate::models::grabbed_torrents::set_source_url(&state.db, gid, &grab_url)
-                            .await;
-                }
-                if let Some(gid) = grab_id {
-                    let _ = crate::models::grabbed_torrents::set_download_client(
-                        &state.db,
-                        gid,
-                        Some(dispatch_client_id),
-                    )
-                    .await;
-                    // The source indexer's seed rules, as on every grab
-                    // path.
-                    crate::services::download_client::stamp_seed_rules(
-                        &state.db,
-                        &*client,
-                        gid,
-                        &canonical_id,
-                        source_indexer,
-                    )
-                    .await;
-                    // The indexer named in the notification: the indexer's
-                    // or the direct feed's name, none for Nyaa.
-                    let indexer = match &cand.item.source {
-                        RssSource::Nyaa => None,
-                        RssSource::UserFeed { name, .. } => Some(name.clone()),
-                        RssSource::Indexer { id, .. } => {
-                            crate::services::notifications::resolve_indexer_name(state, Some(*id))
-                                .await
-                        }
-                    };
-                    crate::services::notifications::emit_grabbed(
+                let recorded = sent.record(&state.db, &ep_list).await;
+                gates.grabs_seen.add_own(recorded.outcome.grab_id());
+                recorded
+                    .finish(
                         state,
-                        cand.found.series.id,
-                        ep_list.first().copied().unwrap_or(0),
-                        &cand.item.title,
-                        indexer,
-                        None,
-                        Some(client.sonarr_impl_name().to_string()),
+                        About {
+                            classification: &cand.classification,
+                            group: &cand.item.group,
+                            // A feed gives none, and post-processing fills in
+                            // the imported file's.
+                            size_bytes: 0,
+                            score: None,
+                            match_provenance: None,
+                            source_name: match &cand.item.source {
+                                RssSource::UserFeed { name, .. } => Some(name.clone()),
+                                RssSource::Nyaa | RssSource::Indexer { .. } => None,
+                            },
+                            detail: None,
+                        },
                     )
                     .await;
-                }
-                let classification = &cand.classification;
-                for ep_num in ep_list.iter().filter(|_| recorded) {
-                    // Size 0: a feed gives none, and post-processing fills
-                    // in the imported file's.
-                    let _ = episode_tags::record_grab(
-                        &state.db,
-                        cand.found.series.id,
-                        *ep_num,
-                        classification,
-                        &cand.item.title,
-                        &cand.item.group,
-                        0,
-                        cand.item.is_batch,
-                    )
-                    .await;
-                }
-
-                // Auto-expand at grab time, so a pack holding a sibling
-                // series' files (a Monogatari batch with Owarimonogatari)
-                // shows them under that series before the import routes
-                // them. AniList ids only: a MAL-fallback row can't walk
-                // relations. Detached, with up to 180 s waiting for the
-                // file list. A usenet job is routed at import only
-                // (`auto_expand_library_from_pack`), and a narrowed pack's
-                // other files are skipped.
-                if cand.item.is_batch
-                    && client.protocol() != "usenet"
-                    && added.is_whole()
-                    && let Some(grab_id) = grab_id
-                    && cand.found.series.anilist_id > 0
-                {
-                    let db_task = state.db.clone();
-                    let client_arc = client.clone();
-                    // The grab's hash, which the feed item may not carry.
-                    let info_hash_task = info_hash.clone();
-                    let provider_id = cand.found.series.anilist_id;
-                    let parent_series_id = cand.found.series.id;
-                    let ep_list_task = ep_list.clone();
-                    let title_task = cand.item.title.clone();
-                    let grab_ctx_task = crate::services::auto_expand::AutoExpandGrabContext {
-                        classification: classification.clone(),
-                        release_group: cand.item.group.clone(),
-                        size_bytes: 0,
-                    };
-                    tokio::spawn(async move {
-                        // Cached detail only; without it the import routes.
-                        let detail = match crate::models::metadata_cache::get_by_provider_id(
-                            &db_task,
-                            provider_id,
-                        )
-                        .await
-                        {
-                            Ok(Some(row)) => row.detail,
-                            _ => return,
-                        };
-                        let files = match crate::services::download_client::wait_for_files(
-                            &*client_arc,
-                            &info_hash_task,
-                            std::time::Duration::from_secs(180),
-                        )
-                        .await
-                        {
-                            Ok(files) => files,
-                            Err(_) => return,
-                        };
-                        let filenames: Vec<String> = files.into_iter().map(|f| f.name).collect();
-                        crate::services::auto_expand::expand_from_files(
-                            &db_task,
-                            &filenames,
-                            &detail,
-                            parent_series_id,
-                            &ep_list_task,
-                            grab_id,
-                            &title_task,
-                            &grab_ctx_task,
-                        )
-                        .await;
-                    });
-                }
             }
             Err(err) => {
-                ahead.refused().await;
                 if crate::services::upgrade::client_unreachable(&err) {
                     unreachable.insert(dispatch_client_id, err.clone());
                 }

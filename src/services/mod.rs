@@ -34,6 +34,7 @@ pub mod auto_search;
 pub mod backup;
 pub mod grab_commit;
 pub mod grab_narrowing;
+pub mod grab_send;
 pub mod grab_sweep;
 pub mod group_filter;
 pub mod health;

@@ -1125,64 +1125,27 @@ async fn send_release(
                 )
                 .await;
 
-                // A batch gets auto-expand once the client lists its files
-                // (up to 180 s, hence the spawn). Not for a MAL-only series
-                // (negative id): there is no AniList graph to walk. A usenet
-                // job is routed at import only
-                // (`auto_expand_library_from_pack`), and so is a pack of a
-                // series whose place in its franchise is not known yet.
+                // Not a pack of a series whose place in its franchise is not
+                // known yet: the import splits it.
                 if is_batch
-                    && client.protocol() != "usenet"
-                    && series.anilist_id > 0
                     && !being_added
                     && let Some(grab_id) = grab_id
                 {
-                    let db_expand = state.db.clone();
-                    let client_expand = client.clone();
-                    let hash_expand = hash.clone();
-                    let title_expand = title.clone();
-                    let series_id_expand = series.id;
-                    let provider_id_expand = series.anilist_id;
-                    let ep_list_expand = episode_numbers.to_vec();
-                    let classification_expand = classification.clone();
-                    tokio::spawn(async move {
-                        let detail = match crate::models::metadata_cache::get_by_provider_id(
-                            &db_expand,
-                            provider_id_expand,
-                        )
-                        .await
-                        {
-                            Ok(Some(row)) => row.detail,
-                            _ => return,
-                        };
-                        let files = match crate::services::download_client::wait_for_files(
-                            &*client_expand,
-                            &hash_expand,
-                            std::time::Duration::from_secs(180),
-                        )
-                        .await
-                        {
-                            Ok(files) => files,
-                            Err(_) => return,
-                        };
-                        let filenames: Vec<String> = files.into_iter().map(|f| f.name).collect();
-                        let ctx = crate::services::auto_expand::AutoExpandGrabContext {
-                            classification: classification_expand,
+                    crate::services::auto_expand::split_pack_when_listed(
+                        &state.db,
+                        &client,
+                        &hash,
+                        None,
+                        series.id,
+                        episode_numbers,
+                        grab_id,
+                        &title,
+                        crate::services::auto_expand::AutoExpandGrabContext {
+                            classification: classification.clone(),
                             release_group: String::new(),
                             size_bytes: 0,
-                        };
-                        crate::services::auto_expand::expand_from_files(
-                            &db_expand,
-                            &filenames,
-                            &detail,
-                            series_id_expand,
-                            &ep_list_expand,
-                            grab_id,
-                            &title_expand,
-                            &ctx,
-                        )
-                        .await;
-                    });
+                        },
+                    );
                 }
             }
             crate::services::library_link::LibraryLinkOutcome::AmbiguousMatch {

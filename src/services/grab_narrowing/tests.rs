@@ -323,7 +323,7 @@ async fn a_grab_waiting_for_the_list_is_narrowed_by_its_own_task() {
     let shared: Arc<dyn DownloadClient> = client.clone();
 
     added
-        .recorded(&state.db, &shared, id, PACK, &part_two())
+        .recorded(&state.db, &shared, id, PACK, Some(&part_two()))
         .await;
     assert!(grabbed_torrents::is_narrowing_owed(&state.db, id.unwrap()).await);
     *client.files.lock().unwrap() = films();
@@ -698,7 +698,7 @@ async fn the_third_film_knows_its_file(first: FirstGrab, answers: Add) {
         .await
         .unwrap();
     added
-        .recorded(&state.db, &shared, grab, PACK, &detail)
+        .recorded(&state.db, &shared, grab, PACK, Some(&detail))
         .await;
     settle_owed(&state).await;
 
@@ -749,7 +749,7 @@ async fn the_first_film_of_a_pack_records_no_file() {
         .unwrap();
     let shared: Arc<dyn DownloadClient> = client.clone();
     added
-        .recorded(&state.db, &shared, grab, PACK, &part_two())
+        .recorded(&state.db, &shared, grab, PACK, Some(&part_two()))
         .await;
     assert_eq!(
         grabbed_torrents::own_files(&state.db, grab.unwrap()).await,

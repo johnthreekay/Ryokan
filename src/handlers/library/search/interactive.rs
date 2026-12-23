@@ -18,8 +18,10 @@ use super::super::reconcile::{
     resolve_error_status, resolve_series_context, resolve_tracked_series,
 };
 use super::auto_search::{AutoSearchQuery, display_title_for_progress};
-use super::grab::{join_running_grab, joins_own_download};
+use super::grab::{grab_stands, not_begun};
+use crate::models::grabbed_torrents::ChosenBy;
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
+use crate::services::grab_send::{About, Grab};
 use crate::services::group_filter::GroupFilter;
 
 /// One row of the interactive-search table, its display fields computed
@@ -880,90 +882,44 @@ async fn search_and_send_batch(
                 )
                 .await;
             }
-            crate::handlers::grab::end_own_grab_if_lost(
-                &state.db,
-                &*qbit,
-                dispatch_client_id,
-                series_id_for_grab,
-                &result.info_hash,
-            )
-            .await;
-            // The row first, then the client (`AheadGrab`).
-            let ahead = match series_id_for_grab {
-                Some(sid) => {
-                    crate::models::grabbed_torrents::AheadGrab::write(
-                        &state.db,
-                        crate::models::grabbed_torrents::GrabAhead {
-                            hash: &result.info_hash,
-                            torrent_name: &result.title,
-                            series_id: sid,
-                            is_batch: result.is_batch,
-                            download_client_id: Some(dispatch_client_id),
-                            source_url: &url,
-                            automatic: false,
-                            indexer_id: result.indexer_id,
-                            usenet_post: result.usenet.as_ref(),
-                        },
-                    )
-                    .await
-                }
-                None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
-            }
-            .found_by_batch_search()
-            .await;
-            // Removed while the search ran: nothing could record the grab.
-            if ahead.series_gone() {
-                let message = "This series is no longer in the library.".to_string();
-                if let Some(h) = &progress_handle {
-                    h.emit("done", "warn", &message, None, true).await;
-                }
-                return Err((axum::http::StatusCode::NOT_FOUND, message));
-            }
-            let joins_own =
-                match joins_own_download(&state.db, &ahead, &result.info_hash, series_id_for_grab)
-                    .await
-                {
-                    Ok(joins_own) => joins_own,
-                    Err((status, message)) => {
-                        if let Some(h) = &progress_handle {
-                            h.emit("done", "warn", &message, None, true).await;
-                        }
-                        return Err((status, message));
-                    }
-                };
-            let wants_selective = wants_selective && !joins_own;
-            let added = match grab_narrowing::add(
-                &state.db,
-                &*qbit,
-                &ahead,
-                &url,
-                &result.info_hash,
-                &result.title,
-                wants_selective.then_some(&detail),
-            )
-            .await
-            {
-                Ok(added) => added,
-                Err(e) => {
-                    ahead.refused().await;
+            let grab = Grab {
+                client: &qbit,
+                client_id: dispatch_client_id,
+                series_id: series_id_for_grab,
+                title: &result.title,
+                info_hash: &result.info_hash,
+                url: &url,
+                is_batch: result.is_batch,
+                indexer_id: result.indexer_id,
+                usenet_post: result.usenet.as_ref(),
+                chosen_by: ChosenBy::BatchSearch,
+                chosen_under: None,
+            };
+            let begun = match grab.begin(&state.db).await {
+                Ok(begun) => begun,
+                Err(why) => {
+                    let (status, message) = not_begun(why);
                     if let Some(h) = &progress_handle {
-                        let h = h.clone();
-                        let err = e.clone();
-                        tokio::spawn(async move {
-                            h.emit(
-                                "error",
-                                "error",
-                                "qBittorrent rejected the torrent",
-                                Some(err),
-                                true,
-                            )
+                        h.emit("done", "warn", &message, None, true).await;
+                    }
+                    return Err((status, message));
+                }
+            };
+            let sent = match begun
+                .send(&state.db, wants_selective.then_some(&detail))
+                .await
+            {
+                Ok(sent) => sent,
+                Err(e) => {
+                    if let Some(h) = &progress_handle {
+                        let refused = "The download client refused the release";
+                        h.emit("error", "error", refused, Some(e.clone()), true)
                             .await;
-                        });
                     }
                     return Err((axum::http::StatusCode::BAD_GATEWAY, e));
                 }
             };
-            let effective_hash = added.hash.clone();
+            let recorded = sent.record(&state.db, &ep_nums).await;
             let tier_label = classification.label();
             logger::info(
                 &state.db,
@@ -974,106 +930,31 @@ async fn search_and_send_batch(
                     result.group,
                     result.score,
                     tier_label,
-                    added.log_suffix(),
-                    crate::services::auto_search::MatchProvenance::log_suffix(
-                        result.match_provenance.as_ref()
-                    )
+                    recorded.added.log_suffix(),
+                    auto_search::MatchProvenance::log_suffix(result.match_provenance.as_ref())
                 ),
             )
             .await;
-            if let Some(sid) = series_id_for_grab {
-                let (grab_id, not_saved) = match ahead
-                    .sent(
-                        &effective_hash,
-                        &result.title,
-                        sid,
-                        &ep_nums,
-                        result.is_batch,
-                    )
-                    .await
-                {
-                    Ok(id) => (id, None),
-                    Err(e) => (None, Some(e)),
-                };
-                added
-                    .recorded(&state.db, &qbit, grab_id, &result.title, &detail)
-                    .await;
-                // As in `grab::grab_batch_result`: an OK has a grab
-                // behind it.
-                if grab_id.is_none()
-                    && let Err((status, message)) = join_running_grab(
-                        &state.db,
-                        &effective_hash,
-                        sid,
-                        &ep_nums,
-                        crate::models::grabbed_torrents::ChosenBy::BatchSearch,
-                        not_saved,
-                    )
-                    .await
-                {
-                    if let Some(h) = &progress_handle {
-                        h.emit("done", "warn", &message, None, true).await;
-                    }
-                    return Err((status, message));
+            if let Err((status, message)) = grab_stands(&recorded.outcome) {
+                if let Some(h) = &progress_handle {
+                    h.emit("done", "warn", &message, None, true).await;
                 }
-                // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
-                if let Some(gid) = grab_id {
-                    let _ =
-                        crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url).await;
-                }
-                // So a later delete goes to the client that took the add.
-                if let Some(gid) = grab_id {
-                    let _ = crate::models::grabbed_torrents::set_download_client(
-                        &state.db,
-                        gid,
-                        Some(dispatch_client_id),
-                    )
-                    .await;
-                    // The source indexer's seed rules, as on every grab
-                    // path.
-                    crate::services::download_client::stamp_seed_rules(
-                        &state.db,
-                        &*qbit,
-                        gid,
-                        &effective_hash,
-                        result.indexer_id,
-                    )
-                    .await;
-                    let indexer = crate::services::notifications::resolve_indexer_name(
-                        &state,
-                        result.indexer_id,
-                    )
-                    .await;
-                    crate::services::notifications::emit_grabbed(
-                        &state,
-                        sid,
-                        ep_nums.first().copied().unwrap_or(0),
-                        &result.title,
-                        indexer,
-                        Some(result.score),
-                        Some(qbit.sonarr_impl_name().to_string()),
-                    )
-                    .await;
-                }
-                for ep_num in &ep_nums {
-                    let _ = episode_tags::record_grab_with_match(
-                        &state.db,
-                        sid,
-                        *ep_num,
-                        &classification,
-                        &result.title,
-                        &result.group,
-                        result.size_bytes,
-                        result.is_batch,
-                        result.match_provenance.as_ref(),
-                    )
-                    .await;
-                }
-            } else {
-                added
-                    .recorded(&state.db, &qbit, None, &result.title, &detail)
-                    .await;
+                return Err((status, message));
             }
+            recorded
+                .finish(
+                    &state,
+                    About {
+                        classification: &classification,
+                        group: &result.group,
+                        size_bytes: result.size_bytes,
+                        score: Some(result.score),
+                        match_provenance: result.match_provenance.as_ref(),
+                        source_name: None,
+                        detail: Some(&detail),
+                    },
+                )
+                .await;
             if let Some(h) = &progress_handle {
                 h.emit(
                     "done",

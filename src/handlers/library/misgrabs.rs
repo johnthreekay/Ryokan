@@ -19,11 +19,12 @@ use axum_htmx::HxRequest;
 
 use crate::AppState;
 use crate::handlers::responses::htmx_aware_redirect;
+use crate::models::grabbed_torrents::{self, ChosenBy};
 use crate::models::log::LogCategory;
-use crate::models::{episode_tags, grabbed_torrents};
+use crate::services::grab_send::{About, Grab, NotBegun, Outcome};
+use crate::services::logger;
 use crate::services::misgrab::{self, RemovedBy};
 use crate::services::source::ClassificationResult;
-use crate::services::{logger, notifications};
 
 /// Build the HTMX response for a Restore or Dismiss outcome.
 pub(crate) fn misgrab_trigger(ok: bool, id: i64, action: &str, message: &str) -> Response {
@@ -198,66 +199,54 @@ pub async fn restore_misgrab(
         }
     };
     let usenet_post = grabbed_torrents::usenet_post_of(db, row.id).await;
-    // The new row first, then the client (`AheadGrab`). The failed row
-    // being restored is not live, so it does not stand in the way.
-    let ahead = grabbed_torrents::AheadGrab::write(
-        db,
-        grabbed_torrents::GrabAhead {
-            hash: &row.hash,
-            torrent_name: &row.torrent_name,
-            series_id: row.series_id,
-            is_batch: row.is_batch,
-            download_client_id: Some(client_id),
-            source_url: &url,
-            automatic: false,
-            indexer_id: row.indexer_id,
-            usenet_post: usenet_post.as_ref(),
-        },
-    )
-    .await;
-    if ahead.series_gone() {
-        return respond(
-            is_htmx,
-            false,
-            id,
-            "restore",
-            "Cannot restore: the series is no longer in the library",
-        );
-    }
-    if let Err(e) = client.add_torrent_returning_id(&url, &row.hash).await {
-        ahead.refused().await;
-        logger::warn(
-            db,
-            LogCategory::DownloadClient,
-            &format!(
-                "Restore of '{}' failed at the download client",
-                row.torrent_name
-            ),
-            &e,
-        )
-        .await;
-        return respond(
-            is_htmx,
-            false,
-            id,
-            "restore",
-            "Cannot restore: the download client refused the release",
-        );
-    }
+    // The failed row being restored is not live, so it does not stand in the
+    // way of the new one.
+    let grab = Grab {
+        client: &client,
+        client_id,
+        series_id: Some(row.series_id),
+        title: &row.torrent_name,
+        info_hash: &row.hash,
+        url: &url,
+        is_batch: row.is_batch,
+        indexer_id: row.indexer_id,
+        usenet_post: usenet_post.as_ref(),
+        chosen_by: ChosenBy::Person,
+        chosen_under: None,
+    };
+    let cannot = |why: &str| respond(is_htmx, false, id, "restore", why);
+    let begun = match grab.begin(db).await {
+        Ok(begun) => begun,
+        Err(NotBegun::SeriesGone) => {
+            return cannot("Cannot restore: the series is no longer in the library");
+        }
+        Err(NotBegun::AnotherSeriesDownload) => {
+            return cannot("Cannot restore: the release is downloading for another series");
+        }
+    };
+    let sent = match begun.send(db, None).await {
+        Ok(sent) => sent,
+        Err(e) => {
+            logger::warn(
+                db,
+                LogCategory::DownloadClient,
+                &format!(
+                    "Restore of '{}' failed at the download client",
+                    row.torrent_name
+                ),
+                &e,
+            )
+            .await;
+            return cannot("Cannot restore: the download client refused the release");
+        }
+    };
 
     // A fresh pending row; the old failed row points at it as replaced.
-    let new_id = match ahead
-        .sent(
-            &row.hash,
-            &row.torrent_name,
-            row.series_id,
-            &row.episode_numbers,
-            row.is_batch,
-        )
-        .await
-    {
-        Ok(Some(new_id)) => new_id,
-        Ok(None) => {
+    let recorded = sent.record(db, &row.episode_numbers).await;
+    let new_id = match &recorded.outcome {
+        Outcome::Grabbed(new_id) => *new_id,
+        Outcome::NotSaved(e) => return cannot(&format!("Could not record the grab: {e}")),
+        Outcome::Joined | Outcome::NoSeries | Outcome::AnotherSeriesDownload => {
             let _ = grabbed_torrents::whitelist_by_hash(db, &row.hash, Some(row.series_id)).await;
             return respond(
                 is_htmx,
@@ -265,15 +254,6 @@ pub async fn restore_misgrab(
                 id,
                 "restore",
                 "Restored. The grab is already active.",
-            );
-        }
-        Err(e) => {
-            return respond(
-                is_htmx,
-                false,
-                id,
-                "restore",
-                &format!("Could not record the grab: {e}"),
             );
         }
     };
@@ -298,41 +278,20 @@ pub async fn restore_misgrab(
         .await;
     }
     let _ = grabbed_torrents::unblock_by_hash(db, &row.hash, new_id, Some(row.series_id)).await;
-    let _ = grabbed_torrents::set_download_client(db, new_id, Some(client_id)).await;
-    // A re-added torrent is new to the client, so it gets the indexer's
-    // seed rules afresh rather than the old row's flag.
-    crate::services::download_client::stamp_seed_rules(
-        db,
-        &*client,
-        new_id,
-        &row.hash,
-        row.indexer_id,
-    )
-    .await;
-    let _ = grabbed_torrents::set_source_url(db, new_id, &url).await;
-    for ep in &row.episode_numbers {
-        let _ = episode_tags::record_grab(
-            db,
-            row.series_id,
-            *ep,
-            &ClassificationResult::unknown(),
-            &row.torrent_name,
-            "",
-            0,
-            row.is_batch,
+    recorded
+        .finish(
+            &state,
+            About {
+                classification: &ClassificationResult::unknown(),
+                group: "",
+                size_bytes: 0,
+                score: None,
+                match_provenance: None,
+                source_name: None,
+                detail: None,
+            },
         )
         .await;
-    }
-    notifications::emit_grabbed(
-        &state,
-        row.series_id,
-        row.episode_numbers.first().copied().unwrap_or(0),
-        &row.torrent_name,
-        None,
-        None,
-        Some(client.sonarr_impl_name().to_string()),
-    )
-    .await;
     logger::info(
         db,
         LogCategory::Grab,
@@ -445,6 +404,8 @@ mod tests {
         add_calls: Mutex<Vec<(String, String)>>,
         delete_calls: Mutex<Vec<(String, bool)>>,
         fail_add: bool,
+        /// The id an add answers with, when it is not the hash it was given.
+        new_id: Option<&'static str>,
     }
 
     #[async_trait]
@@ -461,6 +422,14 @@ mod tests {
                 .unwrap()
                 .push((url.to_string(), hash.to_string()));
             Ok(AddOutcome::Added)
+        }
+        async fn add_torrent_returning_id(
+            &self,
+            url: &str,
+            hash: &str,
+        ) -> Result<(AddOutcome, String), String> {
+            let outcome = self.add_torrent(url, hash).await?;
+            Ok((outcome, self.new_id.unwrap_or(hash).to_string()))
         }
         async fn add_torrent_with_file_filter(
             &self,
@@ -682,6 +651,34 @@ mod tests {
             assert_eq!(row.state, "failed");
             assert_eq!(row.verification.as_deref(), Some("misgrab"));
         }
+    }
+
+    /// SABnzbd gives the job a new id, and only that id finds it again.
+    #[tokio::test]
+    async fn a_restored_usenet_release_is_followed_under_its_new_id() {
+        let db = in_memory_pool().await;
+        let sid = seed(&db).await;
+        let old = removed_misgrab(&db, sid).await;
+        sqlx::query("UPDATE grabbed_torrents SET hash = 'SABnzbd_nzo_old', source_url = 'https://indexer.example/get/1.nzb' WHERE id = ?")
+            .bind(old)
+            .execute(&db)
+            .await
+            .unwrap();
+        grabbed_torrents::set_download_client(&db, old, Some(1))
+            .await
+            .unwrap();
+        let client = Arc::new(RecordingClient {
+            new_id: Some("SABnzbd_nzo_new"),
+            ..Default::default()
+        });
+        let state = build_test_app_state(db.clone(), Some(client));
+
+        let resp = restore_misgrab(State(state), HxRequest(true), Path(old)).await;
+        assert!(trigger(&resp).contains("\"ok\":true"), "{}", trigger(&resp));
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].hash, "SABnzbd_nzo_new");
+        assert_eq!(pending[0].verification.as_deref(), Some("whitelisted"));
     }
 
     #[tokio::test]

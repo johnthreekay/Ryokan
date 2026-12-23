@@ -94,16 +94,6 @@ pub async fn detail_to_narrow_by(
         .then_some(detail)
 }
 
-/// Whether the release is a download still under way, which is never
-/// narrowed: what its grab chose stays wanted. A row written ahead is the
-/// caller's own grab of a release no other holds.
-pub async fn is_downloading(db: &SqlitePool, ahead: &AheadGrab, info_hash: &str) -> bool {
-    ahead.id().is_none()
-        && grabbed_torrents::pending_series_for_hash(db, info_hash)
-            .await
-            .is_some()
-}
-
 /// Send a release to its client, narrowed to the files of `narrow_to`
 /// when the grab asks for that ([`narrows_to_series`]). `Err` is the
 /// client's refusal.
@@ -239,14 +229,15 @@ impl Added {
     /// Call once the grab is recorded: its row says which files are its own
     /// and whether the narrowing is still owed, and if so a task waits for
     /// the file list. `grab_id` is `None` for a grab with no row (a series
-    /// outside the library), which only that task narrows.
+    /// outside the library), which only that task narrows. `narrow_to` is
+    /// what [`add`] was given.
     pub async fn recorded(
         &self,
         db: &SqlitePool,
         client: &Arc<dyn DownloadClient>,
         grab_id: Option<i64>,
         title: &str,
-        detail: &AnimeDetail,
+        narrow_to: Option<&AnimeDetail>,
     ) {
         let owed = self.narrowing == Narrowing::Owed;
         if let Some(id) = grab_id {
@@ -259,9 +250,9 @@ impl Added {
                 grabbed_torrents::set_narrowing_owed(db, id, owed).await
             };
         }
-        if !owed {
+        let (true, Some(detail)) = (owed, narrow_to) else {
             return;
-        }
+        };
         let db = db.clone();
         let client = client.clone();
         let hash = self.hash.clone();
@@ -323,7 +314,7 @@ pub async fn settle_owed(state: &AppState) {
     }
 }
 
-async fn cached_detail(db: &SqlitePool, series_id: i64) -> Option<AnimeDetail> {
+pub(crate) async fn cached_detail(db: &SqlitePool, series_id: i64) -> Option<AnimeDetail> {
     if let Ok(Some(cached)) = metadata_cache::get_by_series_id(db, series_id).await {
         return Some(cached.detail);
     }

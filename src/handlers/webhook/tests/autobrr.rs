@@ -282,7 +282,13 @@ impl crate::services::download_client::DownloadClient for AcceptingClient {
         &self,
         _h: &str,
     ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-        Ok(vec![])
+        let file = |name: &String| crate::services::download_client::DownloadFile {
+            name: name.clone(),
+            size: 1,
+            progress: 0.0,
+            wanted: true,
+        };
+        Ok(self.files.iter().map(file).collect())
     }
     async fn pause(&self, _h: &str) -> Result<(), String> {
         Ok(())
@@ -2004,6 +2010,86 @@ async fn a_pushed_trilogy_pack_brings_only_the_film_it_is_for() {
     assert_eq!(
         *narrowed.lock().unwrap(),
         Some((link.to_string(), Some(vec![1])))
+    );
+}
+
+/// A pushed pack is split over the seasons it holds as soon as the client
+/// lists its files, like one a search or the RSS sync grabbed.
+#[tokio::test]
+async fn a_pushed_pack_is_split_over_the_seasons_in_it() {
+    let (state, id, count) = pushed_app(
+        "JoJo no Kimyou na Bouken",
+        "JoJo's Bizarre Adventure",
+        26,
+        "FINISHED",
+    )
+    .await;
+    let detail = crate::services::anilist::AnimeDetail {
+        relations: vec![crate::services::anilist::RelatedEntry {
+            id: 802,
+            id_mal: None,
+            title_romaji: "JoJo no Kimyou na Bouken: Stardust Crusaders".to_string(),
+            title_english: "JoJo's Bizarre Adventure: Stardust Crusaders".to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(24),
+            relation_type: "SEQUEL".to_string(),
+            season_year: Some(2014),
+            media_type: "ANIME".to_string(),
+        }],
+        ..crate::test_support::finished_detail(
+            4242,
+            "JoJo no Kimyou na Bouken",
+            "JoJo's Bizarre Adventure",
+            26,
+        )
+    };
+    crate::models::metadata_cache::upsert(&state.db, id, 4242, None, &detail)
+        .await
+        .unwrap();
+    let file =
+        |name: &str| format!("Pack/[Group] JoJo no Kimyou na Bouken - {name} [BD 1080p].mkv");
+    let client = AcceptingClient {
+        adds: count.clone(),
+        files: vec![
+            file("01"),
+            file("02"),
+            file("Stardust Crusaders - 01"),
+            file("Stardust Crusaders - 02"),
+        ],
+        ..Default::default()
+    };
+    let state = build_test_app_state(state.db.clone(), Some(std::sync::Arc::new(client)));
+
+    let pack = push(
+        "[Group] JoJo no Kimyou na Bouken (01-26) (BD 1080p) [Batch]",
+        'a',
+    );
+    let (_, body) = post_payload(autobrr_webhook_router(state.clone()), &pack).await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    let grab: i64 = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+
+    let mut routes = Vec::new();
+    for _ in 0..200 {
+        routes = crate::models::grabbed_torrents::get_series_routes(&state.db, grab)
+            .await
+            .unwrap();
+        if !routes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let other = routes.iter().find(|r| r.series_id != id);
+    assert_eq!(
+        other.map(|r| r.file_indices.as_slice()),
+        Some(&[2, 3][..]),
+        "{routes:?}"
     );
 }
 

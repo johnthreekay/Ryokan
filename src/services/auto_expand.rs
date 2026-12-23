@@ -13,6 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use sqlx::SqlitePool;
 
@@ -20,7 +21,9 @@ use crate::models::local_metadata::aired_later;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
+use crate::services::download_client::{self, DownloadClient};
 use crate::services::grab_commit::GrabSeries;
+use crate::services::grab_narrowing;
 use crate::services::identify::{self, FileOwner, OwnerEntry};
 use crate::services::numbering::{Numbering, OtherSeasons, Reading};
 use crate::services::post_processing::other_files::{NamedFile, later_season_files};
@@ -36,6 +39,100 @@ pub struct AutoExpandGrabContext {
     pub classification: ClassificationResult,
     pub release_group: String,
     pub size_bytes: i64,
+}
+
+/// Give the files of a pack just grabbed to the series they belong to, so
+/// those show the download before the import routes them. A task of its own:
+/// the client can take minutes to have the file list. `parent_detail`: `None`
+/// for the cached copy.
+#[allow(clippy::too_many_arguments)]
+pub fn split_pack_when_listed(
+    db: &SqlitePool,
+    client: &Arc<dyn DownloadClient>,
+    info_hash: &str,
+    parent_detail: Option<&AnimeDetail>,
+    parent_series_id: i64,
+    parent_episode_numbers: &[i32],
+    grab_id: i64,
+    torrent_title: &str,
+    grab_ctx: AutoExpandGrabContext,
+) {
+    let db = db.clone();
+    let client = client.clone();
+    let hash = info_hash.to_string();
+    let detail = parent_detail.cloned();
+    let episodes = parent_episode_numbers.to_vec();
+    let title = torrent_title.to_string();
+    tokio::spawn(async move {
+        let detail = match detail {
+            Some(detail) => Some(detail),
+            None => grab_narrowing::cached_detail(&db, parent_series_id).await,
+        };
+        if let Some(detail) = detail {
+            expand_when_listed(
+                &db,
+                client,
+                &hash,
+                &detail,
+                parent_series_id,
+                &episodes,
+                grab_id,
+                &title,
+                &grab_ctx,
+            )
+            .await;
+        }
+    });
+}
+
+/// Wait for the client's file list, then [`expand_from_files`]. A failure
+/// costs nothing but time: post-processing runs the same expansion at import.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn expand_when_listed(
+    db: &SqlitePool,
+    client: Arc<dyn DownloadClient>,
+    info_hash: &str,
+    parent_detail: &AnimeDetail,
+    parent_series_id: i64,
+    parent_episode_numbers: &[i32],
+    grab_id: i64,
+    torrent_title: &str,
+    grab_ctx: &AutoExpandGrabContext,
+) -> usize {
+    // A usenet job is routed at import only: SAB's list for a queued job
+    // is what was posted (par2 first), and a route's file numbers would not
+    // be those of the unpacked folder.
+    if parent_detail.id <= 0 || info_hash.is_empty() || client.protocol() == "usenet" {
+        return 0;
+    }
+    let wait = std::time::Duration::from_secs(180);
+    let files = match download_client::wait_for_files(&*client, info_hash, wait).await {
+        Ok(files) => files,
+        Err(e) => {
+            logger::info(
+                db,
+                LogCategory::Library,
+                &format!(
+                    "auto-expand: grab-time metadata wait failed for '{torrent_title}', post-processing will retry at import time"
+                ),
+                &e,
+            )
+            .await;
+            return 0;
+        }
+    };
+    let filenames: Vec<String> = files.into_iter().map(|f| f.name).collect();
+    expand_from_files(
+        db,
+        &filenames,
+        parent_detail,
+        parent_series_id,
+        parent_episode_numbers,
+        grab_id,
+        torrent_title,
+        grab_ctx,
+    )
+    .await
 }
 
 /// Returns the number of siblings newly added to the library. Route rows are

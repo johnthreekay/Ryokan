@@ -35,9 +35,11 @@ use subtle::ConstantTimeEq;
 
 use crate::AppState;
 use crate::handlers::auth::sanitize_for_log_capped;
+use crate::models::grabbed_torrents::ChosenBy;
 use crate::models::log::LogCategory;
 use crate::models::{config, grabbed_torrents};
-use crate::services::download_client::{self, AddOutcome};
+use crate::services::download_client::AddOutcome;
+use crate::services::grab_send::{About, Grab, NotBegun, Outcome};
 use crate::services::{grab_narrowing, logger, rss};
 
 /// The JSON body autobrr POSTs (see the module docs). Fields default, so
@@ -504,54 +506,35 @@ pub(crate) async fn take_push(
         link if narrow_by.is_some() && !link.is_empty() => link.to_string(),
         _ => download_url,
     };
-    // The row first, then the client (`AheadGrab`): a process that dies
-    // between the two leaves a grab that is found again.
-    let ahead = grabbed_torrents::AheadGrab::write(
-        &state.db,
-        grabbed_torrents::GrabAhead {
-            hash: &info_hash_lc,
-            torrent_name: &payload.torrent_name,
-            series_id: series.id,
-            is_batch,
-            download_client_id: Some(dispatch_client_id),
-            source_url: &download_url,
-            // Ryokan's own pick: the import replaces a file with it
-            // only as an upgrade.
-            automatic: true,
-            indexer_id,
-            usenet_post: usenet_post.as_ref(),
-        },
-    )
-    .await;
-    // Removed since the push was matched: nothing could record the grab.
-    if ahead.series_gone() {
-        return skipped("series is no longer in the library");
-    }
-    // The row written ahead is what the next push's look finds. With no
-    // hash there is none until the client has answered, so the next
-    // push waits for that.
-    if ahead.id().is_some() {
+    let grab = Grab {
+        client: &client,
+        client_id: dispatch_client_id,
+        series_id: Some(series.id),
+        title: &payload.torrent_name,
+        info_hash: &info_hash_lc,
+        url: &download_url,
+        is_batch,
+        indexer_id,
+        usenet_post: usenet_post.as_ref(),
+        chosen_by: ChosenBy::Ryokan,
+        chosen_under: None,
+    };
+    let begun = match grab.begin(&state.db).await {
+        Ok(begun) => begun,
+        // Removed since the push was matched.
+        Err(NotBegun::SeriesGone) => return skipped("series is no longer in the library"),
+        Err(NotBegun::AnotherSeriesDownload) => {
+            return skipped("release is already downloading for another series");
+        }
+    };
+    // The row is what the next push's look finds. With no hash there is
+    // none until the client has answered, so the next push waits for that.
+    if begun.has_row() {
         last_look = None;
     }
-    let narrow_by = if grab_narrowing::is_downloading(&state.db, &ahead, &info_hash_lc).await {
-        None
-    } else {
-        narrow_by
-    };
-    let added = match grab_narrowing::add(
-        &state.db,
-        &*client,
-        &ahead,
-        &download_url,
-        &info_hash_lc,
-        &payload.torrent_name,
-        narrow_by.as_ref(),
-    )
-    .await
-    {
-        Ok(added) => added,
+    let sent = match begun.send(&state.db, narrow_by.as_ref()).await {
+        Ok(sent) => sent,
         Err(e) => {
-            ahead.refused().await;
             logger::error(
                 &state.db,
                 LogCategory::Grab,
@@ -562,8 +545,7 @@ pub(crate) async fn take_push(
             return err_json(StatusCode::BAD_GATEWAY, format!("client add failed: {e}"));
         }
     };
-
-    let recorded = rss::recorded_episodes(
+    let episodes = rss::recorded_episodes(
         &state.db,
         &series,
         &payload.torrent_name,
@@ -571,70 +553,31 @@ pub(crate) async fn take_push(
         is_batch,
     )
     .await;
-    // Record the grab under the client's own id (the hash for BT, SAB's
-    // `nzo_id`). With no row the release is already in
-    // the client, so nothing is unwound: the stamps below are skipped.
-    let grab_id = ahead
-        .sent(
-            &added.hash,
-            &payload.torrent_name,
-            series.id,
-            &recorded,
-            is_batch,
-        )
-        .await
-        .ok()
-        .flatten();
-    if let Some(detail) = &narrow_by {
-        added
-            .recorded(&state.db, &client, grab_id, &payload.torrent_name, detail)
-            .await;
-    }
+    let recorded = sent.record(&state.db, &episodes).await;
     drop(last_look);
-    // The tag and history rows every grab path writes. Without them the
-    // episode reads as missing while it downloads, and a search grabs it
-    // again.
-    if grab_id.is_some() {
-        for ep in &recorded {
-            let _ = crate::models::episode_tags::record_grab(
-                &state.db,
-                series.id,
-                *ep,
-                &judged.classification,
-                &payload.torrent_name,
-                &judged.group,
-                i64::try_from(payload.size_bytes).unwrap_or(0),
-                is_batch,
-            )
-            .await;
-        }
+    if let Outcome::NotSaved(e) = &recorded.outcome {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the release is downloading, but its grab could not be saved: {e}"),
+        );
     }
-    // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
-    if let Some(gid) = grab_id {
-        let _ =
-            crate::models::grabbed_torrents::set_source_url(&state.db, gid, &download_url).await;
-    }
-    if let Some(gid) = grab_id {
-        download_client::stamp_seed_rules(&state.db, &*client, gid, &added.hash, indexer_id).await;
-        // Post-processing routes by this stamp. NULL would fall back to
-        // the default, wrong for a grab sent to another client.
-        let _ =
-            grabbed_torrents::set_download_client(&state.db, gid, Some(dispatch_client_id)).await;
-        // `Grabbed` with no score: a push gets no scoring pass.
-        let indexer = crate::services::notifications::resolve_indexer_name(state, indexer_id)
-            .await
-            .or_else(|| Some(safe_indexer.clone()).filter(|name| !name.is_empty()));
-        crate::services::notifications::emit_grabbed(
+    recorded
+        .finish(
             state,
-            series.id,
-            recorded.first().copied().unwrap_or(0),
-            &payload.torrent_name,
-            indexer,
-            None,
-            Some(client.sonarr_impl_name().to_string()),
+            About {
+                classification: &judged.classification,
+                group: &judged.group,
+                size_bytes: i64::try_from(payload.size_bytes).unwrap_or(0),
+                // A push gets no scoring pass.
+                score: None,
+                match_provenance: None,
+                source_name: (indexer_id.is_none() && !safe_indexer.is_empty())
+                    .then(|| safe_indexer.clone()),
+                detail: None,
+            },
         )
         .await;
-    }
+    let added = &recorded.added;
 
     let outcome_label = match added.outcome {
         AddOutcome::Added => "added",

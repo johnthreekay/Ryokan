@@ -71,7 +71,7 @@ async fn a_usenet_pack_is_not_expanded_from_the_queue() {
 
     let added = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        super::auto_search::auto_expand_library_from_pack(
+        auto_expand::expand_when_listed(
             &db,
             client,
             "81444f9d-0358-40cd-b4a7-3ba5fd41d23e",

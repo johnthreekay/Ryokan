@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::AppState;
+use crate::models::grabbed_torrents::ChosenBy;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, metadata_cache, series};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
+use crate::services::grab_send::{About, Grab, NotBegun};
 use crate::services::source::{self, ClassificationResult};
 use crate::services::{auto_search, grab_narrowing, logger, media, own_season};
 
@@ -1217,48 +1219,32 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                 .await;
             }
 
-            // The row first, then the client (`AheadGrab`).
-            let ahead = crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
-                &state.db,
-                crate::models::grabbed_torrents::GrabAhead {
-                    hash: &result.info_hash,
-                    torrent_name: &result.title,
-                    series_id: row.id,
-                    is_batch: result.is_batch,
-                    download_client_id: Some(dispatch_client_id),
-                    source_url: &url,
-                    // Ryokan's own pick: the import replaces a file
-                    // with it only as an upgrade.
-                    automatic: true,
-                    indexer_id: result.indexer_id,
-                    usenet_post: result.usenet.as_ref(),
-                },
-                settings.for_series(row.allow_upgrades, quality_tags.values()),
-            )
-            .await;
-            // Removed while the sweep ran: nothing could record the grab.
-            if ahead.series_gone() {
-                continue 'series;
-            }
-            let narrow_by =
-                if grab_narrowing::is_downloading(&state.db, &ahead, &result.info_hash).await {
-                    None
-                } else {
-                    narrow_by
-                };
-            let added = grab_narrowing::add(
-                &state.db,
-                &*client,
-                &ahead,
-                &url,
-                &result.info_hash,
-                &result.title,
-                narrow_by.as_ref(),
-            )
-            .await;
+            let grab = Grab {
+                client: &client,
+                client_id: dispatch_client_id,
+                series_id: Some(row.id),
+                title: &result.title,
+                info_hash: &result.info_hash,
+                url: &url,
+                is_batch: result.is_batch,
+                indexer_id: result.indexer_id,
+                usenet_post: result.usenet.as_ref(),
+                chosen_by: ChosenBy::Ryokan,
+                chosen_under: settings.for_series(row.allow_upgrades, quality_tags.values()),
+            };
+            let begun = match grab.begin(&state.db).await {
+                Ok(begun) => begun,
+                Err(NotBegun::SeriesGone) => continue 'series,
+                // Since the look at it above.
+                Err(NotBegun::AnotherSeriesDownload) => {
+                    tried_this_pass.insert(release_key);
+                    continue;
+                }
+            };
+            let sent = begun.send(&state.db, narrow_by.as_ref()).await;
             // A refusal is this release's alone: the episodes of a refused
             // pack still have their own.
-            let refused = added.as_ref().is_err_and(|err| !client_unreachable(err));
+            let refused = sent.as_ref().is_err_and(|err| !client_unreachable(err));
             if refused {
                 refused_this_pass.insert(result.dedupe_key());
             } else {
@@ -1268,39 +1254,11 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                     covered_by_batch.extend(&ep_nums);
                 }
             }
-            match added {
-                Ok(added) => {
-                    let canonical_id = added.hash.clone();
-                    let grab_id = ahead
-                        .sent(
-                            &canonical_id,
-                            &result.title,
-                            row.id,
-                            &ep_nums,
-                            result.is_batch,
-                        )
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(detail) = &narrow_by {
-                        added
-                            .recorded(&state.db, &client, grab_id, &result.title, detail)
-                            .await;
-                    }
-                    // Tag rows only with a grab behind them: this one's
-                    // own row, or the pending grab of this series the
-                    // release already is.
-                    if grab_id.is_none()
-                        && !crate::models::grabbed_torrents::join_pending_grab(
-                            &state.db,
-                            &canonical_id,
-                            row.id,
-                            &ep_nums,
-                            crate::models::grabbed_torrents::ChosenBy::Ryokan,
-                        )
-                        .await
-                        .is_ok_and(|joined| joined.is_some())
-                    {
+            match sent {
+                Ok(sent) => {
+                    let recorded = sent.record(&state.db, &ep_nums).await;
+                    grabs_seen.add_own(recorded.outcome.grab_id());
+                    if !recorded.outcome.stands() {
                         continue;
                     }
                     total_upgrades_grabbed += 1;
@@ -1317,71 +1275,29 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                             label,
                             result.group,
                             incoming_classification.label(),
-                            added.log_suffix(),
-                            crate::services::auto_search::MatchProvenance::log_suffix(
+                            recorded.added.log_suffix(),
+                            auto_search::MatchProvenance::log_suffix(
                                 result.match_provenance.as_ref()
                             )
                         ),
                     )
                     .await;
-
-                    grabs_seen.add_own(grab_id);
-                    // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
-                    if let Some(gid) = grab_id {
-                        let _ =
-                            crate::models::grabbed_torrents::set_source_url(&state.db, gid, &url)
-                                .await;
-                    }
-                    if let Some(gid) = grab_id {
-                        let _ = crate::models::grabbed_torrents::set_download_client(
-                            &state.db,
-                            gid,
-                            Some(dispatch_client_id),
-                        )
-                        .await;
-                        // The source indexer's seed rules, as on every
-                        // grab path.
-                        crate::services::download_client::stamp_seed_rules(
-                            &state.db,
-                            &*client,
-                            gid,
-                            &canonical_id,
-                            result.indexer_id,
-                        )
-                        .await;
-                        let indexer = crate::services::notifications::resolve_indexer_name(
+                    recorded
+                        .finish(
                             state,
-                            result.indexer_id,
+                            About {
+                                classification: &incoming_classification,
+                                group: &result.group,
+                                size_bytes: result.size_bytes,
+                                score: Some(result.score),
+                                match_provenance: result.match_provenance.as_ref(),
+                                source_name: None,
+                                detail: Some(&detail),
+                            },
                         )
                         .await;
-                        crate::services::notifications::emit_grabbed(
-                            state,
-                            row.id,
-                            ep_nums.first().copied().unwrap_or(0),
-                            &result.title,
-                            indexer,
-                            Some(result.score),
-                            Some(client.sonarr_impl_name().to_string()),
-                        )
-                        .await;
-                    }
-                    for ep_num in &ep_nums {
-                        let _ = episode_tags::record_grab_with_match(
-                            &state.db,
-                            row.id,
-                            *ep_num,
-                            &incoming_classification,
-                            &result.title,
-                            &result.group,
-                            result.size_bytes,
-                            result.is_batch,
-                            result.match_provenance.as_ref(),
-                        )
-                        .await;
-                    }
                 }
                 Err(err) => {
-                    ahead.refused().await;
                     logger::error(
                         &state.db,
                         LogCategory::DownloadClient,

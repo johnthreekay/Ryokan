@@ -2354,62 +2354,39 @@ async fn an_automatic_pack_lands_only_the_episodes_it_improves() {
     assert_eq!(deleted, Vec::<String>::new());
 }
 
-/// Every path where Ryokan picks the release marks its grab automatic,
-/// and no path where a person picks one may. The mark is written with the
-/// row (`GrabAhead::automatic`), never after the client answers, or a
-/// process that died in between leaves a person's pick.
+/// Every path where Ryokan picks the release says so, and no path where a
+/// person picks one may.
 #[test]
-fn every_automatic_grab_path_marks_its_grab() {
-    let read = |rel: &str| {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
-        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-    };
-    for (automatic, mark) in [
-        ("src/services/rss/mod.rs", "automatic: true,"),
-        ("src/services/upgrade.rs", "automatic: true,"),
-        ("src/handlers/webhook/autobrr.rs", "automatic: true,"),
+fn every_grab_path_says_who_chose_the_release() {
+    use std::collections::BTreeSet;
+    for (path, expected) in [
+        ("src/services/rss/mod.rs", &["Ryokan"][..]),
+        ("src/services/upgrade.rs", &["Ryokan"]),
+        ("src/handlers/webhook/autobrr.rs", &["Ryokan"]),
         (
             "src/handlers/library/search/auto_search.rs",
-            "let automatic = asked == nyaa::Asked::Automatically || upgrades.ryokans_pick;",
-        ),
-    ] {
-        let source = read(automatic);
-        assert!(
-            source.contains(mark),
-            "{automatic} grabs on its own and does not say so on the row it writes ahead"
-        );
-        assert!(
-            !source.contains("mark_automatic("),
-            "{automatic} stamps the mark after the client answered"
-        );
-    }
-    for by_hand in [
-        "src/handlers/library/search/grab.rs",
-        "src/handlers/library/search/interactive.rs",
-        "src/handlers/library/misgrabs.rs",
-        "src/handlers/search.rs",
-        "src/services/grab_commit.rs",
-    ] {
-        let source = read(by_hand);
-        assert!(
-            !source.contains("mark_automatic(") && !source.contains("automatic: true"),
-            "{by_hand} records a release a person picked"
-        );
-    }
-    for (search, mark) in [
-        (
-            "src/handlers/library/search/auto_search.rs",
-            ".found_by_search()",
+            &["Ryokan", "Search"],
         ),
         (
             "src/handlers/library/search/interactive.rs",
-            ".found_by_batch_search()",
+            &["BatchSearch"],
         ),
+        ("src/handlers/library/search/grab.rs", &["Person"]),
+        ("src/handlers/library/misgrabs.rs", &["Person"]),
+        ("src/services/grab_commit.rs", &["Person"]),
+        ("src/handlers/search.rs", &[]),
     ] {
-        assert!(
-            read(search).contains(mark),
-            "{search} chooses the release a person asked for and does not say so"
-        );
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        let source = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let production = source.split("#[cfg(test)]\nmod ").next().unwrap();
+        let said: BTreeSet<&str> = production
+            .split("ChosenBy::")
+            .skip(1)
+            .filter_map(|rest| rest.split(|c: char| !c.is_alphanumeric()).next())
+            .collect();
+        let expected: BTreeSet<&str> = expected.iter().copied().collect();
+        assert_eq!(said, expected, "{path}");
+        assert!(!production.contains("mark_automatic("), "{path}");
     }
 }
 

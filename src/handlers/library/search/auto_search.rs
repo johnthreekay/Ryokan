@@ -56,72 +56,8 @@ fn format_episode_list(episodes: &[i32]) -> String {
     parts.join(", ")
 }
 
-// The expansion itself lives in `services::auto_expand`, so
-// post-processing can run it again when the grab-time wait times out.
-use crate::services::auto_expand::{AutoExpandGrabContext, expand_from_files};
 use crate::services::grab_commit::{GrabFor, GrabSeries, grab_episode_list};
-
-/// Wait for the client's file list, then run
-/// [`crate::services::auto_expand::expand_from_files`]. A failure here is
-/// not load-bearing: post-processing runs the same expansion at import.
-///
-/// The 180 s wait (the interactive picker waits 10 s) is fine because
-/// this runs in a spawned task; a slow-DHT magnet can take that long.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn auto_expand_library_from_pack(
-    db: &SqlitePool,
-    client: std::sync::Arc<dyn crate::services::download_client::DownloadClient>,
-    info_hash: &str,
-    parent_detail: &anilist::AnimeDetail,
-    parent_series_id: i64,
-    parent_episode_numbers: &[i32],
-    grab_id: i64,
-    torrent_title: &str,
-    grab_ctx: &AutoExpandGrabContext,
-) -> usize {
-    // A usenet job is routed at import only: SAB's list for a queued job
-    // is what was posted (par2 first), and a route's file numbers would not
-    // be those of the unpacked folder.
-    if parent_detail.id <= 0 || info_hash.is_empty() || client.protocol() == "usenet" {
-        return 0;
-    }
-
-    let files = match crate::services::download_client::wait_for_files(
-        &*client,
-        info_hash,
-        std::time::Duration::from_secs(180),
-    )
-    .await
-    {
-        Ok(files) => files,
-        Err(e) => {
-            logger::info(
-                db,
-                LogCategory::Library,
-                &format!(
-                    "auto-expand: grab-time metadata wait failed for '{}', post-processing will retry at import time",
-                    torrent_title
-                ),
-                &e,
-            )
-            .await;
-            return 0;
-        }
-    };
-    let filenames: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
-
-    expand_from_files(
-        db,
-        &filenames,
-        parent_detail,
-        parent_series_id,
-        parent_episode_numbers,
-        grab_id,
-        torrent_title,
-        grab_ctx,
-    )
-    .await
-}
+use crate::services::grab_send::{About, Grab, NotBegun, Outcome};
 
 /// The search for another release of episodes of `row` whose download
 /// failed: Mark failed, the failed-download re-search, the misgrab sweep.
@@ -1034,296 +970,65 @@ async fn run_auto_search_targets_with_upgrades(
                     );
                     series_id = Some(added.id);
                 }
-                let mut queued_episodes: Vec<i32> = Vec::new();
-                // Why the client took the release but no grab of this
-                // series stands behind it.
-                let mut unrecorded: Option<String> = None;
-                crate::handlers::grab::end_own_grab_if_lost(
-                    &state.db,
-                    &*qbit,
-                    dispatch_client_id,
+                let grab = Grab {
+                    client: &qbit,
+                    client_id: dispatch_client_id,
                     series_id,
-                    &result.info_hash,
-                )
-                .await;
-                // The row first, then the client (`AheadGrab`): a
-                // process that dies between the two leaves a grab that
-                // is found again, not a download nobody knows about.
-                let mut ahead = match series_id {
-                    Some(sid) => {
-                        crate::models::grabbed_torrents::AheadGrab::write_chosen_under(
-                            &state.db,
-                            crate::models::grabbed_torrents::GrabAhead {
-                                hash: &result.info_hash,
-                                torrent_name: &result.title,
-                                series_id: sid,
-                                is_batch: result.is_batch,
-                                download_client_id: Some(dispatch_client_id),
-                                source_url: &url,
-                                // Ryokan's own pick: the import replaces
-                                // a file with it only as an upgrade.
-                                automatic,
-                                indexer_id: result.indexer_id,
-                                usenet_post: result.usenet.as_ref(),
-                            },
-                            chosen_under.clone(),
-                        )
-                        .await
-                    }
-                    None => crate::models::grabbed_torrents::AheadGrab::none(&state.db),
+                    title: &result.title,
+                    info_hash: &result.info_hash,
+                    url: &url,
+                    is_batch: result.is_batch,
+                    indexer_id: result.indexer_id,
+                    usenet_post: result.usenet.as_ref(),
+                    chosen_by: if automatic {
+                        ChosenBy::Ryokan
+                    } else {
+                        ChosenBy::Search
+                    },
+                    chosen_under: chosen_under.clone(),
                 };
-                if !automatic {
-                    ahead = ahead.found_by_search().await;
-                }
-                // The series may have been removed during this target's
-                // search; then nothing is sent.
-                if ahead.series_gone() {
-                    logger::info(
-                        &state.db,
-                        LogCategory::AutoSearch,
-                        &format!(
-                            "Auto search canceled for {}: series removed from library",
-                            title
-                        ),
-                        &format!("'{}' was not sent to the download client", result.title),
-                    )
-                    .await;
-                    progress::emit(
-                        "done",
-                        "warn",
-                        "Auto-search canceled",
-                        Some("Series was removed from the library".to_string()),
-                        true,
-                    )
-                    .await;
-                    return Ok(auto_search::AutoSearchReport {
-                        notes: notes.clone(),
-                        grabbed,
-                        skipped,
-                        cancelled: true,
-                    });
-                }
-                // Whose download the release already is, asked before the
-                // client (a row written ahead is this search's own).
-                // Another series': passed over, since a selective add would
-                // skip that series' files. This series' own: added plainly,
-                // so what the first grab chose stays wanted.
-                let held_by = if ahead.id().is_none() {
-                    crate::models::grabbed_torrents::pending_series_for_hash(
-                        &state.db,
-                        &result.info_hash,
-                    )
-                    .await
-                } else {
-                    None
-                };
-                if held_by.is_some_and(|holder| Some(holder) != series_id) {
-                    queued_releases.insert(release_key);
-                    skipped.push(format!(
-                        "{label}: the release found is already downloading for another series"
-                    ));
-                    continue;
-                }
-                let wants_selective = wants_selective && held_by.is_none();
-                let added = grab_narrowing::add(
-                    &state.db,
-                    &*qbit,
-                    &ahead,
-                    &url,
-                    &result.info_hash,
-                    &result.title,
-                    wants_selective.then_some(&detail),
-                )
-                .await;
-                match added {
-                    Ok(added) => {
-                        let effective_hash = added.hash.clone();
+                let begun = match grab.begin(&state.db).await {
+                    Ok(begun) => begun,
+                    Err(NotBegun::SeriesGone) => {
                         logger::info(
                             &state.db,
-                            LogCategory::Grab,
-                            &format!("Grabbed: {}", result.title),
+                            LogCategory::AutoSearch,
                             &format!(
-                                "target={}, group={}, score={}, tier={}, batch={}{}{}",
-                                label,
-                                result.group,
-                                result.score,
-                                incoming_classification.label(),
-                                result.is_batch,
-                                added.log_suffix(),
-                                crate::services::auto_search::MatchProvenance::log_suffix(
-                                    result.match_provenance.as_ref()
-                                )
+                                "Auto search canceled for {}: series removed from library",
+                                title
                             ),
+                            &format!("'{}' was not sent to the download client", result.title),
                         )
                         .await;
                         progress::emit(
-                            "grab",
-                            "success",
-                            format!("Grabbed: {}", label),
-                            Some(format!(
-                                "{} [{}]",
-                                result.title,
-                                incoming_classification.label()
-                            )),
-                            false,
+                            "done",
+                            "warn",
+                            "Auto-search canceled",
+                            Some("Series was removed from the library".to_string()),
+                            true,
                         )
                         .await;
-                        // Record for post-processing and episode quality tags.
-                        if let Some(sid) = series_id {
-                            queued_episodes = ep_nums.clone();
-                            // `None` on a DB error or the anomaly path
-                            // documented on the model. The torrent is in
-                            // the client already: skip the stamps and let
-                            // the next reconcile pick it up.
-                            let (grab_id, not_saved) = match ahead
-                                .sent(
-                                    &effective_hash,
-                                    &result.title,
-                                    sid,
-                                    &ep_nums,
-                                    result.is_batch,
-                                )
-                                .await
-                            {
-                                Ok(id) => (id, None),
-                                Err(e) => (None, Some(e)),
-                            };
-                            if let Some(seen) = &mut grabs_seen {
-                                seen.add_own(grab_id);
-                            }
-                            added
-                                .recorded(&state.db, &qbit, grab_id, &result.title, &detail)
-                                .await;
-                            // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
-                            if let Some(gid) = grab_id {
-                                let _ = crate::models::grabbed_torrents::set_source_url(
-                                    &state.db, gid, &url,
-                                )
-                                .await;
-                            }
-                            if let Some(gid) = grab_id {
-                                crate::services::download_client::stamp_seed_rules(
-                                    &state.db,
-                                    &*qbit,
-                                    gid,
-                                    &effective_hash,
-                                    result.indexer_id,
-                                )
-                                .await;
-                                // So a later delete goes to the client
-                                // that took the add.
-                                let _ = crate::models::grabbed_torrents::set_download_client(
-                                    &state.db,
-                                    gid,
-                                    Some(dispatch_client_id),
-                                )
-                                .await;
-                                let indexer = crate::services::notifications::resolve_indexer_name(
-                                    state,
-                                    result.indexer_id,
-                                )
-                                .await;
-                                crate::services::notifications::emit_grabbed(
-                                    state,
-                                    sid,
-                                    ep_nums.first().copied().unwrap_or(0),
-                                    &result.title,
-                                    indexer,
-                                    Some(result.score),
-                                    Some(qbit.sonarr_impl_name().to_string()),
-                                )
-                                .await;
-                            }
-                            // Tag rows only with a grab of this series
-                            // behind them (this one, or the pending grab
-                            // it joined); otherwise they stay grabbed for
-                            // good.
-                            if grab_id.is_none() {
-                                let joined = crate::models::grabbed_torrents::join_pending_grab(
-                                    &state.db,
-                                    &effective_hash,
-                                    sid,
-                                    &ep_nums,
-                                    if automatic {
-                                        ChosenBy::Ryokan
-                                    } else {
-                                        ChosenBy::Search
-                                    },
-                                )
-                                .await;
-                                unrecorded = match (joined, not_saved) {
-                                    (Ok(Some(_)), _) => None,
-                                    (Ok(None), None) => Some(
-                                        "the release found is already downloading for another series"
-                                            .to_string(),
-                                    ),
-                                    (Err(e), _) | (Ok(None), Some(e)) => Some(format!(
-                                        "the release found is downloading, but Ryokan could not \
-                                         save the grab. Search again. ({e})"
-                                    )),
-                                };
-                            }
-                            for ep_num in ep_nums.iter().filter(|_| unrecorded.is_none()) {
-                                let _ = episode_tags::record_grab_with_match(
-                                    &state.db,
-                                    sid,
-                                    *ep_num,
-                                    &incoming_classification,
-                                    &result.title,
-                                    &result.group,
-                                    result.size_bytes,
-                                    result.is_batch,
-                                    result.match_provenance.as_ref(),
-                                )
-                                .await;
-                            }
-                            // Auto-expand a batch to sibling series found
-                            // in its file list. Not for one narrowed now
-                            // or later: the siblings' files are skipped
-                            // and would leave library rows with no files.
-                            // One that turns out whole is expanded at the
-                            // import.
-                            if result.is_batch
-                                && added.is_whole()
-                                && let Some(grab_id) = grab_id
-                            {
-                                // Spawned: the metadata wait can take
-                                // minutes, and a failure only costs the
-                                // routing, which falls back to this series.
-                                let db_task = state.db.clone();
-                                let qbit_task = qbit.clone();
-                                let info_hash_task = effective_hash.clone();
-                                let detail_task = detail.clone();
-                                let ep_nums_task = ep_nums.clone();
-                                let title_task = result.title.clone();
-                                let grab_ctx_task = AutoExpandGrabContext {
-                                    classification: incoming_classification.clone(),
-                                    release_group: result.group.clone(),
-                                    size_bytes: result.size_bytes,
-                                };
-                                tokio::spawn(async move {
-                                    auto_expand_library_from_pack(
-                                        &db_task,
-                                        qbit_task,
-                                        &info_hash_task,
-                                        &detail_task,
-                                        sid,
-                                        &ep_nums_task,
-                                        grab_id,
-                                        &title_task,
-                                        &grab_ctx_task,
-                                    )
-                                    .await;
-                                });
-                            }
-                        } else {
-                            added
-                                .recorded(&state.db, &qbit, None, &result.title, &detail)
-                                .await;
-                        }
+                        return Ok(auto_search::AutoSearchReport {
+                            notes: notes.clone(),
+                            grabbed,
+                            skipped,
+                            cancelled: true,
+                        });
                     }
+                    Err(NotBegun::AnotherSeriesDownload) => {
+                        queued_releases.insert(release_key);
+                        skipped.push(format!(
+                            "{label}: the release found is already downloading for another series"
+                        ));
+                        continue;
+                    }
+                };
+                let sent = match begun
+                    .send(&state.db, wants_selective.then_some(&detail))
+                    .await
+                {
+                    Ok(sent) => sent,
                     Err(e) => {
-                        ahead.refused().await;
                         logger::error(
                             &state.db,
                             LogCategory::DownloadClient,
@@ -1353,7 +1058,69 @@ async fn run_auto_search_targets_with_upgrades(
                         }
                         continue;
                     }
+                };
+                let recorded = sent.record(&state.db, &ep_nums).await;
+                if let Some(seen) = &mut grabs_seen {
+                    seen.add_own(recorded.outcome.grab_id());
                 }
+                logger::info(
+                    &state.db,
+                    LogCategory::Grab,
+                    &format!("Grabbed: {}", result.title),
+                    &format!(
+                        "target={}, group={}, score={}, tier={}, batch={}{}{}",
+                        label,
+                        result.group,
+                        result.score,
+                        incoming_classification.label(),
+                        result.is_batch,
+                        recorded.added.log_suffix(),
+                        auto_search::MatchProvenance::log_suffix(result.match_provenance.as_ref())
+                    ),
+                )
+                .await;
+                progress::emit(
+                    "grab",
+                    "success",
+                    format!("Grabbed: {}", label),
+                    Some(format!(
+                        "{} [{}]",
+                        result.title,
+                        incoming_classification.label()
+                    )),
+                    false,
+                )
+                .await;
+                recorded
+                    .finish(
+                        state,
+                        About {
+                            classification: &incoming_classification,
+                            group: &result.group,
+                            size_bytes: result.size_bytes,
+                            score: Some(result.score),
+                            match_provenance: result.match_provenance.as_ref(),
+                            source_name: None,
+                            detail: Some(&detail),
+                        },
+                    )
+                    .await;
+                let queued_episodes = match series_id {
+                    Some(_) => ep_nums.clone(),
+                    None => Vec::new(),
+                };
+                // Why no grab of this series stands behind a release the
+                // client took.
+                let unrecorded = match &recorded.outcome {
+                    Outcome::Grabbed(_) | Outcome::Joined | Outcome::NoSeries => None,
+                    Outcome::AnotherSeriesDownload => Some(
+                        "the release found is already downloading for another series".to_string(),
+                    ),
+                    Outcome::NotSaved(e) => Some(format!(
+                        "the release found is downloading, but Ryokan could not save the grab. \
+                         Search again. ({e})"
+                    )),
+                };
                 let queued_batch = result.is_batch;
                 queued_releases.insert(release_key);
                 if let Some(why) = unrecorded {
