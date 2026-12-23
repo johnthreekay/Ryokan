@@ -2058,8 +2058,13 @@ async fn a_bare_id_that_is_no_library_series_is_not_found() {
     let db = crate::test_support::in_memory_pool().await;
     // A library series whose AniList id is 54, and the cached entry of
     // AniList 55, which is not in the library.
+    // Both have their details cached, so no page asks a provider.
     let kept = crate::test_support::seed_series(&db, 54, "Kept Show").await;
     assert_ne!(kept, 54);
+    let detail = empty_anime_detail(54, "Kept Show", Some(12));
+    crate::models::metadata_cache::upsert(&db, kept, 54, None, &detail)
+        .await
+        .expect("series cache");
     crate::models::metadata_cache::upsert_provider(
         &db,
         55,
