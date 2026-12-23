@@ -880,6 +880,14 @@ async fn search_and_send_batch(
                 )
                 .await;
             }
+            crate::handlers::grab::end_own_grab_if_lost(
+                &state.db,
+                &*qbit,
+                dispatch_client_id,
+                series_id_for_grab,
+                &result.info_hash,
+            )
+            .await;
             // The row first, then the client (`AheadGrab`).
             let ahead = match series_id_for_grab {
                 Some(sid) => {
@@ -911,14 +919,9 @@ async fn search_and_send_batch(
                 }
                 return Err((axum::http::StatusCode::NOT_FOUND, message));
             }
-            let joins_own = wants_selective
-                && match joins_own_download(
-                    &state.db,
-                    &ahead,
-                    &result.info_hash,
-                    series_id_for_grab,
-                )
-                .await
+            let joins_own =
+                match joins_own_download(&state.db, &ahead, &result.info_hash, series_id_for_grab)
+                    .await
                 {
                     Ok(joins_own) => joins_own,
                     Err((status, message)) => {

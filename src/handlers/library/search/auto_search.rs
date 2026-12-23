@@ -1040,6 +1040,14 @@ async fn run_auto_search_targets_with_upgrades(
                 // Why the client took the release but no grab of this
                 // series stands behind it.
                 let mut unrecorded: Option<String> = None;
+                crate::handlers::grab::end_own_grab_if_lost(
+                    &state.db,
+                    &*qbit,
+                    dispatch_client_id,
+                    series_id,
+                    &result.info_hash,
+                )
+                .await;
                 // The row first, then the client (`AheadGrab`): a
                 // process that dies between the two leaves a grab that
                 // is found again, not a download nobody knows about.

@@ -53,7 +53,7 @@ Every impl has a distinct "things Ryokan added" filter so `list_scoped` never re
 
 Set at add-time, read at list-time. The label / category / custom1 string comes from the `download_clients` row, NOT a global setting — multi-client setups can give each client its own label.
 
-`list_all` is the same list without the filter, for one question: whether files about to be deleted are someone else's (`post_processing::client_cleanup::another_downloads`). Nothing is followed, shown or removed by it, and its trait default is an error, which keeps the files.
+`list_all` is the same list without the filter, for showing that something is not there: someone else's claim on files about to be deleted (`post_processing::client_cleanup::another_downloads`), or the download of a grab picked again (`handlers::grab::grab_without_download`). Nothing is followed, shown or removed by it, and its trait default is an error, which keeps the files.
 
 ## Per-client `download_path`
 
@@ -200,6 +200,6 @@ The same ground as "Multi-client routing pool" above, as the root notes had it, 
 2. **Per-protocol default**: torznab and Nyaa → `default_torrent_id`; newznab → `default_usenet_id`. Unknown indexer kind / not in cache snapshot → torrent default.
 3. `Err(NO_DOWNLOAD_CLIENT)`, "Download client not configured".
 
-`default_download_client` returns the **torrent** default — every internal default-only call site is torrent-flavored (manual grabs, library re-grab, RSS's "is anything configured" gate). Usenet routing always goes through an indexer pin or its protocol default. **A search's "is anything configured" check is `upgrade::grab_routes(state, &cfg)`**, the clients a grab could go to (the Nyaa card's while Nyaa is searched, and each indexer's): asking for the torrent default refused every auto-search and upgrade pass of a setup with SABnzbd alone. A found release with no client to go to (a Nyaa torrent in that setup) is passed over for the next one.
+`default_download_client` returns the **torrent** default: every caller that wants only a default is torrent-flavored (manual grabs, library re-grab, RSS's "is anything configured" gate). **A search's "is anything configured" check is `upgrade::grab_routes(state, &cfg)`**, the clients a grab could go to (the Nyaa card's while Nyaa is searched, and each indexer's): asking for the torrent default refused every auto-search and upgrade pass of a setup with SABnzbd alone. A found release with no client to go to (a Nyaa torrent in that setup) is passed over for the next one.
 
 `grabbed_torrents.download_client_id` is stamped at grab time so post-processing routes back through the same client even if defaults change.

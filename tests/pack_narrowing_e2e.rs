@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, State};
+use ryokan::AppState;
 use ryokan::handlers::library::search::grab_batch_result;
 use ryokan::models::{grabbed_torrents, metadata_cache};
 use ryokan::services::anilist::{AnimeDetail, RelatedEntry};
@@ -255,7 +256,16 @@ async fn a_pack_whose_metadata_is_slow_still_brings_only_its_own_film() {
     brings_only_its_own_film(None).await;
 }
 
-async fn brings_only_its_own_film(link: Option<&str>) {
+/// Parts 2 and 3 in the library, and a qBittorrent.
+struct Setup {
+    state: AppState,
+    qbit: Arc<SlowQbit>,
+    media_root: tempfile::TempDir,
+    downloads: tempfile::TempDir,
+    _server: MockServer,
+}
+
+async fn trilogy_in_the_library(link_takes: Duration) -> Setup {
     // Nothing here is to reach a provider.
     for base in [
         "RYOKAN_ANILIST_API_BASE",
@@ -296,7 +306,7 @@ async fn brings_only_its_own_film(link: Option<&str>) {
     }
 
     let qbit = Arc::new(SlowQbit {
-        link_takes: Duration::from_secs(13),
+        link_takes,
         save_path: downloads.path().to_path_buf(),
         torrent: Mutex::new(None),
     });
@@ -307,7 +317,17 @@ async fn brings_only_its_own_film(link: Option<&str>) {
         .await;
     let client = QbitClient::new(&server.uri(), "admin", "pass", "ryokan");
     let state = build_test_app_state(db.clone(), Some(Arc::new(client)));
+    Setup {
+        state,
+        qbit,
+        media_root,
+        downloads,
+        _server: server,
+    }
+}
 
+/// The pack picked from Part 2's batch list.
+async fn grab_for_part_2(state: &AppState, link: Option<&str>) -> Value {
     let answer = grab_batch_result(
         State(state.clone()),
         UrlPath(PARTS[1].id),
@@ -324,6 +344,19 @@ async fn brings_only_its_own_film(link: Option<&str>) {
     .await
     .expect("the grab is taken");
     assert_eq!(answer.0["ok"], json!(true));
+    answer.0
+}
+
+async fn brings_only_its_own_film(link: Option<&str>) {
+    let Setup {
+        state,
+        media_root,
+        downloads,
+        _server,
+        ..
+    } = trilogy_in_the_library(Duration::from_secs(13)).await;
+    let db = state.db.clone();
+    grab_for_part_2(&state, link).await;
 
     // The link comes in, the client downloads, and the import runs.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -348,4 +381,38 @@ async fn brings_only_its_own_film(link: Option<&str>) {
     );
     let left = grabbed_torrents::get_all_pending(&db).await.unwrap();
     assert!(left.is_empty(), "the grab is imported");
+}
+
+/// The pack deleted in qBittorrent, files and all, and grabbed again two
+/// seconds later, when its first grab still reads as downloading.
+#[tokio::test]
+async fn a_pack_deleted_in_qbittorrent_and_grabbed_again_brings_only_its_own_film() {
+    for link in [None, Some("http://127.0.0.1:9/download/1.torrent")] {
+        let setup = trilogy_in_the_library(Duration::ZERO).await;
+        let db = &setup.state.db;
+        let first = grab_for_part_2(&setup.state, link).await;
+        assert_eq!(first["selective_files"], json!([1]));
+        assert_eq!(videos(setup.downloads.path()), [FILMS[1]]);
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-20 seconds')")
+            .execute(db)
+            .await
+            .unwrap();
+
+        // An open page has just listed the downloads.
+        let client = setup.state.default_download_client().await.unwrap();
+        assert_eq!(client.list_scoped().await.unwrap().len(), 1);
+        *setup.qbit.torrent.lock().unwrap() = None;
+        std::fs::remove_file(setup.downloads.path().join(FILMS[1])).unwrap();
+        let again = grab_for_part_2(&setup.state, link).await;
+
+        assert_eq!(again["selective_files"], json!([1]), "link: {link:?}");
+        assert_eq!(again["already_in"], Value::Null, "link: {link:?}");
+        assert_eq!(videos(setup.downloads.path()), [FILMS[1]], "link: {link:?}");
+        let states: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM grabbed_torrents ORDER BY id")
+                .fetch_all(db)
+                .await
+                .unwrap();
+        assert_eq!(states, ["removed", "pending"], "link: {link:?}");
+    }
 }

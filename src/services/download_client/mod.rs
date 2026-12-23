@@ -244,9 +244,10 @@ pub trait DownloadClient: Send + Sync {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
 
     /// Everything the client holds, in any category or label: other apps'
-    /// downloads and the user's own. Only for showing that files are nobody
-    /// else's before Ryokan deletes them. What Ryokan follows, shows or
-    /// removes is [`list_scoped`](Self::list_scoped).
+    /// downloads and the user's own. Only for showing that something is not
+    /// there: another app's claim on files before Ryokan deletes them, or the
+    /// download of a grab picked again. What Ryokan follows, shows or removes
+    /// is [`list_scoped`](Self::list_scoped).
     ///
     /// The default is an error, so that a client without it keeps the files.
     async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {

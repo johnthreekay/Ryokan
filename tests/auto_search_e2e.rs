@@ -12092,6 +12092,9 @@ impl DownloadClient for PackClient {
             .push((url.to_string(), Some(names)));
         Ok(SelectiveOutcome::Filtered(kept))
     }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        self.list_scoped().await
+    }
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(vec![])
     }
@@ -12211,6 +12214,63 @@ async fn a_batch_search_takes_only_its_own_film_out_of_a_trilogy_pack() {
     let (status, message) = search_batch(&state, films[1]).await.expect_err("refused");
     assert_eq!(status, axum::http::StatusCode::CONFLICT, "{message}");
     assert_eq!(*client.adds.lock().unwrap(), expected);
+    unset_nyaa_base();
+}
+
+/// The pack was deleted in the client a moment ago ([`PackClient`] lists
+/// nothing) and its grab still reads as downloading. A search that finds it
+/// again narrows it as the first one did. The one-episode search takes no
+/// title that says it is a pack, and a trilogy's often does not.
+#[tokio::test]
+async fn a_search_that_finds_a_deleted_pack_again_takes_only_its_own_film() {
+    let _gate = ENV_LOCK.lock().await;
+    set_provider_bases("http://127.0.0.1:9");
+    let file = |part: i32| format!("[Group] Kizumonogatari - {part:02} [BD 1080p].mkv");
+    for (title, one_episode) in [
+        (
+            "[Group] Kizumonogatari (Complete Movie Pack) [BD 1080p]",
+            false,
+        ),
+        ("[Group] Kizumonogatari [BD 1080p]", true),
+    ] {
+        let _nyaa = nyaa_listing(&[(title, 0x9202)]).await;
+        let (state, films, client) = films_and_client(vec![file(1), file(2), file(3)]).await;
+        for _ in 0..2 {
+            let failed = if one_episode {
+                auto_search_episode(
+                    axum::extract::State(state.clone()),
+                    axum::extract::Path((films[0], 1)),
+                    axum::extract::Query(AutoSearchQuery::default()),
+                )
+                .await
+                .err()
+            } else {
+                search_batch(&state, films[0]).await.err()
+            };
+            assert_eq!(failed, None, "{title}\n{}", dump_logs(&state.db).await);
+            sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-20 seconds')")
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+
+        let narrowed = (
+            format!("https://nyaa.si/download/{}.torrent", 0x9202),
+            Some(vec![file(2)]),
+        );
+        assert_eq!(
+            *client.adds.lock().unwrap(),
+            vec![narrowed; 2],
+            "{title}\n{}",
+            dump_logs(&state.db).await
+        );
+        let states: Vec<String> =
+            sqlx::query_scalar("SELECT state FROM grabbed_torrents ORDER BY id")
+                .fetch_all(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(states, ["removed", "pending"], "{title}");
+    }
     unset_nyaa_base();
 }
 

@@ -2651,6 +2651,11 @@ mod handler_endpoints {
         plain: Mutex<Vec<String>>,
         selective: Mutex<Vec<String>>,
         urls: Mutex<Vec<String>>,
+        /// The hashes it holds, with or without Ryokan's label. `None`
+        /// while it can't list them.
+        holds: Mutex<Option<Vec<String>>>,
+        /// How long an add takes. The torrent is there once it answers.
+        add_takes: std::time::Duration,
     }
 
     impl AddRecorder {
@@ -2659,6 +2664,26 @@ mod handler_endpoints {
                 self.plain.lock().unwrap().len(),
                 self.selective.lock().unwrap().len(),
             )
+        }
+
+        fn holding(hashes: &[&str]) -> Self {
+            Self {
+                holds: Mutex::new(Some(hashes.iter().map(|h| h.to_string()).collect())),
+                ..Default::default()
+            }
+        }
+
+        async fn take(&self, url: &str, hash: &str) {
+            self.urls.lock().unwrap().push(url.to_string());
+            tokio::time::sleep(self.add_takes).await;
+            if let Some(held) = self.holds.lock().unwrap().as_mut() {
+                held.push(hash.to_string());
+            }
+        }
+
+        /// Removed in the client's own UI.
+        fn lose_everything(&self) {
+            *self.holds.lock().unwrap() = Some(Vec::new());
         }
     }
 
@@ -2673,7 +2698,7 @@ mod handler_endpoints {
             hash: &str,
         ) -> Result<crate::services::download_client::AddOutcome, String> {
             self.plain.lock().unwrap().push(hash.to_string());
-            self.urls.lock().unwrap().push(url.to_string());
+            self.take(url, hash).await;
             Ok(crate::services::download_client::AddOutcome::Added)
         }
         async fn add_torrent_with_file_filter(
@@ -2683,13 +2708,23 @@ mod handler_endpoints {
             _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
         ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
             self.selective.lock().unwrap().push(hash.to_string());
-            self.urls.lock().unwrap().push(url.to_string());
+            self.take(url, hash).await;
             Ok(crate::services::download_client::SelectiveOutcome::Filtered(vec![0]))
         }
         async fn list_scoped(
             &self,
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
             Ok(vec![])
+        }
+        async fn list_all(
+            &self,
+        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
+            let held = self.holds.lock().unwrap().clone();
+            Ok(held
+                .ok_or("not answering")?
+                .iter()
+                .map(|hash| crate::test_support::seeding_item(hash))
+                .collect())
         }
         async fn get_files(
             &self,
@@ -2770,6 +2805,183 @@ mod handler_endpoints {
 
         assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
         assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
+    /// [`grab_shared_release`] from the batch list.
+    async fn grab_shared_pack(
+        state: &crate::AppState,
+        anilist_id: i64,
+    ) -> Result<axum::response::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+        super::super::grab::grab_batch_result(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(anilist_id),
+            axum::extract::Json(serde_json::json!({
+                "url": format!("magnet:?xt=urn:btih:{SHARED_HASH}"),
+                "title": "[Group] Collection Pack (1080p)",
+                "group": "Group",
+                "resolution": "1080p",
+                "info_hash": SHARED_HASH,
+                "size_bytes": 1_400_000_000_i64,
+            })),
+        )
+        .await
+    }
+
+    /// Past the seconds a torrent may take to show up in its client, and
+    /// well short of the minute after which the import pass ends the grab.
+    async fn age_grabs(db: &sqlx::SqlitePool) {
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-8 seconds')")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    /// The state of every grab, oldest first.
+    async fn grab_states(db: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT state FROM grabbed_torrents ORDER BY id")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    /// The series' own pack, deleted in the client and picked again before
+    /// any import pass has noticed: a new grab, narrowed like the first.
+    #[tokio::test]
+    async fn a_pack_deleted_in_the_client_is_narrowed_when_grabbed_again() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        for as_batch in [true, false] {
+            let db = in_memory_pool().await;
+            let series_id = grab_fixture(&db, 826, "First Show Part 2").await;
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(AddRecorder::holding(&[]));
+            install_grab_pool(&state, client.clone()).await;
+            let grab = async || {
+                if as_batch {
+                    grab_shared_pack(&state, 826).await
+                } else {
+                    grab_shared_release(&state, 826, 1).await
+                }
+                .expect("grab")
+                .0
+            };
+
+            grab().await;
+            assert_eq!(client.asked(), (0, 1), "batch list: {as_batch}");
+            age_grabs(&db).await;
+            client.lose_everything();
+            let again = grab().await;
+
+            assert_eq!(
+                client.asked(),
+                (0, 2),
+                "batch list: {as_batch} (plain adds, selective adds)"
+            );
+            assert_eq!(again["selective_files"], serde_json::json!([0]));
+            assert_eq!(again["already_in"], serde_json::Value::Null);
+            assert_eq!(grab_states(&db).await, ["removed", "pending"]);
+            if !as_batch {
+                assert_eq!(grabbed_tag_episodes(&db, series_id).await, [1]);
+            }
+        }
+    }
+
+    /// A grab is ended only on its own client's word that the torrent is
+    /// gone: not when the list fails, not for a torrent still there with no
+    /// label or another one, not for a grab sent to another client.
+    #[tokio::test]
+    async fn a_grab_that_may_still_be_downloading_is_joined_when_grabbed_again() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        for (case, holds, stamped) in [
+            ("list fails", None, 1),
+            (
+                "not labeled Ryokan's",
+                Some(vec![SHARED_HASH.to_string()]),
+                1,
+            ),
+            ("another client", Some(Vec::new()), 2),
+        ] {
+            let db = in_memory_pool().await;
+            grab_fixture(&db, 827, "First Show Part 2").await;
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(AddRecorder::holding(&[]));
+            install_grab_pool(&state, client.clone()).await;
+            let _ = grab_shared_pack(&state, 827).await.expect("first grab");
+            age_grabs(&db).await;
+            sqlx::query("UPDATE grabbed_torrents SET download_client_id = ?")
+                .bind(stamped)
+                .execute(&db)
+                .await
+                .unwrap();
+            *client.holds.lock().unwrap() = holds;
+
+            let _ = grab_shared_pack(&state, 827).await.expect("second grab");
+
+            assert_eq!(client.asked(), (1, 1), "{case}");
+            assert_eq!(grab_states(&db).await, ["pending"], "{case}");
+        }
+    }
+
+    /// The page reloaded and the pack picked again while its client is still
+    /// being asked for it: the torrent is not there yet, and not lost.
+    #[tokio::test]
+    async fn a_grab_its_client_has_not_answered_yet_is_not_lost() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 828, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder {
+            add_takes: std::time::Duration::from_millis(500),
+            ..AddRecorder::holding(&[])
+        });
+        install_grab_pool(&state, client.clone()).await;
+
+        let first = tokio::spawn({
+            let state = state.clone();
+            async move { grab_shared_pack(&state, 828).await.map(|answer| answer.0) }
+        });
+        while client.asked() == (0, 0) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        age_grabs(&db).await;
+        let again = grab_shared_pack(&state, 828).await.expect("second grab");
+
+        assert_eq!(first.await.unwrap().expect("first grab")["ok"], true);
+        assert_eq!(again.0["ok"], true);
+        assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
+        assert_eq!(grab_states(&db).await, ["pending"]);
+    }
+
+    /// The pack of another series, deleted in the client a moment ago and
+    /// picked for a series that takes it whole: refused before the client is
+    /// asked, or all of it would download under the other series' grab.
+    #[tokio::test]
+    async fn a_refused_grab_brings_no_deleted_pack_back() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 829, "First Show").await;
+        grab_fixture(&db, 830, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::holding(&[]));
+        install_grab_pool(&state, client.clone()).await;
+        let _ = grab_shared_pack(&state, 830).await.expect("first grab");
+        age_grabs(&db).await;
+        client.lose_everything();
+
+        for refused in [
+            grab_shared_pack(&state, 829).await,
+            grab_shared_release(&state, 829, 1).await,
+        ] {
+            assert_eq!(
+                refused.err().map(|(status, _)| status),
+                Some(axum::http::StatusCode::CONFLICT)
+            );
+        }
+        assert_eq!(client.asked(), (0, 1), "(plain adds, selective adds)");
+        assert_eq!(grab_states(&db).await, ["pending"]);
     }
 
     /// A grab that narrows a pack sends the `.torrent` link the page

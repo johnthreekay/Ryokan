@@ -7,7 +7,7 @@ use axum::{
 };
 
 use crate::AppState;
-use crate::handlers::grab::outlive_request;
+use crate::handlers::grab::{end_own_grab_if_lost, outlive_request};
 use crate::models::episode_tags;
 use crate::models::grabbed_torrents::ChosenBy;
 use crate::models::log::LogCategory;
@@ -25,6 +25,9 @@ use super::auto_search::auto_expand_library_from_pack;
 /// there sets every file its pick leaves out to skip, narrowing the
 /// other series' pack. The series' own download is added plainly, so
 /// what the first grab chose stays wanted.
+///
+/// The grab's row is taken at its word, so [`end_own_grab_if_lost`] comes
+/// before this grab's own is written.
 ///
 /// A row written ahead (`ahead.id()`) is this request's own: no other
 /// grab holds the release.
@@ -172,6 +175,7 @@ async fn send_batch(
     // the auto-expand below, which routes each sibling's files.
     let wants_selective = grab_narrowing::narrows_to_series(&*qbit, &info_hash, &detail);
     let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
+    end_own_grab_if_lost(&state.db, &*qbit, dispatch_client_id, series_id, &info_hash).await;
     // `effective_hash` (below) is the id stored on the grab row: the info
     // hash for a BT client, SABnzbd's `nzo_id` (the only id its queue and
     // history take). Without it a SAB grab is stored with an empty hash and
@@ -205,8 +209,8 @@ async fn send_batch(
             "This series is no longer in the library.".to_string(),
         ));
     }
-    let wants_selective =
-        wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
+    let joins_own = joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
+    let wants_selective = wants_selective && !joins_own;
     let added = match grab_narrowing::add(
         &state.db,
         &*qbit,
@@ -466,6 +470,7 @@ async fn send_episode(
     // single-episode grab never auto-expands.
     let wants_selective = grab_narrowing::narrows_to_series(&*qbit, &info_hash, &detail);
     let url = grab_url(url, body["torrent"].as_str().unwrap_or(""), wants_selective);
+    end_own_grab_if_lost(&state.db, &*qbit, dispatch_client_id, series_id, &info_hash).await;
     // The row first, then the client (`AheadGrab`), as in
     // `grab_batch_result`.
     let ahead = match series_id {
@@ -495,8 +500,8 @@ async fn send_episode(
             "This series is no longer in the library.".to_string(),
         ));
     }
-    let wants_selective =
-        wants_selective && !joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
+    let joins_own = joins_own_download(&state.db, &ahead, &info_hash, series_id).await?;
+    let wants_selective = wants_selective && !joins_own;
     let added = match grab_narrowing::add(
         &state.db,
         &*qbit,

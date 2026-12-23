@@ -638,8 +638,8 @@ async fn add_for_preview(
         }
     };
     let we_added = matches!(outcome, AddOutcome::Added);
-    // Both have to say so: a list can miss a torrent that has lost its
-    // label, and an add can call a torrent new that is still loading.
+    // Both have to say so: a list can miss a torrent added a moment ago,
+    // and an add can call a torrent new that is still loading.
     if we_added && let Some(grab) = lost {
         end_lost_grab(
             &state.db,
@@ -1369,28 +1369,37 @@ const GRAB_ARRIVAL_SECS: i64 = 5;
 
 /// The `pending` grab of this release when `client` no longer has its
 /// download: removed in the client's own UI a moment ago, and no reconcile
-/// has ended the row yet. Asked before the preview adds the release again,
-/// which puts the hash back and hides the loss from every reconcile.
+/// has ended the row yet. Asked before the release is added again, which
+/// puts the hash back and hides the loss from every reconcile.
 ///
 /// `None` when in doubt: a list that failed (a client restarting), or a
 /// grab that went to another client. A held misgrab is the misgrab
 /// sweep's to end.
+///
+/// The client's whole list is read, not Ryokan's part of it: a torrent
+/// that has lost its label is still there.
 async fn grab_without_download(
     db: &sqlx::SqlitePool,
     client: &dyn crate::services::download_client::DownloadClient,
     client_id: i64,
     info_hash: &str,
 ) -> Option<GrabbedTorrent> {
-    let grab = grabbed_torrents::get_pending_by_hash(db, info_hash)
-        .await
-        .ok()
-        .flatten()?;
+    let pending = || async {
+        grabbed_torrents::get_pending_by_hash(db, info_hash)
+            .await
+            .ok()
+            .flatten()
+    };
+    // A grab whose client has not answered yet has its row and no torrent.
+    let series_id = pending().await?.series_id;
+    drop(grabbed_torrents::close_series_gate(series_id).await);
+    let grab = pending().await?;
     if grab.download_client_id != Some(client_id) || grab.verification.as_deref() == Some("misgrab")
     {
         return None;
     }
     let gone = || async {
-        client.list_scoped().await.is_ok_and(|items| {
+        client.list_all().await.is_ok_and(|items| {
             !items
                 .iter()
                 .any(|item| item.hash.eq_ignore_ascii_case(info_hash))
@@ -1408,6 +1417,34 @@ async fn grab_without_download(
         }
     }
     Some(grab)
+}
+
+/// End the series' own grab of a release its client no longer has, for a
+/// path that grabs the release again with no picker. Called before that
+/// grab's row is written: joined to the old row, the release would be added
+/// plainly and all of a pack would download.
+///
+/// The picker also waits for its add to call the release new. An add that
+/// narrows does not say, so this goes by the client's list alone.
+pub(crate) async fn end_own_grab_if_lost(
+    db: &sqlx::SqlitePool,
+    client: &dyn crate::services::download_client::DownloadClient,
+    client_id: i64,
+    series_id: Option<i64>,
+    info_hash: &str,
+) {
+    let holder = grabbed_torrents::pending_series_for_hash(db, info_hash).await;
+    if holder.is_none() || holder != series_id {
+        return;
+    }
+    if let Some(grab) = grab_without_download(db, client, client_id, info_hash).await {
+        end_lost_grab(
+            db,
+            &grab,
+            "not found in client when the release was grabbed again",
+        )
+        .await;
+    }
 }
 
 /// End a grab whose download has left its client, as the reconcile would.
@@ -3839,6 +3876,9 @@ mod tests {
             _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
         ) -> Result<SelectiveOutcome, String> {
             Err("the picker adds paused".into())
+        }
+        async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+            self.list_scoped().await
         }
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             if self.list_fails {
