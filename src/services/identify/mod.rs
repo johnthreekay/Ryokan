@@ -1407,15 +1407,19 @@ fn part_in_a_word(franchise: &Franchise) -> Option<i32> {
     (!halves.is_empty()).then(|| if has_a_middle() { 3 } else { 2 })
 }
 
+/// Whether one of the entry's names has the number, in any of its places.
+fn has_number(entry: &EntryCard, number: i32) -> bool {
+    entry.names.all().any(|form| {
+        [form.season, form.part, form.sequence].contains(&Some(number))
+            || reading::holds(form, number)
+    })
+}
+
 /// Whether `number`, as a name counts a film, is another film's than the
 /// target's. A first film is seldom called that.
 fn is_another_films(franchise: &Franchise, number: i32) -> bool {
     let target = franchise.target();
-    let own = target.names.all().any(|form| {
-        [form.season, form.part, form.sequence].contains(&Some(number))
-            || reading::holds(form, number)
-    });
-    if own {
+    if has_number(target, number) {
         return false;
     }
     match part_in_a_word(franchise) {
@@ -1686,12 +1690,8 @@ pub fn read_run_of_films(franchise: &Franchise, show: &str, counts_films: bool) 
     }
     // Another show's: `Naruto Shippuuden Movie 1` for a film of `Naruto`,
     // `Mobile Suit Gundam Movie II` for one of `Mobile Suit Zeta Gundam`.
-    let letter_at_its_end = show
-        .split_whitespace()
-        .last()
-        .and_then(|word| run.letters.iter().find(|l| l.eq_ignore_ascii_case(word)));
     if !has_phrase(target, &run.latin)
-        || letter_at_its_end.is_some_and(|letter| !has_letter(target, letter))
+        || letter_at_the_end(show, &run).is_some_and(|letter| !has_letter(target, letter))
     {
         return RunOfFilms::TargetUnknown;
     }
@@ -1732,6 +1732,79 @@ pub fn read_run_of_films(franchise: &Franchise, show: &str, counts_films: bool) 
             }
         }
     }
+}
+
+/// The letter a run's name ends in (`Dragon Ball Z`), which is of the show.
+fn letter_at_the_end<'a>(show: &str, run: &'a NameForm) -> Option<&'a String> {
+    let last = show.split_whitespace().last()?;
+    run.letters.iter().find(|l| l.eq_ignore_ascii_case(last))
+}
+
+/// Whether the file with `number` in a run of films named `show` can be the
+/// target's. `counted` is its number by [`read_run_of_films`], and `last` the
+/// run's highest. A name of the target with the number goes first: the third
+/// part of a season can be the first of its last chapters. With no `counted`,
+/// the films known to come before it and after it have theirs, and so does one
+/// whose titles write this number after the run's name. A run named after
+/// another show (`Dragon Ball Z Movie 1`) has none of it.
+pub fn may_be_the_targets_number(
+    franchise: &Franchise,
+    show: &str,
+    number: i32,
+    counted: Option<i32>,
+    last: i32,
+) -> bool {
+    let target = franchise.target();
+    if has_number(target, number) {
+        return true;
+    }
+    if let Some(own) = counted {
+        return own == number;
+    }
+    let run = form_in(franchise, show);
+    let is_the_run = |words: &[String]| {
+        words.iter().all(|word| run.latin.contains(word))
+            && run.latin.iter().all(|word| words.contains(word))
+    };
+    let is_counted_so = |film: &EntryCard| {
+        let mut counts = film.counted.iter().chain(&film.counted_by_synonyms);
+        counts.any(|(words, theirs)| *theirs == number && is_the_run(words))
+    };
+    let films: Vec<&EntryCard> = other_single_entries(franchise)
+        .filter(|film| film.format == target.format)
+        .filter(|film| run.latin.iter().all(|word| has_word(film, word)))
+        .collect();
+    let is_anothers = letter_at_the_end(show, &run).is_some_and(|letter| {
+        !has_letter(target, letter) && films.iter().any(|film| has_letter(film, letter))
+    });
+    if is_anothers || other_single_entries(franchise).any(is_counted_so) {
+        return false;
+    }
+    let year = |entry: &EntryCard| entry.season_year.or(entry.end_year);
+    // Two films of one year are told apart by the relation between them.
+    let comes_before = |one: &EntryCard, other: &EntryCard| {
+        let years = year(one).zip(year(other)).filter(|(a, b)| a != b);
+        years.map_or_else(
+            || {
+                franchise
+                    .seasons_after(one)
+                    .iter()
+                    .any(|e| e.id == other.id)
+            },
+            |(one, other)| one < other,
+        )
+    };
+    let count = |films: usize| i32::try_from(films).unwrap_or(i32::MAX);
+    let before = films
+        .iter()
+        .filter(|film| comes_before(film, target))
+        .count();
+    let after = films
+        .iter()
+        .filter(|film| comes_before(target, film))
+        .count();
+    let last = last.max(count(films.len() + 1));
+    (count(before) + 1..=last - count(after)).contains(&number)
 }
 
 /// Whether a file's name is the target's, said in full with nothing

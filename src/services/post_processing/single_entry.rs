@@ -20,8 +20,8 @@
 //!
 //! One file ticked alone is a person's answer unless its name is a series'
 //! episode, one that leaves the show out included (`S01E01 - Title`,
-//! `Season 1/01 - Title`). A film word, the film's own title or a count no
-//! higher than the franchise's films makes it a film's.
+//! `Season 1/01 - Title`), or another film's (below). A film word, the film's
+//! own title or a count no higher than the franchise's films makes it a film's.
 //!
 //! TVDB counts a show's films and OVAs through as season 0, so the number
 //! there is of no use: `Show - S00E08 - The Harbor` is told by the title after
@@ -44,9 +44,11 @@
 //! name that is this film's alone is the film in pieces and keeps its numbers,
 //! unless the files say `Movie 2`.
 //!
-//! One file of a run ticked alone is the film, except one with another film's
-//! number where no episode is read (`Movie II`, `Part 1`). That holds for an
-//! entry a person picked, not for a match of the Search page
+//! One file ticked alone is the film only where the names leave that open. With
+//! the film's own file known, by its words or its number, any other stays in the
+//! client. With none known, the one ticked is taken unless it has another film's
+//! words or number (`may_be_the_targets_number`): `Movie 1` is no second film.
+//! That holds for an entry a person picked, not for a match of the Search page
 //! ([`read_for_a_match`]).
 //!
 //! A film AniList gives several episodes is not read this way at all. Over the
@@ -351,17 +353,18 @@ fn read_files(
         _ => None,
     };
     // The entry's own file is in the download, ticked or not: no number
-    // is its episode 1 then.
+    // is its episode 1 then, and with it unticked nothing else is the film.
     if !named.is_empty() {
         let is_named = |v: &Video| named.iter().any(|n| n.idx == v.idx);
+        let left_out = !named.iter().any(|v| v.wanted);
         let others = videos
             .iter()
-            .filter(|v| v.span.is_some() && !is_named(v))
+            .filter(|v| (v.span.is_some() || left_out && v.wanted) && !is_named(v))
             .map(|v| v.idx)
             .collect();
         return SingleEntryFiles {
             entry,
-            left_out: !named.iter().any(|v| v.wanted),
+            left_out,
             others,
         };
     }
@@ -472,8 +475,9 @@ fn read_files(
 type Run<'v, 'f> = (String, Vec<(i32, &'v Video<'f>)>);
 
 /// Reads a pack in which every run can be of films (`Movie 1` to `Movie 5`).
-/// The entry is the file with its own number or its own words, or the one
-/// file ticked. The rest are other entries', never its episodes 2 and 3.
+/// The entry is the file with its own number or its own words, or where no
+/// file has them, the one ticked. The rest are other entries', never its
+/// episodes 2 and 3.
 fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleEntryFiles {
     let undecided = SingleEntryFiles::default();
     let Some(franchise) = franchise else {
@@ -493,9 +497,12 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
         return undecided;
     }
 
+    let highest = |run: &[(i32, &Video)]| run.iter().map(|(number, _)| *number).max().unwrap_or(0);
+    // The film's number in each run that says it.
+    let mut own_numbers: HashMap<&String, i32> = HashMap::new();
     let mut films: Vec<(i32, &Video)> = Vec::new();
-    for (show, run) in runs.values() {
-        let highest = run.iter().map(|(number, _)| *number).max().unwrap_or(0);
+    for (name, (show, run)) in &runs {
+        let highest = highest(run);
         // `Monogatari - S09E02 - Kizumonogatari` has a series' name, and is
         // here because it counts the film's parts.
         let counts_its_parts = run.iter().all(|(_, v)| {
@@ -509,6 +516,9 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
             || identify::read_run_of_films(franchise, show, counts_films),
             RunOfFilms::Counts,
         );
+        if let RunOfFilms::Counts(number) = count {
+            own_numbers.insert(name, number);
+        }
         match count {
             RunOfFilms::No => return undecided,
             // `Movie 3` and `Finale Part 3` count no OVAs or specials.
@@ -552,11 +562,26 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
     });
 
     let mut ticked = videos.iter().filter(|v| v.wanted);
-    if let (Some(only), None) = (ticked.next(), ticked.next()) {
-        let Some(place) = in_runs().find(|(_, v)| v.idx == only.idx) else {
-            return undecided;
-        };
-        films = vec![place];
+    let ticked_alone = ticked.next().filter(|_| ticked.next().is_none());
+    if let Some(only) = ticked_alone {
+        let is_the_one = |(_, v): &(i32, &Video)| v.idx == only.idx;
+        let is_named = named(only);
+        if films.iter().any(is_the_one) {
+            films.retain(is_the_one);
+        } else if films.is_empty() || is_named == Some(true) {
+            let Some((name, show, run, place)) = runs.iter().find_map(|(name, (show, run))| {
+                Some((name, show, run, run.iter().copied().find(is_the_one)?))
+            }) else {
+                return undecided;
+            };
+            let may_be_its_number = || {
+                let counted = own_numbers.get(name).copied();
+                let last = highest(run);
+                identify::may_be_the_targets_number(franchise, show, place.0, counted, last)
+            };
+            let is_the_film = is_named.unwrap_or_else(may_be_its_number);
+            films = is_the_film.then_some(place).into_iter().collect();
+        }
     }
     // Ticked alone or not.
     films.retain(|(_, v)| !is_titled_as_another(v));
@@ -572,17 +597,17 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
             .iter()
             .any(|(number, film)| *number == 1 && film.idx == v.idx)
     };
-    let in_a_run: HashSet<usize> = in_runs().map(|(_, v)| v.idx).collect();
+    let is_ticked_alone = |v: &Video| ticked_alone.is_some_and(|only| only.idx == v.idx);
     let others = videos
         .iter()
-        .filter(|v| v.span.is_some() || in_a_run.contains(&v.idx))
+        .filter(|v| v.span.is_some() || is_in_a_run(v) || is_ticked_alone(v))
         .filter(|v| Some(v.idx) != entry && !is_the_film(v))
         .map(|v| v.idx)
         .collect();
     SingleEntryFiles {
         entry,
+        left_out: !films.is_empty() && films.iter().all(|(_, v)| !v.wanted),
         others,
-        ..Default::default()
     }
 }
 
@@ -1027,9 +1052,13 @@ mod tests {
         let film_2 = films_of(2408, &keroro);
         let read = read_names(&files, keroro[1].1, Some(&film_2));
         assert_eq!(read, none_of(4));
-        // The one file ticked is the person's answer.
+        // Of the two, the one ticked is the person's answer. The third film
+        // is not.
+        let read = one_ticked(&files, 1, keroro[1].1, &film_2);
+        assert_eq!(read, only_film(1, 4));
         let read = one_ticked(&files, 2, keroro[1].1, &film_2);
-        assert_eq!(read, only_film(2, 4));
+        assert_eq!((read.entry, read.left_out), (None, true));
+        assert!(read.others.contains(&2));
     }
 
     const CHAPTER_8: &str = "Kara no Kyoukai: Shuushou";
@@ -1684,6 +1713,7 @@ mod tests {
             assert_eq!((read.entry, read.left_out), (Some(own), false), "{title}");
             let read = one_ticked(&files, 1 - own, title, &show);
             assert_eq!((read.entry, read.left_out), (None, true), "{title}");
+            assert!(read.others.contains(&(1 - own)), "{title}");
         }
 
         // No title of the films has the year, so their own numerals are all
@@ -1724,6 +1754,244 @@ mod tests {
         let show = franchise(1090, &gundam);
         let read = one_ticked(&files, 0, "Mobile Suit Gundam I", &show);
         assert_eq!(read, SingleEntryFiles::default());
+    }
+
+    /// A run of films is read for each of them with each file ticked alone. The
+    /// file is the film's own or no film's, also where only their order says
+    /// which film it is.
+    #[test]
+    fn another_film_of_the_run_ticked_alone_is_not_the_film() {
+        type Film = (i64, &'static str, &'static str, i32);
+        let one_piece: &[Film] = &[
+            (459, "ONE PIECE (Movie)", "ONE PIECE: The Movie", 2000),
+            (
+                460,
+                "ONE PIECE: Nejimaki-jima no Bouken",
+                "One Piece: Clockwork Island Adventure",
+                2001,
+            ),
+            (
+                461,
+                "ONE PIECE: Chinjuu-jima no Chopper Oukoku",
+                "One Piece: Chopper\u{2019}s Kingdom on the Island of Strange Animals",
+                2002,
+            ),
+        ];
+        let inuyasha: &[Film] = &[
+            (
+                452,
+                "Inuyasha: Toki wo Koeru Omoi",
+                "InuYasha the Movie: Affections Touching Across Time",
+                2001,
+            ),
+            (
+                450,
+                "Inuyasha: Kagami no Naka no Mugenjo",
+                "InuYasha the Movie 2: The Castle Beyond the Looking Glass",
+                2002,
+            ),
+            (
+                451,
+                "Inuyasha: Tenka Hadou no Ken",
+                "InuYasha the Movie 3: Swords of an Honorable Ruler",
+                2003,
+            ),
+            (
+                449,
+                "Inuyasha: Guren no Houraijima",
+                "InuYasha the Movie 4: Fire on the Mystic Island",
+                2004,
+            ),
+        ];
+        let edinburgh: &[Film] = &[
+            (
+                141352,
+                "Nanatsu no Taizai: Ensa no Edinburgh - Zenpen",
+                "The Seven Deadly Sins: Grudge of Edinburgh Part 1",
+                2022,
+            ),
+            (
+                2,
+                "Nanatsu no Taizai: Ensa no Edinburgh - Kouhen",
+                "The Seven Deadly Sins: Grudge of Edinburgh Part 2",
+                2023,
+            ),
+        ];
+        let dededede: &[Film] = &[
+            (
+                146609,
+                "Dead Dead Demon's Dededededestruction Zenshou",
+                "",
+                2024,
+            ),
+            (
+                176218,
+                "Dead Dead Demon's Dededededestruction Koushou",
+                "",
+                2024,
+            ),
+        ];
+        let keroro: &[Film] = &[
+            (
+                2407,
+                "Keroro Gunsou Movie 1",
+                "Sergeant Keroro: The Super Duper Movie",
+                2006,
+            ),
+            (
+                2408,
+                "Keroro Gunsou Movie 2: Shinkai no Princess de Arimasu!",
+                "Sergeant Keroro: The Super Duper Movie 2",
+                2007,
+            ),
+            (
+                5290,
+                "Keroro Gunsou Movie 3: Tenkuu Daikessen de Arimasu!",
+                "Sergeant Keroro: The Super Duper Movie 3",
+                2008,
+            ),
+        ];
+        // The packs of nyaa.si 1176800, 405889, 1739919, 2169761 and 1196187.
+        for (films, show, format, alternate, files) in [
+            (
+                one_piece,
+                (21, "ONE PIECE", "ONE PIECE", 1999),
+                "MOVIE",
+                "",
+                &[
+                    "[Hakata Ramen] One Piece - Movie 01 - One Piece the Movie.mkv",
+                    "[Hakata Ramen] One Piece - Movie 02 - Adventures on Clockwork Island.mkv",
+                    "[Hakata Ramen] One Piece - Movie 03 - Chopper's Kingdom in the Strange Animal Island.mkv",
+                    "[Hakata Ramen] One Piece - Movie 04 - The Adventure of Dead End.mkv",
+                ][..],
+            ),
+            (
+                inuyasha,
+                (249, "Inuyasha", "InuYasha", 2000),
+                "MOVIE",
+                "",
+                &[
+                    "Inuyasha Movie 1/Inu Yasha Movie 1 - Affections Touching Across Time.mkv",
+                    "Inuyasha Movie 2/Inuyasha Movie 2.mkv",
+                    "Inuyasha Movie 3/Inuyasha Movie 3.mkv",
+                    "Inuyasha Movie 4/Inuyasha Movie 4.mkv",
+                ],
+            ),
+            (
+                edinburgh,
+                (20789, "Nanatsu no Taizai", "The Seven Deadly Sins", 2014),
+                "ONA",
+                "",
+                &[
+                    "[Anime Time] The Seven Deadly Sins - Grudge of Edinburgh Part 01.mkv",
+                    "[Anime Time] The Seven Deadly Sins - Grudge of Edinburgh Part 02.mkv",
+                ],
+            ),
+            (
+                dededede,
+                (
+                    177697,
+                    "Dead Dead Demon's Dededededestruction",
+                    "DEAD DEAD DEMONS DEDEDEDE DESTRUCTION",
+                    2024,
+                ),
+                "MOVIE",
+                "Dead Dead Demons Dededede Destruction",
+                &[
+                    "Dead Dead Demons Dededede Destruction Movie 1 BDRip 1080p AV1 Opus.mkv",
+                    "Dead Dead Demons Dededede Destruction Movie 2 BDRip 1080p AV1 Opus.mkv",
+                ],
+            ),
+            (
+                keroro,
+                (516, "Keroro Gunsou", "Sgt. Frog", 2004),
+                "MOVIE",
+                "",
+                &[
+                    "Keroro Gunsou Movies/Keroro Gunsou Movie 1.mp4",
+                    "Keroro Gunsou Movies/Keroro Gunsou Movie 2.mp4",
+                    "Keroro Gunsou Movies/Keroro Gunsou Movie 3.mp4",
+                ],
+            ),
+        ] {
+            let mut graph = graph_of(films);
+            for film in &mut graph.nodes {
+                film.format = format.to_string();
+            }
+            let (id, romaji, english, year) = show;
+            graph.nodes.push(GraphNode {
+                id,
+                title_romaji: romaji.to_string(),
+                title_english: english.to_string(),
+                format: "TV".to_string(),
+                episodes: Some(18),
+                season_year: Some(year),
+                ..GraphNode::default()
+            });
+            graph.edges.push(GraphEdge {
+                from: films[0].0,
+                to: id,
+                relation: "PARENT".to_string(),
+            });
+            let files = with(Vec::new(), files);
+            for (own, (film, title, ..)) in films.iter().enumerate() {
+                for alternates in [vec![], vec![alternate.to_string()]] {
+                    let franchise = graph.build(*film, &alternates).unwrap();
+                    for ticked in 0..files.len() {
+                        let read = one_ticked(&files, ticked, title, &franchise);
+                        let entry = (ticked == own).then_some(ticked);
+                        let told = (read.entry, read.others.contains(&ticked));
+                        assert_eq!(told, (entry, entry.is_none()), "{title}: {}", files[ticked]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// EMBER's files (the AnimeTosho corpus). `Part 3` is the first of the last
+    /// two, which a synonym says and the count does not.
+    #[test]
+    fn a_name_of_the_film_goes_before_its_place_in_the_run() {
+        let mut graph = graph_of(&[
+            (
+                146984,
+                "Shingeki no Kyojin: The Final Season - Kanketsu-hen Zenpen",
+                "Attack on Titan Final Season THE FINAL CHAPTERS Special 1",
+                2023,
+            ),
+            (
+                162314,
+                "Shingeki no Kyojin: The Final Season - Kanketsu-hen Kouhen",
+                "Attack on Titan Final Season THE FINAL CHAPTERS Special 2",
+                2023,
+            ),
+        ]);
+        for (film, part) in graph.nodes.iter_mut().zip(3..) {
+            film.format = "SPECIAL".to_string();
+            film.synonyms = vec![format!("Shingeki no Kyojin: The Final Season Part {part}")];
+        }
+        let files = [3, 4].map(|part| {
+            format!(
+                "[EMBER] Shingeki no Kyojin - The Final Season Part {part} [BDRip] \
+                 [1080p Dual Audio HEVC DDP].mkv"
+            )
+        });
+        for own in 0..2 {
+            let GraphNode {
+                id, title_romaji, ..
+            } = &graph.nodes[own];
+            let show = graph.build(*id, &[]).unwrap();
+            for ticked in 0..2 {
+                let read = one_ticked(&files, ticked, title_romaji, &show);
+                let entry = (ticked == own).then_some(ticked);
+                assert_eq!(read.entry, entry, "{title_romaji}: {ticked}");
+                assert_eq!(
+                    read.others.contains(&ticked),
+                    entry.is_none(),
+                    "{title_romaji}"
+                );
+            }
+        }
     }
 
     /// Beside a series, one file that names neither can be the entry, as

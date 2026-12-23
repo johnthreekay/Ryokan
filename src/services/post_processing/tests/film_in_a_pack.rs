@@ -1895,6 +1895,268 @@ async fn another_film_of_the_show_is_not_the_one_grabbed() {
     }
 }
 
+/// A pack of films, for one of which a file of it is ticked.
+struct Pack {
+    hash: &'static str,
+    /// The one grabbed for: its AniList id, titles and year.
+    film: (i64, &'static str, &'static str, i32),
+    format: &'static str,
+    /// Its show, and the film after or before it.
+    related: [(i64, &'static str, &'static str, &'static str); 2],
+    alternate: &'static str,
+    title: &'static str,
+    own: &'static str,
+    others: &'static [&'static str],
+}
+
+/// Imports the pack with each file ticked alone, beside a worse file of the
+/// film in the library. Another film's file stays in the client, and nothing
+/// goes. The film's own replaces it, as episode 1 alone whatever the pack's
+/// title counts.
+async fn only_its_own_file_replaces_the_film(pack: Pack) {
+    const SECOND_ONE_PIECE_DIR: &str = "One Piece_ Clockwork Island Adventure";
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _placed = placed_on_tvdb(&[]).await;
+    no_provider_answers();
+    let files: Vec<&str> = std::iter::once(pack.own)
+        .chain(pack.others.iter().copied())
+        .collect();
+    for ticked in 0..files.len() {
+        let case = format!("{}: {}", pack.title, files[ticked]);
+        let hash = format!("{}{ticked}", pack.hash);
+        let fx = seed_import_fixture(&hash, pack.title, &[1], true, &files).await;
+        let (id, romaji, english, year) = pack.film;
+        let relations = pack.related.map(|(id, romaji, english, kind)| {
+            let format = if kind == "PARENT" { "TV" } else { pack.format };
+            let mut entry = relation(id, romaji, english, format, kind);
+            // The two halves are of one year.
+            entry.season_year = (kind == "PREQUEL").then_some(year);
+            if kind == "ALTERNATIVE" {
+                (entry.format, entry.episodes) = ("ONA".to_string(), Some(18));
+            }
+            entry
+        });
+        let names = (romaji, english);
+        become_entry(
+            &fx,
+            fx.series_id,
+            id,
+            names,
+            pack.format,
+            1,
+            year,
+            relations.to_vec(),
+        )
+        .await;
+        sqlx::query("UPDATE series SET alternate_titles = ? WHERE id = ?")
+            .bind(pack.alternate)
+            .bind(fx.series_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        write_sources(&fx, &files);
+        let dir = english.replace(':', "");
+        film_on_disk(&fx, &dir).await;
+        // The row as the picker's Confirm writes it: the rest has no name.
+        let mut kept = vec![String::new(); files.len()];
+        kept[ticked] = files[ticked].to_string();
+        let series = GrabSeries::load(&fx.db, fx.series_id).await;
+        let list = crate::services::grab_commit::committed_episodes(
+            &fx.db,
+            fx.series_id,
+            pack.title,
+            &kept,
+            &series,
+        )
+        .await;
+        sqlx::query("UPDATE grabbed_torrents SET episode_numbers = ? WHERE id = ?")
+            .bind(serde_json::to_string(&list).unwrap())
+            .bind(fx.grab_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let client = Arc::new(
+            ScriptedClient::new(vec![seeding(&hash, &fx.source_dir)])
+                .with_files(&hash, &files)
+                .with_only_wanted(&hash, &[ticked]),
+        );
+        install_pool(&fx.state, vec![(1, client.clone(), true)]).await;
+
+        crate::services::post_processing::run_once(&fx.state).await;
+
+        let on_disk = if ticked == 0 { pack.own } else { OLD_BODY };
+        assert_eq!(videos_in(&fx, &dir), [on_disk], "{case}");
+        let names = names_in(&fx, &dir);
+        assert!(
+            names[0].contains("S01E01") && !names[0].contains("S01E01-"),
+            "{case}: {names:?}"
+        );
+        let state = grab_state(&fx, fx.grab_id).await;
+        // Auto-expand has the second film's file go to the second film.
+        let filed_as_its_own = videos_in(&fx, SECOND_ONE_PIECE_DIR) == [files[ticked]];
+        let done = ticked == 0 || filed_as_its_own;
+        assert_eq!(state == "imported", done, "{case}: {state}");
+        assert_eq!(client.deleted(), Vec::<String>::new(), "{case}");
+    }
+}
+
+/// nyaa.si 1176800.
+#[tokio::test]
+async fn another_film_ticked_alone_does_not_replace_the_one_piece_one() {
+    only_its_own_file_replaces_the_film(Pack {
+        hash: "onepiece",
+        film: (459, "ONE PIECE (Movie)", "ONE PIECE: The Movie", 2000),
+        format: "MOVIE",
+        related: [
+            (21, "ONE PIECE", "ONE PIECE", "PARENT"),
+            (
+                460,
+                "ONE PIECE: Nejimaki-jima no Bouken",
+                "One Piece: Clockwork Island Adventure",
+                "SEQUEL",
+            ),
+        ],
+        alternate: "",
+        title: "[Judas] One Piece - Movies 01-06 [BD 1080p][HEVC][x265][10bit][Eng-Subs]",
+        own: "[Hakata Ramen] One Piece - Movie 01 - One Piece the Movie.mkv",
+        others: &[
+            "[Hakata Ramen] One Piece - Movie 02 - Adventures on Clockwork Island.mkv",
+            "[Hakata Ramen] One Piece - Movie 04 - The Adventure of Dead End.mkv",
+        ],
+    })
+    .await;
+}
+
+/// nyaa.si 405889.
+#[tokio::test]
+async fn another_film_ticked_alone_does_not_replace_the_inuyasha_one() {
+    only_its_own_file_replaces_the_film(Pack {
+        hash: "inuyasha",
+        film: (
+            452,
+            "Inuyasha: Toki wo Koeru Omoi",
+            "InuYasha the Movie: Affections Touching Across Time",
+            2001,
+        ),
+        format: "MOVIE",
+        related: [
+            (249, "Inuyasha", "InuYasha", "PARENT"),
+            (
+                450,
+                "Inuyasha: Kagami no Naka no Mugenjo",
+                "InuYasha the Movie 2: The Castle Beyond the Looking Glass",
+                "SEQUEL",
+            ),
+        ],
+        alternate: "",
+        title: "Inuyasha All 4 Movies",
+        own: "Inuyasha Movie 1/Inu Yasha Movie 1 - Affections Touching Across Time.mkv",
+        others: &[
+            "Inuyasha Movie 2/Inuyasha Movie 2.mkv",
+            "Inuyasha Movie 3/Inuyasha Movie 3.mkv",
+        ],
+    })
+    .await;
+}
+
+/// nyaa.si 1739919.
+#[tokio::test]
+async fn another_film_ticked_alone_does_not_replace_the_edinburgh_one() {
+    only_its_own_file_replaces_the_film(Pack {
+        hash: "edinburgh",
+        film: (
+            141352,
+            "Nanatsu no Taizai: Ensa no Edinburgh - Zenpen",
+            "The Seven Deadly Sins: Grudge of Edinburgh Part 1",
+            2022,
+        ),
+        format: "ONA",
+        related: [
+            (
+                20789,
+                "Nanatsu no Taizai",
+                "The Seven Deadly Sins",
+                "PARENT",
+            ),
+            (
+                2,
+                "Nanatsu no Taizai: Ensa no Edinburgh - Kouhen",
+                "The Seven Deadly Sins: Grudge of Edinburgh Part 2",
+                "SEQUEL",
+            ),
+        ],
+        alternate: "",
+        title: "[Anime Time] The Seven Deadly Sins - Grudge of Edinburgh (Part 01+Part 02) \
+        [Dual Audio][1080p][HEVC 10bit x265][Multi Sub] [Batch]",
+        own: "[Anime Time] The Seven Deadly Sins - Grudge of Edinburgh Part 01.mkv",
+        others: &["[Anime Time] The Seven Deadly Sins - Grudge of Edinburgh Part 02.mkv"],
+    })
+    .await;
+}
+
+/// nyaa.si 2169761.
+#[tokio::test]
+async fn another_film_ticked_alone_does_not_replace_the_dededede_one() {
+    only_its_own_file_replaces_the_film(Pack {
+        hash: "dededede",
+        film: (
+            176218,
+            "Dead Dead Demon's Dededededestruction Koushou",
+            "Dead Dead Demon's Dededededestruction Koushou",
+            2024,
+        ),
+        format: "MOVIE",
+        related: [
+            (
+                177697,
+                "Dead Dead Demon's Dededededestruction",
+                "DEAD DEAD DEMONS DEDEDEDE DESTRUCTION",
+                "ALTERNATIVE",
+            ),
+            (
+                146609,
+                "Dead Dead Demon's Dededededestruction Zenshou",
+                "",
+                "PREQUEL",
+            ),
+        ],
+        alternate: "Dead Dead Demons Dededede Destruction",
+        title: "Dead Dead Demons Dededede Destruction Movies BDRip 1080p AV1 Opus",
+        own: "Dead Dead Demons Dededede Destruction Movie 2 BDRip 1080p AV1 Opus.mkv",
+        others: &["Dead Dead Demons Dededede Destruction Movie 1 BDRip 1080p AV1 Opus.mkv"],
+    })
+    .await;
+}
+
+/// nyaa.si 1196187.
+#[tokio::test]
+async fn another_film_ticked_alone_does_not_replace_the_keroro_one() {
+    only_its_own_file_replaces_the_film(Pack {
+        hash: "keroro",
+        film: (
+            2407,
+            "Keroro Gunsou Movie 1",
+            "Sergeant Keroro: The Super Duper Movie",
+            2006,
+        ),
+        format: "MOVIE",
+        related: [
+            (516, "Keroro Gunsou", "Sgt. Frog", "PARENT"),
+            (
+                2408,
+                "Keroro Gunsou Movie 2: Shinkai no Princess de Arimasu!",
+                "Sergeant Keroro: The Super Duper Movie 2",
+                "SEQUEL",
+            ),
+        ],
+        alternate: "",
+        title: "Keroro Gunsou Movies  1-5",
+        own: "Keroro Gunsou Movie 1.mkv",
+        others: &["Keroro Gunsou Movie 2.mkv", "Keroro Gunsou Movie 3.mkv"],
+    })
+    .await;
+}
+
 /// What a sibling leaves of a pack is the grabbed film only when something
 /// says so. BlackRabbit's pack (AnimeTosho 700561) has Mugen Train under a
 /// name no entry goes by, and the third Infinity Castle film has no number on
