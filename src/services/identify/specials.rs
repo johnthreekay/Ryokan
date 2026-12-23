@@ -15,7 +15,7 @@ use crate::services::{anibridge, media, release_title};
 
 use super::graph::Franchise;
 use super::names::{self, NameForm};
-use super::{has_a_name_ending_in, other_single_entries, reading};
+use super::{EntryCard, has_a_name_ending_in, reading};
 
 /// A special's tag in a file name, with what parts it from the title: season
 /// 0's, or the episode 0 of any season (`S06E00`).
@@ -37,22 +37,29 @@ pub enum SpecialOf {
 /// tag: `Show - S00E08 - The Harbor` is "Show the Movie: The Harbor". `None`
 /// when the title is no entry's, or could be two's.
 pub fn special_of(franchise: &Franchise, file: &str) -> Option<SpecialOf> {
-    titled_as(franchise, &file[SPECIAL_TAG.find(file)?.end()..])
+    let entries = titled_as(franchise, &file[SPECIAL_TAG.find(file)?.end()..])?;
+    let is_the_target = entries.iter().any(|e| e.id == franchise.target().id);
+    match (is_the_target, entries.len()) {
+        (true, 1) => Some(SpecialOf::Target),
+        (true, _) => None,
+        (false, _) => Some(SpecialOf::Another),
+    }
 }
 
 /// Whether `after`, what a numbered file's name has behind its number, is
-/// another entry's title, for a target that is the only one of its format:
-/// `8 - Future Gospel` is not the OVA counted as the eighth of the films. Where
-/// there are more of the format, a file can have a wrong title and the right
-/// number.
+/// another entry's title: `8 - Future Gospel` is not the OVA counted as the
+/// eighth of the films. Not where that entry is of the target's own format: a
+/// film's file can have a wrong film's title and the right number.
 pub fn is_titled_as_another(franchise: &Franchise, after: &str) -> bool {
-    let format = &franchise.target().format;
-    !other_single_entries(franchise).any(|entry| entry.format == *format)
-        && titled_as(franchise, after) == Some(SpecialOf::Another)
+    let target = franchise.target();
+    titled_as(franchise, after).is_some_and(|entries| {
+        let is_a_like = |e: &&EntryCard| e.is_single_entry() && e.format == target.format;
+        !entries.iter().any(is_a_like) && !entries.iter().any(|e| e.id == target.id)
+    })
 }
 
-/// Whose title the text `after` a file's number is.
-fn titled_as(franchise: &Franchise, after: &str) -> Option<SpecialOf> {
+/// The entries whose title the text `after` a file's number is.
+fn titled_as<'f>(franchise: &'f Franchise, after: &str) -> Option<Vec<&'f EntryCard>> {
     // `S00E31 [A Lonely Dragon Wants to be Loved]`: no group's name here.
     let in_brackets = after
         .strip_prefix('[')
@@ -66,14 +73,9 @@ fn titled_as(franchise: &Franchise, after: &str) -> Option<SpecialOf> {
     if !words.iter().any(says_which) {
         return None;
     }
-    let target = franchise.target();
-    let mut others = franchise.entries.iter().filter(|e| e.id != target.id);
-    let anothers = others.any(|e| has_a_name_ending_in(e, &words, title.part));
-    match (has_a_name_ending_in(target, &words, title.part), anothers) {
-        (true, false) => Some(SpecialOf::Target),
-        (false, true) => Some(SpecialOf::Another),
-        _ => None,
-    }
+    let is_titled_so = |e: &&EntryCard| has_a_name_ending_in(e, &words, title.part);
+    let entries: Vec<_> = franchise.entries.iter().filter(is_titled_so).collect();
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// Where the mappings have a franchise's entries in TVDB's season 0.

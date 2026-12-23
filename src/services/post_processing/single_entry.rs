@@ -41,9 +41,10 @@
 //! Movie 1` for a `Dragon Ball` film), or for a later film that has neither a
 //! number nor a subtitle. An OVA counted with the films (`Chapter 8`) has the
 //! file with its number, unless the title behind it is another entry's (`8 -
-//! Future Gospel`, `is_titled_as_another`), ticked alone or not. A run under a
-//! name that is this film's alone is the film in pieces and keeps its numbers,
-//! unless the files say `Movie 2`.
+//! Future Gospel`, `is_titled_as_another`), ticked alone or not. Nor is a film
+//! the special made for it, which has its number. A run under a name that is
+//! this film's alone is the film in pieces and keeps its numbers, unless the
+//! files say `Movie 2`.
 //!
 //! One file ticked alone is the film only where the names leave that open. With
 //! the film's own file known, by its words or its number, any other stays in the
@@ -1192,6 +1193,38 @@ mod tests {
         });
         let read = read_names(&files, &graph.nodes[2].title_romaji, Some(&special));
         assert_eq!(read, none_of(2));
+    }
+
+    /// The specials have their films' numbers, and a title of their own behind
+    /// them.
+    #[test]
+    fn a_special_made_for_a_film_is_not_the_film() {
+        let graph = corpus_graph();
+        let index = graph.index();
+        // nyaa.si 2181346.
+        let titles = [
+            "Busy Easy Money",
+            "Revealing Reviews",
+            "Cost for Custom Cars",
+            "Fabulous Platypus",
+        ];
+        let files: Vec<String> = (1..)
+            .zip(titles)
+            .map(|(n, title)| {
+                format!("[Anime-FLAC] Princess Principal - Crown Handler Chapter {n} - {title} (BD 1080p HEVC FLAC).mkv")
+            })
+            .collect();
+        let films = [101595, 129759, 137612, 186716];
+        let specials = [135255, 143202, 166977, 203127];
+        // `Custom` is a word of releases, and ends the third's title.
+        for ticked in [0, 1, 3] {
+            for (id, entry) in [(films[ticked], None), (specials[ticked], Some(ticked))] {
+                let node = graph.nodes.iter().find(|n| n.id == id).unwrap();
+                let show = index.franchise(id).unwrap();
+                let read = one_ticked(&files, ticked, &node.title_romaji, &show);
+                assert_eq!(read.entry, entry, "{}", node.title_romaji);
+            }
+        }
     }
 
     /// `Golgo 13` counts nothing: its film gets no episode of the series, which
