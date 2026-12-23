@@ -1457,6 +1457,29 @@ async fn cancel_of_a_grab_with_no_hash_removes_the_download_it_is() {
     assert_eq!(client.deleted(), vec![HASH_C.to_string()]);
 }
 
+/// The client names a torrent after its own metadata, so a grab with no
+/// hash can only be told by the magnet it was added with.
+#[tokio::test]
+async fn cancel_of_a_grab_with_no_hash_goes_by_its_magnet() {
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 9053, "Lifecycle Show").await;
+    let hashless = in_flight(&db, series_id, &[12], UPGRADE, "").await;
+    sqlx::query("UPDATE grabbed_torrents SET source_url = ? WHERE id = ?")
+        .bind(format!("magnet:?xt=urn:btih:{HASH_C}"))
+        .bind(hashless)
+        .execute(&db)
+        .await
+        .unwrap();
+    let client = Recorder::listing(vec![item(HASH_C, "Lifecycle.Show.12.mkv")]);
+    let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+    let (status, body) = cancel(&state, 9053, 12, false).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["torrent_failures"], serde_json::json!([]), "{body}");
+    assert_eq!(client.deleted(), vec![HASH_C.to_string()]);
+}
+
 /// When the download can't be told apart (two of its name, or the one is
 /// another grab's), none is deleted and the answer says it is still in
 /// the client.

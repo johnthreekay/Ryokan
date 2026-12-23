@@ -904,57 +904,14 @@ pub async fn get_is_batch_by_name(
 
 /// Get all grabs that have not yet been processed.
 pub async fn get_all_pending(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
-    let rows = sqlx::query(
-        "SELECT id, hash, torrent_name, series_id, episode_numbers, grabbed_at, \
-                COALESCE(is_batch, 0) AS is_batch, download_client_id, verification, \
-                misgrab_action, source_url, indexer_id, respect_seed_rules \
-         FROM grabbed_torrents \
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {GRAB_COLS} FROM grabbed_torrents \
          WHERE state = 'pending' AND COALESCE(verification, '') != 'misgrab' \
-         ORDER BY grabbed_at ASC",
-    )
+         ORDER BY grabbed_at ASC"
+    )))
     .fetch_all(db)
     .await?;
-
-    Ok(rows
-        .iter()
-        .map(|row| {
-            let eps_json: String = row.get("episode_numbers");
-            let episode_numbers: Vec<i32> = serde_json::from_str(&eps_json).unwrap_or_default();
-            let is_batch_i: i64 = row.get("is_batch");
-            GrabbedTorrent {
-                verification: row
-                    .try_get::<Option<String>, _>("verification")
-                    .ok()
-                    .flatten(),
-                misgrab_action: row
-                    .try_get::<Option<String>, _>("misgrab_action")
-                    .ok()
-                    .flatten(),
-                source_url: row
-                    .try_get::<Option<String>, _>("source_url")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                indexer_id: row.try_get::<Option<i64>, _>("indexer_id").ok().flatten(),
-                respect_seed_rules: row
-                    .try_get::<i64, _>("respect_seed_rules")
-                    .map(|v| v != 0)
-                    .unwrap_or(false),
-                id: row.get("id"),
-                hash: row.get("hash"),
-                torrent_name: row.get("torrent_name"),
-                series_id: row.get("series_id"),
-                episode_numbers,
-                state: "pending".to_string(),
-                grabbed_at: row.get("grabbed_at"),
-                is_batch: is_batch_i != 0,
-                download_client_id: row
-                    .try_get::<Option<i64>, _>("download_client_id")
-                    .ok()
-                    .flatten(),
-            }
-        })
-        .collect())
+    Ok(rows.iter().map(row_to_grab).collect())
 }
 
 /// The finished-seed sweep's work list: grabs fully imported
@@ -2703,83 +2660,13 @@ pub async fn fill_episode_numbers(
 }
 
 /// Imported grabs of a series that cover an episode, e.g. an upgrade's
-/// old torrent to clean up. Matches the grab's own `episode_numbers` and
-/// also its routes, so a sibling series routed from a pack finds it too.
+/// old torrent to clean up, newest first.
 pub async fn find_imported_for_episode(
     db: &SqlitePool,
     series_id: i64,
     episode_number: i32,
 ) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
-    // UNION dedups a grab that matches through both paths.
-    let rows = sqlx::query(
-        r#"SELECT id, hash, torrent_name, series_id, episode_numbers, grabbed_at, is_batch, download_client_id FROM (
-             SELECT g.id AS id, g.hash AS hash, g.torrent_name AS torrent_name,
-                    g.series_id AS series_id, g.episode_numbers AS episode_numbers,
-                    g.grabbed_at AS grabbed_at,
-                    COALESCE(g.is_batch, 0) AS is_batch,
-                    g.download_client_id AS download_client_id
-             FROM grabbed_torrents g, json_each(g.episode_numbers) AS je
-             WHERE g.series_id = ? AND je.value = ? AND g.state = 'imported'
-             UNION
-             SELECT g.id AS id, g.hash AS hash, g.torrent_name AS torrent_name,
-                    g.series_id AS series_id, g.episode_numbers AS episode_numbers,
-                    g.grabbed_at AS grabbed_at,
-                    COALESCE(g.is_batch, 0) AS is_batch,
-                    g.download_client_id AS download_client_id
-             FROM grabbed_torrents g
-             JOIN grabbed_torrent_series r ON r.grab_id = g.id
-             , json_each(r.episode_numbers) AS je
-             WHERE r.series_id = ? AND je.value = ? AND g.state = 'imported'
-           )
-           ORDER BY grabbed_at DESC"#,
-    )
-    .bind(series_id)
-    .bind(episode_number)
-    .bind(series_id)
-    .bind(episode_number)
-    .fetch_all(db)
-    .await?;
-
-    Ok(rows
-        .iter()
-        .map(|row| {
-            let eps_json: String = row.get("episode_numbers");
-            let episode_numbers: Vec<i32> = serde_json::from_str(&eps_json).unwrap_or_default();
-            let is_batch_i: i64 = row.get("is_batch");
-            GrabbedTorrent {
-                verification: row
-                    .try_get::<Option<String>, _>("verification")
-                    .ok()
-                    .flatten(),
-                misgrab_action: row
-                    .try_get::<Option<String>, _>("misgrab_action")
-                    .ok()
-                    .flatten(),
-                source_url: row
-                    .try_get::<Option<String>, _>("source_url")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                indexer_id: row.try_get::<Option<i64>, _>("indexer_id").ok().flatten(),
-                respect_seed_rules: row
-                    .try_get::<i64, _>("respect_seed_rules")
-                    .map(|v| v != 0)
-                    .unwrap_or(false),
-                id: row.get("id"),
-                hash: row.get("hash"),
-                torrent_name: row.get("torrent_name"),
-                series_id: row.get("series_id"),
-                episode_numbers,
-                state: "imported".to_string(),
-                grabbed_at: row.get("grabbed_at"),
-                is_batch: is_batch_i != 0,
-                download_client_id: row
-                    .try_get::<Option<i64>, _>("download_client_id")
-                    .ok()
-                    .flatten(),
-            }
-        })
-        .collect())
+    covering_episode(db, series_id, episode_number, "imported").await
 }
 
 /// [`find_imported_for_episode`] for `pending` grabs (in the client, not
@@ -2790,75 +2677,33 @@ pub async fn find_pending_for_episode(
     series_id: i64,
     episode_number: i32,
 ) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
-    let rows = sqlx::query(
-        r#"SELECT id, hash, torrent_name, series_id, episode_numbers, grabbed_at, is_batch, download_client_id FROM (
-             SELECT g.id AS id, g.hash AS hash, g.torrent_name AS torrent_name,
-                    g.series_id AS series_id, g.episode_numbers AS episode_numbers,
-                    g.grabbed_at AS grabbed_at,
-                    COALESCE(g.is_batch, 0) AS is_batch,
-                    g.download_client_id AS download_client_id
-             FROM grabbed_torrents g, json_each(g.episode_numbers) AS je
-             WHERE g.series_id = ? AND je.value = ? AND g.state = 'pending'
-             UNION
-             SELECT g.id AS id, g.hash AS hash, g.torrent_name AS torrent_name,
-                    g.series_id AS series_id, g.episode_numbers AS episode_numbers,
-                    g.grabbed_at AS grabbed_at,
-                    COALESCE(g.is_batch, 0) AS is_batch,
-                    g.download_client_id AS download_client_id
-             FROM grabbed_torrents g
-             JOIN grabbed_torrent_series r ON r.grab_id = g.id
-             , json_each(r.episode_numbers) AS je
-             WHERE r.series_id = ? AND je.value = ? AND g.state = 'pending'
-           )
-           ORDER BY grabbed_at DESC"#,
-    )
-    .bind(series_id)
-    .bind(episode_number)
+    covering_episode(db, series_id, episode_number, "pending").await
+}
+
+/// Matches a grab's own `episode_numbers` and also its routes, so a sibling
+/// series routed from a pack finds it too.
+async fn covering_episode(
+    db: &SqlitePool,
+    series_id: i64,
+    episode_number: i32,
+    state: &str,
+) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {GRAB_COLS} FROM grabbed_torrents \
+         WHERE state = ?1 AND ( \
+             (series_id = ?2 AND EXISTS \
+                 (SELECT 1 FROM json_each(episode_numbers) WHERE value = ?3)) \
+             OR id IN (SELECT r.grab_id \
+                       FROM grabbed_torrent_series r, json_each(r.episode_numbers) AS e \
+                       WHERE r.series_id = ?2 AND e.value = ?3)) \
+         ORDER BY grabbed_at DESC"
+    )))
+    .bind(state)
     .bind(series_id)
     .bind(episode_number)
     .fetch_all(db)
     .await?;
-
-    Ok(rows
-        .iter()
-        .map(|row| {
-            let eps_json: String = row.get("episode_numbers");
-            let episode_numbers: Vec<i32> = serde_json::from_str(&eps_json).unwrap_or_default();
-            let is_batch_i: i64 = row.get("is_batch");
-            GrabbedTorrent {
-                verification: row
-                    .try_get::<Option<String>, _>("verification")
-                    .ok()
-                    .flatten(),
-                misgrab_action: row
-                    .try_get::<Option<String>, _>("misgrab_action")
-                    .ok()
-                    .flatten(),
-                source_url: row
-                    .try_get::<Option<String>, _>("source_url")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default(),
-                indexer_id: row.try_get::<Option<i64>, _>("indexer_id").ok().flatten(),
-                respect_seed_rules: row
-                    .try_get::<i64, _>("respect_seed_rules")
-                    .map(|v| v != 0)
-                    .unwrap_or(false),
-                id: row.get("id"),
-                hash: row.get("hash"),
-                torrent_name: row.get("torrent_name"),
-                series_id: row.get("series_id"),
-                episode_numbers,
-                state: "pending".to_string(),
-                grabbed_at: row.get("grabbed_at"),
-                is_batch: is_batch_i != 0,
-                download_client_id: row
-                    .try_get::<Option<i64>, _>("download_client_id")
-                    .ok()
-                    .flatten(),
-            }
-        })
-        .collect())
+    Ok(rows.iter().map(row_to_grab).collect())
 }
 
 /// `(torrent_name, episode_numbers)` of every imported grab covering the
