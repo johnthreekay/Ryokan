@@ -76,7 +76,7 @@ Ryokan renders names by these rules:
 - **Search when monitoring is widened**: search for episodes that become monitored when you change a series' monitoring. Off by default.
 - **Add the series to the library when grabbing from Search**: on by default. When it's off, Ryokan sends the grab but doesn't track the series.
 - **Remove and blocklist detected misgrabs**: on by default. When the files in a download clearly belong to a different series, Ryokan removes the download, blocklists the release and searches again. When it's off, the download stays in the client and isn't imported, and System → Misgrabs lists it.
-- **Search again after a failed download**: on by default. When the download client reports a download as failed, Ryokan blocklists the release, removes the download and searches for another. An episode that already has a file only gets an upgrade of it. It stops after three failures for one series in a day.
+- **Search again after a failed download**: on by default. When the download client reports a download as failed, Ryokan blocklists the release, removes the download and searches for another. An episode that already has a file only gets an upgrade of it. It stops after three failures for one series in a day. Downloads that fail together, as when your news server is down, count as one failure.
 
 Ryokan leaves a download alone when the client only flags it with a warning, such as qBittorrent's "missing files", or when SABnzbd fails a job but doesn't blame the release, such as on a full disk. It stays in **Activity → Queue**.
 

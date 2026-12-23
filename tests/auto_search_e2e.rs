@@ -2482,8 +2482,8 @@ async fn pending_grabs(db: &sqlx::SqlitePool) -> Vec<(Vec<i32>, String)> {
 }
 
 /// A disk that filled up fails several of a season's downloads at once.
-/// Each episode is searched for again, up to the loop breaker, and the log
-/// names the one that is left. Post-processing on or off.
+/// They are one failure to the loop breaker, so each episode is searched for
+/// again. Post-processing on or off.
 #[tokio::test]
 async fn every_episode_that_fails_in_one_pass_is_searched_for_again() {
     let _gate = ENV_LOCK.lock().await;
@@ -2530,7 +2530,7 @@ async fn failed_episodes_are_searched_for_again(post_processing: bool) {
     assert_eq!(
         wait_for_log_like(
             &state.db,
-            "Re-search after a failed download for 2 releases of %grabbed 2 release(s)"
+            "Re-search after a failed download for 3 releases of %grabbed 3 release(s)"
         )
         .await,
         1,
@@ -2538,7 +2538,7 @@ async fn failed_episodes_are_searched_for_again(post_processing: bool) {
         dump_logs(&state.db).await
     );
     let again = pending_grabs(&state.db).await;
-    assert_eq!(again.len(), 2, "{again:?}");
+    assert_eq!(again.len(), 3, "{again:?}");
     let failed: Vec<(String, String)> =
         sqlx::query_as("SELECT torrent_name, state FROM grabbed_torrents WHERE state = 'failed'")
             .fetch_all(&state.db)
@@ -2548,24 +2548,6 @@ async fn failed_episodes_are_searched_for_again(post_processing: bool) {
     assert!(
         again.iter().all(|(_, title)| title.starts_with("[Right]")),
         "{again:?}"
-    );
-    // The third is past the loop breaker, and says so.
-    let left: Vec<i32> = (3..=5)
-        .filter(|ep| !again.iter().any(|(eps, _)| eps == &vec![*ep]))
-        .collect();
-    assert_eq!(left.len(), 1, "{again:?}");
-    assert_eq!(
-        wait_for_log_like(
-            &state.db,
-            &format!(
-                "Not re-searching after a failed download for '[Wrong] Research Show - {:02}%",
-                left[0]
-            )
-        )
-        .await,
-        1,
-        "{}",
-        dump_logs(&state.db).await
     );
     unset_nyaa_base();
 }

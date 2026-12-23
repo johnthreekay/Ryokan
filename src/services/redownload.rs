@@ -17,8 +17,10 @@ use crate::models::{
 };
 use crate::services::{auto_search, logger};
 
-/// Failed grabs per series within [`WINDOW_HOURS`] after which the
-/// automatic re-search stops. The misgrab sweep has its own counter.
+/// Failures per series within [`WINDOW_HOURS`] after which the automatic
+/// re-search stops: [`grabbed_torrents::count_recent_failed`] counts
+/// downloads that failed together as one. The misgrab sweep has its own
+/// counter.
 pub const LOOP_BREAKER: i64 = 3;
 pub const WINDOW_HOURS: i64 = 24;
 
@@ -80,7 +82,7 @@ pub async fn may_search_again(state: &AppState, grab: &GrabbedTorrent, why: &str
                 &state.db,
                 LogCategory::AutoSearch,
                 &format!(
-                    "Not re-searching after {} for '{}': {} failed grabs for this series in {}h",
+                    "Not re-searching after {} for '{}': downloads failed {} times for this series in {}h",
                     why, grab.torrent_name, n, WINDOW_HOURS
                 ),
                 "the series needs a look; check the download client and the configured indexers",

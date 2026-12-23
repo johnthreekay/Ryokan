@@ -1212,6 +1212,67 @@ async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state()
     );
 }
 
+/// A news server that is down fails a whole season's downloads at once.
+/// Counted one by one, the third stopped the search for all but two of them.
+#[tokio::test]
+async fn downloads_that_fail_in_one_pass_are_one_failure_of_the_daily_limit() {
+    use crate::services::redownload::may_search_again;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Show").await;
+    // One pass of a Ryokan started afresh finds the downloads of `episodes`
+    // failed. Which of them may be searched for again?
+    let pass = async |post_processing_on: bool, episodes: std::ops::RangeInclusive<i32>| {
+        let mut ids = Vec::new();
+        let mut listed = Vec::new();
+        for episode in episodes {
+            let hash = format!("err{episode}");
+            let title = format!("rel-{episode}");
+            ids.push(
+                grabbed_torrents::record_grab(&db, &hash, &title, series_id, &[episode], false)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            listed.push(fake_torrent(&hash, DownloadItemState::Errored));
+        }
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(RecordingClient::new(listed)) as Arc<dyn DownloadClient>;
+        install_pool(&state, vec![(1, client, true)]).await;
+        // The search itself would go out to Nyaa.
+        for (on, search_again) in [(post_processing_on, 0), (true, 1)] {
+            sqlx::query(
+                "UPDATE config SET post_processing_enabled = ?, auto_redownload_failed = ?",
+            )
+            .bind(on)
+            .bind(search_again)
+            .execute(&db)
+            .await
+            .unwrap();
+            if search_again == 0 {
+                post_processing::run_once(&state).await;
+            }
+        }
+        let mut allowed = 0;
+        for id in &ids {
+            let grab = grabbed_torrents::get_by_id(&db, *id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(grab.state, "failed");
+            allowed += usize::from(may_search_again(&state, &grab, "a failed download").await);
+        }
+        allowed
+    };
+
+    assert_eq!(pass(true, 1..=12).await, 12);
+    // With post-processing off as well.
+    assert_eq!(pass(false, 13..=24).await, 12);
+    // One release after another that fails still ends the search.
+    assert_eq!(pass(true, 25..=25).await, 0);
+}
+
 #[tokio::test]
 async fn run_once_keeps_a_failed_download_when_the_client_switch_is_off() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

@@ -2827,6 +2827,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // When the import pass that found the download failed in its client
+    // began (`grabbed_torrents::stamp_failed_in`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN failed_in_pass TEXT")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

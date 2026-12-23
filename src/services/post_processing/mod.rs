@@ -5898,6 +5898,7 @@ async fn import_pending(
     // them all.
     let mut to_replace: std::collections::BTreeMap<i64, Vec<grabbed_torrents::GrabbedTorrent>> =
         std::collections::BTreeMap::new();
+    let pass = crate::services::datetime::rfc3339(crate::services::datetime::now());
     for grab in &pending {
         // A stop waits for the download being imported and starts no
         // other. The unit is the download, not the file: a pack cut
@@ -6036,7 +6037,7 @@ async fn import_pending(
         let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, torrent.secs_left()).await;
 
         if reports_failure(torrent) {
-            if end_failed_download(state, grab, torrent).await {
+            if end_failed_download(state, grab, torrent, &pass).await {
                 to_replace
                     .entry(grab.series_id)
                     .or_default()
@@ -6932,11 +6933,12 @@ fn reports_failure(torrent: &crate::services::download_client::DownloadItem) -> 
 /// reason, its episodes no longer read as downloading, and the item leaves
 /// the client. Unlike an import failure, a replacement is searched for:
 /// true when one may be, by the caller at the end of its pass, so that a
-/// series' failed grabs go in one search.
+/// series' failed grabs go in one search. `pass` is when that pass began.
 async fn end_failed_download(
     state: &AppState,
     grab: &grabbed_torrents::GrabbedTorrent,
     torrent: &crate::services::download_client::DownloadItem,
+    pass: &str,
 ) -> bool {
     // The item is removed with its data, so the stall timer's boot grace
     // applies (a download disk mounting after the client).
@@ -6974,6 +6976,7 @@ async fn end_failed_download(
     if !ended.unwrap_or(false) {
         return false;
     }
+    let _ = grabbed_torrents::stamp_failed_in(&state.db, grab.id, pass).await;
     let (message, reason) = if not_fetched {
         (
             format!(
@@ -7065,6 +7068,7 @@ async fn advance_state_without_import(
         .collect();
     let mut to_replace: std::collections::BTreeMap<i64, Vec<grabbed_torrents::GrabbedTorrent>> =
         std::collections::BTreeMap::new();
+    let pass = crate::services::datetime::rfc3339(crate::services::datetime::now());
 
     for grab in &pending {
         let mut grab = grab.clone();
@@ -7175,7 +7179,7 @@ async fn advance_state_without_import(
             // an id only as it wrote it, and says yes to one it doesn't know.
             grab.hash = torrent.hash.clone();
             grab.download_client_id = Some(listed.client_id);
-            if end_failed_download(state, &grab, torrent).await {
+            if end_failed_download(state, &grab, torrent, &pass).await {
                 to_replace.entry(grab.series_id).or_default().push(grab);
             }
             continue;

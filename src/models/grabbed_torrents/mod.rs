@@ -117,6 +117,7 @@ pub async fn record_grab(
              picked_sent_at = NULL,
              own_files = NULL,
              label_seen_at = NULL,
+             failed_in_pass = NULL,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
                                 THEN verified_at END,
@@ -3605,18 +3606,31 @@ pub async fn blocklist_snapshot(db: &SqlitePool, anilist_id: i64) -> BlocklistSn
     snapshot
 }
 
-/// Failed grabs of a series grabbed within the last `hours`
-/// ([`NOT_FETCHED`] ones too), the loop breaker for the re-search after a
-/// failed download. Windowed on grab time on purpose: the loop is quick
-/// re-grabs that keep failing, while one old download failing after days
-/// is a single failure.
+/// Record that the import pass which began at `pass` found this grab's
+/// download failed in its client. The failures of one pass hold the same
+/// text, and [`count_recent_failed`] counts them once.
+pub async fn stamp_failed_in(db: &SqlitePool, id: i64, pass: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET failed_in_pass = ? WHERE id = ?")
+        .bind(pass)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// How often a series' grabs of the last `hours` failed ([`NOT_FETCHED`]
+/// ones too), the loop breaker for the re-search after a failed download.
+/// Downloads that one pass found failed ([`stamp_failed_in`]) are one
+/// failure: a server that went down takes a whole season's with it.
+/// Windowed on grab time on purpose: the loop is quick re-grabs that keep
+/// failing, while one old download failing after days is a single failure.
 pub async fn count_recent_failed(
     db: &SqlitePool,
     series_id: i64,
     hours: i64,
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM grabbed_torrents \
+        "SELECT COUNT(DISTINCT COALESCE(failed_in_pass, 'grab ' || id)) FROM grabbed_torrents \
          WHERE series_id = ? \
            AND (state = 'failed' OR (state = 'removed' AND failure_reason = ?)) \
            AND grabbed_at >= datetime('now', ? || ' hours')",
