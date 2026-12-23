@@ -1948,6 +1948,36 @@ mod tests {
         }
     }
 
+    /// The numbered films of nyaa.si 1498115, against all that AniList has.
+    /// Its shorts and crossovers between them put the 19th film in place 22.
+    #[test]
+    fn films_that_no_release_numbers_do_not_move_the_others() {
+        let corpus = include_bytes!("../../../tests/fixtures/animetosho-corpus/franchises.json.gz");
+        let mut vendored: serde_json::Value =
+            serde_json::from_reader(flate2::read::GzDecoder::new(&corpus[..])).unwrap();
+        let graph: FranchiseGraph = serde_json::from_value(vendored["graph"].take()).unwrap();
+        let index = graph.index();
+        let files: Vec<String> = (1..=25)
+            .map(|n| format!("[Fabre-RAW] Doraemon Movie {n:02}.mkv"))
+            .collect();
+        let films = [
+            3727, 2662, 2671, 2667, 2672, 2669, 2665, 2657, 2658, 2666, 2677, 2670, 2661, 2659,
+            2676, 2674, 2675, 2678, 2664, 2668, 7045, 2654, 2655, 2393, 2656,
+        ];
+        let read_for = |film: i64, ticked: usize| {
+            let node = graph.nodes.iter().find(|n| n.id == film).unwrap();
+            let show = index.franchise(film).unwrap();
+            one_ticked(&files, ticked, &node.title_romaji, &show).entry
+        };
+        let refused: Vec<usize> = (0..films.len())
+            .filter(|&own| read_for(films[own], own) != Some(own))
+            .map(|own| own + 1)
+            .collect();
+        assert_eq!(refused, [0; 0]);
+        // AniList knows another film as `Doraemon Movie 16`.
+        assert_eq!(read_for(films[18], 15), None);
+    }
+
     /// EMBER's files (the AnimeTosho corpus). `Part 3` is the first of the last
     /// two, which a synonym says and the count does not.
     #[test]

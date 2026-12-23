@@ -1803,8 +1803,11 @@ pub fn may_be_the_targets_number(
         .iter()
         .filter(|film| comes_before(target, film))
         .count();
-    let last = last.max(count(films.len() + 1));
-    (count(before) + 1..=last - count(after)).contains(&number)
+    // Shorts and crossovers are films on AniList that no release numbers. By
+    // as many as it has more than the run, the film's number can be lower.
+    let all = count(films.len() + 1);
+    let spare = (all - last).max(0);
+    (count(before) + 1 - spare..=last.max(all) - count(after)).contains(&number)
 }
 
 /// Whether a file's name is the target's, said in full with nothing
