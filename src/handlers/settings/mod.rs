@@ -163,6 +163,8 @@ struct SettingsTemplate {
     /// next save. Set by General and Connections after
     /// `build_settings_template`.
     warning: Option<String>,
+    /// General only.
+    media_root_notice: MediaRootNotice,
     /// Set when a custom format import hit name collisions: the tab shows
     /// an overwrite / rename / skip choice for each.
     custom_format_import_review: Option<ImportReviewView>,
@@ -669,6 +671,24 @@ fn default_import_stall_hours() -> i64 {
     24
 }
 
+/// The question about a media root that looks like an unmounted share's
+/// folder (`library_root::doubted`).
+#[derive(Default)]
+pub struct MediaRootNotice {
+    pub doubted: Option<config::LibraryRoot>,
+    /// Shown beside a save that went through, so it is a toast too.
+    pub saved: bool,
+    /// The answer to its button.
+    pub message: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Template)]
+#[template(path = "partials/settings/media_root_notice.html")]
+struct MediaRootNoticePartial {
+    media_root_notice: MediaRootNotice,
+}
+
 #[derive(Template)]
 #[template(path = "partials/settings/general_form.html")]
 pub struct GeneralFormPartial {
@@ -679,6 +699,7 @@ pub struct GeneralFormPartial {
     pub theme_picker: theme::Picker,
     pub message: Option<String>,
     pub warning: Option<String>,
+    pub media_root_notice: MediaRootNotice,
     pub error: Option<String>,
     pub version: &'static str,
 }
@@ -979,9 +1000,15 @@ async fn build_settings_template(
     let direct_rss_feeds = direct_rss_feeds_res.unwrap_or_default();
     let api_keys = api_keys_res.unwrap_or_default();
     let cached_status = download_clients::snapshot_fresh_dc_status(&state.dc_status_cache);
+    let tab = normalize_settings_tab(tab);
+    let doubted = if tab == "general" {
+        library_root::doubted(&state.db, &cfg).await
+    } else {
+        None
+    };
     SettingsTemplate {
         page: "settings".to_string(),
-        tab: normalize_settings_tab(tab),
+        tab,
         naming: naming_panel(&cfg),
         config: cfg,
         theme_picker: theme::picker().await,
@@ -993,6 +1020,11 @@ async fn build_settings_template(
         search_sorts: search_sort_choices(&state.db).await,
         sonarr_season_numbers: config::get_sonarr_season_numbers(&state.db).await,
         warning: None,
+        media_root_notice: MediaRootNotice {
+            doubted,
+            saved: msg.is_some(),
+            ..Default::default()
+        },
         custom_format_import_review: import_review,
         message: msg,
         error: err,
@@ -1647,6 +1679,7 @@ pub async fn settings_submit(
             search_sorts: search_sort_choices(&state.db).await,
             sonarr_season_numbers: config::get_sonarr_season_numbers(&state.db).await,
             warning: None,
+            media_root_notice: MediaRootNotice::default(),
             custom_format_import_review: None,
             message: None,
             error: Some(format!("Failed to save: {}", e)),
@@ -1737,6 +1770,7 @@ pub async fn settings_submit(
         search_sorts: search_sort_choices(&state.db).await,
         sonarr_season_numbers: config::get_sonarr_season_numbers(&state.db).await,
         warning: None,
+        media_root_notice: MediaRootNotice::default(),
         custom_format_import_review: None,
         // Joined with a space, not `<br>`: the template escapes `message`,
         // and each notice is a full sentence.
@@ -1901,15 +1935,15 @@ pub async fn settings_general_submit(
     {
         warnings.push(e);
     }
-    if !cfg.media_root.is_empty() && !std::path::Path::new(&cfg.media_root).is_dir() {
+    // One that is there and looks unmounted has its own notice.
+    if !cfg.media_root.is_empty()
+        && !library_root::media_root_is_there(&state.db, &cfg).await
+        && library_root::doubted(&state.db, &cfg).await.is_none()
+    {
         warnings.push(format!(
             "The media root '{}' is not accessible.",
             cfg.media_root
         ));
-    } else if !cfg.media_root.is_empty()
-        && !library_root::media_root_is_there(&state.db, &cfg).await
-    {
-        warnings.push(library_root::describe_not_there(&cfg));
     }
     let raw_recycle_path = form_recycle_bin_path_raw.trim();
     if !raw_recycle_path.is_empty() && cfg.recycle_bin_path.is_empty() {
@@ -2145,8 +2179,14 @@ async fn general_render(
     };
 
     if is_htmx {
+        let doubted = library_root::doubted(&state.db, &cfg).await;
         return Html(
             GeneralFormPartial {
+                media_root_notice: MediaRootNotice {
+                    doubted,
+                    saved: message.is_some(),
+                    ..Default::default()
+                },
                 naming: naming_panel(&cfg),
                 config: cfg,
                 theme_picker: theme::picker().await,
@@ -2175,6 +2215,50 @@ async fn general_render(
     .await;
     template.warning = warning;
     Html(template.render().unwrap_or_default()).into_response()
+}
+
+/// The folder the notice showed.
+#[derive(Deserialize)]
+pub struct MediaRootAcceptForm {
+    path: String,
+    inode: i64,
+    entries: i64,
+}
+
+/// `POST /settings/general/media-root/accept`: the button of the notice
+/// about a media root that looks unmounted. The htmx answer is the notice
+/// alone, so what is typed in the form below it stays.
+pub async fn settings_media_root_accept(
+    State(state): State<AppState>,
+    HxRequest(is_htmx): HxRequest,
+    Form(form): Form<MediaRootAcceptForm>,
+) -> Response {
+    let shown = config::LibraryRoot {
+        path: form.path,
+        inode: form.inode,
+        entries: form.entries,
+    };
+    let guard = CONFIG_WRITE_LOCK.lock().await;
+    let cfg = config::get_config(&state.db).await;
+    let cfg = cfg.ok().flatten().unwrap_or_default();
+    let answer = library_root::accept(&state.db, &cfg, &shown).await;
+    drop(guard);
+    let (message, error) = match answer {
+        Ok(()) => (Some("This folder is the library now.".to_string()), None),
+        Err(e) => (None, Some(e)),
+    };
+    if !is_htmx {
+        return general_response(&state, Some(cfg), message, error, false).await;
+    }
+    let partial = MediaRootNoticePartial {
+        media_root_notice: MediaRootNotice {
+            doubted: library_root::doubted(&state.db, &cfg).await,
+            message,
+            error,
+            ..Default::default()
+        },
+    };
+    Html(partial.render().unwrap_or_default()).into_response()
 }
 
 /// `POST /settings/quality`: saves only the Quality & Releases fields, as

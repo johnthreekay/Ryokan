@@ -239,14 +239,12 @@ async fn an_empty_folder_in_the_librarys_place_takes_no_import() {
     assert!(season.join("Show Title - S01E03.mkv").is_file());
 }
 
-/// A library started over on a new, empty disk. The media root is set to a
-/// path that does not exist and back, as the log says to, and an import pass
-/// runs between the two saves: what waits for the library goes on waiting,
-/// then lands in it.
+/// A library started over on a new, empty disk. What waits for the library
+/// goes on waiting until the user says the folder is right, then lands in it.
 #[tokio::test]
-async fn a_download_waits_out_a_media_root_that_is_set_again() {
+async fn a_download_waits_until_an_empty_media_root_is_accepted() {
     use crate::models::config;
-    use crate::services::library_root::describe_not_there;
+    use crate::services::library_root;
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (fx, root, season) = library_with_a_waiting_download("rootsetagain").await;
@@ -255,16 +253,9 @@ async fn a_download_waits_out_a_media_root_that_is_set_again() {
     post_processing::run_once(&fx.state).await;
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
 
-    let mut cfg = config::get_config(&fx.db).await.unwrap().unwrap();
-    let says = describe_not_there(&cfg);
-    assert!(says.contains("doesn't exist, such as /none,"), "{says}");
-    cfg.media_root = "/none".to_string();
-    config::save_config(&fx.db, &cfg).await.unwrap();
-    post_processing::run_once(&fx.state).await;
-    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
-
-    cfg.media_root = root.to_string_lossy().into_owned();
-    config::save_config(&fx.db, &cfg).await.unwrap();
+    let cfg = config::get_config(&fx.db).await.unwrap().unwrap();
+    let shown = library_root::doubted(&fx.db, &cfg).await.unwrap();
+    library_root::accept(&fx.db, &cfg, &shown).await.unwrap();
     post_processing::run_once(&fx.state).await;
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     assert!(season.join("Show Title - S01E03.mkv").is_file());

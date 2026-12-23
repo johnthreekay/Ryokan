@@ -1066,6 +1066,10 @@ async fn async_main() {
             "/settings/general",
             post(handlers::settings::settings_general_submit),
         )
+        .route(
+            "/settings/general/media-root/accept",
+            post(handlers::settings::settings_media_root_accept),
+        )
         // Naming template preview. Saves nothing.
         .route(
             "/api/settings/naming-preview",

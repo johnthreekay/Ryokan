@@ -384,7 +384,38 @@ async fn a_moved_or_a_tidied_library_is_still_the_library() {
     assert!(lib.is_there().await);
 }
 
-/// The way out for a library started over at the same path.
+/// Only the folder that was shown is accepted, unless the library is back.
+#[tokio::test]
+async fn accepting_a_doubted_root_takes_the_folder_that_was_shown() {
+    let lib = Library::new().await;
+    lib.import_the_first_episode().await;
+    lib.add_folders(5);
+    assert!(lib.is_there().await);
+    assert_eq!(doubted(&lib.db, &lib.cfg).await, None);
+
+    lib.unmount();
+    lib.add_folders(2);
+    let shown = doubted(&lib.db, &lib.cfg).await.unwrap();
+    assert_eq!(shown.entries, 2);
+    assert!(!lib.is_there().await, "asking takes nothing");
+    std::fs::create_dir(lib.root().join("Another")).unwrap();
+    assert!(accept(&lib.db, &lib.cfg, &shown).await.is_err());
+    assert!(!lib.is_there().await);
+
+    lib.mount_again();
+    accept(&lib.db, &lib.cfg, &shown).await.unwrap();
+    assert!(lib.is_there().await);
+
+    lib.unmount();
+    lib.add_folders(2);
+    assert!(!lib.is_there().await);
+    let shown = doubted(&lib.db, &lib.cfg).await.unwrap();
+    accept(&lib.db, &lib.cfg, &shown).await.unwrap();
+    assert!(lib.is_there().await);
+    assert_eq!(lib.held().await, (vec![], false), "episode 1 is missing");
+}
+
+/// Another path saved in between says the folder is right too.
 #[tokio::test]
 async fn a_media_root_that_was_set_again_is_the_library() {
     let lib = Library::new().await;

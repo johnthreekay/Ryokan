@@ -11,6 +11,10 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 - **The first-run library step is the exception** (`setup_library`): a server that does not answer there is left unconnected until it is saved again, since the address was typed a moment ago and the page says so.
 - **The card's files switch is one setting with two names** (`config.write_nfo_files`; what it governs is `services::jellyfin::MetadataFiles`): "Write NFO files", or "Write Plex match files" when the Type is Plex. The names are `MediaServerKind::files_switch_label`: the row is drawn with the saved Type's, each Type option carries its own as `data-follower-name`, and `settings_form.js` renames the row of the control marked `data-name-follows="media_server_kind"` when another Type is picked. The save reads the box only when the hidden `write_nfo_files_shown` came with it, since an unticked box posts nothing and the switch is on by default: a form from a page drawn before the switch would have turned it off. The first-run library step does not show it.
 
+## The media root notice
+
+- **`media_root_notice.html` is swapped alone** (`settings_media_root_accept`, "This folder is right"): an answer with the whole General form would drop what is typed in it. Its hidden fields are the folder that was shown, and `library_root::accept` refuses any other. The rule behind the question is in `src/handlers/library/AGENTS.md`.
+
 ## Lists
 
 - **A save for a row that is gone says so.** The edit dialog of a download client, an indexer or a direct feed that was deleted in another tab answered as a save with nothing written; each upsert now refuses with "This ... was deleted. Nothing was saved." (`download_clients::update` also answers `RowNotFound` and changes nothing: it used to clear the protocol's default flag first.)

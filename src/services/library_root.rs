@@ -20,6 +20,10 @@ use crate::services::{backup, logger, media};
 
 const SAY_AGAIN_AFTER: Duration = Duration::from_secs(6 * 3600);
 
+/// How long a page waits for the media root's disk: a share whose server is
+/// gone can hang for minutes.
+const PAGE_WAITS: Duration = Duration::from_secs(2);
+
 /// The media root as it is now, `None` when it is not a folder Ryokan can
 /// list. What Ryokan may have made in it since the share went away is not
 /// counted: a hidden entry, a backup's archive, one of `own_folders`.
@@ -105,6 +109,39 @@ fn looks_unmounted(now: &LibraryRoot, last: Option<&LibraryRoot>) -> bool {
     now.entries == 0 || (now.inode != 0 && now.entries * 2 <= last.entries)
 }
 
+/// The media root as it is now, beside the folder last taken for the
+/// library.
+struct Seen {
+    now: LibraryRoot,
+    last: Option<LibraryRoot>,
+    doubted: bool,
+}
+
+impl Seen {
+    async fn take_for_the_library(&self, db: &SqlitePool) -> Result<(), sqlx::Error> {
+        if self.last.as_ref() == Some(&self.now) {
+            return Ok(());
+        }
+        config::set_library_root_seen(db, &self.now).await
+    }
+}
+
+/// `None` when the media root can't be listed. It is doubted when a library
+/// file is on record and the folder [`looks_unmounted`].
+async fn see(db: &SqlitePool, cfg: &config::Config) -> Option<Seen> {
+    let root = cfg.media_root.clone();
+    let own_folders =
+        [&cfg.recycle_bin_path, &cfg.backup_directory].map(|p| PathBuf::from(p.trim()));
+    let now = tokio::task::spawn_blocking(move || look_at(&root, &own_folders))
+        .await
+        .ok()
+        .flatten()?;
+    let last = config::get_library_root_seen(db).await;
+    let doubted =
+        looks_unmounted(&now, last.as_ref()) && episode_tags::any_library_file_on_record(db).await;
+    Some(Seen { now, last, doubted })
+}
+
 /// Whether the media root is the library now. A missing root is an
 /// unmounted share, and is never created: one made in its place is on the
 /// wrong disk. Once a library file is on record, a root that
@@ -112,24 +149,64 @@ fn looks_unmounted(now: &LibraryRoot, last: Option<&LibraryRoot>) -> bool {
 /// of Ryokan's own that it leaves out counts as a show, and the mount point is
 /// then stored as the library.
 pub async fn media_root_is_there(db: &SqlitePool, cfg: &config::Config) -> bool {
-    let root = cfg.media_root.clone();
-    let own_folders =
-        [&cfg.recycle_bin_path, &cfg.backup_directory].map(|p| PathBuf::from(p.trim()));
-    let look = tokio::task::spawn_blocking(move || look_at(&root, &own_folders))
+    match see(db, cfg).await {
+        Some(seen) if !seen.doubted => {
+            let _ = seen.take_for_the_library(db).await;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The media root, when it can be listed and looks like an unmounted share's
+/// folder: what Settings asks the user about.
+pub async fn doubted(db: &SqlitePool, cfg: &config::Config) -> Option<LibraryRoot> {
+    let seen = tokio::time::timeout(PAGE_WAITS, see(db, cfg))
         .await
-        .ok()
-        .flatten();
-    let Some(now) = look else {
-        return false;
+        .ok()??;
+    seen.doubted.then_some(seen.now)
+}
+
+/// The user's word that `shown`, a folder [`doubted`] gave, is the library.
+/// It is then taken as a media root that was set since is. Refused when what
+/// is there now is not what was shown: the share may have dropped, or come
+/// back, since. `cfg` is read under `CONFIG_WRITE_LOCK`, so no save changes
+/// the path meanwhile.
+pub async fn accept(
+    db: &SqlitePool,
+    cfg: &config::Config,
+    shown: &LibraryRoot,
+) -> Result<(), String> {
+    if cfg.media_root != shown.path {
+        return Err(format!(
+            "The media root was changed since this page was opened, so {} was not accepted.",
+            shown.path
+        ));
+    }
+    let seen = tokio::time::timeout(PAGE_WAITS, see(db, cfg)).await;
+    let Some(seen) = seen.ok().flatten() else {
+        return Err(format!(
+            "{} can't be read now, so it was not accepted. Check that the library is mounted.",
+            shown.path
+        ));
     };
-    let last = config::get_library_root_seen(db).await;
-    if looks_unmounted(&now, last.as_ref()) && episode_tags::any_library_file_on_record(db).await {
-        return false;
+    if seen.doubted && seen.now != *shown {
+        return Err(format!(
+            "The folder at {} has changed since this page was opened, so it was not accepted.",
+            shown.path
+        ));
     }
-    if last.as_ref() != Some(&now) {
-        let _ = config::set_library_root_seen(db, &now).await;
-    }
-    true
+    seen.take_for_the_library(db)
+        .await
+        .map_err(|e| format!("Failed to save: {e}"))?;
+    logger::info(
+        db,
+        LogCategory::Library,
+        "The media root was accepted as it is",
+        &format!("{} entries={}", seen.now.path, seen.now.entries),
+    )
+    .await;
+    Ok(())
 }
 
 /// Make a file in `folder` and take it away again.
@@ -255,14 +332,10 @@ pub(crate) async fn warn_not_there(db: &SqlitePool, cfg: &config::Config) {
 }
 
 /// What the log and an answer to the user say about a media root that is
-/// not there. Another path saved in between makes it one that was set since
-/// (`config::save_config`). It has to be a path that does not exist: an
-/// import may start between the two saves, and it waits only there. Another
-/// folder would take the finished downloads, and a blank path ends them with
-/// nothing imported.
+/// not there. Settings → General asks about the folder ([`doubted`]).
 pub(crate) fn describe_not_there(cfg: &config::Config) -> String {
     format!(
-        "{} can't be read, is empty, or holds far fewer folders than it did, while Ryokan has files in it on record. Check that the library is mounted. If this folder is right, set the media root under Settings → General to a path that doesn't exist, such as /none, and save. Then set it back.",
+        "{} can't be read, is empty, or holds far fewer folders than it did, while Ryokan has files in it on record. Check that the library is mounted. If this folder is right, confirm it under Settings → General.",
         cfg.media_root
     )
 }

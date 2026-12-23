@@ -1109,6 +1109,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 post(crate::handlers::settings::settings_general_submit),
             )
             .route(
+                "/settings/general/media-root/accept",
+                post(crate::handlers::settings::settings_media_root_accept),
+            )
+            .route(
                 "/settings/quality",
                 post(crate::handlers::settings::settings_quality_submit),
             )

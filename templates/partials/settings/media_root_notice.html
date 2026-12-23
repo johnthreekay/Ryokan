@@ -1,0 +1,26 @@
+{# Settings, General: a media root that looks like an unmounted share's folder.
+   The button's htmx answer is this partial, swapped over itself. The hidden
+   fields say which folder was shown, and only that one is accepted. The toast
+   is on the sentence, so it leaves the button's label out. #}
+<div id="media-root-notice">
+    {% if let Some(msg) = media_root_notice.message.as_ref() %}
+    <div data-ryokan-toast="success" data-ryokan-toast-title="General" hidden>{{ msg }}</div>
+    {% endif %}
+    {% if let Some(err) = media_root_notice.error.as_ref() %}
+    <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ err }}</div>
+    {% endif %}
+    {% if let Some(root) = media_root_notice.doubted.as_ref() %}
+    <div class="alert alert-warn" role="status">
+        <span{% if media_root_notice.saved %} data-ryokan-toast="warn" data-ryokan-toast-title="Saved, with a problem"{% endif %}>{{ root.path }} is empty or holds far fewer folders than it did, while Ryokan has files in it on record. Check that the library is mounted.</span>
+        <form method="post" action="/settings/general/media-root/accept"
+              hx-post="/settings/general/media-root/accept"
+              hx-target="#media-root-notice"
+              hx-swap="outerHTML">
+            <input type="hidden" name="path" value="{{ root.path }}">
+            <input type="hidden" name="inode" value="{{ root.inode }}">
+            <input type="hidden" name="entries" value="{{ root.entries }}">
+            <button type="submit" class="btn btn-sm btn-secondary">This folder is right</button>
+        </form>
+    </div>
+    {% endif %}
+</div>

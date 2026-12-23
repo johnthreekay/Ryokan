@@ -2910,14 +2910,30 @@ async fn the_integrations_tab_never_carries_a_saved_credential() {
     assert!(page.contains(crate::handlers::secret_field::KEEP_PLACEHOLDER));
 }
 
+/// The value of a hidden field of the media root notice's form.
+fn notice_field(page: &str, name: &str) -> String {
+    let field = format!(r#"<input type="hidden" name="{name}" value=""#);
+    let (_, rest) = page
+        .split_once(&field)
+        .unwrap_or_else(|| panic!("no {name}: {page}"));
+    rest.split_once('"').unwrap().0.to_string()
+}
+
 /// A media root that looks like an unmounted share's folder
-/// (`services::library_root`) says so on the General tab, and is taken as
-/// it is once another path was saved in between.
+/// (`services::library_root`) is asked about on the General tab, opened or
+/// saved, and the button takes the folder that was shown and no other.
 #[tokio::test]
-async fn a_doubted_media_root_is_taken_once_it_is_set_again() {
+async fn a_doubted_media_root_is_taken_by_the_button_that_shows_it() {
     use crate::models::episode_tags;
     use crate::services::library_root::media_root_is_there;
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    async fn text(page: Response) -> String {
+        let body = axum::body::to_bytes(page.into_body(), usize::MAX);
+        String::from_utf8(body.await.unwrap().to_vec()).unwrap()
+    }
+    const DOUBT: &str = "Check that the library is mounted";
+    const BUTTON: &str = "This folder is right</button>";
 
     let db = in_memory_pool().await;
     let disk = tempfile::tempdir().unwrap();
@@ -2928,6 +2944,44 @@ async fn a_doubted_media_root_is_taken_once_it_is_set_again() {
         ..Default::default()
     };
     config::save_config(&db, &cfg).await.unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let open = |tab: &str| {
+        let state = state.clone();
+        let tab = Some(tab.to_string());
+        async move {
+            build_settings_template(&state, tab, None, None, None, None, None)
+                .await
+                .render()
+                .unwrap()
+        }
+    };
+    let save = |media_root: &str| {
+        let state = state.clone();
+        let form = GeneralForm {
+            media_root: media_root.to_string(),
+            ..naming_templates::form("", "", "")
+        };
+        async move {
+            text(settings_general_submit(State(state), HxRequest(true), axum::Form(form)).await)
+                .await
+        }
+    };
+    let press = |page: &str, htmx: bool| {
+        let state = state.clone();
+        let form = MediaRootAcceptForm {
+            path: notice_field(page, "path"),
+            inode: notice_field(page, "inode").parse().unwrap(),
+            entries: notice_field(page, "entries").parse().unwrap(),
+        };
+        async move {
+            text(settings_media_root_accept(State(state), HxRequest(htmx), axum::Form(form)).await)
+                .await
+        }
+    };
+
+    // Nothing is on record: an empty folder is a new library.
+    assert!(!open("general").await.contains(DOUBT));
+
     let name = "Show - S01E01.mkv";
     let series_id = seed_series(&db, 1, "Show").await;
     let class = crate::services::source::classify_release_sync(name, None);
@@ -2940,29 +2994,87 @@ async fn a_doubted_media_root_is_taken_once_it_is_set_again() {
     episode_tags::mark_grab_history_completed(&db, series_id, 1, name, 5)
         .await
         .unwrap();
+    // Any look in between would have taken the folder.
+    sqlx::query("UPDATE config SET library_root_path = ''")
+        .execute(&db)
+        .await
+        .unwrap();
 
-    let state = build_test_app_state(db.clone(), None);
-    let save = |media_root: String| {
-        let state = state.clone();
-        async move {
-            let form = GeneralForm {
-                media_root,
-                ..naming_templates::form("", "", "")
-            };
-            let page = settings_general_submit(State(state), HxRequest(true), axum::Form(form))
-                .await
-                .into_response();
-            let body = axum::body::to_bytes(page.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            String::from_utf8(body.to_vec()).unwrap()
-        }
-    };
-    const DOUBT: &str = "Check that the library is mounted";
-    assert!(save(cfg.media_root.clone()).await.contains(DOUBT));
+    let shown = open("general").await;
+    assert!(shown.contains(DOUBT) && shown.contains(BUTTON), "{shown}");
+    assert!(
+        !shown.contains("Saved, with a problem"),
+        "nothing was saved"
+    );
+    assert!(!open("quality").await.contains(DOUBT));
+    let saved = save(&cfg.media_root).await;
+    assert!(saved.contains(DOUBT) && saved.contains(BUTTON), "{saved}");
+    assert!(saved.contains("Saved, with a problem"));
+    assert!(!saved.contains("is not accessible"), "{saved}");
+
+    // The folder is gone, and then there is another one.
+    std::fs::rename(&root, disk.path().join("shown")).unwrap();
+    let gone = press(&shown, true).await;
+    assert!(gone.contains("can&#39;t be read now"), "{gone}");
+    assert!(!gone.contains(BUTTON), "{gone}");
+    std::fs::create_dir(&root).unwrap();
+    let other = press(&shown, true).await;
+    assert!(
+        other.contains("has changed since this page was opened"),
+        "{other}"
+    );
+    assert!(
+        other.contains(BUTTON),
+        "the folder there now is asked about"
+    );
     assert!(!media_root_is_there(&db, &cfg).await);
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(disk.path().join("shown"), &root).unwrap();
 
-    save("/none".to_string()).await;
-    assert!(!save(cfg.media_root.clone()).await.contains(DOUBT));
-    assert!(media_root_is_there(&db, &cfg).await);
+    // Another tab saved another path.
+    let elsewhere = config::Config {
+        media_root: "/nonexistent-test-path-9b3a2".to_string(),
+        ..cfg.clone()
+    };
+    config::save_config(&db, &elsewhere).await.unwrap();
+    let moved = press(&shown, true).await;
+    assert!(moved.contains("The media root was changed"), "{moved}");
+    let now = config::get_config(&db).await.unwrap().unwrap();
+    assert_eq!(now.media_root, elsewhere.media_root);
+    config::save_config(&db, &cfg).await.unwrap();
+
+    for htmx in [true, false] {
+        sqlx::query("UPDATE config SET library_root_path = ''")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!media_root_is_there(&db, &cfg).await);
+        let answer = press(&shown, htmx).await;
+        assert!(answer.contains("This folder is the library now."));
+        assert!(!answer.contains(DOUBT), "{answer}");
+        // The rest of the tab is left as it is typed.
+        assert_eq!(answer.contains("settings-general-form"), !htmx);
+        assert!(media_root_is_there(&db, &cfg).await);
+        assert!(!open("general").await.contains(DOUBT));
+    }
+}
+
+/// A media root that is not there at all has nothing to accept.
+#[tokio::test]
+async fn a_missing_media_root_is_not_offered_the_button() {
+    use crate::test_support::{build_test_app_state, in_memory_pool};
+    let db = in_memory_pool().await;
+    config::save_config(&db, &config::Config::default())
+        .await
+        .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let form = GeneralForm {
+        media_root: "/nonexistent-test-path-9b3a2".to_string(),
+        ..naming_templates::form("", "", "")
+    };
+    let page = settings_general_submit(State(state), HxRequest(true), axum::Form(form)).await;
+    let body = axum::body::to_bytes(page.into_body(), usize::MAX).await;
+    let page = String::from_utf8(body.unwrap().to_vec()).unwrap();
+    assert!(page.contains("is not accessible"), "{page}");
+    assert!(!page.contains("This folder is right"), "{page}");
 }

@@ -291,6 +291,11 @@ a.btn[aria-disabled="true"] {
     color: var(--accent);
 }
 
+/* The button that answers the notice. */
+.alert form {
+    margin-top: 10px;
+}
+
 .alert-error::before {
     background: var(--red);
     -webkit-mask-image: var(--icon-error);

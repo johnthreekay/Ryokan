@@ -55,12 +55,7 @@ A share that isn't mounted often leaves an empty folder in its place. If your me
 
 Mount the library again, and restart the container if you use Docker. Nothing else is needed.
 
-If the folder is right as it is, for example because you started over on a new disk:
-
-1. Open Settings → General, change **Media root path** to a path that doesn't exist, such as `/none`, and save. Ryokan says it isn't accessible, which is fine here.
-2. Change it back and save again.
-
-Don't use another real folder for the first step, and don't leave the path blank. Ryokan would import finished downloads into that folder, or mark them as done without importing them.
+If the folder is right as it is, for example because you started over on a new disk, open Settings → General and press **This folder is right** in the notice at the top. If the folder doesn't exist yet, create it first. Episodes that aren't in it count as missing from then on, and Ryokan can download them again.
 
 **Files under the mount point.** Older versions of Ryokan could import into that empty folder. Those episodes are on the local disk, and you can't see them while the share is mounted. To find them, stop Ryokan, unmount the share, and look in the folder it's mounted on. In Docker, that's the folder on the host. Move what you find somewhere else, mount the share, and then move it into the library or delete it.
 
