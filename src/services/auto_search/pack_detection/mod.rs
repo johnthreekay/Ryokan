@@ -181,8 +181,8 @@ pub fn expand_parent_with_transitive_relations(
 }
 
 /// What is on record about a pack and its parent's relations besides the
-/// relation cards. All but `numbered_apart` is only for a series told by its
-/// whole name (`FullName`): two seasons can share that name.
+/// relation cards. All but `numbered_apart` and `sequels` is only for a series
+/// told by its whole name (`FullName`): two seasons can share that name.
 #[derive(Default)]
 pub struct PackFacts {
     /// The release's own title.
@@ -197,6 +197,12 @@ pub struct PackFacts {
     /// several. Season 1's `S01E13` to `S01E25` are not what comes after a
     /// later part's twelve episodes, so the range fallback passes them over.
     pub numbered_apart: HashSet<usize>,
+    /// The sequels an entry lists itself, by its AniList id: the parent's, and
+    /// those of each relation whose details are at hand, without the ones that
+    /// are not next in the airing order. The parent's relations hold its
+    /// neighbors' too, under the neighbor's own wording.
+    /// Empty where the pack may not begin with the parent.
+    pub sequels: HashMap<i64, Vec<i64>>,
 }
 
 /// Sibling anime entries of the parent whose own episodes are in a
@@ -492,6 +498,7 @@ fn detect_siblings(
             &in_the_run,
             parent_detail,
             parent_offset,
+            &facts.sequels,
         ));
     }
 
@@ -794,12 +801,16 @@ fn compute_sibling_episode_offset(
 /// of one episode, which a single stray number would fill.
 ///
 /// The winner has the most files in range, then a title-prefix match,
-/// then the smaller `sib_cap`. A full tie between the top two stops the
-/// loop: partial results over a guess.
+/// then the smaller `sib_cap`. Of several that tie on all three, the one the
+/// entry before it lists as its sequel wins (`sequels`), if the parent is a
+/// series and the pack holds any of its episodes: the second cour and the
+/// season after it can both have twelve. Any other tie stops the loop:
+/// partial results over a guess.
 fn detect_sibling_via_episode_range(
     filenames: &[String],
     parent_detail: &AnimeDetail,
     parent_offset: i32,
+    sequels: &HashMap<i64, Vec<i64>>,
 ) -> Vec<SiblingMatch> {
     let parent_cap = parent_detail.episodes.unwrap_or(0);
     tracing::debug!(
@@ -819,6 +830,7 @@ fn detect_sibling_via_episode_range(
     let mut overflow: Vec<(usize, i32)> = Vec::new();
     let mut media_count: usize = 0;
     let mut parsed_count: usize = 0;
+    let mut holds_the_parent = false;
     for (idx, name) in filenames.iter().enumerate() {
         if !is_media_filename(name) {
             continue;
@@ -834,6 +846,8 @@ fn detect_sibling_via_episode_range(
         }
         if ep > parent_cap {
             overflow.push((idx, ep));
+        } else if ep > parent_offset {
+            holds_the_parent = true;
         }
     }
     tracing::debug!(
@@ -1156,8 +1170,17 @@ fn detect_sibling_via_episode_range(
 
     // ── Iterative sequential packing ──────────────────────────────
     let mut base: i32 = parent_cap;
+    // The entry whose episodes end at `base`.
+    let mut before: i64 = parent_detail.id;
+    // Set once a tie was settled by the sequel links. Every later boundary
+    // rests on them, so only they lead on from there.
+    let mut by_links = false;
 
     loop {
+        let listed = |rel_idx: usize| {
+            let id = parent_detail.relations[rel_idx].id;
+            sequels.get(&before).is_some_and(|ids| ids.contains(&id))
+        };
         let remaining_files: Vec<(usize, i32)> = overflow
             .iter()
             .filter(|(f_idx, ep)| !claimed_file_idxs.contains(f_idx) && *ep > base)
@@ -1188,7 +1211,7 @@ fn detect_sibling_via_episode_range(
         }
         let mut scored: Vec<Scored> = Vec::new();
         for cand in &candidates {
-            if claimed_rel_idxs.contains(&cand.rel_idx) {
+            if claimed_rel_idxs.contains(&cand.rel_idx) || (by_links && !listed(cand.rel_idx)) {
                 continue;
             }
             // One file past a series' end is as likely its own extra episode
@@ -1235,20 +1258,23 @@ fn detect_sibling_via_episode_range(
                 .then(a.sib_cap.cmp(&b.sib_cap))
         });
 
-        if scored.len() >= 2 {
-            let top = &scored[0];
-            let next = &scored[1];
-            if top.file_indices.len() == next.file_indices.len()
-                && top.title_prefix_matched == next.title_prefix_matched
-                && top.sib_cap == next.sib_cap
-            {
+        let fits = |s: &Scored| (s.file_indices.len(), s.title_prefix_matched, s.sib_cap);
+        let best = fits(&scored[0]);
+        scored.retain(|s| fits(s) == best);
+        if scored.len() > 1 {
+            let tied = scored.len();
+            // Any one-episode relation fits the next number, so in a run of
+            // films a special among the sequels would take a film's file.
+            scored.retain(|s| !parent_is_single && holds_the_parent && listed(s.rel_idx));
+            if scored.len() != 1 {
                 tracing::debug!(
                     "auto-expand: fallback packing stop reason=round-ambiguous base={} candidates_tied={}",
                     base,
-                    scored.len()
+                    tied
                 );
                 break;
             }
+            by_links = true;
         }
 
         let winner = scored.into_iter().next().unwrap();
@@ -1300,6 +1326,7 @@ fn detect_sibling_via_episode_range(
             specials: Vec::new(),
         });
         base += winner.sib_cap;
+        before = rel.id;
     }
 
     tracing::debug!(

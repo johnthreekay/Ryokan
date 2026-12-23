@@ -509,13 +509,7 @@ async fn first_season_of(anilist_id: i64, detail: Option<&AnimeDetail>) -> Optio
         .filter(|placed| placed.season > 0)
         .collect();
     if placed.is_empty() {
-        let detail = detail?;
-        let follows_another = detail.relations.iter().any(|rel| {
-            rel.media_type.eq_ignore_ascii_case("ANIME")
-                && rel.relation_type == "PREQUEL"
-                && !aired_later(rel.season_year, detail.season_year)
-        });
-        return (!follows_another).then_some(1);
+        return (!follows_another(detail?)).then_some(1);
     }
     let mut from_its_start = placed
         .iter()
@@ -526,11 +520,47 @@ async fn first_season_of(anilist_id: i64, detail: Option<&AnimeDetail>) -> Optio
     }
 }
 
+/// Whether an entry has a PREQUEL that did not air after it.
+fn follows_another(detail: &AnimeDetail) -> bool {
+    detail.relations.iter().any(|rel| {
+        rel.media_type.eq_ignore_ascii_case("ANIME")
+            && rel.relation_type == "PREQUEL"
+            && !aired_later(rel.season_year, detail.season_year)
+    })
+}
+
+/// The sequels an entry lists that a pack can be numbered on into. Numbers
+/// follow the airing order and AniList's links the story, so two kinds are left
+/// out: a sequel that aired before the entry, and one beside a prequel of the
+/// same length that aired after the entry. A shorter prequel says nothing: it is
+/// often a special set earlier.
+fn sequels_in_airing_order(detail: &AnimeDetail) -> Vec<i64> {
+    let listed = |relation: &'static str| {
+        detail.relations.iter().filter(move |rel| {
+            rel.relation_type == relation && rel.media_type.eq_ignore_ascii_case("ANIME")
+        })
+    };
+    listed("SEQUEL")
+        .filter(|rel| !aired_later(detail.season_year, rel.season_year))
+        .filter(|rel| {
+            !listed("PREQUEL").any(|prequel| {
+                prequel.episodes == rel.episodes
+                    && aired_later(prequel.season_year, detail.season_year)
+            })
+        })
+        .map(|rel| rel.id)
+        .collect()
+}
+
 /// A pack's parent with its neighbors' relations grafted on, and the details
 /// of those neighbors.
 struct WalkedParent {
     parent: AnimeDetail,
     neighbors: HashMap<i64, AnimeDetail>,
+    /// `PackFacts::sequels`.
+    sequels: HashMap<i64, Vec<i64>>,
+    /// Whether the parent itself comes after another entry.
+    follows_another: bool,
 }
 
 async fn walk_relations(parent_detail: &AnimeDetail) -> WalkedParent {
@@ -597,12 +627,18 @@ async fn walk_relations(parent_detail: &AnimeDetail) -> WalkedParent {
             );
         }
     }
+    let listed_sequels = |detail: &AnimeDetail| (detail.id, sequels_in_airing_order(detail));
     WalkedParent {
         parent: auto_search::expand_parent_with_transitive_relations(
             parent_detail,
             &neighbor_details,
         ),
+        sequels: std::iter::once(parent_detail)
+            .chain(neighbor_details.values())
+            .map(listed_sequels)
+            .collect(),
         neighbors: neighbor_details,
+        follows_another: follows_another(parent_detail),
     }
 }
 
@@ -678,7 +714,12 @@ async fn siblings_of(
     db: &SqlitePool,
     release: &str,
     filenames: &[String],
-    WalkedParent { parent, neighbors }: &WalkedParent,
+    WalkedParent {
+        parent,
+        neighbors,
+        sequels,
+        follows_another,
+    }: &WalkedParent,
     owners: &[Option<FileOwner>],
     numbering: Numbering,
     anchors: &SeriesAnchors,
@@ -742,6 +783,12 @@ async fn siblings_of(
         ..numbering
     };
     facts.numbered_apart = files_of_other_seasons(filenames, apart, anchors);
+    // A pack counted from 1 and grabbed for a later season can begin with the
+    // seasons before it. Where the parent's episodes end is a guess then, and
+    // the parent's sequel must not settle a tie on top of it.
+    if offset != 0 || !follows_another {
+        facts.sequels = sequels.clone();
+    }
     let detect = |names: &[String]| {
         // A film part whose own number is not in the pack as an episode
         // (TVDB's `S00E19`): the numbers do not say where the parts begin, so

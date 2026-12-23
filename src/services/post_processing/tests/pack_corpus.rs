@@ -38,9 +38,24 @@ fn corpus(file: &str) -> BufReader<GzDecoder<std::fs::File>> {
     BufReader::new(GzDecoder::new(std::fs::File::open(path).unwrap()))
 }
 
+/// The entries AniList counts an episode 0 of
+/// (`anibridge::counted_with_zero`), each with that count.
+const COUNTED_WITH_ZERO: [(i64, i32); 3] = [(19603, 13), (21221, 13), (146065, 13)];
+
+/// The vendored graph with the counts and TVDB places as Ryokan reads them.
 fn graph() -> FranchiseGraph {
     let mut vendored: Value = serde_json::from_reader(corpus("franchises.json.gz")).unwrap();
-    serde_json::from_value(vendored["graph"].take()).unwrap()
+    let mut graph: FranchiseGraph = serde_json::from_value(vendored["graph"].take()).unwrap();
+    let with_zero = COUNTED_WITH_ZERO.into();
+    for node in &mut graph.nodes {
+        anilist::leave_out_episode_zero(node.id, &mut node.episodes, &with_zero);
+    }
+    for place in &mut graph.tvdb {
+        if with_zero.contains_key(&place.id) {
+            place.episode_offset = place.episode_offset.map(|offset| offset + 1);
+        }
+    }
+    graph
 }
 
 /// The title and file names of the pack whose title starts so.
@@ -148,6 +163,8 @@ async fn grabbed_as(
         crate::models::local_metadata::replace_relations_for_provider(&fx.db, node.id, &detail)
             .await
             .unwrap();
+        // What AniList answers for the relations a grab asks it about.
+        anilist::seed_detail_cache_for_tests(node.id, detail).await;
     }
     for id in std::iter::once(&target).chain(library) {
         let node = node(*id);
@@ -173,7 +190,6 @@ async fn grabbed_as(
         metadata_cache::upsert(&fx.db, row, *id, None, &detail)
             .await
             .unwrap();
-        anilist::seed_detail_cache_for_tests(*id, detail).await;
         store_offset(&fx.db, row, *id).await;
     }
     GrabbedPack {
@@ -653,4 +669,103 @@ async fn a_seasons_ova_lands_in_that_seasons_specials() {
         let state = state_and_reason(&pack.fx.db, pack.fx.grab_id).await.0;
         assert_eq!(state, "imported", "{hash}");
     }
+}
+
+/// `Mushoku Tensei` fits every entry of the franchise, and no file is called
+/// anything else. The numbers alone say where the second cour begins.
+#[tokio::test]
+async fn a_pack_of_both_cours_under_one_name_is_split_by_its_numbers() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (108465, 127720);
+    let title = "[SubsPlease] Mushoku Tensei (01-23) (540p) [Batch]";
+    let files = [
+        "01v2 (540p) [29FBA711]",
+        "02v2 (540p) [314DDF37]",
+        "03v2 (540p) [D46D4B8E]",
+        "04v2 (540p) [C0F6CAC3]",
+        "05v2 (540p) [261123BE]",
+        "06v2 (540p) [4393A581]",
+        "07v2 (540p) [258A6926]",
+        "08v2 (540p) [BD1CB7A9]",
+        "09v2 (540p) [19F4E2B6]",
+        "10v2 (540p) [6288AD3B]",
+        "11v2 (540p) [C113FAA6]",
+        "12v2 (540p) [A2EB9A7C]",
+        "13v2 (540p) [4F0CEF4C]",
+        "14 (540p) [A1949050]",
+        "15v2 (540p) [24A7C3BB]",
+        "16v2 (540p) [4A76B947]",
+        "17v2 (540p) [49FF64D4]",
+        "18v2 (540p) [D78D2778]",
+        "19v2 (540p) [3F32D047]",
+        "20v2 (540p) [6553B6E7]",
+        "21v2 (540p) [B0807D59]",
+        "22 (540p) [F228E046]",
+        "23 (540p) [80100CC7]",
+    ]
+    .map(|rest| format!("{title}/[SubsPlease] Mushoku Tensei - {rest}.mkv"));
+    let release = (title.to_string(), files.to_vec());
+    let episodes: Vec<i32> = (1..=23).collect();
+    let pack = grabbed_as("mushokupack", first, &[], release, &episodes).await;
+    let landed = import_downloaded(&pack, |_| true).await;
+
+    assert_eq!(
+        state_and_reason(&pack.fx.db, pack.fx.grab_id).await.0,
+        "imported"
+    );
+    let of = |id| numbers(&landed, id, "Tensei - ");
+    assert_eq!(of(first), (1..=11).collect::<Vec<_>>());
+    assert_eq!(of(second), (12..=23).collect::<Vec<_>>());
+}
+
+/// The first two seasons numbered from 1 and grabbed for the second: `13` to
+/// `24` are its own, not the third season's.
+#[tokio::test]
+async fn a_pack_from_the_first_season_on_adds_nothing_after_the_second() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let second = 124410;
+    let title = "[Group] Kanojo, Okarishimasu (01-24) (1080p) [Batch]";
+    let files: Vec<String> = (1..=24)
+        .map(|n| format!("{title}/[Group] Kanojo, Okarishimasu - {n:02} (1080p).mkv"))
+        .collect();
+    let release = (title.to_string(), files);
+    let pack = grabbed_as("kanokaripack", second, &[], release, &[]).await;
+    let landed = import_downloaded(&pack, |_| true).await;
+
+    assert_eq!(landed.keys().collect::<Vec<_>>(), [&second]);
+}
+
+/// `[BlueLobster] Bananya (01-26)` (nyaa.si/view/1208412, posted in 2019) is
+/// the seasons of 2016 and 2019 under one name.
+async fn bananya(hash: &'static str, target: i64, library: &[i64]) -> BTreeMap<i64, Vec<i32>> {
+    let title = "[BlueLobster] Bananya (01-26) [1080p] (Batch)";
+    let files = (1..=26)
+        .map(|n| format!("{title}/[BlueLobster] Bananya - {n:02} [1080p].mkv"))
+        .collect();
+    let release = (title.to_string(), files);
+    let episodes: Vec<i32> = (1..=26).collect();
+    let pack = grabbed_as(hash, target, library, release, &episodes).await;
+    let landed = import_downloaded(&pack, |_| true).await;
+    let of = |id: &i64| (*id, numbers(&landed, *id, "Bananya - "));
+    landed.keys().map(of).collect()
+}
+
+/// AniList has the season of 2019 as a PREQUEL of the first and that of 2024
+/// as its SEQUEL. All three have 13 episodes.
+#[tokio::test]
+async fn a_season_set_earlier_is_not_skipped_for_the_one_after_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, third) = (21704, 180599);
+    let landed = bananya("bananyafirst", first, &[]).await;
+    assert_eq!(landed[&first], (1..=13).collect::<Vec<_>>());
+    assert_eq!(landed.get(&third), None);
+}
+
+/// The season of 2019 lists the one of 2016 as its SEQUEL.
+#[tokio::test]
+async fn a_sequel_that_aired_first_takes_nothing_from_behind() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (21704, 110881);
+    let landed = bananya("bananyasecond", second, &[first]).await;
+    assert_eq!(landed[&first], Vec::<i32>::new());
 }

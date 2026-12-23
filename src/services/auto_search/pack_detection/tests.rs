@@ -486,6 +486,55 @@ fn detect_siblings_fallback_rejects_ambiguous_two_sequels() {
     assert!(siblings.is_empty(), "ambiguous sequels must bail");
 }
 
+/// The second cour, the season after it and its second cour all have twelve
+/// episodes. Which comes first is what each lists as its sequel, not the
+/// order of the relations.
+#[test]
+fn seasons_of_one_length_are_numbered_in_the_order_of_their_sequels() {
+    let mut parent = detail_with_titles("Parent Show", "");
+    parent.id = 1;
+    parent.format = "TV".to_string();
+    parent.episodes = Some(11);
+    parent.relations = vec![
+        related(4, "Parent Show Season 2 Part 2", "", "SEQUEL", Some(12)),
+        related(3, "Parent Show Season 2", "", "SEQUEL", Some(12)),
+        related(2, "Parent Show Cour 2", "", "SEQUEL", Some(12)),
+        related(5, "Parent Show Shorts", "", "SEQUEL", Some(6)),
+    ];
+    let split = |numbers: std::ops::RangeInclusive<i32>, sequels: &[(i64, &[i64])]| {
+        let files: Vec<String> = numbers
+            .map(|n| format!("[Group] Parent Show - {n:02}.mkv"))
+            .collect();
+        let facts = PackFacts {
+            sequels: sequels
+                .iter()
+                .map(|(id, next)| (*id, next.to_vec()))
+                .collect(),
+            ..PackFacts::default()
+        };
+        detect_siblings_numbered_from(&files, &parent, 0, &facts)
+            .into_iter()
+            .map(|s| (s.anilist_id, s.episode_offset, s.file_indices.len()))
+            .collect::<Vec<_>>()
+    };
+
+    let known: &[(i64, &[i64])] = &[(1, &[2]), (2, &[3]), (3, &[4])];
+    assert_eq!(split(1..=23, known), [(2, 11, 12)]);
+    assert_eq!(
+        split(1..=47, known),
+        [(2, 11, 12), (3, 23, 12), (4, 35, 12)]
+    );
+    // Two sequels of one entry are still a guess, and so is the season after
+    // an entry whose own sequels are not at hand.
+    assert_eq!(split(1..=23, &[(1, &[2, 3])]), []);
+    assert_eq!(split(1..=47, &[(1, &[2])]), [(2, 11, 12)]);
+    // The first six of the third season fill the shorts, which no link leads
+    // to.
+    assert_eq!(split(1..=29, known), [(2, 11, 12)]);
+    // A pack with nothing of the parent in it does not start from it.
+    assert_eq!(split(12..=23, known), []);
+}
+
 #[test]
 fn detect_siblings_fallback_title_prefix_beats_strict_sequel() {
     // Owarimonogatari's listed SEQUEL is Tsukimonogatari; its same-title
