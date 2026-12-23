@@ -1115,6 +1115,17 @@ fn a_number_before_a_first_season_tag_hides_no_name() {
         (21455, "[Nii-sama] New Game!! 12 S01 [720p]", 98292),
         (5680, "[Group] K-ON!! 12 S01 [720p]", 7791),
         (6956, "[Group] WORKING!!! 12 S01 [720p]", 20819),
+        (
+            6956,
+            "[WZF]Working!!!_-_Capitulo_08~10 S01 [HD][X264-AAC][1280x720][Sub_Esp]",
+            20819,
+        ),
+        (
+            6956,
+            "[WZF]Working!!!_-_Capitulo_11~13[HD][X264-AAC][1280x720][Sub_Esp]",
+            20819,
+        ),
+        (6956, "[Group] WORKING!!! - Capítulo 12 S01 [720p]", 20819),
         (100977, "[Group] Cells at Work!! 12 S01 [720p]", 108631),
         (552, "[Group] Digimon Adventure 02 S01 [720p]", 1313),
         (3974, "[Group] Tetsuwan Birdy DECODE:02 S01 [720p]", 5074),
@@ -1134,6 +1145,10 @@ fn a_number_before_a_first_season_tag_hides_no_name() {
         (
             2090,
             "[Exiled-Destiny] Super Dimension Century Orguss 02 S01 [Dual Audio]",
+        ),
+        (
+            6956,
+            "[WZF]WORKING!!_-_Capitulos_02~04 S01 [HD][X264-AAC][1280x720][Sub_Esp]",
         ),
         // Of the first series, or the first season.
         (552, "[Group] Digimon Adventure S01 [720p]"),

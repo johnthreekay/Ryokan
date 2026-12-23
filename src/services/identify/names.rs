@@ -412,6 +412,14 @@ pub(super) fn text_before_tagged_number(text: &str) -> Option<&str> {
         .then(|| before.trim_end())
 }
 
+/// The name before the Spanish word for its episodes, which the parser
+/// leaves at a name's end (`Working!!! - Capitulo` of `Working!!! -
+/// Capitulo 08~10`). It hides the marks as a tag does.
+pub(super) fn text_before_chapter_word(text: &str) -> Option<&str> {
+    let (name, word) = text.rsplit_once(char::is_whitespace)?;
+    matches!(fold(word).as_str(), "capitulo" | "capitulos").then_some(name)
+}
+
 /// A word that says what kind of thing a name is and not which one: a
 /// format word (`OVA`, `Specials`, `Movie`) or a generic one (`series`).
 pub(super) fn says_no_entry(word: &str) -> bool {
@@ -881,6 +889,12 @@ mod tests {
         assert_eq!(before("New Game!! 12"), None);
         assert_eq!(before("Show Title! 2017 S01"), None);
         assert_eq!(before("Area88 S01"), None);
+
+        let before = super::text_before_chapter_word;
+        assert_eq!(before("Working!!! - Capitulo"), Some("Working!!! -"));
+        assert_eq!(before("WORKING!! CAPÍTULOS"), Some("WORKING!!"));
+        assert_eq!(before("Working!!! - Capitulo Final"), None);
+        assert_eq!(before("Capitulo"), None);
     }
 
     #[test]

@@ -4671,6 +4671,9 @@ async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_ord
         (104462, 114921, 3, Some(0)),
         (21455, 311900, 1, Some(0)),
         (98292, 311900, 2, Some(0)),
+        (6956, 158501, 1, Some(0)),
+        (10521, 158501, 2, Some(0)),
+        (20819, 158501, 3, Some(0)),
     ])
     .await;
     let railgun = |id, letter: &str, episodes, year| {
@@ -4684,6 +4687,7 @@ async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_ord
         )
     };
     let new_game = |id, title, year| entry(id, title, title, "TV", 12, (year, year));
+    let working = |id, title, english, year| entry(id, title, english, "TV", 13, (year, year));
     // Each season with the one before it and the one after.
     let chain = |mut seasons: Vec<AnimeDetail>| {
         for i in 1..seasons.len() {
@@ -4705,11 +4709,18 @@ async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_ord
         new_game(21455, "NEW GAME!", 2016),
         new_game(98292, "NEW GAME!!", 2017),
     ]);
+    let workings = chain(vec![
+        working(6956, "WORKING!!", "Wagnaria!!", 2010),
+        working(10521, "WORKING'!!", "Wagnaria!!2", 2011),
+        working(20819, "WORKING!!!", "Wagnaria!!3", 2015),
+    ]);
     let t = "[UQW] Toaru Kagaku no Railgun T S01 [BDRip 1080p AVC-YUV420P10 FLAC]";
     let s = "[MK] A Certain Scientific Railgun S S01 [BD 1080p][Hi10][Dual Audio]";
     let first = "[Exiled-Destiny] A Certain Scientific Railgun S01 [Dual Audio]";
     let two = "[HorribleSubs] New Game!! S01 [Unoffical Batch] [480p]";
     let weekly = "[Nii-sama] New Game!! 12 S01 [720p]";
+    let chapters = "[WZF]Working!!!_-_Capitulo_08~10 S01 [HD][X264-AAC][1280x720][Sub_Esp]";
+    let own_chapters = "[WZF]WORKING!!_-_Capitulos_02~04 S01 [HD][X264-AAC][1280x720][Sub_Esp]";
     let mut wrong: Vec<String> = Vec::new();
     // The library oldest row first.
     for (seasons, title, library, expected) in [
@@ -4724,6 +4735,11 @@ async fn a_sequels_pack_tagged_s01_is_never_the_first_seasons_in_any_library_ord
         (&new_games, weekly, &[0], &[]),
         (&new_games, weekly, &[1, 0], &[98292]),
         (&new_games, weekly, &[0, 1], &[98292]),
+        (&workings, chapters, &[0], &[]),
+        (&workings, chapters, &[0, 1, 2], &[20819]),
+        (&workings, chapters, &[2, 1, 0], &[20819]),
+        (&workings, own_chapters, &[0], &[6956]),
+        (&workings, own_chapters, &[2, 1, 0], &[6956]),
     ] {
         let rig = Rig::new().await;
         let rows: Vec<&AnimeDetail> = library.iter().map(|&i| &seasons[i]).collect();

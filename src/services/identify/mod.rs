@@ -2235,6 +2235,8 @@ impl TitleView {
                     ]
                 })
                 .flatten()
+                .flat_map(|n| [Some(n), names::text_before_chapter_word(n)])
+                .flatten()
                 .map(|n| (names::clean_title(n), names::marked_title(n)))
                 .filter(|(clean, marked)| !clean.is_empty() && marked.len() > clean.len())
                 .collect(),
