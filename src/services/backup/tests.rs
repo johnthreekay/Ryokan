@@ -1471,3 +1471,22 @@ fn a_mount_that_gives_no_size_has_no_known_free_space() {
     assert_eq!(free_bytes(Path::new("/proc/self")), None);
     assert!(free_bytes(&std::env::temp_dir()).is_some());
 }
+
+/// An error means nothing changed, the key of an install that had none
+/// included.
+#[cfg(unix)]
+#[test]
+fn a_restore_that_cannot_be_placed_leaves_no_key_behind() {
+    let paths = temp_paths("unplaced-no-key");
+    stage_by_hand(&paths);
+    fs::remove_file(&paths.key_path).unwrap();
+    let Some(locked) = crate::test_support::LockedFolders::new(&[&paths.pending_dir()]) else {
+        return;
+    };
+
+    let err = apply_pending_restore(&paths).unwrap_err();
+
+    assert!(!paths.key_path.exists(), "{err}");
+    drop(locked);
+    cleanup(&paths);
+}

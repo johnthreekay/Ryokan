@@ -1388,14 +1388,19 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Rename, falling back to copy + remove across filesystems.
+/// Rename to a free name, falling back to copy + remove across filesystems.
+/// A failure leaves nothing there.
 fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    fs::copy(from, to).map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))?;
-    fs::remove_file(from).map_err(|e| format!("remove {}: {e}", from.display()))?;
-    Ok(())
+    let moved = fs::copy(from, to)
+        .map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))
+        .and_then(|_| fs::remove_file(from).map_err(|e| format!("remove {}: {e}", from.display())));
+    if moved.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    moved
 }
 
 fn move_tree(from: &Path, to: &Path) -> Result<(), String> {
