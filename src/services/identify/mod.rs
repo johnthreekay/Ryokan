@@ -1744,7 +1744,8 @@ fn letter_at_the_end<'a>(show: &str, run: &'a NameForm) -> Option<&'a String> {
 /// target's. `counted` is its number by [`read_run_of_films`], and `last` the
 /// run's highest. A name of the target with the number goes first: the third
 /// part of a season can be the first of its last chapters. With no `counted`,
-/// the films known to come before it and after it have theirs, and so does one
+/// a target whose titles give it another number in this run has that one only.
+/// The films known to come before it and after it have theirs, and so does one
 /// whose titles write this number after the run's name. A run named after
 /// another show (`Dragon Ball Z Movie 1`) has none of it.
 pub fn may_be_the_targets_number(
@@ -1766,6 +1767,10 @@ pub fn may_be_the_targets_number(
         words.iter().all(|word| run.latin.contains(word))
             && run.latin.iter().all(|word| words.contains(word))
     };
+    let mut own = target.counted.iter().chain(&target.counted_by_synonyms);
+    if own.any(|(words, _)| is_the_run(words)) {
+        return false;
+    }
     let is_counted_so = |film: &EntryCard| {
         let mut counts = film.counted.iter().chain(&film.counted_by_synonyms);
         counts.any(|(words, theirs)| *theirs == number && is_the_run(words))
