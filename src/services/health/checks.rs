@@ -475,7 +475,7 @@ async fn notification_providers(db: &SqlitePool) -> Vec<Issue> {
 /// Background tasks that stop soon after every start. One that stopped
 /// once is running again seconds later.
 async fn background_tasks(state: &AppState) -> Vec<Issue> {
-    const THIRD_TIME: u64 = 40_000;
+    const THIRD_TIME: Duration = Duration::from_secs(40);
     let names: std::collections::HashMap<String, String> = scheduled_tasks::list(&state.db)
         .await
         .unwrap_or_default()
@@ -484,27 +484,23 @@ async fn background_tasks(state: &AppState) -> Vec<Issue> {
         .collect();
     state
         .tasks
-        .snapshot()
+        .waiting(THIRD_TIME)
         .await
         .into_iter()
-        .filter(|task| task.current_backoff_ms >= THIRD_TIME)
         .map(|task| {
-            let name = names.get(task.name);
+            let name = names.get(task);
             let issue = Issue::new(
                 "background-task",
                 Level::Error,
                 format!(
                     "The {} task keeps restarting.",
-                    name.map_or(task.name, String::as_str)
+                    name.map_or(task, String::as_str)
                 ),
             )
-            .about(task.name);
+            .about(task);
             // Some have no row under Scheduled Tasks.
             match name {
-                Some(_) => issue.at(
-                    "Scheduled Tasks",
-                    format!("/system?tab=tasks#task-{}", task.name),
-                ),
+                Some(_) => issue.at("Scheduled Tasks", format!("/system?tab=tasks#task-{task}")),
                 None => issue.at("Logs", "/system?tab=logs"),
             }
         })

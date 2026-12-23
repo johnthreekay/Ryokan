@@ -263,9 +263,8 @@ pub async fn add_states_as(
 }
 
 /// Write rows over whatever is there for their episodes, with
-/// `provisional` as in [`replace_series_states_as`]. For the few rows a
-/// changed folder decides again (`services::monitoring::folder_changed`).
-/// A row set by hand goes through [`set_episode_monitored`].
+/// `provisional` as in [`replace_series_states_as`]. A row set by hand
+/// goes through [`set_episode_monitored`].
 pub async fn put_states_as(
     db: &SqlitePool,
     series_id: i64,

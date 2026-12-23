@@ -68,51 +68,8 @@ async fn the_live_poll_s_rows_are_the_logs_tab_s_own_rows() {
     assert_eq!(none.trim(), "", "{none}");
 }
 
-// ── api_logs_poll ────────────────────────────────────────────────
-
 #[tokio::test]
-async fn api_logs_poll_returns_only_entries_strictly_after_cursor() {
-    let db = in_memory_pool().await;
-    log::insert(
-        &db,
-        log::LogLevel::Info,
-        log::LogCategory::System,
-        "first",
-        "",
-    )
-    .await
-    .unwrap();
-    let cursor = log::latest_id(&db).await.unwrap();
-    log::insert(
-        &db,
-        log::LogLevel::Info,
-        log::LogCategory::System,
-        "second",
-        "",
-    )
-    .await
-    .unwrap();
-
-    let state = build_test_app_state(db, None);
-    let resp = api_logs_poll(
-        axum::extract::State(state),
-        axum::extract::Query(LogPollQuery {
-            after: Some(cursor),
-            level: None,
-            category: None,
-            search: None,
-            from: None,
-            to: None,
-        }),
-    )
-    .await;
-    let entries = resp.0;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].message, "second");
-}
-
-#[tokio::test]
-async fn api_logs_poll_filters_by_level_and_category_at_sql_layer() {
+async fn the_live_poll_filters_by_level_and_category() {
     let db = in_memory_pool().await;
     log::insert(
         &db,
@@ -143,7 +100,7 @@ async fn api_logs_poll_filters_by_level_and_category_at_sql_layer() {
     .unwrap();
 
     let state = build_test_app_state(db, None);
-    let resp = api_logs_poll(
+    let Html(rows) = logs_rows(
         axum::extract::State(state),
         axum::extract::Query(LogPollQuery {
             after: Some(0),
@@ -155,15 +112,14 @@ async fn api_logs_poll_filters_by_level_and_category_at_sql_layer() {
         }),
     )
     .await;
-    // level=warn → warn+error pass; category=grab keeps both.
-    let entries = resp.0;
-    assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|e| e.category == "grab"));
-    assert!(
-        entries
-            .iter()
-            .all(|e| matches!(e.level.as_str(), "warn" | "error"))
-    );
+    // `warn` is a floor.
+    for (message, shown) in [
+        ("info-search", false),
+        ("warn-grab", true),
+        ("error-grab", true),
+    ] {
+        assert_eq!(rows.contains(message), shown, "{message}: {rows}");
+    }
 }
 
 // ── api_logs_clear ───────────────────────────────────────────────

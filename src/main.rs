@@ -42,16 +42,12 @@ use services::{
         handlers::library::crud::library_list,
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
-        handlers::library::crud::set_folder,
         handlers::library::crud::refresh_series,
         handlers::library::crud::set_monitoring,
         handlers::library::crud::set_episode_monitoring,
-        handlers::library::crud::set_allow_upgrades,
-        handlers::library::crud::set_allow_pt_upgrades,
         handlers::library::crud::set_search_overrides,
         handlers::library::crud::set_manual_override,
         handlers::library::crud::reclassify_episode,
-        handlers::library::crud::list_folders,
         handlers::library::search::auto_search_series,
         handlers::library::search::auto_search_episode,
         handlers::library::search::search_batch_releases,
@@ -69,7 +65,6 @@ use services::{
         // Search
         handlers::search::search_page_api,
         handlers::search::grab_release,
-        handlers::search::get_torrents,
         // Downloads
         handlers::downloads::api_pause_torrent,
         handlers::downloads::api_resume_torrent,
@@ -96,9 +91,7 @@ use services::{
         // Settings: download clients
         handlers::settings::download_clients::settings_download_clients_upsert,
         handlers::settings::download_clients::settings_download_clients_delete,
-        handlers::settings::download_clients::settings_download_clients_set_default,
         handlers::settings::download_clients::settings_download_clients_test,
-        handlers::settings::download_clients::settings_download_clients_section,
         handlers::settings::download_clients::settings_download_clients_edit_form,
         handlers::settings::download_clients::settings_download_clients_add_form,
         handlers::settings::download_clients::settings_download_clients_status,
@@ -108,7 +101,6 @@ use services::{
         handlers::settings::autobrr_key::settings_autobrr_regenerate_key,
         // Webhooks
         handlers::webhook::autobrr::webhook_autobrr,
-        handlers::system::api_logs_poll,
         handlers::system::api_logs_clear,
         handlers::system::api_logs_export,
         handlers::system::api_logs_client,
@@ -124,7 +116,6 @@ use services::{
         handlers::system::api_force_upgrade_search,
         handlers::system::api_rebuild_cached_metadata,
         handlers::system::api_anibridge_reload,
-        handlers::system::api_system_tasks,
         // Grab: interactive file picker
         handlers::grab::grab_preview,
         handlers::grab::grab_preview_status,
@@ -143,15 +134,12 @@ use services::{
         // Progress stream
         handlers::progress::stream_progress,
         // Settings: indexer section, forms, and tests
-        handlers::settings::indexers::settings_indexers_section,
         handlers::settings::indexers::settings_indexers_add_form,
         handlers::settings::indexers::settings_indexers_edit_form,
-        handlers::settings::indexers::settings_indexers_test_rss,
         handlers::settings::indexers::settings_indexers_test_stateless,
         // Settings: direct RSS feeds
         handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_upsert,
         handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_delete,
-        handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_test,
         // Settings: naming preview
         handlers::settings::naming::naming_preview,
         // Settings: watch-list sync exclusions
@@ -188,8 +176,6 @@ use services::{
         services::auto_search::AutoSearchHit,
         services::progress::ProgressEvent,
         services::progress::ProgressPoll,
-        services::task_registry::TaskSnapshot,
-        handlers::system::SystemTasksResponse,
         models::log::LogEntry,
         models::episode_tags::GrabHistoryEntry,
         handlers::system::ClientLogForm,
@@ -197,11 +183,9 @@ use services::{
         handlers::library::LibraryContains,
         handlers::library::LibraryEntry,
         handlers::library::RemoveSeriesForm,
-        handlers::library::SetFolderForm,
         handlers::library::RefreshSeriesForm,
         handlers::library::SetMonitoringForm,
         handlers::library::SetEpisodeMonitoringForm,
-        handlers::library::SetAllowUpgradesForm,
         handlers::library::SetManualOverrideForm,
         handlers::library::BulkManualOverrideForm,
         handlers::library::ReclassifyEpisodeForm,
@@ -273,23 +257,15 @@ where
     let mut backoff = MIN_BACKOFF;
     loop {
         let started = Instant::now();
-        task_state.mark_started(unix_now());
+        task_state.started();
         let handle = tokio::spawn(make_fut());
-        let exit_kind = match handle.await {
+        match handle.await {
             Err(e) if e.is_panic() => {
                 tracing::error!("Background task '{}' panicked: {:?}", name, e);
-                services::task_registry::ExitKind::Panic
             }
-            Err(e) => {
-                tracing::error!("Background task '{}' join error: {:?}", name, e);
-                services::task_registry::ExitKind::JoinError
-            }
-            Ok(()) => {
-                tracing::warn!("Background task '{}' exited normally", name);
-                services::task_registry::ExitKind::Normal
-            }
-        };
-        task_state.mark_exited(unix_now(), exit_kind);
+            Err(e) => tracing::error!("Background task '{}' join error: {:?}", name, e),
+            Ok(()) => tracing::warn!("Background task '{}' exited normally", name),
+        }
 
         if started.elapsed() >= HEALTHY_RUNTIME {
             backoff = MIN_BACKOFF;
@@ -297,16 +273,9 @@ where
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
         tracing::warn!("supervise '{}': restarting in {:?}", name, backoff);
-        task_state.mark_backoff(backoff.as_millis() as u64);
+        task_state.ended(backoff);
         tokio::time::sleep(backoff).await;
     }
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// `--sanitize-db-for-debug`: copy the live database
@@ -849,10 +818,6 @@ async fn async_main() {
             get(handlers::library::search::api_series_detail),
         )
         .route(
-            "/api/library/folder",
-            post(handlers::library::crud::set_folder),
-        )
-        .route(
             "/api/library/refresh",
             post(handlers::library::crud::refresh_series),
         )
@@ -863,14 +828,6 @@ async fn async_main() {
         .route(
             "/api/library/episode-monitoring",
             post(handlers::library::crud::set_episode_monitoring),
-        )
-        .route(
-            "/api/library/allow-upgrades",
-            post(handlers::library::crud::set_allow_upgrades),
-        )
-        .route(
-            "/api/library/allow-pt-upgrades",
-            post(handlers::library::crud::set_allow_pt_upgrades),
         )
         .route(
             "/api/library/search-overrides",
@@ -984,10 +941,6 @@ async fn async_main() {
             "/api/series/{anilist_id}/episodes",
             get(handlers::library::episodes::series_episodes_json),
         )
-        .route(
-            "/api/library/folders",
-            get(handlers::library::crud::list_folders),
-        )
         .route("/api/grab", post(handlers::search::grab_release))
         // Interactive file picker.
         .route("/api/grab/preview", post(handlers::grab::grab_preview))
@@ -1007,9 +960,6 @@ async fn async_main() {
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
         // Answers a key with the `search` scope too.
         .route("/api/search/page", get(handlers::search::search_page_api))
-        // The download queue as JSON; the Activity page uses
-        // `/downloads/queue`.
-        .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
         // The queue's rows, for the page's five-second poll.
         .route(
@@ -1069,10 +1019,6 @@ async fn async_main() {
         .route(
             "/api/backup/download",
             get(handlers::system::backup::api_backup_download),
-        )
-        .route(
-            "/api/backup/run",
-            post(handlers::system::backup::api_backup_run),
         )
         .route(
             "/api/tasks/backup",
@@ -1154,10 +1100,6 @@ async fn async_main() {
             post(handlers::settings::indexers::settings_indexers_delete),
         )
         .route(
-            "/settings/indexers/section",
-            get(handlers::settings::indexers::settings_indexers_section),
-        )
-        .route(
             "/settings/indexers/add-form",
             get(handlers::settings::indexers::settings_indexers_add_form),
         )
@@ -1174,10 +1116,6 @@ async fn async_main() {
             get(handlers::settings::indexers::settings_indexers_nyaa_form),
         )
         .route(
-            "/settings/indexers/test-rss",
-            post(handlers::settings::indexers::settings_indexers_test_rss),
-        )
-        .route(
             "/api/indexers/test",
             post(handlers::settings::indexers::settings_indexers_test_stateless),
         )
@@ -1190,20 +1128,12 @@ async fn async_main() {
             post(handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_delete),
         )
         .route(
-            "/settings/direct-rss-feeds/test",
-            post(handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_test),
-        )
-        .route(
             "/settings/download-clients/upsert",
             post(handlers::settings::download_clients::settings_download_clients_upsert),
         )
         .route(
             "/settings/download-clients/delete",
             post(handlers::settings::download_clients::settings_download_clients_delete),
-        )
-        .route(
-            "/settings/download-clients/set-default",
-            post(handlers::settings::download_clients::settings_download_clients_set_default),
         )
         .route(
             "/api/download-clients/test",
@@ -1230,16 +1160,8 @@ async fn async_main() {
             get(handlers::system::notifications::notifications_edit_form),
         )
         .route(
-            "/system/notifications/section",
-            get(handlers::system::notifications::notifications_section),
-        )
-        .route(
             "/system/notifications/add-form",
             get(handlers::system::notifications::notifications_add_form),
-        )
-        .route(
-            "/api/download-clients/section",
-            get(handlers::settings::download_clients::settings_download_clients_section),
         )
         .route(
             "/settings/download-clients/{id}/edit-form",
@@ -1344,13 +1266,11 @@ async fn async_main() {
             "/api/system/reload-anibridge",
             post(handlers::system::api_anibridge_reload),
         )
-        .route("/api/system/tasks", get(handlers::system::api_system_tasks))
         // The calendar page; the iCal feed is in `calendar_routes`.
         .route("/calendar", get(handlers::calendar::page))
         .route("/wanted", get(handlers::wanted::page))
         .route("/wanted/search-menu", get(handlers::wanted::search_menu))
         .route("/api/wanted/search", post(handlers::wanted::search))
-        .route("/api/logs/poll", get(handlers::system::api_logs_poll))
         // The same entries as table rows, for the Logs tab's live poll.
         .route("/system/logs/rows", get(handlers::system::logs_rows))
         .route("/api/logs/clear", post(handlers::system::api_logs_clear))

@@ -1,23 +1,17 @@
-//! Settings → Direct RSS feeds: upsert and delete (redirecting to the
-//! indexers tab) and a JSON Test endpoint.
-//!
-//! The Test endpoint always answers the JSON envelope
-//! (`DirectRssFeedTestResponse`): a bare-string error parses as `{}` in
-//! the frontend and leaves the test pill spinning.
+//! Settings → Direct RSS feeds: upsert and delete, redirecting to the
+//! indexers tab.
 
-use axum::{Form, Json, extract::State, response::Response};
+use axum::{Form, extract::State, response::Response};
 use axum_htmx::HxRequest;
 use serde::Deserialize;
 
 use crate::handlers::responses::htmx_aware_redirect;
 
 use crate::AppState;
-use crate::models::direct_rss_feeds::{
-    DirectRssFeedForm, delete, get_by_id, insert, set_detected_protocol, update,
-};
+use crate::models::direct_rss_feeds::{DirectRssFeedForm, delete, get_by_id, insert, update};
 use crate::models::log::LogCategory;
 use crate::services::logger;
-use crate::services::rss::{RssSource, feed};
+use crate::services::rss::feed;
 
 /// Create (`id` None) or update a `direct_rss_feeds` row.
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -36,13 +30,6 @@ pub struct DirectRssFeedUpsertForm {
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct DirectRssFeedDeleteForm {
     pub id: i64,
-}
-
-/// Test a saved feed by `id`, or a URL before saving. `id` wins.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct DirectRssFeedTestForm {
-    pub id: Option<i64>,
-    pub url: Option<String>,
 }
 
 fn parse_optional_i64(s: &Option<String>) -> Option<i64> {
@@ -92,10 +79,10 @@ pub async fn settings_direct_rss_feeds_upsert(
             "/settings?tab=indexers&err=This+feed+was+deleted.+Nothing+was+saved.",
         );
     }
-    // A client pin must match the protocol the Test detected, or the
-    // mismatch only fails at grab time. A feed never tested has none, so
-    // its first save (and every insert: the Add form has no client
-    // picker) is unchecked. A failed read refuses the save.
+    // A client pin must match the protocol the last sync saw, or the
+    // mismatch only fails at grab time. A feed not read yet has none, so
+    // it is unchecked, as is every insert: the Add form has no client
+    // picker. A failed read refuses the save.
     if let (Some(id), Some(client_id)) = (form.id, download_client_id) {
         let feed_row = match get_by_id(&state.db, id).await {
             Ok(Some(row)) => Some(row),
@@ -230,100 +217,6 @@ pub async fn settings_direct_rss_feeds_delete(
     }
 }
 
-/// The envelope every Test answer uses, so the frontend toast can finish
-/// on every branch.
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct DirectRssFeedTestResponse {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub item_count: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_title: Option<String>,
-    /// `"torrent"` / `"usenet"`, from the first item's enclosure URL. Feeds
-    /// the protocol guard on save.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detected_protocol: Option<String>,
-}
-
-#[utoipa::path(
-    post,
-    path = "/settings/direct-rss-feeds/test",
-    tag = "Settings",
-    summary = "Test-fetch a direct RSS feed",
-    description = "Fires a single fetch against the supplied URL (or the URL of the row identified by `id`) and returns a JSON envelope describing the result: item count, first item's title, and the detected protocol (torrent/usenet) inferred from the first item's enclosure shape. Used by the Settings → Direct RSS feeds form's Test button.",
-    responses(
-        (status = 200, description = "Test result envelope", body = DirectRssFeedTestResponse),
-    ),
-)]
-pub async fn settings_direct_rss_feeds_test(
-    State(state): State<AppState>,
-    Json(form): Json<DirectRssFeedTestForm>,
-) -> Json<DirectRssFeedTestResponse> {
-    // The saved URL wins over the form's, so a saved feed tests what is
-    // stored.
-    let url = if let Some(id) = form.id {
-        match get_by_id(&state.db, id).await {
-            Ok(Some(row)) => row.url,
-            _ => {
-                return Json(DirectRssFeedTestResponse {
-                    ok: false,
-                    error: Some(format!("No direct_rss_feeds row with id={id}")),
-                    item_count: None,
-                    first_title: None,
-                    detected_protocol: None,
-                });
-            }
-        }
-    } else if let Some(url) = form.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        url.to_string()
-    } else {
-        return Json(DirectRssFeedTestResponse {
-            ok: false,
-            error: Some("Test request missing both id and url".into()),
-            item_count: None,
-            first_title: None,
-            detected_protocol: None,
-        });
-    };
-
-    let source = RssSource::UserFeed {
-        id: form.id.unwrap_or(0),
-        name: "test".to_string(),
-    };
-    match feed::fetch_user_feed(&url, source).await {
-        Ok(items) => {
-            let count = items.len() as i32;
-            let first_title = items.first().map(|i| i.title.clone());
-            let detected_protocol = items
-                .first()
-                .and_then(crate::services::rss::item_protocol)
-                .map(str::to_string);
-
-            // Stored for the save's protocol guard.
-            if let (Some(id), Some(proto)) = (form.id, detected_protocol.as_deref()) {
-                let _ = set_detected_protocol(&state.db, id, proto).await;
-            }
-
-            Json(DirectRssFeedTestResponse {
-                ok: true,
-                error: None,
-                item_count: Some(count),
-                first_title,
-                detected_protocol,
-            })
-        }
-        Err(err) => Json(DirectRssFeedTestResponse {
-            ok: false,
-            error: Some(err),
-            item_count: None,
-            first_title: None,
-            detected_protocol: None,
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,21 +314,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_endpoint_rejects_a_file_url_without_fetching() {
-        let state = build_test_app_state(in_memory_pool().await, None);
-        let resp = settings_direct_rss_feeds_test(
-            State(state),
-            Json(DirectRssFeedTestForm {
-                id: None,
-                url: Some("file:///etc/passwd".into()),
-            }),
-        )
-        .await;
-        assert!(!resp.0.ok);
-        assert!(resp.0.error.unwrap().contains("http://"));
-    }
-
-    #[tokio::test]
     async fn upsert_persists_new_row_then_lists_via_get_by_id() {
         let db = in_memory_pool().await;
         let state = build_test_app_state(db.clone(), None);
@@ -459,35 +337,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "SubsPlease 1080p");
         assert!(rows[0].enabled);
-    }
-
-    #[tokio::test]
-    async fn test_endpoint_returns_json_envelope_with_error_for_missing_id() {
-        let state = build_test_app_state(in_memory_pool().await, None);
-        let resp = settings_direct_rss_feeds_test(
-            State(state),
-            Json(DirectRssFeedTestForm {
-                id: Some(9999),
-                url: None,
-            }),
-        )
-        .await;
-        assert!(!resp.0.ok);
-        assert!(resp.0.error.unwrap().contains("9999"));
-    }
-
-    #[tokio::test]
-    async fn test_endpoint_rejects_request_without_id_or_url() {
-        let state = build_test_app_state(in_memory_pool().await, None);
-        let resp = settings_direct_rss_feeds_test(
-            State(state),
-            Json(DirectRssFeedTestForm {
-                id: None,
-                url: None,
-            }),
-        )
-        .await;
-        assert!(!resp.0.ok);
     }
 
     #[tokio::test]
@@ -651,7 +500,7 @@ mod tests {
         )
         .await
         .unwrap();
-        // detected_protocol is empty (no Test ran).
+        // detected_protocol is empty (never read).
 
         let state = build_test_app_state(db.clone(), None);
         let _ = settings_direct_rss_feeds_upsert(

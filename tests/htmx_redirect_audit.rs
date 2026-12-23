@@ -29,8 +29,8 @@ const EXPECTED_REDIRECTS: &[(&str, usize)] = &[
     ("src/handlers/downloads.rs", 1),
     // CF deletes, `!is_htmx` arms.
     ("src/handlers/settings/custom_formats.rs", 2),
-    // Download client save, delete, set-default and delete error, `!is_htmx` arms.
-    ("src/handlers/settings/download_clients.rs", 4),
+    // Download client save, delete and delete error, `!is_htmx` arms.
+    ("src/handlers/settings/download_clients.rs", 3),
     // Indexers, `!is_htmx` arms.
     ("src/handlers/settings/indexers.rs", 3),
     // Group delete, `!is_htmx` arms.

@@ -606,12 +606,6 @@ pub struct RemoveSeriesForm {
     add_exclusion: Option<bool>,
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SetFolderForm {
-    series_id: i64,
-    folder_name: String,
-}
-
 /// The series page's Refresh and scan button.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct RefreshSeriesForm {
@@ -630,20 +624,6 @@ pub struct SetEpisodeMonitoringForm {
     series_id: i64,
     episode_number: i32,
     monitored: bool,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SetAllowUpgradesForm {
-    series_id: i64,
-    allow: bool,
-}
-
-/// Toggles `series.allow_pt_upgrades`: whether the upgrade sweep may take
-/// a private-tracker release for this series.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SetAllowPtUpgradesForm {
-    series_id: i64,
-    allow: bool,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

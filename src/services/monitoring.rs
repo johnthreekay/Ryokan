@@ -484,82 +484,6 @@ async fn settle(db: &SqlitePool, series_id: i64, facts: &Facts) -> Result<(), St
         .map_err(|e| e.to_string())
 }
 
-/// The episodes in a series' folder as its mode reads them, for a caller
-/// about to point the series at another folder ([`folder_changed`]).
-/// Empty for a mode that does not look at the folder.
-pub async fn episodes_on_disk(db: &SqlitePool, row: &series::Series) -> HashSet<i32> {
-    if reads_disk(row.monitor_mode_enum()) {
-        OnDisk::read(db, row).await.episodes
-    } else {
-        HashSet::new()
-    }
-}
-
-/// A series was pointed at another folder. The rows stand, except for
-/// episodes in one folder and not the other, which are decided again as
-/// the mode reads the new folder. Applying the mode afresh would undo
-/// hand-set episodes. The rows of a season request are not the folder's,
-/// and all stand. `before` is [`episodes_on_disk`] for the old folder.
-pub async fn folder_changed(
-    db: &SqlitePool,
-    series_id: i64,
-    before: &HashSet<i32>,
-) -> Result<MonitoringSummary, String> {
-    let Some(tracked) = series::get_by_id(db, series_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("Series not found".to_string());
-    };
-    let requested = series::is_monitored_by_part(db, series_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if reads_disk(tracked.monitor_mode_enum()) && !requested {
-        let scan = OnDisk::read(db, &tracked).await;
-        let _guard = MONITOR_LOCK.lock().await;
-        let Some(row) = series::get_by_id(db, series_id)
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Err("Series not found".to_string());
-        };
-        let mode = row.monitor_mode_enum();
-        let cached = cached_detail(db, row.id).await;
-        let known = known_episodes(db, &row, cached.as_ref()).await;
-        let future_after = match mode {
-            MonitorMode::Future => monitoring::future_after(db, row.id)
-                .await
-                .map_err(|e| e.to_string())?,
-            _ => None,
-        };
-        let facts = Facts {
-            mode,
-            ended: has_ended(&row.status),
-            aired: aired_through(db, &row, &known).await,
-            on_disk: OnDisk::current(Some(scan), db, &row, mode).await,
-            future_after,
-        };
-        let decided: Vec<EpisodeMonitorState> = before
-            .symmetric_difference(&facts.on_disk.episodes)
-            .copied()
-            .filter(|ep| (1..=known.total).contains(ep))
-            .filter_map(|ep| {
-                facts
-                    .decide(ep, false)
-                    .map(|monitored| EpisodeMonitorState {
-                        episode_number: ep,
-                        monitored,
-                    })
-            })
-            .collect();
-        monitoring::put_states_as(db, row.id, &decided, |ep| facts.provisional(ep))
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    // And the rows an episode count the new folder goes with may lack.
-    ensure_series_monitoring_rows(db, &tracked).await
-}
-
 /// Give every episode that has aired since its series' rows were last
 /// looked at the row its mode says, and return how many series were
 /// written to. For the pages that read the whole library's rows (Wanted,
@@ -1684,29 +1608,6 @@ mod row_tests {
             request(&db, id, false, part(6, Some(7))).await;
             assert_eq!(monitored(&db, id).await, [6, 7]);
         }
-    }
-
-    /// The part's mode reads "Existing Episodes", and its rows still don't
-    /// come from the folder: another one takes none of them away.
-    #[tokio::test]
-    async fn another_folder_leaves_a_requested_part_alone() {
-        let db = in_memory_pool().await;
-        let id = airing_series(&db, 21, Some(12)).await;
-        request(&db, id, true, part(3, Some(5))).await;
-        // Episode 3 had been downloaded into the old folder.
-        folder_changed(&db, id, &HashSet::from([1, 3]))
-            .await
-            .unwrap();
-        assert_eq!(monitored(&db, id).await, [3, 4, 5]);
-        // Under the mode as a person picks it, the folder decides.
-        choose(&db, id, MonitorMode::Existing).await;
-        monitoring::set_episode_monitored(&db, id, 3, true)
-            .await
-            .unwrap();
-        folder_changed(&db, id, &HashSet::from([1, 3]))
-            .await
-            .unwrap();
-        assert!(monitored(&db, id).await.is_empty());
     }
 
     /// An episode that has aired since its series' rows were written

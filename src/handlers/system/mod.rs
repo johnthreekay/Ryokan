@@ -698,7 +698,7 @@ pub async fn debug_settings_submit(
     Html(template.render().unwrap_or_default())
 }
 
-#[derive(Deserialize, utoipa::IntoParams)]
+#[derive(Deserialize)]
 pub struct LogPollQuery {
     after: Option<i64>,
     level: Option<String>,
@@ -711,43 +711,6 @@ pub struct LogPollQuery {
     to: Option<String>,
 }
 
-#[utoipa::path(
-    get,
-    path = "/api/logs/poll",
-    tag = "System",
-    summary = "Poll log entries",
-    description = "Retrieve recent log entries, optionally filtered by level, category, and a message search. Supports long-polling via the `after` parameter.",
-    params(LogPollQuery),
-    responses(
-        (status = 200, description = "Log entries", body = Vec<log::LogEntry>),
-    ),
-)]
-pub async fn api_logs_poll(
-    State(state): State<AppState>,
-    Query(params): Query<LogPollQuery>,
-) -> Json<Vec<log::LogEntry>> {
-    let after_id = params.after.unwrap_or(0);
-    let from = params
-        .from
-        .as_deref()
-        .and_then(|t| log::time_bound(t, false));
-    let to = params.to.as_deref().and_then(|t| log::time_bound(t, true));
-    // Filters are applied in SQL, so the 3 s poll reads only matching rows.
-    let entries = log::entries_after(
-        &state.db,
-        after_id,
-        100,
-        params.level.as_deref(),
-        params.category.as_deref(),
-        params.search.as_deref(),
-        (from.as_deref(), to.as_deref()),
-    )
-    .await
-    .unwrap_or_default();
-
-    Json(entries)
-}
-
 /// The Logs table's rows on their own, for the live poll.
 #[derive(Template)]
 #[template(path = "partials/system/log_rows.html")]
@@ -756,14 +719,29 @@ struct LogRowsPartial {
 }
 
 /// `GET /system/logs/rows`: the entries newer than `after` that match
-/// the page's filters, as table rows, newest first. `/api/logs/poll` is
-/// the same query as JSON. Rendered server-side so the row markup lives
-/// only in the template.
+/// the page's filters, as table rows, newest first. Rendered here so the
+/// row markup lives only in the template.
 pub async fn logs_rows(
     State(state): State<AppState>,
     Query(params): Query<LogPollQuery>,
 ) -> Html<String> {
-    let Json(logs) = api_logs_poll(State(state), Query(params)).await;
+    let from = params
+        .from
+        .as_deref()
+        .and_then(|t| log::time_bound(t, false));
+    let to = params.to.as_deref().and_then(|t| log::time_bound(t, true));
+    // Filters are applied in SQL, so the 3 s poll reads only matching rows.
+    let logs = log::entries_after(
+        &state.db,
+        params.after.unwrap_or(0),
+        100,
+        params.level.as_deref(),
+        params.category.as_deref(),
+        params.search.as_deref(),
+        (from.as_deref(), to.as_deref()),
+    )
+    .await
+    .unwrap_or_default();
     Html(LogRowsPartial { logs }.render().unwrap_or_default())
 }
 
@@ -1629,36 +1607,12 @@ pub async fn api_force_upgrade_search(
     .await?
 }
 
-/// The `/api/system/tasks` response, typed so the OpenAPI spec shows its
-/// fields.
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct SystemTasksResponse {
-    pub tasks: Vec<crate::services::task_registry::TaskSnapshot>,
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/system/tasks",
-    tag = "System",
-    summary = "Snapshot every supervised background task's lifecycle state",
-    description = "Returns one entry per task registered with the supervisor — name, current status (running / backoff), unix-seconds start of the current iteration, last exit (timestamp + cause: panic / join_error / normal), iteration exit count, and the configured backoff duration in milliseconds. Read-only snapshot; no side effects. The System page polls this for the task-status table; ops can also curl it for a quick health check (`curl /api/system/tasks | jq '.tasks[] | select(.status == \"backoff\")'` surfaces every task that's currently in a crash-loop respawn delay).",
-    responses(
-        (status = 200, description = "Snapshot of every registered task", body = SystemTasksResponse),
-    ),
-)]
-pub async fn api_system_tasks(State(state): State<AppState>) -> Json<SystemTasksResponse> {
-    let tasks = state.tasks.snapshot().await;
-    Json(SystemTasksResponse { tasks })
-}
-
 pub mod backup;
 pub mod manual_import;
 pub mod notifications;
 
 #[cfg(test)]
 mod endpoint_tests;
-#[cfg(test)]
-mod tasks_endpoint_tests;
 #[cfg(test)]
 mod tests;
 

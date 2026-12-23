@@ -697,7 +697,7 @@ async fn persist_matrix(
 }
 
 /// The notifications section (cards and modals), returned by htmx
-/// upsert / delete and `GET /system/notifications/section`.
+/// upsert / delete.
 #[derive(Template)]
 #[template(path = "partials/system/notifications/list.html")]
 struct NotificationSectionPartial {
@@ -738,16 +738,6 @@ impl NotificationEditFormPartial {
     fn into_html_ok(self) -> Response {
         Html(self.render().unwrap_or_default()).into_response()
     }
-}
-
-/// `GET /system/notifications/section`: the section alone.
-pub async fn notifications_section(State(state): State<AppState>) -> Response {
-    let providers = load_provider_views(&state.db).await;
-    NotificationSectionPartial {
-        notification_providers: providers,
-        notification_event_toggles: matrix_view(&state.db, None).await,
-    }
-    .into_html_ok()
 }
 
 /// `GET /system/notifications/add-form`: a fresh Add modal body, fetched
@@ -1339,7 +1329,11 @@ mod tests {
             let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
             String::from_utf8(bytes.unwrap().to_vec()).unwrap()
         };
-        let section = read(notifications_section(State(state.clone())).await).await;
+        let section = NotificationSectionPartial {
+            notification_providers: load_provider_views(&state.db).await,
+            notification_event_toggles: matrix_view(&state.db, None).await,
+        };
+        let section = read(section.into_html_ok()).await;
         assert!(
             section.contains("notif-kind-pill-kodi\">Kodi<"),
             "{section}"

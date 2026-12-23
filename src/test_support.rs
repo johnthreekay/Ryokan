@@ -938,7 +938,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/__test/connection-test-fixture",
                 get(connection_test_fixture),
             )
-            .route("/__test/progress-toast-fixture", get(progress_toast_fixture))
+            .route(
+                "/__test/progress-toast-fixture",
+                get(progress_toast_fixture),
+            )
             .route("/__test/progress-emit", post(progress_seed_events))
             .route("/__test/hx-on-fixture", get(hx_on_fixture))
             .route("/__test/hx-on-reject", post(hx_on_reject))
@@ -994,7 +997,6 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/downloads/queue",
                 get(crate::handlers::downloads::downloads_queue),
             )
-            .route("/api/torrents", get(crate::handlers::search::get_torrents))
             .route(
                 "/api/downloads/pause",
                 post(crate::handlers::downloads::api_pause_torrent),
@@ -1021,10 +1023,7 @@ window.addEventListener('DOMContentLoaded', function () {
             )
             // The real Settings page, so the tests render the real
             // templates.
-            .route(
-                "/settings",
-                get(crate::handlers::settings::settings_page),
-            )
+            .route("/settings", get(crate::handlers::settings::settings_page))
             // The top-level pages, for the boosted-navigation tests.
             .route("/", get(crate::handlers::library::pages::index))
             // First-run library step
@@ -1142,16 +1141,14 @@ window.addEventListener('DOMContentLoaded', function () {
                 post(crate::handlers::settings::indexers::settings_indexers_upsert),
             )
             .route(
-                "/settings/indexers/section",
-                axum::routing::get(crate::handlers::settings::indexers::settings_indexers_section),
-            )
-            .route(
                 "/settings/indexers/add-form",
                 axum::routing::get(crate::handlers::settings::indexers::settings_indexers_add_form),
             )
             .route(
                 "/settings/indexers/{id}/edit-form",
-                axum::routing::get(crate::handlers::settings::indexers::settings_indexers_edit_form),
+                axum::routing::get(
+                    crate::handlers::settings::indexers::settings_indexers_edit_form,
+                ),
             )
             // The Settings dialogs' endpoints (`settings-modals.spec.js`).
             // A missing route is an empty 404, which Firefox renders as
@@ -1188,10 +1185,6 @@ window.addEventListener('DOMContentLoaded', function () {
             .route(
                 "/settings/download-clients/delete",
                 post(crate::handlers::settings::download_clients::settings_download_clients_delete),
-            )
-            .route(
-                "/settings/download-clients/set-default",
-                post(crate::handlers::settings::download_clients::settings_download_clients_set_default),
             )
             .route(
                 "/settings/custom-formats/delete",

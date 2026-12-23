@@ -430,7 +430,7 @@ async fn a_failed_backup_and_a_task_that_keeps_stopping_are_listed() {
         .unwrap();
     let task = state.tasks.register("rss_sync").await;
     // The first stop, which is over in seconds.
-    task.mark_backoff(10_000);
+    task.ended(Duration::from_secs(10));
     let cfg = Config {
         backup_schedule: "daily".to_string(),
         ..fine(dir.path())
@@ -438,7 +438,7 @@ async fn a_failed_backup_and_a_task_that_keeps_stopping_are_listed() {
     let issues = checks::all(&state, &cfg, false).await;
     assert_eq!(found(&issues), [("backup-failed", Level::Warning)]);
     assert_eq!(issues[0].message, "The last backup failed: no space left.");
-    task.mark_backoff(40_000);
+    task.ended(Duration::from_secs(40));
     let issues = checks::all(&state, &cfg, false).await;
     assert!(issues.iter().any(|i| i.check == "background-task"));
 }

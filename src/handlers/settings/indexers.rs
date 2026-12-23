@@ -3,7 +3,7 @@
 
 use askama::Template;
 use axum::{
-    Form, Json,
+    Form,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Redirect, Response},
@@ -624,108 +624,13 @@ pub async fn settings_indexers_delete(
     }
 }
 
-// ── Test RSS feed for indexers ──────────────────────────────────────
-
-/// Both Test buttons' answer for an indexer Ryokan never asks
+/// The Test button's answer for an indexer Ryokan never asks
 /// (`Indexer::is_searched`).
 const NOTHING_TO_SEARCH: &str = "Ryokan doesn't search this indexer. It lists no category for video. To search it anyway, fill in Categories.";
 
-/// The indexer-RSS Test request: one empty-`q` `?t=tvsearch` against the
-/// saved row, answering the item count and first title.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct IndexerRssTestForm {
-    pub id: i64,
-}
-
-/// The indexer-RSS Test answer, shaped like the direct feeds' so the
-/// toast shares its renderer.
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct IndexerRssTestResponse {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub item_count: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_title: Option<String>,
-}
-
-#[utoipa::path(
-    post,
-    path = "/settings/indexers/test-rss",
-    tag = "Settings",
-    summary = "Test-fetch an indexer's RSS endpoint",
-    description = "Fires the same request the next RSS poll would (`?t=tvsearch` with empty `q`, asking for anime plus Movies or XXX when a tracked series needs them, or the indexer's Categories override) against the indexer identified by id and returns a JSON envelope describing the result: item count and first item's title. Used by the Settings → Indexers form's per-row Test RSS button. Indexer protocol kind is already known from the row (torznab/newznab → torrent/usenet) so no protocol detection step is needed here, unlike the direct-feed Test.",
-    responses(
-        (status = 200, description = "Test result envelope", body = IndexerRssTestResponse),
-    ),
-)]
-pub async fn settings_indexers_test_rss(
-    State(state): State<AppState>,
-    Json(form): Json<IndexerRssTestForm>,
-) -> Json<IndexerRssTestResponse> {
-    // The cached indexer, so the test reuses the sync path's client and
-    // cooldown state.
-    let snapshot = state.indexers.read().await.clone();
-    let Some(indexer) = snapshot.iter().find(|i| i.id() == form.id).cloned() else {
-        return Json(IndexerRssTestResponse {
-            ok: false,
-            error: Some(format!(
-                "Indexer id={} not in cache (try Save before Test, or check Enabled)",
-                form.id
-            )),
-            item_count: None,
-            first_title: None,
-        });
-    };
-
-    if !indexer.is_searched() {
-        return Json(IndexerRssTestResponse {
-            ok: false,
-            error: Some(NOTHING_TO_SEARCH.to_string()),
-            item_count: None,
-            first_title: None,
-        });
-    }
-    let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
-    match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
-        Ok(items) => {
-            let count = items.len() as i32;
-            let first_title = items.first().map(|i| i.title.clone());
-            Json(IndexerRssTestResponse {
-                ok: true,
-                error: None,
-                item_count: Some(count),
-                first_title,
-            })
-        }
-        Err(err) => Json(IndexerRssTestResponse {
-            ok: false,
-            error: Some(err),
-            item_count: None,
-            first_title: None,
-        }),
-    }
-}
-
 // ── Modal-form GET endpoints ──────────────────────────────────────
 //
-// `/settings/indexers/section` re-renders the whole section; the two
-// form-body endpoints fill `#indexer-modal-body`.
-
-#[utoipa::path(
-    get,
-    path = "/settings/indexers/section",
-    tag = "Settings",
-    summary = "Render the Indexers section partial",
-    description = "Returns the catalog grid + existing-indexer cards + shared modal fragment that lives at #indexer-section on the Indexers tab. Mirrors `/api/download-clients/section`.",
-    responses(
-        (status = 200, description = "HTML fragment"),
-    ),
-)]
-pub async fn settings_indexers_section(State(state): State<AppState>) -> Response {
-    render_section(&state).await
-}
+// They fill `#indexer-modal-body`.
 
 #[utoipa::path(
     get,
@@ -820,10 +725,10 @@ pub struct IndexerStatelessTestForm {
     path = "/api/indexers/test",
     tag = "Settings",
     summary = "Test-fetch a torznab/newznab indexer (stateless)",
-    description = "Stateless variant of `/settings/indexers/test-rss` that accepts form fields instead of an id, so the Add/Edit modal can probe an unsaved row. Builds a transient TorznabIndexer from the supplied URL + API key and runs an empty-q tvsearch against it. Returns the JSON test envelope with item count + first title or the error message. Toast-rendered on the frontend.",
+    description = "Takes the form's fields, so the Add/Edit modal can probe an unsaved row. Runs the search the next RSS poll would against the supplied URL and API key. The `HX-Trigger` header carries the result for a toast: the item count and first title, or the error.",
     request_body = IndexerStatelessTestForm,
     responses(
-        (status = 200, description = "Test result envelope", body = IndexerRssTestResponse),
+        (status = 200, description = "Tested; the result is in `HX-Trigger`"),
     ),
 )]
 pub async fn settings_indexers_test_stateless(

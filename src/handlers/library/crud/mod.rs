@@ -56,8 +56,7 @@ use super::search::{AutoSearchQuery, auto_search_series};
 use super::{
     AddBody, AddSeriesForm, BulkManualOverrideForm, LibraryContains, LibraryContainsQuery,
     LibraryEntry, LibraryListQuery, ReclassifyEpisodeForm, RefreshSeriesForm, RemoveSeriesForm,
-    SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm,
-    SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
+    SetEpisodeMonitoringForm, SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
 };
 
 #[utoipa::path(
@@ -573,67 +572,6 @@ async fn remove_one(
         "folder_detail": folder_detail,
         "jellyfin": jellyfin_status,
     })))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/library/folder",
-    tag = "Library",
-    summary = "Set series folder name",
-    description = "Set the media library folder name for a tracked series.",
-    request_body = SetFolderForm,
-    responses(
-        (status = 200, description = "Folder updated", body = serde_json::Value),
-        (status = 400, description = "Not a usable folder name"),
-        (status = 404, description = "No such series"),
-        (status = 409, description = "Another series uses that folder"),
-        (status = 500, description = "Database error"),
-    ),
-)]
-pub async fn set_folder(
-    State(state): State<AppState>,
-    Json(form): Json<SetFolderForm>,
-) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let sanitized = crate::services::media::sanitize_folder_name(&form.folder_name);
-    if sanitized.is_empty() || sanitized != form.folder_name {
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "Invalid folder name".to_string(),
-        ));
-    }
-
-    let db_error = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    let Some(row) = series::get_by_id(&state.db, form.series_id)
-        .await
-        .map_err(db_error)?
-    else {
-        return Err((
-            axum::http::StatusCode::NOT_FOUND,
-            "Series not found".to_string(),
-        ));
-    };
-    // Two series in one folder read each other's files, and deleting or
-    // upgrading one recycles the other's episodes.
-    if let Some(other) = series::other_series_in_folder(&state.db, form.series_id, &sanitized)
-        .await
-        .map_err(db_error)?
-    {
-        return Err((
-            axum::http::StatusCode::CONFLICT,
-            format!("{other} already uses that folder."),
-        ));
-    }
-
-    // Not a mode change: only episodes on disk in one folder and not the
-    // other are decided again (`monitoring::folder_changed`).
-    let before = monitoring_service::episodes_on_disk(&state.db, &row).await;
-    series::update_folder(&state.db, form.series_id, &sanitized)
-        .await
-        .map_err(db_error)?;
-    let _ = monitoring_service::folder_changed(&state.db, form.series_id, &before).await;
-    // `.plexmatch` lists the folder's episode files.
-    crate::services::plexmatch::sync_series(&state.db, form.series_id).await;
-    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 /// Refresh and scan (Sonarr's "Refresh & Scan"): fetch the series'
@@ -1200,97 +1138,6 @@ pub async fn set_episode_monitoring(
             "monitored_count": monitored_count,
             "total_count": total_count,
             "all_monitored": all_monitored,
-        }))
-        .into_response())
-    }
-}
-
-/// Toggle the per-series upgrade opt-in. Off, the upgrade sweep skips the
-/// series.
-#[utoipa::path(
-    post,
-    path = "/api/library/allow-upgrades",
-    tag = "Library",
-    summary = "Toggle series upgrade opt-in",
-    description = "Enable or disable automated upgrades for a single tracked series.",
-    request_body = SetAllowUpgradesForm,
-    responses(
-        (status = 200, description = "Allow-upgrades toggled", body = serde_json::Value),
-        (status = 500, description = "Database error"),
-    ),
-)]
-pub async fn set_allow_upgrades(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<SetAllowUpgradesForm>,
-) -> Result<Response, (StatusCode, String)> {
-    series::update_allow_upgrades(&state.db, form.series_id, form.allow)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    logger::info(
-        &state.db,
-        LogCategory::Library,
-        &format!(
-            "Upgrade opt-in for series {} set to {}",
-            form.series_id, form.allow
-        ),
-        "",
-    )
-    .await;
-    // HTMX: an empty 200 (the checkbox already shows the state).
-    // Otherwise JSON; the body is form-encoded either way.
-    if is_htmx {
-        Ok(StatusCode::OK.into_response())
-    } else {
-        Ok(Json(serde_json::json!({
-            "ok": true,
-            "series_id": form.series_id,
-            "allow_upgrades": form.allow,
-        }))
-        .into_response())
-    }
-}
-
-/// Toggle the per-series private-tracker upgrade opt-in (default off).
-/// Off, the upgrade sweep never picks a private-tracker release for the
-/// series. First grabs and manual searches aren't gated.
-#[utoipa::path(
-    post,
-    path = "/api/library/allow-pt-upgrades",
-    tag = "Library",
-    summary = "Toggle series PT upgrade opt-in",
-    description = "Enable or disable private-tracker-sourced upgrades for a single tracked series. Default off — when off, the upgrade sweep skips upgrade candidates whose source indexer is marked private (`indexers.is_private_tracker = 1`). Initial grabs and manual searches aren't affected.",
-    request_body = SetAllowPtUpgradesForm,
-    responses(
-        (status = 200, description = "PT upgrade opt-in toggled", body = serde_json::Value),
-        (status = 500, description = "Database error"),
-    ),
-)]
-pub async fn set_allow_pt_upgrades(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<SetAllowPtUpgradesForm>,
-) -> Result<Response, (StatusCode, String)> {
-    series::update_allow_pt_upgrades(&state.db, form.series_id, form.allow)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    logger::info(
-        &state.db,
-        LogCategory::Library,
-        &format!(
-            "PT upgrade opt-in for series {} set to {}",
-            form.series_id, form.allow
-        ),
-        "",
-    )
-    .await;
-    if is_htmx {
-        Ok(StatusCode::OK.into_response())
-    } else {
-        Ok(Json(serde_json::json!({
-            "ok": true,
-            "series_id": form.series_id,
-            "allow_pt_upgrades": form.allow,
         }))
         .into_response())
     }
@@ -1972,25 +1819,6 @@ pub async fn reclassify_episode(
         "needs_review": result.needs_review,
     }))
     .into_response())
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/library/folders",
-    tag = "Library",
-    summary = "List media folders",
-    description = "List existing folder names under the configured media root directory.",
-    responses(
-        (status = 200, description = "Folder list", body = Vec<String>),
-    ),
-)]
-pub async fn list_folders(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<String>>, (axum::http::StatusCode, String)> {
-    let cfg = config::get_config(&state.db).await.ok().flatten();
-    let media_root = cfg.map(|c| c.media_root).unwrap_or_default();
-    let folders = media::list_media_folders(&media_root);
-    Ok(Json(folders))
 }
 
 #[cfg(test)]

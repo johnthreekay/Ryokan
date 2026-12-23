@@ -155,8 +155,8 @@ pub struct AppState {
     /// Wall-clock time at boot: the shims' `system_status` start time and
     /// the base of uptime-based grace periods.
     pub start_time: time::UtcDateTime,
-    /// Live status of every supervised background task, served at
-    /// `/api/system/tasks`. See [`services::task_registry`].
+    /// Which supervised background task keeps ending. See
+    /// [`services::task_registry`].
     pub tasks: TaskRegistry,
     /// Probe results behind the download clients' status pills. Without it
     /// every visit to the tab re-probes each client (up to 5 s when one is

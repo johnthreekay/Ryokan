@@ -333,14 +333,13 @@ async fn run_to_folder_detached(state: AppState) -> Result<backup::FolderRun, Ba
     }
 }
 
-/// `POST /api/backup/run` and `POST /api/tasks/backup`: JSON shape for
-/// the Scheduled Tasks tab's Run now.
+/// `POST /api/tasks/backup`: the Scheduled Tasks tab's Run now.
 #[utoipa::path(
     post,
-    path = "/api/backup/run",
+    path = "/api/tasks/backup",
     tag = "Backup",
     summary = "Save a backup to the backup folder",
-    description = "Writes a backup archive into the configured backup folder and prunes old ones. Also mounted at POST /api/tasks/backup for the Scheduled Tasks tab.",
+    description = "Writes a backup archive into the configured backup folder and prunes old ones.",
     responses(
         (status = 200, description = "Result envelope: ok, message, file", body = serde_json::Value),
         (status = 507, description = "Not enough free disk space"),

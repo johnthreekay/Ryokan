@@ -184,11 +184,7 @@ pub(crate) struct QueueLoad {
     /// Downloading first, then by progress; whatever answered.
     pub items: Vec<crate::services::download_client::DownloadItem>,
     /// The notice, empty when every client answered (and one is
-    /// configured). Plain text for the JSON queue; the page shows
-    /// `lead` and words the pointer itself, as links.
-    pub error: String,
-    /// `error` without the sentences that say where to go (all of it
-    /// when there is no `pointer`).
+    /// configured). The page adds where to go, as links (`pointer`).
     pub lead: String,
     /// The pointer the page adds after `lead`: `"add"` (no client
     /// configured), `"check"` (one failed or was unreachable), or none
@@ -204,8 +200,8 @@ pub(crate) struct QueueLoad {
 }
 
 /// Every enabled client's queue. One failing client doesn't blank the
-/// queue: the others still list, and `error` names it. The one loader
-/// for the Downloads page, its poll and `/api/torrents`, so they agree.
+/// queue: the others still list, and `lead` names it. The one loader
+/// for the Downloads page and its poll, so they agree.
 pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
     load_queue_within(state, QUEUE_LIST_TIMEOUT).await
 }
@@ -233,7 +229,6 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     if pool.clients.is_empty() {
         return QueueLoad {
             items: Vec::new(),
-            error: "No download client is configured. Add one under Settings → Download Clients to see its queue here.".to_string(),
             lead: "No download client is configured.".to_string(),
             pointer: "add",
             nothing_loaded: true,
@@ -285,7 +280,6 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     if errors.is_empty() && slow.is_empty() {
         return QueueLoad {
             items: torrents,
-            error: String::new(),
             lead: String::new(),
             pointer: "",
             nothing_loaded: false,
@@ -365,22 +359,10 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     if !nothing_loaded {
         sentences.push("Queues from the other clients are still shown.".to_string());
     }
-    let lead = sentences.join(" ");
-    let (error, pointer) = if errors.is_empty() {
-        (lead.clone(), "")
-    } else {
-        (
-            format!(
-                "{lead} Check the connection details under Settings → Download Clients. The full error is in System → Logs."
-            ),
-            "check",
-        )
-    };
     QueueLoad {
         items: torrents,
-        error,
-        lead,
-        pointer,
+        lead: sentences.join(" "),
+        pointer: if errors.is_empty() { "" } else { "check" },
         nothing_loaded,
         client_of,
     }
@@ -782,28 +764,11 @@ mod tests {
             .0
     }
 
-    async fn poll(state: &AppState) -> (axum::http::StatusCode, Option<String>, String) {
-        let response = crate::handlers::search::get_torrents(State(state.clone())).await;
-        let status = response.status();
-        let warning = response
-            .headers()
-            .get(crate::handlers::search::QUEUE_WARNING_HEADER)
-            .map(|v| {
-                urlencoding::decode(v.to_str().unwrap())
-                    .unwrap()
-                    .into_owned()
-            });
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, warning, String::from_utf8_lossy(&body).into_owned())
-    }
-
     // Rows and the notice together when one client fails, and never
     // "No active downloads" when all do.
 
     #[tokio::test]
-    async fn one_failing_client_leaves_the_other_queue_on_the_page_and_in_the_poll() {
+    async fn one_failing_client_leaves_the_other_queue_on_the_page() {
         let state = state_with_clients(&[Some("[G] Show - 01.mkv"), None]).await;
 
         let html = queue_page(&state).await;
@@ -816,15 +781,6 @@ mod tests {
         assert!(
             html.contains("[G] Show - 01.mkv"),
             "the client that answered is listed, as the notice says"
-        );
-
-        let (status, warning, body) = poll(&state).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(body.contains("[G] Show - 01.mkv"), "{body}");
-        let warning = warning.expect("the poll carries the notice");
-        assert!(
-            warning.contains("Queues from the other clients are still shown."),
-            "{warning}"
         );
     }
 
@@ -1117,8 +1073,7 @@ mod tests {
              Queues from the other clients are still shown."
         );
         assert_eq!(loaded.pointer, "", "no pointer to the connection settings");
-        assert!(!loaded.error.contains("Can't reach"), "{}", loaded.error);
-        assert!(!loaded.error.contains("connection"), "{}", loaded.error);
+        assert!(!loaded.lead.contains("Can't reach"), "{}", loaded.lead);
 
         let html = rendered_notice(&loaded);
         assert!(html.contains("did not answer within 1 second."), "{html}");
@@ -1168,13 +1123,6 @@ mod tests {
         );
         // The client that returned an error still gets the pointer.
         assert_eq!(loaded.pointer, "check");
-        assert!(
-            loaded
-                .error
-                .contains("Check the connection details under Settings → Download Clients."),
-            "{}",
-            loaded.error
-        );
         let html = rendered_notice(&loaded);
         assert!(html.contains("Check the connection details"), "{html}");
         assert!(html.contains("[G] Show - 03.mkv"), "{html}");
@@ -1204,7 +1152,6 @@ mod tests {
              download client #1, download client #2."
         );
         assert_eq!(loaded.pointer, "");
-        assert_eq!(loaded.error, loaded.lead);
         let html = rendered_notice(&loaded);
         assert!(!html.contains("No active downloads."), "{html}");
     }
@@ -1216,26 +1163,6 @@ mod tests {
         let html = queue_page(&state).await;
         assert!(html.contains("download clients"), "{html}");
         assert!(!html.contains("No active downloads."), "{html}");
-
-        let (status, warning, body) = poll(&state).await;
-        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
-        assert_eq!(warning, None);
-        assert!(body.starts_with("Can't reach 2 download clients"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn a_healthy_empty_queue_still_says_so_without_a_notice() {
-        let state = state_with_clients(&[Some("x")]).await;
-        let (status, warning, _) = poll(&state).await;
-        assert_eq!((status, warning), (axum::http::StatusCode::OK, None));
-
-        let none = build_test_app_state(in_memory_pool().await, None);
-        let (status, _, body) = poll(&none).await;
-        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-        assert!(
-            body.starts_with("No download client is configured"),
-            "{body}"
-        );
     }
 
     /// What sits inside the page's `#queue-panel`.

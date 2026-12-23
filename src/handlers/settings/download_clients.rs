@@ -14,7 +14,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::models::download_clients::{
     DownloadClientForm, DownloadClientRow, delete, get_by_id, insert, list_all, list_enabled,
-    set_default, update,
+    update,
 };
 use crate::models::log::LogCategory;
 use crate::services::download_client::{
@@ -670,71 +670,6 @@ pub async fn settings_download_clients_delete(
     }
 }
 
-#[utoipa::path(
-    post,
-    path = "/settings/download-clients/set-default",
-    tag = "Settings",
-    summary = "Mark a download client as the default",
-    description = "Flips `is_default = 1` on the targeted row and clears the flag on every other row in one transaction. Used by the per-row \"Set default\" button on the Connections → Downloads list.",
-    responses(
-        (status = 303, description = "Redirect back to the Connections tab"),
-    ),
-)]
-pub async fn settings_download_clients_set_default(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<DownloadClientIdForm>,
-) -> Response {
-    let display_name = get_by_id(&state.db, form.id)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.name)
-        .unwrap_or_else(|| format!("id={}", form.id));
-    match set_default(&state.db, form.id).await {
-        Ok(_) => {
-            logger::info(
-                &state.db,
-                LogCategory::System,
-                &format!(
-                    "Default download client set: {display_name} (id={})",
-                    form.id
-                ),
-                "",
-            )
-            .await;
-            crate::services::download_client::rebuild_clients_cache(
-                &state.download_clients,
-                &state.db,
-            )
-            .await;
-            // Re-probe on its next render.
-            state.dc_status_cache.lock().unwrap().clear();
-            if is_htmx {
-                // The whole section, so the default badge moves in one swap.
-                render_section(&state).await
-            } else {
-                let msg = urlencoding::encode(&format!("'{display_name}' is now the default"))
-                    .into_owned();
-                Redirect::to(&format!("/settings?tab=downloads&msg={msg}")).into_response()
-            }
-        }
-        Err(e) => {
-            logger::error(
-                &state.db,
-                LogCategory::System,
-                "Download client set-default failed",
-                &e.to_string(),
-            )
-            .await;
-            crate::handlers::responses::htmx_aware_redirect(
-                is_htmx,
-                "/settings?tab=downloads&err=Save+failed",
-            )
-        }
-    }
-}
-
 /// Refuse a qBittorrent category that qBittorrent would drop.
 fn check_label(kind: &str, label: &str) -> Result<(), &'static str> {
     match qbittorrent::category_error(label) {
@@ -910,22 +845,7 @@ fn test_answer(ok: bool, warned: bool, message: &str) -> Response {
 
 // ── HTMX partial endpoints ─────────────────────────────────────────
 //
-// Read-only endpoints serving the section, Edit form and Add form
-// partials for swapping.
-
-#[utoipa::path(
-    get,
-    path = "/api/download-clients/section",
-    tag = "Settings",
-    summary = "Render the Download Clients section partial",
-    description = "Returns the cards-list + add-slot fragment that lives at #dc-section on the Download Clients tab. Used by Cancel buttons inside inline edit / add forms to restore the section to its baseline rendering without losing scroll position.",
-    responses(
-        (status = 200, description = "HTML fragment"),
-    ),
-)]
-pub async fn settings_download_clients_section(State(state): State<AppState>) -> Response {
-    render_section(&state).await
-}
+// Read-only endpoints serving the Edit form and Add form partials.
 
 #[utoipa::path(
     get,
@@ -2005,54 +1925,6 @@ mod tests {
             pin.is_none(),
             "indexer pin must be NULLed when client deleted"
         );
-    }
-
-    #[tokio::test]
-    async fn set_default_promotes_one_row_and_demotes_others() {
-        let db = in_memory_pool().await;
-        let a = crate::models::download_clients::insert(
-            &db,
-            DownloadClientForm {
-                name: "A",
-                kind: "qbittorrent",
-                url: "http://a",
-                username: "",
-                password: "",
-                label: "",
-                download_path: "",
-                enabled: true,
-                is_default: true,
-            },
-        )
-        .await
-        .unwrap();
-        let b = crate::models::download_clients::insert(
-            &db,
-            DownloadClientForm {
-                name: "B",
-                kind: "deluge",
-                url: "http://b",
-                username: "",
-                password: "",
-                label: "",
-                download_path: "",
-                enabled: true,
-                is_default: false,
-            },
-        )
-        .await
-        .unwrap();
-        let state = build_test_app_state(db, None);
-        let _ = settings_download_clients_set_default(
-            State(state.clone()),
-            axum_htmx::HxRequest(false),
-            Form(DownloadClientIdForm { id: b }),
-        )
-        .await;
-        let default_row = get_default(&state.db).await.unwrap().unwrap();
-        assert_eq!(default_row.id, b);
-        let a_row = get_by_id(&state.db, a).await.unwrap().unwrap();
-        assert!(!a_row.is_default);
     }
 }
 
