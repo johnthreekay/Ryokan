@@ -2428,6 +2428,105 @@ fn a_later_film_is_taken_by_its_own_name_and_number() {
     }
 }
 
+/// AniList numbers the first Infinity Castle film in the middle of one title
+/// (`Mugenjou-hen Movie 1 - Akaza Sairai`), and its other title is the later
+/// films' name as well. A release that says another number is none of its own,
+/// whether or not the later films are known.
+#[test]
+fn a_film_called_movie_1_takes_no_later_film() {
+    let known = franchise_graph("kimetsu-no-yaiba");
+    let mut unknown = franchise_graph("kimetsu-no-yaiba");
+    let later = [195200, 195201];
+    unknown.nodes.retain(|n| !later.contains(&n.id));
+    unknown
+        .edges
+        .retain(|e| !later.contains(&e.from) && !later.contains(&e.to));
+    let taken_by = |title: &str, metas: &[SeriesMeta]| {
+        let mut release = item(title);
+        release.is_batch = release_title::release_fields(title).is_batch;
+        identified_series_match(&release, metas)
+            .found()
+            .filter(|m| m.alias_score >= 1.0 && m.resolution_mode != CLAIMED_BY_ANOTHER)
+            .map(|m| m.series.id)
+    };
+    let first = [
+        fixture_metas(&known, &[(1, 178788)]),
+        fixture_metas(&unknown, &[(1, 178788)]),
+    ];
+    let both = fixture_metas(&known, &[(1, 178788), (2, 195200)]);
+    for title in [
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]",
+        "[Group] Demon Slayer: Kimetsu no Yaiba Infinity Castle - Movie 2 [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle (Movie 2) [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle The Movie 2 [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle 2nd Movie [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 3 [BD 1080p]",
+        "Demon Slayer Kimetsu no Yaiba Infinity Castle 1080p WEB-DL AAC2.0 H.264-Group (Kimetsu no Yaiba: Mugenjou-hen Movie 2, Multi-Subs)",
+    ] {
+        for metas in &first {
+            assert_eq!(taken_by(title, metas), None, "{title}");
+        }
+        assert_ne!(taken_by(title, &both), Some(1), "{title}");
+    }
+    assert_eq!(
+        taken_by(
+            "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]",
+            &both
+        ),
+        Some(2)
+    );
+    for title in [
+        "Demon Slayer Kimetsu No Yaiba Infinity Castle 2025 1080p WEB-DL H 264-Cassu",
+        "[Doomdos] - Demon Slayer: Kimetsu no Yaiba Infinity Castle - Movie [1080p IQ WEB-DL]",
+        "[Sneedzan] Demon Slayer Kimetsu no Yaiba Infinity Castle (2025) (WEB 1080p TrueHD AC-3) [Dual] [9B0D3255] | Kimetsu no Yaiba: Mugenjou-hen Movie 1 - Akaza Sairai",
+        "[ToonsHub] Demon Slayer Kimetsu no Yaiba Infinity Castle (2025) 1080p BILI WEB-DL AAC2.0 H.264 (Kimetsu no Yaiba: Mugenjou-hen Movie 1 - Akaza Sairai, Multi-Subs)",
+        // A group's own count, beside the film's name.
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle (Movie 2) - Akaza Sairai [BD 1080p]",
+        "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle (Movie 2) (Kimetsu no Yaiba: Mugenjou-hen Movie 1) [BD 1080p]",
+    ] {
+        for metas in first.iter().chain([&both]) {
+            assert_eq!(taken_by(title, metas), Some(1), "{title}");
+        }
+    }
+    // An alternate title can give it the number.
+    let mut row = first[0][0].series.clone();
+    row.alternate_titles = "Demon Slayer Movie 2".to_string();
+    let named = SeriesMeta::from_series(&row)
+        .with_detail(Some(&cached_detail(&known, 178788)))
+        .with_franchise(first[0][0].franchise.clone());
+    let title = "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]";
+    assert_eq!(taken_by(title, &[named]), Some(1));
+}
+
+/// What a title says behind `Movie 1`. The `I` of a sentence is no number.
+#[test]
+fn a_title_numbers_its_film_as_the_first() {
+    for (title, behind) in [
+        (
+            "Kimetsu no Yaiba: Mugenjou-hen Movie 1 - Akaza Sairai",
+            Some("akazasairai"),
+        ),
+        ("Hakuouki Movie 1: Kyoto Ranbu", Some("kyotoranbu")),
+        (
+            "PERSONA 3 THE MOVIE: #1 Spring of Birth",
+            Some("springofbirth"),
+        ),
+        (
+            "Higashi no Eden Movie I: The King of Eden",
+            Some("thekingofeden"),
+        ),
+        ("Keroro Gunsou Movie 1", Some("")),
+        ("Magical Girl Lyrical Nanoha: The Movie 1st", Some("")),
+        ("Pokémon the Movie: I Choose You!", None),
+        ("Kimetsu no Yaiba: Mugenjou-hen Movie 2", None),
+        ("Demon Slayer: Kimetsu no Yaiba Infinity Castle", None),
+        ("Patlabor: The Movie", None),
+        ("", None),
+    ] {
+        assert_eq!(behind_the_first(title).as_deref(), behind, "{title}");
+    }
+}
+
 /// A film's number is written as groups write one, and a tag is none.
 #[test]
 fn a_tag_behind_a_films_title_is_no_number() {

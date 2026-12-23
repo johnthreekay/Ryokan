@@ -7213,6 +7213,69 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// A film that one of its titles calls `Movie 1` takes no later one by its
+    /// other title, which is the later films' name too.
+    #[test]
+    fn an_automatic_search_takes_no_later_film_for_one_called_movie_1() {
+        let training = related(
+            "PREQUEL",
+            (166240, "Kimetsu no Yaiba: Hashira Geiko-hen", "TV", 8, 2024),
+        );
+        let mut second = related(
+            "SEQUEL",
+            (
+                195200,
+                "Kimetsu no Yaiba: Mugenjou-hen Movie 2",
+                "MOVIE",
+                1,
+                2027,
+            ),
+        );
+        second.title_english = "Demon Slayer: Kimetsu no Yaiba Infinity Castle Part 2".to_string();
+        for relations in [vec![training.clone()], vec![training, second]] {
+            let title = "Kimetsu no Yaiba: Mugenjou-hen Movie 1 - Akaza Sairai";
+            let mut film = detail((178788, title, "MOVIE", 1, 2025), relations);
+            film.title_english = "Demon Slayer: Kimetsu no Yaiba Infinity Castle".to_string();
+            let search = Search::of(&film, &SearchTarget::Single, &[]);
+            for (title, taken) in [
+                (
+                    "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]",
+                    false,
+                ),
+                (
+                    "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle (Movie 2) [BD 1080p]",
+                    false,
+                ),
+                (
+                    "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 3 [BD 1080p]",
+                    false,
+                ),
+                (
+                    "Demon Slayer Kimetsu no Yaiba Infinity Castle 1080p WEB-DL AAC2.0 H.264-Group (Kimetsu no Yaiba: Mugenjou-hen Movie 2, Multi-Subs)",
+                    false,
+                ),
+                (
+                    "Demon Slayer Kimetsu No Yaiba Infinity Castle 2025 1080p WEB-DL H 264-Cassu",
+                    true,
+                ),
+                (
+                    "[ToonsHub] Demon Slayer Kimetsu no Yaiba Infinity Castle (2025) 1080p BILI WEB-DL AAC2.0 H.264 (Kimetsu no Yaiba: Mugenjou-hen Movie 1 - Akaza Sairai, Multi-Subs)",
+                    true,
+                ),
+                (
+                    "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle (Movie 2) (Kimetsu no Yaiba: Mugenjou-hen Movie 1) [BD 1080p]",
+                    true,
+                ),
+            ] {
+                assert_eq!(search.takes(title), taken, "{title}");
+                assert_eq!(takes_by_any_name(&film, title), taken, "{title}");
+            }
+            // A person still sees it.
+            let later = "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]";
+            assert!(search.listed(&SearchTarget::Single, later).is_some());
+        }
+    }
+
     /// A name a user gives the first part is the set's, and the numbers after
     /// it are the later parts', also when AniList relates none.
     #[test]

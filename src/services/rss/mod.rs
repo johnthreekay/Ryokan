@@ -403,6 +403,8 @@ struct OwnTitle {
     /// is, so a number behind it is that film's place among the show's. Never
     /// for a film that one of its titles calls the first.
     says_which: bool,
+    /// [`behind_the_first`] of the title.
+    behind_the_first: Option<String>,
 }
 
 fn is_movie_word(word: &str) -> bool {
@@ -443,6 +445,35 @@ fn counts_on_to<S: AsRef<str>>(words: &[S], name: &str, number: i32) -> bool {
     })
 }
 
+/// Whether `words` have film `number` in them: `movie 1`, `the movie 1st`.
+fn names_film<S: AsRef<str>>(words: &[S], number: i32) -> bool {
+    words.windows(2).any(|pair| {
+        is_movie_word(pair[0].as_ref()) && number_written(pair[1].as_ref()) == Some(number)
+    })
+}
+
+/// What a title that numbers its film as the first says behind the number,
+/// collapsed: `akazasairai` for "Mugenjou-hen Movie 1 - Akaza Sairai",
+/// nothing for "Keroro Gunsou Movie 1". `I` is a number only where it ends a
+/// part of the title, not in "Pokémon the Movie: I Choose You!".
+fn behind_the_first(title: &str) -> Option<String> {
+    let parts = auto_search::normalized_parts(title);
+    let words: Vec<(&str, bool)> = parts
+        .iter()
+        .flat_map(|part| {
+            let count = part.split_whitespace().count();
+            part.split_whitespace()
+                .enumerate()
+                .map(move |(at, word)| (word, at + 1 == count))
+        })
+        .collect();
+    let at = words.windows(2).position(|pair| {
+        let ((before, _), (word, ends_a_part)) = (pair[0], pair[1]);
+        is_movie_word(before) && number_written(word) == Some(1) && (word != "i" || ends_a_part)
+    })?;
+    Some(words[at + 2..].iter().map(|(word, _)| *word).collect())
+}
+
 impl OwnTitle {
     fn new(title: &str) -> Self {
         let last = title.trim_end().char_indices().next_back();
@@ -469,6 +500,7 @@ impl OwnTitle {
                 })
                 .collect(),
             says_which: false,
+            behind_the_first: behind_the_first(title),
         };
         if !own.qualifier.is_empty() {
             own.compare_with_show(&own.normalized.clone());
@@ -509,14 +541,6 @@ impl OwnTitle {
         self.says_which = self.only_names.is_none()
             && !related.is_empty()
             && !self.subtitles.iter().all(is_shared);
-    }
-
-    /// The title numbers the film as the first (`Mugenjou-hen Movie 1`).
-    fn is_the_first_film(&self) -> bool {
-        let words: Vec<&str> = self.normalized.split_whitespace().collect();
-        words
-            .windows(2)
-            .any(|pair| is_movie_word(pair[0]) && number_written(pair[1]) == Some(1))
     }
 
     fn is_in(&self, parsed: &ParsedRelease) -> bool {
@@ -794,7 +818,7 @@ impl SeriesMeta {
             .filter(|title| !title.is_empty())
             .collect();
         // A number from 2 on is never the place of the show's first film.
-        if !self.own_titles.iter().any(OwnTitle::is_the_first_film) {
+        if self.own_titles.iter().all(|t| t.behind_the_first.is_none()) {
             for own in &mut self.own_titles {
                 own.compare_with_related(&related_titles);
             }
@@ -1244,9 +1268,11 @@ impl SeriesMeta {
         another_season && (episodes.is_empty() || by_the_shows_name())
     }
 
-    /// The later film a release is, for a film whose titles say only which
-    /// show it is of. That is the first:
+    /// The later film a release is, for a film that is the show's first:
     ///
+    /// - A title numbers it `Movie 1` (`is_the_first_and_not`). Its other title
+    ///   can be the later films' name too: AniList's second "Demon Slayer:
+    ///   Kimetsu no Yaiba Infinity Castle" only has `Part 2` behind it.
     /// - A title is only a related show's name: `One Piece - Movie 9` holds
     ///   "ONE PIECE (Movie)".
     /// - A title ends with the movie word, whatever is related, and the
@@ -1270,6 +1296,9 @@ impl SeriesMeta {
             only.filter(|_| one_film && episodes.len() == 1)
         };
         let number = title.film.or_else(as_an_episode).filter(|n| *n > 1)?;
+        if self.is_the_first_and_not(number, parsed) {
+            return Some(number);
+        }
         let is_a_shows_film = self.own_titles.iter().any(|t| t.film_of.is_some());
         let is_numbered = |show: &str| {
             self.own_names.iter().chain(&self.synonyms).any(|name| {
@@ -1297,6 +1326,23 @@ impl SeriesMeta {
             is_later |= goes_on || own.only_names.is_some();
         }
         is_later.then_some(number)
+    }
+
+    /// Whether a title of the film calls it the first (`Movie 1`), and nothing
+    /// says that a release naming film `number` is this one all the same: the
+    /// name that title has behind its number, `Movie 1` as well, or a name of
+    /// the film with `number`.
+    fn is_the_first_and_not(&self, number: i32, parsed: &ParsedRelease) -> bool {
+        let mut own_names = (self.own_titles.iter())
+            .filter_map(|own| own.behind_the_first.as_deref())
+            .peekable();
+        own_names.peek().is_some()
+            && !own_names.any(|name| collapsed_runs(&parsed.all_words, name).next().is_some())
+            && !names_film(&parsed.all_words, 1)
+            && !self.own_names.iter().chain(&self.synonyms).any(|name| {
+                let words: Vec<&str> = name.split_whitespace().collect();
+                names_film(&words, number)
+            })
     }
 
     /// Whether the title is a pack of a season that this OVA or special of
