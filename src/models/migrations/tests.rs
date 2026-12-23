@@ -1587,3 +1587,93 @@ async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
     migrate(&db).await.unwrap();
     assert_eq!(client_download_path(&db, "first").await, "");
 }
+
+// ─── schema.sql ──────────────────────────────────────────────────────
+
+const SCHEMA_HEAD: &str = "\
+-- The database a new install has, as `migrate` makes it from nothing.
+-- Written by a test, for the other tests to load (`test_support::load_schema`)
+-- and for reading: the tables in one place, where `mod.rs` has the steps.
+-- After a change to the migrations:
+--   RYOKAN_WRITE_SCHEMA=1 cargo t schema_file
+";
+
+/// A database as the statements that make it: every table and index, and the
+/// rows, without the columns that hold the time of the insert.
+async fn dump(db: &SqlitePool) -> String {
+    let mut out = String::from(SCHEMA_HEAD);
+    let objects: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT type, name, sql FROM sqlite_master \
+         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    for (_, _, sql) in &objects {
+        out.push_str(&format!("\n{sql};\n"));
+    }
+    for (_, table, _) in objects.iter().filter(|(kind, ..)| kind == "table") {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info(?) \
+             WHERE COALESCE(dflt_value, '') NOT LIKE '%CURRENT_TIMESTAMP%' \
+               AND COALESCE(dflt_value, '') NOT LIKE '%now%'",
+        )
+        .bind(table)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        let quoted: Vec<String> = columns.iter().map(|c| format!("quote({c})")).collect();
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM {table} ORDER BY rowid",
+            quoted.join(" || ', ' || ")
+        )))
+        .fetch_all(db)
+        .await
+        .unwrap();
+        if !rows.is_empty() {
+            out.push_str(&format!(
+                "\nINSERT INTO {table} ({}) VALUES\n({});\n",
+                columns.join(", "),
+                rows.join("),\n(")
+            ));
+        }
+    }
+    let ids: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, seq FROM sqlite_sequence ORDER BY name")
+            .fetch_all(db)
+            .await
+            .unwrap();
+    out.push_str("\nDELETE FROM sqlite_sequence;\n");
+    for (table, last) in ids {
+        out.push_str(&format!(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('{table}', {last});\n"
+        ));
+    }
+    out
+}
+
+/// The tests' databases come from `schema.sql`, so it has to be what the
+/// migrations make, and to load as that.
+#[tokio::test]
+async fn schema_file_is_what_the_migrations_make() {
+    let migrated = SqlitePool::connect(":memory:").await.unwrap();
+    migrate(&migrated).await.unwrap();
+    let made = dump(&migrated).await;
+    if std::env::var_os("RYOKAN_WRITE_SCHEMA").is_some() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/models/migrations/schema.sql"
+        );
+        std::fs::write(path, &made).unwrap();
+        return;
+    }
+    assert!(
+        made == include_str!("schema.sql"),
+        "the migrations changed: RYOKAN_WRITE_SCHEMA=1 cargo t schema_file"
+    );
+    let loaded = crate::test_support::in_memory_pool().await;
+    assert!(
+        dump(&loaded).await == made,
+        "schema.sql does not load as it reads"
+    );
+}

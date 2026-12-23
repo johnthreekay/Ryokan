@@ -1,14 +1,12 @@
 use super::*;
 use crate::models::series;
+use crate::test_support::in_memory_pool;
 use crate::test_support::{mark_failed, mark_imported};
 
 /// Routes round-trip with their `episode_offset`.
 #[tokio::test]
 async fn grab_series_route_round_trip_preserves_episode_offset() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = in_memory_pool().await;
 
     let (parent_id, _) = series::upsert(
         &db,
@@ -114,10 +112,7 @@ async fn grab_series_route_round_trip_preserves_episode_offset() {
 /// a single episode would have its whole pack deleted on an upgrade.
 #[tokio::test]
 async fn find_imported_for_episode_preserves_is_batch() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -200,10 +195,7 @@ async fn find_imported_for_episode_preserves_is_batch() {
 /// `record_grab`'s dedup and reactivation, and the empty-hash bypass.
 #[tokio::test]
 async fn record_grab_dedups_and_reactivates_same_hash() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -316,10 +308,7 @@ async fn record_grab_dedups_and_reactivates_same_hash() {
 /// routed.
 #[tokio::test]
 async fn find_pending_filters_by_state_and_series() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -403,10 +392,7 @@ async fn find_pending_filters_by_state_and_series() {
 #[tokio::test]
 async fn mark_replaced_flips_state_and_stamps_back_pointer() {
     use sqlx::Row;
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("memory db");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -520,8 +506,7 @@ async fn pr_c_seed_a_grab(db: &SqlitePool) -> (i64, String) {
 
 #[tokio::test]
 async fn set_indexer_attribution_writes_indexer_id_and_flag() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    crate::models::migrate(&db).await.unwrap();
+    let db = in_memory_pool().await;
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
 
     set_indexer_attribution(&db, grab_id, Some(42), true, false)
@@ -541,8 +526,7 @@ async fn set_indexer_attribution_writes_indexer_id_and_flag() {
 #[tokio::test]
 async fn set_indexer_attribution_with_none_clears_indexer_id() {
     // Nyaa (None): indexer_id NULL, flag clear.
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    crate::models::migrate(&db).await.unwrap();
+    let db = in_memory_pool().await;
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
 
     set_indexer_attribution(&db, grab_id, None, false, false)
@@ -561,8 +545,7 @@ async fn set_indexer_attribution_with_none_clears_indexer_id() {
 
 #[tokio::test]
 async fn respects_seed_rules_returns_true_when_flag_set() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    crate::models::migrate(&db).await.unwrap();
+    let db = in_memory_pool().await;
     let (grab_id, hash) = pr_c_seed_a_grab(&db).await;
 
     // Default: flag clear.
@@ -577,8 +560,7 @@ async fn respects_seed_rules_returns_true_when_flag_set() {
 
 #[tokio::test]
 async fn respects_seed_rules_false_for_empty_hash_or_missing_row() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    crate::models::migrate(&db).await.unwrap();
+    let db = in_memory_pool().await;
     // Empty hash short-circuits without a query.
     assert!(!respects_seed_rules(&db, "").await);
     // Hash that doesn't exist.
@@ -593,8 +575,7 @@ async fn respects_seed_rules_false_for_empty_hash_or_missing_row() {
 
 #[tokio::test]
 async fn set_download_client_round_trips_through_get_all_pending() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    crate::models::migrate(&db).await.unwrap();
+    let db = in_memory_pool().await;
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
 
     let pending = get_all_pending(&db).await.expect("pending");
@@ -620,8 +601,7 @@ async fn set_download_client_round_trips_through_get_all_pending() {
 /// Cancel on a SAB grab asks the torrent client and the SAB job runs on.
 #[tokio::test]
 async fn find_pending_for_episode_round_trips_download_client_id() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    crate::models::migrate(&db).await.unwrap();
+    let db = in_memory_pool().await;
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
     set_download_client(&db, grab_id, Some(99))
         .await
@@ -642,8 +622,7 @@ async fn find_pending_for_episode_round_trips_download_client_id() {
 /// The same for `find_imported_for_episode`, which the file delete uses.
 #[tokio::test]
 async fn find_imported_for_episode_round_trips_download_client_id() {
-    let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-    crate::models::migrate(&db).await.unwrap();
+    let db = in_memory_pool().await;
     let (grab_id, _) = pr_c_seed_a_grab(&db).await;
     set_download_client(&db, grab_id, Some(123))
         .await
@@ -663,14 +642,6 @@ async fn find_imported_for_episode_round_trips_download_client_id() {
 }
 
 // ── Misgrab guardrails ───────────────────────────────────────────────
-
-async fn misgrab_pool() -> SqlitePool {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
-    db
-}
 
 async fn misgrab_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
     let (id, _) = series::upsert(
@@ -697,7 +668,7 @@ async fn misgrab_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
 
 #[tokio::test]
 async fn misgrab_columns_exist_after_migrate() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     for col in [
         "verification",
         "verified_at",
@@ -729,7 +700,7 @@ async fn misgrab_columns_exist_after_migrate() {
 
 #[tokio::test]
 async fn stamp_verification_only_writes_when_null() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let id = record_grab(&db, "aaaa", "[G] Show - 01", sid, &[1], false)
         .await
@@ -753,7 +724,7 @@ async fn stamp_verification_only_writes_when_null() {
 
 #[tokio::test]
 async fn is_blocklisted_release_matches_hash_or_series_title() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let other = misgrab_series(&db, 2, "Other").await;
     let id = record_grab(&db, "bbbb", "[G] Show - 02", sid, &[2], false)
@@ -827,7 +798,7 @@ async fn is_blocklisted_release_matches_hash_or_series_title() {
 
 #[tokio::test]
 async fn states_for_hashes_reports_what_the_search_page_marks() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     record_grab(&db, "aaaa", "[G] Show - 01", sid, &[1], false)
         .await
@@ -888,7 +859,7 @@ async fn states_for_hashes_reports_what_the_search_page_marks() {
 
 #[tokio::test]
 async fn whitelist_by_hash_marks_all_rows_for_hash() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let old = record_grab(&db, "cccc", "[G] Show - 03", sid, &[3], false)
         .await
@@ -921,7 +892,7 @@ async fn whitelist_by_hash_marks_all_rows_for_hash() {
 async fn unblocking_a_hash_for_one_series_keeps_another_series_misgrab_block() {
     // A misgrab for X ("not X") and a failure for Z. Unblocking it for
     // Z must keep X's verdict, or X's searches would grab it again.
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let x = misgrab_series(&db, 1, "Show X").await;
     let z = misgrab_series(&db, 2, "Show Z").await;
     let x_grab = record_grab(&db, "eeee", "[G] Show Z - 01", x, &[1], false)
@@ -977,7 +948,7 @@ async fn unblocking_a_hash_for_one_series_keeps_another_series_misgrab_block() {
 
 #[tokio::test]
 async fn list_misgrabs_hides_reviewed_rows_and_parses_files_sample() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 21521, "Kowaremono").await;
     let id = record_grab(&db, "dddd", "[Group] Grisaia", sid, &[1], false)
         .await
@@ -1015,7 +986,7 @@ async fn list_misgrabs_hides_reviewed_rows_and_parses_files_sample() {
 
 #[tokio::test]
 async fn get_all_pending_excludes_misgrab_rows_and_unverified_listing_respects_age() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let a = record_grab(&db, "eeee", "[G] Show - 04", sid, &[4], false)
         .await
@@ -1050,7 +1021,7 @@ async fn get_all_pending_excludes_misgrab_rows_and_unverified_listing_respects_a
 
 #[tokio::test]
 async fn a_download_may_have_been_whole_once_its_expected_end_is_past() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let id = record_grab(&db, "whole", "[G] Show - 01", sid, &[1], false)
         .await
@@ -1085,7 +1056,7 @@ async fn a_download_may_have_been_whole_once_its_expected_end_is_past() {
 
 #[tokio::test]
 async fn completed_seen_stamp_is_first_writer_wins_and_reactivation_clears_it() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let id = record_grab(&db, "stall", "[G] Show - 01", sid, &[1], false)
         .await
@@ -1131,7 +1102,7 @@ async fn completed_seen_stamp_is_first_writer_wins_and_reactivation_clears_it() 
 /// The new download starts with its label, whatever became of the old one's.
 #[tokio::test]
 async fn a_grab_again_forgets_that_the_label_was_taken_off() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let grab = || record_grab(&db, "label", "[G] Show - 01", sid, &[1], false);
     let id = grab().await.unwrap().unwrap();
@@ -1150,7 +1121,7 @@ async fn a_grab_again_forgets_that_the_label_was_taken_off() {
 /// Seconds are left to pass between a write and the look at it.
 #[tokio::test]
 async fn an_older_list_does_not_undo_what_is_known_of_a_label() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let id = record_grab(&db, "label", "[G] Show - 01", sid, &[1], false)
         .await
@@ -1174,7 +1145,7 @@ async fn an_older_list_does_not_undo_what_is_known_of_a_label() {
 
 #[tokio::test]
 async fn a_failed_grab_keeps_its_reason_and_is_blocklisted() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let id = record_grab(&db, "stall2", "[G] Show - 02", sid, &[2], false)
         .await
@@ -1200,7 +1171,7 @@ async fn a_failed_grab_keeps_its_reason_and_is_blocklisted() {
 #[tokio::test]
 async fn a_grab_cancelled_during_the_import_stays_removed() {
     // A copy-mode import runs for minutes; the user cancels meanwhile.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 77, "Show").await;
     let id = crate::test_support::seed_grabbed_torrent(
         &db,
@@ -1224,7 +1195,7 @@ async fn a_grab_cancelled_during_the_import_stays_removed() {
 async fn only_another_series_live_grab_keeps_a_hash_in_use() {
     // Series B once grabbed this release as a misgrab. That dead row
     // must not count as B using the hash.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let a = crate::test_support::seed_series(&db, 1201, "Show A").await;
     let b = crate::test_support::seed_series(&db, 1202, "Show B").await;
     let hash = "c12fe1c06bba254a9dc9f519b335aa7c1367a88a";
@@ -1256,7 +1227,7 @@ async fn only_another_series_live_grab_keeps_a_hash_in_use() {
 // ── a grab row written ahead of the client call ──
 
 async fn ahead_fixture() -> (SqlitePool, i64) {
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 1, "Show").await;
     (db, series_id)
 }
@@ -1490,10 +1461,7 @@ fn episodes_are_labels_one_a_run() {
 /// belongs to the grab, not to the hash.
 #[tokio::test]
 async fn automatic_is_off_until_marked_and_cleared_by_a_regrab() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = in_memory_pool().await;
     let (id, hash) = pr_c_seed_a_grab(&db).await;
     assert!(!is_automatic(&db, id).await, "unmarked reads as by hand");
     assert!(!is_automatic(&db, id + 1000).await, "so does a missing row");
@@ -1793,10 +1761,7 @@ async fn state_of(db: &SqlitePool, id: i64) -> (String, String) {
 
 #[tokio::test]
 async fn the_guarded_writes_change_a_pending_grab_only() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = in_memory_pool().await;
     let (id, _) = pr_c_seed_a_grab(&db).await;
 
     // Imported since the caller read it as pending: neither write lands.
@@ -1851,7 +1816,7 @@ async fn a_grab_is_ended_or_filed_never_both() {
             .unwrap()
             .unwrap()
     }
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 1, "Show").await;
 
     // The import has begun filing it: an ending is refused, and says why.
@@ -1905,7 +1870,7 @@ async fn a_gate_holds_one_databases_grab() {
     let mut ids = Vec::new();
     let mut dbs = Vec::new();
     for _ in 0..2 {
-        let db = crate::test_support::in_memory_pool().await;
+        let db = in_memory_pool().await;
         let series_id = crate::test_support::seed_series(&db, 1, "Show").await;
         let id = record_grab(&db, "same", "[G] Show - 01", series_id, &[1], false)
             .await
@@ -1954,7 +1919,7 @@ async fn gated_series(db: &SqlitePool, id: i64) -> i64 {
 async fn a_grab_for_a_series_that_is_gone_is_not_written_and_says_so() {
     // A search that outlived the removal of its series: the release
     // must not be sent, since nothing could record it.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series_id = gated_series(&db, 918_001).await;
     let there = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
     assert!(!there.series_gone());
@@ -1974,7 +1939,7 @@ async fn a_grab_for_a_series_that_is_gone_is_not_written_and_says_so() {
 async fn a_series_is_not_removed_while_a_grab_for_it_is_being_sent() {
     // The removal waits for the client's answer, so the grab it then
     // takes with the series is one whose download is in the client.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series_id = gated_series(&db, 918_002).await;
     let ahead = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
 
@@ -2001,7 +1966,7 @@ async fn a_series_is_not_removed_while_a_grab_for_it_is_being_sent() {
 async fn only_a_live_grab_is_handed_to_a_sibling() {
     // A failed pack is the removed series' blocklist entry, not a
     // download the sibling is waiting for.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let parent = crate::test_support::seed_series(&db, 31, "Parent").await;
     let sibling = crate::test_support::seed_series(&db, 32, "Sibling").await;
     let mut ids = Vec::new();
@@ -2054,7 +2019,7 @@ async fn a_pack_that_fed_a_removed_series_keeps_to_its_other_routes() {
     // stays and a sibling it also files episodes for is removed. The
     // sibling's route goes with it, and the files it named must not
     // fall back to the pack's own series.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let parent = crate::test_support::seed_series(&db, 41, "Parent").await;
     let sibling = crate::test_support::seed_series(&db, 42, "Sibling").await;
     let pack = record_grab(&db, "pack", "[G] Pack", parent, &[1], true)
@@ -2100,7 +2065,7 @@ async fn a_regrab_for_another_series_starts_with_no_verdict_and_no_routes() {
     // the same row. It must drop the first series' verdict, or the
     // import never judges the files for the second, and drop the old
     // pack routes.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let first = crate::test_support::seed_series(&db, 41, "First").await;
     let second = crate::test_support::seed_series(&db, 42, "Second").await;
     let id = record_grab(&db, "regrab", "[G] First - 04", first, &[4], true)
@@ -2145,7 +2110,7 @@ async fn a_regrab_for_another_series_starts_with_no_verdict_and_no_routes() {
 async fn a_whitelist_is_for_the_series_it_was_given_for() {
     // Restore says "this release is series A's". A later grab of it for
     // series B must still be judged.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let a = crate::test_support::seed_series(&db, 51, "A").await;
     let b = crate::test_support::seed_series(&db, 52, "B").await;
     let of_a = record_grab(&db, "wl", "[G] Pack", a, &[1], false)
@@ -2179,7 +2144,7 @@ async fn a_series_removal_asks_only_for_downloads_that_can_still_be_there() {
     // client cleanup already took out must not be sent for deletion: a
     // client may fault on an unknown hash, or hold a torrent the user
     // re-added by hand under it.
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 61, "Show").await;
     for (hash, state) in [
         ("live", "pending"),
@@ -2217,7 +2182,7 @@ async fn a_series_removal_asks_only_for_downloads_that_can_still_be_there() {
 /// episode's list, becomes the person's grab (no longer automatic).
 #[tokio::test]
 async fn a_grab_joined_by_hand_is_no_longer_automatic() {
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series = crate::test_support::seed_series(&db, 1, "Show").await;
     let id = record_grab(&db, "joined", "[N] Show - 01-02 (480p)", series, &[2], true)
         .await
@@ -2272,7 +2237,7 @@ async fn a_grab_joined_by_hand_is_no_longer_automatic() {
 /// for before.
 #[tokio::test]
 async fn a_batch_search_joins_a_grab_without_taking_back_what_was_asked_for() {
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series = crate::test_support::seed_series(&db, 1, "Show").await;
     let id = record_grab(&db, "pack", "[N] Show - 01-02", series, &[2], true)
         .await
@@ -2302,7 +2267,7 @@ async fn a_batch_search_joins_a_grab_without_taking_back_what_was_asked_for() {
 #[tokio::test]
 async fn a_join_the_database_refused_is_an_error() {
     for refused in ["automatic", "episode_numbers"] {
-        let db = crate::test_support::in_memory_pool().await;
+        let db = in_memory_pool().await;
         let series = crate::test_support::seed_series(&db, 1, "Show").await;
         let id = record_grab(&db, "joined", "[N] Show - 01-02 (480p)", series, &[2], true)
             .await
@@ -2381,7 +2346,7 @@ async fn a_join_with_nothing_to_write_is_not_refused() {
 /// except while its replacement is searched for. A restart ends that too.
 #[tokio::test]
 async fn a_release_that_was_never_fetched_is_blocked_only_during_the_re_search() {
-    let db = crate::test_support::in_memory_pool().await;
+    let db = in_memory_pool().await;
     let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
     let other_series = crate::test_support::seed_series(&db, 2, "Other Show").await;
     let release = "[Group] Show Title - 05 (1080p)";
@@ -2446,7 +2411,7 @@ async fn a_release_that_was_never_fetched_is_blocked_only_during_the_re_search()
 /// in another client, whose hash was never tried.
 #[tokio::test]
 async fn a_failed_usenet_job_does_not_blocklist_the_torrent_of_its_title() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let title = "[SubsPlease] Sousou no Frieren S2 - 06 (1080p) [31F231BC].mkv";
     let job = "f3bbfe44-6204-43d5-a678-16d8dc5faa1b";
@@ -2483,7 +2448,7 @@ async fn a_failed_usenet_job_does_not_blocklist_the_torrent_of_its_title() {
 /// A torrent that errored in its client says nothing about the usenet post.
 #[tokio::test]
 async fn a_failed_torrent_does_not_blocklist_the_usenet_post_of_its_title() {
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let title = "[G] Show - 06 (1080p)";
     let id = record_grab(&db, &"a1".repeat(20), title, sid, &[6], false)
@@ -2529,7 +2494,7 @@ async fn a_failed_usenet_grab_keeps_out_its_own_post() {
         (post(2, "x2", 0, 0), true, false),
         (UsenetPost::default(), true, true),
     ];
-    let db = misgrab_pool().await;
+    let db = in_memory_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
     let title = "[G] Show - 03 (1080p)";
     let id = AheadGrab::write(

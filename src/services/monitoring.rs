@@ -1689,7 +1689,7 @@ mod row_tests {
             .connect_with(options)
             .await
             .unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        crate::test_support::load_schema(&db).await;
         let id = airing_series(&db, 27, Some(12)).await;
         for round in 0..40 {
             let tasks: Vec<_> = [

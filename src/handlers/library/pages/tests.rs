@@ -57,10 +57,7 @@ pub(in crate::handlers::library) fn empty_anime_detail(
 /// episode 1 cut in two). A file past `ep_count` gets its own row.
 #[tokio::test]
 async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -125,10 +122,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
 /// With every file inside the count, the overflow pass adds no duplicate.
 #[tokio::test]
 async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -181,10 +175,7 @@ async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
 async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     use crate::services::source::ClassificationResult;
 
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -666,10 +657,7 @@ fn misgrabs_tab_is_recognized() {
 /// says which episodes have aired, so those are missing, not unaired.
 #[tokio::test]
 async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
     let (series_id, _) = series::upsert(
         &db,
         series::SeriesCore {
@@ -774,10 +762,7 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
 /// stays unaired until its slot.
 #[tokio::test]
 async fn an_airing_slot_decides_before_the_provider_date() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
     let (series_id, _) = series::upsert(
         &db,
         series::SeriesCore {
@@ -1659,10 +1644,7 @@ async fn relation_card_one_by_one(
 async fn relation_cards_from_batched_reads_match_the_per_card_lookups() {
     use crate::models::artwork_cache;
 
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let add = |anilist_id: i64, mal_id: Option<i64>, title: &'static str| {
         let db = db.clone();

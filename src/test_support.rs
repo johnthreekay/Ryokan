@@ -47,15 +47,23 @@ impl Drop for LockedFolders {
     }
 }
 
-/// A fresh, isolated in-memory pool with the production migrations applied.
+/// A fresh, isolated in-memory database, as a new install has it.
 pub async fn in_memory_pool() -> SqlitePool {
     let pool = SqlitePool::connect(":memory:")
         .await
         .expect("open :memory: SQLite");
-    crate::models::migrations::migrate(&pool)
-        .await
-        .expect("run migrations");
+    load_schema(&pool).await;
     pool
+}
+
+/// Make an empty database what the migrations would, in one call: running
+/// them takes a test 130 ms, and thousands of tests want a database. A test
+/// in `models::migrations` holds the file to what they make.
+pub async fn load_schema(db: &SqlitePool) {
+    sqlx::raw_sql(include_str!("models/migrations/schema.sql"))
+        .execute(db)
+        .await
+        .expect("load the schema");
 }
 
 /// A migrated database in a file in `dir`, which one connection can lock for
@@ -72,7 +80,7 @@ pub async fn lockable_pool(dir: &std::path::Path) -> SqlitePool {
         .connect_with(options)
         .await
         .expect("open a SQLite file");
-    crate::models::migrate(&db).await.expect("run migrations");
+    load_schema(&db).await;
     db
 }
 

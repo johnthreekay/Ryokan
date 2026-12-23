@@ -888,14 +888,7 @@ mod tests {
     use super::super::graph::Field;
     use super::*;
     use crate::models::{local_metadata, metadata_cache};
-
-    async fn test_pool() -> SqlitePool {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("migrate");
-        db
-    }
+    use crate::test_support::in_memory_pool;
 
     /// `(id, relation, format, episodes)`.
     type Rel<'a> = (i64, &'a str, &'a str, i32);
@@ -946,7 +939,7 @@ mod tests {
     /// what the caches know of the others.
     #[tokio::test]
     async fn an_entry_only_the_detail_lists_joins_the_cached_ones() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let ova = (2, "SEQUEL", "OVA", 1);
         cache(&db, &detail(1, "Show", "TV", 12, &[], &[ova])).await;
         cache(&db, &detail(2, "Show OVA", "OVA", 1, &["Show Extra"], &[])).await;
@@ -976,7 +969,7 @@ mod tests {
     /// its releases to a tie with it.
     #[tokio::test]
     async fn an_entry_with_nothing_out_is_not_a_tracked_tie() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let graph = FranchiseGraph {
             nodes: [1, 2, 3, 4]
                 .map(|id| GraphNode {
@@ -1026,7 +1019,7 @@ mod tests {
             .to_string(),
         )
         .await;
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let season = detail(
             146065,
             "Mushoku Tensei II",
@@ -1063,7 +1056,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_walk_follows_the_chain_both_ways_and_the_side_entries_own_seasons() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let s1 = detail(1, "Show", "TV", 12, &[], &[(2, "SEQUEL", "TV", 12)]);
         let s2 = detail(
             2,
@@ -1108,7 +1101,7 @@ mod tests {
     /// alternative of is not.
     #[tokio::test]
     async fn the_walk_reaches_a_namesake_past_the_alternative_between() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let details = [
             detail(
                 1,
@@ -1164,7 +1157,7 @@ mod tests {
     /// added after the franchise was cached is not missed.
     #[tokio::test]
     async fn a_library_series_of_the_same_name_is_an_entry_with_no_edge() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let s1 = detail(1, "Show", "TV", 276, &[], &[(2, "SEQUEL", "TV", 12)]);
         let ids = |franchise: &Arc<Franchise>| -> Vec<i64> {
             let mut ids: Vec<i64> = franchise.entries().iter().map(|e| e.id).collect();
@@ -1206,7 +1199,7 @@ mod tests {
     /// chain's, its side entries included.
     #[tokio::test]
     async fn an_entry_reached_both_ways_is_the_chains() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let s1 = detail(
             1,
             "Show",
@@ -1299,7 +1292,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_loaded_franchise_vetoes_like_a_built_one() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let s1 = detail(
             1,
             "Jujutsu Kaisen",
@@ -1365,7 +1358,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_mal_sourced_entry_merges_into_its_anilist_twin() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let mut s1 = detail(1, "Show", "TV", 12, &[], &[(2, "SEQUEL", "TV", 12)]);
         s1.id_mal = Some(100);
         let mut s2 = detail(2, "Show 2nd Season", "TV", 12, &[], &[]);

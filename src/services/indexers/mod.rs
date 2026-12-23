@@ -1018,8 +1018,7 @@ mod tests {
         // clients against the rows: the caps probe writes by row id.
         use crate::models::indexers::{IndexerForm, KIND_TORZNAB, insert};
 
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
 
         let mk = |name: &str, url: &str, priority: i32| IndexerForm {
             name: Box::leak(name.to_string().into_boxed_str()),

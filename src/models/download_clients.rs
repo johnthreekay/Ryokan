@@ -855,9 +855,7 @@ mod tests {
             .connect_with(options)
             .await
             .expect("open the database file");
-        crate::models::migrations::migrate(&pool)
-            .await
-            .expect("run migrations");
+        crate::test_support::load_schema(&pool).await;
         pool
     }
 

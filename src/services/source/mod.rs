@@ -991,6 +991,7 @@ pub(crate) fn contains_word(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::in_memory_pool;
     use rstest::rstest;
 
     fn ev(src: Source, conf: f32, origin: Origin) -> SourceEvidence {
@@ -1456,10 +1457,7 @@ mod tests {
     #[tokio::test]
     async fn end_to_end_pipeline_classifies_confidently_corroborated_release() {
         // `classify_release` may write to `logs`, so the full schema.
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("full migrate");
+        let db = in_memory_pool().await;
 
         // Seeded by `migrate()` already, made explicit so the test doesn't depend
         // on the seed list.
@@ -1798,7 +1796,7 @@ mod tests {
     async fn a_web_batch_whose_page_only_mentions_blu_ray_is_one_by_guess() {
         // The AAC and the show's age disagree, so the page is read, and its
         // mention of another account's encodes tips it to BluRay.
-        let db = crate::test_support::in_memory_pool().await;
+        let db = in_memory_pool().await;
         let hash = "a".repeat(40);
         crate::models::nyaa_description_cache::upsert(&db, &hash, ASW_PAGE).await;
         let read = classify_release(
@@ -1948,12 +1946,6 @@ mod tests {
         assert_eq!(result.source, Source::Web);
     }
 
-    async fn migrated_db() -> SqlitePool {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
-        db
-    }
-
     /// Every layer that needs no file, for a batch of a show long over: the
     /// air dates lean BluRay as far as they ever do.
     async fn classify_old_batch(db: &SqlitePool, title: &str) -> ClassificationResult {
@@ -1990,7 +1982,7 @@ mod tests {
         #[case] title: &str,
         #[case] label: &str,
     ) {
-        let db = migrated_db().await;
+        let db = in_memory_pool().await;
         let group = classify_filename(title).release_group.expect("group");
         let prior = classify_group(&db, &group).await.expect("seeded");
         assert_eq!(prior.evidence.source, Source::BluRay, "{group}");
@@ -2018,7 +2010,7 @@ mod tests {
         #[case] title: &str,
         #[case] source: Source,
     ) {
-        let db = migrated_db().await;
+        let db = in_memory_pool().await;
         crate::models::group_source_map::upsert_user_edit(&db, "BdGroup", Source::BluRay, 0.95, "")
             .await
             .unwrap();
@@ -2039,7 +2031,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn nh_web_encodes_are_web(#[case] title: &str, #[case] label: &str) {
-        let db = migrated_db().await;
+        let db = in_memory_pool().await;
         let result = classify_old_batch(&db, title).await;
         assert_eq!(result.label(), label, "{result:?}");
         assert!(!result.needs_review, "{result:?}");
@@ -2059,7 +2051,7 @@ mod tests {
     )]
     #[tokio::test]
     async fn a_bdrip_with_a_streaming_dub_stays_bluray(#[case] title: &str) {
-        let db = migrated_db().await;
+        let db = in_memory_pool().await;
         let probe = r#"{"streams": [
             {"codec_name": "hevc", "codec_type": "video", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "disposition": {"attached_pic": 0}, "tags": {}},
             {"codec_name": "eac3", "codec_type": "audio", "disposition": {"attached_pic": 0}, "tags": {}},
@@ -2147,7 +2139,7 @@ mod tests {
         #[case] source: Source,
         #[case] resolution: Resolution,
     ) {
-        let db = migrated_db().await;
+        let db = in_memory_pool().await;
         let result = classify_release(&db, title, None, None, None).await;
         assert_eq!(
             (result.source, result.resolution),
@@ -2165,7 +2157,7 @@ mod tests {
     #[case("[Fumi-Raws] One Piece - 1094 (UHB 1920x1080 x264 AAC).mkv")]
     #[tokio::test]
     async fn a_tv_capture_from_a_raw_group_is_not_bd(#[case] title: &str) {
-        let db = migrated_db().await;
+        let db = in_memory_pool().await;
         let result = classify_release(&db, title, None, None, None).await;
         assert!(!passes_bd_only_filter(&result), "{result:?}");
     }

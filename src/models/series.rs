@@ -1214,8 +1214,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_series_sharing_another_ones_title_gets_its_own_folder() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let core = |anilist_id, year| SeriesCore {
             anilist_id,
             mal_id: None,
@@ -1265,7 +1264,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        crate::test_support::load_schema(&db).await;
         (db, dir)
     }
 
@@ -1336,8 +1335,7 @@ mod tests {
     #[tokio::test]
     async fn anilist_entries_sharing_a_mal_id_stay_two_series() {
         // Steel Ball Run's stages are two AniList entries on MAL 61469.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (first, created) = upsert(&db, core_ids(190327, Some(61469), "1st STAGE"))
             .await
             .unwrap();
@@ -1373,8 +1371,7 @@ mod tests {
     /// reaches the id column.
     #[tokio::test]
     async fn a_refresh_writes_the_detail_and_never_the_id() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (id, _) = upsert(&db, core_ids(-61469, Some(61469), "STEEL BALL RUN"))
             .await
             .unwrap();
@@ -1398,8 +1395,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_mal_fallback_row_is_promoted_to_its_anilist_id() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (fallback, _) = upsert(&db, core_ids(-61469, Some(61469), "STEEL BALL RUN"))
             .await
             .unwrap();
@@ -1420,8 +1416,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_regenerated_folder_skips_other_rows_but_not_its_own() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let other = crate::test_support::seed_series(&db, 1, "Unknown Series").await;
         let own = crate::test_support::seed_series(&db, 2, "Own").await;
         update_folder(&db, own, "..").await.unwrap();
@@ -1449,10 +1444,7 @@ mod tests {
     /// and their `series_title`.
     #[tokio::test]
     async fn remove_succeeds_when_rss_seen_rows_reference_series() {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("full migrate");
+        let db = crate::test_support::in_memory_pool().await;
 
         let series_id: i64 =
             sqlx::query_scalar("INSERT INTO series (anilist_id, title) VALUES (?, ?) RETURNING id")
@@ -1504,10 +1496,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_is_adult_round_trips_through_the_row() {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("full migrate");
+        let db = crate::test_support::in_memory_pool().await;
         let id: i64 =
             sqlx::query_scalar("INSERT INTO series (anilist_id, title) VALUES (?, ?) RETURNING id")
                 .bind(21521_i64)

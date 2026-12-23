@@ -1977,8 +1977,7 @@ mod tests {
     /// neither places has none.
     #[tokio::test]
     async fn a_relations_season_is_known_or_absent() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
         anibridge::seed_tvdb_placements_for_tests(&[
             (10, 1, 2, Some(0)),
@@ -2035,10 +2034,7 @@ mod tests {
     /// sibling's at offset 24 so E25 to E48 are its 1 to 24.
     #[tokio::test]
     async fn expand_from_files_rescues_grab_when_called_at_post_processing_time() {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("migrate");
+        let db = crate::test_support::in_memory_pool().await;
 
         let (parent_id, _) = series::upsert(
             &db,
@@ -3740,10 +3736,7 @@ mod tests {
     /// AniList's 12) gets a grabbed row at once.
     #[tokio::test]
     async fn expand_writes_grab_tag_for_parent_al_overflow_episodes() {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("migrate");
+        let db = crate::test_support::in_memory_pool().await;
 
         let (parent_id, _) = series::upsert(
             &db,
@@ -3838,10 +3831,7 @@ mod tests {
     /// make it a batch, or the import refuses every file past episode 1.
     #[tokio::test]
     async fn expand_corrects_grab_row_when_title_misses_batch_indicators() {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("migrate");
+        let db = crate::test_support::in_memory_pool().await;
 
         let (parent_id, _) = series::upsert(
             &db,
@@ -3927,8 +3917,7 @@ mod tests {
         // A file-picker pick of one file: skipped files arrive as empty
         // names (index-aligned with the client's list) and must neither
         // widen the grab nor show as downloading.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (parent_id, _) = series::upsert(
             &db,
             series::SeriesCore {
@@ -4011,8 +4000,7 @@ mod tests {
     /// and writes no `grabbed` row for the grab's series.
     #[tokio::test]
     async fn the_import_time_retry_adds_only_what_the_files_hold() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (parent_id, _) = series::upsert(
             &db,
             series::SeriesCore {
@@ -4091,8 +4079,7 @@ mod tests {
         // The sweep condemned and removed the grab before the grab-time
         // waiter got the file list. A stamped misgrab is final, even for
         // files that would verify on their own.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (parent_id, _) = series::upsert(
             &db,
             series::SeriesCore {
@@ -4229,8 +4216,7 @@ mod tests {
     async fn expand_from_files_writes_nothing_for_a_misgrab() {
         // A misgrab returns before any write; otherwise the unclaimed-files
         // fallback routes every wrong file to the parent.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (parent_id, _) = series::upsert(
             &db,
             series::SeriesCore {
@@ -4354,8 +4340,7 @@ mod tests {
     async fn the_verdict_knows_the_series_alternate_titles() {
         // A pack named by the series' alternate title verifies here as a
         // single file does on the import path.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (parent_id, _) = series::upsert(
             &db,
             series::SeriesCore {

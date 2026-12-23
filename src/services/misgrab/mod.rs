@@ -687,6 +687,7 @@ pub async fn sweep_once_with(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_support::in_memory_pool;
 
     /// Shadows the real sweep so tests sharing a process (plain `cargo
     /// test`) run one at a time instead of failing on [`MISGRAB_LOCK`].
@@ -697,12 +698,6 @@ pub(crate) mod tests {
         static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _serial = SERIAL.lock().await;
         super::sweep_once_with(state, research).await
-    }
-
-    async fn pool() -> SqlitePool {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
-        db
     }
 
     async fn seed(db: &SqlitePool, anilist_id: i64, title: &str, romaji: &str) -> i64 {
@@ -732,7 +727,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn assess_grab_falls_back_to_series_titles_when_no_cache_and_stamps_once() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -794,7 +789,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn assess_and_stamp_honors_whitelist_by_hash() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1002,7 +997,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_stamps_verified_when_files_match() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1030,7 +1025,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_leaves_a_release_whose_file_hyphenates_a_synonym() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let title = "Seitokai ni mo Ana wa Aru!";
         let sid = seed(&db, 191656, title, title).await;
         let detail: AnimeDetail = serde_json::from_value(serde_json::json!({
@@ -1087,7 +1082,7 @@ pub(crate) mod tests {
         folder: &str,
         files: &[&str],
     ) -> (Option<String>, bool) {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(&db, 1, title, title).await;
         let id = seed_grab(&db, sid, release, 60).await;
         let (server, client) = RtorrentItem::pack(HASH, "/downloads/temp", folder, files)
@@ -1156,7 +1151,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_removes_blocklists_and_marks_action_for_misgrab() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1249,7 +1244,7 @@ pub(crate) mod tests {
     /// between can't mark it removed and keep it off the blocklist.
     #[tokio::test]
     async fn a_misgrab_is_on_the_blocklist_before_its_torrent_leaves_the_client() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1279,7 +1274,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_skips_delete_when_seed_rules_respected() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1308,7 +1303,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_flags_only_when_auto_remove_off() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let cfg = config::Config {
             misgrab_auto_remove: false,
             ..Default::default()
@@ -1356,7 +1351,7 @@ pub(crate) mod tests {
     /// instead of pressing Dismiss. It ends on the blocklist.
     #[tokio::test]
     async fn a_held_misgrab_deleted_in_the_client_is_over() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let cfg = config::Config {
             misgrab_auto_remove: false,
             ..Default::default()
@@ -1439,7 +1434,7 @@ pub(crate) mod tests {
             (Some(vec![HASH.to_string()]), true, 0),
             (None, false, 0),
         ] {
-            let db = pool().await;
+            let db = in_memory_pool().await;
             let title = "Kowaremono: Risa THE ANIMATION";
             let sid = seed(&db, 21521, title, title).await;
             let release = "[Group] Grisaia Phantom Trigger The Animation";
@@ -1468,7 +1463,7 @@ pub(crate) mod tests {
     /// A held misgrab too young to be listed yet is not judged gone.
     #[tokio::test]
     async fn a_held_misgrab_just_flagged_is_not_judged_gone() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let cfg = config::Config {
             misgrab_auto_remove: false,
             ..Default::default()
@@ -1507,7 +1502,7 @@ pub(crate) mod tests {
     /// `grabbed` rows.
     #[tokio::test]
     async fn a_removed_misgrab_fails_the_rows_it_wrote_for_a_sibling_series() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1566,7 +1561,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_waits_for_metadata_then_gives_up_after_the_grace_period() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1604,7 +1599,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_skips_usenet_grabs() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1629,7 +1624,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn sweep_retries_on_client_error_before_giving_up() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,
@@ -1659,7 +1654,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn research_allowed_is_false_after_three_recent_misgrabs() {
-        let db = pool().await;
+        let db = in_memory_pool().await;
         let sid = seed(
             &db,
             21521,

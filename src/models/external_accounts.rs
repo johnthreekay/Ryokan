@@ -548,13 +548,8 @@ impl ExternalAccountRaw {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::in_memory_pool;
     use sqlx::SqlitePool;
-
-    async fn in_memory_pool() -> SqlitePool {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
-        pool
-    }
 
     fn sample_anilist_request() -> LinkRequest {
         LinkRequest {

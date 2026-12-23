@@ -898,9 +898,7 @@ mod rebuild_order_tests {
             .connect_with(options)
             .await
             .expect("open the database file");
-        crate::models::migrations::migrate(&db)
-            .await
-            .expect("run migrations");
+        crate::test_support::load_schema(&db).await;
         let id = insert(&db, form(true)).await.unwrap();
         let cache: crate::DownloadClientsCache = Arc::new(tokio::sync::RwLock::new(Arc::new(
             crate::DownloadClientPool {

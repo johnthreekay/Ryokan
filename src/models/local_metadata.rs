@@ -968,14 +968,7 @@ pub async fn scheduled_aired_bound(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn test_pool() -> SqlitePool {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("migrate");
-        db
-    }
+    use crate::test_support::in_memory_pool;
 
     async fn insert_prequel(
         db: &SqlitePool,
@@ -1031,7 +1024,7 @@ mod tests {
     async fn split_siblings_on_one_mal_id_keep_their_relations() {
         // 1st STAGE (190327) and 2nd - 3rd STAGE (210482) share MAL 61469;
         // neither may drop the other as a self-reference.
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let second = detail_with_relations(
             210482,
             Some(61469),
@@ -1091,14 +1084,14 @@ mod tests {
 
     #[tokio::test]
     async fn cumulative_prior_is_zero_for_first_season_entry() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 1).await, 0);
     }
 
     #[tokio::test]
     async fn cumulative_prior_sums_tv_chain() {
         // JJK S3 (3) <- S2 (2, 23 eps) <- S1 (1, 24 eps).
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel(&db, 3, 2, Some(23), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 3).await, 47);
@@ -1107,7 +1100,7 @@ mod tests {
     #[tokio::test]
     async fn cumulative_prior_skips_movie_prequels() {
         // JJK 0 (MOVIE) is S1's prequel but not in the absolute count.
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel(&db, 3, 2, Some(23), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
         insert_prequel(&db, 1, 0, Some(1), "MOVIE").await;
@@ -1117,14 +1110,14 @@ mod tests {
     #[tokio::test]
     async fn cumulative_prior_handles_null_episodes() {
         // An unknown count (a prequel still airing) contributes zero.
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel(&db, 2, 1, None, "TV").await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 2).await, 0);
     }
 
     #[tokio::test]
     async fn cumulative_prior_picks_larger_tv_prequel_on_branch() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel(&db, 10, 5, Some(12), "TV").await; // side-story
         insert_prequel(&db, 10, 6, Some(24), "TV").await; // main
         assert_eq!(compute_cumulative_prior_episodes(&db, 10).await, 24);
@@ -1156,7 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn franchise_aliases_returns_root_titles_via_prequel_chain() {
         // JJK S3 (3) <- S2 (2) <- S1 (1, the root).
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel(&db, 3, 2, Some(23), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
         insert_provider_titles(
@@ -1191,13 +1184,13 @@ mod tests {
 
     #[tokio::test]
     async fn franchise_aliases_empty_for_first_season_entry() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         assert!(resolve_franchise_aliases(&db, 1).await.is_empty());
     }
 
     #[tokio::test]
     async fn franchise_aliases_dedupes_case_insensitive() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel(&db, 2, 1, Some(12), "TV").await;
         insert_provider_titles(&db, 1, "Same Title", "SAME TITLE", "").await;
         let aliases = resolve_franchise_aliases(&db, 2).await;
@@ -1211,7 +1204,7 @@ mod tests {
     #[tokio::test]
     async fn cumulative_prior_terminates_on_cycle() {
         // A bad cache row forming 1 -> 2 -> 1 stops at the revisit.
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel(&db, 1, 2, Some(12), "TV").await;
         insert_prequel(&db, 2, 1, Some(24), "TV").await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 1).await, 12);
@@ -1253,7 +1246,7 @@ mod tests {
     /// (2009), whose releases are not numbered from 5.
     #[tokio::test]
     async fn a_prequel_that_aired_later_is_not_counted() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let (bake, kuro, nise, second) = (5081, 15689, 11597, 17074);
         cache_entry_year(&db, bake, 2009).await;
         insert_prequel_aired(&db, bake, kuro, 4, Some(2012)).await;
@@ -1271,7 +1264,7 @@ mod tests {
     /// counts.
     #[tokio::test]
     async fn a_prequel_counts_when_a_year_is_unknown() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         insert_prequel_aired(&db, 1, 2, 12, Some(2030)).await;
         assert_eq!(compute_cumulative_prior_episodes(&db, 1).await, 12);
         cache_entry_year(&db, 3, 2020).await;
@@ -1286,7 +1279,7 @@ mod tests {
 
     #[tokio::test]
     async fn aired_count_uses_the_airing_schedule_when_dates_are_blank() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         for id in 1..=4 {
             sqlx::query(
                 "INSERT INTO series (id, anilist_id, title, title_romaji, title_english,
@@ -1337,7 +1330,7 @@ mod tests {
 
     #[tokio::test]
     async fn what_can_be_out_of_a_series_that_has_not_started() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         const HOUR: i64 = 3600;
         // No dates at all; a premiere days away; one in the next hours;
         // one an hour past, with the status not refreshed yet.
@@ -1408,7 +1401,7 @@ mod tests {
     /// slot; it has not aired until the slot passes.
     #[tokio::test]
     async fn a_dated_episode_whose_slot_is_still_ahead_has_not_aired() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         seed_airing_series(
             &db,
             1,
@@ -1427,7 +1420,7 @@ mod tests {
     /// A late-night episode airs on the UTC day before its Japan date.
     #[tokio::test]
     async fn an_episode_whose_slot_has_passed_has_aired_before_its_date() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         seed_airing_series(
             &db,
             1,
@@ -1444,7 +1437,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_aired_count_is_the_highest_dated_episode() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         seed_airing_series(
             &db,
             1,
@@ -1465,7 +1458,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_next_airing_episode_bounds_a_series_with_no_dates() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         seed_airing_series(&db, 1, &[], &[]).await;
         let through = |status: &'static str, next| {
             let db = db.clone();
@@ -1482,7 +1475,7 @@ mod tests {
     /// agrees for a series with no dates.
     #[tokio::test]
     async fn the_aired_count_reads_the_cached_next_episode() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         for (id, next) in [(1_i64, Some(5)), (2, None), (3, Some(5))] {
             seed_airing_series(&db, id, &[], &[]).await;
             sqlx::query(
@@ -1557,7 +1550,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_compact_episode_read_matches_the_row_read() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let sid = crate::test_support::seed_series(&db, 21, "One Piece").await;
         let episodes = vec![
             cached_ep(1, "Same", "Same", "Same", "Same", "1999-10-20", "jikan"),
@@ -1608,7 +1601,7 @@ mod tests {
     /// Text SQLite has to escape for JSON comes back byte for byte.
     #[tokio::test]
     async fn the_compact_episode_read_keeps_text_that_json_escapes() {
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         let sid = crate::test_support::seed_series(&db, 22, "Escapes").await;
         let odd = "Say \"Hi\" \\ back\\slash\nnew line\ttab\u{1}\u{1f} 海賊王 🏴‍☠️ \u{2028}";
         let episodes = vec![
@@ -1690,7 +1683,7 @@ mod tests {
     #[tokio::test]
     async fn an_episodes_slot_wins_over_the_providers_date() {
         use crate::services::datetime::parse_date;
-        let db = test_pool().await;
+        let db = in_memory_pool().await;
         sqlx::query(
             "INSERT INTO series (id, anilist_id, title, folder_name) VALUES (1, 1, 't', '')",
         )

@@ -2381,8 +2381,7 @@ mod tests {
     /// A `completed` row flips too, and only the newest one.
     #[tokio::test]
     async fn mark_grab_history_removed_flips_latest_completed_row() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         sqlx::query(
@@ -2431,8 +2430,7 @@ mod tests {
     /// shows an empty state as Missing mid-download.
     #[tokio::test]
     async fn grabbed_episode_has_nonempty_state_via_loader() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         let cls = synthetic_classification(Source::Web, Resolution::R1080p);
@@ -2460,8 +2458,7 @@ mod tests {
 
     #[tokio::test]
     async fn clear_tags_for_removal_flips_completed_history_to_removed() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         sqlx::query(
@@ -2500,8 +2497,7 @@ mod tests {
     /// Blocklisting a release must not destroy a pinned classification.
     #[tokio::test]
     async fn clear_tags_for_removal_preserves_manual_override() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         set_manual_override(&db, sid, 1, "BluRay", "1080p", false, false, "")
@@ -2522,8 +2518,7 @@ mod tests {
     /// Deleting a file must not destroy a pinned classification.
     #[tokio::test]
     async fn clear_episode_tag_preserves_manual_override() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         set_manual_override(&db, sid, 1, "BluRay", "1080p", false, false, "")
@@ -2540,8 +2535,7 @@ mod tests {
     /// the episode stops showing as downloaded.
     #[tokio::test]
     async fn clear_episode_tag_resets_state_on_pinned_row() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         let cls = synthetic_classification(Source::Web, Resolution::R1080p);
@@ -2584,8 +2578,7 @@ mod tests {
     /// Clearing a pin with no live grab deletes the row.
     #[tokio::test]
     async fn clear_manual_override_without_grab_deletes_row() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         set_manual_override(&db, sid, 1, "BluRay", "1080p", false, false, "")
@@ -2607,8 +2600,7 @@ mod tests {
     /// classification, not the pinned values.
     #[tokio::test]
     async fn clear_manual_override_with_grab_reverts_to_classification() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         let web_cls = synthetic_classification(Source::Web, Resolution::R1080p);
@@ -2645,8 +2637,7 @@ mod tests {
     /// A later grab leaves a pinned row's classification alone.
     #[tokio::test]
     async fn manual_override_still_wins_over_later_grab() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid = seed_series(&db).await;
 
         set_manual_override(&db, sid, 1, "BluRay", "1080p", false, false, "")
@@ -2758,8 +2749,7 @@ mod grab_history_state_tests {
     #[tokio::test]
     async fn record_grab_with_match_round_trips_provenance_into_history() {
         use crate::services::auto_search::{MatchKind, MatchPhase};
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid: i64 = sqlx::query_scalar(
             "INSERT INTO series (anilist_id, title) VALUES (21521, 'Kowaremono') RETURNING id",
         )
@@ -2801,8 +2791,7 @@ mod grab_history_state_tests {
 
     #[tokio::test]
     async fn record_grab_without_match_leaves_provenance_columns_empty() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid: i64 = sqlx::query_scalar(
             "INSERT INTO series (anilist_id, title) VALUES (1, 'Bebop') RETURNING id",
         )
@@ -2830,8 +2819,7 @@ mod grab_history_state_tests {
 
     #[tokio::test]
     async fn failing_a_release_leaves_the_tag_a_later_grab_took_over() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid: i64 = sqlx::query_scalar(
             "INSERT INTO series (anilist_id, title) VALUES (5, 'Show') RETURNING id",
         )
@@ -2864,8 +2852,7 @@ mod grab_history_state_tests {
 
     #[tokio::test]
     async fn mark_grab_failed_for_release_fails_history_and_tags_for_the_release() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let sid: i64 = sqlx::query_scalar(
             "INSERT INTO series (anilist_id, title) VALUES (5, 'Show') RETURNING id",
         )

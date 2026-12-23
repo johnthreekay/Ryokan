@@ -917,7 +917,7 @@ mod tests {
     async fn seed_live_db(path: &Path) {
         let url = format!("sqlite://{}?mode=rwc", path.display());
         let pool = SqlitePool::connect(&url).await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        crate::test_support::load_schema(&pool).await;
 
         sqlx::query(
             "INSERT INTO config (id, qbit_pass, jellyfin_api_key)
@@ -1223,7 +1223,7 @@ mod tests {
         let live = dir.join("live.db");
         let url = format!("sqlite://{}?mode=rwc", live.display());
         let pool = SqlitePool::connect(&url).await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        crate::test_support::load_schema(&pool).await;
         sqlx::query("INSERT INTO config (id) VALUES (1) ON CONFLICT(id) DO NOTHING")
             .execute(&pool)
             .await

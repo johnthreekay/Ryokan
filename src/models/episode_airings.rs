@@ -177,10 +177,7 @@ pub async fn prune_older_than(db: &SqlitePool, older_than_unix: i64) -> Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn pool() -> SqlitePool {
-        crate::test_support::in_memory_pool().await
-    }
+    use crate::test_support::in_memory_pool;
 
     async fn add_series(pool: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
         sqlx::query_scalar::<_, i64>(
@@ -196,7 +193,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_inserts_then_overwrites_on_conflict() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let series_id = add_series(&pool, 1, "Test").await;
 
         let rows = vec![EpisodeAiring {
@@ -240,7 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn series_delete_cascades_to_airings() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         // FK enforcement is opt-in per-connection in SQLite.
         sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&pool)
@@ -275,7 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn prune_drops_only_past_rows() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let series_id = add_series(&pool, 1, "Test").await;
         upsert_for_series(
             &pool,

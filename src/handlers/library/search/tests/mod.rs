@@ -111,10 +111,7 @@ fn related_entry(id: i64, title_english: &str, episodes: Option<i32>) -> anilist
 /// route row per series.
 #[tokio::test]
 async fn auto_expand_routes_sibling_and_parent_files() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (parent_id, _) = series::upsert(
         &db,
@@ -209,10 +206,7 @@ async fn auto_expand_routes_sibling_and_parent_files() {
 /// and its route stores the arc-local 1..=7 with offset 13.
 #[tokio::test]
 async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (parent_id, _) = series::upsert(
         &db,
@@ -348,10 +342,7 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
 /// No sibling in the file list: no series added, no route written.
 #[tokio::test]
 async fn auto_expand_noop_when_no_siblings_detected() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (parent_id, _) = series::upsert(
         &db,
@@ -420,10 +411,7 @@ async fn auto_expand_noop_when_no_siblings_detected() {
 /// A wrong gate would reach the network and fail.
 #[tokio::test]
 async fn cumulative_hydration_skips_movie_only_prequel() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -468,10 +456,7 @@ async fn cumulative_hydration_skips_movie_only_prequel() {
 /// A series with an offset already is not hydrated again.
 #[tokio::test]
 async fn cumulative_hydration_skips_already_populated_series() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -528,10 +513,7 @@ async fn cumulative_hydration_skips_already_populated_series() {
 /// SPECIAL).
 #[tokio::test]
 async fn cumulative_hydration_takes_the_anime_relations_rule_first() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     // Attack on Titan Season 2: `16498:26-37 -> 20958:1-12`.
     let (series_id, _) = series::upsert(
@@ -585,10 +567,7 @@ async fn cumulative_hydration_takes_the_anime_relations_rule_first() {
 /// to the parent.
 #[tokio::test]
 async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     // Parent: JoJo Stardust Crusaders (24 eps).
     let (parent_id, _) = series::upsert(
@@ -748,10 +727,7 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
 /// files. The sibling still gets its 7 at offset 13, and the parent all 13.
 #[tokio::test]
 async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     // AniList's count (12), not the BD's (13).
     let (parent_id, _) = series::upsert(
@@ -944,23 +920,20 @@ mod cascade_stop_tests {
     #[tokio::test]
     async fn none_series_id_short_circuits_to_true() {
         // A search with no series bound always goes on.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         assert!(series_still_in_library(&db, None).await);
     }
 
     #[tokio::test]
     async fn present_series_returns_true() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let id = seed_series(&db, 12345, "Test Show").await;
         assert!(series_still_in_library(&db, Some(id)).await);
     }
 
     #[tokio::test]
     async fn removed_series_returns_false_so_loop_breaks() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let id = seed_series(&db, 12345, "Removed Show").await;
         series::remove(&db, id).await.expect("remove");
         assert!(!series_still_in_library(&db, Some(id)).await);
@@ -968,8 +941,7 @@ mod cascade_stop_tests {
 
     #[tokio::test]
     async fn nonexistent_series_id_returns_false() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         assert!(!series_still_in_library(&db, Some(999_999)).await);
     }
 }

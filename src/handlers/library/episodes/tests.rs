@@ -1380,9 +1380,7 @@ mod cancel_pending_sab_e2e {
             .connect(":memory:")
             .await
             .expect("open :memory: SQLite");
-        crate::models::migrations::migrate(&pool)
-            .await
-            .expect("run migrations");
+        crate::test_support::load_schema(&pool).await;
         pool
     }
 

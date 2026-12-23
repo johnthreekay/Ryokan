@@ -321,13 +321,8 @@ impl Indexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::in_memory_pool;
     use sqlx::SqlitePool;
-
-    async fn fresh_db() -> SqlitePool {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
-        db
-    }
 
     fn sample_form<'a>() -> IndexerForm<'a> {
         IndexerForm {
@@ -350,7 +345,7 @@ mod tests {
 
     #[tokio::test]
     async fn insert_then_get_round_trips_fields() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let id = insert(&db, sample_form()).await.unwrap();
         let row = get_by_id(&db, id).await.unwrap().expect("row exists");
         assert_eq!(row.name, "Test Indexer");
@@ -366,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_all_orders_by_priority_ascending() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let mut high_prio = sample_form();
         high_prio.name = "High Priority";
         high_prio.priority = 5;
@@ -385,7 +380,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_enabled_filters_disabled_rows() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let mut on = sample_form();
         on.name = "On";
         on.enabled = true;
@@ -402,7 +397,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_rss_poll_metrics_writes_success_then_resets_count_on_failure() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let id = insert(&db, sample_form()).await.unwrap();
 
         record_rss_poll_metrics(&db, id, 18, "").await.unwrap();
@@ -421,7 +416,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_rss_enabled_requires_both_enabled_and_rss_enabled() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let mut both = sample_form();
         both.name = "Both";
         both.enabled = true;
@@ -446,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_changes_fields_and_bumps_updated_at() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let id = insert(&db, sample_form()).await.unwrap();
         let original_updated_at = get_by_id(&db, id).await.unwrap().unwrap().updated_at;
         // strftime resolution is 1s; sleep ensures the bump is visible.
@@ -470,7 +465,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_removes_row() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let id = insert(&db, sample_form()).await.unwrap();
         assert!(get_by_id(&db, id).await.unwrap().is_some());
         delete(&db, id).await.unwrap();
@@ -479,7 +474,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_nulls_out_grabbed_torrents_indexer_id() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let indexer_id = insert(&db, sample_form()).await.unwrap();
 
         let series_id: i64 = sqlx::query_scalar(
@@ -518,7 +513,7 @@ mod tests {
     #[tokio::test]
     async fn update_preserves_optional_fields_when_form_round_trips() {
         // Saving with no edits must not NULL the optional columns.
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let mut full = sample_form();
         full.seed_ratio = Some(2.5);
         full.seed_time_minutes = Some(120);
@@ -539,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_caps_persists_json_and_timestamp() {
-        let db = fresh_db().await;
+        let db = in_memory_pool().await;
         let id = insert(&db, sample_form()).await.unwrap();
         let pre = get_by_id(&db, id).await.unwrap().unwrap();
         assert_eq!(pre.caps_json, "");

@@ -1325,8 +1325,7 @@ mod tests {
         use crate::models::group_source_map;
         use crate::services::source::Source;
 
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        let pool = crate::test_support::in_memory_pool().await;
         // Uses the shipped seed's SubsPlease = Web.
         assert_eq!(
             group_source_map::get(&pool, "SubsPlease")
@@ -1375,8 +1374,7 @@ mod tests {
     #[tokio::test]
     async fn enrich_with_group_map_does_not_overwrite_filename_source() {
         // The name's BluRay wins over the group map's Web.
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        let pool = crate::test_support::in_memory_pool().await;
 
         let mut results = vec![SearchResult {
             usenet: None,

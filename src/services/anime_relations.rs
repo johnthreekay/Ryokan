@@ -855,7 +855,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("migrate");
+        crate::test_support::load_schema(&db).await;
         db
     }
 
