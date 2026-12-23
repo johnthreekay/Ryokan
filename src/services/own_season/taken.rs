@@ -215,7 +215,9 @@ fn stem(file: &EpisodeFile) -> Option<&OsStr> {
 /// Ryokan left as `Season 01/S01E12.mkv`, also once that is deleted.
 ///
 /// The import has the container on record, or no file named alike beside it
-/// that is not Ryokan's. Of several that do, none is known to be it.
+/// that is not Ryokan's. Of several that do, none is known to be it. Neither
+/// is a file with nothing beside it and another container: a script changes
+/// that of every import.
 fn named_by_mistake(scanned: &[EpisodeFile], imports: &ReleaseNames) -> HashSet<String> {
     let mut named: HashMap<(Option<&OsStr>, i32), Vec<&EpisodeFile>> = HashMap::new();
     // The runs with a file Ryokan is not known to have imported, and those
@@ -235,6 +237,10 @@ fn named_by_mistake(scanned: &[EpisodeFile], imports: &ReleaseNames) -> HashSet<
     }
     let on_record = |f: &EpisodeFile| imports.has_the_recorded_name(f);
     let is_apart = |f: &EpisodeFile| !mixed_runs.contains(run_of(f));
+    let is_alone = |f: &EpisodeFile| {
+        let mut others = scanned.iter().filter(|o| o.filename != f.filename);
+        !others.any(|o| run_of(o) == run_of(f))
+    };
     let is_apart_from_strangers = |f: &EpisodeFile| !strange_runs.contains(run_of(f));
     let tests: [&dyn Fn(&EpisodeFile) -> bool; 3] =
         [&on_record, &is_apart, &is_apart_from_strangers];
@@ -247,7 +253,8 @@ fn named_by_mistake(scanned: &[EpisodeFile], imports: &ReleaseNames) -> HashSet<
             }
         }
         let the_import = match left.as_slice() {
-            [one] if on_record(one) || is_apart(one) => Some(&one.filename),
+            [one] if on_record(one) => Some(&one.filename),
+            [one] if is_apart(one) && !is_alone(one) => Some(&one.filename),
             _ => None,
         };
         let names = alike.iter().map(|f| &f.filename);
@@ -728,5 +735,6 @@ mod tests {
         // A script made another container of every import.
         let converted = &["Season 01/S01E11.mp4", "Season 01/S01E12.mp4"];
         assert_eq!(of(converted).await, none);
+        assert_eq!(of(&converted[1..]).await, ["Season 01/S01E12.mp4"]);
     }
 }

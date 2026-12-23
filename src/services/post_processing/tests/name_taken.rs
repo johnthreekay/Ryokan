@@ -1412,6 +1412,32 @@ async fn a_namesake_of_an_import_that_is_gone_is_not_that_import() {
     }
 }
 
+/// The same with one old file left. A script makes another container of every
+/// import, so one file alone does not say that it is the import converted.
+#[tokio::test]
+async fn a_lone_namesake_of_an_import_that_is_gone_is_not_that_import() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&EIGHTY_SIX_2).await;
+    let file = format!("{EIGHTY_SIX_12}.mkv");
+    let library = ["Season 01/S01E12.mp4"];
+    let grab = (EIGHTY_SIX_12, &[12][..]);
+    let (fx, bin) =
+        sequel_download("gonealone", &EIGHTY_SIX_2, TAGGED, grab, &[&file], &library).await;
+    let release = "[Group] 86 EIGHTY-SIX Part 2 - 12 (WEB 1080p)";
+    remember_import(&fx, 12, release, "S01E12.mkv").await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(binned(bin.path()), Vec::new());
+    assert_eq!(body(&fx, library[0]).as_deref(), Some(library[0]));
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(
+        body(&fx, "Season 01/S01E12.mkv").as_deref(),
+        Some("video content")
+    );
+}
+
 /// Reclassify and the library scan write a history row for whatever is in an
 /// episode's place. For a show the mappings do not have, that says nothing
 /// of which episode it is, also once the batch it names is gone, and in a
