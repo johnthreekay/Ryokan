@@ -711,10 +711,11 @@ fn a_number_only_the_series_reaches_is_no_retelling_s() {
 
 /// The corpus' own episode files asked about in the folder of each entry
 /// they are labeled with, and in another show's (`identify::SeriesWords`,
-/// behind `own_season`). An own file it finds no word of stays when the
-/// series is removed, and another show's that shares a word can go with it.
+/// behind `own_season`). An own file whose name is like none of the series'
+/// stays when that is removed, and another show's that is like one can go
+/// with it.
 #[test]
-fn a_file_s_name_has_a_word_of_its_own_series_and_none_of_another() {
+fn a_file_s_name_is_like_its_own_series_and_not_another() {
     let vendored = vendored();
     let mut by_aid: BTreeMap<i64, BTreeMap<String, String>> = BTreeMap::new();
     let packs = std::fs::File::open(corpus_dir().join("file-lists.jsonl.gz")).expect("file lists");
@@ -768,25 +769,25 @@ fn a_file_s_name_has_a_word_of_its_own_series_and_none_of_another() {
                 })
                 .filter_map(|(_, files)| files.first())
                 .collect();
-            let shared = others.iter().filter(|f| !says_nothing(f)).count();
-            Some((own.len(), unknown, others.len(), shared))
+            let alike = others.iter().filter(|f| !says_nothing(f)).count();
+            Some((own.len(), unknown, others.len(), alike))
         },
     );
-    let (mut own, mut unknown, mut others, mut shared) = (0, Vec::new(), 0, 0);
+    let (mut own, mut unknown, mut others, mut alike) = (0, Vec::new(), 0, 0);
     for (names, missed, strangers, taken) in asked.into_iter().flatten() {
         own += names;
         unknown.extend(missed);
         others += strangers;
-        shared += taken;
+        alike += taken;
     }
     let numbers = format!(
-        "own {own}, unknown {}, others {others}, shared {shared}\n{}",
+        "own {own}, unknown {}, others {others}, alike {alike}\n{}",
         unknown.len(),
         unknown.join("\n")
     );
     assert!(own >= 1_600 && others >= 5_000, "{numbers}");
-    assert!(unknown.len() <= 14, "{numbers}");
-    assert!(shared * 100 <= others * 3, "{numbers}");
+    assert!(unknown.len() <= 15, "{numbers}");
+    assert!(alike * 100 <= others, "{numbers}");
 }
 
 /// The 1997 Pocket Monsters series as AniList has it: the 2023 one is in

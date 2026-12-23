@@ -7,11 +7,12 @@
 //!
 //! - Is it the name of a library series outside the franchise
 //!   ([`LibraryShows`])? Then the file is that show's.
-//! - Does it share a word with anything the series goes by
-//!   ([`SeriesWords`])? If not, nothing says the file is the series', and
-//!   nothing proves it isn't: over the corpus 3% of other shows' names
-//!   share a word with a series, and some of a series' own share none, a
-//!   group's short form (`Seitsu`) or a title AniList doesn't have.
+//! - Is it like anything the series goes by ([`SeriesWords`])? If not,
+//!   nothing says the file is the series', and nothing proves it isn't: over
+//!   the corpus 1% of a series' own names are like none of its titles, a
+//!   group's short form (`Seitsu`) or a title AniList doesn't have. One word
+//!   in common is too little (`Tokyo Ghoul` and Tokyo Revengers): 3% of other
+//!   shows' names have one, and 0.6% are alike.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -21,6 +22,7 @@ use regex_lite::Regex;
 use super::graph::{Franchise, NameFields};
 use super::names::{self, NameForm};
 use crate::models::series::Series;
+use crate::services::manual_import::matching::similarity;
 use crate::services::media;
 use crate::services::release_title::{self, NameZones};
 
@@ -71,10 +73,15 @@ const FILE_WORDS: &[&str] = &[
 /// The fewest letters a name written as one word is looked up by.
 const MIN_JOINED: usize = 4;
 
+/// How alike a name with one word of the series' has to be to the name that
+/// has the word ([`similarity`]).
+const MIN_ALIKE: f32 = 0.5;
+
 /// Every word a series goes by: its names, its folder's and those of its
 /// relatives, whose names its own files often carry.
 pub struct SeriesWords {
-    words: HashSet<String>,
+    /// Each name's Latin words, season markers aside.
+    names: Vec<Vec<String>>,
     ideographs: HashSet<char>,
     joined: Vec<String>,
     initials: HashSet<String>,
@@ -88,13 +95,13 @@ impl SeriesWords {
             .flat_map(Franchise::entries)
             .flat_map(|entry| NameFields::ALL.iter().flat_map(|f| entry.names.get(*f)));
         let mut words = Self {
-            words: HashSet::new(),
+            names: Vec::new(),
             ideographs: HashSet::new(),
             joined: Vec::new(),
             initials: HashSet::new(),
         };
         for form in own.iter().chain(relatives) {
-            words.words.extend(form.latin.iter().cloned());
+            words.names.push(form.latin.clone());
             words.ideographs.extend(ideographs(form));
             words.joined.push(joined(form));
             words
@@ -105,8 +112,8 @@ impl SeriesWords {
         words
     }
 
-    /// Whether the show a file's `zones` name shares no word with the
-    /// series. Not for a name that says no show (`Disc 1`).
+    /// Whether the show a file's `zones` name is like none of the series'.
+    /// Not for a name that says no show (`Disc 1`).
     pub fn say_nothing_of(&self, zones: &NameZones) -> bool {
         let (named, notes) = (forms(&zones.names), forms(&zones.notes));
         named.iter().any(names_a_show) && !named.iter().chain(&notes).any(|form| self.know(form))
@@ -118,9 +125,7 @@ impl SeriesWords {
         // `SPYxFAMILY` and `danmachi5`.
         let joined = joined(form);
         let joined = joined.trim_end_matches(|c: char| c.is_ascii_digit());
-        form.latin
-            .iter()
-            .any(|w| says_a_show(w) && self.words.contains(w))
+        self.have_a_name_like(&form.latin)
             || ideographs.intersection(&self.ideographs).count() > 1
             // `SnK`, `SnK S2`, whatever season's title follows it.
             || matches!(form.latin.as_slice(), [word] if form.cjk.is_empty()
@@ -131,6 +136,21 @@ impl SeriesWords {
                     .joined
                     .iter()
                     .any(|own| own.contains(joined) || joined.contains(own.as_str()))
+    }
+
+    /// Whether one of the series' names has two of the `latin` words
+    /// (`Stardust Crusaders Egypt Arc`), or one and is much alike:
+    /// `Shakuga no Shana` for Shakugan no Shana, and not `Tokyo Ghoul` for
+    /// Tokyo Revengers. A name inside the other is alike.
+    fn have_a_name_like(&self, latin: &[String]) -> bool {
+        let said: HashSet<&String> = latin.iter().filter(|w| says_a_show(w)).collect();
+        self.names.iter().any(
+            |own| match said.iter().filter(|w| own.contains(w)).count() {
+                0 => false,
+                1 => similarity(&own.concat(), &latin.concat()) >= MIN_ALIKE,
+                _ => true,
+            },
+        )
     }
 }
 
@@ -375,6 +395,48 @@ mod tests {
                 !words(names).say_nothing_of(&parse(file).name_zones()),
                 "{file}"
             );
+        }
+    }
+
+    #[test]
+    fn a_word_in_common_does_not_make_two_names_alike() {
+        for (series, stranger) in [
+            (
+                "Tokyo Revengers",
+                "[BlurayDesuYo] Tokyo Ghoul - Jack OVA (BD 1280x720 10bit AAC) [32CE496B].mkv",
+            ),
+            (
+                "Boku no Hero Academia",
+                "Boku no Kokoro no Yabai Yatsu - 05.mkv",
+            ),
+        ] {
+            let words = SeriesWords::of(None, &[series.to_string()]);
+            let name = parse(stranger).name_zones();
+            assert!(words.say_nothing_of(&name), "{stranger}");
+        }
+        for (series, own) in [
+            (
+                "Shakugan no Shana",
+                "[Khaoklong] Shakuga no Shana S01E01 (BD 1080p AV1 Opus).mkv",
+            ),
+            (
+                "Hyouken no Majutsushi ga Sekai wo Suberu II",
+                "[Onalrie] Hyouken no Majutsushi ga Sekai o Suberu - S02E02 [1080p WEBRip AV1].mkv",
+            ),
+            // The short name with a season, and with more after it.
+            (
+                "Mushoku Tensei: Isekai Ittara Honki Dasu",
+                "[SubsPlease] Mushoku Tensei S2 - 01v2 (480p) [7C54BA2D].mkv",
+            ),
+            ("MONSTER", "Monster - Chapter 01 - Herr Dr. Tenma.mkv"),
+            (
+                "JoJo no Kimyou na Bouken: Stardust Crusaders - Egypt-hen",
+                "Stardust Crusaders Egypt Arc - 05.mkv",
+            ),
+        ] {
+            let words = SeriesWords::of(None, &[series.to_string()]);
+            let name = parse(own).name_zones();
+            assert!(!words.say_nothing_of(&name), "{own}");
         }
     }
 

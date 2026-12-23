@@ -1823,6 +1823,11 @@ mod remove_series_safety {
 
         let db = in_memory_pool().await;
         let series_id = seed_series(&db, 1006, "A Certain Dark Item").await;
+        sqlx::query("UPDATE series SET title_romaji = 'Toaru Anbu no Item' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
         let cfg = Config {
             media_root: tmp.path().to_str().unwrap().to_string(),
             recycle_bin_path: bin.path().to_str().unwrap().to_string(),

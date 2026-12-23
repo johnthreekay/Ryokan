@@ -65,7 +65,7 @@ enum Whose {
     Relative(OtherSeries),
     /// A library series' that is no relative.
     AnotherShow,
-    /// Nobody's that is known, with no word of the series' in it.
+    /// Nobody's that is known, and like none of the series'.
     Unplaced,
 }
 
@@ -160,8 +160,8 @@ fn read(row: &Series, files: &[EpisodeFile]) -> Vec<Says> {
 }
 
 /// Whose the names in `read` are that are not the series'. The others of
-/// them are: a name that shares a word with the series is an odd
-/// romanization of its own more often than anything else.
+/// them are: a name much like one of the series' is an odd romanization of it
+/// more often than anything else.
 ///
 /// With no cached metadata a library series of the name may be a relative,
 /// so the name is not placed.

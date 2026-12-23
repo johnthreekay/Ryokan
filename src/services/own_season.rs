@@ -31,7 +31,7 @@
 //! Before all that, a file with no tag is read by its own name ([`names`]): in
 //! a flat folder `Special 01`, `Picture Drama 01` and another series' `- 01`
 //! carry episode 1's number too ([`SeriesFiles::named_otherwise`]). A file
-//! that shares no word with the series is shown and left alone
+//! that is like none of the series' names is shown and left alone
 //! ([`SeriesFiles::is_unplaced`]), and one in a folder named for another
 //! library series is that series'.
 //!
@@ -3998,7 +3998,7 @@ mod tests {
                 [
                     "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders Egypt Arc - 05 [720p].mkv",
                     "JoJo no Kimyou na Bouken - 05.mkv",
-                    "JJBA Stardust - 05.mkv",
+                    "Stardust Crusaders Egypt Arc - 05.mkv",
                     "05.mkv",
                 ],
             ),
@@ -4036,7 +4036,7 @@ mod tests {
             )
             .await;
             // Nothing cached says there is another show.
-            assert_eq!(split(&db, row, &theirs).await[0].len(), theirs.len());
+            assert!(split(&db, row, &theirs).await[2].is_empty());
 
             crate::test_support::cache_sequel(&db, row, next).await;
             let [own, unclear, otherwise] = split(&db, row, &theirs).await;
@@ -4114,6 +4114,46 @@ mod tests {
         set(&db, id, "alternate_titles = 'Fairground Tales'").await;
         let told = strangers[strangers.len() - 1];
         assert_eq!(removal(&db, id, &[told]).await, (vec![told.into()], 0));
+    }
+
+    /// A stranger whose name has a word of the series'. The series' own under
+    /// a group's spelling go.
+    #[tokio::test]
+    async fn a_file_with_only_a_word_of_the_series_is_left_alone() {
+        let db = in_memory_pool().await;
+        let strangers = [
+            "Season 1/Tokyo Ghoul - S01E05.mkv",
+            "[BlurayDesuYo] Tokyo Ghoul - 05 (BD 1280x720 10bit AAC).mkv",
+        ];
+        for (id, title, count, own) in [
+            (
+                120_120,
+                "Tokyo Revengers",
+                24,
+                [
+                    "Season 1/Tokyo Revengers - S01E05.mkv",
+                    "Tokyo Revengers (2021) - S01E06 [Bluray-1080p].mkv",
+                ],
+            ),
+            (
+                355,
+                "Shakugan no Shana",
+                24,
+                [
+                    "[Khaoklong] Shakuga no Shana S01E01 (BD 1080p AV1 Opus).mkv",
+                    "Season 1/Shakugan no Shana - S01E02.mkv",
+                ],
+            ),
+        ] {
+            let id = seed_counted(&db, id, title, count).await;
+            set(&db, id, "format = 'TV'").await;
+            let files = [own, strangers].concat();
+            assert_eq!(
+                removal(&db, id, &files).await,
+                (own.map(String::from).to_vec(), strangers.len()),
+                "{title}"
+            );
+        }
     }
 
     /// A sequel whose names give no season: every later season's tag is
@@ -4233,7 +4273,7 @@ mod tests {
         }
     }
 
-    /// Tokyo Ghoul's name has a word of Tokyo Revengers', so only the
+    /// Tokyo Ghoul's name is like none of Tokyo Revengers', and only the
     /// library says whose it is.
     #[tokio::test]
     async fn a_file_with_another_library_series_name_is_that_series() {
@@ -4253,12 +4293,12 @@ mod tests {
                 (delete.stay, delete.foreign_others)
             }
         };
-        assert_eq!(removal(&db, id, &[own, ghoul]).await.0.len(), 2);
+        let taken = (vec![own.to_string()], 1);
+        assert_eq!(removal(&db, id, &[own, ghoul]).await, taken);
         assert_eq!(whole(film.to_vec()).await, (0, false));
 
         // It may be a relative as long as nothing says which those are.
         seed_series(&db, 7_100_380, "Tokyo Ghoul").await;
-        let taken = (vec![own.to_string()], 1);
         assert_eq!(removal(&db, id, &[own, ghoul]).await, taken);
         let read = read_files(&db, id, 24, named(&[ghoul])).await;
         assert_eq!(read.shown_episodes(), HashSet::from([5]));
