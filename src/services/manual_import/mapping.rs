@@ -232,7 +232,7 @@ fn season_episode(f: &CandidateFile, season: i32) -> Option<i32> {
 /// their episodes, since a library never holds an episode its own site does
 /// not list. Else the one whose reading equals the absolute numbers in the
 /// names, and TVDB for names that Sonarr gave.
-fn read_season(group: &SeriesGroup, spans: &SeasonSpans) -> Reading {
+async fn read_season(group: &SeriesGroup, spans: &SeasonSpans) -> Reading {
     let Some(season) = group.tmdb_season else {
         return Reading::Unknown;
     };
@@ -263,8 +263,49 @@ fn read_season(group: &SeriesGroup, spans: &SeasonSpans) -> Reading {
         _ if absolute_tmdb > 0 && absolute_tvdb == 0 => Reading::Only(Site::Tmdb),
         _ if absolute_tvdb > 0 && absolute_tmdb == 0 => Reading::Only(Site::Tvdb),
         _ if by_sonarr => Reading::Only(Site::Tvdb),
-        _ => site_of_pick(group, season, spans).map_or(Reading::Unclear, Reading::Only),
+        _ => {
+            let site = match site_of_pick(group, season, spans) {
+                Some(site) => Some(site),
+                None => site_of_what_aired(group, season, spans).await,
+            };
+            site.map_or(Reading::Unclear, Reading::Only)
+        }
     }
+}
+
+/// The one site that reads the numbers as episodes that have aired. A season
+/// the mappings leave open takes any number: One Piece's `S23E1181` is
+/// TMDB's, and TVDB's would be episode 2336.
+async fn site_of_what_aired(group: &SeriesGroup, season: i32, spans: &SeasonSpans) -> Option<Site> {
+    let tmdb = is_past_what_aired(group, season, &spans.tmdb).await;
+    let tvdb = is_past_what_aired(group, season, &spans.tvdb).await;
+    match (tmdb, tvdb) {
+        (false, true) => Some(Site::Tmdb),
+        (true, false) => Some(Site::Tvdb),
+        _ => None,
+    }
+}
+
+/// Whether a number in an open run is far past its entry's last episode.
+/// `false` when AniList gives no count.
+async fn is_past_what_aired(group: &SeriesGroup, season: i32, spans: &[EpisodeSpan]) -> bool {
+    let in_an_open_run = |ep: i32| {
+        let run = spans.iter().find(|s| s.anilist_episode(ep).is_some())?;
+        let its = run.anilist_episode(ep)?;
+        run.is_open().then_some((run.anilist_id, its))
+    };
+    let highest = group
+        .files
+        .iter()
+        .filter_map(|f| in_an_open_run(season_episode(f, season)?))
+        .max_by_key(|(_, its)| *its);
+    let Some((entry, its)) = highest else {
+        return false;
+    };
+    let aired = anilist::get_anime_detail(entry)
+        .await
+        .map_or(0, |d| d.effective_episode_count());
+    aired > 0 && its > aired + OVERFLOW_ALLOWANCE as i32
 }
 
 /// Whether the season is one the names only mark (`Show S2 - 05`) and the
@@ -418,7 +459,7 @@ async fn read_group(mut group: SeriesGroup, others_years: &[i32]) -> Read {
             Some((show, season)) => SeasonSpans::load(show, season).await,
             None => SeasonSpans::default(),
         };
-        let reading = read_season(&group, &spans);
+        let reading = read_season(&group, &spans).await;
         return Read {
             group,
             spans,
@@ -493,7 +534,7 @@ async fn read_group(mut group: SeriesGroup, others_years: &[i32]) -> Read {
         Some(found) if !picks_show.is_some_and(|s| s.is(&show)) => found,
         _ => group,
     };
-    let reading = read_season(&group, &spans);
+    let reading = read_season(&group, &spans).await;
     let guessed = !known || tied || spans.one_site && !leaves_pick_alone(&group, season, &spans);
     Read {
         group,
@@ -996,7 +1037,7 @@ pub async fn number_for_pick(group: &mut SeriesGroup) {
     let mut spans = SeasonSpans::load(show, season).await;
     spans.tmdb.retain(|s| s.anilist_id == pick.id);
     spans.tvdb.retain(|s| s.anilist_id == pick.id);
-    let reading = read_season(group, &spans);
+    let reading = read_season(group, &spans).await;
     let site = match reading {
         Reading::Unknown => return,
         Reading::Only(site) => site,
@@ -1427,6 +1468,39 @@ mod tests {
         g
     }
 
+    /// One Piece's season 23 (AniList 21) begins at 1156 on TMDB and at 1 on
+    /// TVDB, and the mappings give neither an end.
+    #[tokio::test]
+    async fn a_number_far_past_what_has_aired_is_not_that_sites() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        const OPEN: i32 = i32::MAX / 2;
+        seed_tmdb_episode_spans_for_tests(&[(9, 23, 1156, OPEN, 55, 1156)]).await;
+        add_tvdb_episode_spans_for_tests(&[(7, 23, 1, OPEN, 55, 1156)]).await;
+        let season = |ep: i32| {
+            let path = format!("Show/Season 23/Show - S23E{ep}.mkv");
+            let mut group = of_season(23, vec![at(&path, 23, ep)]);
+            group.candidates[0].episodes = None;
+            group
+        };
+        let next_is = async |episode: Option<i32>| {
+            let airing = AnimeDetail {
+                episodes: None,
+                next_airing_episode: episode,
+                ..detail()
+            };
+            anilist::seed_detail_cache_for_tests(55, airing).await;
+        };
+
+        next_is(Some(1182)).await;
+        assert_eq!(read(vec![season(1181)]).await, [(55, 1181, false)]);
+        assert_eq!(read(vec![season(26)]).await, [(55, 1181, false)]);
+        // Nothing says how far it has aired.
+        next_is(None).await;
+        assert_eq!(read(vec![season(1181)]).await, [(55, 1181, true)]);
+        anilist::clear_detail_cache_for_tests().await;
+        clear_cache_for_tests().await;
+    }
+
     #[tokio::test]
     async fn an_unclear_season_follows_the_rest_of_its_library() {
         let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
@@ -1632,9 +1706,8 @@ mod tests {
         clear_cache_for_tests().await;
     }
 
-    #[test]
-    fn entry_from_detail_carries_the_search_fields() {
-        let d = AnimeDetail {
+    fn detail() -> AnimeDetail {
+        AnimeDetail {
             is_adult: false,
             id: 7,
             id_mal: Some(8),
@@ -1662,7 +1735,12 @@ mod tests {
             synonyms: Vec::new(),
             streaming_episodes: Vec::new(),
             relations: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn entry_from_detail_carries_the_search_fields() {
+        let d = detail();
         let e = entry_from_detail(&d);
         assert_eq!(
             (e.id, e.id_mal, e.title_english.as_str(), e.episodes),
