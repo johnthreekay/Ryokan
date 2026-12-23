@@ -27,8 +27,8 @@ mod types;
 pub use types::*;
 pub mod upgrade_policy;
 pub use upgrade_policy::{
-    ExistingFile, ProperPolicy, UpgradeCandidate, UpgradeKind, UpgradePolicy, UpgradeRejection,
-    UpgradeSettings, judge_upgrade, upgrade_settings_fingerprint,
+    ExistingFile, FellShort, ProperPolicy, UpgradeCandidate, UpgradeKind, UpgradePolicy,
+    UpgradeRejection, UpgradeSettings, judge_upgrade, upgrade_settings_fingerprint,
 };
 
 // ───────────────────────────────────────────────────────────────────────────

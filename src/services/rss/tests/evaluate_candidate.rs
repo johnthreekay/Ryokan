@@ -146,6 +146,7 @@ fn web_tag(ep: i32) -> (i32, EpisodeQualityTag) {
             classification_evidence: String::new(),
             classification_attempted_at: None,
             picked_by_ryokan: false,
+            fell_short: Vec::new(),
             grabbed_release: true,
         },
     )

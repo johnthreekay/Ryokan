@@ -2758,6 +2758,13 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The best resolution the files had of an upgrade the import refused
+    // (`grabbed_torrents::upgrades_that_fell_short`). NULL for every other
+    // grab, and when no file's could be read.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN measured_resolution TEXT")
+        .execute(db)
+        .await
+        .ok();
     // Set when a pack's grab passes to a sibling because its series is
     // being removed (`grabbed_torrents::hand_shared_grabs_to_siblings`).
     // Only routed files import: the rest belonged to the removed series and

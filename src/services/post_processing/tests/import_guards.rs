@@ -1738,6 +1738,97 @@ async fn a_release_picked_over_a_pinned_file_is_recorded_as_its_own() {
     }
 }
 
+/// A `1080p` upgrade whose video is 1600x900 is refused, and no other web
+/// release of the episode is believed to be 1080p until that one is taken off
+/// the blocklist. A BluRay still is an upgrade.
+#[tokio::test]
+async fn an_upgrade_that_fell_short_of_its_resolution_is_the_last_of_its_kind() {
+    use crate::services::source::{UpgradeKind, UpgradeRejection, classify_release_sync};
+    use std::os::unix::fs::PermissionsExt;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let old = "[Old] Show Title - 01 (720p WEB-DL)";
+    let file = format!("{NEW_WEB_TITLE}.mkv");
+    let (fx, grab) = an_upgrade_waiting_for_its_import("shortfall", NEW_WEB_TITLE).await;
+    for sql in [
+        "UPDATE config SET custom_format_cutoff_score = 0",
+        "UPDATE episode_quality_tags SET displaced_tag = json_set(displaced_tag, \
+         '$.quality_tag', 'WEB-720p', '$.resolution', '720p', \
+         '$.release_title', '[Old] Show Title - 01 (720p WEB-DL)')",
+        "UPDATE episode_grab_history SET quality_tag = 'WEB-720p', \
+         release_title = '[Old] Show Title - 01 (720p WEB-DL)' WHERE state = 'completed'",
+        "UPDATE grabbed_torrents SET torrent_name = '[Old] Show Title - 01 (720p WEB-DL)' \
+         WHERE state = 'imported'",
+    ] {
+        sqlx::query(sql).execute(&fx.db).await.unwrap();
+    }
+    // Chosen under the settings as they are now.
+    grabbed_torrents::mark_automatic(&fx.db, grab)
+        .await
+        .unwrap();
+    let verdict_on = async |title: &str| {
+        let tags = crate::models::episode_tags::get_for_series(&fx.db, fx.series_id)
+            .await
+            .unwrap();
+        let everyone = crate::models::episode_tags::get_for_all_series(&fx.db)
+            .await
+            .unwrap();
+        assert_eq!(everyone[&fx.series_id][&1].fell_short, tags[&1].fell_short);
+        let cfg = crate::models::config::get_config(&fx.db)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::services::upgrade::judge_release_for_episode(
+            &crate::services::source::UpgradePolicy::from_config(&cfg),
+            &[],
+            &classify_release_sync(old, None),
+            tags.get(&1),
+            None,
+            &classify_release_sync(title, None),
+            &crate::services::custom_formats::test_helpers::candidate(title, "Third", 13, "third"),
+            &crate::services::upgrade::GrabbedReleases::read(&fx.db, fx.series_id).await,
+        )
+    };
+    let (web, bluray) = (
+        "[Third] Show Title - 01 (1080p WEB-DL)",
+        "[Third] Show Title - 01 (BD 1080p)",
+    );
+    assert_eq!(verdict_on(web).await, Ok(UpgradeKind::Quality));
+
+    let tools = tempfile::TempDir::new().unwrap();
+    let ffprobe = tools.path().join("fake-ffprobe");
+    std::fs::write(
+        &ffprobe,
+        "#!/bin/sh\necho '{\"streams\": [{\"codec_type\": \"video\", \"codec_name\": \"h264\", \
+         \"width\": 1600, \"height\": 900, \"pix_fmt\": \"yuv420p\"}]}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::services::source_ffprobe::with_test_program(
+        &ffprobe,
+        run_recording_deletes(&fx, "shortfall", &[&file]),
+    )
+    .await;
+
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY]);
+    let (state, reason, _) = state_and_reason(&fx.db, grab).await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("failed", post_processing::NOT_AN_UPGRADE_REASON)
+    );
+    assert_eq!(
+        verdict_on(web).await,
+        Err(UpgradeRejection::ResolutionFellShort)
+    );
+    assert_eq!(verdict_on(bluray).await, Ok(UpgradeKind::Quality));
+
+    sqlx::query("UPDATE grabbed_torrents SET state = 'replaced' WHERE id = ?")
+        .bind(grab)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    assert_eq!(verdict_on(web).await, Ok(UpgradeKind::Quality));
+}
+
 /// Nothing changed, or nothing that decides an upgrade did: it lands.
 #[tokio::test]
 async fn an_upgrade_lands_under_the_settings_it_was_grabbed_under() {

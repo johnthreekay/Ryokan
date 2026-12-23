@@ -2002,6 +2002,9 @@ async fn release_title_on_disk(
 /// when that is `completed`. A row the incoming grab took over describes
 /// the wrong release, so the file is classified afresh under the title
 /// its grab history names.
+///
+/// With the reason comes the file's resolution, `Unknown` when it was refused
+/// unread.
 #[allow(clippy::too_many_arguments)]
 async fn automatic_replacement_refusal(
     state: &AppState,
@@ -2014,12 +2017,13 @@ async fn automatic_replacement_refusal(
     source_name: &str,
     source_size: i64,
     probe: Option<crate::services::source_ffprobe::ProbeJson>,
-) -> Option<source::UpgradeRejection> {
+) -> Option<(source::UpgradeRejection, source::Resolution)> {
     use crate::services::custom_formats::total_cf_score_for_release;
     use crate::services::release_title::release_fields;
 
+    let unread = source::Resolution::Unknown;
     if !ctx.series.allow_upgrades {
-        return Some(source::UpgradeRejection::SeriesUpgradesOff);
+        return Some((source::UpgradeRejection::SeriesUpgradesOff, unread));
     }
     let pinned = |ep: i32| {
         ctx.existing_tags
@@ -2029,7 +2033,7 @@ async fn automatic_replacement_refusal(
     if resolved.episodes().any(pinned)
         || existing.iter().any(|(_, span)| span.episodes().any(pinned))
     {
-        return Some(source::UpgradeRejection::Pinned);
+        return Some((source::UpgradeRejection::Pinned, unread));
     }
 
     let policy = source::UpgradePolicy::from_config(cfg);
@@ -2170,9 +2174,11 @@ async fn automatic_replacement_refusal(
                 }),
             age_days: None,
             picked_by_ryokan: picked.contains(&(ctx.series.id, title.clone())),
+            // The candidate is read from the file itself, not its title.
+            fell_short: &[],
         };
         if let Err(rejection) = source::judge_upgrade(&policy, &on_disk, &candidate, false) {
-            return Some(rejection);
+            return Some((rejection, incoming.resolution));
         }
     }
     None
@@ -2509,10 +2515,12 @@ pub(crate) enum ImportOutcome {
     /// Nothing landed: every file was an automatic grab's, or a batch
     /// search's, and no upgrade over the one on disk. `settings_changed`: a
     /// refusal rests on settings the user changed after the release was
-    /// chosen, so it says nothing against the release.
+    /// chosen, so it says nothing against the release. `measured`: the best
+    /// resolution among its files, `Unknown` with none read.
     NotAnUpgrade {
         refused_episodes: Vec<i32>,
         settings_changed: bool,
+        measured: source::Resolution,
     },
     /// Nothing landed, and a file was refused for what is in it
     /// (`playable`).
@@ -3475,6 +3483,7 @@ async fn import_torrent(
     let mut not_upgrades: Vec<i32> = Vec::new();
     let mut kept: Vec<i32> = Vec::new();
     let mut refused_by_settings = false;
+    let mut best_refused = source::Resolution::Unknown;
     // The ones whose file `playable` refused, in `failed_episodes` too.
     let mut unusable: Vec<i32> = Vec::new();
     // The grab's own series' videos with no episode in their name, and
@@ -4508,7 +4517,7 @@ async fn import_torrent(
         // search's. Judged before anything is placed.
         if (automatic || batch_search || came_along)
             && is_upgrade
-            && let Some(rejection) = automatic_replacement_refusal(
+            && let Some((rejection, measured)) = automatic_replacement_refusal(
                 state,
                 cfg,
                 ctx,
@@ -4523,6 +4532,9 @@ async fn import_torrent(
             .await
         {
             let refused: Vec<i32> = resolved.episodes().collect();
+            if measured.rank() > best_refused.rank() {
+                best_refused = measured;
+            }
             // The import is whole without the file, whose episode the
             // library has: no failure, and what the grab wrote for that
             // episode is undone.
@@ -5237,6 +5249,7 @@ async fn import_torrent(
                 if failed_episodes.len() == not_upgrades.len() {
                     return Ok(ImportOutcome::NotAnUpgrade {
                         refused_episodes: not_upgrades,
+                        measured: best_refused,
                         settings_changed: refused_by_settings
                             && grabbed_torrents::upgrade_settings_changed(&state.db, grab.id).await,
                     });
@@ -5293,6 +5306,7 @@ async fn import_torrent(
             .await;
             return Ok(ImportOutcome::NotAnUpgrade {
                 refused_episodes: kept,
+                measured: best_refused,
                 settings_changed: refused_by_settings
                     && grabbed_torrents::upgrade_settings_changed(&state.db, grab.id).await,
             });
@@ -6424,6 +6438,7 @@ async fn import_pending(
             Ok(ImportOutcome::NotAnUpgrade {
                 refused_episodes,
                 settings_changed,
+                measured,
             }) => {
                 // Failed with its own reason: the row is the blocklist
                 // entry that keeps the automatic paths off the release.
@@ -6460,6 +6475,11 @@ async fn import_pending(
                     .await
                 };
                 if ended.unwrap_or(false) {
+                    if measured != source::Resolution::Unknown {
+                        let _ =
+                            grabbed_torrents::set_measured_resolution(&state.db, grab.id, measured)
+                                .await;
+                    }
                     fail_grab_tags(state, grab).await;
                 }
             }

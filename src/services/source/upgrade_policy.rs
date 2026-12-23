@@ -287,6 +287,17 @@ pub struct ExistingFile<'a> {
     /// (`grabbed_torrents::titles_picked_by_ryokan`). False when a person
     /// did, and when nothing says.
     pub picked_by_ryokan: bool,
+    /// What the episode's refused upgrades had for their resolution
+    /// ([`EpisodeQualityTag::fell_short`]).
+    pub fell_short: &'a [FellShort],
+}
+
+/// A release Ryokan took to upgrade an episode, whose file had less
+/// resolution than the title named, and which the import refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FellShort {
+    pub named: Resolution,
+    pub measured: Resolution,
 }
 
 impl ExistingFile<'_> {
@@ -359,6 +370,9 @@ pub enum UpgradeRejection {
     /// The release is a BluRay by guess alone, and the file is as good if
     /// it is not one.
     BluRayNotStated,
+    /// The release is better only by a resolution that an earlier one named
+    /// too and did not have ([`FellShort`]).
+    ResolutionFellShort,
     /// The file is pinned (`manual_override`): nothing automatic
     /// replaces it.
     Pinned,
@@ -414,6 +428,9 @@ impl UpgradeRejection {
                     .to_string()
             }
             Self::BluRayNotStated => "The release does not say it is a BluRay".to_string(),
+            Self::ResolutionFellShort => {
+                "An earlier release named this resolution and turned out to be lower".to_string()
+            }
             Self::Pinned => "Existing file is pinned".to_string(),
             Self::SpanNotCovered => {
                 "Existing file holds episodes this release does not cover".to_string()
@@ -467,6 +484,7 @@ impl UpgradeRejection {
             | Self::BdmvCrossing
             | Self::LowerQuality
             | Self::Downloading
+            | Self::ResolutionFellShort
             | Self::FormatScoreUnknown => false,
             // The two guesses are not asked about a revision, which the
             // Propers setting makes of the same pair.
@@ -488,9 +506,10 @@ impl UpgradeRejection {
         }
     }
 
-    /// Whether the refusal is about this release alone, so a search asks
-    /// about the one ranked behind it. A search ranks by what the titles
-    /// suggest, so these come out on top and would hide a real upgrade.
+    /// Whether the refusal is about this release, or ones like it, alone, so
+    /// a search asks about the one ranked behind it. A search ranks by what
+    /// the titles suggest, so these come out on top and would hide a real
+    /// upgrade.
     pub fn tries_the_next(self) -> bool {
         matches!(
             self,
@@ -498,6 +517,7 @@ impl UpgradeRejection {
                 | Self::ExistingSourceUnsure
                 | Self::ExistingResolutionUnread
                 | Self::BluRayNotStated
+                | Self::ResolutionFellShort
         )
     }
 }
@@ -539,9 +559,51 @@ impl std::fmt::Display for UpgradeRejection {
 /// ([`source_too_unsure`], [`better_by_unread_resolution`],
 /// [`bluray_by_guess`]).
 ///
+/// Last, once a release that named the same resolution had less
+/// ([`FellShort`]), the others are taken to have no more. Every `1080p` web
+/// release of a show streamed at 900p is one, and each would be downloaded in
+/// turn, only to be refused at import.
+///
 /// `from_rss` turns on the age window. `existing.age_days` of `None`
 /// never trips it.
 pub fn judge_upgrade(
+    policy: &UpgradePolicy,
+    existing: &ExistingFile<'_>,
+    candidate: &UpgradeCandidate<'_>,
+    from_rss: bool,
+) -> Result<UpgradeKind, UpgradeRejection> {
+    let kind = judge_as_named(policy, existing, candidate, from_rss)?;
+    let named = candidate.classification.resolution;
+    let last_had = existing
+        .fell_short
+        .iter()
+        .filter(|past| past.named == named)
+        .map(|past| past.measured)
+        .max_by_key(|measured| measured.rank());
+    if kind == UpgradeKind::Quality
+        && let Some(resolution) = last_had
+    {
+        let as_the_last_one = ClassificationResult {
+            resolution,
+            ..candidate.classification.clone()
+        };
+        let candidate = UpgradeCandidate {
+            classification: &as_the_last_one,
+            ..*candidate
+        };
+        // A better score is not enough: it may count the resolution.
+        if !matches!(
+            judge_as_named(policy, existing, &candidate, from_rss),
+            Ok(UpgradeKind::Quality | UpgradeKind::Revision)
+        ) {
+            return Err(UpgradeRejection::ResolutionFellShort);
+        }
+    }
+    Ok(kind)
+}
+
+/// [`judge_upgrade`], with the release taken to be what it says it is.
+fn judge_as_named(
     policy: &UpgradePolicy,
     existing: &ExistingFile<'_>,
     candidate: &UpgradeCandidate<'_>,
@@ -787,6 +849,7 @@ mod tests {
             cf_score: Some(0),
             age_days: Some(1),
             picked_by_ryokan: false,
+            fell_short: &[],
         }
     }
 
@@ -1365,6 +1428,7 @@ mod tests {
             cf_score: Some(0),
             age_days: None,
             picked_by_ryokan: false,
+            fell_short: &[],
         };
         let release = UpgradeCandidate {
             classification: &offered,
@@ -1374,6 +1438,91 @@ mod tests {
             cf_score: 500,
         };
         judge_upgrade(policy, &on_disk, &release, false)
+    }
+
+    #[test]
+    fn a_resolution_that_did_not_hold_once_is_not_believed_again() {
+        use Resolution::*;
+        use Source::*;
+        let once = |named, measured| vec![FellShort { named, measured }];
+        let ceiling = UpgradePolicy {
+            resolution_ceiling: R2160p,
+            ..policy(cls(BluRay, R1080p, false, false))
+        };
+        let fell_short = Err(UpgradeRejection::ResolutionFellShort);
+        // (the file, the past release, the one offered, the verdict)
+        for (file, past, offered, verdict) in [
+            (
+                (Web, R720p),
+                vec![],
+                (Web, R1080p),
+                Ok(UpgradeKind::Quality),
+            ),
+            ((Web, R720p), once(R1080p, R720p), (Web, R1080p), fell_short),
+            ((Web, R720p), once(R1080p, R480p), (Web, R1080p), fell_short),
+            (
+                (Web, R720p),
+                once(R1080p, R720p),
+                (Hdtv, R1080p),
+                fell_short,
+            ),
+            // The import refused the last one for the file's unknown source.
+            (
+                (Source::Unknown, R720p),
+                once(R1080p, R720p),
+                (Web, R1080p),
+                fell_short,
+            ),
+            // A better source, or a resolution nobody has tried.
+            (
+                (Web, R720p),
+                once(R1080p, R720p),
+                (BluRay, R1080p),
+                Ok(UpgradeKind::Quality),
+            ),
+            (
+                (Web, R720p),
+                once(R1080p, R720p),
+                (Web, R2160p),
+                Ok(UpgradeKind::Quality),
+            ),
+            // The file is now one the release would have improved on.
+            (
+                (Web, R480p),
+                once(R1080p, R720p),
+                (Web, R1080p),
+                Ok(UpgradeKind::Quality),
+            ),
+        ] {
+            let (e, c) = (
+                cls(file.0, file.1, false, false),
+                cls(offered.0, offered.1, false, false),
+            );
+            let on_disk = ExistingFile {
+                fell_short: &past,
+                ..existing(&e, 1, "A")
+            };
+            assert_eq!(
+                judge_upgrade(&ceiling, &on_disk, &candidate(&c, 1, "B"), false),
+                verdict,
+                "{file:?} {past:?} {offered:?}"
+            );
+        }
+        assert!(UpgradeRejection::ResolutionFellShort.tries_the_next());
+
+        // The file's own group fixing it is no matter of resolution.
+        let (e, c) = (
+            cls(Web, R720p, false, false),
+            cls(Web, R1080p, false, false),
+        );
+        let past = once(R1080p, R720p);
+        let on_disk = ExistingFile {
+            fell_short: &past,
+            ..existing(&e, 1, "A")
+        };
+        let judge = |group| judge_upgrade(&ceiling, &on_disk, &candidate(&c, 2, group), false);
+        assert_eq!(judge("A"), Ok(UpgradeKind::Quality));
+        assert_eq!(judge("B"), fell_short);
     }
 
     #[test]

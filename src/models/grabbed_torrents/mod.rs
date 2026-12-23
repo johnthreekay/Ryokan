@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
 use crate::services::download_client::DownloadFile;
+use crate::services::release_title;
+use crate::services::source::{FellShort, Resolution};
 
 mod usenet_post;
 
@@ -123,6 +125,7 @@ pub async fn record_grab(
              label_seen_at = NULL,
              failed_in_pass = NULL,
              filed_in_part = NULL,
+             measured_resolution = NULL,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
                                 THEN verified_at END,
@@ -1736,6 +1739,60 @@ pub async fn titles_picked_by_ryokan(
         .fetch_all(db)
         .await?;
     Ok(rows.into_iter().collect())
+}
+
+/// Record the best resolution the files of a refused upgrade measured.
+pub async fn set_measured_resolution(
+    db: &SqlitePool,
+    grab_id: i64,
+    measured: Resolution,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET measured_resolution = ? WHERE id = ?")
+        .bind(measured.as_str())
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The upgrades on the blocklist whose files had less resolution than the
+/// title named, by (series id, episode), a pack's routes included. One series,
+/// or every series with `None`. Taken off the blocklist, a release is no
+/// longer among them.
+pub async fn upgrades_that_fell_short(
+    db: &SqlitePool,
+    series_id: Option<i64>,
+) -> Result<HashMap<(i64, i32), Vec<FellShort>>, sqlx::Error> {
+    let rows: Vec<(i64, i32, String, String)> = sqlx::query_as(
+        "SELECT g.series_id, e.value, g.torrent_name, g.measured_resolution
+           FROM grabbed_torrents g,
+                json_each(CASE WHEN json_valid(g.episode_numbers)
+                               THEN g.episode_numbers ELSE '[]' END) e
+          WHERE g.state = 'failed' AND g.measured_resolution IS NOT NULL
+            AND (?1 IS NULL OR g.series_id = ?1) AND typeof(e.value) = 'integer'
+         UNION ALL
+         SELECT r.series_id, e.value, g.torrent_name, g.measured_resolution
+           FROM grabbed_torrent_series r
+           JOIN grabbed_torrents g ON g.id = r.grab_id,
+                json_each(CASE WHEN json_valid(r.episode_numbers)
+                               THEN r.episode_numbers ELSE '[]' END) e
+          WHERE g.state = 'failed' AND g.measured_resolution IS NOT NULL
+            AND (?1 IS NULL OR r.series_id = ?1) AND typeof(e.value) = 'integer'",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await?;
+    let mut out: HashMap<(i64, i32), Vec<FellShort>> = HashMap::new();
+    for (series, episode, title, measured) in rows {
+        let named = Resolution::from_str(&release_title::release_fields(&title).resolution);
+        let measured = Resolution::from_str(&measured);
+        if measured.rank() < named.rank() {
+            out.entry((series, episode))
+                .or_default()
+                .push(FellShort { named, measured });
+        }
+    }
+    Ok(out)
 }
 
 /// From now on the grab imports only the files its routes name: its other

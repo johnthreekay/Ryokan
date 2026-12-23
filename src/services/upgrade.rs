@@ -236,6 +236,7 @@ pub fn judge_release_for_episode(
         }),
         age_days: None,
         picked_by_ryokan: tag.is_some_and(|t| t.picked_by_ryokan),
+        fell_short: tag.map_or(&[], |t| &t.fell_short),
     };
     let candidate = source::UpgradeCandidate {
         classification: incoming_classification,
@@ -3137,6 +3138,7 @@ mod tests {
             classification_evidence: String::new(),
             classification_attempted_at: Some("2026-12-21 00:00:00".to_string()),
             picked_by_ryokan: false,
+            fell_short: Vec::new(),
             grabbed_release: false,
         };
         let file = media::EpisodeFile {

@@ -4205,6 +4205,7 @@ mod tests {
             classification_evidence: String::new(),
             classification_attempted_at: None,
             picked_by_ryokan: false,
+            fell_short: Vec::new(),
             grabbed_release: true,
         }
     }

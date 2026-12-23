@@ -2,7 +2,7 @@ use sqlx::{Row, SqlitePool};
 
 use crate::models::grabbed_torrents;
 use crate::services::auto_search::{MatchProvenance, history_summary};
-use crate::services::source::ClassificationResult;
+use crate::services::source::{ClassificationResult, FellShort};
 
 /// One row of the library-wide "needs review" list ([`get_needs_review`]).
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
@@ -147,6 +147,11 @@ pub struct EpisodeQualityTag {
     /// readers below fill it in.
     #[sqlx(skip)]
     pub picked_by_ryokan: bool,
+    /// The episode's upgrades on the blocklist for having less resolution
+    /// than they named (`grabbed_torrents::upgrades_that_fell_short`). Not a
+    /// column either.
+    #[sqlx(skip)]
+    pub fell_short: Vec<FellShort>,
     /// Ryokan grabbed `release_title` for the series. Otherwise the title is
     /// the name of a file it found (the library sweep, Library Import),
     /// which mostly leaves out what a Custom Format reads, so the file has
@@ -370,11 +375,17 @@ pub async fn get_for_series(
     let picked = grabbed_torrents::titles_picked_by_ryokan(db, Some(series_id))
         .await
         .unwrap_or_default();
+    let mut fell_short = grabbed_torrents::upgrades_that_fell_short(db, Some(series_id))
+        .await
+        .unwrap_or_default();
 
     Ok(rows
         .into_iter()
         .map(|mut t| {
             t.picked_by_ryokan = picked.contains(&(series_id, t.release_title.clone()));
+            t.fell_short = fell_short
+                .remove(&(series_id, t.episode_number))
+                .unwrap_or_default();
             (t.episode_number, t)
         })
         .collect())
@@ -406,12 +417,18 @@ pub async fn get_for_all_series(
     let picked = grabbed_torrents::titles_picked_by_ryokan(db, None)
         .await
         .unwrap_or_default();
+    let mut fell_short = grabbed_torrents::upgrades_that_fell_short(db, None)
+        .await
+        .unwrap_or_default();
     let mut out: std::collections::HashMap<i64, std::collections::HashMap<i32, EpisodeQualityTag>> =
         std::collections::HashMap::new();
     for row in rows {
         let series_id: i64 = row.try_get("series_id")?;
         let mut tag = <EpisodeQualityTag as sqlx::FromRow<_>>::from_row(&row)?;
         tag.picked_by_ryokan = picked.contains(&(series_id, tag.release_title.clone()));
+        tag.fell_short = fell_short
+            .remove(&(series_id, tag.episode_number))
+            .unwrap_or_default();
         out.entry(series_id)
             .or_default()
             .insert(tag.episode_number, tag);
