@@ -289,14 +289,26 @@ async fn confirm_and_import(
         .await
         .unwrap()
         .unwrap();
-    // The expansion runs on after the commit.
-    for _ in 0..200 {
+    // The expansion runs on after the commit, and writes no route when every
+    // file stays with the grab's own series: it says so and is soon done.
+    let mut tries_left = 200;
+    while tries_left > 0 {
         let routes = grabbed_torrents::get_series_routes(&fx.db, grab)
             .await
             .unwrap();
+        let none: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM logs WHERE message LIKE 'Auto-expand: no siblings%'",
+        )
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
         if !routes.is_empty() {
             break;
         }
+        if none > 0 {
+            tries_left = tries_left.min(10);
+        }
+        tries_left -= 1;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let landed = import_downloaded(pack, ticked).await;
@@ -693,18 +705,6 @@ async fn a_pack_of_two_seasons_under_one_name_is_split_where_the_second_begins()
     }
 }
 
-/// A usenet job's folder can hold other jobs' episodes. They are no pack that
-/// the one grabbed belongs to.
-#[tokio::test]
-async fn a_single_episode_is_not_judged_by_other_jobs_files() {
-    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let (first, second) = (113813, 124410);
-    let name = |n: i32| format!("[Group] Kanojo, Okarishimasu - {n:02} (1080p).mkv");
-    for (hash, others, grabbed) in [
-        ("SABnzbd_nzo_few", 5..=12, 14),
-        ("SABnzbd_nzo_all", 1..=16, 17),
-    ] {
-        let title = format!("[Group] Kanojo, Okarishimasu - {grabbed} (1080p)");
 /// A few of an earlier season's files ticked alone could be read in its own
 /// numbers: My Hero Academia's second season has 25 episodes, and a disc of a
 /// season of twelve can have a thirteenth.
@@ -763,6 +763,21 @@ async fn files_of_an_earlier_season_ticked_in_part_count_from_where_it_begins() 
     }
 }
 
+/// A usenet job's folder can hold other jobs' episodes. They are no pack that
+/// the one grabbed belongs to, also when one of them is another season's by
+/// its name and the files are looked through again for it.
+#[tokio::test]
+async fn a_single_episode_is_not_judged_by_other_jobs_files() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (113813, 124410);
+    let name = |n: i32| format!("[Group] Kanojo, Okarishimasu - {n:02} (1080p).mkv");
+    let of_the_third = |n: i32| format!("[Group] Kanojo, Okarishimasu 3rd Season - {n:02}.mkv");
+    for (hash, others, third, grabbed) in [
+        ("SABnzbd_nzo_few", 5..=12, false, 14),
+        ("SABnzbd_nzo_all", 1..=16, false, 17),
+        ("SABnzbd_nzo_mix", 1..=16, true, 17),
+    ] {
+        let title = format!("[Group] Kanojo, Okarishimasu - {grabbed} (1080p)");
         let release = (title, vec![name(grabbed)]);
         let pack = grabbed_as(hash, second, &[], release, &[grabbed - 12]).await;
         let fx = &pack.fx;
@@ -771,8 +786,9 @@ async fn files_of_an_earlier_season_ticked_in_part_count_from_where_it_begins() 
             .await
             .unwrap();
         std::fs::create_dir_all(&fx.source_dir).unwrap();
-        for n in others.chain([grabbed]) {
-            std::fs::write(fx.source_dir.join(name(n)), name(n)).unwrap();
+        let thirds = (1..=2).filter(|_| third).map(of_the_third);
+        for file in others.chain([grabbed]).map(name).chain(thirds) {
+            std::fs::write(fx.source_dir.join(&file), &file).unwrap();
         }
         let mut client = ScriptedClient::new(vec![seeding(hash, &fx.source_dir)]);
         client.protocol = "usenet";

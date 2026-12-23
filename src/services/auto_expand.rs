@@ -58,6 +58,7 @@ pub async fn expand_from_files(
         parent_episode_numbers,
         grab_id,
         torrent_title,
+        torrent_title,
         grab_ctx,
         When::Grabbed,
         None,
@@ -91,6 +92,7 @@ pub async fn expand_from_picked_files(
         parent_episode_numbers,
         grab_id,
         torrent_title,
+        torrent_title,
         grab_ctx,
         When::Grabbed,
         Some(parent_numbering),
@@ -106,6 +108,9 @@ pub async fn expand_from_picked_files(
 /// No `grabbed` tag row is written for the grab's own series: the import
 /// writes each landed file's row, and a row here would replace one that
 /// describes a file already on disk.
+///
+/// `pack_title` is the title the files are read by: the grab's, and none for a
+/// folder that can hold other downloads' files.
 #[allow(clippy::too_many_arguments)]
 pub async fn expand_from_files_at_import(
     db: &SqlitePool,
@@ -116,6 +121,7 @@ pub async fn expand_from_files_at_import(
     parent_episode_numbers: &[i32],
     grab_id: i64,
     torrent_title: &str,
+    pack_title: &str,
     grab_ctx: &AutoExpandGrabContext,
     parent_numbering: Numbering,
 ) -> usize {
@@ -128,6 +134,7 @@ pub async fn expand_from_files_at_import(
         parent_episode_numbers,
         grab_id,
         torrent_title,
+        pack_title,
         grab_ctx,
         When::Importing,
         Some(parent_numbering),
@@ -883,6 +890,7 @@ async fn expand(
     parent_episode_numbers: &[i32],
     grab_id: i64,
     torrent_title: &str,
+    pack_title: &str,
     grab_ctx: &AutoExpandGrabContext,
     when: When,
     parent_numbering: Option<Numbering>,
@@ -977,7 +985,7 @@ async fn expand(
         parent_row.as_ref(),
         &walked.parent,
         whole_list,
-        torrent_title,
+        pack_title,
     )
     .await;
     let named_elsewhere = |i: usize| owners.get(i).is_some_and(Option::is_some);
@@ -1892,6 +1900,7 @@ mod tests {
             &[],
             grab_id,
             title,
+            title,
             &AutoExpandGrabContext {
                 classification: ClassificationResult::unknown(),
                 release_group: String::new(),
@@ -2005,6 +2014,7 @@ mod tests {
             &[],
             grab_id,
             title,
+            title,
             &AutoExpandGrabContext {
                 classification: ClassificationResult::unknown(),
                 release_group: String::new(),
@@ -2073,6 +2083,7 @@ mod tests {
                 cour,
                 &[],
                 grab_id,
+                title,
                 title,
                 &AutoExpandGrabContext {
                     classification: ClassificationResult::unknown(),
@@ -2143,6 +2154,7 @@ mod tests {
             second,
             &[],
             grab_id,
+            title,
             title,
             &AutoExpandGrabContext {
                 classification: ClassificationResult::unknown(),
@@ -2365,6 +2377,7 @@ mod tests {
                 next,
                 &[],
                 grab_id,
+                title,
                 title,
                 &unknown_ctx(),
                 Numbering::default(),
@@ -2766,6 +2779,7 @@ mod tests {
             second,
             &[1],
             grab_id,
+            title,
             title,
             &unknown_ctx(),
             Numbering::either(1),
@@ -3379,6 +3393,7 @@ mod tests {
             parent_id,
             &[7, 8],
             grab_id,
+            title,
             title,
             &ctx,
             Numbering::relative(),

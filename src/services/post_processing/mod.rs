@@ -2952,6 +2952,7 @@ async fn import_torrent(
                     &grab.episode_numbers,
                     grab.id,
                     &grab.torrent_name,
+                    pack_title,
                     &ctx,
                     pack_numbering,
                 )
