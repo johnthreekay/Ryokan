@@ -2031,6 +2031,13 @@ impl AutoQueryCtx<'_> {
         );
         let (alias_match, identity) = match outcome {
             MatchOutcome::NoMatch => return None,
+            MatchOutcome::NamesMore(alias) => {
+                tracing::debug!(
+                    "auto-search: {:?} says more than {alias:?}, so it is taken for another show's",
+                    result.title
+                );
+                return None;
+            }
             MatchOutcome::Rival(alias_match, rival) => {
                 // An automatic path never takes another entry's release.
                 // The interactive batch list keeps one the person may
@@ -2114,6 +2121,12 @@ impl AutoQueryCtx<'_> {
                     && (aliases::names_more_than_the_series(&result.title, self.aliases)
                         || names_something_else()))
         {
+            tracing::debug!(
+                "auto-search: {:?} does not name the series exactly ({} match on {:?})",
+                result.title,
+                alias_match.kind.as_str(),
+                alias_match.alias
+            );
             self.fuzzy_rejected
                 .lock()
                 .unwrap()
@@ -3103,21 +3116,18 @@ fn apply_interactive_filter_and_push(
         candidates.push(result);
         return;
     }
-    let normalized_title = aliases::gate_title(&result.title);
-    let title_tokens = token_set(&normalized_title);
+    let release = release_title::parse(&result.title);
     // Relaxed alias matching: a lower threshold than auto search and no
     // surplus budget. The fuzzy half scores distinctive tokens only, so a
     // "The Animation" release can't ride in on format words.
     let Some(alias_match) = aliases::best_alias_match(
-        &normalized_title,
-        &title_tokens,
+        &aliases::TitleWords::of(&result.title, &release),
         ctx.aliases,
         aliases::RELAXED_ALIAS_POLICY,
     ) else {
         return;
     };
     // Reject results clearly from another season.
-    let release = release_title::parse(&result.title);
     if !ctx
         .numbering
         .season_allowed(&release, ctx.expected_season, ctx.gate.anchors())
@@ -6290,6 +6300,237 @@ mod one_episode_entry_tests {
             );
             candidates.pop()
         }
+    }
+
+    /// AniList 183231 as it stood while episode 37 was the newest, and what
+    /// Nyaa listed for `Rilakkuma 37`.
+    #[test]
+    fn a_one_word_show_takes_every_groups_release_of_its_episode() {
+        let mut show = detail(
+            (183231, "Rilakkuma", "TV_SHORT", 0, 2026),
+            vec![
+                related(
+                    "CHARACTER",
+                    (99230, "Rilakkuma to Kaoru-san", "ONA", 13, 2019),
+                ),
+                related(
+                    "CHARACTER",
+                    (125440, "Rilakkuma to Yuuenchi", "ONA", 8, 2022),
+                ),
+            ],
+        );
+        show.title_english = "RILAKKUMA".into();
+        show.title_native = "リラックマ".into();
+        show.episodes = None;
+        show.status = "RELEASING".into();
+        let target = SearchTarget::for_episode(&show, 37);
+        assert!(matches!(target, SearchTarget::Episode(37)));
+        let search = Search::of(&show, &target, &[]);
+        let kept = |target: &SearchTarget, title: &str| {
+            let (kept, diag) = search.gate(target, true, &hit(title, ""));
+            assert!(diag.is_empty(), "{title}: {}", diag.log_detail());
+            kept.is_some()
+        };
+        for title in [
+            "RILAKKUMA S01E37 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)",
+            "[ToonsHub] RILAKKUMA S01E37 1080p CR WEB-DL DUAL AAC2.0 H.264 (Dual-Audio, Multi-Subs)",
+            "[AnoZu] RILAKKUMA S01E37 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264",
+            "[Gecko] Rilakkuma - S01E37 (リラックマ) [CTHP.WEB-DL 1080P AVC, AAC, D-SUB][AAF9F67C]",
+            "[Erai-raws] Rilakkuma - 37 [1080p CR WEBRip HEVC AAC][MultiSub][C6A3705D]",
+            "[SubsPlease] Rilakkuma - 37 (1080p) [352CD88B].mkv",
+        ] {
+            assert!(kept(&target, title), "{title}");
+            assert!(!kept(&SearchTarget::Episode(36), title), "{title}");
+        }
+    }
+
+    /// The sequel's packs carry the first series' name and a season tag, and
+    /// AniList relates the two to nothing.
+    #[test]
+    fn a_short_named_shows_sequel_pack_is_not_its_own() {
+        let show = detail(
+            (120377, "Cyberpunk: Edgerunners", "ONA", 10, 2022),
+            Vec::new(),
+        );
+        let search = Search::of(&show, &SearchTarget::Single, &[]);
+        for title in [
+            "Cyberpunk Edgerunners S02 1080p NF WEB-DL DUAL DDP5.1 H.264-VARYG (Cyberpunk: Edgerunners 2, Dual-Audio, Multi-Subs, Batch)",
+            "[ToonsHub] Cyberpunk Edgerunners S02 1080p NF WEB-DL DUAL DDP5.1 H.264 (Dual-Audio, Multi-Subs) [BATCH]",
+        ] {
+            assert!(!search.takes(title), "{title}");
+            assert!(search.takes(&title.replace("S02", "S01")), "{title}");
+        }
+        // The sequel by its number.
+        for name in [
+            "2",
+            "(2)",
+            "- 2",
+            "#2",
+            "2 (2026)",
+            "(2026) 2",
+            "2 (01-10)",
+            "2.0",
+            "1 & 2",
+        ] {
+            let title = format!(
+                "Cyberpunk Edgerunners {name} 1080p NF WEB-DL DUAL DDP5.1 H.264-VARYG (Batch)"
+            );
+            assert!(!search.takes(&title), "{title}");
+        }
+        for name in ["", "2022", "(2022)", "01-10", "Complete"] {
+            let title = format!(
+                "Cyberpunk Edgerunners {name} 1080p NF WEB-DL DUAL DDP5.1 H.264-VARYG (Batch)"
+            );
+            assert!(search.takes(&title), "{title}");
+        }
+
+        // An episode's number can stand there too.
+        let target = SearchTarget::Episode(5);
+        let takes = |name: &str| {
+            let title =
+                format!("Cyberpunk Edgerunners {name} 1080p NF WEB-DL DUAL DDP5.1 H.264-VARYG");
+            search.gate(&target, true, &hit(&title, "")).0.is_some()
+        };
+        for name in ["05", "- 05", "EP05", "S01E05", "(2022) S01E05"] {
+            assert!(takes(name), "{name}");
+        }
+        for name in ["2 S01E05", "2 (2026) S01E05", "(2022) Other Story S01E05"] {
+            assert!(!takes(name), "{name}");
+        }
+    }
+
+    /// A name behind a bar says whose release it is as much as the one in
+    /// front.
+    #[test]
+    fn a_short_named_show_leaves_a_pack_with_another_name_behind_a_bar() {
+        let named = |id, romaji, english: &str, year| {
+            let mut show = detail((id, romaji, "TV", 12, year), Vec::new());
+            show.title_english = english.into();
+            show
+        };
+        let single = SearchTarget::Single;
+        let girls = named(8277, "Hyakka Ryouran: Samurai Girls", "Samurai Girls", 2010);
+        let girls = Search::of(&girls, &single, &[]);
+        for title in [
+            "[GetItTwisted] Samurai Girls S00E14-E19 [BD Remux 1080p AVC FLAC Dual-Audio] | Hyakka Ryouran: Samurai Bride | Season 2 BD Specials",
+            "[GetItTwisted] Samurai Girls S00E20-E21 [BD 1080p AVC Opus] | Hyakka Ryouran: Samurai After | OVA",
+            "[GetItTwisted] Samurai Girls S00E22-E23 [BD Remux 1080p AVC FLAC] | Hyakka Ryouran: Samurai After Specials",
+            "Samurai Girls Complete 1080p BluRay DUAL FLAC2.0 x264-GRP | Samurai Girls 2",
+            "Samurai Girls Complete 1080p BluRay DUAL FLAC2.0 x264-GRP | Season 2",
+        ] {
+            assert!(!girls.takes(title), "{title}");
+        }
+        assert!(girls.takes(
+            "Samurai Girls S01 1080p BluRay DUAL FLAC2.0 x264-GRP | Hyakka Ryouran: Samurai Girls"
+        ));
+
+        // WataMote is a synonym of this show, and the other's own name.
+        let mut kiss = named(
+            21686,
+            "Watashi ga Motete Dousunda",
+            "Kiss Him, Not Me",
+            2016,
+        );
+        kiss.synonyms = vec!["WatashiMote".into(), "WataMote".into()];
+        let title = "[smol] WataMote (Season 1) (BD 1080p HEVC Opus) [Dual Audio] | Watashi ga Motenai no wa Dou Kangaete mo Omaera ga Warui! | No Matter How I Look At It, It's You Guys' Fault I'm Not Popular!";
+        let kiss = Search::extended(&kiss, &single);
+        assert!(!kiss.takes(title));
+        assert!(kiss.takes("[smol] WataMote (Season 1) (BD 1080p HEVC Opus) [Dual Audio]"));
+
+        // The season again, or the name in another script, is no other show.
+        for (show, title) in [
+            (
+                named(178025, "Gachiakuta", "Gachiakuta", 2025),
+                "[Starbez] Gachiakuta - S01 (BD 1080p HEVC Opus) [Dual Audio] | Season 01",
+            ),
+            (
+                named(184639, "Anne Shirley", "Anne Shirley", 2025),
+                "[Trix] Anne Shirley S01 v2 (COMPLETE) [Dual Audio] (WEB 1080p AV1) [Multi Subs] | アン・シャーリー Season 1 (VOSTFR) (Batch)",
+            ),
+        ] {
+            assert!(Search::of(&show, &single, &[]).takes(title), "{title}");
+        }
+    }
+
+    /// A pack of a show's films says the show's name and nothing of a season.
+    #[test]
+    fn a_shows_batch_is_no_pack_of_its_films() {
+        let mut show = detail((11061, "HUNTER×HUNTER (2011)", "TV", 148, 2011), Vec::new());
+        show.title_english = "Hunter x Hunter (2011)".into();
+        show.end_year = Some(2014);
+        let search = Search::of(&show, &SearchTarget::Single, &[]);
+        let title = "[Lumen] Hunter x Hunter (2013) 1080p movies Ven Vostfr Vosten AV1";
+        assert!(!search.takes(title));
+        assert!(search.takes("Hunter x Hunter (2011) Complete 1080p Ven Vostfr Vosten AV1"));
+    }
+
+    /// A one-word film takes its release by the year, and neither another
+    /// year's film nor a series that starts with the word.
+    #[test]
+    fn a_one_word_film_takes_no_other_years_film_and_no_season() {
+        let film = |id, title, year| {
+            let film = detail((id, title, "MOVIE", 1, year), Vec::new());
+            Search::of(&film, &SearchTarget::Single, &[])
+        };
+        let belle = film(131518, "Belle", 2021);
+        let title = "Belle.2021.MULTI.BDMV.2160p.HEVC-MaitreAnonyme";
+        assert!(belle.takes(title));
+        assert!(!belle.takes(&title.replace("2021", "2013")));
+        let cleopatra = film(2755, "Cleopatra", 1970);
+        for title in [
+            "Cleopatra D.C. S01 1080p BluRay REMUX AVC FLAC 2.0-Headpatter",
+            "[Kawatare] Cleopatra D.C. S01 v2 (BD 1080p FLAC x265)",
+        ] {
+            assert!(!cleopatra.takes(title), "{title}");
+        }
+        let cyborg = film(6872, "Cyborg 009", 1966);
+        for title in [
+            "[BDMV] Cyborg 009: The Cyborg Soldier (2001)",
+            "[BDMV] Cyborg 009: The Cyborg Soldier - Complete {2001, Dual Audio, w/ subs} (US, Discotek) [SD.Blu-ray - 480i]",
+        ] {
+            assert!(!cyborg.takes(title), "{title}");
+        }
+    }
+
+    /// `The Bubble` and Bubble are two films of one year, and an indexer's
+    /// Movies hold both.
+    #[test]
+    fn a_word_ahead_of_a_one_word_name_makes_it_another() {
+        let film = |id, title, year| {
+            let film = detail((id, title, "MOVIE", 1, year), Vec::new());
+            Search::of(&film, &SearchTarget::Single, &[])
+        };
+        for (film, own, ahead) in [
+            (
+                film(145064, "Bubble", 2022),
+                "Bubble.2022.1080p.NF.WEB-DL.DUAL.DDP5.1.H.264-GRP",
+                "The",
+            ),
+            (
+                film(20932, "Harmony", 2015),
+                "Harmony.2015.1080p.BluRay.DTS-HD.MA.5.1.x264-GRP",
+                "In",
+            ),
+        ] {
+            assert!(film.takes(own), "{own}");
+            let other = format!("{ahead}.{own}");
+            assert!(!film.takes(&other), "{other}");
+        }
+        let monster = detail((19, "Monster", "TV", 74, 2004), Vec::new());
+        let target = SearchTarget::Episode(4);
+        let monster = Search::of(&monster, &target, &[]);
+        let takes = |title: &str| monster.gate(&target, true, &hit(title, "")).0.is_some();
+        assert!(takes("Monster S01E04 1080p NF WEB-DL AAC2.0 H.264-GRP"));
+        assert!(!takes(
+            "The Monster S01E04 1080p NF WEB-DL AAC2.0 H.264-GRP"
+        ));
+        assert!(!takes("A Monster S01E04 1080p NF WEB-DL AAC2.0 H.264-GRP"));
+        // An article the name does have.
+        let mut show = detail((1, "The Shortname", "TV", 12, 2020), Vec::new());
+        show.title_english = "The Shortname".into();
+        let show = Search::of(&show, &target, &[]);
+        let title = "The Shortname S01E04 1080p CR WEB-DL AAC2.0 H.264-GRP";
+        assert!(show.gate(&target, true, &hit(title, "")).0.is_some());
     }
 
     /// A pack of the series' specials under Prowlarr's `S01` is the series'

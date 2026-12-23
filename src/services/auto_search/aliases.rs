@@ -12,8 +12,9 @@ use regex_lite::Regex;
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
 use crate::services::identify::{self, Franchise};
 use crate::services::media;
+use crate::services::misgrab::verdict::content_tokens;
 use crate::services::numbering::{Numbering, season_tag};
-use crate::services::release_title::{self, SeriesAnchors};
+use crate::services::release_title::{self, BesideName, ParsedTitle, ReadingSource, SeriesAnchors};
 use crate::services::rss;
 
 use super::pack_detection::is_pack_candidate_relation;
@@ -1399,6 +1400,72 @@ enum SurplusBudget {
     Distinctive,
 }
 
+/// A release title as the alias scan reads it.
+pub(super) struct TitleWords {
+    normalized: String,
+    all: HashSet<String>,
+    /// The words of the show's name alone (`release_title`'s
+    /// `series_title`).
+    name: HashSet<String>,
+    year: Option<String>,
+}
+
+impl TitleWords {
+    pub(super) fn of(title: &str, release: &ParsedTitle) -> Self {
+        let normalized = gate_title(title);
+        Self {
+            all: token_set(&normalized),
+            normalized,
+            name: release
+                .series_title
+                .as_deref()
+                .map(|name| token_set(&normalize_title(name)))
+                .unwrap_or_default(),
+            year: release.year.map(|year| year.to_string()),
+        }
+    }
+
+    /// Whether the title holds the name as whole words.
+    fn say(&self, name: &str) -> bool {
+        let name = normalize_title(name);
+        !name.is_empty() && format!(" {} ", self.normalized).contains(&format!(" {name} "))
+    }
+
+    /// The words that can make the release another show's: those of the
+    /// show's name. What follows it outside brackets is no name
+    /// (`Show S01E05 1080p CR WEB-DL AAC2.0 H.264-GROUP`).
+    ///
+    /// The whole title when the name doesn't hold all of the alias that the
+    /// title does: it stands in an episode's title, or the name was read
+    /// short (`Cyborg` of `Cyborg 009: The Cyborg Soldier`). When the name
+    /// holds a number the alias lacks, the year aside: `91 Days` is not
+    /// DAYS, and the count below leaves numbers out. And when a word before
+    /// the alias is one that [`names_more_than_the_series`] doesn't count, or
+    /// that the name leaves out: `The Bubble` is not Bubble, and nothing
+    /// after this check would say so.
+    fn weighed_against(&self, alias: &str, alias_tokens: &HashSet<String>) -> &HashSet<String> {
+        let mut said = self.all.intersection(alias_tokens).peekable();
+        let names_it = said.peek().is_some() && said.all(|t| self.name.contains(t));
+        let other_number = self
+            .name
+            .difference(alias_tokens)
+            .any(|t| t.chars().all(|c| c.is_ascii_digit()) && self.year.as_ref() != Some(t));
+        let ahead = self
+            .normalized
+            .split_once(alias)
+            .map_or("", |(ahead, _)| ahead);
+        let counted = content_tokens(ahead);
+        let other_start = ahead
+            .split_whitespace()
+            .any(|word| !counted.contains(word) || !self.name.contains(word));
+        if names_it && !other_number && !other_start {
+            &self.name
+        } else {
+            &self.all
+        }
+    }
+}
+
 /// Protects short-named series ("Nichijou", "Bocchi") from substring false
 /// positives: a one-token alias matches any release containing the word,
 /// and unrelated shows share it ("nichijou" is "everyday"). `identify` only
@@ -1437,7 +1504,7 @@ fn passes_content_surplus_check(
 
     let surplus = title_content.difference(&alias_content).count();
 
-    // 1 alias token: 1 surplus ("Nichijou" plus a group passes, "Otonari
+    // 1 alias token: 1 surplus ("Nichijou" plus a season tag passes, "Otonari
     // no Nichijou" fails). 2 tokens: 3 surplus (a season subtitle). 3 or
     // more: unlimited, the 0.6 ratio carries the load.
     let budget_tokens = match budget {
@@ -1490,8 +1557,7 @@ pub(super) const RELAXED_ALIAS_POLICY: AliasPolicy = AliasPolicy {
 /// alias, so "The Animation" alone doesn't match and "Risa" can't carry a
 /// whole other title around it.
 pub(super) fn best_alias_match(
-    normalized_title: &str,
-    title_tokens: &HashSet<String>,
+    title: &TitleWords,
     aliases: &[String],
     policy: AliasPolicy,
 ) -> Option<AliasMatch> {
@@ -1503,10 +1569,10 @@ pub(super) fn best_alias_match(
             continue;
         }
         let alias_tokens = token_set(&normalized_alias);
-        if normalized_title.contains(&normalized_alias) {
+        if title.normalized.contains(&normalized_alias) {
             if !policy.surplus_check
                 || passes_content_surplus_check(
-                    title_tokens,
+                    title.weighed_against(&normalized_alias, &alias_tokens),
                     &alias_tokens,
                     SurplusBudget::FullAlias,
                 )
@@ -1519,13 +1585,13 @@ pub(super) fn best_alias_match(
             }
             continue;
         }
-        let ratio = distinctive_overlap_ratio(title_tokens, &alias_tokens);
+        let ratio = distinctive_overlap_ratio(&title.all, &alias_tokens);
         if ratio < policy.fuzzy_threshold {
             continue;
         }
         if policy.surplus_check
             && !passes_content_surplus_check(
-                title_tokens,
+                title.weighed_against(&normalized_alias, &alias_tokens),
                 &alias_tokens,
                 SurplusBudget::Distinctive,
             )
@@ -1608,13 +1674,20 @@ pub fn series_title_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     if more.iter().all(|more| *more) {
         return true;
     }
-    sides.iter().zip(&more).any(|(side, more)| {
-        let latin: String = side
-            .chars()
-            .map(|c| if c.is_ascii() { c } else { ' ' })
-            .collect();
-        *more && one_name_names_more(&latin, known)
-    })
+    sides
+        .iter()
+        .zip(&more)
+        .any(|(side, more)| *more && latin_names_more(side, known))
+}
+
+/// [`one_name_names_more`] by the Latin words alone: a name in another
+/// script is the same show.
+fn latin_names_more(claimed: &str, known: &HashSet<String>) -> bool {
+    let latin: String = claimed
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { ' ' })
+        .collect();
+    one_name_names_more(&latin, known)
 }
 
 /// [`series_title_names_more`] for one name: the whole series title, or
@@ -1622,7 +1695,7 @@ pub fn series_title_names_more(claimed: &str, known: &HashSet<String>) -> bool {
 fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
     let leftover = |text: &str| -> Vec<String> {
         let normalized = normalize_title(text);
-        let mut words = crate::services::misgrab::verdict::content_tokens(&normalized);
+        let mut words = content_tokens(&normalized);
         // Noise in a file name. The one `normalize_title` keeps is the name's.
         if normalized.split_whitespace().any(|word| word == "dual") {
             words.insert("dual".to_string());
@@ -1792,8 +1865,52 @@ pub enum MatchOutcome {
     /// The release names the series but another entry of its franchise
     /// fits it better.
     Rival(AliasMatch, identify::Rival),
+    /// The release holds the episode, and one of the series' names (this
+    /// one) among more words than a name that short allows.
+    NamesMore(String),
     /// Not this series, season or episode.
     NoMatch,
+}
+
+/// Whether the title names another entry in what [`TitleWords::name`]
+/// leaves out: `series_title` ends at a bare number, a bracket and the
+/// metadata, and a name can go on past each. `season_allowed`: whether a
+/// title's season can be the wanted one.
+fn says_more_than_the_name(
+    release: &ParsedTitle,
+    aliases: &[String],
+    gate: &GatePrecompute,
+    target: &SearchTarget,
+    season_allowed: impl Fn(&ParsedTitle) -> bool,
+) -> bool {
+    let known: HashSet<String> = aliases.iter().flat_map(|a| name_words(a)).collect();
+    let single = matches!(target, SearchTarget::Single);
+    let reading = |title: &ParsedTitle| title.for_series(&gate.anchors);
+    // A pack tagged with another season, a sequel's number (`Show 2 1080p`)
+    // or the rest of its name (`Show (2013) Other Show S01`). An episode's
+    // number can stand there too, but not when a pack or a film is wanted.
+    let another = |title: &ParsedTitle| {
+        !season_allowed(title)
+            || match title.beside_name {
+                Some(BesideName::Number(number)) => {
+                    !known.contains(&number.to_string())
+                        && (single || reading(title).via != ReadingSource::AfterName)
+                }
+                Some(BesideName::Words) => true,
+                None => false,
+            }
+    };
+    another(release)
+        // `Show - 2 1080p`: one number is no pack, and a film has none.
+        || single && reading(release).episodes.len() == 1
+        // `Show S01 1080p | Other Show`.
+        || release.alternates.iter().any(|side| {
+            let side = release_title::parse(side);
+            another(&side)
+                || side
+                    .series_title
+                    .is_some_and(|name| latin_names_more(&name, &known))
+        })
 }
 
 /// The auto-search title gate. With a franchise attached
@@ -1808,31 +1925,40 @@ pub fn classify_match_detailed(
     allow_batch_episode: bool,
     numbering: impl Into<Numbering>,
 ) -> MatchOutcome {
-    let normalized_title = gate_title(title);
-    let title_tokens = token_set(&normalized_title);
-
-    let Some(alias_match) = best_alias_match(
-        &normalized_title,
-        &title_tokens,
-        aliases,
-        STRICT_ALIAS_POLICY,
-    ) else {
-        return MatchOutcome::NoMatch;
+    let numbering = numbering.into();
+    let release = release_title::parse(title);
+    let mut words = TitleWords::of(title, &release);
+    let season_allowed =
+        |title: &ParsedTitle| numbering.season_allowed(title, expected_season, &gate.anchors);
+    // `Show 1080p Movies`: a pack, and not of the series.
+    let films = matches!(target, SearchTarget::Single)
+        && ["movies", "films"]
+            .iter()
+            .any(|word| words.all.contains(*word));
+    // The checks below know a sequel by its relation, and AniList relates
+    // some to nothing (Cyberpunk: Edgerunners 2).
+    if films || says_more_than_the_name(&release, aliases, gate, target, season_allowed) {
+        words.name.clear();
+    }
+    let alias_match = match best_alias_match(&words, aliases, STRICT_ALIAS_POLICY) {
+        Some(found) => Ok(found),
+        // Told apart from no match only once the episode fits.
+        None => match aliases.iter().find(|alias| words.say(alias)) {
+            Some(alias) => Err(alias.clone()),
+            None => return MatchOutcome::NoMatch,
+        },
     };
 
-    let mut release = None;
     if let SearchTarget::Episode(target_ep) = target {
-        let parsed_title = release.insert(release_title::parse(title));
-        let numbering = numbering.into();
         // An explicit other season is refused. A split part also answers to
         // the TVDB season its offset counts in (`S06E07` for Steel Ball Run
         // 2nd - 3rd STAGE).
-        if !numbering.season_allowed(parsed_title, expected_season, &gate.anchors) {
+        if !season_allowed(&release) {
             return MatchOutcome::NoMatch;
         }
 
-        let parsed = parsed_title.for_series(&gate.anchors).episodes;
-        if parsed.is_empty() || gate.is_a_special_beside(parsed_title) {
+        let parsed = release.for_series(&gate.anchors).episodes;
+        if parsed.is_empty() || gate.is_a_special_beside(&release) {
             return MatchOutcome::NoMatch;
         }
         // Three or more numbers is a pack, allowed only when asked for (the
@@ -1844,10 +1970,10 @@ pub fn classify_match_detailed(
         // A pack's run may reach back into an earlier part, since its files
         // import one at a time (`pack_episode_match`). Two numbers (`- 01-02`)
         // may be one file, which the import refuses.
-        let Some(reading) = numbering.for_release(parsed_title, &parsed) else {
+        let Some(reading) = numbering.for_release(&release, &parsed) else {
             return MatchOutcome::NoMatch;
         };
-        let matched = if parsed.len() > 2 && parsed_title.is_batch() {
+        let matched = if parsed.len() > 2 && release.is_batch() {
             pack_episode_match(&parsed, *target_ep, reading)
         } else {
             episode_match(&parsed, *target_ep, reading)
@@ -1859,21 +1985,23 @@ pub fn classify_match_detailed(
         // A film or one-episode entry: its PV, trailer or creditless ending
         // names the entry and is not it. (An episode target reads no episode
         // from them.)
-        let parsed_title = release.insert(release_title::parse(title));
-        if parsed_title.extra || parsed_title.half_episode {
+        if release.extra || release.half_episode {
             return MatchOutcome::NoMatch;
         }
         // Season numbers are left to `identify` here. It compares names, and
         // a note that only says "sequel" is in none.
-        if parsed_title.is_sequel_to(expected_season, &gate.anchors) {
+        if release.is_sequel_to(expected_season, &gate.anchors) {
             return MatchOutcome::NoMatch;
         }
     }
 
+    let alias_match = match alias_match {
+        Ok(found) => found,
+        Err(alias) => return MatchOutcome::NamesMore(alias),
+    };
     let Some(franchise) = &gate.franchise else {
         return MatchOutcome::Matched(alias_match, None);
     };
-    let release = release.unwrap_or_else(|| release_title::parse(title));
     match identify::identify_parsed(franchise, &release) {
         identify::Verdict::Rival(rival) => MatchOutcome::Rival(alias_match, rival),
         verdict => MatchOutcome::Matched(alias_match, Some(IdentityNote::from_verdict(&verdict))),
@@ -1900,7 +2028,7 @@ pub fn classify_match(
         numbering,
     ) {
         MatchOutcome::Matched(m, _) => Some(m),
-        MatchOutcome::Rival(..) | MatchOutcome::NoMatch => None,
+        MatchOutcome::Rival(..) | MatchOutcome::NamesMore(_) | MatchOutcome::NoMatch => None,
     }
 }
 
@@ -2355,6 +2483,92 @@ mod tests {
                 0
             ),
             "release with v2 revision must still match"
+        );
+    }
+
+    /// The season tag, service, codecs and group that follow a name outside
+    /// brackets are no words of it.
+    #[test]
+    fn a_short_name_takes_releases_that_write_no_brackets() {
+        let takes = |names: &[&str], title: &str, target: SearchTarget| {
+            let aliases: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let gate = GatePrecompute::build(&aliases);
+            matches_target(title, &aliases, &gate, &target, 0, false, 0)
+        };
+        let rilakkuma = ["Rilakkuma", "RILAKKUMA", "リラックマ"];
+        for title in [
+            "RILAKKUMA S01E37 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)",
+            "[ToonsHub] RILAKKUMA S01E37 1080p CR WEB-DL DUAL AAC2.0 H.264 (Dual-Audio, Multi-Subs)",
+            "[AnoZu] RILAKKUMA S01E37 1080p CR WEB-DL Dual-Audio DDP 2.0 H.264",
+            "[Erai-raws] Rilakkuma - 37 [1080p CR WEB-DL AVC AAC][MultiSub][3D8FAF7E]",
+        ] {
+            assert!(
+                takes(&rilakkuma, title, SearchTarget::Episode(37)),
+                "{title}"
+            );
+            assert!(
+                !takes(&rilakkuma, title, SearchTarget::Episode(36)),
+                "{title}"
+            );
+        }
+        // An episode title is no word of the name either, and a pack is read
+        // the same way.
+        assert!(takes(
+            &["Dreamland"],
+            "Dreamland S01E01 Terrence 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)",
+            SearchTarget::Episode(1)
+        ));
+        assert!(takes(
+            &["Cerberus"],
+            "Cerberus S01 SUBFRENCH 1080p CR WEB-DL AAC2.0 x264-Tsundere-Raws (VOSTFR, Multi Subs, Seisen Cerberus)",
+            SearchTarget::Single
+        ));
+
+        // The year is no word of the name, any other number may be.
+        assert!(takes(
+            &["Red River"],
+            "Red River 2026 S01E14 The Arrow Wound of Grief 1080p CR WEB-DL AAC2.0 H.264-VARYG (Multi-Subs)",
+            SearchTarget::Episode(14)
+        ));
+        assert!(!takes(
+            &["DAYS"],
+            "[yolerejiju] 91 Days S01 1080p BD AAC 2.0 Hi10P x264 [Audio: DUAL] [Sub: Multi]",
+            SearchTarget::Single
+        ));
+
+        // Another show that has the word in its name, or in an episode's.
+        for title in [
+            "Some Other Show no Shortname S01E04 1080p CR WEB-DL AAC2.0 H.264-GRP",
+            "Another Show S01E04 The Shortname 1080p CR WEB-DL AAC2.0 H.264-GRP",
+            "Another S01E04 Shortname 1080p CR WEB-DL AAC2.0 H.264-GRP",
+        ] {
+            assert!(
+                !takes(&["Shortname"], title, SearchTarget::Episode(4)),
+                "{title}"
+            );
+        }
+    }
+
+    /// What the log says of a release the gate turns away for its name:
+    /// only the episode searched for is worth a line.
+    #[test]
+    fn a_crowded_name_is_told_from_no_match_when_the_episode_fits() {
+        let aliases = vec!["Shortname".to_string()];
+        let gate = GatePrecompute::build(&aliases);
+        let title = "[Group] Some Other Show no Shortname - 12 [BD 1080p].mkv";
+        let outcome = |episode, title: &str| {
+            let target = SearchTarget::Episode(episode);
+            classify_match_detailed(title, &aliases, &gate, &target, 0, false, 0)
+        };
+        assert_eq!(
+            outcome(12, title),
+            MatchOutcome::NamesMore("Shortname".to_string())
+        );
+        assert_eq!(outcome(11, title), MatchOutcome::NoMatch);
+        // The word inside another word is not the name.
+        assert_eq!(
+            outcome(12, "[Group] Some Other Shortnames - 12 [BD 1080p].mkv"),
+            MatchOutcome::NoMatch
         );
     }
 
@@ -3285,10 +3499,10 @@ mod tests {
     #[test]
     fn best_alias_match_relaxed_accepts_0_5_that_strict_rejects() {
         let aliases = vec!["Alpha Beta Gamma Delta".to_string()];
-        let title = normalize_title("[G] Alpha Beta Something - 01");
-        let tokens = token_set(&title);
-        assert!(best_alias_match(&title, &tokens, &aliases, STRICT_ALIAS_POLICY).is_none());
-        let relaxed = best_alias_match(&title, &tokens, &aliases, RELAXED_ALIAS_POLICY)
+        let title = "[G] Alpha Beta Something - 01";
+        let title = TitleWords::of(title, &release_title::parse(title));
+        assert!(best_alias_match(&title, &aliases, STRICT_ALIAS_POLICY).is_none());
+        let relaxed = best_alias_match(&title, &aliases, RELAXED_ALIAS_POLICY)
             .expect("relaxed policy accepts 2 of 4 distinctive tokens");
         assert_eq!(relaxed.kind, MatchKind::Fuzzy);
         assert!((relaxed.ratio - 0.5).abs() < f32::EPSILON);
@@ -3440,10 +3654,10 @@ mod tests {
     #[test]
     fn an_alias_that_normalizes_to_nothing_matches_nothing() {
         let aliases = vec!["!!!".to_string(), "[A][B]".to_string()];
-        let title = normalize_title("[Group] Kaiju No. 8 - 01 (1080p)");
-        let tokens = token_set(&title);
-        assert!(best_alias_match(&title, &tokens, &aliases, STRICT_ALIAS_POLICY).is_none());
-        assert!(best_alias_match(&title, &tokens, &aliases, RELAXED_ALIAS_POLICY).is_none());
+        let title = "[Group] Kaiju No. 8 - 01 (1080p)";
+        let title = TitleWords::of(title, &release_title::parse(title));
+        assert!(best_alias_match(&title, &aliases, STRICT_ALIAS_POLICY).is_none());
+        assert!(best_alias_match(&title, &aliases, RELAXED_ALIAS_POLICY).is_none());
     }
 
     fn jjk_franchise(target: i64) -> Arc<Franchise> {

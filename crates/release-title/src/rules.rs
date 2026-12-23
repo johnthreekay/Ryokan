@@ -25,7 +25,7 @@ use super::anchors::title_words;
 use super::lexer::{Group, Kind, Lexed, Sep, Tok, lex};
 use super::normalize::{fold, is_metadata, normalize};
 use super::vocab::{Class, classify, is_cjk_final_season, is_crc, word_ordinal};
-use super::{ClaimRule, EpisodeClaim, ParsedTitle, Seasons};
+use super::{BesideName, ClaimRule, EpisodeClaim, ParsedTitle, Seasons};
 
 /// An episode mark's number ([`Ctx::episode_marks`]).
 struct Mark {
@@ -749,6 +749,10 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         main.as_ref().map(|zone| zone.text.as_str()),
         out.carried_on.as_deref(),
     );
+    if let Some(zone) = &main {
+        out.beside_name = beside_name(&ctx, zone, claimed);
+        out.alternates = alternates(&ctx, zone);
+    }
     out.number_before_tag = main
         .as_ref()
         .and_then(|zone| zone.stopped_at)
@@ -3857,6 +3861,85 @@ fn continued_name(ctx: &Ctx, main: &TitleZone) -> Option<String> {
         return None;
     }
     title_zone(ctx, rest, false).map(|zone| zone.text)
+}
+
+/// `ParsedTitle::beside_name`: what stands where the name stopped, a dash, a
+/// year and a bracketed alternate name aside. `claimed`: the episode's
+/// number.
+fn beside_name(ctx: &Ctx, name: &TitleZone, claimed: Option<usize>) -> Option<BesideName> {
+    let top = top_level(ctx);
+    let past = |end: usize| top.iter().copied().find(|&i| i > end);
+    let mut at = name.stopped_at?;
+    // `Show 2.0 1080p`: the zone reads past a decimal it doesn't keep.
+    let decimal = |i: usize| matches!(ctx.toks[i].kind, Kind::Decimal { .. });
+    if ctx
+        .prev(at)
+        .is_some_and(|p| ctx.toks[p].depth == 0 && decimal(p))
+    {
+        return Some(BesideName::Words);
+    }
+    loop {
+        let end = match ctx.toks[at].kind {
+            Kind::Open(_) => {
+                let g = ctx.group(ctx.toks[at].group)?;
+                let only = match ctx.content(g)[..] {
+                    [only] => Some(only),
+                    _ => None,
+                };
+                // `Show (2)`.
+                if let Some(number) = only.and_then(|i| ctx.episode_num(i)) {
+                    return (claimed != only).then_some(BesideName::Number(number as i32));
+                }
+                let year = only
+                    .and_then(|i| ctx.num(i))
+                    .is_some_and(|(value, digits, _)| is_year(value, digits));
+                if !year && !holds_a_name(ctx, g) {
+                    return None;
+                }
+                g.close
+            }
+            Kind::SegDash | Kind::LeadDash | Kind::Hash => at,
+            _ => match ctx.num(at) {
+                Some((value, digits, _)) if is_year(value, digits) => at,
+                // `01-12`: a pack's episodes.
+                Some(_)
+                    if ctx
+                        .next(at)
+                        .is_some_and(|n| ctx.toks[n].kind == Kind::RangeOp) =>
+                {
+                    return None;
+                }
+                Some((value, ..)) => {
+                    return (claimed != Some(at)).then_some(BesideName::Number(value as i32));
+                }
+                None => {
+                    let word = ctx.toks[at].is_word()
+                        && matches!(ctx.class[at], Class::Plain | Class::Of | Class::Roman(_));
+                    return (word || decimal(at)).then_some(BesideName::Words);
+                }
+            },
+        };
+        at = past(end)?;
+    }
+}
+
+/// `ParsedTitle::alternates`.
+fn alternates(ctx: &Ctx, name: &TitleZone) -> Vec<String> {
+    let bars: Vec<usize> = top_level(ctx)
+        .into_iter()
+        .filter(|&i| {
+            name.stopped_at.is_some_and(|end| i > end)
+                && ctx.toks[i].kind == Kind::Alt
+                && ctx.toks[i].sep != Sep::None
+        })
+        .collect();
+    let ends = bars.iter().skip(1).map(|&i| ctx.toks[i].start);
+    bars.iter()
+        .zip(ends.chain([ctx.text.len()]))
+        .map(|(&bar, end)| ctx.text[ctx.toks[bar].end..end].iter().collect::<String>())
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .collect()
 }
 
 /// The words [`title_zone`] read, and the token it stopped at (`None` at

@@ -1588,6 +1588,85 @@ async fn auto_search_episode_handler_grabs_matching_release_end_to_end() {
     unset_nyaa_base();
 }
 
+/// Nyaa's own listing for `Rilakkuma 37`, and a Custom Format for one group:
+/// its release writes no brackets, so everything after the one-word name
+/// stands beside it.
+#[tokio::test]
+async fn a_one_word_shows_scene_release_wins_by_its_custom_format() {
+    let _gate = ENV_LOCK.lock().await;
+
+    let varyg = "RILAKKUMA S01E37 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Dual-Audio, Multi-Subs)";
+    let varyg_hash = "df60a1a981326fb997c8cdd0021cc702ea3da724";
+    let rows: String = [
+        (
+            "bead0eb61ef90841bdcde0ec1512555b99906eda",
+            2198863,
+            "[Erai-raws] Rilakkuma - 37 [1080p CR WEBRip HEVC AAC][MultiSub][C6A3705D]",
+            "19.5 MiB",
+            15,
+        ),
+        (varyg_hash, 2198849, varyg, "96.4 MiB", 15),
+        (
+            "83f77025b860b38d01e62b05ccaebc3a1b88ff61",
+            2198840,
+            "[Erai-raws] Rilakkuma - 37 [1080p CR WEB-DL AVC AAC][MultiSub][3D8FAF7E]",
+            "90.7 MiB",
+            18,
+        ),
+        (
+            "83cf7d3061f4e5a0ad2a2c44fb645c9a38a24779",
+            2198838,
+            "[SubsPlease] Rilakkuma - 37 (1080p) [352CD88B].mkv",
+            "93.7 MiB",
+            47,
+        ),
+    ]
+    .into_iter()
+    .map(|(hash, id, title, size, seeders)| {
+        nyaa_row_posted(hash, id, title, size, seeders, "19 Dec 2026")
+    })
+    .collect();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/"))
+        .and(query_param("page", "rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows)))
+        .mount(&server)
+        .await;
+    set_nyaa_base(&server.uri());
+
+    let anilist_id: i64 = 183231;
+    let state = build_state().await;
+    seed_series_with_cache(&state, anilist_id, "Rilakkuma").await;
+    let client = install_recording_default_torrent_client(&state).await;
+    ryokan::models::custom_formats::insert(
+        &state.db,
+        "VARYG",
+        None,
+        r#"{"name":"VARYG","specifications":[{"name":"group","implementation":"ReleaseGroupSpecification","fields":{"value":"^VARYG$"}}]}"#,
+        1000,
+        "manual",
+    )
+    .await
+    .unwrap();
+    ryokan::services::custom_formats::rebuild_cf_cache(&state.custom_formats, &state.db).await;
+
+    let result = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((anilist_id, 37_i32)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    unset_nyaa_base();
+
+    let axum::response::Json(report) = result.expect("auto-search must succeed");
+    assert_eq!(report.grabbed.len(), 1, "report={report:?}");
+    assert_eq!(report.grabbed[0].release_title, varyg);
+    let calls = client.add_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, varyg_hash);
+}
+
 /// The search buttons while another connection holds the database, for the
 /// whole search or only from when the client is asked. With its row written
 /// ahead, the release counts as grabbed. With no row at all, the answer says
@@ -13829,5 +13908,112 @@ async fn the_batch_button_leaves_a_tagged_range_past_the_parts_end() {
         let pressed = press_search_batch(&TITAN, 3, &[pack(title, 900), own]).await;
         assert_eq!(pressed.refused, None);
         assert_eq!(pressed.grabbed, [1]);
+    }
+}
+
+/// A film's search asks a general indexer for all its Movies, and a
+/// live-action film of the same year can be one word away.
+#[tokio::test]
+async fn a_one_word_film_leaves_the_live_action_film_of_its_year() {
+    const OTHER: &str = "The.Bubble.2022.1080p.NF.WEB-DL.DDP5.1.Atmos.H.264-GRP";
+    const OWN: &str = "Bubble.2022.1080p.NF.WEB-DL.DUAL.DDP5.1.H.264-GRP";
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&[]).await;
+    for listed in [&[OTHER][..], &[OTHER, OWN]] {
+        let (state, series_id, client, _root) = single_entry(145064, "Bubble", &[], &[]).await;
+        sqlx::query("UPDATE series SET season_year = 2022, end_year = 2022 WHERE id = ?")
+            .bind(series_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let detail = AnimeDetail {
+            format: "MOVIE".into(),
+            episodes: Some(1),
+            season_year: Some(2022),
+            end_year: Some(2022),
+            ..detail_for(145064, "Bubble")
+        };
+        ryokan::models::metadata_cache::upsert(&state.db, series_id, 145064, None, &detail)
+            .await
+            .unwrap();
+        let titles: Vec<(&str, String)> = listed
+            .iter()
+            .zip(0x4000..)
+            .map(|(title, n)| (*title, format!("{n:040x}")))
+            .collect();
+        let tracker = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(torznab_items(&titles)))
+            .mount(&tracker)
+            .await;
+        add_torznab(&state, "Prowlarr", &tracker.uri()).await;
+
+        let report = search_series(&state, series_id).await;
+        assert_eq!(
+            grabbed_titles(&report),
+            listed[1..],
+            "{report:?}\n{}",
+            dump_logs(&state.db).await
+        );
+        assert_eq!(client.add_calls().len(), listed.len() - 1);
+    }
+    unset_nyaa_base();
+}
+
+/// The sequel's packs carry the first series' name. What tells them apart is
+/// a season, a number behind the name, or another name after a bar.
+#[tokio::test]
+async fn the_batch_button_leaves_a_short_named_shows_sequel() {
+    const EDGERUNNERS: [Part; 1] = [part(
+        120377,
+        "Cyberpunk: Edgerunners",
+        "Cyberpunk: Edgerunners",
+        10,
+        2022,
+        (1, 0),
+    )];
+    const SAMURAI_GIRLS: [Part; 1] = [part(
+        8277,
+        "Hyakka Ryouran: Samurai Girls",
+        "Samurai Girls",
+        12,
+        2010,
+        (1, 0),
+    )];
+    let _gate = ENV_LOCK.lock().await;
+    let pack = |title| Pack {
+        title,
+        seeders: 40,
+        files: None,
+    };
+    for (chain, others, own) in [
+        (
+            &EDGERUNNERS[..],
+            &[
+                "Cyberpunk Edgerunners 2 1080p NF WEB-DL DUAL DDP5.1 H.264-VARYG (Batch)",
+                "Cyberpunk Edgerunners S02 1080p NF WEB-DL DUAL DDP5.1 H.264-VARYG (Dual-Audio, Batch)",
+            ][..],
+            "Cyberpunk Edgerunners S01 1080p NF WEB-DL DUAL DDP5.1 H.264-VARYG (Dual-Audio, Batch)",
+        ),
+        (
+            &SAMURAI_GIRLS[..],
+            &[
+                "[GetItTwisted] Samurai Girls S00E14-E19 [BD Remux 1080p AVC FLAC Dual-Audio] | Hyakka Ryouran: Samurai Bride | Season 2 BD Specials",
+            ][..],
+            "Samurai Girls S01 1080p BluRay DUAL FLAC2.0 x264-GRP",
+        ),
+    ] {
+        let mut packs: Vec<Pack> = others.iter().copied().map(pack).collect();
+        let pressed = press_search_batch(chain, 0, &packs).await;
+        assert_eq!(pressed.grabbed, Vec::<usize>::new(), "{others:?}");
+        packs.push(pack(own));
+        let pressed = press_search_batch(chain, 0, &packs).await;
+        assert_eq!(
+            pressed.grabbed,
+            [others.len()],
+            "{own}: {:?}",
+            pressed.refused
+        );
     }
 }

@@ -131,6 +131,14 @@ pub struct Seasons {
     pub loose_first: bool,
 }
 
+/// What a title goes on with right after its name
+/// ([`ParsedTitle::beside_name`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BesideName {
+    Number(i32),
+    Words,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ParsedTitle {
     pub group: Option<String>,
@@ -175,6 +183,14 @@ pub struct ParsedTitle {
     /// `Mob Psycho 100 (BD)`). Only series context can say whether it is
     /// an episode or part of the name, so no reading without one uses it.
     pub ambiguous_number: Option<i32>,
+    /// The number or the words right after the name that `series_title`
+    /// leaves out and that are not the title's episode claim (`Show 2
+    /// 1080p`, `Show (2013) Other Show S01`): the entry's own number, an
+    /// episode's, or the rest of another name.
+    pub beside_name: Option<BesideName>,
+    /// What the title writes past its name after each ` | ` or ` / ` outside
+    /// brackets (`Show S01 (1080p) | Other Name`), as written.
+    pub alternates: Vec<String>,
     /// A fraction written where the name ends or an episode goes (`Burn
     /// the Witch - #0.8`), as written. `series_title` stops before it: a
     /// recap's number or the entry's own name, which only the names of the
@@ -846,7 +862,7 @@ impl ParsedTitle {
 
 #[cfg(test)]
 mod tests {
-    use super::{roman_value, season_marker};
+    use super::{BesideName, roman_value, season_marker};
 
     #[test]
     fn a_series_name_advertises_its_season() {
@@ -1794,6 +1810,62 @@ mod tests {
             group("[G] Show - 05 [1080p][Multi-Subs]").as_deref(),
             Some("G")
         );
+    }
+
+    #[test]
+    fn what_stands_right_after_the_name_is_told_from_the_episode() {
+        let beside = |t: &str| super::parse(t).beside_name;
+        for title in [
+            "Show 2 1080p WEB-DL AAC2.0 H.264-GRP (Batch)",
+            "Show 2 (01-10) 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show (2) 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show 2 (2022) S01E05 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show (2022) 2 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show.2.COMPLETE.1080p.WEB-DL.AAC2.0.H.264-GRP",
+            "Show 2",
+        ] {
+            assert_eq!(beside(title), Some(BesideName::Number(2)), "{title}");
+        }
+        for title in [
+            "Show 2.0 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show (2013) Other Show S01E04 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show (2022) II 1080p WEB-DL AAC2.0 H.264-GRP",
+        ] {
+            assert_eq!(beside(title), Some(BesideName::Words), "{title}");
+        }
+        // The episode, a pack's range, a season, a year and metadata.
+        for title in [
+            "Show - 05 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show S01E05 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show (2022) - 05 [1080p]",
+            "Show 01-12 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show S01 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show 2022 1080p WEB-DL AAC2.0 H.264-GRP",
+            "[Group] Show (BD 1080p) [Batch]",
+            "Show",
+        ] {
+            assert_eq!(beside(title), None, "{title}");
+        }
+        // Whether this is an episode, only the series can say.
+        assert_eq!(
+            beside("Mob Psycho 100 (BD 1080p)"),
+            Some(BesideName::Number(100))
+        );
+    }
+
+    #[test]
+    fn names_past_the_metadata_are_kept_as_written() {
+        let alternates = |t: &str| super::parse(t).alternates;
+        assert_eq!(
+            alternates(
+                "[Group] Show S01 (BD 1080p) [A | B] | Other Name (TV) | Season 2 / 別の名前 S02"
+            ),
+            ["Other Name (TV)", "Season 2", "別の名前 S02"]
+        );
+        // One before the metadata is part of the name already, and a glued
+        // slash is no bar.
+        assert!(alternates("[Group] Show | Other Name - 05 (BD 1080p)").is_empty());
+        assert!(alternates("[Group] Ranma 1/2 - 05 (BD 1080p)").is_empty());
     }
 
     #[test]
