@@ -694,13 +694,25 @@ pub(crate) fn series_anchors(row: &Series) -> SeriesAnchors {
 impl GrabSeries {
     /// The row alone, without the names of the entries before it.
     pub(crate) fn from_row(row: &Series) -> Self {
-        let numbering = row.numbering();
         // Asked for only where a number can be read both ways, which few
         // rows of a library are.
-        let names = match numbering.reading {
+        let names = match row.numbering().reading {
             Reading::Either => series_names(row),
             _ => Vec::new(),
         };
+        Self::with_names(row, &names)
+    }
+
+    /// The row and the names of all entries before it, for
+    /// [`Self::goes_by_an_earlier_name`] of a library file: whatever
+    /// numbers its releases have, the series' files can have either.
+    pub(crate) async fn for_file_names(db: &SqlitePool, row: &Series) -> Self {
+        let earlier =
+            crate::models::local_metadata::resolve_franchise_aliases(db, row.anilist_id).await;
+        Self::with_names(row, &series_names(row)).with_earlier_names(&earlier)
+    }
+
+    fn with_names(row: &Series, names: &[String]) -> Self {
         let own_names: Vec<HashSet<String>> = names
             .iter()
             .map(|name| auto_search::name_words(name).collect())
@@ -715,7 +727,7 @@ impl GrabSeries {
             .any(|s| !s.hint_only && !s.numbers.is_empty() && part(s).is_some());
         Self {
             anchors: series_anchors(row),
-            numbering,
+            numbering: row.numbering(),
             episode_count: row.episodes,
             own_season: names
                 .iter()

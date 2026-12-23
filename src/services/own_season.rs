@@ -1531,8 +1531,10 @@ impl Doubts {
 }
 
 /// `files` with those that read as one episode in the order they are to be
-/// taken for it: first the ones known to be the series' by their name or
-/// Ryokan's import, then the ones not known to be, then a commentary kept
+/// taken for it: first the one Ryokan's import left
+/// ([`ReleaseNames::is_the_import`]), then the ones known to be the series'
+/// by their name, whose number can still be another episode's
+/// ([`TakenNames`]), then the ones not known to be, then a commentary kept
 /// beside its episode ([`EpisodeFile::is_commentary`]), last the ones in
 /// doubt ([`Doubts`]). The scan's own order says nothing, and the page,
 /// Reclassify, Delete and the classify scan each take the first.
@@ -1556,14 +1558,22 @@ pub async fn surest_first(db: &SqlitePool, series_id: i64, mut files: SeriesFile
     let (in_doubt, clear): (Vec<_>, Vec<_>) = shared.into_iter().partition(|f| doubts.about(f));
     let (commentary, clear): (Vec<_>, Vec<_>) =
         clear.into_iter().partition(EpisodeFile::is_commentary);
-    let (_, others) = post_processing::split_by_own_name(db, &row, clear).await;
-    let others = others
-        .into_iter()
-        .filter(|f| !doubts.imports.imported_for_sure(f));
-    let rank: HashMap<String, u8> = others
-        .map(|f| (f.filename, 1))
-        .chain(commentary.into_iter().map(|f| (f.filename, 2)))
-        .chain(in_doubt.into_iter().map(|f| (f.filename, 3)))
+    let (named, others) = post_processing::split_by_own_name(db, &row, clear).await;
+    let ranked = |f: EpisodeFile, known: bool| {
+        let imports = &doubts.imports;
+        let rank = if imports.is_the_import(&f.filename, f.episode_number) {
+            0
+        } else if known || imports.imported_for_sure(&f) {
+            1
+        } else {
+            2
+        };
+        (f.filename, rank)
+    };
+    let rank: HashMap<String, u8> = (named.into_iter().map(|f| ranked(f, true)))
+        .chain(others.into_iter().map(|f| ranked(f, false)))
+        .chain(commentary.into_iter().map(|f| (f.filename, 3)))
+        .chain(in_doubt.into_iter().map(|f| (f.filename, 4)))
         .collect();
     for list in [
         &mut files.own,

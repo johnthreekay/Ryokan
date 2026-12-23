@@ -3670,6 +3670,17 @@ mod tests {
             FileStatus::ImportBeside,
         )
         .await;
+        assert_nothing_goes(
+            &EIGHTY_SIX_2,
+            (
+                naming::DEFAULT_EPISODE_FILE_FORMAT,
+                &owned(["Season 01/86 EIGHTY-SIX - S01E12.mkv"]),
+            ),
+            None,
+            12,
+            FileStatus::ImportBeside,
+        )
+        .await;
         let both: Vec<String> = (1..=23)
             .map(|n| format!("Season 01/S01E{n:02}.mkv"))
             .collect();

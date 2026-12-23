@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 
 use super::{SeriesFiles, base_name, is_commentary_among, names_a_later_part, read_files, run_of};
 use crate::models::series::Series;
+use crate::services::grab_commit::GrabSeries;
 use crate::services::media::EpisodeFile;
 use crate::services::post_processing::ReleaseNames;
 use crate::services::{monitoring, release_title};
@@ -74,12 +75,14 @@ impl TakenNames {
             .own
             .iter()
             .filter(|f| named.get(f.filename.as_str()) == Some(&f.episode_number));
+        let names = GrabSeries::for_file_names(db, row).await;
+        let of_the_show = as_named.filter(|f| !says_which_part(&names, f));
         Self {
             scanned: scanned.to_vec(),
             strangers,
             mistaken,
             unsure: number_the_show(&read.own, count, offset),
-            open: left_open(as_named, count, offset, |f| imports.release_on_record(f)),
+            open: left_open(of_the_show, count, offset, |f| imports.release_on_record(f)),
             read,
         }
     }
@@ -294,7 +297,8 @@ fn number_the_show(own: &[EpisodeFile], count: i32, offset: i32) -> HashSet<Stri
 /// is the release the history has it under), which says nothing of the files
 /// it did not import, or imported from another release.
 ///
-/// Only for names that say no show. The others are judged by that name.
+/// Only for names that do not say which part of the show they are of
+/// ([`says_which_part`]). The others number that part.
 fn left_open<'a>(
     own: impl Iterator<Item = &'a EpisodeFile>,
     count: i32,
@@ -307,9 +311,7 @@ fn left_open<'a>(
     let first_ones = if count > 0 { count.min(offset) } else { offset };
     let mut runs: HashMap<&str, Vec<&EpisodeFile>> = HashMap::new();
     for file in own {
-        if says_only_a_number(file) && !is_of_a_later_season(file) {
-            runs.entry(run_of(file)).or_default().push(file);
-        }
+        runs.entry(run_of(file)).or_default().push(file);
     }
     let mut open = HashMap::new();
     for run in runs.into_values() {
@@ -326,6 +328,16 @@ fn left_open<'a>(
         }
     }
     open
+}
+
+/// Whether the file's name says that it is of this entry and not of the
+/// show as a whole: by its season or part, or by a name the entries before
+/// it lack. `86 EIGHTY-SIX - S01E12` in the second part's folder does not,
+/// and neither does a name with no show in it.
+fn says_which_part(names: &GrabSeries, file: &EpisodeFile) -> bool {
+    is_of_a_later_season(file)
+        || !says_only_a_number(file)
+            && !names.goes_by_an_earlier_name(&release_title::parse(base_name(file)))
 }
 
 /// Whether no show is named before the file's number: `S01E13`, `1x13`,
@@ -371,7 +383,9 @@ mod tests {
     use super::*;
     use crate::models::{episode_tags, series};
     use crate::services::{anibridge, source};
-    use crate::test_support::{STONE_OCEAN_2, in_memory_pool, seed_sequel};
+    use crate::test_support::{
+        NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, YOUJO_SENKI_2, in_memory_pool, seed_sequel,
+    };
 
     fn numbered(path: &str, episode: i32) -> EpisodeFile {
         EpisodeFile {
@@ -553,6 +567,77 @@ mod tests {
         ] {
             let file = EpisodeFile::at(name).unwrap_or_else(|| panic!("{name} reads as nothing"));
             assert_eq!(says_only_a_number(&file), only_a_number, "{name}");
+        }
+    }
+
+    /// Whatever numbers its releases have, and with the entry before it in
+    /// the cache or not yet.
+    #[tokio::test]
+    async fn a_name_says_which_part_it_is_of_or_only_the_show() {
+        /// Only the punctuation tells it from the entry before.
+        const K_ON_2: Sequel = Sequel {
+            anilist_id: 7791,
+            romaji: "K-ON!!",
+            english: "K-ON! Season 2",
+            episodes: 26,
+            prequel_id: 5680,
+            prequel_romaji: "K-ON!",
+            prequel_english: "K-ON!",
+            prequel_episodes: 13,
+        };
+        for (part, name, says_it) in [
+            (
+                &STONE_OCEAN_2,
+                "JoJo's Bizarre Adventure - STONE OCEAN Part 2 - S01E13.mkv",
+                true,
+            ),
+            (
+                &STONE_OCEAN_2,
+                "Season 01/JoJo's Bizarre Adventure - STONE OCEAN - S01E13.mkv",
+                false,
+            ),
+            (
+                &NARUTO_SHIPPUDEN,
+                "Season 01/Naruto - Shippuden - S01E230.mkv",
+                true,
+            ),
+            (&NARUTO_SHIPPUDEN, "NARUTO - Shippuuden - 230.mkv", true),
+            (&NARUTO_SHIPPUDEN, "Season 01/Naruto - S01E230.mkv", false),
+            (&NARUTO_SHIPPUDEN, "[Group] Naruto - 230.mkv", false),
+            (&YOUJO_SENKI_2, "Youjo Senki II - S01E12.mkv", true),
+            (&YOUJO_SENKI_2, "Season 02/Youjo Senki - 12.mkv", true),
+            (&YOUJO_SENKI_2, "Youjo Senki - S01E12.mkv", false),
+            (&YOUJO_SENKI_2, "S01E12.mkv", false),
+            (&K_ON_2, "Season 01/K-ON!! - S01E14.mkv", true),
+            (&K_ON_2, "Season 01/K-ON! - S01E14.mkv", false),
+        ] {
+            let file = EpisodeFile::at(name).unwrap_or_else(|| panic!("{name} reads as nothing"));
+            let db = in_memory_pool().await;
+            let id = seed_sequel(&db, part).await;
+            for (source, setting) in [("walk", "auto"), ("walk", "absolute"), ("split", "auto")] {
+                sqlx::query(
+                    "UPDATE series SET cumulative_offset_source = ?, episode_numbering = ?",
+                )
+                .bind(source)
+                .bind(setting)
+                .execute(&db)
+                .await
+                .unwrap();
+                let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+                let names = GrabSeries::for_file_names(&db, &row).await;
+                assert_eq!(says_which_part(&names, &file), says_it, "{name}: {source}");
+            }
+            // Until `K-ON!` is cached, it is `K-ON!!` by its words.
+            if part.anilist_id == K_ON_2.anilist_id {
+                continue;
+            }
+            sqlx::query("DELETE FROM provider_metadata_cache")
+                .execute(&db)
+                .await
+                .unwrap();
+            let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+            let names = GrabSeries::for_file_names(&db, &row).await;
+            assert_eq!(says_which_part(&names, &file), says_it, "{name}: uncached");
         }
     }
 

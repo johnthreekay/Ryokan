@@ -10,8 +10,9 @@ use super::import_guards::{
 };
 use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
 use crate::models::{episode_tags, grabbed_torrents};
+use crate::services::media::EpisodeFile;
 use crate::services::post_processing;
-use crate::services::{anibridge, naming, source};
+use crate::services::{anibridge, naming, own_season, source};
 use crate::test_support::{STONE_OCEAN_2, Sequel, YOUJO_SENKI_2, make_sequel};
 
 const WEB_480_FILE: &str = "[New] Show Title - 01 (480p WEB-DL).mkv";
@@ -1882,4 +1883,267 @@ async fn a_restored_episode_of_a_pack_with_no_group_is_still_upgraded() {
         let gone = vec![("S01E14.mkv".to_string(), OLD_BODY.to_string())];
         assert_eq!(binned(bin.path()), gone, "{mode}");
     }
+}
+
+/// The show's name before the number says no more than the number alone. As
+/// the one old file left, TVDB's episode 1 of a second part is not replaced
+/// by the episode of that number, until its own episode 1 is there.
+#[tokio::test]
+async fn a_lone_number_behind_the_shows_name_is_not_replaced() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let eighty_six = "86 EIGHTY-SIX Part 2";
+    let spy_family = "SPY x FAMILY Part 2";
+    let sengoku = "Sengoku Youko The Thousandfold Chaos Arc";
+    for (i, (part, name, episode, old)) in [
+        (
+            &EIGHTY_SIX_2,
+            eighty_six,
+            12,
+            "Season 01/86 EIGHTY-SIX - S01E12.mkv",
+        ),
+        (
+            &SPY_FAMILY_2,
+            spy_family,
+            13,
+            "Season 01/SPY x FAMILY - S01E13.mkv",
+        ),
+        (
+            &SPY_FAMILY_2,
+            spy_family,
+            13,
+            "Season 01/SPY x FAMILY - S01E13 - Project Apple.mkv",
+        ),
+        (
+            &SPY_FAMILY_2,
+            spy_family,
+            13,
+            "Season 01/[Old] SPY x FAMILY - 13.mkv",
+        ),
+        (
+            &SENGOKU_YOUKO_2,
+            sengoku,
+            14,
+            "Season 01/Sengoku Youko - S01E14.mkv",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for known in [true, false] {
+            let hash = format!("showlone{i}{known}");
+            let title = format!("[Group] {name} - {episode:02} (BD 1080p)");
+            let file = format!("{title}.mkv");
+            let grab = (title.as_str(), &[episode][..]);
+            let template = naming::DEFAULT_EPISODE_FILE_FORMAT;
+            let (fx, bin) = sequel_download(&hash, part, template, grab, &[&file], &[old]).await;
+            if known {
+                split_season_1(part).await;
+            } else {
+                anibridge::seed_tvdb_placements_for_tests(&[]).await;
+                sqlx::query("DELETE FROM provider_metadata_cache WHERE provider_id = ?")
+                    .bind(part.prequel_id)
+                    .execute(&fx.db)
+                    .await
+                    .unwrap();
+            }
+
+            post_processing::run_once(&fx.state).await;
+
+            assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+            assert_eq!(body(&fx, old).as_deref(), Some(old), "{hash}");
+            assert_eq!(binned(bin.path()), Vec::new(), "{hash}");
+            assert_eq!(landed(&fx).len(), 2, "{hash}: {:?}", landed(&fx));
+
+            // The page shows and Delete takes the import, whichever of the
+            // two the folder lists first.
+            let mut here = landed(&fx);
+            for _ in 0..2 {
+                let scan = here
+                    .iter()
+                    .map(|name| EpisodeFile::at(&format!("Season 01/{name}")).unwrap())
+                    .collect();
+                let total = i64::from(part.episodes);
+                let read = own_season::read_files(&fx.db, fx.series_id, total, scan).await;
+                let read = own_season::surest_first(&fx.db, fx.series_id, read).await;
+                let first = read.held().find(|f| f.holds(episode));
+                assert_ne!(first.expect(&hash).filename, old, "{hash}: {here:?}");
+                here.reverse();
+            }
+
+            // Episode 1 comes, and then a better copy of the other one.
+            for (n, group) in [(1, "[Group]"), (episode, "[Other]")] {
+                let title = format!("{group} {name} - {n:02} (BD 1080p)");
+                let file = format!("{title}.mkv");
+                let next = next_download(&fx, &format!("{hash}{n}"), &title, &[n], &[&file]).await;
+                std::fs::write(
+                    fx.source_dir
+                        .with_file_name(format!("{hash}{n}"))
+                        .join(&file),
+                    format!("episode {n} of {group}"),
+                )
+                .unwrap();
+                assert_eq!(body(&fx, old).as_deref(), Some(old), "{hash}: before {n}");
+                post_processing::run_once(&fx.state).await;
+                assert_eq!(grab_state(&fx, next).await, "imported", "{hash}: {n}");
+            }
+            assert_eq!(body(&fx, old), None, "{hash}");
+            assert_eq!(landed(&fx).len(), 2, "{hash}: {:?}", landed(&fx));
+        }
+    }
+}
+
+/// What has to go on working with the show's name in the files: a lone one
+/// whose name says the part, one beside the part's first episodes, and one
+/// Ryokan imported. The history knows of the last only.
+#[tokio::test]
+async fn a_number_behind_the_parts_name_is_still_replaced() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let new_86 = (EIGHTY_SIX_12, 12);
+    let new_spy = ("[Group] SPY x FAMILY Part 2 - 13 (BD 1080p)", 13);
+    let new_sengoku = (
+        "[Group] Sengoku Youko The Thousandfold Chaos Arc - 14 (BD 1080p)",
+        14,
+    );
+    for (i, (part, (title, episode), old, beside)) in [
+        (
+            &EIGHTY_SIX_2,
+            new_86,
+            "86 EIGHTY-SIX Part 2 - S01E12.mp4",
+            None,
+        ),
+        (
+            &EIGHTY_SIX_2,
+            new_86,
+            "86 - Eighty Six Part 2 - S01E12.mkv",
+            None,
+        ),
+        (
+            &EIGHTY_SIX_2,
+            new_86,
+            "86 EIGHTY-SIX - S01E12.mkv",
+            Some("86 EIGHTY-SIX - S01E03.mkv"),
+        ),
+        (
+            &SPY_FAMILY_2,
+            new_spy,
+            "SPY x FAMILY Cour 2 - S01E13.mp4",
+            None,
+        ),
+        (
+            &SPY_FAMILY_2,
+            new_spy,
+            "SPY×FAMILY Part 2 - S01E13.mkv",
+            None,
+        ),
+        (
+            &SENGOKU_YOUKO_2,
+            new_sengoku,
+            "Sengoku Youko - Senma Konton-hen - S01E14.mkv",
+            None,
+        ),
+        (
+            &SENGOKU_YOUKO_2,
+            new_sengoku,
+            "Sengoku Youko - The Thousandfold Chaos Arc - S01E14.mp4",
+            None,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        split_season_1(part).await;
+        let hash = format!("partlone{i}");
+        let file = format!("{title}.mkv");
+        let library: Vec<String> = [Some(old), beside]
+            .into_iter()
+            .flatten()
+            .map(|name| format!("Season 01/{name}"))
+            .collect();
+        let grab = (title, &[episode][..]);
+        let template = naming::DEFAULT_EPISODE_FILE_FORMAT;
+        let (fx, bin) =
+            sequel_download(&hash, part, template, grab, &[&file], &strs(&library)).await;
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+        let gone = vec![(old.to_string(), library[0].clone())];
+        assert_eq!(binned(bin.path()), gone, "{hash}");
+        assert_eq!(landed(&fx).len(), library.len(), "{hash}");
+    }
+
+    split_season_1(&EIGHTY_SIX_2).await;
+    let old = "86 EIGHTY-SIX - S01E12.mkv";
+    let library = format!("Season 01/{old}");
+    let grab = (EIGHTY_SIX_12, &[12][..]);
+    let file = format!("{EIGHTY_SIX_12}.mkv");
+    let template = naming::DEFAULT_EPISODE_FILE_FORMAT;
+    let (fx, bin) = sequel_download(
+        "partours",
+        &EIGHTY_SIX_2,
+        template,
+        grab,
+        &[&file],
+        &[&library],
+    )
+    .await;
+    remember_import(&fx, 12, "[Old] 86 EIGHTY-SIX Part 2 - 12 (480p)", old).await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(binned(bin.path()), vec![(old.to_string(), library.clone())]);
+}
+
+/// TVDB's numbers behind the show's name: a pack of the whole part leaves
+/// none of the old files, and in a folder with both parts episode 12 takes
+/// no file, whose number is the second part's first.
+#[tokio::test]
+async fn a_folder_numbered_as_the_show_is_read_as_a_whole() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&EIGHTY_SIX_2).await;
+    let old = |n: i32| format!("86 EIGHTY-SIX - S01E{n:02}.mkv");
+    let in_season = |n: i32| format!("Season 01/{}", old(n));
+    let template = naming::DEFAULT_EPISODE_FILE_FORMAT;
+
+    let library: Vec<String> = (12..=23).map(in_season).collect();
+    let files: Vec<String> = (1..=12)
+        .map(|n| format!("[Group] 86 EIGHTY-SIX Part 2 - {n:02} (BD 1080p).mkv"))
+        .collect();
+    let episodes: Vec<i32> = (1..=12).collect();
+    let pack = (
+        "[Group] 86 EIGHTY-SIX Part 2 - 01-12 (BD 1080p)",
+        &episodes[..],
+    );
+    let (fx, bin) = sequel_download(
+        "showpack",
+        &EIGHTY_SIX_2,
+        template,
+        pack,
+        &strs(&files),
+        &strs(&library),
+    )
+    .await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let gone: Vec<(String, String)> = (12..=23).map(|n| (old(n), in_season(n))).collect();
+    assert_eq!(binned(bin.path()), gone);
+    assert_eq!(landed(&fx).len(), 12, "{:?}", landed(&fx));
+
+    let library: Vec<String> = (1..=23).map(in_season).collect();
+    let grab = (EIGHTY_SIX_12, &[12][..]);
+    let file = format!("{EIGHTY_SIX_12}.mkv");
+    let (fx, bin) = sequel_download(
+        "showboth",
+        &EIGHTY_SIX_2,
+        template,
+        grab,
+        &[&file],
+        &strs(&library),
+    )
+    .await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(binned(bin.path()), Vec::new());
+    assert_eq!(landed(&fx).len(), 24, "{:?}", landed(&fx));
 }
