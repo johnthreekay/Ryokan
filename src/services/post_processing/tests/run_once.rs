@@ -902,22 +902,22 @@ async fn run_once_marks_grab_removed_when_client_loses_torrent_and_grab_is_stale
     );
 }
 
-/// qBittorrent set to remove a torrent at a seeding limit takes a finished
-/// download before the import sees it. The row ends as for any download
-/// that is gone, and the log says what may have taken it.
-#[tokio::test]
-async fn a_download_gone_from_a_qbittorrent_that_removes_torrents_says_why() {
+/// A qBittorrent set to remove torrents at a seeding limit, holding
+/// `listed`. The client keeps a list for two seconds, so each pass of a
+/// test gets one of its own.
+async fn qbittorrent_that_removes(
+    listed: serde_json::Value,
+) -> (wiremock::MockServer, Arc<dyn DownloadClient>) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let qbit = MockServer::start().await;
     for (verb, at, answer) in [
-        ("POST", "/api/v2/auth/login", "Ok."),
-        ("GET", "/api/v2/torrents/info", "[]"),
+        ("POST", "/api/v2/auth/login", "Ok.".to_string()),
+        ("GET", "/api/v2/torrents/info", listed.to_string()),
         (
             "GET",
             "/api/v2/app/preferences",
-            r#"{"max_ratio_enabled":true,"max_ratio":0,"max_ratio_act":3}"#,
+            r#"{"max_ratio_enabled":true,"max_ratio":0,"max_ratio_act":3}"#.to_string(),
         ),
     ] {
         Mock::given(method(verb))
@@ -926,58 +926,105 @@ async fn a_download_gone_from_a_qbittorrent_that_removes_torrents_says_why() {
             .mount(&qbit)
             .await;
     }
-    let db = in_memory_pool().await;
-    seed_config(&db).await;
-    let series_id = seed_series(&db, 1, "Sousou no Frieren 2nd Season").await;
-    let release = "[SubsPlease] Sousou no Frieren S2 - 03 (480p) [4ECA7CBD].mkv";
-    let g = grabbed_torrents::record_grab(
-        &db,
-        "376e5df8406871656eff027a17d3ada6500fe6c8",
-        release,
-        series_id,
-        &[3],
-        false,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    grabbed_torrents::set_download_client(&db, g, Some(1))
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes') WHERE id = ?",
-    )
-    .bind(g)
-    .execute(&db)
-    .await
-    .unwrap();
     let client = crate::services::download_client::qbittorrent::QbitClient::new(
         &qbit.uri(),
         "admin",
         "adminadmin",
         "ryokan",
     );
-    let state = build_test_app_state(db.clone(), None);
-    install_pool(
-        &state,
-        vec![(1, Arc::new(client) as Arc<dyn DownloadClient>, true)],
-    )
-    .await;
+    (qbit, Arc::new(client))
+}
 
-    post_processing::run_once(&state).await;
-
-    let ended: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
-        .bind(g)
-        .fetch_one(&db)
-        .await
-        .unwrap();
-    assert_eq!(ended, "removed");
-    let detail: String =
-        sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Item removed%'")
-            .fetch_one(&db)
+/// qBittorrent set to remove a torrent at a seeding limit takes a finished
+/// download before the import sees it. The row ends as for any download
+/// that is gone, and the log says what may have taken it, unless the
+/// download cannot have been finished: then a person deleted it.
+#[tokio::test]
+async fn a_download_gone_from_a_qbittorrent_that_removes_torrents_says_why() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let hash = "376e5df8406871656eff027a17d3ada6500fe6c8";
+    let release = "[SubsPlease] Sousou no Frieren S2 - 03 (480p) [4ECA7CBD].mkv";
+    // What the last pass saw, a minute before the download was gone: size,
+    // progress, speed, eta. An episode that took half a minute may have
+    // been in none.
+    let (gib, mib) = (1_i64 << 30, 1_i64 << 20);
+    for (seen, look, named) in [
+        ("never listed", None, true),
+        (
+            "an episode at 81 %",
+            Some((20 * mib, 0.812, 800_000, 5)),
+            true,
+        ),
+        ("a finished one", Some((20 * mib, 1.0, 0, 8_640_000)), true),
+        (
+            "a pack at 0 %",
+            Some((35 * gib, 0.0, 5 * mib, 7_168)),
+            false,
+        ),
+        ("a stalled pack", Some((35 * gib, 0.0, 0, 8_640_000)), false),
+    ] {
+        for importing in [true, false] {
+            let db = in_memory_pool().await;
+            seed_config(&db).await;
+            sqlx::query("UPDATE config SET post_processing_enabled = ?")
+                .bind(importing)
+                .execute(&db)
+                .await
+                .unwrap();
+            let series_id = seed_series(&db, 1, "Sousou no Frieren 2nd Season").await;
+            let g = grabbed_torrents::record_grab(&db, hash, release, series_id, &[3], false)
+                .await
+                .unwrap()
+                .unwrap();
+            grabbed_torrents::set_download_client(&db, g, Some(1))
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes') WHERE id = ?",
+            )
+            .bind(g)
+            .execute(&db)
             .await
             .unwrap();
-    assert!(detail.contains("Seeding Limits"), "{detail}");
+            let state = build_test_app_state(db.clone(), None);
+            // Not a state that imports, for the finished one too: its
+            // files are still being moved.
+            let last_look = look.map(|(size, progress, speed, eta)| {
+                serde_json::json!([{
+                    "hash": hash, "name": release, "size": size, "progress": progress,
+                    "dlspeed": speed, "eta": eta, "category": "ryokan",
+                    "state": if progress < 1.0 { "downloading" } else { "moving" },
+                }])
+            });
+            for listed in last_look.into_iter().chain([serde_json::json!([])]) {
+                let (_qbit, client) = qbittorrent_that_removes(listed).await;
+                install_pool(&state, vec![(1, client, true)]).await;
+                post_processing::run_once(&state).await;
+                sqlx::query("UPDATE grabbed_torrents SET whole_by = whole_by - 60")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+
+            let ended: String =
+                sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+                    .bind(g)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(ended, "removed", "{seen}");
+            let detail: String =
+                sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Item removed%'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                detail.contains("Seeding Limits"),
+                named,
+                "{seen}, importing {importing}: {detail}"
+            );
+        }
+    }
 }
 
 /// The release's link takes over a minute, and the client is asked all that

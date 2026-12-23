@@ -2431,6 +2431,14 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .await
         .ok();
 
+    // `whole_by`: when the grab's download would be whole, from its last
+    // look in the client (`grabbed_torrents::set_whole_by`). NULL: no list
+    // had it yet.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN whole_by INTEGER")
+        .execute(db)
+        .await
+        .ok();
+
     // Every start: a release blocklisted only while its replacement was
     // searched for, when a restart cut that search.
     crate::models::grabbed_torrents::unblock_not_fetched(db, None)

@@ -107,6 +107,7 @@ pub async fn record_grab(
              imported_at = NULL,
              client_content_path = '',
              completed_seen_at = NULL,
+             whole_by = NULL,
              client_removed_at = NULL,
              automatic = 0,
              routed_files_only = 0,
@@ -1829,6 +1830,52 @@ pub async fn client_name(db: &SqlitePool, id: i64) -> Result<Option<String>, sql
     .bind(id)
     .fetch_optional(db)
     .await
+}
+
+/// Keep when a listed download will be whole, for [`may_have_been_whole`]:
+/// `secs_left` from now, or never (`i64::MAX`) while nothing comes in
+/// (`DownloadItem::secs_left`). NULL is left to mean that no list had it.
+pub async fn set_whole_by(
+    db: &SqlitePool,
+    id: i64,
+    secs_left: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    // Read first, as in `set_client_name`.
+    let Some(kept) =
+        sqlx::query_scalar::<_, Option<i64>>("SELECT whole_by FROM grabbed_torrents WHERE id = ?")
+            .bind(id)
+            .fetch_optional(db)
+            .await?
+    else {
+        return Ok(());
+    };
+    let now = crate::services::datetime::now_unix();
+    let whole_by = secs_left.map_or(i64::MAX, |secs| now.saturating_add(secs));
+    let same =
+        kept.is_some_and(|kept| (kept <= now && whole_by <= now) || kept.abs_diff(whole_by) <= 5);
+    if !same {
+        sqlx::query("UPDATE grabbed_torrents SET whole_by = ? WHERE id = ?")
+            .bind(whole_by)
+            .bind(id)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Whether a grab's download, gone from a list its client gave at
+/// `listed_at` (unix seconds), can have been finished by then: it was seen
+/// whole, or had so little left that it was whole in between. So can one no
+/// list ever had: a small download starts and finishes between two looks.
+pub async fn may_have_been_whole(db: &SqlitePool, id: i64, listed_at: i64) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM grabbed_torrents WHERE id = ? AND (whole_by IS NULL OR whole_by <= ?)",
+    )
+    .bind(id)
+    .bind(listed_at)
+    .fetch_optional(db)
+    .await
+    .is_ok_and(|row| row.is_some())
 }
 
 /// Move a pending grab to the id its download runs under now

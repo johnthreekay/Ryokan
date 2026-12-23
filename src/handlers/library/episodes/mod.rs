@@ -1618,6 +1618,7 @@ async fn download_progress_within(
             (id, listing)
         }))
         .await;
+    let listed_at = crate::services::datetime::now_unix();
     let mut all_torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
     let mut failed_clients: HashSet<i64> = HashSet::new();
     for (client_id, listing) in listings {
@@ -1754,7 +1755,11 @@ async fn download_progress_within(
                 // ends this request where it stands.
                 let client = grab.download_client_id.and_then(|id| pool.clients.get(&id));
                 let warning = match client {
-                    Some(client) => client.settings_warning().await.unwrap_or_default(),
+                    Some(client) => crate::services::post_processing::why_gone(
+                        &state.db, &**client, grab.id, listed_at,
+                    )
+                    .await
+                    .unwrap_or_default(),
                     None => String::new(),
                 };
                 logger::info(
@@ -1778,6 +1783,7 @@ async fn download_progress_within(
         // An import pass busy with a long copy may not see the job before
         // it is retried.
         crate::services::post_processing::retried::remember(&state.db, grab, t).await;
+        let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, t.secs_left()).await;
         for ep in ep_nums {
             results.push(EpisodeProgress {
                 episode: ep,

@@ -673,6 +673,9 @@ mod episodes_ci {
         async fn test(&self) -> Result<String, String> {
             Ok("stub".into())
         }
+        async fn settings_warning(&self) -> Option<String> {
+            Some("Torrents are removed at a limit.".into())
+        }
         async fn add_torrent(
             &self,
             _u: &str,
@@ -962,6 +965,61 @@ mod episodes_ci {
             .expect("progress must succeed");
 
         assert_eq!(grab_state(&db, grab).await, "removed");
+    }
+
+    /// The client's own limits are a possible reason only for a download
+    /// that can have reached them.
+    #[tokio::test]
+    async fn a_removed_download_names_the_clients_limit_only_when_it_can_have_finished() {
+        let hash = "8888888888888888888888888888888888888888";
+        let downloading = crate::services::download_client::DownloadItemState::Downloading;
+        // Deleted by hand at 0 %, 98 % with a second to go, and one that
+        // came and went before the page or a pass looked.
+        for (seen, named) in [
+            (Some((0.0, 1)), false),
+            (Some((0.98, 20)), true),
+            (None, true),
+        ] {
+            let db = in_memory_pool().await;
+            let anilist_id: i64 = 506;
+            let series_id = seed_series(&db, anilist_id, "Gone From Client").await;
+            let grab = stale_pending_grab(&db, series_id, hash).await;
+            grabbed_torrents::set_download_client(&db, grab, Some(1))
+                .await
+                .unwrap();
+            let last_look = seen.map(|(progress, speed)| {
+                let mut item = client_item(hash, progress, downloading, false);
+                item.dlspeed = speed;
+                vec![item]
+            });
+            let state = build_test_app_state(db.clone(), None);
+            for listed in last_look.into_iter().chain([vec![]]) {
+                let client: std::sync::Arc<dyn crate::services::download_client::DownloadClient> =
+                    std::sync::Arc::new(ListingClient(listed));
+                *state.download_clients.write().await =
+                    std::sync::Arc::new(crate::DownloadClientPool {
+                        clients: [(1_i64, client)].into_iter().collect(),
+                        default_torrent_id: Some(1),
+                        default_usenet_id: None,
+                    });
+                let _ = episode_download_progress(State(state.clone()), Path(anilist_id))
+                    .await
+                    .expect("progress must succeed");
+                // The page's next look comes seconds later.
+                sqlx::query("UPDATE grabbed_torrents SET whole_by = whole_by - 5")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(grab_state(&db, grab).await, "removed");
+            let detail: String = sqlx::query_scalar(
+                "SELECT detail FROM logs WHERE message LIKE 'Torrent removed in%'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(detail.contains("at a limit"), named, "{seen:?}: {detail}");
+        }
     }
 
     /// The page is left while qBittorrent is asked why the download may be

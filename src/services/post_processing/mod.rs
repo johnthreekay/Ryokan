@@ -5971,6 +5971,7 @@ async fn import_pending(
         let torrent = &torrent;
 
         retried::remember(&state.db, grab, torrent).await;
+        let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, torrent.secs_left()).await;
 
         if reports_failure(torrent) {
             if end_failed_download(state, grab, torrent).await {
@@ -6773,6 +6774,26 @@ async fn lost_its_label(state: &AppState, grab: &grabbed_torrents::GrabbedTorren
     }
 }
 
+/// The client's own setting that may have taken a grab's download, gone
+/// from the list the client gave at `listed_at` (unix seconds). A seeding
+/// limit takes only a finished torrent, so it is not named for one last
+/// seen with nothing coming in, or with too much left to be done by then.
+/// SABnzbd gives no size for a queued job to tell that by, so its setting
+/// always is.
+pub(crate) async fn why_gone(
+    db: &sqlx::SqlitePool,
+    client: &dyn DownloadClient,
+    grab_id: i64,
+    listed_at: i64,
+) -> Option<String> {
+    if client.protocol() != "usenet"
+        && !grabbed_torrents::may_have_been_whole(db, grab_id, listed_at).await
+    {
+        return None;
+    }
+    client.settings_warning().await
+}
+
 /// End a grab that is not in its client's list: one over a minute old was
 /// removed there, or never arrived. Not one whose client's entry was just
 /// deleted (`may_get_its_client_back`).
@@ -6788,6 +6809,7 @@ async fn end_if_gone_from_client(
     listed_at: Option<std::time::Instant>,
 ) {
     let listing_age_secs = listed_at.map_or(0, |taken| taken.elapsed().as_secs() as i64);
+    let listed_at_unix = crate::services::datetime::now_unix() - listing_age_secs;
     let stale_when_listed =
         state::sqlite_age_secs(&grab.grabbed_at).is_some_and(|age| age - listing_age_secs > 60);
     if !stale_when_listed
@@ -6812,7 +6834,7 @@ async fn end_if_gone_from_client(
     let mut detail = "Marking as removed (not found in client)".to_string();
     if let Some(id) = grab.download_client_id
         && let Some(client) = state.client_by_id(id).await
-        && let Some(warning) = client.settings_warning().await
+        && let Some(warning) = why_gone(&state.db, &*client, grab.id, listed_at_unix).await
     {
         detail = format!("{detail}. {warning}");
     }
@@ -7040,6 +7062,7 @@ async fn advance_state_without_import(
         };
         let torrent = &listed.item;
         retried::remember(&state.db, grab, torrent).await;
+        let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, torrent.secs_left()).await;
 
         if reports_failure(torrent) && its_client.is_none_or(|id| id == listed.client_id) {
             let mut grab = grab.clone();

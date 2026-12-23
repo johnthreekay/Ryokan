@@ -164,7 +164,8 @@ pub trait DownloadClient: Send + Sync {
     /// A setting of the client's own that keeps downloads from being
     /// imported, as sentences for a person. Test shows it, and the log
     /// line for a download that is gone from the client gives it as a
-    /// possible reason. `None` when there is none or it can't be read.
+    /// possible reason (`post_processing::why_gone`). `None` when there is
+    /// none or it can't be read.
     async fn settings_warning(&self) -> Option<String> {
         None
     }
@@ -516,6 +517,21 @@ pub struct DownloadItem {
     /// files once this is set.
     #[serde(default)]
     pub seeding_done: bool,
+}
+
+impl DownloadItem {
+    /// Seconds until the download is whole at its present speed. `None`
+    /// while nothing comes in.
+    pub fn secs_left(&self) -> Option<i64> {
+        if self.progress >= 1.0 {
+            return Some(0);
+        }
+        // Not `eta`: a stalled torrent's is 0, less, or 100 days, by client.
+        (self.size > 0 && self.dlspeed > 0).then(|| {
+            let left = self.size as f64 * (1.0 - self.progress);
+            (left / self.dlspeed as f64) as i64
+        })
+    }
 }
 
 /// One file inside a torrent.
@@ -1300,6 +1316,32 @@ mod tests {
             });
             assert_eq!(parsed, v);
         }
+    }
+
+    #[test]
+    fn secs_left_is_known_only_while_something_comes_in() {
+        let left = |size: i64, progress: f64, dlspeed: i64, eta: i64| {
+            DownloadItem {
+                hash: "a".repeat(40),
+                name: "Some.Release.mkv".to_string(),
+                size,
+                progress,
+                dlspeed,
+                state: String::new(),
+                category: String::new(),
+                eta,
+                save_path: String::new(),
+                content_path: String::new(),
+                state_kind: DownloadItemState::Downloading,
+                seeding_done: false,
+            }
+            .secs_left()
+        };
+        // Finished, whatever the eta says (a seeding torrent's is the time
+        // to its limit).
+        assert_eq!(left(1_000, 1.0, 0, 8_640_000), Some(0));
+        assert_eq!(left(1_000, 0.75, 50, 0), Some(5));
+        assert_eq!(left(1_000, 0.99, 0, 8_640_000), None, "stalled");
     }
 
     #[test]

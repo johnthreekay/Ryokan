@@ -1050,6 +1050,41 @@ async fn get_all_pending_excludes_misgrab_rows_and_unverified_listing_respects_a
 // ── Import robustness ────────────────────────────────────────────────
 
 #[tokio::test]
+async fn a_download_may_have_been_whole_once_its_expected_end_is_past() {
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Show").await;
+    let id = record_grab(&db, "whole", "[G] Show - 01", sid, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = crate::services::datetime::now_unix();
+    assert!(may_have_been_whole(&db, id, now).await, "never listed");
+
+    set_whole_by(&db, id, Some(40)).await.unwrap();
+    assert!(!may_have_been_whole(&db, id, now).await);
+    assert!(may_have_been_whole(&db, id, now + 60).await);
+
+    // Stopped since: nothing comes in.
+    set_whole_by(&db, id, None).await.unwrap();
+    assert!(!may_have_been_whole(&db, id, now + 60).await);
+
+    set_whole_by(&db, id, Some(0)).await.unwrap();
+    assert!(may_have_been_whole(&db, id, now + 5).await);
+
+    mark_imported(&db, id).await.unwrap();
+    record_grab(&db, "whole", "[G] Show - 01", sid, &[1], false)
+        .await
+        .unwrap();
+    let kept: Option<i64> =
+        sqlx::query_scalar("SELECT whole_by FROM grabbed_torrents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(kept, None, "a grab made again starts over");
+}
+
+#[tokio::test]
 async fn completed_seen_stamp_is_first_writer_wins_and_reactivation_clears_it() {
     let db = misgrab_pool().await;
     let sid = misgrab_series(&db, 1, "Show").await;
