@@ -1806,6 +1806,22 @@ pub async fn label_taken_off(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::
     Ok(())
 }
 
+/// The hashes (lower case) of the live grabs sent to this client whose
+/// download has Ryokan's label as far as is known.
+pub async fn hashes_labeled_in(
+    db: &SqlitePool,
+    download_client_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT LOWER(hash) FROM grabbed_torrents
+         WHERE download_client_id = ? AND hash != '' AND label_seen_at IS NOT ''
+           AND (state = 'pending' OR (state = 'imported' AND client_removed_at IS NULL))",
+    )
+    .bind(download_client_id)
+    .fetch_all(db)
+    .await
+}
+
 /// How long ago the grab's download was last known to have Ryokan's label. A
 /// client that started since can have lost it. 0 for one it was
 /// [taken off](label_taken_off), also when that can't be read.

@@ -52,7 +52,7 @@ use tokio::sync::{Mutex, RwLock};
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
-use crate::models::download_clients;
+use crate::models::{download_clients, grabbed_torrents};
 use crate::services::torrent_file::{self, FetchedRelease, LinkError};
 
 /// Deluge file priority: 0 = Skip, 1 = Low, 4 = Normal, 7 = High.
@@ -136,7 +136,7 @@ pub struct DelugeClient {
     /// for a client that isn't saved, such as the Test button's.
     row: Option<(SqlitePool, i64)>,
     /// The torrents last seen under our label, which get it back when it is
-    /// removed in Deluge.
+    /// removed in Deluge. Before the first list, the ones on record.
     labeled: std::sync::Mutex<HashSet<String>>,
     /// Our label was made again and not every torrent in `labeled` has it
     /// back yet, so a list by it is short. Outlives a call that was cut off.
@@ -661,7 +661,17 @@ impl DelugeClient {
             Ok(_) => {
                 // It was gone, and with it the label of every torrent that
                 // had it.
-                if !self.labeled.lock().unwrap().is_empty() {
+                let on_record = match &self.row {
+                    Some((db, id)) => grabbed_torrents::hashes_labeled_in(db, *id)
+                        .await
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let mut labeled = self.labeled.lock().unwrap();
+                if labeled.is_empty() {
+                    labeled.extend(on_record);
+                }
+                if !labeled.is_empty() {
                     self.label_owed.store(true, Ordering::SeqCst);
                 }
                 return Ok(());

@@ -9,6 +9,7 @@ use wiremock::{Mock, ResponseTemplate};
 
 use super::connect::{FakeWeb, serve};
 use super::fixture::{install_handshake, install_rpc, install_rpc_error, new_fixture};
+use crate::models::grabbed_torrents;
 use crate::services::download_client::deluge::DelugeClient;
 use crate::services::download_client::{DownloadClient, DownloadItemState, Unlisted};
 
@@ -425,4 +426,49 @@ async fn a_label_put_back_half_way_is_finished_by_the_next_list() {
     .await;
     drop(list);
     assert_eq!(listed(&client).await, [FIRST, SECOND]);
+}
+
+/// The label removed while Ryokan was off, seen by a client that has listed
+/// nothing yet. The grabs on record say which torrents had it.
+#[tokio::test]
+async fn a_label_removed_while_ryokan_was_off_is_put_back_too() {
+    let (server, web, _) = two_downloads().await;
+    let db = crate::test_support::in_memory_pool().await;
+    let series = crate::test_support::seed_series(&db, 1, "Show").await;
+    let taken_off = "ddeeff00112233445566778899aabbccddeeff00";
+    let another_clients = "eeff00112233445566778899aabbccddeeff0011";
+    for (hash, client, state, seen_at) in [
+        (FIRST, 1, "pending", None),
+        // Imported, and still seeding.
+        (SECOND, 1, "imported", Some("2026-01-01 00:00:00")),
+        (taken_off, 1, "pending", Some("")),
+        (another_clients, 2, "pending", None),
+    ] {
+        let id = grabbed_torrents::record_grab(&db, hash, "[G] Show", series, &[1], false);
+        let id = id.await.unwrap().unwrap();
+        sqlx::query(
+            "UPDATE grabbed_torrents
+             SET download_client_id = ?, state = ?, label_seen_at = ? WHERE id = ?",
+        )
+        .bind(client)
+        .bind(state)
+        .bind(seen_at)
+        .bind(id)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    {
+        let mut web = web.lock().unwrap();
+        web.remove_label("ryokan-test");
+        for hash in [taken_off, another_clients] {
+            web.torrents.insert(hash.to_string(), String::new());
+        }
+    }
+    let client = DelugeClient::new(&server.uri(), "hunter2", "ryokan-test").saved_as(&db, 1);
+    assert_eq!(listed(&client).await, [FIRST, SECOND]);
+    let web = web.lock().unwrap();
+    assert_eq!(web.torrents[SONARRS], "tv-sonarr");
+    assert_eq!(web.torrents[taken_off], "");
+    assert_eq!(web.torrents[another_clients], "");
 }
