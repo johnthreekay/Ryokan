@@ -1896,6 +1896,65 @@ fn a_bare_number_after_the_name_is_the_season_in_the_library() {
     assert_eq!(named_exactly(&unknown, title, 2025), None);
 }
 
+/// AniList calls the first season's second cour "SPY×FAMILY Part 2". Read as a
+/// season, `Part 2` is the second one's as well.
+#[test]
+fn a_second_cour_is_not_the_second_seasons() {
+    let graph: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/franchises/spy-x-family.json"
+    ))
+    .unwrap();
+    let (first, second_cour, second) = (140960, 142838, 158927);
+    let all = library_of(&graph, &[second, first, second_cour]);
+    for (title, episodes) in [
+        (
+            "[Erai-raws] Spy x Family Part 2 - 01 [1080p][Multiple Subtitle]",
+            1..=1,
+        ),
+        (
+            "[CameEsp] Spy x Family Part 2 - 05 [1080p][ESP-ENG].mkv",
+            5..=5,
+        ),
+        ("[Group] Spy x Family Part 2 (01-12) [1080p]", 1..=12),
+    ] {
+        let taken = named_exactly(&all, title, 2022);
+        assert_eq!(taken, Some((second_cour, episodes.collect())), "{title}");
+        for without_it in [&all[..1], &all[..2]] {
+            assert_eq!(named_exactly(without_it, title, 2022), None, "{title}");
+        }
+    }
+    let own = "[SubsPlease] Spy x Family S2 - 05 (1080p).mkv";
+    let taken = named_exactly(&all[..1], own, 2023);
+    assert_eq!(taken, Some((second, vec![5])));
+}
+
+/// "Kakegurui ××" is the second season, and all that tells it from the first.
+#[test]
+fn a_name_without_its_times_signs_is_the_first_seasons() {
+    let (first, second) = (98314, 100876);
+    let graph = FranchiseGraph {
+        nodes: vec![
+            node(first, "Kakegurui", "TV", 12, 2017),
+            GraphNode {
+                title_english: "Kakegurui xx".to_string(),
+                ..node(second, "Kakegurui ××", "TV", 12, 2019)
+            },
+        ],
+        edges: vec![GraphEdge {
+            from: second,
+            to: first,
+            relation: "PREQUEL".to_string(),
+        }],
+        ..FranchiseGraph::default()
+    };
+    let both = library_of(&graph, &[second, first]);
+    let title = "[CCM] Kakegurui - Episode 03 - English Subs";
+    assert_eq!(named_exactly(&both, title, 2017), Some((first, vec![3])));
+    assert_eq!(named_exactly(&both[..1], title, 2017), None);
+    let title = "[Group] Kakegurui xx - 03 [1080p].mkv";
+    assert_eq!(named_exactly(&both, title, 2019), Some((second, vec![3])));
+}
+
 /// "White Album 2" is a show of its own, and AniList doesn't link it to the
 /// second season of "White Album".
 #[test]

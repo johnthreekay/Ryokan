@@ -354,7 +354,7 @@ pub(super) fn clean_title_of_marked(marked: &str) -> &str {
 
 /// [`clean_title`]'s words, before they are joined.
 pub(super) fn clean_words(text: &str) -> Vec<String> {
-    let folded = fold(text).replace('&', " and ");
+    let folded = fold(text).replace('&', " and ").replace('×', "x");
     folded
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
@@ -705,7 +705,7 @@ fn strip_cjk_markers(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{NameForm, SeasonName};
+    use super::{NameForm, SeasonName, clean_title, marked_title};
 
     fn latin(name: &str) -> Vec<String> {
         NameForm::of(name).latin
@@ -760,6 +760,20 @@ mod tests {
             (["hunter".to_string()].as_slice(), true)
         );
         assert!(!NameForm::of("HUNTER×HUNTER").format_word);
+    }
+
+    /// AniList writes the sign and a release the letter.
+    #[test]
+    fn a_times_sign_in_a_name_is_the_letter() {
+        for (entry, release) in [
+            ("SPY×FAMILY Part 2", "Spy x Family Part 2"),
+            ("HUNTER×HUNTER (2011)", "Hunter X Hunter (2011)"),
+            ("Kakegurui ××", "Kakegurui xx"),
+        ] {
+            assert_eq!(clean_title(entry), clean_title(release));
+        }
+        assert_ne!(clean_title("Kakegurui ××"), clean_title("Kakegurui"));
+        assert_eq!(marked_title("Durarara!!×2"), marked_title("Durarara!! x2"));
     }
 
     #[test]
