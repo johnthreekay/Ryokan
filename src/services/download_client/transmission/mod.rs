@@ -73,6 +73,10 @@ const REQUEST_FAILED: &str = "Transmission request failed";
 /// Same 10s budget as qBit and Deluge.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a stop gets to happen, and how often that is looked at.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+const STOP_POLL: Duration = Duration::from_millis(100);
+
 pub struct TransmissionClient {
     base_url: String,
     user: String,
@@ -371,6 +375,23 @@ impl TransmissionClient {
             .ok_or_else(|| format!("Transmission: torrent {} not found", info_hash))
     }
 
+    /// Stops a torrent and waits until it is. Transmission answers first and
+    /// stops up to half a second later, and does nothing with a start sent in
+    /// between (4.1.5): the torrent then stays stopped. A look that fails, or
+    /// one still running at the end of the wait, is no failed stop.
+    async fn stop(&self, info_hash: &str) -> Result<(), String> {
+        let hash_lc = info_hash.to_ascii_lowercase();
+        self.send("torrent-stop", json!({"ids": [hash_lc]})).await?;
+        let asked = Instant::now();
+        while asked.elapsed() < STOP_WAIT {
+            match self.get_torrent(&hash_lc, &["status"]).await {
+                Ok(torrent) if torrent.status != 0 => tokio::time::sleep(STOP_POLL).await,
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
     /// The daemon's version string and `rpc-version`. An `Err` for one
     /// with no labels: `list_scoped` would never show a torrent added
     /// there, so its grab would read as removed from the client.
@@ -626,7 +647,7 @@ impl DownloadClient for TransmissionClient {
                 }),
             )
             .await?;
-        let _ = self.send("torrent-stop", json!({"ids": [hash_lc]})).await?;
+        self.stop(&hash_lc).await?;
 
         Ok(outcome)
     }
@@ -780,12 +801,7 @@ impl DownloadClient for TransmissionClient {
     }
 
     async fn pause(&self, info_hash: &str) -> Result<(), String> {
-        self.send(
-            "torrent-stop",
-            json!({"ids": [info_hash.to_ascii_lowercase()]}),
-        )
-        .await?;
-        Ok(())
+        self.stop(info_hash).await
     }
 
     async fn resume(&self, info_hash: &str) -> Result<(), String> {
