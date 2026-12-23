@@ -15,7 +15,7 @@ use crate::services::{anibridge, media, release_title};
 
 use super::graph::Franchise;
 use super::names::{self, NameForm};
-use super::{has_a_name_ending_in, reading};
+use super::{has_a_name_ending_in, other_single_entries, reading};
 
 /// Season 0's tag in a file name, with what parts it from the title.
 static SEASON_ZERO_TAG: LazyLock<Regex> = LazyLock::new(|| {
@@ -34,7 +34,22 @@ pub enum SpecialOf {
 /// tag: `Show - S00E08 - The Harbor` is "Show the Movie: The Harbor". `None`
 /// when the title is no entry's, or could be two's.
 pub fn special_of(franchise: &Franchise, file: &str) -> Option<SpecialOf> {
-    let after = &file[SEASON_ZERO_TAG.find(file)?.end()..];
+    titled_as(franchise, &file[SEASON_ZERO_TAG.find(file)?.end()..])
+}
+
+/// Whether `after`, what a numbered file's name has behind its number, is
+/// another entry's title, for a target that is the only one of its format:
+/// `8 - Future Gospel` is not the OVA counted as the eighth of the films. Where
+/// there are more of the format, a file can have a wrong title and the right
+/// number.
+pub fn is_titled_as_another(franchise: &Franchise, after: &str) -> bool {
+    let format = &franchise.target().format;
+    !other_single_entries(franchise).any(|entry| entry.format == *format)
+        && titled_as(franchise, after) == Some(SpecialOf::Another)
+}
+
+/// Whose title the text `after` a file's number is.
+fn titled_as(franchise: &Franchise, after: &str) -> Option<SpecialOf> {
     // `S00E31 [A Lonely Dragon Wants to be Loved]`: no group's name here.
     let in_brackets = after
         .strip_prefix('[')

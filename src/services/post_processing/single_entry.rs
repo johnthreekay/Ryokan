@@ -38,8 +38,11 @@
 //! Kizumonogatari` of three). Nothing is read from a wider count (`Sailor
 //! Moon Movie 2` for `Eternal Part 2`), another show's name (`Dragon Ball Z
 //! Movie 1` for a `Dragon Ball` film), or for a later film that has neither a
-//! number nor a subtitle. A run under a name that is this film's alone is the
-//! film in pieces and keeps its numbers, unless the files say `Movie 2`.
+//! number nor a subtitle. An OVA counted with the films (`Chapter 8`) has the
+//! file with its number, unless the title behind it is another entry's (`8 -
+//! Future Gospel`, `is_titled_as_another`), ticked alone or not. A run under a
+//! name that is this film's alone is the film in pieces and keeps its numbers,
+//! unless the files say `Movie 2`.
 //!
 //! One file of a run ticked alone is the film, except one with another film's
 //! number where no episode is read (`Movie II`, `Part 1`). That holds for an
@@ -77,6 +80,11 @@ static FIRST_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
 static ITS_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:\[[^\]]*\]\s*)*(?:s\d{1,2})?(?:e|ep|episode\s*)?\d{1,3}(?:v\d)?[\s._-]+")
         .expect("ITS_NUMBER compiles")
+});
+
+/// A number in a file's name: `8`, `08v2`, `8.0`, `E08`.
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:ep?)?(\d{1,3})(?:\.\d)?(?:v\d)?\b").expect("NUMBER compiles")
 });
 
 /// A video of the download.
@@ -221,6 +229,18 @@ impl Video<'_> {
             show = before;
         }
         Some((show_without_part_words(show), number))
+    }
+
+    /// What the name has behind the file's number: `Future Gospel.mkv`.
+    fn after_its_number(&self) -> Option<String> {
+        let (_, number) = self.place_in_a_run()?;
+        let name = self.file.replace('_', " ");
+        let its_number = NUMBER
+            .captures_iter(&name)
+            .find(|c| c[1].parse() == Ok(number))?;
+        let after = &name[its_number.get(0)?.end()..];
+        let title = after.trim_start_matches([' ', '.', '-', ':', ')', ']']);
+        Some(title.to_string())
     }
 }
 
@@ -501,16 +521,30 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
             RunOfFilms::TargetUnknown => {}
         }
     }
-    // The film's own words in a file's name go before its number.
+    // The film's own words in a file's name go before its number, also where
+    // the file spells the show another way than the run. A special made for the
+    // film has them too (`Ordinal Scale - Sword Art Offline - 01`), so outside
+    // the runs the file's only number has to be a film's (`Movie 1`).
     let named = |v: &Video| identify::names_the_target_film(franchise, v.title());
-    let in_runs = || runs.values().flat_map(|(_, run)| run);
+    let in_runs = || runs.values().flat_map(|(_, run)| run).copied();
+    let is_in_a_run = |v: &Video| in_runs().any(|(_, other)| other.idx == v.idx);
+    let films_outside = videos
+        .iter()
+        .filter(|v| {
+            !v.show.1 && v.parsed.episodes.is_none() && numbers_a_film(v.title()) && !is_in_a_run(v)
+        })
+        .filter_map(|v| Some((v.place_in_a_run()?.1, v)));
     let told: Vec<(i32, &Video)> = in_runs()
+        .chain(films_outside)
         .filter(|(_, v)| named(v) == Some(true))
-        .copied()
         .collect();
     if !told.is_empty() && told.iter().all(|(number, _)| *number == told[0].0) {
         films = told;
     }
+    let is_titled_as_another = |v: &Video| {
+        let title = v.after_its_number();
+        title.is_some_and(|title| identify::is_titled_as_another(franchise, &title))
+    };
     films.retain(|(_, v)| {
         !v.parsed.half_episode
             && v.span.is_none_or(|s| s.first == s.last)
@@ -522,8 +556,10 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
         let Some(place) = in_runs().find(|(_, v)| v.idx == only.idx) else {
             return undecided;
         };
-        films = vec![*place];
+        films = vec![place];
     }
+    // Ticked alone or not.
+    films.retain(|(_, v)| !is_titled_as_another(v));
     let mut wanted = films.iter().filter(|(_, v)| v.wanted);
     let entry = match (wanted.next(), wanted.next()) {
         (Some((_, only)), None) => Some(only.idx),
@@ -994,6 +1030,238 @@ mod tests {
         // The one file ticked is the person's answer.
         let read = one_ticked(&files, 2, keroro[1].1, &film_2);
         assert_eq!(read, only_film(2, 4));
+    }
+
+    const CHAPTER_8: &str = "Kara no Kyoukai: Shuushou";
+
+    /// The eighth part of seven films, an OVA.
+    fn chapter_8() -> Franchise {
+        let mut graph = graph_of(&[
+            (
+                2593,
+                "Kara no Kyoukai: Fukan Fuukei",
+                "the Garden of sinners Chapter 1: Thanatos. (Overlooking View)",
+                2007,
+            ),
+            (
+                5205,
+                "Kara no Kyoukai: Satsujin Kousatsu (Kou)",
+                "the Garden of sinners Chapter 7: \u{2026}\u{2026}not nothing heart. (Murder Speculation Part B)",
+                2009,
+            ),
+            (
+                6624,
+                "Kara no Kyoukai Remix: Gate of seventh heaven",
+                "",
+                2009,
+            ),
+            (
+                6954,
+                "Kara no Kyoukai: Shuushou",
+                "the Garden of sinners Chapter 8: The Final Chapter",
+                2011,
+            ),
+            (
+                14807,
+                "Kara no Kyoukai: Mirai Fukuin",
+                "the Garden of sinners -recalled out summer-",
+                2013,
+            ),
+        ]);
+        graph.nodes[3].format = "OVA".to_string();
+        graph.nodes[3].synonyms = vec!["The Garden of Sinners: Epilogue".to_string()];
+        graph.nodes[4].synonyms = vec!["The Garden of Sinners: Future Gospel".to_string()];
+        graph.build(6954, &[]).unwrap()
+    }
+
+    /// It has the file with its number, and no film's.
+    #[test]
+    fn a_part_of_another_format_is_counted_with_the_films() {
+        let chapter_8 = chapter_8();
+        let read = |names: &[String]| read_names(names, CHAPTER_8, Some(&chapter_8));
+        // nyaa.si 1933539 and 2079423.
+        for number in ["", ".0"] {
+            let files = [
+                format!("1{number} - Overlooking View"),
+                format!("7{number} - Murder Speculation (Second Half)"),
+                format!("8{number} - Epilogue"),
+                format!("9{number} - Future Gospel"),
+            ]
+            .map(|film| format!("[Fortissimo] Kara no Kyoukai - {film}.mkv"));
+            assert_eq!(read(&files), only_film(2, 4), "{number}");
+        }
+        // nyaa.si 1195526 numbers the films alone.
+        let films: Vec<String> = (1..=7)
+            .map(|n| format!("[Cleo]Kara_no_Kyoukai_-_{n:02}_(10bit_BD1080p_x265).mkv"))
+            .collect();
+        assert_eq!(read(&films), none_of(7));
+    }
+
+    /// The number is the OVA's and the title a film's, ticked alone or not.
+    #[test]
+    fn a_file_titled_as_another_entry_is_not_the_part_with_its_number() {
+        let chapter_8 = chapter_8();
+        for number in ["- 08", "08", "- E08"] {
+            let pack = |title: &str| {
+                [
+                    "- 01 - Overlooking View".to_string(),
+                    "- 07 - Murder Speculation (Part B)".to_string(),
+                    format!("{number} - {title}"),
+                    "- 09 - Extra Chorus".to_string(),
+                ]
+                .map(|file| format!("[G] Kara no Kyoukai {file} (BD 1080p).mkv"))
+            };
+            for film in ["Future Gospel", "Mirai Fukuin", "Gate of Seventh Heaven"] {
+                let files = pack(film);
+                let read = read_names(&files, CHAPTER_8, Some(&chapter_8));
+                assert_eq!(read, none_of(4), "{number} - {film}");
+                let alone = one_ticked(&files, 2, CHAPTER_8, &chapter_8);
+                assert_eq!(alone, none_of(4), "{number} - {film}, ticked alone");
+            }
+            for own in ["Epilogue", "Shuushou"] {
+                let read = read_names(&pack(own), CHAPTER_8, Some(&chapter_8));
+                assert_eq!(read, only_film(2, 4), "{number} - {own}");
+            }
+        }
+    }
+
+    /// The special of the fourth film has its number too, and the film's file
+    /// is not the special's.
+    #[test]
+    fn a_film_is_not_the_special_counted_with_it() {
+        let mut graph = graph_of(&[
+            (
+                101595,
+                "Princess Principal: Crown Handler - Chapter 1",
+                "Princess Principal: ~Crown Handler~ 1",
+                2021,
+            ),
+            (
+                186716,
+                "Princess Principal: Crown Handler - Chapter 4",
+                "",
+                2025,
+            ),
+            (
+                203127,
+                "Princess Principal: Crown Handler - Chapter 4: Fabulous Platypus",
+                "",
+                2026,
+            ),
+        ]);
+        graph.nodes[2].format = "OVA".to_string();
+        let special = graph.build(203127, &[]).unwrap();
+        // nyaa.si 2179719.
+        let files = [1, 4].map(|n| {
+            format!("[Anime-FLAC] Princess Principal - Crown Handler Chapter {n} (BDRip 1080p HEVC FLAC).mkv")
+        });
+        let read = read_names(&files, &graph.nodes[2].title_romaji, Some(&special));
+        assert_eq!(read, none_of(2));
+    }
+
+    /// `Golgo 13` counts nothing: its film gets no episode of the series, which
+    /// AniList does not relate to it.
+    #[test]
+    fn a_number_every_entry_has_counts_no_films() {
+        let mut graph = graph_of(&[
+            (1760, "Golgo 13", "Golgo 13: The Professional", 1983),
+            (1761, "Golgo 13: QUEEN BEE", "Golgo 13: Queen Bee", 1998),
+        ]);
+        graph.nodes[1].format = "OVA".to_string();
+        // nyaa.si 383370.
+        let files: Vec<String> = (3..=5)
+            .map(|n| format!("[Seisenshi]_Golgo_13_{n:02}_-_[DVD][H264][1024x560][AC3].mkv"))
+            .collect();
+        for id in [1760, 1761] {
+            let read = read_names(&files, "Golgo 13", graph.build(id, &[]).as_ref());
+            assert_eq!(read.entry, None, "{id}");
+        }
+    }
+
+    /// nyaa.si 405889: the first film's file spells the show apart from the
+    /// others' and has the film's own words.
+    #[test]
+    fn a_film_named_in_full_is_found_beside_a_run_spelled_another_way() {
+        let films = films_of(
+            452,
+            &[
+                (
+                    452,
+                    "Inuyasha: Toki wo Koeru Omoi",
+                    "InuYasha the Movie: Affections Touching Across Time",
+                    2001,
+                ),
+                (
+                    450,
+                    "Inuyasha: Kagami no Naka no Mugenjo",
+                    "InuYasha the Movie 2: The Castle Beyond the Looking Glass",
+                    2002,
+                ),
+                (
+                    451,
+                    "Inuyasha: Tenka Hadou no Ken",
+                    "InuYasha the Movie 3: Swords of an Honorable Ruler",
+                    2003,
+                ),
+            ],
+        );
+        let files = [
+            "Inuyasha Movie 1/Inu Yasha Movie 1 - Affections Touching Across Time.mkv",
+            "Inuyasha Movie 2/Inuyasha Movie 2.mkv",
+            "Inuyasha Movie 3/Inuyasha Movie 3.mkv",
+        ]
+        .map(|file| format!("Inuyasha All 4 Movies/{file}"));
+        let read = read_names(&files, "Inuyasha: Toki wo Koeru Omoi", Some(&films));
+        assert_eq!(read, only_film(0, 3));
+    }
+
+    /// The special made for the first film has the film's words and a number of
+    /// its own.
+    #[test]
+    fn a_special_named_after_a_film_is_not_the_film() {
+        let mut graph = graph_of(&[
+            (
+                21403,
+                "Sword Art Online: Ordinal Scale",
+                "Sword Art Online the Movie: Ordinal Scale",
+                2017,
+            ),
+            (
+                124140,
+                "Sword Art Online: Progressive - Hoshinaki Yoru no Aria",
+                "Sword Art Online the Movie -Progressive- Aria of a Starless Night",
+                2021,
+            ),
+            (
+                140999,
+                "Sword Art Online: Progressive - Kuraki Yuuyami no Scherzo",
+                "Sword Art Online the Movie -Progressive- Scherzo of Deep Night",
+                2022,
+            ),
+            (
+                101965,
+                "Sword Art Online: Ordinal Scale - Sword Art Offline",
+                "Sword Art Online Movie: Ordinal Scale - Sword Art Offline",
+                2017,
+            ),
+        ]);
+        graph.nodes[3].format = "SPECIAL".to_string();
+        let ordinal_scale = graph.build(21403, &[]).unwrap();
+        for special in [
+            "Sword Art Online: Ordinal Scale - Sword Art Offline - 01",
+            "Sword Art Online Movie: Ordinal Scale - Sword Art Offline - 01",
+        ] {
+            let files = [
+                "Sword Art Online Movie 1",
+                "Sword Art Online Movie 2",
+                "Sword Art Online Movie 3",
+                special,
+            ]
+            .map(|file| format!("[G] {file}.mkv"));
+            let title = &graph.nodes[0].title_romaji;
+            let read = read_names(&files, title, Some(&ordinal_scale));
+            assert_eq!(read, only_film(0, 4), "{special}");
+        }
     }
 
     /// A film with no number of its own is told by its subtitle, and its

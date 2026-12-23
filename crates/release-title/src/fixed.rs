@@ -1142,6 +1142,11 @@ fn a_lone_bracketed_number_is_not_the_episode_of_a_pack() {
             1080,
             false,
         ),
+        (
+            "[denisplay] Detective Conan Movie 01 - The Timed Skyscraper (1997) (Remastered) [20th] [1080] [AV1].mkv",
+            1080,
+            false,
+        ),
     ] {
         let parsed = parse(title);
         assert_eq!(parsed.is_batch(), batch, "{title}");

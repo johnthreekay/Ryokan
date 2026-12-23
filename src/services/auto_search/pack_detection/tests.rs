@@ -1180,6 +1180,52 @@ fn detect_siblings_subtitle_path_keeps_offset_zero_for_arc_local_numbering() {
     );
 }
 
+// Two films whose titles end in the show's name (nyaa.si 1361463): each has
+// its own file, and the episode named after one stays the series'.
+#[test]
+fn a_film_named_before_its_show_takes_no_other_films_file() {
+    let mut parent = detail_with_titles("Naruto: Shippuden", "NARUTO: Shippuuden");
+    parent.id = 1735;
+    parent.format = "TV".to_string();
+    parent.episodes = Some(500);
+    parent.relations = vec![
+        related(
+            13667,
+            "Road to Ninja: Naruto the Movie",
+            "ROAD TO NINJA: NARUTO THE MOVIE",
+            "SIDE_STORY",
+            Some(1),
+        ),
+        related(
+            16870,
+            "The Last: Naruto the Movie",
+            "THE LAST: NARUTO THE MOVIE",
+            "SIDE_STORY",
+            Some(1),
+        ),
+    ];
+    let mut files: Vec<String> = [
+        "Season 14 (296-320)/Naruto Shippuden Episode 310 The Fallen Castle.mkv",
+        "Season 14 (296-320)/Naruto Shippuden Episode 311 Prologue of Road to Ninja.mkv",
+        "Movies/Boruto Naruto the Movie (2015) [1080p].mkv",
+        "Movies/The Last Naruto the Movie (2014) [1080p].mkv",
+        "Movies/Road to Ninja Naruto the Movie (2012) [1080p].mkv",
+    ]
+    .map(str::to_string)
+    .to_vec();
+    let own_file = |files: &[String], id: i64| {
+        detect_sibling_entries_in_pack(files, &parent)
+            .into_iter()
+            .find(|s| s.anilist_id == id)
+            .map(|s| s.file_indices)
+    };
+    assert_eq!(own_file(&files, 13667), Some(vec![4]));
+    assert_eq!(own_file(&files, 16870), Some(vec![3]));
+    files.pop();
+    assert_eq!(own_file(&files, 13667), None);
+    assert_eq!(own_file(&files, 16870), Some(vec![3]));
+}
+
 // A prequel whose English title is "<Franchise>: <name>" must not take the
 // parent's own files because they carry that name too.
 #[test]

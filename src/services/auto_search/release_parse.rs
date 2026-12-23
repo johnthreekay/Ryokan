@@ -161,6 +161,7 @@ pub fn pick_wanted_file_indices(filenames: &[String], detail: &AnimeDetail) -> O
             let subtitle = extract_season_subtitle(detail)?;
             pick_by_subtitle_include(filenames, &subtitle, detail)
         })
+        .or_else(|| pick_by_film_name(filenames, detail))
         .or_else(|| {
             let numbered = part.as_ref()?.files_numbered_after_the_show();
             numbered.filter(of_one_season)
@@ -625,6 +626,36 @@ fn pick_by_subtitle_include(
     })
 }
 
+/// The film's name in a title that puts its show's after it: `Road to
+/// Ninja: Naruto the Movie`. The show's part is in the titles of its other
+/// films too (`The Last: Naruto the Movie`).
+fn film_before_its_show(title: &str) -> Option<String> {
+    let parts = split_subtitles(title);
+    let (film, show) = parts.rsplit_once('|')?;
+    let show = normalize_subtitle(show);
+    show.strip_suffix(" the movie")
+        .map(|_| normalize_subtitle(film))
+}
+
+/// The one file whose show's name ends in the film's own ([`film_before_its_show`]):
+/// `Naruto Shippuden - Movie 6 - Road to Ninja`. Not an episode named after it
+/// (`311 - Prologue of Road to Ninja`), also where its number is left in the
+/// show's name, nor by one word (`Boruto`), which names the series as well.
+fn pick_by_film_name(filenames: &[String], detail: &AnimeDetail) -> Option<Vec<usize>> {
+    let film = [&detail.title_english, &detail.title_romaji]
+        .into_iter()
+        .find_map(|title| film_before_its_show(title))
+        .filter(|film| film.contains(' '))?;
+    let is_the_film = |name: &str| {
+        let show = normalize_subtitle(&show_named_by_file(name));
+        show.strip_suffix(&film).is_some_and(|before| {
+            numbers_a_film(before) || !before.contains(|c: char| c.is_ascii_digit())
+        }) && release_title::parse(base_name(name)).episodes.is_none()
+    };
+    let named = media_files_where(filenames, |name| !is_extra(name) && is_the_film(name));
+    picked(named, filenames, detail).filter(|files| files.len() == 1)
+}
+
 /// [`within_episode_slack`] against the target's effective episode count
 /// (0, so no cap, for a show not yet airing).
 fn within_expected_episode_count(matches_len: usize, detail: &AnimeDetail) -> bool {
@@ -649,6 +680,8 @@ pub(super) fn within_episode_slack(matches_len: usize, expected: i32) -> bool {
 /// * "Fullmetal Alchemist: Brotherhood" → `None` (single-token subtitle)
 /// * "JoJo's Bizarre Adventure" → `None` (no delimiter)
 /// * "Monogatari Series: Second Season" → `None` (generic ordinal)
+/// * "Road to Ninja: Naruto the Movie" → the whole title
+///   ([`film_before_its_show`])
 ///
 /// English title first, then romaji. One-word subtitles match too much.
 /// Ordinal ones (`is_generic_season_subtitle`) match nothing.
@@ -673,6 +706,9 @@ fn split_subtitles(title: &str) -> String {
 }
 
 pub(super) fn trailing_subtitle_of(title: &str) -> Option<String> {
+    if film_before_its_show(title).is_some() {
+        return Some(title.trim().to_string());
+    }
     let normalized = split_subtitles(title);
     // The last segment: "A: B: C" gives "C".
     let last = normalized.rsplit('|').next()?.trim();
@@ -1501,6 +1537,54 @@ mod tests {
             "Higashi no Eden Movie II: Paradise Lost",
         );
         assert_eq!(pick_wanted_file_indices(&files, &film), Some(vec![3]));
+    }
+
+    #[test]
+    fn a_film_named_before_its_show_is_not_another_film_of_the_show() {
+        let road_to_ninja = detail_with_titles(
+            "Road to Ninja: Naruto the Movie",
+            "ROAD TO NINJA: NARUTO THE MOVIE",
+        );
+        let the_last =
+            detail_with_titles("The Last: Naruto the Movie", "THE LAST: NARUTO THE MOVIE");
+        let boruto = detail_with_titles("Boruto: Naruto the Movie", "BORUTO: NARUTO THE MOVIE");
+        let picks = |files: &[String]| {
+            [&road_to_ninja, &the_last, &boruto].map(|film| pick_wanted_file_indices(files, film))
+        };
+        // nyaa.si 1318329.
+        let shen_long = strings(&[
+            "43. Movies/[Shen Long] Naruto Shippuden - Movie 1 [BD-Remux].mkv",
+            "43. Movies/[Shen Long] Naruto Shippuden - Movie 5 - Blood Prison [BD-Remux].mkv",
+            "43. Movies/[Shen Long] Naruto Shippuden - Movie 6 - Road to Ninja [BD-Remux].mkv",
+            "43. Movies/[Shen Long] Naruto Shippuden - Movie 6 - Road to Ninja [Poster].jpg",
+            "43. Movies/[Shen Long] Naruto Shippuden - Movie 7 - The Last Naruto The Movie [BD-Remux].mkv",
+        ]);
+        assert_eq!(picks(&shen_long), [Some(vec![2]), Some(vec![4]), None]);
+
+        // nyaa.si 1361463: a series with its films, and an episode named
+        // after one.
+        let mut shippuden = strings(&[
+            "Season 14 (296-320)/Naruto Shippuden Episode 310 The Fallen Castle.mkv",
+            "Season 14 (296-320)/Naruto Shippuden Episode 311 Prologue of Road to Ninja.mkv",
+            "Movies/Boruto Naruto the Movie (2015) [1080p].mkv",
+            "Movies/Naruto Shippuden the Movie Blood Prison (2011) [1080p].mkv",
+            "Movies/Road to Ninja Naruto the Movie (2012) [1080p].mkv",
+            "Movies/The Last Naruto the Movie (2014) [1080p].mkv",
+        ]);
+        assert_eq!(
+            picks(&shippuden),
+            [Some(vec![4]), Some(vec![5]), Some(vec![2])]
+        );
+        shippuden.truncate(2);
+        assert_eq!(picks(&shippuden), [None, None, None]);
+        for named_after_it in [
+            "311 Prologue of Road to Ninja",
+            "- Prologue of Road to Ninja - 311",
+            "- Road to Ninja Special Interview",
+        ] {
+            shippuden[1] = format!("Naruto Shippuden {named_after_it}.mkv");
+            assert_eq!(picks(&shippuden)[0], None, "{named_after_it}");
+        }
     }
 
     #[test]

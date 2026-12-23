@@ -91,7 +91,7 @@ pub use reading::respelled;
 
 pub use names::SeasonName;
 pub use pack::{FileOwner, OwnerEntry, files_of_other_entries};
-pub use specials::{SpecialOf, Specials, special_of, whose_specials};
+pub use specials::{SpecialOf, Specials, is_titled_as_another, special_of, whose_specials};
 pub use unrelated::{LibraryShows, SeriesWords, is_titled_by_its_episode, say_a_show};
 
 use crate::services::misgrab::verdict::content_tokens;
@@ -1562,9 +1562,23 @@ pub fn read_run_of_films(franchise: &Franchise, show: &str, counts_films: bool) 
         .filter(|entry| entry.id != target.id)
         .collect();
     let words = FilmWords::of(franchise, &others, show);
-    let films: Vec<&EntryCard> = other_single_entries(franchise)
+    let mut films: Vec<&EntryCard> = other_single_entries(franchise)
         .filter(|entry| entry.format == target.format)
         .collect();
+    // The last part of a run of films can be an OVA (`Chapter 8`). Its titles
+    // count it with them. A number they share is the show's (`Golgo 13`).
+    let counted_with_it = |entry: &&EntryCard| {
+        entry.counted.iter().any(|(words, theirs)| {
+            let mut ours = target.counted.iter();
+            ours.any(|(own, number)| *number > 1 && number != theirs && own == words)
+        })
+    };
+    let of_another_format = films.is_empty() && !counts_films;
+    if of_another_format {
+        films = other_single_entries(franchise)
+            .filter(counted_with_it)
+            .collect();
+    }
     let in_pieces = films.is_empty() || !words.ours.is_empty() && words.theirs == 0;
     if in_pieces && !counts_films {
         return RunOfFilms::No;
@@ -1643,7 +1657,11 @@ pub fn read_run_of_films(franchise: &Franchise, show: &str, counts_films: bool) 
                 is_known_older(film, !is_later(film))
                     && film.counted.iter().all(|(_, number)| *number <= 1)
             };
-            if films.is_empty() || is_later(target) || named_so.any(|film| may_come_first(film)) {
+            if of_another_format
+                || films.is_empty()
+                || is_later(target)
+                || named_so.any(|film| may_come_first(film))
+            {
                 RunOfFilms::TargetUnknown
             } else {
                 RunOfFilms::Counts(1)
