@@ -524,7 +524,7 @@ Click the show's poster to open its page. At the right of each episode row, the 
 
 Seerr talks to Ryokan the way it would talk to Sonarr and Radarr. Ryokan plays both parts.
 
-**In Ryokan**, go to **Settings → Connections**. Under both Seerr sections, turn on **Enable Sonarr API** and **Enable Radarr API**, click **Generate** beside each API Key, and save.
+**In Ryokan**, go to **Settings → Connections**. Turn on **Enable Sonarr API** and **Enable Radarr API**, click **Generate** beside each API Key, and save.
 
 **In Seerr**, open <http://localhost:5055> and go through its setup. <span data-when="server:jellyfin">When it asks for your media server, the hostname is `jellyfin` and the port is `8096`.</span><span data-when="server:emby">When it asks for your media server, the hostname is `emby` and the port is `8096`.</span> When it asks for services, add both of these:
 

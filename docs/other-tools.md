@@ -9,8 +9,8 @@ For Seerr, see the [Quick start](quick-start.md). For calendar apps, see [Calend
 Do this once, before you connect the first tool.
 
 1. In Ryokan, go to **Settings → Connections**.
-2. Under **Seerr (Sonarr API Compatibility)**, turn on **Enable Sonarr API** and click **Generate** beside the key.
-3. Do the same for the Radarr one if the tool handles films too.
+2. Under **Sonarr API**, turn on **Enable Sonarr API** and click **Generate** beside the key.
+3. Do the same under **Radarr API** if the tool handles films too.
 4. Save.
 
 These are the addresses to use:

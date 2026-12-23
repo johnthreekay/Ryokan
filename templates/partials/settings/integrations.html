@@ -68,8 +68,8 @@
             </div>
         </div>
 
-        {% call ui::card("Seerr (Sonarr API Compatibility)") %}
-            <p class="form-hint" style="margin-bottom: 12px;">Lets Seerr add anime through Ryokan. In Seerr, add a Sonarr server with this address and the key below.</p>
+        {% call ui::card("Sonarr API") %}
+            <p class="form-hint" style="margin-bottom: 12px;">For Seerr, Prowlarr, Bazarr and other tools. Add a Sonarr server there with this address and the key below.</p>
             <div class="setting-rows">
                 {% call ui::setting_row("Enable Sonarr API") %}
                     <input type="checkbox" name="sonarr_enabled" id="sonarr_enabled" {% if config.sonarr_enabled %}checked{% endif %}>
@@ -95,8 +95,8 @@
             {% endcall %}
         {% endcall %}
 
-        {% call ui::card("Seerr (Radarr API Compatibility)") %}
-            <p class="form-hint" style="margin-bottom: 12px;">Lets Seerr add anime movies through Ryokan. In Seerr, add a Radarr server with this address, URL base <code>/radarr</code>, and the key below.</p>
+        {% call ui::card("Radarr API") %}
+            <p class="form-hint" style="margin-bottom: 12px;">The same for movies. Add a Radarr server with this address, URL base <code>/radarr</code>, and the key below.</p>
             <div class="setting-rows">
                 {% call ui::setting_row("Enable Radarr API") %}
                     <input type="checkbox" name="radarr_enabled" id="radarr_enabled" {% if config.radarr_enabled %}checked{% endif %}>
