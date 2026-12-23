@@ -64,7 +64,7 @@ If a torrent client already has a release under another category or label, such 
     !!! note "Give each torrent its own folder"
         When Ryokan removes a torrent from rTorrent it also deletes the torrent's files, because rTorrent doesn't. Ryokan never deletes the download folder itself. If a multi-file torrent was saved straight into that folder, with no folder of its own, Ryokan removes the torrent from rTorrent and leaves its files on disk.
 
-    Ryokan never removes files that were there before rTorrent started the download. If you add a torrent again over files you already have, removing it leaves them on disk.
+    Ryokan never removes files that were there before rTorrent started the download. If you add a torrent again over files you already have, removing it leaves them on disk, and a message tells you where they are.
 
     A magnet link without trackers can take up to a minute to start in rTorrent.
 

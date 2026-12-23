@@ -339,6 +339,15 @@ pub trait DownloadClient: Send + Sync {
     async fn resume(&self, info_hash: &str) -> Result<(), String>;
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String>;
 
+    /// [`Self::delete`] with the files, answering where some of them stayed,
+    /// as Ryokan sees it. Only rTorrent's can: Ryokan removes those itself.
+    async fn delete_with_files(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        self.delete(info_hash, true).await.map(|()| None)
+    }
+
     /// Mark files wanted or skipped. Native values: qBit 1 / 0, Deluge
     /// 4 / 0, Transmission `files-wanted` / `files-unwanted`, rTorrent
     /// `f.priority.set` 1 / 0 followed by `d.update_priorities`.

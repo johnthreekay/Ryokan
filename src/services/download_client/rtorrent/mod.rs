@@ -852,6 +852,14 @@ enum DataLeft {
 }
 
 impl DataLeft {
+    /// Where Ryokan sees files it left, for the person who removed them.
+    fn seen_at(self) -> Option<PathBuf> {
+        match self {
+            Self::Unproven(at) | Self::Older(at) => Some(at),
+            Self::Shared | Self::OtherFolder | Self::NoFolder(_) | Self::NotFound(_) => None,
+        }
+    }
+
     fn log(&self, target: &Path) {
         let path = target.display();
         let why = match self {
@@ -1322,36 +1330,40 @@ impl DownloadClient for RtorrentClient {
     }
 
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String> {
+        if delete_files {
+            return self.delete_with_files(info_hash).await.map(|_| ());
+        }
+        self.call_on_torrent("d.erase", info_hash, &[]).await?;
+        Ok(())
+    }
+
+    async fn delete_with_files(&self, info_hash: &str) -> Result<Option<PathBuf>, String> {
         // d.erase leaves the data on disk: read what the item holds first,
         // erase, then remove that. A failed read is an error before the
         // erase, so nothing has changed and the delete can be tried again.
-        let data = if delete_files {
-            self.data_to_delete(info_hash).await?
-        } else {
-            None
-        };
+        let data = self.data_to_delete(info_hash).await?;
 
         self.call_on_torrent("d.erase", info_hash, &[]).await?;
 
-        if let Some(data) = data {
-            if data.shared > 0 {
-                tracing::info!(
-                    target: "ryokan::download_client::rtorrent",
-                    hash = info_hash,
-                    kept = data.shared,
-                    "another torrent in rTorrent holds some of the same files; they stay on disk"
-                );
-            }
-            let download_path = self.download_path.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Some(left) = data.remove(&download_path) {
-                    left.log(&data.target);
-                }
-            })
-            .await
-            .map_err(|e| format!("rtorrent delete: spawn_blocking failed: {e}"))?;
+        let Some(data) = data else {
+            return Ok(None);
+        };
+        if data.shared > 0 {
+            tracing::info!(
+                target: "ryokan::download_client::rtorrent",
+                hash = info_hash,
+                kept = data.shared,
+                "another torrent in rTorrent holds some of the same files; they stay on disk"
+            );
         }
-        Ok(())
+        let download_path = self.download_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let left = data.remove(&download_path)?;
+            left.log(&data.target);
+            left.seen_at()
+        })
+        .await
+        .map_err(|e| format!("rtorrent delete: spawn_blocking failed: {e}"))
     }
 
     async fn set_file_wanted(

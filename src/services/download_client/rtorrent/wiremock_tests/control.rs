@@ -285,8 +285,9 @@ fn pack_row(hash: &str, save: &str, name: &str) -> String {
 }
 
 /// Remove `HASH_UC` with its files from an rtorrent that holds `rows`,
-/// through the pool's client for a row with this Download path.
-async fn delete_through(download_path: &std::path::Path, rows: &[String]) {
+/// through the pool's client for a row with this Download path. The answer
+/// is where the queue's Remove says files were left.
+async fn delete_through(download_path: &std::path::Path, rows: &[String]) -> Option<String> {
     let (server, _) = new_fixture().await;
     install_xmlrpc(
         &server,
@@ -297,13 +298,22 @@ async fn delete_through(download_path: &std::path::Path, rows: &[String]) {
     install_files(&server, "", &["Show - 01.mkv", "Show - 20.mkv"]).await;
     erase_ok(&server).await;
     let client = client_with_download_path(&server, download_path).await;
-    client.delete(HASH_LC, true).await.expect("delete+fs");
+    let db = crate::test_support::in_memory_pool().await;
+    let state = crate::test_support::build_test_app_state(db, Some(client));
+    let form = serde_json::json!({ "hash": HASH_LC, "client_id": 1, "delete_files": true });
+    let axum::Json(answer) = crate::handlers::downloads::api_delete_torrent(
+        axum::extract::State(state),
+        axum::Json(serde_json::from_value(form).unwrap()),
+    )
+    .await
+    .expect("delete+fs");
     assert_eq!(calls(&server, "d.erase").await.len(), 1);
     // The rows' columns, in the order they are asked for.
     let lookup = calls(&server, "d.multicall2").await.remove(0);
     let at = |getter: &str| lookup.find(getter).expect(getter);
     assert!(at("d.complete=") < at("d.is_multi_file="));
     assert!(at("d.is_multi_file=") < at("d.timestamp.started="));
+    answer["files_left"].as_str().map(str::to_string)
 }
 
 /// Write `file` below `folder`, making its folders.
@@ -635,8 +645,8 @@ async fn delete_with_files_leaves_the_copy_a_finish_move_failed_on() {
 }
 
 /// A torrent added again over files of its own first run: what it wrote this
-/// time goes, and what was there stays. One that was never started wrote
-/// nothing.
+/// time goes, and what was there stays, which the page is told. One that was
+/// never started wrote nothing.
 #[tokio::test]
 async fn delete_with_files_leaves_what_was_there_before_the_start() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -649,11 +659,14 @@ async fn delete_with_files_leaves_what_was_there_before_the_start() {
         let old = an_older_copy(&done.join(TWIN), "Show - 01.mkv");
         let new = write_file(&done.join(TWIN), "Show - 20.mkv");
         let pack = pack_row(HASH_UC, save, TWIN);
-        delete_through(download_path, &[started(pack.clone(), 0)]).await;
+        let there = Some(done.join(TWIN).to_string_lossy().into_owned());
+        let left = delete_through(download_path, &[started(pack.clone(), 0)]).await;
         assert!(old.exists() && new.exists(), "{save}: never started");
-        delete_through(download_path, &[started(pack, a_minute_ago())]).await;
+        assert_eq!(left, there, "{save}: never started");
+        let left = delete_through(download_path, &[started(pack, a_minute_ago())]).await;
         assert!(old.exists(), "{save}: the older file is gone");
         assert!(!new.exists(), "{save}: its own file stays");
+        assert_eq!(left, there, "{save}");
     }
 }
 
@@ -678,8 +691,9 @@ async fn delete_with_files_removes_what_was_written_after_the_start() {
         let episode = write_file(&folder.join(TWIN), "Show - 01.mkv");
         std::fs::hard_link(&episode, &imported).unwrap();
         let pack = started(pack_row(HASH_UC, save, TWIN), a_minute_ago());
-        delete_through(download_path, &[pack]).await;
+        let left = delete_through(download_path, &[pack]).await;
         assert!(!folder.join(TWIN).exists(), "{save}: the pack stays");
+        assert_eq!(left, None, "{save}");
 
         // Stopped, so rtorrent gives no base path.
         let single = write_file(folder, "Show - 13.mkv");

@@ -368,9 +368,9 @@ pub async fn delete_with_files(
     } else {
         None
     };
-    client.delete(hash, true).await?;
+    let left = client.delete_with_files(hash).await?;
     let Some(output) = output else {
-        return Ok(None);
+        return Ok(left.map(FilesLeft::At));
     };
     let (job, path, reported_at) = (
         output.job.clone(),
