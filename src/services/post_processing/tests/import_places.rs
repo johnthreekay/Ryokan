@@ -3,7 +3,8 @@
 //! mocked.
 
 use crate::services::download_client::{DownloadClient, DownloadItemState};
-use crate::services::post_processing;
+use crate::services::{anibridge, post_processing};
+use crate::test_support::{THE_OUTCAST_2, make_sequel};
 use std::sync::Arc;
 
 use super::POST_PROC_TEST_SERIALIZER;
@@ -2523,5 +2524,45 @@ async fn an_import_without_an_episode_title_is_read_back_as_its_episode() {
 
         assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
         assert_eq!(episodes_on_disk(&fx).await, [(5, want.to_string())]);
+    }
+}
+
+/// Releases under the season the series' title only numbers ("The Outcast
+/// 2"), which is longer than the season before it: `S2 - 14` is no episode 2.
+#[tokio::test]
+async fn a_release_of_the_season_the_title_only_numbers_lands_as_its_own_episodes() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let show = "[Group] Hitori no Shita - The Outcast S2";
+    let mapped = [(THE_OUTCAST_2.anilist_id, 1, 2, Some(0))];
+    for placements in [&mapped[..], &[]] {
+        anibridge::seed_tvdb_placements_for_tests(placements).await;
+        for (title, episodes) in [
+            (format!("{show} - 14 (1080p)"), 14..=14),
+            (format!("{show} (13-24) (1080p) [Batch]"), 13..=24),
+        ] {
+            let episodes: Vec<i32> = episodes.collect();
+            let files: Vec<String> = episodes
+                .iter()
+                .map(|n| format!("{show} - {n:02} (1080p).mkv"))
+                .collect();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let is_pack = files.len() > 1;
+            let fx = seed_import_fixture("numbered", &title, &episodes, is_pack, &files).await;
+            make_sequel(&fx.db, fx.series_id, &THE_OUTCAST_2).await;
+            write_sources(&fx, &files);
+
+            post_processing::run_once(&fx.state).await;
+
+            let state = state_and_reason(&fx.db, fx.grab_id).await;
+            assert_eq!(state.0, "imported", "{title}: {state:?}");
+            let landed = landed(&fx);
+            let missing = |n: &&i32| !landed.iter().any(|f| f.ends_with(&format!("E{n:02}.mkv")));
+            assert_eq!(
+                (landed.len(), episodes.iter().find(missing)),
+                (episodes.len(), None),
+                "{title}: {landed:#?}"
+            );
+        }
     }
 }

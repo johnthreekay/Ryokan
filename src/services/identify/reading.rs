@@ -69,6 +69,14 @@ fn ending_number(name: &str) -> Option<i32> {
     (!before.is_empty() && !counted).then(|| number.parse().ok())?
 }
 
+/// A title without the bare number from 2 on it ends in, and the number:
+/// "Show" and 2 for "Show 2". Not "Kaiju No. 8" or "Digimon Adventure 02".
+pub(crate) fn cut_at_number(title: &str) -> Option<(&str, i32)> {
+    let number = ending_number(title).filter(|n| *n > 1)?;
+    let (show, _) = title.trim_end().rsplit_once(char::is_whitespace)?;
+    Some((show.trim_end(), number))
+}
+
 /// The words one entry's names write only as one and another's apart, each
 /// with its pieces: `aoashi` is `ao ashi`, for "Aoashi 2nd Season" beside
 /// the first season's synonym "Ao Ashi - Playmaker". As in the misgrab

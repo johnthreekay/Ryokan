@@ -286,6 +286,10 @@ pub struct Numbering {
     /// every entry; beside `S02` files it is the show's first season. Said of
     /// one release (`cour_tags::numbering_for`), empty for a series' row.
     pub other_seasons: OtherSeasons,
+    /// The season the series' title gives with a bare number at its end
+    /// (`identify::NumberedSeason`), for the searches, which have the
+    /// franchise that says so. `None` in the series' row.
+    pub numbered_season: Option<i32>,
 }
 
 impl Default for Numbering {
@@ -372,6 +376,7 @@ impl Numbering {
                 by_name: SeasonSet(0),
                 from_an_earlier_part: SeasonSet(0),
             },
+            numbered_season: None,
         }
     }
 
@@ -402,6 +407,7 @@ impl Numbering {
             marks_are_tags: false,
             release_seasons: ReleaseSeasons::NONE,
             other_seasons: OtherSeasons::default(),
+            numbered_season: None,
         }
     }
 
@@ -582,6 +588,7 @@ impl Numbering {
                 .tag_season
                 .filter(|tag| tag.prior == offset)
                 .map(|tag| TagSeason { prior: 0, ..tag }),
+            numbered_season: self.numbered_season,
             ..Numbering::relative()
         }
     }
@@ -848,8 +855,9 @@ impl Numbering {
     }
 
     /// True when a release whose seasons `parsed` reads may be this
-    /// series under the season gate: its own `expected` season, or the
-    /// TVDB season its tags count on in (`S06E07` for Steel Ball Run 2nd -
+    /// series under the season gate: its own `expected` season, the one its
+    /// title only numbers ([`Numbering::numbered_season`]), or the TVDB
+    /// season its tags count on in (`S06E07` for Steel Ball Run 2nd -
     /// 3rd STAGE, whose own name names no season). Unless every number
     /// counts on, only a real tag says TVDB's season: Bungo Stray Dogs 5 is
     /// in TVDB's third, and `3rd Season - 05` is another entry's. `anchors`
@@ -867,6 +875,7 @@ impl Numbering {
             !parsed.conflicts_with_season(season) && !parsed.is_sequel_to(season, anchors)
         };
         fits(expected)
+            || self.numbered_season.is_some_and(fits)
             || self.tag_season.is_some_and(|tag| {
                 fits(tag.season)
                     && (self.reading == Reading::Absolute || season_tag(parsed) == Some(tag.season))
@@ -1140,6 +1149,37 @@ mod tests {
             prior: 13,
         }));
         assert_eq!(rezero.counted_on(38), Numbering::relative());
+    }
+
+    /// "Show 2" says no season, so its releases may be tagged as a first one
+    /// (`Show 2 S01E05`). Its number adds the second and takes nothing away.
+    #[test]
+    fn a_season_the_title_only_numbers_is_one_more_that_is_allowed() {
+        let own = Numbering {
+            numbered_season: Some(2),
+            ..Numbering::either(12)
+        };
+        let anchors = crate::services::release_title::SeriesAnchors::default();
+        for (title, allowed) in [
+            ("[Group] Show S2 - 05 (1080p).mkv", true),
+            ("[Group] Show 2nd Season - 05 (1080p).mkv", true),
+            ("[Group] Show 2 - 05 (1080p).mkv", true),
+            ("[Group] Show 2 S01E05 (1080p).mkv", true),
+            ("[Group] Show S3 - 05 (1080p).mkv", false),
+        ] {
+            let release = crate::services::release_title::parse(title);
+            assert_eq!(
+                own.season_allowed(&release, 0, &anchors),
+                allowed,
+                "{title}"
+            );
+            let pass = own.counted_on(12);
+            assert_eq!(
+                pass.season_allowed(&release, 0, &anchors),
+                allowed,
+                "{title}"
+            );
+        }
     }
 
     /// Mushoku Tensei II Part 2, 12 episodes after 12 in TVDB's season 2.

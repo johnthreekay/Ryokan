@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use regex_lite::Regex;
 
 use crate::services::anilist::{AnimeDetail, RelatedEntry};
-use crate::services::identify::{self, Franchise};
+use crate::services::identify::{self, Franchise, NumberedSeason};
 use crate::services::media;
 use crate::services::misgrab::verdict::content_tokens;
 use crate::services::numbering::{Numbering, season_tag};
@@ -428,7 +428,7 @@ fn numeral_position(alias: &str) -> Option<(String, u32)> {
 
 /// Whether a sequel base is distinctive enough for variants. `Gundam S2`
 /// would substring-match every unrelated Gundam entry.
-fn is_distinctive_base(base: &str) -> bool {
+pub(crate) fn is_distinctive_base(base: &str) -> bool {
     let normalized = normalize_title(base);
     let token_count = normalized.split_whitespace().count();
     if token_count >= 2 {
@@ -530,6 +530,19 @@ pub fn season_variant_aliases(aliases: &[String]) -> Vec<String> {
                 .filter(move |variant| Some(variant) != film.as_ref())
         })
         .collect()
+}
+
+/// What groups call a series whose title gives its season with a bare number
+/// at its end: `Show S2` and `Show S02` for "Show 2". None for a base that
+/// isn't distinctive.
+pub fn numbered_season_aliases(numbered: &NumberedSeason) -> Vec<String> {
+    let season = numbered.season;
+    let shows = numbered
+        .shows
+        .iter()
+        .filter(|show| is_distinctive_base(show));
+    let named = |show: &String| [format!("{show} S{season}"), format!("{show} S{season:02}")];
+    dedupe_strings(shows.flat_map(named).collect())
 }
 
 /// Distinctive titles of this series' relatives (sequels, prequels, side

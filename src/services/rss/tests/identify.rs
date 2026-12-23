@@ -2123,3 +2123,93 @@ fn a_film_told_by_its_number_is_not_the_series_for_an_added_season() {
     assert_eq!(taken(&[30], own), Some(30));
     assert_eq!(taken(&[30, 2759, 3784], own), Some(30));
 }
+
+/// Bungou Stray Dogs Wan! (120150) and "Bungou Stray Dogs Wan! 2" (201667).
+/// Groups write the second one's season, which only its franchise knows its
+/// number is.
+#[test]
+fn a_season_a_title_only_numbers_takes_the_releases_of_that_season() {
+    let mapped: FranchiseGraph = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/franchises/bungou-stray-dogs.json"
+    ))
+    .unwrap();
+    let mut unmapped = mapped.clone();
+    unmapped.tvdb.clear();
+    let row = |id: i64, anilist_id: i64, english: &str, romaji: &str| series::Series {
+        title_english: english.to_string(),
+        format: "TV_SHORT".to_string(),
+        ..series(id, anilist_id, romaji, 12, 2021)
+    };
+    let first = row(1, 120150, "Bungo Stray Dogs WAN!", "Bungou Stray Dogs Wan!");
+    let second = row(
+        2,
+        201667,
+        "Bungo Stray Dogs WAN! 2",
+        "Bungou Stray Dogs Wan! 2",
+    );
+    let taken = |title: &str, metas: &[SeriesMeta]| {
+        identified_series_match(&item(title), metas)
+            .found()
+            .filter(|m| m.alias_score >= 1.0)
+            .map(|m| {
+                let mut episodes: Vec<i32> = m.resolved_eps.iter().copied().collect();
+                episodes.sort_unstable();
+                (m.series.id, episodes)
+            })
+    };
+    let whole: Vec<i32> = (1..=12).collect();
+    for graph in [&mapped, &unmapped] {
+        let both = [meta(&first, graph), meta(&second, graph)];
+        let alone = [meta(&second, graph)];
+        for (title, episodes) in [
+            (
+                "[ASW] Bungou Stray Dogs Wan! S2 - 03 [1080p HEVC x265 10Bit][AAC]",
+                &[3][..],
+            ),
+            (
+                "[AnoZu] Bungo Stray Dogs Wan! S02E12 1080p CR WEB-DL Dual-Audio AAC 2.0 H.264",
+                &[12],
+            ),
+            (
+                "[ToonsHub] Bungo Stray Dogs WAN S02E12 1080p CR WEB-DL DUAL AAC2.0 H.264 (Dual-Audio, Multi-Subs)",
+                &[12],
+            ),
+            (
+                "[DKB] Bungo Stray Dogs WAN! - S02E12 [1080p][END][HEVC x265 10bit][Multi-Subs][weekly]",
+                &[12],
+            ),
+            (
+                "[SubsPlease] Bungou Stray Dogs Wan! S2 (01-12) (1080p) [Batch]",
+                &whole,
+            ),
+            (
+                "[Erai-raws] Bungou Stray Dogs Wan 2 - 03 [720p CR WEB-DL AVC AAC][MultiSub][3043DBDD]",
+                &[3],
+            ),
+        ] {
+            let expected = Some((2, episodes.to_vec()));
+            assert_eq!(taken(title, &both), expected, "{title}");
+            assert_eq!(taken(title, &alone), expected, "{title}");
+        }
+        let of_the_first = "[Erai-raws] Bungou Stray Dogs Wan! - 02 [1080p][Multiple Subtitle].mkv";
+        assert_eq!(taken(of_the_first, &both), Some((1, vec![2])));
+        // Another season, and the show it is a spin-off of.
+        for title in [
+            of_the_first,
+            "[Group] Bungou Stray Dogs Wan! S1 - 03 (1080p).mkv",
+            "[Group] Bungou Stray Dogs Wan! S3 - 03 (1080p).mkv",
+            "[Group] Bungou Stray Dogs S2 - 03 (1080p).mkv",
+            "[Group] Bungo Stray Dogs S02E03 (1080p).mkv",
+        ] {
+            assert_eq!(taken(title, &alone), None, "{title}");
+        }
+        assert_eq!(
+            taken("[Group] Bungou Stray Dogs S2 - 03 (1080p).mkv", &both),
+            None
+        );
+    }
+    // With nothing cached the number can be the name's own.
+    let unread = [SeriesMeta::from_series(&second)];
+    let title = "[ASW] Bungou Stray Dogs Wan! S2 - 03 [1080p HEVC x265 10Bit][AAC]";
+    assert_eq!(taken(title, &unread), None);
+}

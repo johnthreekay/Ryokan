@@ -1449,6 +1449,7 @@ const FRANCHISES: &[(&str, &[i64])] = &[
     ("digimon-adventure", &[552]),
     ("naruto", &[20]),
     ("one-punch-man", &[21087]),
+    ("bungou-stray-dogs", &[21311]),
 ];
 
 /// Fetches the fixtures from AniList and anibridge. One GraphQL request

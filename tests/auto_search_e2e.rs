@@ -3143,6 +3143,54 @@ async fn a_second_cours_weekly_under_the_first_seasons_tag_is_taken() {
     );
 }
 
+/// AniList numbers the season in the title ("Bungou Stray Dogs Wan! 2"), and
+/// groups write it out (`S2`).
+#[tokio::test]
+async fn a_season_the_title_only_numbers_is_searched_for_as_groups_write_it() {
+    let _gate = ENV_LOCK.lock().await;
+    let first_season = "[Erai-raws] Bungou Stray Dogs Wan! - 02 [1080p][Multiple Subtitle].mkv";
+    let main_show = "[Group] Bungou Stray Dogs S2 - 12 (1080p).mkv";
+    for (episode, title) in [
+        (
+            3,
+            "[ASW] Bungou Stray Dogs Wan! S2 - 03 [1080p HEVC x265 10Bit][AAC]",
+        ),
+        (
+            12,
+            "[AnoZu] Bungo Stray Dogs Wan! S02E12 1080p CR WEB-DL Dual-Audio AAC 2.0 H.264",
+        ),
+    ] {
+        for related in [true, false] {
+            let on_nyaa = [first_season, main_show, title];
+            let (grabs, asked) = search_one_cour(
+                related,
+                "bungou-stray-dogs",
+                201667,
+                (0, ""),
+                episode,
+                &on_nyaa,
+            )
+            .await;
+            assert_eq!(
+                grabs,
+                [(title.to_string(), format!("[{episode}]"))],
+                "{related}: {asked:#?}"
+            );
+            assert!(
+                asked.contains(&format!("Bungou Stray Dogs Wan! S2 {episode:02}")),
+                "{asked:#?}"
+            );
+        }
+        // The season's name leads the search for no other entry.
+        for (id, episode) in [(120150, 3), (21311, 12)] {
+            let (grabs, asked) =
+                search_one_cour(true, "bungou-stray-dogs", id, (0, ""), episode, &[title]).await;
+            assert!(grabs.is_empty(), "{id}: {grabs:?}");
+            assert!(!asked.iter().any(|q| q.contains("S2 ")), "{asked:#?}");
+        }
+    }
+}
+
 /// A first cour with an episode 0: AniList counts 13 episodes, the groups
 /// number them 0 to 12, and `- 13` is the second cour's first.
 #[tokio::test]

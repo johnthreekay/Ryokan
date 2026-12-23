@@ -19,7 +19,7 @@ use crate::services::anilist;
 use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::auto_search;
 use crate::services::cour_tags::{self, OneEntry, Single, TagReading, Tagged};
-use crate::services::identify::Franchise;
+use crate::services::identify::{self, Franchise};
 use crate::services::library_add::{self, HeldGrab};
 use crate::services::logger;
 use crate::services::notifications;
@@ -627,6 +627,10 @@ pub(crate) struct GrabSeries {
     /// the part when they give no season. `None` for a part of a season
     /// (`Fire Force Season 3 Part 2`), which it shares with the part before.
     own_season: Option<i32>,
+    /// The bare number a name ends in when they give no season or part: 2 for
+    /// "Boku no Hero Academia 2". Only a release that calls it the season
+    /// says that it is one (`says_its_season`).
+    own_number: Option<i32>,
     /// The part the series' names give (`Stone Ocean Part 2`).
     own_part: Option<i32>,
     /// For a show in one entry over several TVDB seasons, what their tags
@@ -726,15 +730,22 @@ impl GrabSeries {
         let part_of_a_season = seasons
             .iter()
             .any(|s| !s.hint_only && !s.numbers.is_empty() && part(s).is_some());
+        let own_season = names
+            .iter()
+            .filter(|_| !part_of_a_season)
+            .find_map(|name| release_title::season_marker(name));
+        let own_part = seasons.iter().find_map(part);
+        let own_number = names
+            .iter()
+            .filter(|_| own_season.is_none() && own_part.is_none())
+            .find_map(|name| identify::cut_at_number(name));
         Self {
             anchors: series_anchors(row),
             numbering: row.numbering(),
             episode_count: row.episodes,
-            own_season: names
-                .iter()
-                .filter(|_| !part_of_a_season)
-                .find_map(|name| release_title::season_marker(name)),
-            own_part: seasons.iter().find_map(part),
+            own_season,
+            own_number: own_number.map(|(_, number)| number),
+            own_part,
             own_titles: names
                 .iter()
                 .zip(&own_names)
@@ -984,15 +995,18 @@ impl GrabSeries {
             && !self.is_named_apart(release)
     }
 
+    /// Whether a release gives the series' season (`S2 - 14` for "My Hero
+    /// Academia Season 2", or for "Boku no Hero Academia 2").
+    fn says_its_season(&self, release: &release_title::ParsedTitle) -> bool {
+        let own = self.own_season.or(self.own_number);
+        own.is_some() && release.season_hint() == own
+    }
+
     /// Whether a release's name tells the series from the entries before it
     /// by more than a part: its season (`S2 - 14-25`), a word only its names
     /// have (`Naruto Shippuden 221-250`), or its name as written.
     fn is_named_apart(&self, release: &release_title::ParsedTitle) -> bool {
-        if self.own_part.is_none()
-            && self.own_season.is_some()
-            && !release.seasons.hint_only
-            && release.season_hint() == self.own_season
-        {
+        if self.own_part.is_none() && !release.seasons.hint_only && self.says_its_season(release) {
             return true;
         }
         let words: HashSet<String> = release
@@ -1070,9 +1084,8 @@ impl GrabSeries {
         let Some(name) = release.series_title.as_deref() else {
             return false;
         };
-        let says_its_season = self.own_season.is_some() && release.season_hint() == self.own_season;
         let says_its_part = self.own_part.is_some() && release.seasons.part == self.own_part;
-        if says_its_season || says_its_part || self.goes_by_its_own_title(release) {
+        if self.says_its_season(release) || says_its_part || self.goes_by_its_own_title(release) {
             return true;
         }
         let words: HashSet<String> = auto_search::name_words(&without_years(name)).collect();
@@ -1500,8 +1513,8 @@ mod tests {
         }
     }
     use crate::test_support::{
-        NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, TITAN_3_PART_2, build_test_app_state,
-        in_memory_pool, seed_sequel, seed_series,
+        NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, THE_OUTCAST_2, TITAN_3_PART_2,
+        build_test_app_state, in_memory_pool, seed_sequel, seed_series,
     };
 
     /// The list handed to auto-expand keeps every file in its place, so a
@@ -2867,6 +2880,28 @@ mod tests {
             "[Group] Boku no Hero Academia S2 - 25.mkv",
         ];
         assert_eq!(hero.numbering_of(title, files).reading, Reading::Relative);
+    }
+
+    /// The same for a series whose names only number the season.
+    #[tokio::test]
+    async fn a_pack_of_the_season_the_names_only_number_holds_its_own_episodes() {
+        let outcast = load_sequel(&THE_OUTCAST_2).await;
+        let list = |title: &str| grab_episode_list(title, &outcast, GrabFor::Whole, true);
+        let files = [
+            "[Group] Hitori no Shita - The Outcast S2 - 13.mkv",
+            "[Group] Hitori no Shita - The Outcast S2 - 24.mkv",
+        ];
+        for (title, episodes) in [
+            ("[Group] Hitori no Shita - The Outcast S2 (13-24)", 13..=24),
+            ("[Group] Hitori no Shita - The Outcast S2 (01-24)", 1..=24),
+        ] {
+            assert_eq!(list(title), episodes.collect::<Vec<i32>>(), "{title}");
+            let read = outcast.numbering_of(title, files);
+            assert_eq!(read.reading, Reading::Relative, "{title}");
+        }
+        // The show's own count.
+        let counted_on = "[Group] Hitori no Shita - The Outcast (13-24)";
+        assert_eq!(list(counted_on), (1..=12).collect::<Vec<i32>>());
     }
 
     /// A part marker says nothing of the numbering: packs of a second part

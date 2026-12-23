@@ -81,12 +81,14 @@ use std::collections::HashSet;
 
 pub use folder::folder_is_another_entrys;
 pub use graph::{
-    EntryCard, Franchise, FranchiseGraph, GraphEdge, GraphNode, OffsetRow, Relation, TvdbRow,
+    EntryCard, Franchise, FranchiseGraph, GraphEdge, GraphNode, NumberedSeason, OffsetRow,
+    Relation, TvdbRow,
 };
 pub use load::{
     GraphIndex, MAX_CHAIN, cached_series_details, load_franchise, load_franchises_for_details,
     load_franchises_for_series, load_graph, load_listed_franchise, tracked_entries,
 };
+pub(crate) use reading::cut_at_number;
 pub use reading::respelled;
 
 pub use names::SeasonName;

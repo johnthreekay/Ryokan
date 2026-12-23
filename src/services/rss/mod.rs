@@ -247,6 +247,11 @@ struct SeriesMeta {
     collapsed_aliases: Vec<String>,
     collapsed_core_aliases: Vec<String>,
     season_num: Option<i32>,
+    /// The season the row's title gives with a bare number at its end, by its
+    /// franchise (`identify::NumberedSeason`): 2 for "Bungou Stray Dogs Wan!
+    /// 2". Counts in a release the row is named by with that season
+    /// (`gives_its_numbered_season`).
+    numbered_season: Option<i32>,
     /// The season the row's own names give with a season word, ordinal,
     /// tag or Roman numeral (`season_num` unless that came only from a
     /// `Part N` / `Cour N`): a release naming this season may be named by
@@ -316,8 +321,9 @@ struct SeriesMeta {
     /// The row's names cut at their season marker
     /// (`auto_search::sequel_base`), collapsed, with the season: "mob
     /// psycho 100" and 3 for "Mob Psycho 100 III". Only for the season
-    /// the row's own names give (`named_season`). A release naming that
-    /// season names the series by one of these (`named_by_season`).
+    /// the row's own names give (`named_season`), and `numbered_season`. A
+    /// release naming that season names the series by one of these
+    /// (`named_by_season`).
     season_bases: Vec<(String, i32)>,
     /// The same for a name that goes on after its season marker as a side
     /// entry's does ("One Punch Man 2nd Season OVA",
@@ -830,6 +836,7 @@ impl SeriesMeta {
             collapsed_aliases: auto_search::dedupe_strings(collapsed_aliases),
             collapsed_core_aliases: auto_search::dedupe_strings(collapsed_core_aliases),
             season_num,
+            numbered_season: None,
             named_season,
             beside_its_season,
             named_parts,
@@ -981,8 +988,31 @@ impl SeriesMeta {
     }
 
     fn with_franchise(mut self, franchise: Option<Arc<identify::Franchise>>) -> Self {
+        if let Some(numbered) = franchise.as_ref().and_then(|f| f.numbered_season()) {
+            self.numbered_season = Some(numbered.season);
+            self.season_bases.extend(
+                numbered
+                    .shows
+                    .iter()
+                    .filter(|show| auto_search::is_distinctive_base(show))
+                    .map(|show| {
+                        (
+                            collapse_alias(&auto_search::normalize_title(show)),
+                            numbered.season,
+                        )
+                    }),
+            );
+        }
         self.franchise = franchise;
         self
+    }
+
+    /// Whether the release names the row by the season its title only numbers:
+    /// `Bungou Stray Dogs Wan! S2 - 03` for "Bungou Stray Dogs Wan! 2".
+    fn gives_its_numbered_season(&self, parsed: &ParsedRelease) -> bool {
+        self.numbered_season.is_some()
+            && self.numbered_season == parsed.season_hint
+            && self.named_by_season(parsed)
     }
 
     /// The search gate's season rule (`Numbering::season_allowed`), a row
@@ -4591,8 +4621,10 @@ fn match_as_read(
     // The TVDB season it starts part-way into is the series' own too
     // (`S06E07` for Steel Ball Run 2nd - 3rd STAGE).
     let numbering = meta.series.numbering();
-    let own_season =
-        |season: i32| meta.season_num == Some(season) || numbering.tag_counts_on(season);
+    let numbered = meta.gives_its_numbered_season(parsed);
+    let own_season = |season: i32| {
+        numbered || meta.season_num == Some(season) || numbering.tag_counts_on(season)
+    };
     let mut score = alias_score;
     if let Some(item_season) = parsed.season_hint {
         match meta.season_num {
@@ -5404,6 +5436,7 @@ fn resolve_episode_numbers(
     if let Some(item_season) = parsed.season_hint {
         match meta.season_num {
             _ if absolute && numbering.tag_counts_on(item_season) => {}
+            _ if meta.gives_its_numbered_season(parsed) => {}
             Some(season) if season != item_season => {
                 return (HashSet::new(), "season_hint_miss");
             }

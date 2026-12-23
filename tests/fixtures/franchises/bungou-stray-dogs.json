@@ -1,0 +1,325 @@
+{
+  "name": "bungou-stray-dogs",
+  "roots": [
+    21311
+  ],
+  "nodes": [
+    {
+      "id": 21311,
+      "mal_id": 31478,
+      "title_romaji": "Bungou Stray Dogs",
+      "title_english": "Bungo Stray Dogs",
+      "title_native": "文豪ストレイドッグス",
+      "synonyms": [
+        "BSD",
+        "Văn hào lưu lạc",
+        "คณะประพันธกรจรจัด",
+        "כלבי ספרות נודדים"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 21679,
+      "mal_id": 32867,
+      "title_romaji": "Bungou Stray Dogs 2nd Season",
+      "title_english": "Bungo Stray Dogs 2",
+      "title_native": "文豪ストレイドッグス 第2シーズン",
+      "synonyms": [
+        "Bungou Stray Dogs (2016)",
+        "BSD 2",
+        "คณะประพันธกรจรจัด ภาค 2"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 21791,
+      "mal_id": 33071,
+      "title_romaji": "Bungou Stray Dogs: Hitori Ayumu",
+      "title_english": "Bungo Stray Dogs 2: Walking Alone",
+      "title_native": "文豪ストレイドッグス 『独り歩む』;",
+      "synonyms": [
+        "Bungou Stray Dogs 2 OVA",
+        "Bungou Stray Dogs 2: Episode 13"
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2017,
+      "end_year": 2017
+    },
+    {
+      "id": 98384,
+      "mal_id": 34944,
+      "title_romaji": "Bungou Stray Dogs: DEAD APPLE",
+      "title_english": "Bungo Stray Dogs: DEAD APPLE",
+      "title_native": "文豪ストレイドッグス DEAD APPLE",
+      "synonyms": [
+        "Bungou Stray Dogs Movie"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2018,
+      "end_year": 2018
+    },
+    {
+      "id": 103223,
+      "mal_id": 38003,
+      "title_romaji": "Bungou Stray Dogs 3rd Season",
+      "title_english": "Bungo Stray Dogs 3",
+      "title_native": "文豪ストレイドッグス 第3シーズン",
+      "synonyms": [
+        "Bungou Stray Dogs (2019)",
+        "BSD 3",
+        "BungouSD 3",
+        "คณะประพันธกรจรจัด ภาค 3",
+        "文豪野犬 第三季"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2019,
+      "end_year": 2019
+    },
+    {
+      "id": 120150,
+      "mal_id": 42250,
+      "title_romaji": "Bungou Stray Dogs Wan!",
+      "title_english": "Bungo Stray Dogs WAN!",
+      "title_native": "文豪ストレイドッグス わん！",
+      "synonyms": [
+        "คณะประพันธกรจรจัด โฮ่ง!"
+      ],
+      "format": "TV_SHORT",
+      "episodes": 12,
+      "season_year": 2021,
+      "end_year": 2021
+    },
+    {
+      "id": 141249,
+      "mal_id": 50330,
+      "title_romaji": "Bungou Stray Dogs 4th Season",
+      "title_english": "Bungo Stray Dogs 4",
+      "title_native": "文豪ストレイドッグス 第4シーズン",
+      "synonyms": [
+        "BSD 4",
+        "BungouSD 4",
+        "คณะประพันธกรจรจัด ภาค 4",
+        "文豪野犬第四季"
+      ],
+      "format": "TV",
+      "episodes": 13,
+      "season_year": 2023,
+      "end_year": 2023
+    },
+    {
+      "id": 163263,
+      "mal_id": 54898,
+      "title_romaji": "Bungou Stray Dogs 5th Season",
+      "title_english": "Bungo Stray Dogs 5",
+      "title_native": "文豪ストレイドッグス 第5シーズン",
+      "synonyms": [
+        "BSD 5"
+      ],
+      "format": "TV",
+      "episodes": 11,
+      "season_year": 2023,
+      "end_year": 2023
+    },
+    {
+      "id": 201667,
+      "mal_id": 62883,
+      "title_romaji": "Bungou Stray Dogs Wan! 2",
+      "title_english": "Bungo Stray Dogs WAN! 2",
+      "title_native": "文豪ストレイドッグス わん！２",
+      "synonyms": [
+        "Bungo Stray Dogs WAN! TWO",
+        "คณะประพันธกรจรจัด โฮ่ง! 2"
+      ],
+      "format": "TV_SHORT",
+      "episodes": 12,
+      "season_year": 2026,
+      "end_year": 2026
+    }
+  ],
+  "edges": [
+    {
+      "from": 21311,
+      "to": 21679,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 21311,
+      "to": 120150,
+      "relation": "SPIN_OFF"
+    },
+    {
+      "from": 21679,
+      "to": 21311,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 21679,
+      "to": 98384,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 21679,
+      "to": 103223,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 21791,
+      "to": 103223,
+      "relation": "PARENT"
+    },
+    {
+      "from": 98384,
+      "to": 21311,
+      "relation": "PARENT"
+    },
+    {
+      "from": 98384,
+      "to": 21679,
+      "relation": "PARENT"
+    },
+    {
+      "from": 103223,
+      "to": 21679,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 103223,
+      "to": 21791,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 103223,
+      "to": 141249,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 120150,
+      "to": 21311,
+      "relation": "PARENT"
+    },
+    {
+      "from": 120150,
+      "to": 201667,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 141249,
+      "to": 103223,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 141249,
+      "to": 163263,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 163263,
+      "to": 141249,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 201667,
+      "to": 120150,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 21311,
+      "tvdb_id": 305075,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 21311,
+      "tvdb_id": 305075,
+      "season": 1,
+      "episode_offset": 12
+    },
+    {
+      "id": 21679,
+      "tvdb_id": 305075,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 21679,
+      "tvdb_id": 305075,
+      "season": 1,
+      "episode_offset": 12
+    },
+    {
+      "id": 21791,
+      "tvdb_id": 305075,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 98384,
+      "tvdb_id": 305075,
+      "season": 0,
+      "episode_offset": 1
+    },
+    {
+      "id": 103223,
+      "tvdb_id": 305075,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 120150,
+      "tvdb_id": 392195,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 141249,
+      "tvdb_id": 305075,
+      "season": 3,
+      "episode_offset": 0
+    },
+    {
+      "id": 163263,
+      "tvdb_id": 305075,
+      "season": 3,
+      "episode_offset": 13
+    },
+    {
+      "id": 201667,
+      "tvdb_id": 392195,
+      "season": 2,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": [
+    {
+      "id": 21679,
+      "episodes": 12
+    },
+    {
+      "id": 21791,
+      "episodes": 24
+    },
+    {
+      "id": 103223,
+      "episodes": 25
+    },
+    {
+      "id": 141249,
+      "episodes": 37
+    },
+    {
+      "id": 163263,
+      "episodes": 50
+    }
+  ]
+}

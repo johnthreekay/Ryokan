@@ -247,6 +247,15 @@ impl Frames {
     }
 }
 
+/// The season a series' title gives with a bare number at its end: 2 for
+/// "Bungou Stray Dogs Wan! 2" ([`FranchiseGraph::numbered_season`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberedSeason {
+    pub season: i32,
+    /// Its romaji and English titles without the number.
+    pub shows: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct EntryCard {
     pub id: i64,
@@ -260,9 +269,11 @@ pub struct EntryCard {
     pub season_year: Option<i32>,
     pub end_year: Option<i32>,
     pub(super) names: NameFields,
-    /// Seasons the entry answers to: its names' markers and its TVDB
-    /// season; season 1 for a first TV entry with neither.
+    /// Seasons the entry answers to: its names' markers, the number its
+    /// title ends in ([`NumberedSeason`]) and its TVDB season; season 1 for a
+    /// first TV entry with none of them.
     pub(super) seasons: Vec<i32>,
+    pub(super) numbered_season: Option<NumberedSeason>,
     pub(super) parts: Vec<i32>,
     /// Whether a name of the entry calls it the final season. `None` in a
     /// franchise with no entry named so, where a title's `The Final
@@ -359,6 +370,11 @@ impl Franchise {
         &self.entries
     }
 
+    /// The season the target's title gives with a bare number at its end.
+    pub fn numbered_season(&self) -> Option<&NumberedSeason> {
+        self.target().numbered_season.as_ref()
+    }
+
     /// How many of its entries are one release each: films, one-episode
     /// OVAs and specials.
     pub fn single_entries(&self) -> usize {
@@ -371,18 +387,7 @@ impl Franchise {
 
     /// Every entry reached from `entry` through `SEQUEL` edges.
     pub(super) fn seasons_after(&self, entry: &EntryCard) -> Vec<&EntryCard> {
-        let mut seen: HashSet<i64> = HashSet::from([entry.id]);
-        let mut queue = entry.sequels.clone();
-        let mut after = Vec::new();
-        while let Some(id) = queue.pop() {
-            if seen.insert(id)
-                && let Some(next) = self.entry(id)
-            {
-                queue.extend(&next.sequels);
-                after.push(next);
-            }
-        }
-        after
+        entries_after(&self.entries, entry)
     }
 
     /// Whether an entry of the target's main chain besides it is known to
@@ -503,6 +508,20 @@ impl FranchiseGraph {
             {
                 entry.sequels.push(after);
             }
+        }
+        let numbered: Vec<Option<NumberedSeason>> = self
+            .nodes
+            .iter()
+            .zip(&entries)
+            .map(|(node, entry)| self.numbered_season(node, entry, &entries))
+            .collect();
+        for (entry, numbered) in entries.iter_mut().zip(numbered) {
+            if let Some(NumberedSeason { season, .. }) = numbered
+                && !entry.seasons.contains(&season)
+            {
+                entry.seasons.push(season);
+            }
+            entry.numbered_season = numbered;
         }
         let final_season = entries[target_index].final_season == Some(true);
         let own_titled = if final_season && !alternates.is_empty() {
@@ -648,6 +667,72 @@ impl FranchiseGraph {
         }
     }
 
+    /// The season of a series whose title ends in a bare number.
+    ///
+    /// The number alone can be the name's own (`Mob Psycho 100`, `Kaiju No. 8`).
+    /// It is the season when an earlier series of the franchise has the title
+    /// without it, or with the number before it ("Chihayafuru 2" for
+    /// "Chihayafuru 3").
+    ///
+    /// Not where another title calls it a part ("Cour 2"), nor where TVDB has
+    /// another entry in that season: `Bungo Stray Dogs S3` can be the third
+    /// season or the fourth, which is TVDB's `S03`.
+    fn numbered_season(
+        &self,
+        node: &GraphNode,
+        entry: &EntryCard,
+        entries: &[EntryCard],
+    ) -> Option<NumberedSeason> {
+        let titles: Vec<(&str, i32)> = [&node.title_romaji, &node.title_english]
+            .into_iter()
+            .filter_map(|title| reading::cut_at_number(title))
+            .collect();
+        if titles.is_empty() || !entry.is_series() {
+            return None;
+        }
+        let earlier = entries_before(entries, entry);
+        let is_proven = |show: &str, number: i32| {
+            let before = match number {
+                2 => super::names::clean_title(show),
+                _ => super::names::clean_title(&format!("{show} {}", number - 1)),
+            };
+            let titled = |node: &GraphNode| {
+                [&node.title_romaji, &node.title_english]
+                    .into_iter()
+                    .any(|title| super::names::clean_title(title) == before)
+            };
+            earlier.iter().any(|e| {
+                e.is_series()
+                    && self
+                        .nodes
+                        .iter()
+                        .any(|node| node.id == e.id && titled(node))
+            })
+        };
+        let season = titles
+            .iter()
+            .find(|(show, number)| is_proven(show, *number))
+            .map(|(_, number)| *number)?;
+        let sits_in = |e: &EntryCard| e.frames.tvdb.iter().any(|place| place.season == season);
+        let starts_it = entry
+            .frames
+            .tvdb
+            .iter()
+            .any(|place| place.season == season && place.before == Some(0));
+        let later = entries_after(entries, entry);
+        if entry.parts.contains(&season)
+            || !starts_it && earlier.iter().chain(&later).any(|e| sits_in(e))
+        {
+            return None;
+        }
+        let shows = titles
+            .into_iter()
+            .filter(|(show, number)| *number == season && is_proven(show, *number))
+            .map(|(show, _)| show.to_string())
+            .collect();
+        Some(NumberedSeason { season, shows })
+    }
+
     /// Every node reached from `start` through chain edges: prequels and
     /// sequels either way, parents upward.
     fn chain_from(&self, start: i64) -> HashSet<i64> {
@@ -727,6 +812,36 @@ impl FranchiseGraph {
         }
         out
     }
+}
+
+/// Every entry reached from `entry` through `SEQUEL` edges.
+fn entries_after<'a>(entries: &'a [EntryCard], entry: &EntryCard) -> Vec<&'a EntryCard> {
+    along(entries, entry, |e, other| e.sequels.contains(&other.id))
+}
+
+/// Every entry those edges lead to `entry` from.
+fn entries_before<'a>(entries: &'a [EntryCard], entry: &EntryCard) -> Vec<&'a EntryCard> {
+    along(entries, entry, |e, other| other.sequels.contains(&e.id))
+}
+
+/// Every entry reached from `start` by the steps `leads` allows, itself left
+/// out.
+fn along<'a>(
+    entries: &'a [EntryCard],
+    start: &EntryCard,
+    leads: impl Fn(&EntryCard, &EntryCard) -> bool,
+) -> Vec<&'a EntryCard> {
+    let mut reached: Vec<&EntryCard> = Vec::new();
+    let mut queue = vec![start];
+    while let Some(entry) = queue.pop() {
+        for next in entries.iter().filter(|other| leads(entry, other)) {
+            if next.id != start.id && !reached.iter().any(|e| e.id == next.id) {
+                reached.push(next);
+                queue.push(next);
+            }
+        }
+    }
+    reached
 }
 
 /// The TV PREQUEL walk of `local_metadata::compute_cumulative_prior_episodes`:
@@ -858,6 +973,7 @@ fn card(node: &GraphNode, names: NameFields, alternates: &[String], absolute: i3
         end_year: node.end_year,
         names,
         seasons,
+        numbered_season: None,
         parts,
         final_season: Some(final_season),
         sequence,
@@ -1077,5 +1193,124 @@ mod tests {
         assert_eq!(egypt.seasons, [2]);
         let rohan = f.entry(4).unwrap();
         assert!(rohan.frames.tvdb.is_empty() && rohan.seasons.is_empty());
+    }
+
+    /// The season `target` is by its title's number, and the names of the
+    /// show without it.
+    fn numbered(graph: &FranchiseGraph, target: i64) -> Option<(i32, Vec<String>)> {
+        let franchise = graph.build(target, &[]).unwrap();
+        let numbered = franchise.numbered_season()?;
+        assert!(franchise.target().seasons.contains(&numbered.season));
+        Some((numbered.season, numbered.shows.clone()))
+    }
+
+    #[test]
+    fn a_titles_number_is_its_season_when_an_earlier_series_has_the_rest() {
+        let wan: FranchiseGraph = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/franchises/bungou-stray-dogs.json"
+        ))
+        .unwrap();
+        let shows = ["Bungou Stray Dogs Wan!", "Bungo Stray Dogs WAN!"].map(str::to_string);
+        assert_eq!(numbered(&wan, 201667), Some((2, shows.to_vec())));
+        assert_eq!(numbered(&wan, 120150), None);
+        // Not in the mappings yet: no first season for want of a TVDB row.
+        let mut unmapped = wan.clone();
+        unmapped.tvdb.clear();
+        let franchise = unmapped.build(201667, &[]).unwrap();
+        assert_eq!(franchise.target().seasons, [2]);
+
+        // "Bungo Stray Dogs 3" is TVDB's season 2, and season 3 the next
+        // entry. Without the mappings its number is all there is.
+        assert_eq!(numbered(&wan, 103223), None);
+        let third = Some((3, vec!["Bungo Stray Dogs".to_string()]));
+        assert_eq!(numbered(&unmapped, 103223), third);
+
+        // The entry right before the third is a film.
+        let konosuba = FranchiseGraph {
+            nodes: vec![
+                node(1, "Kono Subarashii Sekai ni Shukufuku wo!", "TV", 10, 2016),
+                node(
+                    2,
+                    "Kono Subarashii Sekai ni Shukufuku wo! 2",
+                    "TV",
+                    10,
+                    2017,
+                ),
+                node(
+                    3,
+                    "Kono Subarashii Sekai ni Shukufuku wo! Kurenai Densetsu",
+                    "MOVIE",
+                    1,
+                    2019,
+                ),
+                node(
+                    4,
+                    "Kono Subarashii Sekai ni Shukufuku wo! 3",
+                    "TV",
+                    11,
+                    2024,
+                ),
+            ],
+            edges: vec![prequel(2, 1), prequel(3, 2), prequel(4, 3)],
+            ..FranchiseGraph::default()
+        };
+        let show = || vec!["Kono Subarashii Sekai ni Shukufuku wo!".to_string()];
+        assert_eq!(numbered(&konosuba, 2), Some((2, show())));
+        assert_eq!(numbered(&konosuba, 4), Some((3, show())));
+    }
+
+    #[test]
+    fn a_number_of_the_name_or_of_a_part_is_no_season() {
+        let named = [
+            ("Mob Psycho 100", None),
+            ("86", None),
+            ("Kaijuu 8-gou", Some("Kaiju No. 8")),
+            ("Alien 9", None),
+        ];
+        for (romaji, english) in named {
+            let mut first = node(1, romaji, "TV", 12, 2016);
+            first.title_english = english.unwrap_or_default().to_string();
+            let mut second = node(2, &format!("{romaji} 2nd Season"), "TV", 12, 2019);
+            second.title_english = english.map(|e| format!("{e} Season 2")).unwrap_or_default();
+            let graph = FranchiseGraph {
+                nodes: vec![first, second],
+                edges: vec![prequel(2, 1)],
+                ..FranchiseGraph::default()
+            };
+            assert_eq!(numbered(&graph, 1), None, "{romaji}");
+            assert_eq!(numbered(&graph, 2), None, "{romaji}");
+        }
+        // The series before it has another name, the number is written as part
+        // of the name, or the entry is no series.
+        for (first, second, format, episodes) in [
+            ("Show Title: The Beginning", "Show Title 2", "TV", 12),
+            ("Digimon Adventure", "Digimon Adventure 02", "TV", 50),
+            ("Show Title", "Show Title Part 2", "TV", 12),
+            ("Show Title", "Show Title 3", "TV", 12),
+            ("Show Title", "Show Title 2", "OVA", 2),
+            ("Show Title", "Show Title 2", "MOVIE", 1),
+        ] {
+            let graph = FranchiseGraph {
+                nodes: vec![
+                    node(1, first, "TV", 12, 1999),
+                    node(2, second, format, episodes, 2000),
+                ],
+                edges: vec![prequel(2, 1)],
+                ..FranchiseGraph::default()
+            };
+            assert_eq!(numbered(&graph, 2), None, "{second}");
+        }
+        // English calls it a part.
+        let mut second = node(2, "Nageki no Bourei wa Intai Shitai 2", "TV", 11, 2025);
+        second.title_english = "Let This Grieving Soul Retire Cour 2".to_string();
+        let graph = FranchiseGraph {
+            nodes: vec![
+                node(1, "Nageki no Bourei wa Intai Shitai", "TV", 13, 2024),
+                second,
+            ],
+            edges: vec![prequel(2, 1)],
+            ..FranchiseGraph::default()
+        };
+        assert_eq!(numbered(&graph, 2), None);
     }
 }

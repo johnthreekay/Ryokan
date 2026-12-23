@@ -27,6 +27,7 @@ mod scoring;
 mod seadex_lookup;
 mod search_target;
 
+use aliases::numbered_season_aliases;
 use aliases::{GatePrecompute, names_before_a_number};
 pub use aliases::{
     MatchOutcome, bracketed_words, can_be_a_season, classify_match_detailed, collect_aliases,
@@ -39,7 +40,9 @@ pub use aliases::{
 };
 #[cfg(test)]
 use aliases::{classify_match, matches_target};
-pub(crate) use aliases::{distinctive_words, is_season_marker_token, normalized_parts};
+pub(crate) use aliases::{
+    distinctive_words, is_distinctive_base, is_season_marker_token, normalized_parts,
+};
 use indexer_queries::{indexer_queries, native_script_wanted, title_query};
 pub use pack_detection::{
     PackFacts, TRANSITIVE_WALK_MAX_FETCHES, detect_sibling_entries_in_pack,
@@ -624,12 +627,10 @@ async fn find_all_for_target_with_probes(
     let indexers_snapshot = indexers.read().await.clone();
     let indexer_slice: &[std::sync::Arc<dyn crate::services::indexers::Indexer>] =
         indexers_snapshot.as_slice();
-    let (aliases, canonical_aliases, variant_aliases) = collect_aliases_with_variants(detail);
     let series_ctx = resolve_search_overrides(db, detail, config).await;
+    let (aliases, canonical_aliases, variant_aliases) = series_ctx.aliases(detail);
     // Queries name the number releases carry for the target.
     let query_target = query_target(series_ctx.numbering, target);
-    let (aliases, canonical_aliases) =
-        add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
     let queries = append_custom_tokens(
         build_queries_mixed(
             &canonical_aliases,
@@ -783,12 +784,7 @@ async fn find_all_for_target_with_probes(
         .interactive_query_groups(&preferred_groups);
     if !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
-            build_group_queries(
-                detail,
-                &query_target,
-                &query_groups,
-                &series_ctx.alternate_titles,
-            ),
+            build_group_queries(detail, &query_target, &query_groups, &series_ctx),
             &series_ctx.custom_tokens,
         );
         run_queries_interactive(
@@ -980,9 +976,7 @@ pub async fn select_episode_set(
         return Vec::new();
     }
     let series_ctx = resolve_search_overrides(db, detail, config).await;
-    let (aliases, canonical_aliases, _) = collect_aliases_with_variants(detail);
-    let (aliases, _) =
-        add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
+    let (aliases, _, _) = series_ctx.aliases(detail);
     let anchors = scoring_anchors(detail, &aliases, &series_ctx.franchise_aliases);
     let mut hits = select_episode_set_hits(results, &wanted, series_ctx.numbering, &anchors);
     // Within each episode, releases the filter refuses come last (the sort
@@ -1193,10 +1187,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
     list: BatchList,
 ) -> (Vec<SearchResult>, GateDiagnostics) {
     let require_verbatim = list == BatchList::AutoGrab;
-    let (aliases, canonical_aliases, variant_aliases) = collect_aliases_with_variants(detail);
     let series_ctx = resolve_search_overrides(db, detail, config).await;
-    let (aliases, canonical_aliases) =
-        add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
+    let (aliases, canonical_aliases, variant_aliases) = series_ctx.aliases(detail);
     let preferred_groups = quality::parse_group_list(&config.preferred_groups);
     let preferred_res = preferred_resolution_search_value(config);
     let is_finished = detail.is_finished();
@@ -1386,7 +1378,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
     // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
     if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
-            build_group_queries(detail, target, &query_groups, &series_ctx.alternate_titles),
+            build_group_queries(detail, target, &query_groups, &series_ctx),
             &series_ctx.custom_tokens,
         );
         run_queries(
@@ -1559,12 +1551,10 @@ pub async fn find_ranked_for_target(
     asked: nyaa::Asked,
 ) -> (Vec<SearchResult>, GateDiagnostics) {
     let require_verbatim = true;
-    let (aliases, canonical_aliases, variant_aliases) = collect_aliases_with_variants(detail);
     let series_ctx = resolve_search_overrides(db, detail, config).await;
+    let (aliases, canonical_aliases, variant_aliases) = series_ctx.aliases(detail);
     // Queries name the number releases carry for the target.
     let query_target = query_target(series_ctx.numbering, target);
-    let (aliases, canonical_aliases) =
-        add_alternate_aliases(aliases, canonical_aliases, &series_ctx.alternate_titles);
     let queries = append_custom_tokens(
         build_queries_mixed(
             &canonical_aliases,
@@ -1747,12 +1737,7 @@ pub async fn find_ranked_for_target(
     // Redundant under a `/user/<name>` scope (see `find_all_for_target`).
     if !has_preferred_hit && !query_groups.is_empty() && series_ctx.restrict_user.is_empty() {
         let group_queries = append_custom_tokens(
-            build_group_queries(
-                detail,
-                &query_target,
-                query_groups,
-                &series_ctx.alternate_titles,
-            ),
+            build_group_queries(detail, &query_target, query_groups, &series_ctx),
             &series_ctx.custom_tokens,
         );
         run_queries(
@@ -3173,14 +3158,11 @@ fn build_group_queries(
     detail: &AnimeDetail,
     target: &SearchTarget,
     preferred_groups: &[String],
-    alternate_titles: &[String],
+    series_ctx: &SeriesSearchCtx,
 ) -> Vec<String> {
-    let canonical_aliases = if alternate_titles.is_empty() {
-        collect_aliases(detail)
-    } else {
-        dedupe_strings([collect_aliases(detail), alternate_titles.to_vec()].concat())
-    };
-    let variant_aliases = sequel_variants_of(detail, &canonical_aliases);
+    let (_, canonical_aliases, _) = series_ctx.aliases(detail);
+    let mut variant_aliases = sequel_variants_of(detail, &canonical_aliases);
+    variant_aliases.extend(series_ctx.numbered_names.iter().cloned());
     let mut queries = Vec::new();
 
     for group in preferred_groups {
@@ -3273,6 +3255,9 @@ struct SeriesSearchCtx {
     /// gate. Read off the row, not the metadata detail, so a new one
     /// counts on the next search.
     alternate_titles: Vec<String>,
+    /// The names that give the season a title only numbers
+    /// ([`numbered_season_aliases`]).
+    numbered_names: Vec<String>,
     /// Which release groups the automatic paths may take. The automatic
     /// collectors drop what it refuses; the interactive lists sink it.
     group_filter: GroupFilter,
@@ -3295,6 +3280,27 @@ struct FranchisePass {
 }
 
 impl SeriesSearchCtx {
+    /// [`collect_aliases_with_variants`] with the row's alternate titles and
+    /// the season's names, which are variants.
+    fn aliases(&self, detail: &AnimeDetail) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (aliases, canonical, variants) = collect_aliases_with_variants(detail);
+        let (aliases, canonical) =
+            add_alternate_aliases(aliases, canonical, &self.alternate_titles);
+        let named =
+            |names: Vec<String>| dedupe_strings([names, self.numbered_names.clone()].concat());
+        (named(aliases), canonical, named(variants))
+    }
+
+    /// The season `franchise` says the title's bare number is, for the
+    /// queries and the gate.
+    fn with_numbered_season(mut self, franchise: &identify::Franchise) -> Self {
+        if let Some(numbered) = franchise.numbered_season() {
+            self.numbering.numbered_season = Some(numbered.season);
+            self.numbered_names = numbered_season_aliases(numbered);
+        }
+        self
+    }
+
     /// `None` for a series no other comes before, and for a target that is
     /// no episode.
     fn franchise_pass(&self, target: &SearchTarget) -> Option<FranchisePass> {
@@ -3336,7 +3342,7 @@ async fn resolve_search_overrides(
     config: &Config,
 ) -> SeriesSearchCtx {
     let row = series_row_for_detail(db, detail).await;
-    match row {
+    let ctx = match row {
         Some(s) => {
             let mut ctx = resolve_search_overrides_from_row_async(db, &s, config).await;
             // The franchise name is no extended alias of a later entry,
@@ -3366,9 +3372,13 @@ async fn resolve_search_overrides(
             franchise_offset: 0,
             franchise_aliases: Vec::new(),
             alternate_titles: Vec::new(),
+            numbered_names: Vec::new(),
             group_filter: GroupFilter::new(config, ""),
         },
-    }
+    };
+    let franchise =
+        identify::load_franchise(db, detail, ctx.numbering.offset, &ctx.alternate_titles).await;
+    ctx.with_numbered_season(&franchise)
 }
 
 /// The library row a search's detail belongs to, by AniList id first. A
@@ -3517,6 +3527,8 @@ fn resolve_search_overrides_from_row(
         // Filled by `resolve_search_overrides_from_row_async`.
         franchise_aliases: Vec::new(),
         alternate_titles: series.alternate_title_list(),
+        // Filled by `resolve_search_overrides`.
+        numbered_names: Vec::new(),
         group_filter: GroupFilter::new(config, &series.only_groups),
     }
 }

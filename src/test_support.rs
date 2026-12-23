@@ -402,6 +402,19 @@ pub const NARUTO_SHIPPUDEN: Sequel = Sequel {
     prequel_episodes: 220,
 };
 
+/// Its titles give the season as a bare number, and it is longer than the
+/// season before it: `S2 - 14` is its own episode 14 or, counted on, its 2.
+pub const THE_OUTCAST_2: Sequel = Sequel {
+    anilist_id: 98574,
+    romaji: "Yi Ren Zhi Xia 2",
+    english: "Hitori no Shita - The Outcast 2",
+    episodes: 24,
+    prequel_id: 21840,
+    prequel_romaji: "Yi Ren Zhi Xia",
+    prequel_english: "Hitori no Shita - The Outcast",
+    prequel_episodes: 12,
+};
+
 /// Named apart from the entry before it by a part marker alone, and longer
 /// than it. Releases number the show through, so `13` to `24` are its first
 /// twelve episodes and fit its own count of 26 too.
