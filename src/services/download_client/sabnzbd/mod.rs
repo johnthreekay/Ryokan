@@ -146,10 +146,13 @@ impl SabClient {
         q
     }
 
-    /// Whether `list_scoped` lists a job of this category. With none set up,
+    /// Whether `list_scoped` keeps a job of this category. With none set up,
     /// every job. A job with no category too: SAB can drop a `cat=` it
     /// doesn't know, and leaving those out would mark Ryokan's own fresh jobs
     /// removed. Another tool's jobs without one show up as well.
+    ///
+    /// Not whether a job is listed: of those with no category only the
+    /// newest are read (`fetch_history`).
     fn lists_category(&self, of_job: &str) -> bool {
         let (ours, of_job) = (self.category.trim(), of_job.trim());
         ours.is_empty() || of_job.is_empty() || of_job.eq_ignore_ascii_case(ours)
@@ -452,10 +455,6 @@ impl DownloadClient for SabClient {
         }
 
         Ok(out)
-    }
-
-    async fn is_listed(&self, item: &DownloadItem) -> Result<bool, String> {
-        Ok(self.lists_category(&item.category))
     }
 
     /// What a client with no category lists.

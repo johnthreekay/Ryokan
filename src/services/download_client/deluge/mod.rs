@@ -127,7 +127,8 @@ pub struct DelugeClient {
     /// its connection. `None` when it isn't known.
     last_daemon: std::sync::Mutex<Option<LastDaemon>>,
     /// The daemon each of Ryokan's torrents was last seen on, by its id.
-    /// Not in it: that can't be told, or not since the start.
+    /// Not in it: that can't be told, or not since this client was built,
+    /// at a start or a save under Settings, Downloads.
     daemon_of: std::sync::Mutex<HashMap<String, String>>,
     /// When a list last asked which daemon it came from.
     daemon_asked: std::sync::Mutex<Option<Instant>>,
@@ -1411,8 +1412,9 @@ impl DownloadClient for DelugeClient {
             None => self.list_after_repair().await?,
         };
         let listed: HashSet<String> = map.keys().map(|h| h.to_ascii_lowercase()).collect();
+        // Before the wait below, in which an add can put its hash in.
+        *self.labeled.lock().unwrap() = listed.clone();
         self.note_daemon_of_list(&listed).await;
-        *self.labeled.lock().unwrap() = listed;
 
         // The dict is keyed by infohash. Fill `hash` from the key when the
         // status omits it, or post-processing can't match any grab.

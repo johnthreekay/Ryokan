@@ -427,8 +427,8 @@ impl AppState {
     /// For a grab that names no client it is the one that has the download,
     /// looked for as the import does: the default would answer the delete of
     /// a hash it never had with success. A torrent under another category or
-    /// label may be somebody else's by now. A usenet job is always Ryokan's,
-    /// by its id.
+    /// label may be somebody else's by now, but not one that only lost its
+    /// label in a crash. A usenet job is always Ryokan's, by its id.
     pub(crate) async fn client_to_delete_from(
         &self,
         grab: &models::grabbed_torrents::GrabbedTorrent,
@@ -441,6 +441,7 @@ impl AppState {
             _ => pool.could_hold(&grab.hash),
         };
         let one = ids.len() == 1;
+        let label_age = models::grabbed_torrents::label_age_secs(&self.db, grab).await;
         let mut left = None;
         for id in ids {
             let client = pool.clients[&id].clone();
@@ -448,11 +449,12 @@ impl AppState {
             if one && usenet {
                 return Ok((id, client));
             }
-            // With 0 a label that a crash took counts as changed too. The
-            // next pass puts it back.
-            match client.why_unlisted(&grab.hash, 0).await {
+            match client.why_unlisted(&grab.hash, label_age).await {
                 Ok(Unlisted::Gone) => {}
                 Ok(Unlisted::Listed) => return Ok((id, client)),
+                Ok(Unlisted::LostLabel) if grab.download_client_id == Some(id) => {
+                    return Ok((id, client));
+                }
                 Ok(_) if usenet => return Ok((id, client)),
                 Ok(_) => left = Some(LeftThere::FiledElsewhere),
                 Err(e) => {

@@ -13,6 +13,7 @@ use super::import_guards::{grab_state, landed};
 use super::run_once::{ImportFixture, install_pool, seed_import_fixture, write_sources};
 use crate::models::grabbed_torrents;
 use crate::services::download_client::transmission::TransmissionClient;
+use crate::services::misgrab::{self, tests::sweep_once_with};
 use crate::services::post_processing;
 
 const HASH: &str = "640d6cd00829d60772a57b708e82bde28c955a34";
@@ -130,6 +131,9 @@ impl World {
     }
 }
 
+const LAST_SEEN_A_MINUTE_EARLIER: &str = "UPDATE grabbed_torrents SET label_seen_at = datetime(label_seen_at, '-1 minute') \
+     WHERE label_seen_at != ''";
+
 fn pending(label: &str) -> (String, String) {
     ("pending".to_string(), label.to_string())
 }
@@ -161,6 +165,25 @@ async fn a_label_taken_off_by_hand_stays_off() {
     }
 }
 
+/// Within a minute of a restart that it had outlived.
+#[tokio::test]
+async fn a_label_taken_off_soon_after_a_restart_stays_off() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let world = World::new(86_400).await;
+    assert_eq!(world.after_a_pass().await, pending(LABEL));
+
+    // The next pass, a minute on.
+    world.set(LAST_SEEN_A_MINUTE_EARLIER).await;
+    world.change(|daemon| daemon.up_for_secs = 40);
+    assert_eq!(world.after_a_pass().await, pending(LABEL));
+
+    world.change(|daemon| {
+        daemon.labels.clear();
+        daemon.up_for_secs = 45;
+    });
+    assert_eq!(world.after_a_pass().await, pending(""));
+}
+
 /// With files picked by hand nothing of it is lost either, so the grab
 /// does not end.
 #[tokio::test]
@@ -188,12 +211,81 @@ async fn a_label_lost_after_it_was_put_back_by_hand_is_given_back() {
     world.change(|daemon| daemon.labels = vec![LABEL.to_string()]);
     assert_eq!(world.after_a_pass().await, pending(LABEL));
 
-    world
-        .set("UPDATE grabbed_torrents SET label_seen_at = datetime(label_seen_at, '-1 minute')")
-        .await;
+    world.set(LAST_SEEN_A_MINUTE_EARLIER).await;
     world.change(|daemon| {
         daemon.labels.clear();
         daemon.up_for_secs = 20;
     });
     assert_eq!(world.after_a_pass().await, pending(LABEL));
+}
+
+/// A misgrab that is held (auto-remove off), with its label still there.
+async fn held_misgrab() -> World {
+    let world = World::new(86_400).await;
+    assert_eq!(world.after_a_pass().await, pending(LABEL));
+    world
+        .set("UPDATE grabbed_torrents SET verification = 'misgrab', misgrab_action = 'flagged'")
+        .await;
+    world
+}
+
+impl World {
+    /// The grab's state and the label after a misgrab sweep.
+    async fn after_a_sweep(&self) -> (String, String) {
+        sweep_once_with(&self.fx.state, false).await.unwrap();
+        let state = grab_state(&self.fx, self.fx.grab_id).await;
+        (state, self.daemon.lock().unwrap().labels.join(","))
+    }
+
+    /// Dismiss: what it says it did, and whether the torrent is still there.
+    async fn after_dismiss(&self) -> (&'static str, bool) {
+        let grab = grabbed_torrents::get_by_id(&self.fx.db, self.fx.grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let action = misgrab::remove_and_blocklist(&self.fx.state, &grab).await;
+        (action.unwrap().as_str(), self.daemon.lock().unwrap().there)
+    }
+}
+
+/// No pass puts the label of a held one back. It is Ryokan's all the same.
+#[tokio::test]
+async fn a_held_misgrab_that_lost_its_label_in_a_crash_is_removed_by_dismiss() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let world = held_misgrab().await;
+    world.set(LAST_SEEN_A_MINUTE_EARLIER).await;
+    world.change(|daemon| {
+        daemon.labels.clear();
+        daemon.up_for_secs = 20;
+    });
+    assert_eq!(world.after_a_sweep().await, pending(""));
+
+    assert_eq!(world.after_dismiss().await, ("removed", false));
+}
+
+/// Taken off before a restart, and long after one.
+#[tokio::test]
+async fn a_held_misgrab_whose_label_was_taken_off_is_left_by_dismiss() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for before_a_restart in [true, false] {
+        let world = held_misgrab().await;
+        world
+            .set("UPDATE grabbed_torrents SET label_seen_at = datetime('now', '-50 minutes')")
+            .await;
+        if !before_a_restart {
+            world.change(|daemon| daemon.up_for_secs = 600);
+            assert_eq!(world.after_a_sweep().await, pending(LABEL));
+        }
+        world.change(|daemon| daemon.labels.clear());
+        if before_a_restart {
+            assert_eq!(world.after_a_sweep().await, pending(""));
+            world.change(|daemon| daemon.up_for_secs = 20);
+        }
+
+        assert_eq!(
+            world.after_dismiss().await,
+            ("removed_no_delete", true),
+            "{before_a_restart}"
+        );
+    }
 }

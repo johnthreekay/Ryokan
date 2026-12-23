@@ -20,6 +20,8 @@ use crate::models::grabbed_torrents::{self, GrabbedTorrent};
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
+use crate::services::download_client::Unlisted;
+use crate::services::post_processing::unlabeled;
 use crate::services::{auto_search, logger, notifications};
 
 pub use verdict::{Verdict, VerdictInput, assess};
@@ -539,11 +541,16 @@ async fn schedule_research(state: &AppState, grab: &GrabbedTorrent) {
 ///
 /// Only the grab's own client, answering, can say a torrent is gone.
 /// Nothing is deleted from it here.
+///
+/// No reconcile reads a held misgrab, so this also keeps when its label was
+/// last there and whether it was taken off, which Dismiss goes by
+/// ([`AppState::client_to_delete_from`]).
 async fn settle_held_misgrabs_that_left(state: &AppState) {
     let held = grabbed_torrents::list_held_misgrabs(&state.db)
         .await
         .unwrap_or_default();
-    let mut listed: std::collections::HashMap<i64, Option<std::collections::HashSet<String>>> =
+    type Listing = (std::time::Instant, std::collections::HashSet<String>);
+    let mut listed: std::collections::HashMap<i64, Option<Listing>> =
         std::collections::HashMap::new();
     for grab in &held {
         let Some(client_id) = grab.download_client_id else {
@@ -553,31 +560,39 @@ async fn settle_held_misgrabs_that_left(state: &AppState) {
             continue;
         }
         if let std::collections::hash_map::Entry::Vacant(slot) = listed.entry(client_id) {
-            let hashes = match state.client_by_id(client_id).await {
+            let taken_at = std::time::Instant::now();
+            let listing = match state.client_by_id(client_id).await {
                 Some(client) => client.list_scoped().await.ok().map(|items| {
-                    items
-                        .into_iter()
-                        .map(|item| item.hash.to_lowercase())
-                        .collect()
+                    let hashes = items.into_iter().map(|item| item.hash.to_lowercase());
+                    (taken_at, hashes.collect())
                 }),
                 None => None,
             };
-            slot.insert(hashes);
+            slot.insert(listing);
         }
-        let Some(Some(hashes)) = listed.get(&client_id) else {
+        let Some(Some((taken_at, hashes))) = listed.get(&client_id) else {
             continue;
         };
         if hashes.contains(&grab.hash.to_lowercase()) {
+            unlabeled::listed(&state.db, grab, *taken_at).await;
             continue;
         }
         // Not under Ryokan's category or label is not deleted.
         let Some(client) = state.client_by_id(client_id).await else {
             continue;
         };
-        if !matches!(client.held(&grab.hash).await, Ok(None))
-            || !grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "misgrab")
-                .await
-                .unwrap_or(false)
+        let label_age = grabbed_torrents::label_age_secs(&state.db, grab).await;
+        match client.why_unlisted(&grab.hash, label_age).await {
+            Ok(Unlisted::Gone) => {}
+            Ok(Unlisted::Elsewhere(_)) => {
+                let _ = grabbed_torrents::label_taken_off(&state.db, grab.id).await;
+                continue;
+            }
+            Ok(Unlisted::Listed | Unlisted::LostLabel) | Err(_) => continue,
+        }
+        if !grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "misgrab")
+            .await
+            .unwrap_or(false)
         {
             continue;
         }
@@ -655,12 +670,12 @@ pub async fn sweep_once_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Shadows the real sweep so tests sharing a process (plain `cargo
     /// test`) run one at a time instead of failing on [`MISGRAB_LOCK`].
-    async fn sweep_once_with(
+    pub(crate) async fn sweep_once_with(
         state: &AppState,
         research: bool,
     ) -> Result<MisgrabSweepSummary, String> {

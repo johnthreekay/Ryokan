@@ -1146,12 +1146,31 @@ async fn a_grab_again_forgets_that_the_label_was_taken_off() {
         .unwrap();
     let row = get_by_id(&db, id).await.unwrap().unwrap();
     assert!(label_age_secs(&db, &row).await >= 3600);
+}
 
-    // The first sighting in five minutes is the one that is kept.
-    label_seen(&db, id, 100).await.unwrap();
-    label_seen(&db, id, 0).await.unwrap();
-    let age = label_age_secs(&db, &row).await;
-    assert!((100..300).contains(&age), "{age}");
+/// Seconds are left to pass between a write and the look at it.
+#[tokio::test]
+async fn an_older_list_does_not_undo_what_is_known_of_a_label() {
+    let db = misgrab_pool().await;
+    let sid = misgrab_series(&db, 1, "Show").await;
+    let id = record_grab(&db, "label", "[G] Show - 01", sid, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    let row = get_by_id(&db, id).await.unwrap().unwrap();
+    let after = async |secs_ago| {
+        label_seen(&db, id, secs_ago).await.unwrap();
+        label_age_secs(&db, &row).await
+    };
+
+    assert!((100..110).contains(&after(100).await));
+    assert!((60..70).contains(&after(60).await), "news");
+    assert!((60..70).contains(&after(45).await), "hardly any");
+    assert!((60..70).contains(&after(200).await), "an older list");
+
+    label_taken_off(&db, id).await.unwrap();
+    assert_eq!(after(200).await, 0, "from before it was taken off");
+    assert!((5..15).contains(&after(5).await), "put back");
 }
 
 #[tokio::test]

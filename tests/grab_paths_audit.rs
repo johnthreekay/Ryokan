@@ -68,7 +68,13 @@ fn production_sources() -> Vec<(String, String)> {
                 return None;
             }
             let text = std::fs::read_to_string(&path).ok()?;
-            let end = text.find("#[cfg(test)]\nmod ").unwrap_or(text.len());
+            // Not at any `pub(crate) mod`: a test helper can sit above
+            // production code.
+            let end = ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod tests {"]
+                .iter()
+                .filter_map(|start| text.find(start))
+                .min()
+                .unwrap_or(text.len());
             Some((rel, text[..end].to_string()))
         })
         .collect()

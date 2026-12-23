@@ -5,7 +5,7 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 use super::fixture::{new_fixture, new_with_category};
-use crate::services::download_client::{DownloadClient, DownloadItemState};
+use crate::services::download_client::{DownloadClient, DownloadItemState, Unlisted};
 
 #[tokio::test]
 async fn list_scoped_merges_queue_and_history_filtered_by_category() {
@@ -598,7 +598,8 @@ async fn list_scoped_sees_every_history_job_past_sabs_default_page() {
 /// A SAB shared with other apps, its history longer than a page in
 /// Ryokan's category alone: every job of the category is read across
 /// pages, the newest uncategorized one is kept, and other apps' jobs past
-/// the first page are not.
+/// the first page are not. An uncategorized one past it is not listed, so
+/// it is elsewhere: a grab told that it is listed would wait for good.
 #[tokio::test]
 async fn list_scoped_pages_the_category_and_keeps_fresh_uncategorized_jobs() {
     let (server, client) = new_with_category("Ryokan-Test").await;
@@ -608,6 +609,7 @@ async fn list_scoped_pages_the_category_and_keeps_fresh_uncategorized_jobs() {
         jobs.push((format!("own-{n:03}"), "ryokan-test".to_string()));
         jobs.push((format!("tv-{n:03}"), "tv".to_string()));
     }
+    jobs.push(("old-nocat".to_string(), String::new()));
     Mock::given(method("GET"))
         .and(path("/api"))
         .and(query_param("mode", "history"))
@@ -624,6 +626,12 @@ async fn list_scoped_pages_the_category_and_keeps_fresh_uncategorized_jobs() {
     assert!(!ids.iter().any(|id| id.starts_with("tv-")));
     let unique: std::collections::HashSet<&String> = ids.iter().collect();
     assert_eq!(unique.len(), ids.len(), "no job listed twice");
+
+    assert!(!ids.contains(&"old-nocat".to_string()));
+    let old = client.why_unlisted("old-nocat", 3600).await;
+    assert!(matches!(old, Ok(Unlisted::Elsewhere(_))), "{old:?}");
+    let fresh = client.why_unlisted("fresh-nocat", 3600).await;
+    assert!(matches!(fresh, Ok(Unlisted::Listed)), "{fresh:?}");
 }
 
 /// The state `list_scoped` gives each of these history slots, in order.

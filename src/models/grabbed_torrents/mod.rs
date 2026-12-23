@@ -1775,14 +1775,19 @@ pub async fn may_get_its_client_back(db: &SqlitePool, grab_id: i64) -> bool {
 }
 
 /// The client listed the grab's download under Ryokan's category or label
-/// `secs_ago`. Kept to within [`LABEL_SEEN_EVERY_SECS`], so that the passes
-/// and the open series page don't write each time.
+/// `secs_ago`. Not written for less than [`LABEL_SEEN_EVERY_SECS`] of news,
+/// so that the open series page doesn't write each time.
+///
+/// An import pass can come to a grab minutes after it took its list. Such a
+/// list neither takes the time back nor undoes [`label_taken_off`].
 pub async fn label_seen(db: &SqlitePool, grab_id: i64, secs_ago: i64) -> Result<(), sqlx::Error> {
-    if label_seen_at(db, grab_id)
-        .await?
-        .and_then(|at| crate::services::datetime::sqlite_age_secs(&at))
-        .is_some_and(|age| age < LABEL_SEEN_EVERY_SECS)
-    {
+    let known = match label_seen_at(db, grab_id).await?.as_deref() {
+        Some("") => secs_ago > LABEL_SEEN_EVERY_SECS,
+        Some(at) => crate::services::datetime::sqlite_age_secs(at)
+            .is_some_and(|age| age < secs_ago + LABEL_SEEN_EVERY_SECS),
+        None => false,
+    };
+    if known {
         return Ok(());
     }
     sqlx::query("UPDATE grabbed_torrents SET label_seen_at = datetime('now', ?) WHERE id = ?")
@@ -1793,7 +1798,10 @@ pub async fn label_seen(db: &SqlitePool, grab_id: i64, secs_ago: i64) -> Result<
     Ok(())
 }
 
-const LABEL_SEEN_EVERY_SECS: i64 = 300;
+/// Less than the minute between two passes, so that each of them writes.
+/// With a time from before a restart, a label somebody takes off after it
+/// reads as lost in it.
+const LABEL_SEEN_EVERY_SECS: i64 = 30;
 
 /// The download is without Ryokan's label though its client lost none:
 /// somebody took it off or gave it another.
