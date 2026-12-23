@@ -259,8 +259,19 @@ async fn siblings_by_name(
             two_offsets: tagged.len() > 1,
         };
         if !named.two_offsets {
-            let tagged: Vec<i32> = tagged.into_iter().collect();
-            named.sibling = sibling_named(db, parent, filenames, &named, files[0].1, &tagged).await;
+            // A run split at the seasons says where this one begins, and the
+            // files beside it have to count from there too.
+            let mut offsets: Vec<i32> = tagged.into_iter().collect();
+            if offsets.is_empty() {
+                let every_file_can = |offset: &i32| {
+                    let mut entries = files.iter().map(|(_, entry)| entry);
+                    entries.all(|entry| entry.offsets.contains(offset))
+                };
+                offsets = files[0].1.offsets.clone();
+                offsets.retain(every_file_can);
+            }
+            let title = &files[0].1.title;
+            named.sibling = sibling_named(db, parent, filenames, &named, title, &offsets).await;
         }
         out.push(named);
     }
@@ -308,8 +319,8 @@ async fn sibling_named(
     parent: &AnimeDetail,
     filenames: &[String],
     named: &NamedEntry,
-    entry: &OwnerEntry,
-    tagged: &[i32],
+    title: &str,
+    offsets: &[i32],
 ) -> Option<auto_search::SiblingMatch> {
     let mut sibling = sibling_card(db, parent, named.id).await?;
     let anchors = sibling_anchors(&sibling);
@@ -318,13 +329,8 @@ async fn sibling_named(
         .iter()
         .map(|i| media::parse_file_path_for(&filenames[*i], &anchors))
         .collect::<Option<_>>()?;
-    let offsets = if tagged.is_empty() {
-        &entry.offsets
-    } else {
-        tagged
-    };
     sibling.episode_offset = own_numbering(&spans, sibling.episodes, offsets)?;
-    sibling.matched_subtitle = entry.title.clone();
+    sibling.matched_subtitle = title.to_string();
     sibling.file_indices = named.files.clone();
     Some(sibling)
 }

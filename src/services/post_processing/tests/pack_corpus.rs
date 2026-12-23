@@ -705,6 +705,64 @@ async fn a_single_episode_is_not_judged_by_other_jobs_files() {
         ("SABnzbd_nzo_all", 1..=16, 17),
     ] {
         let title = format!("[Group] Kanojo, Okarishimasu - {grabbed} (1080p)");
+/// A few of an earlier season's files ticked alone could be read in its own
+/// numbers: My Hero Academia's second season has 25 episodes, and a disc of a
+/// season of twelve can have a thirteenth.
+#[tokio::test]
+async fn files_of_an_earlier_season_ticked_in_part_count_from_where_it_begins() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, target, season, title, last, ticked, held) in [
+        (
+            "heropart",
+            100166,
+            21856,
+            "[Group] Boku no Hero Academia (01-63) (1080p)",
+            63,
+            14..=25,
+            1..=12,
+        ),
+        (
+            "heromiddle",
+            100166,
+            21856,
+            "[Group] Boku no Hero Academia (01-63) (1080p)",
+            63,
+            20..=24,
+            7..=11,
+        ),
+        (
+            "kanojoone",
+            154745,
+            124410,
+            "[Group] Kanojo, Okarishimasu (01-36) (1080p)",
+            36,
+            13..=13,
+            1..=1,
+        ),
+    ] {
+        let (show, _) = title.split_once(" (").unwrap();
+        let files = (1..=last).map(|n| format!("{show} - {n:02} (1080p).mkv"));
+        let release = (title.to_string(), files.collect());
+        let pack = grabbed_as(hash, target, &[], release, &[]).await;
+        let is_ticked = |name: &str| ticked.clone().any(|n| name.contains(&format!("- {n:02} ")));
+        let (landed, _) = confirm_and_import(&pack, target, is_ticked).await;
+
+        let before = format!("{} - ", show.trim_start_matches("[Group] "));
+        let landed = numbers(&landed, season, &before);
+        assert_eq!(landed, ticked.clone().collect::<Vec<_>>(), "{hash}");
+        let row = series::get_by_anilist_id(&pack.fx.db, season)
+            .await
+            .unwrap()
+            .unwrap();
+        let tags = episode_tags::get_for_series(&pack.fx.db, row.id)
+            .await
+            .unwrap();
+        let mut episodes: Vec<i32> = tags.into_keys().collect();
+        episodes.sort_unstable();
+        assert_eq!(episodes, held.collect::<Vec<_>>(), "{hash}");
+    }
+}
+
         let release = (title, vec![name(grabbed)]);
         let pack = grabbed_as(hash, second, &[], release, &[grabbed - 12]).await;
         let fx = &pack.fx;

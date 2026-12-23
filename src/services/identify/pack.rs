@@ -90,7 +90,8 @@
 //!   run may then also end inside a season (`Aikatsu 001-114`, thirteen into
 //!   the third show), but not within `A_COUNT_OFF` of a border it misses:
 //!   there AniList and the release count differently. Folders that each count
-//!   from 1 are no such run.
+//!   from 1 are no such run. The owner of a file split off has the one offset
+//!   of its season in the run, whichever of the season's files are ticked.
 //! - **A special goes with the episodes written like it**
 //!   (`give_specials_to_their_season`): `Show S2 [SP01]` beside `Show S2
 //!   [01]` is the second season's, whichever the pack was taken for.
@@ -136,7 +137,8 @@ pub struct OwnerEntry {
     pub id: i64,
     pub title: String,
     /// How many earlier episodes the file numbers of this entry may count on
-    /// from: 0, then its place in the franchise's and in TVDB's numbering.
+    /// from: 0, then its place in the franchise's and in TVDB's numbering. Only
+    /// where it begins, for a file of a run that was split there.
     pub offsets: Vec<i32>,
     /// The one of them this file's season tag gives, when TVDB has the entry
     /// there and the number is one of its episodes.
@@ -336,8 +338,9 @@ pub fn files_of_other_entries(
                 .into_iter()
                 .any(|folder| says_a_later_season(franchise, folder))
     };
-    give_back_earlier_episodes(franchise, &files, &mut owners, counts_on, one_name, goes_by);
-    for (file, owner) in files.iter().zip(owners) {
+    let begins_after =
+        give_back_earlier_episodes(franchise, &files, &mut owners, counts_on, one_name, goes_by);
+    for ((file, owner), begins_after) in files.iter().zip(owners).zip(begins_after) {
         let Some(entry) = owner else {
             continue;
         };
@@ -346,7 +349,11 @@ pub fn files_of_other_entries(
                 let tagged = tagged_season(&file.title.view)
                     .filter(|season| holds(entry, *season, file.episodes.0) == Some(true))
                     .and_then(|season| tvdb_place(entry, season)?.before);
-                FileOwner::Entry(OwnerEntry::of(entry, tagged, false))
+                let mut owner = OwnerEntry::of(entry, tagged, false);
+                if let Some(before) = begins_after {
+                    owner.offsets = vec![before];
+                }
+                FileOwner::Entry(owner)
             }
             None => FileOwner::Unclear,
         });
@@ -544,6 +551,10 @@ struct Place {
 ///
 /// In a pack with `one_name` no file speaks for the target. It is left alone
 /// unless all of it `goes_by` the first of the seasons the target counts on.
+///
+/// Returns, for each file given to another season, how many episodes of the run
+/// come before that season. A few of its files, ticked alone, no longer say so:
+/// 14 to 25 of My Hero Academia's second season, which has 25, are its 1 to 12.
 fn give_back_earlier_episodes(
     franchise: &Franchise,
     files: &[File],
@@ -551,13 +562,14 @@ fn give_back_earlier_episodes(
     counts_on: i32,
     one_name: bool,
     goes_by: impl Fn(&EntryCard) -> bool,
-) {
+) -> Vec<Option<i32>> {
+    let mut begins_after = vec![None; files.len()];
     let target = franchise.target();
     let Some(count) = target.episodes.filter(|n| *n > 0) else {
-        return;
+        return begins_after;
     };
     if counts_on <= 0 {
-        return;
+        return begins_after;
     }
     let of_a_run = |f: &File, owner: &Option<Option<i64>>| {
         owner.is_none() && f.bare && !f.verbatim && !f.states_marker && !f.states_season
@@ -598,7 +610,7 @@ fn give_back_earlier_episodes(
         };
         read.insert(name, known);
     }
-    for (f, owner) in files.iter().zip(owners) {
+    for ((f, owner), begins_after) in files.iter().zip(owners).zip(&mut begins_after) {
         let Some(seasons) = read.get(&f.name).filter(|_| of_a_run(f, owner)) else {
             continue;
         };
@@ -607,10 +619,14 @@ fn give_back_earlier_episodes(
             .filter(|s| s.from <= f.episodes.0 && f.episodes.1 <= s.to);
         *owner = match (holding.next(), holding.next()) {
             (Some(season), None) if season.id == target.id => None,
-            (Some(season), None) => Some(Some(season.id)),
+            (Some(season), None) => {
+                *begins_after = Some(season.from - 1);
+                Some(Some(season.id))
+            }
             _ => Some(None),
         };
     }
+    begins_after
 }
 
 /// The places of `show`, the target and the TV seasons between and after them
@@ -1767,6 +1783,20 @@ mod tests {
             run("Season 2/Show - {}.mkv", 51..=101),
         ];
         assert_eq!(owners(release, &folders), [first, target]);
+
+        // Each file's numbers count from where its season begins in the run.
+        let files = pack(name, 114).concat();
+        let offsets: Vec<Option<Vec<i32>>> =
+            files_of_other_entries(&franchise, &files, release, 50)
+                .into_iter()
+                .map(|owner| match owner {
+                    Some(FileOwner::Entry(entry)) => Some(entry.offsets),
+                    _ => None,
+                })
+                .collect();
+        assert!(offsets[..50].iter().all(|o| *o == Some(vec![0])));
+        assert!(offsets[50..101].iter().all(Option::is_none));
+        assert!(offsets[101..].iter().all(|o| *o == Some(vec![101])));
     }
 
     /// Together their numbers can look like one run of the show.
