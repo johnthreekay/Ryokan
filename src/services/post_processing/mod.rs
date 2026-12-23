@@ -1086,7 +1086,7 @@ pub(crate) async fn split_by_own_name(
                     !leaves_the_season_out(row, name)
                         && name_is_the_series(franchise.as_deref(), name, season.is_later())
                 };
-                imports.imported(f)
+                imports.imported_for_sure(f)
                     || is_the_series(&f.filename)
                     || without_the_titles_brackets(&titles, &f.filename)
                         .is_some_and(|name| is_the_series(&name))

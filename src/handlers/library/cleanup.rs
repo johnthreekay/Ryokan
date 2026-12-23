@@ -178,14 +178,18 @@ pub const IMPORT_RUNNING: &str = "An import or another delete of this series is 
 ///    source paths (the client's own delete is unreliable for those),
 ///    each only when `episodes::sources_to_unlink` shows it still holds a
 ///    file of the series folder.
-/// 2. Drop the series' `grabbed_torrents` rows.
-/// 3. Canonicalize the media root and the series folder and require the
+///    The series' live `grabbed_torrents` rows end here, before the folder,
+///    which can take minutes: a release grabbed meanwhile is a new grab.
+/// 2. Canonicalize the media root and the series folder and require the
 ///    folder strictly inside the root before `services::recycle::recycle`.
 ///    This guard is security-critical: a corrupted `folder_name`
 ///    (`"../escape"`) would otherwise delete any directory. The folder
 ///    goes whole only when it is the series' alone ([`FolderPlan`]).
 ///    Otherwise its own episode files go, with the season folders that
 ///    leaves without a video, and the series folder stays.
+/// 3. Drop the rows that ended. Not before the folder: a file the library
+///    scan recorded under a grab's release would then pass for one Ryokan
+///    imported (`ReleaseNames::imported_for_sure`).
 /// 4. Ask the media server to rescan (best effort).
 ///
 /// The row is not removed here: callers do that last
@@ -228,7 +232,7 @@ pub async fn cleanup_series_files_keeping_series(
         series_title,
         media_root,
         recycle_bin_path,
-        GrabRows::MarkRemoved,
+        GrabRows::Keep,
     )
     .await
 }
@@ -319,14 +323,14 @@ async fn close_open_pickers(state: &AppState, series_id: i64) {
     }
 }
 
-/// What step 2 of the cleanup does with the series' `grabbed_torrents`
-/// rows once their downloads are out of the client.
+/// What step 3 of the cleanup does with the series' `grabbed_torrents`
+/// rows, all `removed` or ended before.
 #[derive(Clone, Copy)]
 enum GrabRows {
     /// The series is being removed: drop them.
     Delete,
-    /// The series stays: keep them, the live ones marked `removed`.
-    MarkRemoved,
+    /// The series stays: keep them.
+    Keep,
 }
 
 async fn cleanup_files(
@@ -353,7 +357,11 @@ async fn cleanup_files(
         .ok_or_else(|| IMPORT_RUNNING.to_string())?;
 
     // 1. Downloads. Failing to list the grabs is the one error returned
-    //    to the caller; every later error goes into the report.
+    //    to the caller; every later error goes into the report. A grab
+    //    after `last_grab` is a new one, which the cleanup leaves alone.
+    let last_grab = grabbed_torrents::last_id(&state.db)
+        .await
+        .map_err(|e| format!("list_grabbed_torrents: {e}"))?;
     let hashes = grabbed_torrents::get_all_for_series(&state.db, series_id)
         .await
         .map_err(|e| format!("list_grabbed_torrents: {e}"))?;
@@ -430,26 +438,18 @@ async fn cleanup_files(
         }
     }
 
-    // 2. Drop the rows, or mark the live ones removed. A pack that also
-    //    feeds a sibling hands its row to the sibling first, or nothing
-    //    would import the sibling's share. If that fails the rows stay.
-    let cleared = match grabbed_torrents::hand_shared_grabs_to_siblings(&state.db, series_id).await
+    // Ended now and not after the folder: a live row takes in a release
+    // grabbed again (`record_grab`) and one its client has only just
+    // answered for (`AheadGrab::sent`), so either would end with it.
+    if let Err(err) =
+        grabbed_torrents::mark_live_removed_for_series(&state.db, series_id, last_grab).await
     {
-        Ok(_) => match grab_rows {
-            GrabRows::Delete => grabbed_torrents::delete_all_for_series(&state.db, series_id).await,
-            GrabRows::MarkRemoved => {
-                grabbed_torrents::mark_live_removed_for_series(&state.db, series_id).await
-            }
-        },
-        Err(err) => Err(err),
-    };
-    if let Err(err) = cleared {
         report
             .torrent_failures
-            .push(format!("clear grabbed_torrents: {}", err));
+            .push(format!("clear grabbed_torrents: {err}"));
     }
 
-    // 3. The folder, behind the traversal guard. Skipped with no media
+    // 2. The folder, behind the traversal guard. Skipped with no media
     //    root or folder name. A folder another series also names (old
     //    rows can share one) is kept, and so is one whose lookup failed.
     let other_owner: Result<Option<String>, String> = if folder_name.trim().is_empty() {
@@ -594,6 +594,30 @@ async fn cleanup_files(
                 }
             }
         }
+    }
+
+    // 3. The rows leave the series: after the folder, whose files are told
+    //    by them. A pack that also feeds a sibling hands its row to the
+    //    sibling, or nothing would import the sibling's share.
+    let cleared = match grabbed_torrents::hand_shared_grabs_to_siblings(
+        &state.db,
+        series_id,
+        Some(last_grab),
+    )
+    .await
+    {
+        Ok(_) => match grab_rows {
+            GrabRows::Delete => {
+                grabbed_torrents::delete_ended_for_series(&state.db, series_id, last_grab).await
+            }
+            GrabRows::Keep => Ok(0),
+        },
+        Err(err) => Err(err),
+    };
+    if let Err(err) = cleared {
+        report
+            .torrent_failures
+            .push(format!("clear grabbed_torrents: {}", err));
     }
 
     // 4. Media server rescan, best effort.
@@ -1128,6 +1152,124 @@ mod tests {
         );
     }
 
+    /// A series with one file and an imported grab, whose folder is deleted
+    /// while `sql` runs. The delete of a folder is logged when it is gone.
+    async fn with_grabs_during_the_folder_delete(
+        root: &std::path::Path,
+        sql: impl Fn(i64) -> String,
+    ) -> (sqlx::SqlitePool, i64) {
+        let db = in_memory_pool().await;
+        let id = seed_series(&db, 2131, "Late Grab").await;
+        let dir = root.join("Late Grab/Season 01");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Late Grab - S01E01.mkv"), b"x").unwrap();
+        let cfg = crate::models::config::Config {
+            media_root: root.display().to_string(),
+            ..Default::default()
+        };
+        crate::models::config::save_config(&db, &cfg).await.unwrap();
+        let old = seed_grabbed_torrent(&db, id, "old", "[G] Late Grab - 01", &[1]).await;
+        grabbed_torrents::mark_imported(&db, old).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER during AFTER INSERT ON logs \
+             WHEN NEW.message = 'Recycle bin not configured. Deleted permanently.' \
+             BEGIN {} END",
+            sql(id)
+        )))
+        .execute(&db)
+        .await
+        .unwrap();
+        (db, id)
+    }
+
+    const INSERT_GRAB: &str = "INSERT OR IGNORE INTO grabbed_torrents \
+        (series_id, hash, torrent_name, episode_numbers, state)";
+
+    /// RSS, a push or a search in another tab grabs the series while its
+    /// folder is being deleted, which can take minutes. That download leaves
+    /// the client too.
+    #[tokio::test]
+    async fn a_grab_made_while_the_folder_is_deleted_goes_with_the_series() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, id) = with_grabs_during_the_folder_delete(root.path(), |id| {
+            format!("{INSERT_GRAB} VALUES ({id}, 'late', '[G] Late Grab - 02', '[2]', 'pending');")
+        })
+        .await;
+        let (state, client) = state_with(&db);
+        client.hold("old");
+        client.hold("late");
+
+        let answer = remove_series(State(state), AxumJson(form(id, true)))
+            .await
+            .expect("handler ok")
+            .0;
+
+        assert_eq!(answer["folder"], "removed", "{answer}");
+        assert_eq!(client.deletes(), ["old", "late"]);
+    }
+
+    /// The same for "delete files only": what was grabbed meanwhile is still
+    /// imported. A new release, the imported one again (`record_grab`), one
+    /// whose client only answers now (`AheadGrab::sent`), and a pack that
+    /// feeds another series too.
+    #[tokio::test]
+    async fn a_grab_made_while_only_the_files_are_deleted_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let (db, id) = with_grabs_during_the_folder_delete(root.path(), |id| {
+            format!(
+                "{INSERT_GRAB} VALUES ({id}, 'late', '[G] Late Grab - 02', '[2]', 'pending'); \
+                 {INSERT_GRAB} VALUES ({id}, 'old', '[G] Late Grab - 01', '[1]', 'pending'); \
+                 UPDATE grabbed_torrents SET state = 'pending' \
+                  WHERE hash = 'old' AND state = 'imported'; \
+                 UPDATE grabbed_torrents SET episode_numbers = '[3]' \
+                  WHERE hash = 'sent' AND state = 'pending'; \
+                 {INSERT_GRAB} VALUES ({id}, 'sent', '[G] Late Grab - 03', '[3]', 'pending'); \
+                 {INSERT_GRAB} VALUES ({id}, 'pack', '[G] Late Grab + Other', '[4]', 'pending'); \
+                 INSERT INTO grabbed_torrent_series (grab_id, series_id) \
+                  SELECT g.id, s.id FROM grabbed_torrents g, series s \
+                   WHERE g.hash = 'pack' AND s.title = 'Other Show';"
+            )
+        })
+        .await;
+        seed_series(&db, 2132, "Other Show").await;
+        seed_grabbed_torrent(&db, id, "sent", "[G] Late Grab - 03", &[3]).await;
+        let gone = seed_grabbed_torrent(&db, id, "gone", "[G] Late Grab - 05", &[5]).await;
+        let (state, client) = state_with(&db);
+        client.hold("old");
+        client.hold("gone");
+
+        let request = super::super::bulk::BulkDeleteRequest {
+            series_ids: vec![id],
+            delete_files: true,
+            remove_series: false,
+            add_exclusion: false,
+        };
+        let _ = super::super::bulk::bulk_delete(State(state), AxumJson(request)).await;
+
+        assert!(!root.path().join("Late Grab").exists());
+        assert_eq!(client.deletes().len(), 2, "{:?}", client.deletes());
+        let live: Vec<(String, String)> = sqlx::query_as(
+            "SELECT hash, episode_numbers FROM grabbed_torrents \
+             WHERE series_id = ? AND state = 'pending' ORDER BY hash",
+        )
+        .bind(id)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let grabbed = |hash: &str, episodes: &str| (hash.to_string(), episodes.to_string());
+        assert_eq!(
+            live,
+            [
+                grabbed("late", "[2]"),
+                grabbed("old", "[1]"),
+                grabbed("pack", "[4]"),
+                grabbed("sent", "[3]"),
+            ]
+        );
+        let gone = grabbed_torrents::get_by_id(&db, gone).await.unwrap();
+        assert_eq!(gone.unwrap().state, "removed");
+    }
+
     /// A picker open for the series (a paused preview torrent and its
     /// `pending_grabs` row) is closed by the removal.
     #[tokio::test]
@@ -1550,6 +1692,158 @@ mod shared_folder_tests {
         assert_eq!(library.remove().await["folder"], "kept");
         assert_eq!(library.left(), [&["Season 1"], &files[12..]].concat());
         anibridge::clear_cache_for_tests().await;
+    }
+
+    /// Both seasons in one folder, and only the second in the library. An
+    /// older version's grab of it left no history, so the scan files the first
+    /// season's episode 5 under that release, and another show's 7. What the
+    /// import itself recorded goes, under the first season's numbers too.
+    #[tokio::test]
+    async fn a_row_the_scan_wrote_does_not_make_the_first_season_the_series_own() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        for since in [
+            Since::Nothing,
+            Since::FilesDeleted,
+            Since::PackShared,
+            Since::PackSharedAndFilesDeleted,
+            Since::GrabbedForAnother,
+            Since::GrabbedUnderAnotherTitle,
+            Since::Unblocked,
+        ] {
+            remove_the_second_season_after_a_scan(since).await;
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// What became of the grab whose release the scan's rows name.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Since {
+        Nothing,
+        /// Its files were deleted once and are back: `removed`.
+        FilesDeleted,
+        /// It feeds another series, and goes to that one with the removal.
+        PackShared,
+        /// It went to the other series before.
+        PackSharedAndFilesDeleted,
+        /// The torrent was grabbed again, for another series.
+        GrabbedForAnother,
+        /// The torrent was grabbed again, from an indexer that names it
+        /// otherwise.
+        GrabbedUnderAnotherTitle,
+        /// It failed, and its blocklist entry was removed.
+        Unblocked,
+    }
+
+    async fn remove_the_second_season_after_a_scan(since: Since) {
+        anibridge::seed_tvdb_placements_for_tests(&[
+            (21507, 307375, 1, Some(0)),
+            (101338, 307375, 2, Some(0)),
+        ])
+        .await;
+        let imported = "Season 1/Mob Psycho 100 II - S01E10.mkv";
+        let stranger = "Season 1/Amagi Brilliant Park - S01E07.mkv";
+        let mut files = [OWN, SECOND_SEASON].concat();
+        files.extend([stranger, imported]);
+        let library = Library::with(&files, false).await;
+        sqlx::query(
+            "UPDATE series SET anilist_id = 101338, title = 'Mob Psycho 100 II', \
+             title_romaji = 'Mob Psycho 100 II', title_english = 'Mob Psycho 100 II', \
+             format = 'TV', episodes = 13, cumulative_offset_known = 1 WHERE id = ?",
+        )
+        .bind(library.id)
+        .execute(&library.db)
+        .await
+        .unwrap();
+        let pack = "[Judas] Mob Psycho 100 (Season 2) [BD 1080p]";
+        let all: Vec<i32> = (1..=13).collect();
+        let grab =
+            crate::test_support::seed_grabbed_torrent(&library.db, library.id, "b", pack, &all)
+                .await;
+        crate::models::grabbed_torrents::mark_imported(&library.db, grab)
+            .await
+            .unwrap();
+        // Episode 10 as the import records it. The grab did not know the
+        // group, as for a pack that also holds another series.
+        let unknown = crate::services::source::ClassificationResult::unknown();
+        episode_tags::record_grab(&library.db, library.id, 10, &unknown, pack, "", 1, true)
+            .await
+            .unwrap();
+        let landed = episode_tags::LandedFile {
+            release_title: pack,
+            release_group: "Judas",
+            quality_tag: "BD-1080p",
+            file_name: "Mob Psycho 100 II - S01E10.mkv",
+            size_bytes: 1024,
+            is_batch: true,
+        };
+        episode_tags::complete_grab_history(&library.db, library.id, 10, &landed)
+            .await
+            .unwrap();
+
+        let state = build_test_app_state(library.db.clone(), None);
+        crate::services::post_processing::scan_library_for_unclassified(&state).await;
+        let written: Vec<(i32, String)> = sqlx::query_as(
+            "SELECT episode_number, release_title FROM episode_grab_history \
+             WHERE series_id = ? AND release_group = '' ORDER BY episode_number",
+        )
+        .bind(library.id)
+        .fetch_all(&library.db)
+        .await
+        .unwrap();
+        for episode in [5, 7, 9] {
+            assert!(
+                written.contains(&(episode, pack.to_string())),
+                "the scan wrote no row for episode {episode}: {written:?}"
+            );
+        }
+        let not_its_own = ["Season 1", stranger, OWN[0], OWN[1]];
+        use crate::models::grabbed_torrents;
+        let other = seed_series(&library.db, 101339, "Other Show").await;
+        match since {
+            Since::Nothing | Since::FilesDeleted => {}
+            Since::PackShared | Since::PackSharedAndFilesDeleted => {
+                let route = grabbed_torrents::GrabSeriesRoute {
+                    grab_id: grab,
+                    series_id: other,
+                    file_indices: vec![20],
+                    episode_numbers: vec![1],
+                    matched_subtitle: String::new(),
+                    episode_offset: 0,
+                };
+                grabbed_torrents::record_grab_series_routes(&library.db, &[route])
+                    .await
+                    .unwrap();
+            }
+            Since::GrabbedForAnother | Since::GrabbedUnderAnotherTitle => {
+                let (title, series) = match since {
+                    Since::GrabbedForAnother => (pack, other),
+                    _ => ("Mob Psycho 100 S02 1080p BluRay", library.id),
+                };
+                let again =
+                    grabbed_torrents::record_grab(&library.db, "b", title, series, &all, true);
+                assert_eq!(again.await.unwrap(), Some(grab));
+            }
+            Since::Unblocked => {
+                grabbed_torrents::mark_failed(&library.db, grab)
+                    .await
+                    .unwrap();
+                grabbed_torrents::remove(&library.db, grab).await.unwrap();
+            }
+        }
+        if matches!(
+            since,
+            Since::FilesDeleted | Since::PackSharedAndFilesDeleted
+        ) {
+            library.bulk_delete(false).await;
+            assert_eq!(library.left(), not_its_own, "{since:?}");
+            for file in SECOND_SEASON {
+                library.put(file);
+            }
+        }
+
+        let answer = library.remove().await;
+        assert_eq!(answer["folder"], "kept", "{since:?}: {answer}");
+        assert_eq!(library.left(), not_its_own, "{since:?}");
     }
 
     /// A season on a mount that dropped reads as an empty folder: the scan

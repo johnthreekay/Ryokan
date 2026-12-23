@@ -514,6 +514,32 @@ async fn a_pack_of_two_series_is_imported_whole_when_every_file_is_filed() {
     assert_eq!(deleted, vec!["bothland".to_string()]);
 }
 
+/// A pack routed at import has rows with no release group. The import knows
+/// it, and only its rows have one (`ReleaseNames::imported_for_sure`).
+#[tokio::test]
+async fn an_import_fills_in_the_group_a_routed_grab_left_out() {
+    use crate::models::episode_tags::record_grab;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, other) = two_series_pack("nogroup").await;
+    let unknown = crate::services::source::ClassificationResult::unknown();
+    record_grab(&fx.db, other, 2, &unknown, TWO_SERIES_PACK, "", 0, true)
+        .await
+        .unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert!(other_show_landed(&fx));
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT state, release_group, file_name FROM episode_grab_history WHERE series_id = ?",
+    )
+    .bind(other)
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    let landed = "Other Show - S01E02.mkv";
+    assert_eq!(rows, [("completed".into(), "G".into(), landed.into())]);
+}
+
 /// The pack's own series is removed while it downloads. Its file is
 /// filed nowhere, so the import is partial and the download stays.
 #[tokio::test]

@@ -2654,6 +2654,25 @@ pub async fn imported_grabs_for_series(
         .collect())
 }
 
+/// The title of every grab of the series (routes included), whatever became
+/// of it.
+pub async fn titles_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let titles: Vec<String> = sqlx::query_scalar(
+        "SELECT torrent_name FROM grabbed_torrents WHERE series_id = ?1
+         UNION
+         SELECT g.torrent_name FROM grabbed_torrents g
+         JOIN grabbed_torrent_series r ON r.grab_id = g.id
+         WHERE r.series_id = ?1",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await?;
+    Ok(titles.into_iter().collect())
+}
+
 /// Remove a grabbed torrent record entirely.
 pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM grabbed_torrents WHERE id = ?")
@@ -2702,19 +2721,24 @@ pub async fn hash_in_use_elsewhere(
 /// and `routed_files_only` is set so the departing series' files aren't
 /// filed under the new owner. A `failed` grab is the departing series'
 /// blocklist entry and goes with it. Returns how many were handed over.
+///
+/// `up_to`: the newest grab it takes ([`last_id`]), for a series that stays.
+/// A pack grabbed for it since then is still its own.
 pub async fn hand_shared_grabs_to_siblings(
     db: &SqlitePool,
     series_id: i64,
+    up_to: Option<i64>,
 ) -> Result<u64, sqlx::Error> {
     let shared: Vec<(i64, i64, String)> = sqlx::query_as(
         "SELECT g.id, r.series_id, r.episode_numbers \
          FROM grabbed_torrents g \
          JOIN grabbed_torrent_series r ON r.grab_id = g.id \
-         WHERE g.series_id = ? AND g.state IN ('pending', 'imported') AND r.series_id != ? \
+         WHERE g.series_id = ?1 AND g.state IN ('pending', 'imported') AND r.series_id != ?1 \
+           AND (?2 IS NULL OR g.id <= ?2) \
          ORDER BY g.id, r.series_id",
     )
     .bind(series_id)
-    .bind(series_id)
+    .bind(up_to)
     .fetch_all(db)
     .await?;
     let mut handed = 0;
@@ -2842,28 +2866,51 @@ pub async fn get_all_for_series(
         .collect())
 }
 
-/// Delete every grab row of a series, after its downloads were deleted
-/// from the clients.
-pub async fn delete_all_for_series(db: &SqlitePool, series_id: i64) -> Result<u64, sqlx::Error> {
-    let result = sqlx::query("DELETE FROM grabbed_torrents WHERE series_id = ?")
-        .bind(series_id)
-        .execute(db)
-        .await?;
+/// The newest grab's id, 0 with no grab. Ids are never used again, so every
+/// grab recorded later has a higher one.
+pub async fn last_id(db: &SqlitePool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM grabbed_torrents")
+        .fetch_one(db)
+        .await
+}
+
+/// Delete the series' ended grabs up to `up_to` ([`last_id`]), when it goes
+/// itself. A live one is newer than its cleanup, or could not be handed to
+/// the sibling it feeds: `series::remove_listing_live_grabs` answers with it.
+pub async fn delete_ended_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+    up_to: i64,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM grabbed_torrents \
+         WHERE series_id = ? AND id <= ? AND state NOT IN ('pending', 'imported')",
+    )
+    .bind(series_id)
+    .bind(up_to)
+    .execute(db)
+    .await?;
     Ok(result.rows_affected())
 }
 
-/// The series' downloads are gone but the series stays: mark its live
-/// grabs `removed`. Unlike [`delete_all_for_series`] the rows stay, so
-/// the history keeps its trail and `failed` rows keep blocking.
+/// The series' downloads are gone: mark its live grabs up to `up_to`
+/// ([`last_id`]) `removed`. The rows stay, so the history keeps its trail,
+/// `failed` rows keep blocking, and the grabs' titles still say which files
+/// the library scan only filed under them. A pack that also feeds another
+/// series is left for [`hand_shared_grabs_to_siblings`].
 pub async fn mark_live_removed_for_series(
     db: &SqlitePool,
     series_id: i64,
+    up_to: i64,
 ) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE grabbed_torrents SET state = 'removed'
-         WHERE series_id = ? AND state IN ('pending', 'imported')",
+         WHERE series_id = ?1 AND id <= ?2 AND state IN ('pending', 'imported')
+           AND NOT EXISTS (SELECT 1 FROM grabbed_torrent_series r
+                            WHERE r.grab_id = grabbed_torrents.id AND r.series_id != ?1)",
     )
     .bind(series_id)
+    .bind(up_to)
     .execute(db)
     .await?;
     Ok(result.rows_affected())

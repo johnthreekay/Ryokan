@@ -2,7 +2,7 @@
 //! and the classify scan that writes tag rows for library files missing a
 //! confident one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use futures_util::{StreamExt, stream};
@@ -114,6 +114,9 @@ pub(crate) struct ReleaseNames {
     records: HashMap<i32, Vec<episode_tags::FileRecord>>,
     /// Newest first, a release of specials that lists no episode left out.
     imported_grabs: Vec<(String, Vec<i32>)>,
+    /// Every grab's, ended ones too: a row the scan filed under one outlives
+    /// its `imported` state. `None` when they could not be read.
+    grab_titles: Option<HashSet<String>>,
 }
 
 fn stem_of(name: &str) -> &str {
@@ -144,6 +147,9 @@ impl ReleaseNames {
                 .await
                 .unwrap_or_default(),
             imported_grabs,
+            grab_titles: grabbed_torrents::titles_for_series(db, series_id)
+                .await
+                .ok(),
         }
     }
 
@@ -208,28 +214,28 @@ impl ReleaseNames {
         })
     }
 
-    /// True when an import of the series left this file, by the history.
-    pub(crate) fn imported(&self, file: &media::EpisodeFile) -> bool {
-        self.under_a_release(file).next().is_some()
-    }
-
-    /// [`Self::imported`] by a row only an import can have written, for a
-    /// file whose name leaves its episode open. The scan and Reclassify file
-    /// what they find in an episode's place under that episode's release
+    /// Whether an import of the series left this file, by a history row only
+    /// an import can have written. What it is asked for is whether a file may
+    /// be deleted or replaced although its name says another season's, another
+    /// show's or no certain episode. The scan and Reclassify file what they
+    /// find in an episode's place under that episode's release
     /// ([`Self::release_of`]), which is no word on what the file is. They
     /// write no group, and a grab's row has its release's. A row with none
-    /// counts where its title is no grab's and no other file's of the
-    /// episode: Library Import's, which keeps the name the file came with.
+    /// counts where its title is no grab's and no other file's: Library
+    /// Import's, which keeps the name the file came with. The scan's row
+    /// outlives the grab (its pack handed to another series, its blocklist
+    /// entry removed), so the other files are asked too.
     pub(crate) fn imported_for_sure(&self, file: &media::EpisodeFile) -> bool {
         let stem = stem_of(&file.filename);
         self.under_a_release(file).any(|row| {
-            let same_release = |title: &str| title == row.release_title;
             !row.release_group.is_empty()
-                || !self.imported_grabs.iter().any(|(t, _)| same_release(t))
-                    && !self
-                        .records(file.episode_number)
-                        .iter()
-                        .any(|r| same_release(&r.release_title) && stem_of(&r.file_name) != stem)
+                || self
+                    .grab_titles
+                    .as_ref()
+                    .is_some_and(|titles| !titles.contains(&row.release_title))
+                    && !self.records.values().flatten().any(|r| {
+                        r.release_title == row.release_title && stem_of(&r.file_name) != stem
+                    })
         })
     }
 

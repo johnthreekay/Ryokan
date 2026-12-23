@@ -921,6 +921,44 @@ fn brackets_are_the_titles_only_in_the_whole_title() {
     }
 }
 
+/// The library scan files the first season's episode under the release of
+/// the series' own pack, when that left no history. That row is no import,
+/// so an upgrade still leaves the file.
+#[tokio::test]
+async fn an_upgrade_leaves_a_first_seasons_file_the_scan_filed_under_a_release() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let fx = youjo_senki_2_grab("sequelscanned").await;
+    let dir = fx.media_root.path().join("Show Title");
+    let [untagged, theirs, translated] = FIRST_SEASONS_EPISODE_2;
+    for name in [untagged, translated] {
+        std::fs::remove_file(dir.join(name)).unwrap();
+    }
+    let pack = "[Group] Youjo Senki II (Batch) [480p]";
+    let eps = [1, 2];
+    let grab = crate::test_support::seed_grabbed_torrent(&fx.db, fx.series_id, "pack", pack, &eps);
+    crate::models::grabbed_torrents::mark_imported(&fx.db, grab.await)
+        .await
+        .unwrap();
+    post_processing::scan_library_for_unclassified(&fx.state).await;
+    let row: (String, String, String) = sqlx::query_as(
+        "SELECT release_title, release_group, file_name FROM episode_grab_history \
+         WHERE series_id = ? AND episode_number = 2",
+    )
+    .bind(fx.series_id)
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(row, (pack.into(), String::new(), theirs.into()));
+    let old = write_beside(&fx, "Season 1/Youjo Senki II - S01E02.mkv");
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(!old.exists(), "the series' own old file is still there");
+    assert!(dir.join(theirs).exists(), "the first season's went too");
+}
+
 /// Whose a file is that says no season: judged against the rest of the
 /// franchise, and never the series' on a guess.
 #[test]

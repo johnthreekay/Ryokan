@@ -1956,7 +1956,12 @@ async fn only_a_live_grab_is_handed_to_a_sibling() {
         ids.push(id);
     }
 
-    assert_eq!(hand_shared_grabs_to_siblings(&db, parent).await.unwrap(), 1);
+    assert_eq!(
+        hand_shared_grabs_to_siblings(&db, parent, None)
+            .await
+            .unwrap(),
+        1
+    );
 
     let live = get_by_id(&db, ids[0]).await.unwrap().unwrap();
     assert_eq!((live.series_id, live.state.as_str()), (sibling, "imported"));

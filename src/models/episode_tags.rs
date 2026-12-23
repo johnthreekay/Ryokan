@@ -1000,7 +1000,9 @@ pub struct LandedFile<'a> {
 ///
 /// A grab that wrote no row (the file picker writes none for an episode
 /// with a file on disk) gets one here, so the file's release is known. A
-/// `completed` row is not written twice.
+/// `completed` row is not written twice. A row whose group the grab did not
+/// know (a pack's, for another series it also holds) gets it here: the group
+/// is what tells an import's row from the library scan's.
 pub async fn complete_grab_history(
     db: &SqlitePool,
     series_id: i64,
@@ -1011,7 +1013,8 @@ pub async fn complete_grab_history(
         "UPDATE episode_grab_history
          SET state = 'completed',
              file_name = ?,
-             size_bytes = CASE WHEN COALESCE(is_batch, 0) = 1 THEN size_bytes ELSE ? END
+             size_bytes = CASE WHEN COALESCE(is_batch, 0) = 1 THEN size_bytes ELSE ? END,
+             release_group = CASE WHEN release_group = '' THEN ? ELSE release_group END
          WHERE id = (
              SELECT id FROM episode_grab_history
              WHERE series_id = ? AND episode_number = ? AND state = 'grabbed'
@@ -1022,6 +1025,7 @@ pub async fn complete_grab_history(
     )
     .bind(landed.file_name)
     .bind(landed.size_bytes)
+    .bind(landed.release_group)
     .bind(series_id)
     .bind(episode_number)
     .bind(landed.release_title)

@@ -379,7 +379,7 @@ impl OwnSeason {
         let counts_on =
             matches!(whose.owner, Owner::Series { .. }) && whose.first != file.episode_number;
         if counts_on || self.titles_its_folder(file) {
-            return names.imported(file) || !shares.gives_away(season.unwrap_or(1), file);
+            return names.imported_for_sure(file) || !shares.gives_away(season.unwrap_or(1), file);
         }
         let has_it = shares.has(season.unwrap_or(1), file);
         self.deletes_of(file, season, has_it, names)
@@ -398,7 +398,7 @@ impl OwnSeason {
         match self.owner(season, file.episode_number, file.episode_last) {
             Owner::Series { .. } => {
                 let first_seasons = self.later && season.is_none_or(|season| season == 1);
-                names.imported(file)
+                names.imported_for_sure(file)
                     || has_it.unwrap_or(!first_seasons || self.names_its_season(file))
             }
             Owner::Unclear => season.is_some_and(|season| {
