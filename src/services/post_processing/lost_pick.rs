@@ -7,10 +7,10 @@
 //! and as all that it wants is there, it reads as complete.
 
 use super::is_video_file;
+use crate::models::grabbed_torrents;
 use crate::models::log::LogCategory;
-use crate::models::{episode_tags, grabbed_torrents};
 use crate::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
-use crate::services::{datetime, logger};
+use crate::services::{datetime, grab_end, logger};
 
 /// Tell the client the ticked files again when a restart lost them, or end
 /// a grab whose row does not hold them. `true` when that settled the grab
@@ -106,20 +106,9 @@ pub(super) async fn send_again(
 /// The torrent stays in the client: it downloads nothing, and the same
 /// release picked again starts it.
 async fn end(db: &sqlx::SqlitePool, grab: &grabbed_torrents::GrabbedTorrent) {
-    if !grabbed_torrents::mark_removed_if_pending(db, grab.id)
-        .await
-        .unwrap_or(false)
-    {
+    if !grab_end::end(db, grab, grabbed_torrents::End::Removed).await {
         return;
     }
-    let _ = episode_tags::end_rows_of_grab(
-        db,
-        grab.id,
-        grab.series_id,
-        &grab.torrent_name,
-        episode_tags::GrabEnd::Removed,
-    )
-    .await;
     logger::warn(
         db,
         LogCategory::PostProcess,

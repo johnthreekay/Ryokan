@@ -619,7 +619,8 @@ async fn end_grab_removed_from(state: &AppState, client_id: i64, hash: &str) {
     };
     if grab.download_client_id == Some(client_id) && grab.verification.as_deref() != Some("misgrab")
     {
-        super::grab::end_lost_grab(&state.db, &grab, "removed on the Downloads page").await;
+        crate::services::grab_end::end_lost(&state.db, &grab, "removed on the Downloads page")
+            .await;
     }
 }
 

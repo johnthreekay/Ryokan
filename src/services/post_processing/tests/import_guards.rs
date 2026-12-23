@@ -2600,7 +2600,7 @@ async fn a_grab_cancelled_during_the_pass_is_not_marked_done_with_post_processin
 /// so: the cancel is told the grab is being imported and changes nothing.
 #[tokio::test]
 async fn a_grab_being_filed_cannot_be_ended() {
-    use grabbed_torrents::{Ended, Ending};
+    use grabbed_torrents::{End, Ended};
 
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let files = ["[New] Show Title - 01 (1080p).mkv"];
@@ -2630,10 +2630,10 @@ async fn a_grab_being_filed_cannot_be_ended() {
         "the file is placed"
     );
     assert_eq!(grab_state(&fx, fx.grab_id).await, "pending");
-    let cancel = grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, Ending::Removed)
+    let cancel = grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, End::Removed)
         .await
         .unwrap();
-    let mark_failed = grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, Ending::Failed)
+    let mark_failed = grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, End::Failed(""))
         .await
         .unwrap();
     held.go.notify_one();
@@ -2644,7 +2644,7 @@ async fn a_grab_being_filed_cannot_be_ended() {
     assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
     // Done with, the gate is free again, and the grab is nobody's to end.
     assert_eq!(
-        grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, Ending::Removed)
+        grabbed_torrents::end_unless_filing(&fx.db, fx.grab_id, End::Removed)
             .await
             .unwrap(),
         Ended::NotPending

@@ -23,12 +23,12 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
-use crate::models::grabbed_torrents::{self, GrabbedTorrent};
+use crate::models::grabbed_torrents;
 use crate::models::log::LogCategory;
-use crate::models::{episode_tags, pending_grabs};
+use crate::models::pending_grabs;
 use crate::services::download_client::{self, AddOutcome};
 use crate::services::post_processing::single_entry::{self, PackFile};
-use crate::services::{grab_commit, library_add, logger};
+use crate::services::{grab_commit, grab_end, library_add, logger};
 
 /// POST body for `/api/grab/preview`.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -620,7 +620,8 @@ async fn add_for_preview(
             )),
         };
     }
-    let lost = grab_without_download(&state.db, &*client, dispatch_client_id, &info_hash).await;
+    let lost =
+        grab_end::without_download(&state.db, &*client, dispatch_client_id, &info_hash).await;
     let ended = || {
         (
             StatusCode::GATEWAY_TIMEOUT,
@@ -643,7 +644,7 @@ async fn add_for_preview(
     // Both have to say so: a list can miss a torrent added a moment ago,
     // and an add can call a torrent new that is still loading.
     if we_added && let Some(grab) = lost {
-        end_lost_grab(
+        grab_end::end_lost(
             &state.db,
             &grab,
             "not found in client when the release was picked again",
@@ -1372,112 +1373,6 @@ pub async fn grab_confirm(
         link_status,
         series_title,
     }))
-}
-
-/// How old a grab is before a client that doesn't list it has lost it.
-/// qBittorrent and rTorrent fetch a `.torrent` link after answering the
-/// add, so the download shows up moments later.
-const GRAB_ARRIVAL_SECS: i64 = 5;
-
-/// The `pending` grab of this release when `client` no longer has its
-/// download: removed in the client's own UI a moment ago, and no reconcile
-/// has ended the row yet. Asked before the release is added again, which
-/// puts the hash back and hides the loss from every reconcile.
-///
-/// `None` when in doubt: a client that can't say (it is restarting), or a
-/// grab that went to another client. A held misgrab is the misgrab
-/// sweep's to end.
-async fn grab_without_download(
-    db: &sqlx::SqlitePool,
-    client: &dyn crate::services::download_client::DownloadClient,
-    client_id: i64,
-    info_hash: &str,
-) -> Option<GrabbedTorrent> {
-    let pending = || async {
-        grabbed_torrents::get_pending_by_hash(db, info_hash)
-            .await
-            .ok()
-            .flatten()
-    };
-    // A grab whose client has not answered yet has its row and no torrent.
-    let series_id = pending().await?.series_id;
-    drop(grabbed_torrents::close_series_gate(db, series_id).await);
-    let grab = pending().await?;
-    if grab.download_client_id != Some(client_id) || grab.verification.as_deref() == Some("misgrab")
-    {
-        return None;
-    }
-    let gone = || async { matches!(client.held(info_hash).await, Ok(None)) };
-    if !gone().await {
-        return None;
-    }
-    let age = crate::services::datetime::sqlite_age_secs(&grab.grabbed_at)?;
-    if age < GRAB_ARRIVAL_SECS {
-        let wait = (GRAB_ARRIVAL_SECS - age.max(0)) as u64;
-        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-        if !gone().await {
-            return None;
-        }
-    }
-    Some(grab)
-}
-
-/// End the series' own grab of a release its client no longer has, for a
-/// path that grabs the release again with no picker. Called before that
-/// grab's row is written: joined to the old row, the release would be added
-/// plainly and all of a pack would download.
-///
-/// The picker also waits for its add to call the release new. An add that
-/// narrows does not say, so this goes by the client's word alone.
-pub(crate) async fn end_own_grab_if_lost(
-    db: &sqlx::SqlitePool,
-    client: &dyn crate::services::download_client::DownloadClient,
-    client_id: i64,
-    series_id: Option<i64>,
-    info_hash: &str,
-) {
-    let holder = grabbed_torrents::pending_series_for_hash(db, info_hash).await;
-    if holder.is_none() || holder != series_id {
-        return;
-    }
-    if let Some(grab) = grab_without_download(db, client, client_id, info_hash).await {
-        end_lost_grab(
-            db,
-            &grab,
-            "not found in client when the release was grabbed again",
-        )
-        .await;
-    }
-}
-
-/// End a grab whose download has left its client, as the reconcile would.
-/// `how` says in the log how that is known.
-///
-/// Left `pending`, it would pass for the owner of the same release picked
-/// again: Confirm would skip no unticked file, closing the picker would
-/// start the whole release, and the pick would go to the client the old
-/// download was in.
-pub(crate) async fn end_lost_grab(db: &sqlx::SqlitePool, grab: &GrabbedTorrent, how: &str) {
-    let ended =
-        grabbed_torrents::end_unless_filing(db, grab.id, grabbed_torrents::Ending::Removed).await;
-    if !matches!(ended, Ok(grabbed_torrents::Ended::Yes)) {
-        return;
-    }
-    let _ = episode_tags::end_rows_of_grab(
-        db,
-        grab.id,
-        grab.series_id,
-        &grab.torrent_name,
-        episode_tags::GrabEnd::Removed,
-    )
-    .await;
-    logger::info(
-        db,
-        LogCategory::Grab,
-        &format!("Item removed from download client: '{}'", grab.torrent_name),
-        &format!("Marking as removed ({how})"),
-    )
-    .await;
 }
 
 /// Take the torrent a preview added out of its client, for a preview that

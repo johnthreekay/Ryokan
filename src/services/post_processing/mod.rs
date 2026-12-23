@@ -5,7 +5,8 @@ use std::sync::LazyLock;
 use sqlx::SqlitePool;
 
 use crate::AppState;
-use crate::models::grabbed_torrents::gate_key;
+use crate::models::episode_tags::GrabEnd;
+use crate::models::grabbed_torrents::{End, gate_key};
 use crate::models::log::LogCategory;
 use crate::models::{
     config, episode_tags, grabbed_torrents, local_metadata, metadata_cache, series,
@@ -16,7 +17,7 @@ use crate::services::jellyfin::MetadataFiles;
 use crate::services::library_root::media_root_is_there;
 use crate::services::numbering::Numbering;
 use crate::services::source::{self, SeriesContext};
-use crate::services::{cour_tags, grab_narrowing, logger, media, naming, nfo, plexmatch};
+use crate::services::{cour_tags, grab_end, grab_narrowing, logger, media, naming, nfo, plexmatch};
 
 mod artwork_copy;
 pub mod client_cleanup;
@@ -3272,7 +3273,7 @@ async fn import_pending(
                 }
                 // The failed episodes' `grabbed` rows fail; landed ones are
                 // `completed` already.
-                fail_grab_tags(state, grab).await;
+                let _ = grab_end::end_rows(&state.db, grab, GrabEnd::Failed).await;
             }
             Ok(ImportOutcome::AllFailed {
                 failed_episodes,
@@ -3297,14 +3298,12 @@ async fn import_pending(
                     ),
                 )
                 .await;
-                let ended = if behind_dead_links {
-                    grabbed_torrents::give_up_if_pending(&state.db, grab.id).await
+                let how = if behind_dead_links {
+                    End::GivenUp
                 } else {
-                    grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "").await
+                    End::Failed("")
                 };
-                if ended.unwrap_or(false) {
-                    fail_grab_tags(state, grab).await;
-                }
+                grab_end::end(&state.db, grab, how).await;
             }
             Ok(ImportOutcome::NotAnUpgrade {
                 refused_episodes,
@@ -3335,23 +3334,16 @@ async fn import_pending(
                     ),
                 )
                 .await;
-                let ended = if settings_changed {
-                    grabbed_torrents::give_up_if_pending(&state.db, grab.id).await
+                let how = if settings_changed {
+                    End::GivenUp
                 } else {
-                    grabbed_torrents::mark_failed_if_pending(
-                        &state.db,
-                        grab.id,
-                        NOT_AN_UPGRADE_REASON,
-                    )
-                    .await
+                    End::Failed(NOT_AN_UPGRADE_REASON)
                 };
-                if ended.unwrap_or(false) {
-                    if measured != source::Resolution::Unknown {
-                        let _ =
-                            grabbed_torrents::set_measured_resolution(&state.db, grab.id, measured)
-                                .await;
-                    }
-                    fail_grab_tags(state, grab).await;
+                if grab_end::end(&state.db, grab, how).await
+                    && measured != source::Resolution::Unknown
+                {
+                    let _ = grabbed_torrents::set_measured_resolution(&state.db, grab.id, measured)
+                        .await;
                 }
             }
             Ok(ImportOutcome::Unusable { refused_episodes }) => {
@@ -3370,16 +3362,7 @@ async fn import_pending(
                     ),
                 )
                 .await;
-                if grabbed_torrents::mark_failed_if_pending(
-                    &state.db,
-                    grab.id,
-                    UNUSABLE_FILE_REASON,
-                )
-                .await
-                .unwrap_or(false)
-                {
-                    fail_grab_tags(state, grab).await;
-                }
+                grab_end::end(&state.db, grab, End::Failed(UNUSABLE_FILE_REASON)).await;
             }
             Ok(ImportOutcome::Ended) => {}
             Ok(ImportOutcome::ScriptAtWork { file }) => {
@@ -3525,11 +3508,7 @@ async fn import_pending(
                     &e,
                 )
                 .await;
-                if grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "")
-                    .await
-                    .unwrap_or(false)
-                {
-                    fail_grab_tags(state, grab).await;
+                if grab_end::end(&state.db, grab, End::Failed("")).await {
                     // The whole download, so no file of it was named yet.
                     crate::services::notifications::emit_import_failed(
                         state,
@@ -3648,21 +3627,6 @@ fn what_failed(episodes: &[i32], specials: &[String]) -> String {
         (0, s) => counted(s, "special"),
         (e, s) => format!("{} and {}", counted(e, "episode"), counted(s, "special")),
     }
-}
-
-/// Fail the `grabbed` rows a failed grab wrote, for every series it fed
-/// (`episode_tags::end_rows_of_grab`), or the episodes read as downloading
-/// and no search takes them. Only rows still `grabbed` under this
-/// release's title change.
-async fn fail_grab_tags(state: &AppState, grab: &grabbed_torrents::GrabbedTorrent) {
-    let _ = episode_tags::end_rows_of_grab(
-        &state.db,
-        grab.id,
-        grab.series_id,
-        &grab.torrent_name,
-        episode_tags::GrabEnd::Failed,
-    )
-    .await;
 }
 
 /// A full import can still leave episodes its grab named but its download
@@ -3799,24 +3763,8 @@ async fn escalate_if_stalled(
         return;
     }
     let stuck_hours = age_secs / 3600;
-    match grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, IMPORT_STALLED_REASON).await
-    {
-        Ok(true) => {}
-        // No longer pending: not this function's to fail.
-        Ok(false) => return,
-        Err(e) => {
-            logger::error(
-                &state.db,
-                LogCategory::PostProcess,
-                &format!(
-                    "Failed to mark stalled import '{}' failed",
-                    grab.torrent_name
-                ),
-                &e.to_string(),
-            )
-            .await;
-            return;
-        }
+    if !grab_end::end(&state.db, grab, End::Failed(IMPORT_STALLED_REASON)).await {
+        return;
     }
     // After the write, so the line is true and fires once.
     logger::warn(
@@ -3832,7 +3780,6 @@ async fn escalate_if_stalled(
         ),
     )
     .await;
-    fail_grab_tags(state, grab).await;
     crate::services::notifications::emit_import_failed(
         state,
         grab.series_id,
@@ -3871,10 +3818,7 @@ async fn give_up_if_never_told_apart(
     if age_secs <= cfg.import_stall_hours.saturating_mul(3600) {
         return;
     }
-    if !grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
-        .await
-        .unwrap_or(false)
-    {
+    if !grab_end::end(&state.db, grab, End::Removed).await {
         return;
     }
     logger::warn(
@@ -3889,14 +3833,6 @@ async fn give_up_if_never_told_apart(
             "The indexer gave no info-hash and no download in the client could be matched to the grab. Nothing was removed from the download client and the release is not blocklisted; the episode can be searched again. series_id={} grab_id={} limit_hours={}",
             grab.series_id, grab.id, cfg.import_stall_hours
         ),
-    )
-    .await;
-    let _ = episode_tags::end_rows_of_grab(
-        &state.db,
-        grab.id,
-        grab.series_id,
-        &grab.torrent_name,
-        episode_tags::GrabEnd::Removed,
     )
     .await;
 }
@@ -3950,22 +3886,9 @@ async fn find_or_end_missing(
         unlabeled::Missing::Wait => return None,
         unlabeled::Missing::Gone => {}
     }
-    if grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
-        || !grabbed_torrents::end_if_gone(&state.db, grab)
-            .await
-            .unwrap_or(false)
-    {
+    if !grab_end::end_if_gone(&state.db, grab).await {
         return None;
     }
-    // Only this grab's rows, never by episode number.
-    let _ = episode_tags::end_rows_of_grab(
-        &state.db,
-        grab.id,
-        grab.series_id,
-        &grab.torrent_name,
-        episode_tags::GrabEnd::Removed,
-    )
-    .await;
     // Last: the client may be slow to answer.
     let mut detail = "Marking as removed (not found in client)".to_string();
     if let Some(id) = grab.download_client_id
@@ -4024,18 +3947,12 @@ async fn end_failed_download(
     // Ended the same way as a failed download, but off the blocklist.
     let not_fetched =
         torrent.state_kind == crate::services::download_client::DownloadItemState::NotFetched;
-    let ended = if not_fetched {
-        grabbed_torrents::mark_not_fetched_if_pending(&state.db, grab.id).await
+    let how = if not_fetched {
+        End::NotFetched
     } else {
-        grabbed_torrents::mark_failed_if_pending(
-            &state.db,
-            grab.id,
-            crate::services::redownload::CLIENT_ERROR_REASON,
-        )
-        .await
+        End::Failed(crate::services::redownload::CLIENT_ERROR_REASON)
     };
-    // What follows happens only when this write landed.
-    if !ended.unwrap_or(false) {
+    if !grab_end::end(&state.db, grab, how).await {
         return false;
     }
     let _ = grabbed_torrents::stamp_failed_in(&state.db, grab.id, pass).await;
@@ -4060,7 +3977,6 @@ async fn end_failed_download(
         &format!("state={} kind={:?}", torrent.state, torrent.state_kind),
     )
     .await;
-    fail_grab_tags(state, grab).await;
     crate::services::notifications::emit_import_failed(
         state,
         grab.series_id,

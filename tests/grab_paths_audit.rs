@@ -1,7 +1,10 @@
-//! Every grab goes through `services::grab_send`, which writes its row
-//! before the client is asked, asks whether the series is still there, and
-//! hands over the source indexer's seed rules. A path of its own forgets one
-//! of them: a tracker's ratio is ignored, or a download has no row.
+//! Every grab goes through `services::grab_send` and ends through
+//! `services::grab_end`.
+//!
+//! The first writes its row before the client is asked, asks whether the
+//! series is still there, and hands over the source indexer's seed rules. A
+//! path of its own forgets one of them: a tracker's ratio is ignored, or a
+//! download has no row. The second ends the grab's episode rows with it.
 //!
 //! This reads the source and fails where one of the steps is called from
 //! anywhere else. Test code is left out: a file is read up to its first test
@@ -52,6 +55,22 @@ const STEPS: &[(&str, &[(&str, &str)])] = &[
                 "`stamp_seed_rules` joins the two steps",
             ),
             ("src/models/grabbed_torrents/mod.rs", "where it is defined"),
+        ],
+    ),
+    // Ended without its episode rows, a grab leaves them reading as
+    // downloading for good.
+    (
+        "end_pending(",
+        &[
+            ("src/services/grab_end.rs", "the one way"),
+            ("src/models/grabbed_torrents/mod.rs", "where it is defined"),
+        ],
+    ),
+    (
+        "end_rows_of_grab(",
+        &[
+            ("src/services/grab_end.rs", "the one way"),
+            ("src/models/episode_tags.rs", "where it is defined"),
         ],
     ),
 ];
@@ -109,7 +128,7 @@ fn production_sources() -> Vec<(String, String)> {
 }
 
 #[test]
-fn every_grab_goes_through_grab_send() {
+fn every_grab_is_sent_and_ended_in_one_place() {
     let sources = production_sources();
     assert!(sources.len() > 100, "the source tree was not found");
     let calls = |step: &str| -> Vec<&str> {
@@ -124,7 +143,9 @@ fn every_grab_goes_through_grab_send() {
         let callers = calls(step);
         for caller in &callers {
             if !allowed.iter().any(|(path, _)| path == caller) {
-                wrong.push(format!("{caller} calls {step}: use `services::grab_send`"));
+                wrong.push(format!(
+                    "{caller} calls {step}: use `services::grab_send` or `services::grab_end`"
+                ));
             }
         }
         // A step that was renamed, or a path that is gone, would leave this

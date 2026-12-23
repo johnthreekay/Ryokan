@@ -1181,7 +1181,7 @@ async fn a_failed_grab_keeps_its_reason_and_is_blocklisted() {
         .unwrap()
         .unwrap();
     assert!(
-        mark_failed_if_pending(&db, id, "import_stalled")
+        end_pending(&db, id, End::Failed("import_stalled"))
             .await
             .unwrap()
     );
@@ -1801,9 +1801,9 @@ async fn the_guarded_writes_change_a_pending_grab_only() {
 
     // Imported since the caller read it as pending: neither write lands.
     mark_imported(&db, id).await.unwrap();
-    assert!(!mark_removed_if_pending(&db, id).await.unwrap());
+    assert!(!end_pending(&db, id, End::Removed).await.unwrap());
     assert!(
-        !mark_failed_if_pending(&db, id, "client_error")
+        !end_pending(&db, id, End::Failed("client_error"))
             .await
             .unwrap()
     );
@@ -1811,7 +1811,7 @@ async fn the_guarded_writes_change_a_pending_grab_only() {
 
     // Cancelled since: a failure does not put it on the blocklist.
     mark_removed(&db, id).await.unwrap();
-    assert!(!mark_failed_if_pending(&db, id, "").await.unwrap());
+    assert!(!end_pending(&db, id, End::Failed("")).await.unwrap());
     assert_eq!(state_of(&db, id).await.0, "removed");
 
     // Still pending: both work as the unguarded ones do.
@@ -1821,7 +1821,7 @@ async fn the_guarded_writes_change_a_pending_grab_only() {
         .await
         .unwrap();
     assert!(
-        mark_failed_if_pending(&db, id, "client_error")
+        end_pending(&db, id, End::Failed("client_error"))
             .await
             .unwrap()
     );
@@ -1834,7 +1834,7 @@ async fn the_guarded_writes_change_a_pending_grab_only() {
         .execute(&db)
         .await
         .unwrap();
-    assert!(mark_removed_if_pending(&db, id).await.unwrap());
+    assert!(end_pending(&db, id, End::Removed).await.unwrap());
     assert_eq!(state_of(&db, id).await.0, "removed");
 }
 
@@ -1859,7 +1859,7 @@ async fn a_grab_is_ended_or_filed_never_both() {
     let filing = begin_filing(&db, filed)
         .await
         .expect("pending, so the import's");
-    for ending in [Ending::Removed, Ending::Failed] {
+    for ending in [End::Removed, End::Failed("")] {
         assert_eq!(
             end_unless_filing(&db, filed, ending).await.unwrap(),
             Ended::BeingImported
@@ -1869,7 +1869,9 @@ async fn a_grab_is_ended_or_filed_never_both() {
     // Another grab is not held by it.
     let other = grab(&db, series_id, "other").await;
     assert_eq!(
-        end_unless_filing(&db, other, Ending::Failed).await.unwrap(),
+        end_unless_filing(&db, other, End::Failed(""))
+            .await
+            .unwrap(),
         Ended::Yes
     );
     assert_eq!(state_of(&db, other).await.0, "failed");
@@ -1877,9 +1879,7 @@ async fn a_grab_is_ended_or_filed_never_both() {
     assert!(mark_imported_as(&db, filed, "partial").await.unwrap());
     drop(filing);
     assert_eq!(
-        end_unless_filing(&db, filed, Ending::Removed)
-            .await
-            .unwrap(),
+        end_unless_filing(&db, filed, End::Removed).await.unwrap(),
         Ended::NotPending
     );
     assert_eq!(state_of(&db, filed).await.0, "imported");
@@ -1889,9 +1889,7 @@ async fn a_grab_is_ended_or_filed_never_both() {
     // an outcome written anyway does not bring it back.
     let ended = grab(&db, series_id, "ended").await;
     assert_eq!(
-        end_unless_filing(&db, ended, Ending::Removed)
-            .await
-            .unwrap(),
+        end_unless_filing(&db, ended, End::Removed).await.unwrap(),
         Ended::Yes
     );
     assert!(begin_filing(&db, ended).await.is_none());
@@ -1921,13 +1919,13 @@ async fn a_gate_holds_one_databases_grab() {
     let _filing = begin_filing(&dbs[0], ids[0]).await.unwrap();
 
     assert_eq!(
-        end_unless_filing(&dbs[1], ids[1], Ending::Removed)
+        end_unless_filing(&dbs[1], ids[1], End::Removed)
             .await
             .unwrap(),
         Ended::Yes
     );
     assert_eq!(
-        end_unless_filing(&dbs[0].clone(), ids[0], Ending::Removed)
+        end_unless_filing(&dbs[0].clone(), ids[0], End::Removed)
             .await
             .unwrap(),
         Ended::BeingImported,
@@ -2394,15 +2392,15 @@ async fn a_release_that_was_never_fetched_is_blocked_only_during_the_re_search()
             .await
             .unwrap()
             .unwrap();
-        assert!(mark_not_fetched_if_pending(&db, id).await.unwrap());
-        assert!(!mark_not_fetched_if_pending(&db, id).await.unwrap());
+        assert!(end_pending(&db, id, End::NotFetched).await.unwrap());
+        assert!(!end_pending(&db, id, End::NotFetched).await.unwrap());
         refused.push(id);
     }
     let bad = record_grab(&db, "nzo-bad", bad_release, series_id, &[5], false)
         .await
         .unwrap()
         .unwrap();
-    mark_failed_if_pending(&db, bad, "client_error")
+    end_pending(&db, bad, End::Failed("client_error"))
         .await
         .unwrap();
     let blocked = async || {

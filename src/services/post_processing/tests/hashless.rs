@@ -86,10 +86,10 @@ async fn a_refused_grabs_download(fx: &ImportFixture) -> DownloadItem {
     .await
     .unwrap()
     .unwrap();
-    grabbed_torrents::mark_failed_if_pending(
+    grabbed_torrents::end_pending(
         &fx.db,
         refused,
-        post_processing::NOT_AN_UPGRADE_REASON,
+        grabbed_torrents::End::Failed(post_processing::NOT_AN_UPGRADE_REASON),
     )
     .await
     .unwrap();

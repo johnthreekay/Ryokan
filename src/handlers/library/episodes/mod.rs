@@ -18,7 +18,7 @@ use crate::services::own_season::{self, Doubts};
 use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
 use crate::services::post_processing::client_paths;
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
-use crate::services::{auto_search, logger, media};
+use crate::services::{auto_search, grab_end, logger, media};
 
 use super::pages::build_episodes;
 use super::reconcile::{
@@ -1129,8 +1129,8 @@ pub async fn cancel_pending_episode(
         // since the lookup is not this handler's to delete. Nor is one
         // the import is filing now (`end_unless_filing`): marked removed
         // under it, the release would replace the file on disk anyway.
-        use grabbed_torrents::{Ended, Ending};
-        match grabbed_torrents::end_unless_filing(&state.db, grab.id, Ending::Removed).await {
+        use grabbed_torrents::{End, Ended};
+        match grabbed_torrents::end_unless_filing(&state.db, grab.id, End::Removed).await {
             Ok(Ended::Yes) => removed_count += 1,
             Ok(Ended::NotPending) => continue,
             Ok(Ended::BeingImported) => {
@@ -1180,14 +1180,9 @@ pub async fn cancel_pending_episode(
             )
             .await;
         }
-        let _ = episode_tags::end_rows_of_grab(
-            &state.db,
-            grab.id,
-            grab.series_id,
-            &grab.torrent_name,
-            episode_tags::GrabEnd::Removed,
-        )
-        .await;
+        // After the client was asked: until then the episode is not searched
+        // for, and the same release is not added again under the delete.
+        let _ = grab_end::end_rows(&state.db, grab, episode_tags::GrabEnd::Removed).await;
     }
 
     logger::info(
@@ -1420,7 +1415,7 @@ pub(super) struct FailedGrab {
 ///   could pick the same release again. After the search an unticked box
 ///   lets it go ([`settle_failed_grab`]).
 /// * Every row the release wrote fails, for each series it feeds
-///   (`episode_tags::end_rows_of_grab`): a pack is given up on whole. An
+///   (`grab_end::end_rows`): a pack is given up on whole. An
 ///   episode with a file gets that file's tag back.
 /// * No download is removed, the chosen one included, as the dialog says.
 async fn fail_chosen_grab(
@@ -1463,8 +1458,8 @@ async fn fail_chosen_grab(
     for grab in &chosen {
         // Not a grab the import is filing now: failed under it, its file
         // would land anyway.
-        use grabbed_torrents::{Ended, Ending};
-        match grabbed_torrents::end_unless_filing(&state.db, grab.id, Ending::Failed)
+        use grabbed_torrents::{End, Ended};
+        match grabbed_torrents::end_unless_filing(&state.db, grab.id, End::Failed(""))
             .await
             .map_err(internal)?
         {
@@ -1487,15 +1482,9 @@ async fn fail_chosen_grab(
         .await
         .map_err(internal)?;
     for grab in &chosen {
-        episode_tags::end_rows_of_grab(
-            &state.db,
-            grab.id,
-            grab.series_id,
-            &release_title,
-            episode_tags::GrabEnd::Failed,
-        )
-        .await
-        .map_err(internal)?;
+        grab_end::end_rows(&state.db, grab, episode_tags::GrabEnd::Failed)
+            .await
+            .map_err(internal)?;
     }
     Ok(FailedGrab { grab_ids })
 }
@@ -1794,22 +1783,9 @@ async fn end_removed_in_client(
     grab: &grabbed_torrents::GrabbedTorrent,
     listed_at: i64,
 ) {
-    if grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
-        || !grabbed_torrents::end_if_gone(&state.db, grab)
-            .await
-            .unwrap_or(false)
-    {
+    if !grab_end::end_if_gone(&state.db, grab).await {
         return;
     }
-    // Only the rows this grab wrote, for each series it feeds.
-    let _ = episode_tags::end_rows_of_grab(
-        &state.db,
-        grab.id,
-        grab.series_id,
-        &grab.torrent_name,
-        episode_tags::GrabEnd::Removed,
-    )
-    .await;
     // Last: the page can be left while the client answers, which ends this
     // request where it stands.
     let client = grab.download_client_id.and_then(|id| pool.clients.get(&id));

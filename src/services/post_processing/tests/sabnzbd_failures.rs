@@ -323,7 +323,7 @@ async fn only_an_unmistakable_job_is_followed() {
                 .await
                 .unwrap()
                 .unwrap();
-        grabbed_torrents::mark_removed_if_pending(&fx.db, ended)
+        grabbed_torrents::end_pending(&fx.db, ended, grabbed_torrents::End::Removed)
             .await
             .unwrap();
         let other = grabbed_torrents::record_grab(

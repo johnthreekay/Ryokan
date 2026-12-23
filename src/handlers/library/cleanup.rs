@@ -1062,7 +1062,7 @@ mod tests {
         let given_up = async |hash: &str, episode: i32| {
             let title = format!("[G] Given Up - {episode:02}");
             let id = seed_grabbed_torrent(&db, series, hash, &title, &[episode]).await;
-            grabbed_torrents::mark_failed_if_pending(&db, id, "")
+            grabbed_torrents::end_pending(&db, id, grabbed_torrents::End::Failed(""))
                 .await
                 .unwrap();
             grabbed_torrents::release_failed_to_removed(&db, id)

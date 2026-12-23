@@ -2104,23 +2104,47 @@ pub async fn mark_removed(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// [`mark_removed`] for a caller that judged the download gone from a
-/// client listing and a row read a while ago: only a `pending` grab
-/// changes; `true` when one did. An import (move mode, usenet) removes
-/// the item from the client at once, and a stale reconcile must not
-/// write `removed` over `imported`. On `false` the caller leaves the
-/// tags alone too.
-pub async fn mark_removed_if_pending(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+/// How a grab ends without an import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End<'a> {
+    /// Cancelled, or gone from its client.
+    Removed,
+    /// Ryokan stopped following it and left the download in the client. Not
+    /// on the blocklist.
+    GivenUp,
+    /// The client never got its file from the indexer ([`NOT_FETCHED`]).
+    NotFetched,
+    /// `failed`, which is the blocklist entry. The reason is what the
+    /// Downloads page tells apart (a client error, a stall, a misgrab);
+    /// empty is an import failure.
+    Failed(&'a str),
+}
+
+/// End a `pending` grab; `true` when it was one. An import (move mode,
+/// usenet) removes the item from the client at once, and a stale reconcile
+/// must not write `removed` over `imported`; nor may a download cancelled
+/// during an import pass land on the blocklist. On `false` the caller
+/// leaves the grab's episode rows alone too (`services::grab_end::end`).
+pub async fn end_pending(db: &SqlitePool, id: i64, end: End<'_>) -> Result<bool, sqlx::Error> {
+    let (state, reason) = match end {
+        End::Removed => ("removed", ""),
+        End::GivenUp => ("removed", GIVEN_UP),
+        End::NotFetched => ("removed", NOT_FETCHED),
+        End::Failed(reason) => ("failed", reason),
+    };
     let result = sqlx::query(
-        "UPDATE grabbed_torrents SET state = 'removed' WHERE id = ? AND state = 'pending'",
+        "UPDATE grabbed_torrents SET state = ?, failure_reason = ? \
+         WHERE id = ? AND state = 'pending'",
     )
+    .bind(state)
+    .bind(reason)
     .bind(id)
     .execute(db)
     .await?;
     Ok(result.rows_affected() > 0)
 }
 
-/// [`mark_removed_if_pending`] for a grab that is not in its client's list,
+/// [`End::Removed`] for a grab that is not in its client's list,
 /// `grab` being the row as it was read before the list was taken.
 ///
 /// Not while the client is still being asked for it: a link can take a
@@ -2138,28 +2162,6 @@ pub async fn end_if_gone(db: &SqlitePool, grab: &GrabbedTorrent) -> Result<bool,
     )
     .bind(grab.id)
     .bind(&grab.grabbed_at)
-    .execute(db)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
-
-/// End a grab as failed, which puts its release on the blocklist, for the
-/// import pass, whose pending list is read when the pass begins: only a
-/// `pending` grab fails; `true` when one did. A download cancelled during
-/// the pass must not land on the blocklist. `reason` is what the Downloads
-/// page tells apart (a client error, a stall, a misgrab); empty is an
-/// import failure.
-pub async fn mark_failed_if_pending(
-    db: &SqlitePool,
-    id: i64,
-    reason: &str,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "UPDATE grabbed_torrents SET state = 'failed', failure_reason = ? \
-         WHERE id = ? AND state = 'pending'",
-    )
-    .bind(reason)
-    .bind(id)
     .execute(db)
     .await?;
     Ok(result.rows_affected() > 0)
@@ -2220,15 +2222,6 @@ pub(crate) async fn begin_filing(db: &SqlitePool, grab_id: i64) -> Option<Filing
     pending.then_some(Filing { _held: held })
 }
 
-/// How a person ends a grab that is under way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ending {
-    /// Cancel download: `removed`.
-    Removed,
-    /// Mark failed: `failed`, which is the blocklist entry.
-    Failed,
-}
-
 /// What [`end_unless_filing`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ended {
@@ -2248,17 +2241,13 @@ pub enum Ended {
 pub async fn end_unless_filing(
     db: &SqlitePool,
     grab_id: i64,
-    ending: Ending,
+    end: End<'_>,
 ) -> Result<Ended, sqlx::Error> {
     let gate = grab_gate(db, grab_id);
     let Ok(_held) = gate.try_lock() else {
         return Ok(Ended::BeingImported);
     };
-    let landed = match ending {
-        Ending::Removed => mark_removed_if_pending(db, grab_id).await?,
-        Ending::Failed => mark_failed_if_pending(db, grab_id, "").await?,
-    };
-    Ok(if landed {
+    Ok(if end_pending(db, grab_id, end).await? {
         Ended::Yes
     } else {
         Ended::NotPending
@@ -2284,23 +2273,9 @@ pub async fn release_failed_to_removed(db: &SqlitePool, id: i64) -> Result<(), s
     Ok(())
 }
 
-/// End a pending grab the same way without it ever being on the
-/// blocklist, for the import pass; `true` when it did.
-pub async fn give_up_if_pending(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "UPDATE grabbed_torrents SET state = 'removed', failure_reason = ? \
-         WHERE id = ? AND state = 'pending'",
-    )
-    .bind(GIVEN_UP)
-    .bind(id)
-    .execute(db)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
-
 /// `grabbed_torrents.failure_reason` of a `removed` grab whose download
 /// was left in the client ([`release_failed_to_removed`],
-/// [`give_up_if_pending`]).
+/// [`End::GivenUp`]).
 const GIVEN_UP: &str = "given_up";
 
 /// `grabbed_torrents.failure_reason` of a grab whose file the client
@@ -2309,19 +2284,6 @@ const GIVEN_UP: &str = "given_up";
 /// nobody has tried off every later search. It does count as a failure
 /// for the re-search's loop breaker ([`count_recent_failed`]).
 pub const NOT_FETCHED: &str = "not_fetched";
-
-/// End a pending grab as [`NOT_FETCHED`]; `true` when it did.
-pub async fn mark_not_fetched_if_pending(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "UPDATE grabbed_torrents SET state = 'removed', failure_reason = ? \
-         WHERE id = ? AND state = 'pending'",
-    )
-    .bind(NOT_FETCHED)
-    .bind(id)
-    .execute(db)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
 
 /// Blocklist the series' [`NOT_FETCHED`] releases while a replacement for
 /// `grab_id` is searched for, or the search takes the best of them again

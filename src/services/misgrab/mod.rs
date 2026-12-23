@@ -16,13 +16,13 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 
 use crate::AppState;
-use crate::models::grabbed_torrents::{self, GrabbedTorrent};
+use crate::models::grabbed_torrents::{self, End, GrabbedTorrent};
 use crate::models::log::LogCategory;
 use crate::models::{config, download_clients, episode_tags, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::Unlisted;
 use crate::services::post_processing::{client_cleanup, unlabeled};
-use crate::services::{auto_search, logger, notifications};
+use crate::services::{auto_search, grab_end, logger, notifications};
 
 pub use verdict::{Verdict, VerdictInput, assess};
 
@@ -477,14 +477,7 @@ pub async fn remove_and_blocklist(
     }
     // Every series the grab fed, or a pack's siblings read as downloading
     // for good.
-    let _ = episode_tags::end_rows_of_grab(
-        &state.db,
-        grab.id,
-        grab.series_id,
-        &grab.torrent_name,
-        episode_tags::GrabEnd::Failed,
-    )
-    .await;
+    let _ = grab_end::end_rows(&state.db, grab, episode_tags::GrabEnd::Failed).await;
     Ok(action)
 }
 
@@ -623,24 +616,13 @@ async fn settle_held_misgrabs_that_left(state: &AppState) {
             }
             Ok(Unlisted::Listed | Unlisted::LostLabel) | Err(_) => continue,
         }
-        if !grabbed_torrents::mark_failed_if_pending(&state.db, grab.id, "misgrab")
-            .await
-            .unwrap_or(false)
-        {
+        if !grab_end::end(&state.db, grab, End::Failed("misgrab")).await {
             continue;
         }
         let _ = grabbed_torrents::set_misgrab_action(
             &state.db,
             grab.id,
             MisgrabAction::Removed.as_str(),
-        )
-        .await;
-        let _ = episode_tags::end_rows_of_grab(
-            &state.db,
-            grab.id,
-            grab.series_id,
-            &grab.torrent_name,
-            episode_tags::GrabEnd::Failed,
         )
         .await;
         logger::info(

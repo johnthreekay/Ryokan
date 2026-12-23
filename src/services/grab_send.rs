@@ -30,7 +30,7 @@ use crate::services::auto_search::MatchProvenance;
 use crate::services::download_client::{self, DownloadClient};
 use crate::services::grab_narrowing::{self, Added};
 use crate::services::source::ClassificationResult;
-use crate::services::{logger, notifications};
+use crate::services::{grab_end, logger, notifications};
 
 /// A release chosen for a series, and the client it goes to.
 #[derive(Clone)]
@@ -69,7 +69,7 @@ impl<'a> Grab<'a> {
     pub async fn begin(self, db: &SqlitePool) -> Result<Begun<'a>, NotBegun> {
         // Before the row: joined to a grab whose torrent is gone, the
         // release would be added plainly and all of a pack downloaded.
-        crate::handlers::grab::end_own_grab_if_lost(
+        grab_end::end_own_if_lost(
             db,
             &**self.client,
             self.client_id,

@@ -1611,7 +1611,8 @@ pub enum GrabEnd {
 /// (`grabbed_torrent_series`). Each `grabbed` row goes back to the file it
 /// displaced; the rest fail or are undone, as the grab ended.
 ///
-/// Every way a grab ends without importing all it claimed comes here.
+/// Every way a grab ends without importing all it claimed comes here, by way
+/// of `services::grab_end`.
 /// Ending only the grab's own series would leave siblings' episodes
 /// `grabbed` with nothing behind them, and every search skips those.
 pub async fn end_rows_of_grab(
