@@ -2047,15 +2047,41 @@ pub(crate) fn is_season_marker_token(token: &str) -> bool {
         && matches!(&token[digits.len()..], "st" | "nd" | "rd" | "th")
 }
 
+static RE_BRACKETED_SEASON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[\[(](season |s)0*([2-9]|[1-9]\d)[\])]").expect("RE_BRACKETED_SEASON compiles")
+});
+
 /// A release title as the gates match aliases against it: `normalize_title`,
 /// or for a title that is all bracket groups
 /// (`[Nekomoe kissaten][Sousou no Frieren][05][1080p][JPSC].mp4`, which
 /// normalizes to nothing) the show's name as `release_title` reads it, as
 /// RSS does.
+///
+/// A later season in brackets of its own stays, unless the title says a season
+/// outside them too: `Show (Season 2)` is `Show S2`, which every season's
+/// names have ([`sequel_variant_aliases`]) but for a base that isn't
+/// distinctive.
 pub(super) fn gate_title(title: &str) -> String {
     let normalized = normalize_title(title);
     if !normalized.is_empty() {
-        return normalized;
+        let says_a_season = normalized.split(' ').any(|word| {
+            word == "season"
+                || word
+                    .strip_prefix('s')
+                    .is_some_and(|n| n.parse::<u32>().is_ok())
+        });
+        if says_a_season {
+            return normalized;
+        }
+        let Some(season) = RE_BRACKETED_SEASON.find(title) else {
+            return normalized;
+        };
+        let said = if is_distinctive_base(&title[..season.start()]) {
+            " S$2 "
+        } else {
+            " $1$2 "
+        };
+        return normalize_title(&RE_BRACKETED_SEASON.replace(title, said));
     }
     release_title::parse(title)
         .series_title

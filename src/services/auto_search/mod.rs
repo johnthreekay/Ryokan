@@ -6566,6 +6566,54 @@ mod one_episode_entry_tests {
         assert!(search.takes("Hunter x Hunter (2011) Complete 1080p Ven Vostfr Vosten AV1"));
     }
 
+    /// `Show (Season 2)` names the second season as `Show Season 2` does.
+    #[test]
+    fn a_later_season_in_brackets_is_part_of_the_name() {
+        let first: Entry = (140960, "SPY x FAMILY", "TV", 12, 2022);
+        let second: Entry = (158927, "SPY x FAMILY Season 2", "TV", 12, 2023);
+        let single = SearchTarget::Single;
+        let entry = detail(second, vec![related("PREQUEL", first)]);
+        let first = detail(first, vec![related("SEQUEL", second)]);
+        let first = Search::of(&first, &single, &[]);
+        let second = Search::of(&entry, &single, &[]);
+        for title in [
+            "[EMBER] Spy x Family (2023) (Season 2) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Batch)",
+            "[Judas] Spy x Family (Season 02) [BD 1080p][HEVC x265 10bit] (Batch)",
+            "[smol] Spy x Family (S2) (BD 1080p HEVC Opus) [Dual Audio]",
+        ] {
+            assert!(second.takes(title), "{title}");
+            assert!(!first.takes(title), "{title}");
+        }
+        let title = "[EMBER] Spy x Family (2022) (Season 1) [1080p] [HEVC WEBRip] (Batch)";
+        assert!(first.takes(title));
+        assert!(!second.takes(title));
+
+        // However AniList writes the season.
+        for (name, title) in [
+            (
+                "Kage no Jitsuryokusha ni Naritakute! 2nd season",
+                "[Judas] Kage no Jitsuryokusha ni Naritakute! (The Eminence in Shadow) (Season 2) [1080p][HEVC x265 10bit][Dual-Audio] (Batch)",
+            ),
+            (
+                "Overlord IV",
+                "[Anime Time] Overlord (Season 4) [1080p][HEVC 10bit x265][AAC][Multi Sub] [Batch]",
+            ),
+            (
+                "Ishura Season 2",
+                "[EMBER] Ishura (2025) (Season 2) [1080p] [Dual Audio HEVC WEBRip] (Batch)",
+            ),
+        ] {
+            let show = detail((1, name, "TV", 12, 2025), Vec::new());
+            assert!(Search::of(&show, &single, &[]).takes(title), "{title}");
+        }
+
+        // Said outside the brackets too, it is said once.
+        let third = detail((101215, "Chihayafuru 3", "TV", 24, 2019), Vec::new());
+        assert!(Search::of(&third, &single, &[]).takes(
+            "[hchcsen] Chihayafuru (2011) - Season 3 (S03) (BD 1080p HEVC x265 FLAC 2.0) [Dual-Audio] | Chihayafuru 3"
+        ));
+    }
+
     #[test]
     fn a_pack_of_the_shows_films_is_not_the_show() {
         let single = SearchTarget::Single;
