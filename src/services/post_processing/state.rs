@@ -586,9 +586,16 @@ async fn scan_for_unclassified(
 
             // An imported episode whose file is gone would otherwise keep
             // reading as downloaded and never be searched again.
-            let gone =
-                forget_files_that_are_gone(state, row, &series_root, &present, &existing, &names)
-                    .await;
+            let gone = forget_files_that_are_gone(
+                state,
+                &cfg,
+                row,
+                &series_root,
+                &present,
+                &existing,
+                &names,
+            )
+            .await;
             for episode in gone {
                 existing.remove(&episode);
             }
@@ -987,12 +994,15 @@ async fn settle_rows_with_no_download(
 ///
 /// Only when it can be shown: the history names a file the import left (a
 /// download finished with post-processing off has no library file by
-/// design), no file in `present` holds the episode, and the folder was read
-/// whole. A folder that is missing or unreadable says nothing (an unmounted
-/// share looks the same). A pinned row keeps its classification. The grab's
+/// design), no file in `present` holds the episode, and the series' folder is
+/// absent or was read whole. A pinned row keeps its classification. The grab's
 /// own row is left alone: its download may still be seeding.
+///
+/// The media root is looked at again: a share that drops during the scan takes
+/// every series folder with it.
 async fn forget_files_that_are_gone(
     state: &AppState,
+    cfg: &config::Config,
     row: &series::Series,
     series_root: &Path,
     present: &[media::EpisodeFile],
@@ -1012,10 +1022,10 @@ async fn forget_files_that_are_gone(
         return gone;
     }
     let root = series_root.to_path_buf();
-    let read_whole = tokio::task::spawn_blocking(move || folder_read_whole(&root, 0))
+    let says_all = tokio::task::spawn_blocking(move || library_root::series_folder_says_all(&root))
         .await
         .unwrap_or(false);
-    if !read_whole {
+    if !says_all || !library_root::media_root_is_there(&state.db, cfg).await {
         return Vec::new();
     }
     gone.sort_unstable();
@@ -1355,6 +1365,55 @@ mod tests {
             let want = if ep % 2 == 1 { "1080p" } else { "720p" };
             assert!(tag.contains(want), "episode {ep} tagged {tag}");
         }
+    }
+
+    // ── files that are gone ───────────────────────────────────────────
+
+    /// The share drops after the scan found the library there, and every
+    /// series folder is gone with it.
+    #[tokio::test]
+    async fn a_share_that_drops_during_the_scan_forgets_no_file() {
+        const NAME: &str = "Show - S01E01.mkv";
+        let disk = tempfile::TempDir::new().unwrap();
+        let root = disk.path().join("library");
+        std::fs::create_dir_all(root.join("Show")).unwrap();
+        let db = crate::test_support::in_memory_pool().await;
+        // The folder last taken for the library is kept on this row.
+        sqlx::query("INSERT INTO config (id) VALUES (1)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let id = crate::test_support::seed_series(&db, 1, "Show").await;
+        let unknown = source::ClassificationResult::unknown();
+        episode_tags::record_file_on_disk(&db, id, 1, &unknown, NAME, NAME, 1, false)
+            .await
+            .unwrap();
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let cfg = config::Config {
+            media_root: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let existing = episode_tags::get_for_series(&db, id).await.unwrap();
+        let names = ReleaseNames::load(&db, id).await;
+        let forget = async || {
+            let folder = root.join("Show");
+            forget_files_that_are_gone(&state, &cfg, &row, &folder, &[], &existing, &names).await
+        };
+        assert!(library_root::media_root_is_there(&db, &cfg).await);
+
+        let away = disk.path().join("away");
+        std::fs::rename(&root, &away).unwrap();
+        assert_eq!(forget().await, Vec::<i32>::new());
+        // The mount point it leaves.
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(forget().await, Vec::<i32>::new());
+        assert!(episode_tags::is_completed(&db, id, 1).await);
+
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&away, &root).unwrap();
+        std::fs::remove_dir(root.join("Show")).unwrap();
+        assert_eq!(forget().await, [1]);
     }
 
     // ── who wrote a history row ───────────────────────────────────────

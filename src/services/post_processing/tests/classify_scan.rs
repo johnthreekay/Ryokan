@@ -286,8 +286,9 @@ async fn an_imported_episode_whose_file_is_gone_stops_counting_as_downloaded() {
 }
 
 /// What the scan can't tell is kept: a download finished with
-/// post-processing off has no library file by design, and a missing series
-/// folder may be an unmounted share.
+/// post-processing off has no library file by design, and a series folder
+/// that is a link to nowhere is on a disk that went away.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -307,12 +308,44 @@ async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
     lib.scan().await;
     assert_eq!(lib.tag(3).await.unwrap().0, "completed");
 
-    // The whole folder gone: nothing is concluded from that.
-    lib.imported(2, release, "Show Title - S01E02.mkv", 5).await;
     std::fs::remove_dir_all(lib.series_dir()).unwrap();
+    std::os::unix::fs::symlink(lib.media_root.path().join("gone"), lib.series_dir()).unwrap();
     lib.scan().await;
     assert_eq!(lib.tag(1).await.unwrap().0, "completed");
-    assert_eq!(lib.tag(2).await.unwrap().0, "completed");
+    assert_eq!(lib.tag(3).await.unwrap().0, "completed");
+}
+
+/// A series whose whole folder was deleted outside Ryokan, or that a restored
+/// backup brought back without its files, counts as missing. The files are
+/// known as the release they were when the folder is put back.
+#[tokio::test]
+async fn a_series_whose_folder_is_gone_counts_as_missing() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let release = "[BH25] Show Title - 01-02 (1080p)";
+    std::fs::create_dir(lib.media_root.path().join("Another Show")).unwrap();
+    for (episode, name) in [
+        (1, "Show Title - S01E01.mkv"),
+        (2, "Show Title - S01E02.mkv"),
+    ] {
+        lib.put(&format!("Season 01/{name}"), 5);
+        lib.imported(episode, release, name, 5).await;
+    }
+    let away = lib.media_root.path().join("away");
+    std::fs::rename(lib.series_dir(), &away).unwrap();
+
+    lib.scan().await;
+    for episode in [1, 2] {
+        assert_eq!(lib.tag(episode).await, None, "episode {episode}");
+        assert_eq!(lib.history(episode).await[0].0, "removed");
+    }
+
+    std::fs::rename(&away, lib.series_dir()).unwrap();
+    lib.scan().await;
+    for episode in [1, 2] {
+        let (state, _, _, title) = lib.tag(episode).await.unwrap();
+        assert_eq!((state.as_str(), title.as_str()), ("completed", release));
+    }
 }
 
 /// Delete, then Undo: the restored file is tagged under its own release,
