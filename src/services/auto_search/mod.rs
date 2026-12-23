@@ -2050,8 +2050,12 @@ impl AutoQueryCtx<'_> {
                     && let Some(entry) = note.entry
                 {
                     // A tie with another library series: neither series
-                    // takes it automatically (Sonarr's rule).
-                    if self.gate.is_tracked(entry) {
+                    // takes it automatically (Sonarr's rule). Of a pack for
+                    // the next part as well, the files are asked first
+                    // (`LaterPartPacks`).
+                    if self.gate.is_tracked(entry)
+                        && !(result.is_batch && self.gate.is_the_next_part(entry))
+                    {
                         tracing::debug!(
                             "identify: {:?} fits {} as well, also in the library",
                             result.title,

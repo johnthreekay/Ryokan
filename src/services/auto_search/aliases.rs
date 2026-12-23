@@ -722,6 +722,12 @@ impl GatePrecompute {
         identify::named_by_marks_alone(self.franchise.as_ref()?, &release_title::parse(title))
     }
 
+    /// `identify::is_the_next_part` of the series.
+    pub fn is_the_next_part(&self, entry: i64) -> bool {
+        let franchise = self.franchise.as_ref();
+        franchise.is_some_and(|franchise| identify::is_the_next_part(franchise, entry))
+    }
+
     /// `identify::names_past_a_tie` for a title that ties with `entry`.
     pub fn names_past_a_tie(&self, title: &str, entry: i64) -> bool {
         self.franchise.as_ref().is_some_and(|franchise| {

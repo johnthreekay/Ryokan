@@ -9196,6 +9196,23 @@ async fn the_batch_button_goes_on_to_the_pack_that_holds_the_second_part() {
     assert_eq!(pressed.grabbed, [1]);
 }
 
+/// With both parts in the library the season's pack is the first one's, and
+/// only when its files are both parts' episodes.
+#[tokio::test]
+async fn the_batch_button_takes_a_pack_of_both_parts_for_the_first() {
+    let _gate = ENV_LOCK.lock().await;
+    for (at, grabbed) in [(2, vec![1]), (3, vec![])] {
+        let state = build_state().await;
+        let mut ids = [0; 4];
+        for part in [3, 2] {
+            ids[part] = part_in_library(&state, &TITAN, part).await;
+        }
+        let packs = [the_first_part(), the_whole_season()];
+        let pressed = press_search_batch_for(&state, ids[at], &packs).await;
+        assert_eq!(pressed.grabbed, grabbed, "{at}: {:?}", pressed.refused);
+    }
+}
+
 /// MiniMTBB's third season, numbered through the show: `38` to `49` are the
 /// first part's, `50` to `59` the second's.
 fn numbered_through_the_show(numbers: std::ops::RangeInclusive<i32>) -> Pack {

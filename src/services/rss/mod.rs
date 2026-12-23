@@ -2109,15 +2109,17 @@ impl WholeEntry {
     }
 }
 
-/// A library series that is a later part of its season, for the automatic
-/// searches: the rule a feed item's pack is held to, for a caller outside the
-/// matcher.
+/// A library series that is a later part of its season, or the first with the
+/// next in the library as well, for the automatic searches: the rule a feed
+/// item's pack is held to, for a caller outside the matcher.
 pub struct LaterPart {
     meta: SeriesMeta,
+    /// The next part, of the first.
+    next: Option<i64>,
 }
 
 impl LaterPart {
-    /// `None` for a series that shares its season with no earlier part.
+    /// `None` for a series that shares its season with no other.
     /// `detail` is the series as the search holds it, `franchise` the one
     /// the search's gate judges by.
     pub async fn load(
@@ -2128,16 +2130,32 @@ impl LaterPart {
     ) -> Option<Self> {
         let details = HashMap::from([(row.id, detail.clone())]);
         let meta = named_metas(db, &[row], &details).await.pop()?;
-        meta.is_later_part().then(|| Self {
+        let mut ids = franchise.entries().iter().map(|e| e.id);
+        let next = match ids.find(|id| identify::is_the_next_part(&franchise, *id)) {
+            Some(id) => series::get_by_anilist_id(db, id).await.ok().flatten(),
+            None => None,
+        };
+        (next.is_some() || meta.is_later_part()).then(|| Self {
             meta: meta.with_franchise(Some(franchise)),
+            next: next.map(|row| row.anilist_id),
         })
     }
 
     /// Whether the pack `title` can be another part of the season and no
     /// more, so that its files have to say.
     pub fn is_asked_about(&self, title: &str) -> bool {
-        self.meta
-            .named_by_a_shared_season(&parse_release(&title_item(title)))
+        let parsed = parse_release(&title_item(title));
+        let ties_with_the_next =
+            |franchise| match identify::identify_parsed(franchise, &parsed.title) {
+                identify::Verdict::Ambiguous { entry, .. } => self.next == Some(entry),
+                _ => false,
+            };
+        self.meta.named_by_a_shared_season(&parsed)
+            || self
+                .meta
+                .franchise
+                .as_deref()
+                .is_some_and(ties_with_the_next)
     }
 
     /// Why the pack is not the series', by its files. `indexer_kind` is its
@@ -2157,6 +2175,9 @@ impl LaterPart {
                 name: String::new(),
                 kind: kind.to_string(),
             };
+        }
+        if let (Some(_), Some(franchise)) = (self.next, &self.meta.franchise) {
+            return pack_files::check_both_parts(franchise, &self.meta.anchors, &item).await;
         }
         let named = release_title::parse(&pack.title)
             .for_series(&self.meta.anchors)
