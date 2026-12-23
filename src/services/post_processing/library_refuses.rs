@@ -1,7 +1,8 @@
 //! A library that can't take a file now: its disk is full, the share went
 //! read-only, the folder is another user's. That says nothing about the
 //! release, so the grab waits, as it does for a media root that is not
-//! there, and is imported once the library takes it.
+//! there, and is imported once the library takes it. What it took of a pack
+//! before that is on the grab's row (`grabbed_torrents::FiledInPart`).
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use sqlx::SqlitePool;
 
 use crate::models::config::Config;
+use crate::models::grabbed_torrents;
 use crate::services::library_root::media_root_is_there;
 use crate::services::{backup, recycle};
 
@@ -32,6 +34,8 @@ pub(crate) struct Refusal {
     pub(super) folder: PathBuf,
     /// What the system said.
     pub(super) reason: String,
+    /// There was no room.
+    full: bool,
     /// The file's size, when there was no room for it.
     needs: Option<u64>,
 }
@@ -54,6 +58,10 @@ impl Refusal {
         Self {
             folder: folder.to_path_buf(),
             reason: error.to_string(),
+            full: matches!(
+                error.kind(),
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+            ),
             needs: None,
         }
     }
@@ -69,7 +77,7 @@ impl Refusal {
         let folder = dst.parent()?;
         let mut refusal = Self::of_folder(folder, error);
         match error.kind() {
-            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+            _ if refusal.full => {
                 refusal.needs = Some(tokio::fs::metadata(src).await.map_or(0, |m| m.len()));
             }
             ErrorKind::ReadOnlyFilesystem => {}
@@ -78,6 +86,22 @@ impl Refusal {
             _ => {}
         }
         Some(refusal)
+    }
+
+    /// There was no room, so no other folder of the disk takes a file either.
+    pub(super) fn no_room(&self) -> bool {
+        self.full
+    }
+
+    /// The refusal in words, without a full stop.
+    pub(super) fn why(&self) -> String {
+        let folder = self.folder.display();
+        if self.no_room() {
+            format!("the disk with {folder} is full")
+        } else {
+            let reason = self.reason.split(" (os error").next().unwrap_or_default();
+            format!("Ryokan can't write to {folder} ({reason})")
+        }
     }
 }
 
@@ -166,6 +190,45 @@ pub(super) async fn still_refuses(db: &SqlitePool, cfg: &Config, grab_id: i64) -
     waits.then_some(refusal)
 }
 
+/// An import that waits because the library takes no files.
+#[derive(Clone, Debug)]
+pub struct WaitingImport {
+    pub hash: String,
+    pub client_id: Option<i64>,
+    pub torrent_name: String,
+    /// What is wrong, naming the folder. No full stop.
+    pub why: String,
+}
+
+/// The imports that wait because the library takes no files, the oldest grab
+/// first. Kept in memory: after a start the first import pass has to find out
+/// again.
+pub async fn waiting(db: &SqlitePool) -> Vec<WaitingImport> {
+    let why: HashMap<i64, String> = WAITING
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(grab_id, w)| (*grab_id, w.refusal.why()))
+        .collect();
+    if why.is_empty() {
+        return Vec::new();
+    }
+    // A grab that was cancelled meanwhile is no longer asked about.
+    grabbed_torrents::get_all_pending(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|grab| {
+            Some(WaitingImport {
+                why: why.get(&grab.id)?.clone(),
+                hash: grab.hash,
+                client_id: grab.download_client_id,
+                torrent_name: grab.torrent_name,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(super) mod test_seams {
     use super::*;
@@ -178,11 +241,17 @@ pub(super) mod test_seams {
             &Refusal {
                 folder: folder.to_path_buf(),
                 reason: "No space left on device (os error 28)".to_string(),
+                full: true,
                 needs: Some(u64::MAX),
             },
             folder.ancestors().nth(2).unwrap().to_str().unwrap(),
         )
         .await;
+    }
+
+    /// What a restart does to it.
+    pub(in crate::services::post_processing) fn forget(grab_id: i64) {
+        WAITING.lock().unwrap().remove(&grab_id);
     }
 
     /// As if the grab had begun to wait `by` earlier.
@@ -209,6 +278,7 @@ mod tests {
         let found_no_room = |bytes| Refusal {
             folder: root.path().join("Show Title").join("Season 01"),
             reason: "No space left on device (os error 28)".to_string(),
+            full: true,
             needs: Some(bytes),
         };
 

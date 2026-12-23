@@ -171,6 +171,146 @@ async fn a_full_disk_is_waited_for() {
     assert_eq!(landed(&fx), ["Show Title - S01E01.mkv"]);
 }
 
+async fn import_mode(fx: &ImportFixture) -> String {
+    sqlx::query_scalar("SELECT COALESCE(import_mode, '') FROM grabbed_torrents WHERE id = ?")
+        .bind(fx.grab_id)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap()
+}
+
+async fn logged(fx: &ImportFixture, like: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM logs WHERE message LIKE ?")
+        .bind(like)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap()
+}
+
+/// A pack of three videos, of which the library takes two. The grab ended as
+/// imported in part, and nobody came back for the third.
+#[tokio::test]
+async fn the_rest_of_a_pack_is_imported_once_the_library_takes_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[Group] Show Title - OVA 01 (1080p).mkv",
+        "[Group] Show Title - 01 (1080p).mkv",
+        "[Group] Show Title - 02 (1080p).mkv",
+    ];
+    let title = "[Group] Show Title - 01-02 (1080p)";
+    for mode in ["hardlink", "copy", "move"] {
+        let hash = format!("rest{mode}");
+        let mut fx = seed_import_fixture(&hash, title, &[1, 2], true, &files).await;
+        sqlx::query("UPDATE series SET format = 'TV', episodes = 12")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE config SET post_processing_mode = ?")
+            .bind(mode)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        fx.seed_grab_tags(title, &[1, 2]).await;
+        write_sources(&fx, &files);
+        let locked = show_dir(&fx).join("Specials");
+        std::fs::create_dir_all(&locked).unwrap();
+        chmod(&locked, 0o555);
+        if std::fs::write(locked.join("probe"), b"").is_ok() {
+            return;
+        }
+
+        post_processing::run_once(&fx.state).await;
+        assert_waits(&fx, &hash, mode).await;
+        let both = ["Show Title - S01E01.mkv", "Show Title - S01E02.mkv"];
+        assert_eq!(landed(&fx), both, "{mode}");
+
+        // A custom script encodes an episode in place while the rest waits.
+        let first = show_dir(&fx).join("Season 01").join(both[0]);
+        std::fs::remove_file(&first).unwrap();
+        std::fs::write(&first, b"smaller").unwrap();
+        fx.restart_with_a_damaged_download(&hash, &files).await;
+        library_refuses::test_seams::forget(fx.grab_id);
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+        chmod(&locked, 0o755);
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(import_mode(&fx).await, mode, "{mode}: the pack is whole");
+        assert_eq!(landed(&fx), both, "{mode}");
+        assert!(locked.join("Show Title - S00E01.mkv").exists(), "{mode}");
+        assert_eq!(std::fs::read(&first).unwrap(), b"smaller", "{mode}");
+        assert_eq!(logged(&fx, "Imported S01E0%").await, 2, "{mode}: once each");
+        let mut sources = grabbed_torrents::get_imported_source_paths(&fx.db, fx.grab_id).await;
+        sources.sort();
+        let mut all: Vec<String> = files
+            .iter()
+            .map(|name| fx.source_dir.join(name).display().to_string())
+            .collect();
+        all.sort();
+        assert_eq!(sources, all, "{mode}");
+    }
+}
+
+/// The disk fills up in the middle of a pack, one file of which is damaged.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_disk_that_fills_up_in_a_pack_is_waited_for() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files: Vec<String> = (1..=4)
+        .map(|n| format!("[Group] Show Title - 0{n} (1080p).mkv"))
+        .collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let title = "[Group] Show Title - 01-04 (1080p)";
+    let fx = seed_import_fixture("fullpack", title, &[1, 2, 3, 4], true, &files).await;
+    sqlx::query("UPDATE config SET post_processing_mode = 'copy'")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &files);
+    // Episode 2 can't be copied, wherever to.
+    std::fs::remove_file(fx.source_dir.join(files[1])).unwrap();
+    std::fs::create_dir(fx.source_dir.join(files[1])).unwrap();
+    let season = show_dir(&fx).join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    let staged = season.join("Show Title - S01E03.mkv.ryokan-tmp");
+    std::os::unix::fs::symlink("/dev/full", &staged).unwrap();
+
+    for _ in 0..2 {
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+        assert_eq!(landed(&fx), ["Show Title - S01E01.mkv"]);
+        assert_eq!(said(&fx).await, (1, 1), "the full disk and the bad file");
+    }
+    let full = format!("the disk with {} is full", season.display());
+    assert_eq!(
+        logged(&fx, &format!("Import waiting for '{title}': {full}")).await,
+        1
+    );
+    let waiting = library_refuses::waiting(&fx.db).await;
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].torrent_name, title);
+    assert_eq!(waiting[0].why, full);
+    let page = crate::handlers::downloads::downloads_queue(axum::extract::State(fx.state.clone()));
+    assert!(page.await.0.contains(&format!("Import waiting: {full}.")));
+
+    library_refuses::test_seams::age(fx.grab_id, Duration::from_secs(15 * 60));
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(import_mode(&fx).await, "partial", "episode 2 is not there");
+    assert_eq!(
+        landed(&fx),
+        [
+            "Show Title - S01E01.mkv",
+            "Show Title - S01E03.mkv",
+            "Show Title - S01E04.mkv"
+        ]
+    );
+    assert_eq!(logged(&fx, "Imported S01E0%").await, 3);
+    assert_eq!(logged(&fx, "File op failed%").await, 1);
+    assert!(library_refuses::waiting(&fx.db).await.is_empty());
+}
+
 /// A download Ryokan can't read is the download's fault, whatever the
 /// error: it fails as before.
 #[tokio::test]

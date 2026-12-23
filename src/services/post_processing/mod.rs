@@ -24,7 +24,7 @@ mod cut_short;
 pub mod extras;
 mod film;
 mod hashless;
-mod library_refuses;
+pub mod library_refuses;
 mod library_use;
 mod lost_pick;
 pub(crate) mod other_files;
@@ -1631,6 +1631,19 @@ fn resolves_to_file_inside(path: &Path, base: &Path) -> bool {
     }
 }
 
+/// `videos` without the ones an earlier pass filed
+/// (`grabbed_torrents::FiledInPart`).
+fn still_to_land<'a>(
+    videos: &[(usize, &'a crate::services::download_client::DownloadFile)],
+    landed: &std::collections::BTreeMap<usize, grabbed_torrents::LandedFile>,
+) -> Vec<(usize, &'a crate::services::download_client::DownloadFile)> {
+    videos
+        .iter()
+        .filter(|(file_idx, _)| !landed.contains_key(file_idx))
+        .copied()
+        .collect()
+}
+
 /// The sources [`probe_sources`] probes before the loop places its first
 /// file: files with a slot in the batch plan that the grab claims by
 /// either numbering (never narrower than the loop's claim). Strangers,
@@ -2504,8 +2517,12 @@ pub(crate) enum ImportOutcome {
         file: PathBuf,
     },
     /// The library can't take a file now (a full disk, a folder Ryokan may
-    /// not write to), and nothing has landed. The grab waits.
-    LibraryRefuses(library_refuses::Refusal),
+    /// not write to). The grab waits, and what landed before is kept on its
+    /// row (`grabbed_torrents::FiledInPart`). `landed`: some of it this pass.
+    LibraryRefuses {
+        refusal: library_refuses::Refusal,
+        landed: bool,
+    },
     /// A file this download replaces can't leave the library now (a
     /// recycle bin that is down or full). Nothing was placed; the grab
     /// waits.
@@ -2568,7 +2585,14 @@ async fn import_torrent(
     // The subtitle import needs to know whether the list is the client's
     // (every file) or the walk's (videos only).
     let files_from_walk = client.protocol() == "usenet";
-    let mut files = if files_from_walk {
+    // The rest of a download the library took a part of.
+    let in_part = grabbed_torrents::filed_in_part(&state.db, grab.id).await?;
+    let is_the_rest = in_part.is_some();
+    let (listed_then, landed_before) =
+        in_part.map_or_else(Default::default, |part| (part.files, part.landed));
+    let mut files = if is_the_rest {
+        listed_then
+    } else if files_from_walk {
         Vec::new()
     } else {
         client
@@ -2608,7 +2632,7 @@ async fn import_torrent(
     // The usenet job is one file in a folder other downloads share
     // (`sabnzbd::canonical_job_path`): nothing else there is its own.
     let mut lone_file = false;
-    if files_from_walk {
+    if files_from_walk && !is_the_rest {
         let saved_at = PathBuf::from(&source_base);
         match tokio::task::spawn_blocking(move || usenet_job_files(&saved_at))
             .await
@@ -2771,7 +2795,8 @@ async fn import_torrent(
     // What a killed pass had moved out of the download and not yet put in
     // place counts as there again.
     if !files_from_walk {
-        cut_short::put_back(&state.db, cfg, grab, &source_base, &video_files).await;
+        let to_land = still_to_land(&video_files, &landed_before);
+        cut_short::put_back(&state.db, cfg, grab, &source_base, &to_land).await;
     }
 
     // A client file list is not proof the files are there. With none of
@@ -2779,8 +2804,8 @@ async fn import_torrent(
     // every file op would fail and the release be blocklisted for a setup
     // problem: wait, and let the stall timer give up. With some visible,
     // the missing ones fail as usual.
-    if !files_from_walk {
-        let sources: Vec<PathBuf> = video_files
+    if !files_from_walk || is_the_rest {
+        let sources: Vec<PathBuf> = still_to_land(&video_files, &landed_before)
             .iter()
             .map(|(_, file)| Path::new(&source_base).join(&file.name))
             .collect();
@@ -2909,8 +2934,10 @@ async fn import_torrent(
     //
     // Never for a pack that imports only what its routes name: the series
     // whose route is missing left the library, and this would add it back.
+    // Nor for the rest of a pack, whose other files went by the old answer.
     let mut routed_only = grabbed_torrents::imports_routed_files_only(&state.db, grab.id).await;
     if routes.is_empty()
+        && !is_the_rest
         && (grab.is_batch
             || video_files
                 .iter()
@@ -3311,6 +3338,7 @@ async fn import_torrent(
     let claimed_slots: Vec<retire::Claimed> = batch_episode_plan
         .slots
         .iter()
+        .filter(|(file_idx, _)| !landed_before.contains_key(file_idx))
         .filter_map(|(file_idx, slot)| {
             let route = routes_by_file.get(file_idx);
             let series_id = route.map_or(grab.series_id, |(id, _)| *id);
@@ -3338,12 +3366,13 @@ async fn import_torrent(
     if let Some(reason) = retire::pack_refusal(&state.db, cfg, grab, &claimed_slots).await {
         return Ok(ImportOutcome::CannotRetire { reason });
     }
+    let to_land = still_to_land(&video_files, &landed_before);
     // The ffprobe of every video this pass may land, run in parallel once,
     // just before the first file is placed, so a grab that waits or is
     // refused probes nothing.
     let mut unprobed_sources = Some(planned_sources(
         Path::new(&source_base),
-        &video_files,
+        &to_land,
         &batch_episode_plan,
         grab,
         &routes_by_file,
@@ -3438,6 +3467,40 @@ async fn import_torrent(
     // the old download's own file, so that download is not deleted.
     let mut old_grabs_linked: HashSet<i64> = HashSet::new();
 
+    // What an earlier pass filed counts as if this one had.
+    for (file_idx, landed) in &landed_before {
+        settled.insert(*file_idx);
+        if landed.episodes.is_empty() {
+            specials_imported += 1;
+            own_special_landed |= landed.series_id == grab.series_id;
+            special_claims.push(grab.episode_numbers.clone());
+            specials_written.insert(PathBuf::from(&landed.path));
+            continue;
+        }
+        imported_count += 1;
+        if !grab.is_batch
+            && !routes_by_file.contains_key(file_idx)
+            && landed
+                .episodes
+                .iter()
+                .any(|n| !grab.episode_numbers.contains(n))
+        {
+            special_claims.push(grab.episode_numbers.clone());
+        }
+        imported_eps_by_series
+            .entry(landed.series_id)
+            .or_default()
+            .extend(&landed.episodes);
+    }
+    if is_the_rest {
+        imported_source_paths =
+            grabbed_torrents::get_imported_source_paths(&state.db, grab.id).await;
+    }
+    let mut landed_now: std::collections::BTreeMap<usize, grabbed_torrents::LandedFile> =
+        std::collections::BTreeMap::new();
+    // What the library would not take, and the series it was for.
+    let mut refused_by_library: Vec<(library_refuses::Refusal, i64)> = Vec::new();
+
     // Which numbering the grab's own list is in under the absolute
     // reading (`grab_commit::grab_list_numbering`). Only for the grab's
     // own series: a routed sibling never takes the list.
@@ -3471,9 +3534,8 @@ async fn import_torrent(
     // By episode, whatever order the download lists them in: an old file
     // that can be episode 13 or a second part's first goes with the new 13
     // once the new first one is there (`own_season::TakenNames`). A special
-    // goes last: once one has landed, a library that refuses every episode is
-    // no longer waited for.
-    let mut to_file: VecDeque<_> = video_files.iter().collect();
+    // goes last.
+    let mut to_file: VecDeque<_> = to_land.iter().collect();
     to_file.make_contiguous().sort_by_key(|(file_idx, _)| {
         let slot = batch_episode_plan.slots.get(file_idx);
         slot.map_or(i32::MAX, |slot| slot.episode)
@@ -3485,27 +3547,33 @@ async fn import_torrent(
     while let Some(next) = to_file.pop_front() {
         let (file_idx, file) = next;
         debug_assert!(!unsafe_video_indices.contains(file_idx));
+        // A file no route covers goes to the grab's series.
+        let target_series_id = routes_by_file
+            .get(file_idx)
+            .map(|(sid, _)| *sid)
+            .unwrap_or(grab.series_id);
+        // The rest waits with the file the library refused. Another series'
+        // folder can still take files, unless the disk is full.
+        if refused_by_library
+            .iter()
+            .any(|(refusal, series_id)| refusal.no_room() || *series_id == target_series_id)
+        {
+            continue;
+        }
         // A share that drops mid-pack ends the pass: what landed stays,
         // the rest stays in the download.
         if !media_root_is_there(&state.db, cfg).await {
             library_gone = true;
             break;
         }
-        // A file no route covers goes to the grab's series.
-        let target_series_id = routes_by_file
-            .get(file_idx)
-            .map(|(sid, _)| *sid)
-            .unwrap_or(grab.series_id);
-
         let ctx = match series_ctx_cache.entry(target_series_id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 match load_series_import_ctx(state, cfg, target_series_id).await {
                     Ok(ctx) => entry.insert(ctx),
-                    // The whole download waits: a file left out of an
-                    // import is never come back for.
-                    Err(CtxError::Library(refusal)) if imported_count + specials_imported == 0 => {
-                        return Ok(ImportOutcome::LibraryRefuses(refusal));
+                    Err(CtxError::Library(refusal)) => {
+                        refused_by_library.push((refusal, target_series_id));
+                        continue;
                     }
                     Err(e) => {
                         // Not settled: the file counts as left behind.
@@ -3691,6 +3759,14 @@ async fn import_torrent(
                     own_special_landed |= target_series_id == grab.series_id;
                     special_claims.push(grab.episode_numbers.clone());
                     imported_source_paths.push(src.display().to_string());
+                    landed_now.insert(
+                        *file_idx,
+                        grabbed_torrents::LandedFile {
+                            series_id: target_series_id,
+                            episodes: Vec::new(),
+                            path: dest.display().to_string(),
+                        },
+                    );
                     crate::services::notifications::emit_imported(
                         state,
                         ctx.series.id,
@@ -3720,12 +3796,11 @@ async fn import_torrent(
                     )
                 }
                 Err((dest, e)) => {
-                    if imported_count + specials_imported == 0
-                        && let Some(refusal) =
-                            library_refuses::Refusal::of_file(&src, &dest, &e, &cfg.media_root)
-                                .await
+                    if let Some(refusal) =
+                        library_refuses::Refusal::of_file(&src, &dest, &e, &cfg.media_root).await
                     {
-                        return Ok(ImportOutcome::LibraryRefuses(refusal));
+                        refused_by_library.push((refusal, target_series_id));
+                        continue;
                     }
                     logger::warn(
                         &state.db,
@@ -4505,29 +4580,31 @@ async fn import_torrent(
             {
                 return Ok(ImportOutcome::NameTaken { file: dest_video });
             }
-            let reason = format!(
-                "{} in the library has the name it would get, and is not known to be {}",
-                dest_video.display(),
-                slot
-            );
-            logger::warn(
-                &state.db,
-                LogCategory::PostProcess,
-                &format!(
-                    "Import of '{}' for '{}' skipped: another video has the name it would get",
-                    filename_only, ctx.series.title
-                ),
-                &format!("existing={} grab_id={}", dest_video.display(), grab.id),
-            )
-            .await;
-            crate::services::notifications::emit_import_failed(
-                state,
-                target_series_id,
-                Some(ep_num),
-                &src.display().to_string(),
-                &reason,
-            )
-            .await;
+            if first_said(*file_idx) {
+                let reason = format!(
+                    "{} in the library has the name it would get, and is not known to be {}",
+                    dest_video.display(),
+                    slot
+                );
+                logger::warn(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &format!(
+                        "Import of '{}' for '{}' skipped: another video has the name it would get",
+                        filename_only, ctx.series.title
+                    ),
+                    &format!("existing={} grab_id={}", dest_video.display(), grab.id),
+                )
+                .await;
+                crate::services::notifications::emit_import_failed(
+                    state,
+                    target_series_id,
+                    Some(ep_num),
+                    &src.display().to_string(),
+                    &reason,
+                )
+                .await;
+            }
             failed_episodes.extend(resolved.episodes());
             continue;
         }
@@ -4828,6 +4905,14 @@ async fn import_torrent(
                 }
                 imported_source_paths.push(src.display().to_string());
                 touched_series.insert(target_series_id);
+                landed_now.insert(
+                    *file_idx,
+                    grabbed_torrents::LandedFile {
+                        series_id: target_series_id,
+                        episodes: resolved.episodes().collect(),
+                        path: dest_video.display().to_string(),
+                    },
+                );
                 logger::info(
                     &state.db,
                     LogCategory::PostProcess,
@@ -4990,27 +5075,31 @@ async fn import_torrent(
                 settled.remove(file_idx);
             }
             Err(e) => {
-                if imported_count + specials_imported == 0
-                    && let Some(refusal) =
-                        library_refuses::Refusal::of_file(&src, &landing, &e, &cfg.media_root).await
+                if let Some(refusal) =
+                    library_refuses::Refusal::of_file(&src, &landing, &e, &cfg.media_root).await
                 {
-                    return Ok(ImportOutcome::LibraryRefuses(refusal));
+                    refused_by_library.push((refusal, target_series_id));
+                    continue;
                 }
-                logger::error(
-                    &state.db,
-                    LogCategory::PostProcess,
-                    &format!("File op failed for '{}'", filename_only),
-                    &e.to_string(),
-                )
-                .await;
-                crate::services::notifications::emit_import_failed(
-                    state,
-                    target_series_id,
-                    Some(ep_num),
-                    &src.display().to_string(),
-                    &e.to_string(),
-                )
-                .await;
+                // Met again when the rest of the download waits for the
+                // library.
+                if first_said(*file_idx) {
+                    logger::error(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!("File op failed for '{}'", filename_only),
+                        &e.to_string(),
+                    )
+                    .await;
+                    crate::services::notifications::emit_import_failed(
+                        state,
+                        target_series_id,
+                        Some(ep_num),
+                        &src.display().to_string(),
+                        &e.to_string(),
+                    )
+                    .await;
+                }
                 // Whatever is at the landing path was there before: a file
                 // op that fails leaves nothing under that name. A
                 // `.ryokan-new` can be the only copy of a file a killed
@@ -5018,6 +5107,19 @@ async fn import_torrent(
                 failed_episodes.extend(resolved.episodes());
             }
         }
+    }
+
+    let refused_by_library = refused_by_library
+        .into_iter()
+        .next()
+        .map(|(first, _)| first);
+    if landed_now.is_empty()
+        && let Some(refusal) = refused_by_library
+    {
+        return Ok(ImportOutcome::LibraryRefuses {
+            refusal,
+            landed: false,
+        });
     }
 
     // A pack that filled only the series it brought along: what could not
@@ -5068,8 +5170,9 @@ async fn import_torrent(
 
     // The `grabbed` tag rows written for the claimed episodes: a file that
     // landed as a special, or in another slot than the list named, never
-    // fills them, and nothing else would clear them.
-    if !special_claims.is_empty() {
+    // fills them, and nothing else would clear them. The rest of a download
+    // still goes by what the grab claims.
+    if !special_claims.is_empty() && refused_by_library.is_none() {
         let imported: HashSet<i32> = imported_eps_by_series
             .get(&grab.series_id)
             .map(|eps| eps.iter().copied().collect())
@@ -5102,7 +5205,7 @@ async fn import_torrent(
             }
         }
     }
-    if imported_count == 0 {
+    if imported_count == 0 && refused_by_library.is_none() {
         if !failed_episodes.is_empty() {
             if specials_imported == 0 && specials_refused.is_empty() {
                 if failed_episodes.len() == not_upgrades.len() {
@@ -5171,33 +5274,60 @@ async fn import_torrent(
         return Ok(ImportOutcome::NotReady);
     }
 
-    let ticked: HashSet<(i64, i32)> = batch_episode_plan
-        .slots
-        .iter()
-        .flat_map(|(file_idx, slot)| {
-            let route = routes_by_file.get(file_idx);
-            let series_id = route.map_or(grab.series_id, |(id, _)| *id);
-            slot.episodes().map(move |episode| (series_id, episode))
-        })
-        .collect();
-    unticked::undo_rows(
-        &state.db,
-        grab,
-        &files,
-        &routes_by_file,
-        |file_idx| !routed_only && named_elsewhere[file_idx].is_none(),
-        // As the preflight reads the pack's own files.
-        own_numbering.map_or(pack_numbering, |tags| Numbering {
-            reading: pack_numbering.reading,
-            ..tags
-        }),
-        &ticked,
-    )
-    .await;
+    if refused_by_library.is_none() {
+        let ticked: HashSet<(i64, i32)> = batch_episode_plan
+            .slots
+            .iter()
+            .flat_map(|(file_idx, slot)| {
+                let route = routes_by_file.get(file_idx);
+                let series_id = route.map_or(grab.series_id, |(id, _)| *id);
+                slot.episodes().map(move |episode| (series_id, episode))
+            })
+            .collect();
+        unticked::undo_rows(
+            &state.db,
+            grab,
+            &files,
+            &routes_by_file,
+            |file_idx| !routed_only && named_elsewhere[file_idx].is_none(),
+            // As the preflight reads the pack's own files.
+            own_numbering.map_or(pack_numbering, |tags| Numbering {
+                reading: pack_numbering.reading,
+                ..tags
+            }),
+            &ticked,
+        )
+        .await;
+    }
 
     let _ =
         grabbed_torrents::stamp_imported_source_paths(&state.db, grab.id, &imported_source_paths)
             .await;
+    // What this pass landed, by series and episode.
+    let landed: HashSet<(i64, i32)> = landed_now
+        .values()
+        .flat_map(|file| file.episodes.iter().map(|n| (file.series_id, *n)))
+        .collect();
+    if refused_by_library.is_some() {
+        let mut in_library = landed_before;
+        in_library.extend(landed_now);
+        let part = grabbed_torrents::FiledInPart {
+            files: files.clone(),
+            landed: in_library,
+        };
+        if let Err(e) = grabbed_torrents::set_filed_in_part(&state.db, grab.id, &part).await {
+            logger::error(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Could not record which files of '{}' are in the library already",
+                    grab.torrent_name
+                ),
+                &e,
+            )
+            .await;
+        }
+    }
 
     // Retire the old grabs this pass replaced whole (`replaced_whole`):
     // out of the client, and `replaced` with a pointer to this grab (not
@@ -5205,11 +5335,8 @@ async fn import_torrent(
     // `imported`, so the finished-seed sweep still removes it once its
     // seeding rules are met; `replaced` would leave it in the client for
     // good. After the `imported_count == 0` return, so a pass that landed
-    // nothing touches no old grab.
-    let landed: HashSet<(i64, i32)> = imported_eps_by_series
-        .iter()
-        .flat_map(|(series_id, episodes)| episodes.iter().map(move |n| (*series_id, *n)))
-        .collect();
+    // nothing touches no old grab. Nor does what an earlier pass landed count:
+    // whether that replaced a link (`old_grabs_linked`) is not known any more.
     let mut deleter = client_cleanup::DownloadDeleter::default();
     for old_grab in old_grabs_touched.values() {
         if !replaced_whole(&state.db, old_grab, &landed).await {
@@ -5412,6 +5539,13 @@ async fn import_torrent(
             )
             .await;
         }
+    }
+
+    if let Some(refusal) = refused_by_library {
+        return Ok(ImportOutcome::LibraryRefuses {
+            refusal,
+            landed: true,
+        });
     }
 
     // A row written ahead of a send its process did not survive
@@ -6036,7 +6170,18 @@ async fn import_pending(
         retried::remember(&state.db, grab, torrent).await;
         let _ = grabbed_torrents::set_whole_by(&state.db, grab.id, torrent.secs_left()).await;
 
-        if reports_failure(torrent) {
+        // It was whole when the library took a part of it. A move took those
+        // files out from under its client, which can call it damaged since.
+        let was_whole = if reports_failure(torrent) || !torrent.state_kind.is_complete() {
+            match grabbed_torrents::filed_in_part(&state.db, grab.id).await {
+                Ok(part) => part.is_some(),
+                Err(_) => continue,
+            }
+        } else {
+            false
+        };
+
+        if reports_failure(torrent) && !was_whole {
             if end_failed_download(state, grab, torrent, &pass).await {
                 to_replace
                     .entry(grab.series_id)
@@ -6050,7 +6195,7 @@ async fn import_pending(
             continue;
         }
 
-        if !torrent.state_kind.is_complete() {
+        if !torrent.state_kind.is_complete() && !was_whole {
             continue;
         }
 
@@ -6110,7 +6255,10 @@ async fn import_pending(
             Ok(ImportOutcome::NotReady)
         } else if let Some(refusal) = library_refuses::still_refuses(&state.db, &cfg, grab.id).await
         {
-            Ok(ImportOutcome::LibraryRefuses(refusal))
+            Ok(ImportOutcome::LibraryRefuses {
+                refusal,
+                landed: false,
+            })
         } else {
             let outcome = import_torrent(
                 state,
@@ -6122,14 +6270,14 @@ async fn import_pending(
                 &mut filing,
             )
             .await;
-            if let Ok(ImportOutcome::LibraryRefuses(refusal)) = &outcome {
+            if let Ok(ImportOutcome::LibraryRefuses { refusal, .. }) = &outcome {
                 library_refuses::remember(grab.id, refusal, &cfg.media_root).await;
             }
             outcome
         };
         // The library going away before anything landed is a wait too.
         let outcome = match outcome {
-            Ok(ImportOutcome::AllFailed { .. } | ImportOutcome::LibraryRefuses(_)) | Err(_)
+            Ok(ImportOutcome::AllFailed { .. } | ImportOutcome::LibraryRefuses { .. }) | Err(_)
                 if !media_root_is_there(&state.db, &cfg).await =>
             {
                 Ok(ImportOutcome::NotReady)
@@ -6342,7 +6490,8 @@ async fn import_pending(
                     .await;
                 }
             }
-            Ok(ImportOutcome::LibraryRefuses(refusal)) => {
+            Ok(ImportOutcome::LibraryRefuses { refusal, landed }) => {
+                any_imported |= landed;
                 // The library's side, so no stall. A person has to see to
                 // it, so it is told, once a day.
                 let _ = grabbed_torrents::restart_stall_clock(&state.db, grab.id).await;
@@ -6353,17 +6502,16 @@ async fn import_pending(
                     ),
                     std::time::Duration::from_secs(24 * 3600),
                 ) {
-                    let folder = refusal.folder.display();
+                    let why = refusal.why();
                     logger::warn(
                         &state.db,
                         LogCategory::PostProcess,
+                        &format!("Import waiting for '{}': {why}", grab.torrent_name),
                         &format!(
-                            "Import waiting for '{}': the library can't take it",
-                            grab.torrent_name
-                        ),
-                        &format!(
-                            "{folder}: {}; it is imported once that works. hash={}",
-                            refusal.reason, grab.hash
+                            "{}: {}; it is imported once that works. hash={}",
+                            refusal.folder.display(),
+                            refusal.reason,
+                            grab.hash
                         ),
                     )
                     .await;
@@ -6372,10 +6520,7 @@ async fn import_pending(
                         grab.series_id,
                         grab.episode_numbers.first().copied(),
                         &grab.torrent_name,
-                        &format!(
-                            "the library folder {folder} can't take it ({}). The import waits and is tried again until it can",
-                            refusal.reason
-                        ),
+                        &format!("{why}. The import waits and goes on once that is fixed"),
                     )
                     .await;
                 }

@@ -2833,6 +2833,12 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // What the library had taken of a download when it would take no more
+    // (`grabbed_torrents::FiledInPart`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN filed_in_part TEXT")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.

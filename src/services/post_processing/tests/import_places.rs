@@ -583,14 +583,15 @@ async fn a_pack_handed_to_a_sibling_keeps_its_download() {
     );
 }
 
-/// A sibling's series folder can't be made (a file sits at its path).
-/// Its file is left behind, so the import is partial and the download
-/// stays.
+/// A sibling's series folder can't be made (a file sits at its path). The
+/// grab waits with the sibling's file, and files it once the folder can be
+/// made.
 #[tokio::test]
-async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
+async fn a_pack_whose_siblings_folder_cannot_be_made_waits_for_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (fx, _other) = two_series_pack("siblingfolder").await;
-    std::fs::write(fx.media_root.path().join("Other Show"), b"not a folder").unwrap();
+    let in_the_way = fx.media_root.path().join("Other Show");
+    std::fs::write(&in_the_way, b"not a folder").unwrap();
 
     let deleted = run_recording_deletes(&fx, "siblingfolder", &TWO_SERIES_FILES).await;
 
@@ -603,9 +604,15 @@ async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
         fx.source_dir.join(TWO_SERIES_FILES[1]).exists(),
         "the sibling's file is still only in the download folder"
     );
-    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
-    assert_eq!(import_mode(&fx).await.as_deref(), Some("partial"));
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
     assert_eq!(deleted, Vec::<String>::new());
+
+    std::fs::remove_file(&in_the_way).unwrap();
+    post_processing::run_once(&fx.state).await;
+
+    assert!(other_show_landed(&fx), "the sibling's episode landed");
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_ne!(import_mode(&fx).await.as_deref(), Some("partial"));
 }
 
 /// A TV season's grab whose files are in `files`, in a client that is told

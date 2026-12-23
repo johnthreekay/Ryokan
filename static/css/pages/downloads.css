@@ -104,6 +104,14 @@
     display: none;
 }
 
+/* Why a finished download is not in the library yet. */
+.dl-wait-note {
+    font-size: 12px;
+    color: var(--orange);
+    margin-top: 2px;
+    overflow-wrap: anywhere;
+}
+
 /* Upgrade-chain note under a History row's name. `-upgrade` colors the
    replacing row's side so the two kinds of note are told apart. */
 .dl-replaced-note {

@@ -650,7 +650,7 @@ async fn a_pack_that_waits_names_each_file_once() {
     assert_eq!(
         count_logs(
             &fx,
-            "Import waiting for '[G] Show Title 01-02': the library%"
+            "Import waiting for '[G] Show Title 01-02': Ryokan can't write to %"
         )
         .await,
         1,

@@ -15,6 +15,7 @@ use crate::AppState;
 use crate::models::grabbed_torrents;
 use crate::services::download_client::{DownloadClient, DownloadItemState};
 use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
+use crate::services::post_processing::library_refuses;
 
 /// The client a queue action (pause, resume, delete) goes to. `listed_by`,
 /// the client whose queue listed the item (the row's `data-client`),
@@ -49,6 +50,8 @@ struct QueueTorrentView {
     state_label: String,
     state_badge_class: String,
     is_paused: bool,
+    /// Why its import waits for the library, empty when it doesn't.
+    import_waits: String,
 }
 
 /// A size in 1024s, named that way (`GiB`, `MiB`), as elsewhere in the app.
@@ -131,6 +134,7 @@ fn torrent_to_view(
             t.state_kind,
             DownloadItemState::Paused | DownloadItemState::PausedComplete
         ),
+        import_waits: String::new(),
     }
 }
 
@@ -398,8 +402,17 @@ fn views_of(loaded: &QueueLoad) -> Vec<QueueTorrentView> {
 /// client answered at all.
 async fn queue_views(state: &AppState) -> (Vec<QueueTorrentView>, String, &'static str, bool) {
     let loaded = load_queue(state).await;
+    let mut rows = views_of(&loaded);
+    for waiting in library_refuses::waiting(&state.db).await {
+        for row in rows.iter_mut().filter(|row| {
+            row.hash.eq_ignore_ascii_case(&waiting.hash)
+                && waiting.client_id.is_none_or(|id| id == row.client_id)
+        }) {
+            row.import_waits = waiting.why.clone();
+        }
+    }
     (
-        views_of(&loaded),
+        rows,
         loaded.lead.clone(),
         loaded.pointer,
         loaded.nothing_loaded,

@@ -1,6 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
+use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
+
+use crate::services::download_client::DownloadFile;
 
 mod usenet_post;
 
@@ -118,6 +121,7 @@ pub async fn record_grab(
              own_files = NULL,
              label_seen_at = NULL,
              failed_in_pass = NULL,
+             filed_in_part = NULL,
              grabbed_at = CURRENT_TIMESTAMP,
              verified_at = CASE WHEN verification = 'whitelisted' AND series_id = ?1
                                 THEN verified_at END,
@@ -1102,6 +1106,58 @@ pub async fn get_imported_source_paths(db: &SqlitePool, grab_id: i64) -> Vec<Str
         Some(s) if !s.is_empty() => serde_json::from_str(&s).unwrap_or_default(),
         _ => Vec::new(),
     }
+}
+
+/// A download the library took only a part of before it would take no more
+/// (a full disk). On the row, since the rest can be days away.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FiledInPart {
+    /// The file list as the import read it, every wanted video whole. Asked
+    /// again, a torrent client can call the download damaged once a move
+    /// took files out of it, and a walk of a usenet job's folder doesn't
+    /// find those files any more.
+    pub files: Vec<DownloadFile>,
+    /// What is in the library, by place in `files`.
+    pub landed: BTreeMap<usize, LandedFile>,
+}
+
+/// Where one file of a download went.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LandedFile {
+    pub series_id: i64,
+    /// None for a special, which is no episode.
+    pub episodes: Vec<i32>,
+    pub path: String,
+}
+
+pub async fn set_filed_in_part(
+    db: &SqlitePool,
+    grab_id: i64,
+    part: &FiledInPart,
+) -> Result<(), String> {
+    let json = serde_json::to_string(part).map_err(|e| e.to_string())?;
+    sqlx::query("UPDATE grabbed_torrents SET filed_in_part = ? WHERE id = ?")
+        .bind(json)
+        .bind(grab_id)
+        .execute(db)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// What [`set_filed_in_part`] stored. `Err` is no answer: taken for nothing,
+/// it would fail every file a move took out of the download.
+pub async fn filed_in_part(
+    db: &SqlitePool,
+    grab_id: i64,
+) -> Result<Option<FiledInPart>, sqlx::Error> {
+    let raw: Option<String> =
+        sqlx::query_scalar("SELECT filed_in_part FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_optional(db)
+            .await?
+            .flatten();
+    Ok(raw.and_then(|json| serde_json::from_str(&json).ok()))
 }
 
 /// `(grab_id, imported_source_paths_json)` for the series' imported

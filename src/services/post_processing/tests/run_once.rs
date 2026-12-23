@@ -1895,34 +1895,15 @@ pub(super) async fn seed_import_fixture(
     .await
     .unwrap();
 
-    let source = source_dir.to_string_lossy().to_string();
-    let client = Arc::new(ImportingClient {
-        torrent: DownloadItem {
-            hash: hash.into(),
-            name: title.into(),
-            size: 13,
-            progress: 1.0,
-            dlspeed: 0,
-            state: "seeding".into(),
-            category: "anime".into(),
-            eta: 0,
-            save_path: source.clone(),
-            content_path: source,
-            state_kind: DownloadItemState::Seeding,
-            seeding_done: false,
-        },
-        files: files
-            .iter()
-            .map(|name| DownloadFile {
-                name: (*name).to_string(),
-                size: 13,
-                progress: 1.0,
-                wanted: true,
-            })
-            .collect(),
-    });
-    let state = build_test_app_state(db.clone(), None);
-    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+    let state = state_listing(
+        &db,
+        hash,
+        &source_dir,
+        files,
+        DownloadItemState::Seeding,
+        1.0,
+    )
+    .await;
     ImportFixture {
         db,
         state,
@@ -1931,6 +1912,62 @@ pub(super) async fn seed_import_fixture(
         source_dir,
         media_root,
         _parent: parent,
+    }
+}
+
+/// A Ryokan just started, whose client lists one download at `source`.
+async fn state_listing(
+    db: &sqlx::SqlitePool,
+    hash: &str,
+    source: &std::path::Path,
+    files: &[&str],
+    state_kind: DownloadItemState,
+    progress: f64,
+) -> crate::AppState {
+    let source = source.to_string_lossy().to_string();
+    let client = Arc::new(ImportingClient {
+        torrent: DownloadItem {
+            hash: hash.into(),
+            name: "download".into(),
+            size: 13,
+            progress,
+            dlspeed: 0,
+            state: String::new(),
+            category: "anime".into(),
+            eta: 0,
+            save_path: source.clone(),
+            content_path: source,
+            state_kind,
+            seeding_done: false,
+        },
+        files: files
+            .iter()
+            .map(|name| DownloadFile {
+                name: (*name).to_string(),
+                size: 13,
+                progress,
+                wanted: true,
+            })
+            .collect(),
+    });
+    let state = build_test_app_state(db.clone(), None);
+    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+    state
+}
+
+impl ImportFixture {
+    /// Ryokan and its client start again, and the client checks the download:
+    /// a move took files out of it, so it is damaged now.
+    pub(super) async fn restart_with_a_damaged_download(&mut self, hash: &str, files: &[&str]) {
+        self.state = state_listing(
+            &self.db,
+            hash,
+            &self.source_dir,
+            files,
+            DownloadItemState::Errored,
+            0.0,
+        )
+        .await;
     }
 }
 
