@@ -177,7 +177,7 @@ Items are deleted permanently after 14 days by default. If no recycle bin was se
 
 ### Ryokan won't delete an episode's file
 
-"Not deleted: ... goes by another name than this series" means nothing in the file's name matches the series' titles or its folder. It may be a different show's file that ended up in this folder, so Ryokan doesn't delete it with the episode, doesn't replace it, and leaves it behind when you remove the series.
+"Not deleted: ... goes by another name than this series" means nothing in the file's name matches the series' titles or its folder. It may be a different show's file that ended up in this folder, so Ryokan doesn't delete it with the episode, doesn't replace it, and leaves it behind when you remove the series. Files whose series you picked yourself in Library Import aren't affected, unless the file was replaced or re-encoded since.
 
 If the file does belong to the series, its group uses a name AniList doesn't have. Open the series page, click **Edit** in the toolbar, add that name under **Alternate titles**, and click **Save**. Then delete the episode again. If it belongs to another show, move it to that show's folder.
 

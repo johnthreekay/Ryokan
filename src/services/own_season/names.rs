@@ -237,6 +237,8 @@ pub(super) async fn split(
     library: &Library,
 ) -> ByName {
     let mut by_name = ByName::default();
+    // As the pages scan (`media::scan_series_folders_batch`).
+    let names_only = files.iter().all(|f| f.size_bytes == 0);
     let (files, in_their_folder) = split_by_library_folder(db, row, files, library).await;
     if !in_their_folder.is_empty() {
         // As in [`whose`].
@@ -262,12 +264,13 @@ pub(super) async fn split(
             .and_then(|name| whose.get(name))
             .filter(|whose| match whose {
                 Whose::Relative(other) => other.has(file.episode_number),
-                // A file Ryokan imported for the series is its own whatever
-                // it is called. The library scan and Reclassify write a
-                // history row for what they find, a stranger too.
-                Whose::AnotherShow | Whose::Unplaced => {
-                    !imports.as_ref().is_some_and(|i| i.imported_for_sure(&file))
-                }
+                // A file Ryokan imported for the series, or a person matched
+                // to it, is its own whatever it is called. The library scan
+                // and Reclassify write a history row for what they find, a
+                // stranger too.
+                Whose::AnotherShow | Whose::Unplaced => !imports.as_ref().is_some_and(|i| {
+                    i.is_the_series(&file) || names_only && i.picked_by_its_name(&file)
+                }),
             });
         match theirs {
             Some(Whose::Relative(_) | Whose::AnotherShow) => by_name.others.push(file),

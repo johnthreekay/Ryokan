@@ -1342,6 +1342,7 @@ window.addEventListener('DOMContentLoaded', function () {
                 files: (1..=files).map(|n| file(show, n)).collect(),
                 pick: (!candidates.is_empty()).then_some(0),
                 candidates,
+                picked_by_hand: false,
                 low_confidence: false,
                 search_error: None,
                 skipped: false,

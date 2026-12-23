@@ -467,7 +467,7 @@ const CODE_GEASS: [&str; 2] = [
 
 fn reading(name: &str, aliases: &[&str], specials_are_episodes: bool) -> Option<Option<i32>> {
     let anchors = SeriesAnchors::new(aliases).with_specials_as_episodes(specials_are_episodes);
-    library_name_reading(name, &anchors, specials_are_episodes)
+    library_name_reading(name, &anchors, specials_are_episodes, false)
 }
 
 #[test]
@@ -853,6 +853,79 @@ async fn a_file_ryokan_imported_is_retired_under_any_name() {
 
     let names: Vec<&str> = retired.iter().map(|f| f.filename.as_str()).collect();
     assert_eq!(names, vec![name]);
+}
+
+/// A name that is none of the series' leaves an upgrade beside its old file,
+/// unless a person said in Library Import whose the file is.
+#[tokio::test]
+async fn a_file_matched_by_hand_is_retired_under_a_name_that_is_not_the_series() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let fx = youjo_senki_2_grab("matchedbyhand").await;
+    let theirs = "Fairground Tales - 02 [480p].mkv";
+    // Whose it is says nothing of which episode it is.
+    let in_doubt = "Fairground Tales - 23 The Long Road - 2.mkv";
+    write_beside(&fx, theirs);
+    write_beside(&fx, in_doubt);
+    write_beside(&fx, "Haunted Tales - 02 [480p].mkv");
+    write_beside(&fx, "Fairground Tales - 02 [480p] [Commentary].mkv");
+    let row = series::get_by_id(&fx.db, fx.series_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let root = fx.media_root.path().to_string_lossy().into_owned();
+    let retired = || async {
+        let files = crate::services::media::scan_series_folder(&root, "Show Title").await;
+        let library = crate::models::log::LogCategory::Library;
+        let retired = post_processing::files_to_retire(&fx.db, library, &row, files, "E02").await;
+        let names = retired.into_iter().map(|f| f.filename);
+        names.collect::<Vec<String>>()
+    };
+    let there = crate::services::media::scan_series_folder(&root, "Show Title").await;
+    let read_as_2 = there.iter().filter(|f| f.episode_number == 2);
+    assert!(read_as_2.clone().any(|f| f.filename == in_doubt));
+    assert!(retired().await.is_empty());
+    for name in [theirs, in_doubt] {
+        pick_by_hand(&fx, name, 2).await;
+    }
+    assert_eq!(retired().await, [theirs]);
+}
+
+/// The record Library Import leaves of the file `rel` of the series' folder,
+/// matched by hand.
+async fn pick_by_hand(fx: &ImportFixture, rel: &str, episode: i32) {
+    let path = fx.media_root.path().join("Show Title").join(rel);
+    let size = std::fs::metadata(&path).unwrap().len() as i64;
+    let name = path.file_name().unwrap().to_str().unwrap();
+    episode_tags::record_picked_by_hand(&fx.db, fx.series_id, episode, "", name, name, size)
+        .await
+        .unwrap();
+}
+
+/// The file keeps its name in the library, and the first season's may have
+/// the same one in another folder. A link whose drive is gone has no size to
+/// tell it by.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_upgrade_leaves_a_namesake_of_the_file_matched_by_hand() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    for (hash, linked) in [("namesakeofapick", false), ("linkednamesake", true)] {
+        let fx = youjo_senki_2_grab(hash).await;
+        let picked = write_beside(&fx, "Season 01/Youjo Senki - 02.mkv");
+        let theirs = write_beside(&fx, "Youjo Senki - 02.mkv");
+        if linked {
+            std::fs::remove_file(&theirs).unwrap();
+            std::os::unix::fs::symlink(theirs.with_file_name("gone.mkv"), &theirs).unwrap();
+        }
+        pick_by_hand(&fx, "Season 01/Youjo Senki - 02.mkv", 2).await;
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert!(!picked.exists(), "{hash}");
+        assert!(theirs.symlink_metadata().is_ok(), "{hash}");
+    }
 }
 
 /// The AniList franchise of the Fate series in the provider caches, as the

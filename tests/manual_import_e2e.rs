@@ -71,6 +71,7 @@ fn group() -> SeriesGroup {
         files: vec![file("[Group] Enen no Shouboutai S3 - 18 (1080p).mkv", 18)],
         candidates: Vec::new(),
         pick: None,
+        picked_by_hand: false,
         low_confidence: false,
         search_error: None,
         skipped: false,
@@ -3168,6 +3169,14 @@ async fn an_entry_picked_for_a_season_gets_its_own_numbers() {
         .await
         .unwrap();
     assert_eq!(row(&id), (Some(269), vec![21], false), "a typed title");
+    let picked_by_hand =
+        |id: &str| session::get(&state.import_sessions, id).unwrap().groups[0].picked_by_hand;
+    assert!(picked_by_hand(&id), "the title typed is the series'");
+    // The best hit for something else is a guess.
+    manual_import::research_group(&state, &id, 0, "Bleach Halloween Special")
+        .await
+        .unwrap();
+    assert!(!picked_by_hand(&id));
 
     // An entry that has only some of the files stays unticked.
     let both = [

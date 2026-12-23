@@ -121,8 +121,12 @@ pub(crate) struct ReleaseNames {
     under_way: HashSet<String>,
 }
 
+fn base_of(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
+}
+
 fn stem_of(name: &str) -> &str {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let base = base_of(name);
     Path::new(base)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -243,13 +247,46 @@ impl ReleaseNames {
         path: &str,
         episode: i32,
     ) -> impl Iterator<Item = &episode_tags::FileRecord> {
-        let base = path.rsplit('/').next().unwrap_or(path);
-        let stem = stem_of(base);
+        let stem = stem_of(path);
         self.records(episode).iter().filter(move |r| {
+            // Its own name in this container, or in the one on record.
+            let own_names = [base_of(path), base_of(&r.file_name), stem];
             stem_of(&r.file_name) == stem
                 && !r.release_title.is_empty()
-                && ![Some(base), Some(stem)].contains(&r.release_title.rsplit('/').next())
+                && !own_names.contains(&base_of(&r.release_title))
         })
+    }
+
+    /// Whether a person said in Library Import that this file is the series'.
+    /// A row that has ended says it too: Undo puts the same file back. Which
+    /// episode it is they did not say, so where the name leaves that open the
+    /// file is still not to be taken for the one it reads as.
+    ///
+    /// The file keeps the name it came with, and another season's can have
+    /// the same (`Overlord - 05.mkv`, in another folder or put there later),
+    /// so the size has to be the picked file's. Whatever deletes or replaces
+    /// by this needs `media::scan_series_folder`: a names-only scan has no
+    /// sizes, and a link whose drive is gone has none either.
+    pub(crate) fn picked_by_hand(&self, file: &media::EpisodeFile) -> bool {
+        self.picks_of_its_name(file)
+            .any(|r| u64::try_from(r.size_bytes) == Ok(file.size_bytes))
+    }
+
+    /// [`Self::picked_by_hand`] by the name alone, for a names-only scan.
+    pub(crate) fn picked_by_its_name(&self, file: &media::EpisodeFile) -> bool {
+        self.picks_of_its_name(file).next().is_some()
+    }
+
+    /// None for a `.strm` stub: two of one name are often equally long.
+    fn picks_of_its_name<'a>(
+        &'a self,
+        file: &'a media::EpisodeFile,
+    ) -> impl Iterator<Item = &'a episode_tags::FileRecord> {
+        let stem = stem_of(&file.filename);
+        let is_stub = media::is_stream_stub(&file.filename);
+        self.records(file.episode_number)
+            .iter()
+            .filter(move |r| !is_stub && r.picked_by_hand && stem_of(&r.file_name) == stem)
     }
 
     /// True when an import of the series left this file, by the history.
@@ -358,6 +395,11 @@ impl ReleaseNames {
         self.records(file.episode_number)
             .iter()
             .any(|r| base(&r.file_name) == own)
+    }
+
+    /// Whether the file is the series' whatever its name says of the show.
+    pub(crate) fn is_the_series(&self, file: &media::EpisodeFile) -> bool {
+        self.picked_by_hand(file) || self.imported_for_sure(file)
     }
 
     /// True when the file Ryokan imported for the episode is known to be

@@ -1849,6 +1849,30 @@ async fn a_delete_refuses_a_file_that_says_nothing_of_the_series() {
     }
 }
 
+/// Another library show kept in a folder of its own inside the series', the
+/// recycle bin off. AniList's title has `(TV)`, and the folder may not.
+#[tokio::test]
+async fn a_delete_never_takes_an_episode_from_another_library_show_s_folder() {
+    let own = "[BlurayDesuYo] Amagi Brilliant Park - 05 (BD 1920x1080 10bit FLAC).mkv";
+    for folder in [
+        "JoJo's Bizarre Adventure",
+        "JoJo's Bizarre Adventure (TV)",
+        "JoJo's Bizarre Adventure (2012)",
+    ] {
+        let lib = library(9054).await;
+        seed_series(&lib.db, 9055, "JoJo's Bizarre Adventure (TV)").await;
+        let theirs = format!("{folder}/05.mkv");
+        std::fs::create_dir(lib.file.with_file_name(folder)).unwrap();
+        lib.becomes("Amagi Brilliant Park", 13, &[own, &theirs])
+            .await;
+
+        assert_eq!(lib.delete(5).await.0, StatusCode::OK, "{folder}");
+        assert_ne!(lib.delete(5).await.0, StatusCode::OK, "{folder}");
+        assert!(!lib.file.with_file_name(own).exists());
+        assert!(lib.file.with_file_name(&theirs).exists(), "{folder}");
+    }
+}
+
 /// The same in the folder of a sequel whose names give no season, where the
 /// page leaves out a file with a later season's tag. The classify scan still
 /// writes the episode a row from it, and the row has the button. Where the
@@ -2141,8 +2165,18 @@ async fn a_delete_never_takes_a_file_that_may_be_another_episode() {
     assert!(!folder.join(JJK_2).exists(), "episode 2 was left");
     assert_eq!(named, JJK_2);
 
-    // Only episode 23's files are left to read as episode 2.
-    for _ in 0..2 {
+    // Only episode 23's files are left to read as episode 2. A person who
+    // matched them in Library Import said whose they are, not which episode.
+    for matched_by_hand in [false, true] {
+        for name in JJK_23.iter().filter(|_| matched_by_hand) {
+            let id = lib.series_id;
+            let size = std::fs::metadata(folder.join(name)).unwrap().len() as i64;
+            crate::models::episode_tags::record_picked_by_hand(
+                &lib.db, id, 2, "", name, name, size,
+            )
+            .await
+            .unwrap();
+        }
         let state = build_test_app_state(lib.db.clone(), None);
         let resp =
             delete_episode_file(State(state), HxRequest(false), Path((lib.anilist_id, 2))).await;

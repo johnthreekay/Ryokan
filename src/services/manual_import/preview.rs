@@ -906,6 +906,7 @@ mod tests {
             files,
             candidates,
             pick,
+            picked_by_hand: false,
             low_confidence: false,
             search_error: None,
             skipped: false,

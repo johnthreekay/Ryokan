@@ -249,6 +249,9 @@ pub struct SeriesGroup {
     /// Index into `candidates`. `None` when nothing matched (or the
     /// user picked "none of these").
     pub pick: Option<usize>,
+    /// A person chose `pick`. Its files are then the series' whatever their
+    /// names say (`episode_tags::record_picked_by_hand`).
+    pub picked_by_hand: bool,
     pub low_confidence: bool,
     pub search_error: Option<String>,
     pub skipped: bool,
@@ -646,6 +649,7 @@ pub fn group_files(files: Vec<CandidateFile>) -> (Vec<SeriesGroup>, Vec<Candidat
                 files: Vec::new(),
                 candidates: Vec::new(),
                 pick: None,
+                picked_by_hand: false,
                 low_confidence: false,
                 search_error: None,
                 skipped: false,
@@ -1075,6 +1079,7 @@ fn split_off_marked_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
             parsed_title: name,
             files,
             pick: Some(at),
+            picked_by_hand: false,
             low_confidence: false,
             ..g.clone()
         })
@@ -1166,6 +1171,7 @@ fn split_off_numbered_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
             year: files.iter().find_map(|f| f.year),
             files,
             pick: Some(called),
+            picked_by_hand: false,
             low_confidence: false,
             ..g.clone()
         });
@@ -1630,6 +1636,7 @@ pub async fn pick_by_id(
         }
     };
     group.pick = Some(pick);
+    group.picked_by_hand = true;
     group.skipped = false;
     group.low_confidence = false;
     group.search_error = None;
@@ -1657,6 +1664,8 @@ pub async fn research_group(
     group.skipped = false;
     revert_renumbering(&mut group);
     search_and_rank(&mut group, false).await;
+    // The person named the show, where the hit is what they typed.
+    group.picked_by_hand = group.pick.is_some() && !group.low_confidence;
     reread_with_pick(&mut group).await;
     mapping::number_for_pick(&mut group).await;
     resolve_existing(&state.db, &mut group).await;
@@ -1679,6 +1688,7 @@ pub async fn pick_candidate(
         return Err("Unknown candidate".to_string());
     }
     group.pick = pick;
+    group.picked_by_hand = pick.is_some();
     group.skipped = false;
     group.low_confidence = false;
     group.search_error = None;
@@ -1767,6 +1777,7 @@ mod tests {
             ],
             candidates: vec![entry],
             pick: Some(0),
+            picked_by_hand: false,
             low_confidence: false,
             search_error: None,
             skipped: false,
@@ -1968,14 +1979,18 @@ mod tests {
         assert_eq!(ticks(), [false, false, true]);
 
         // Picking the same series by hand moves none of its episodes.
+        assert!(!group().picked_by_hand);
         pick_by_id(&state, &sid, 2, 1).await.unwrap();
         assert_eq!(ticks(), [false, false, true]);
+        assert!(group().picked_by_hand);
         // The right series has nothing in the way.
         pick_by_id(&state, &sid, 2, 2).await.unwrap();
         assert_eq!(ticks(), [true, true, true]);
         // Back again, by way of no match at all.
         pick_candidate(&state, &sid, 2, None).await.unwrap();
-        pick_by_id(&state, &sid, 2, 1).await.unwrap();
+        assert!(!group().picked_by_hand);
+        pick_candidate(&state, &sid, 2, Some(0)).await.unwrap();
+        assert!(group().picked_by_hand);
         assert_eq!(ticks(), [false, false, true]);
 
         // A typed search can land on another unsure match.
@@ -2889,6 +2904,7 @@ mod tests {
             files: Vec::new(),
             candidates: (1..=7).map(mk).collect(),
             pick: Some(2),
+            picked_by_hand: false,
             low_confidence: false,
             search_error: None,
             skipped: false,

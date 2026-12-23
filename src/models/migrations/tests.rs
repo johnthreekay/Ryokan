@@ -1325,7 +1325,13 @@ async fn identify_franchise_queries_do_not_scan_provider_caches() {
 #[tokio::test]
 async fn episode_grab_history_gains_match_provenance_columns() {
     let db = fresh_migrated_pool().await;
-    for col in ["match_kind", "match_phase", "matched_alias", "match_ratio"] {
+    for col in [
+        "match_kind",
+        "match_phase",
+        "matched_alias",
+        "match_ratio",
+        "picked_by_hand",
+    ] {
         let n: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('episode_grab_history') WHERE name = ?",
         )

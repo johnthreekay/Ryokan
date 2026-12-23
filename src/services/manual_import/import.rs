@@ -241,6 +241,43 @@ async fn remember_own_name(
     }
 }
 
+/// Record that a person picked the series a landed file went to. Its name
+/// may be one nothing else ties to the series (`Kessoku Band - 10`).
+async fn remember_the_pick(
+    db: &sqlx::SqlitePool,
+    series_id: i64,
+    episode: i32,
+    file: &super::CandidateFile,
+    dest: &Path,
+) {
+    let Some(dest_name) = dest.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let landed = tokio::fs::metadata(dest).await;
+    let size = landed.map_or(file.size_bytes, |m| m.len());
+    for held in episode..episode + file.episode_count.max(1) {
+        if let Err(e) = episode_tags::record_picked_by_hand(
+            db,
+            series_id,
+            held,
+            &file.quality_label,
+            &file.file_name,
+            dest_name,
+            size as i64,
+        )
+        .await
+        {
+            logger::warn(
+                db,
+                LogCategory::Library,
+                &format!("Manual import: the match picked for {dest_name} was not recorded"),
+                &e.to_string(),
+            )
+            .await;
+        }
+    }
+}
+
 /// Series row for a group: the existing one, or an upsert from the search
 /// entry. Returns `(row, created)`.
 async fn resolve_series_row(
@@ -892,6 +929,9 @@ pub async fn run_import(
                     }
                     report.bytes_written += file.size_bytes;
                     remember_own_name(&state.db, row.id, ep, file, &dest).await;
+                    if group.picked_by_hand {
+                        remember_the_pick(&state.db, row.id, ep, file, &dest).await;
+                    }
                     landed.push((ep, file.episode_count.max(1), dest));
                 }
                 Err(e) => {
@@ -1284,6 +1324,7 @@ mod tests {
             files,
             candidates: vec![entry],
             pick: Some(0),
+            picked_by_hand: false,
             low_confidence: false,
             search_error: None,
             skipped: false,
@@ -2268,6 +2309,125 @@ mod tests {
                 .collect();
             assert_eq!(placed.len(), 1, "{placed:?}");
             assert!(folder.join(stranger).exists(), "{stranger} was deleted");
+        }
+    }
+
+    /// `Kessoku Band` is no name of Bocchi the Rock!, and only the person
+    /// says whose the files are. A match Ryokan made itself says nothing, nor
+    /// does a stranger put beside them later.
+    #[tokio::test]
+    async fn files_of_a_match_picked_by_hand_are_the_series_own() {
+        use crate::handlers::library::{episodes::delete_episode_file, recycle::restore};
+        use axum::extract::{Path as UrlPath, State};
+        use axum::http::StatusCode;
+        const SHOW: (i64, &str) = (130_003, "Bocchi the Rock!");
+        const TEN: &str = "Kessoku Band - 10.mkv";
+        const TWO: &str = "[Judas] Kessoku Band - 02 [1080p].mkv";
+        const STRANGER: &str = "JoJo's Bizarre Adventure - S01E04.mkv";
+        for by_hand in [true, false] {
+            let f = fixture("hardlink", true).await;
+            let db = &f.state.db;
+            let mut double = candidate(&f.src, "Kessoku Band - 07-08.mkv", Some(7));
+            double.episode_count = 2;
+            // Renumbered, so it lands under Ryokan's name for the episode.
+            let mut renamed = candidate(&f.src, "Kessoku Band - 23.mkv", Some(11));
+            renamed.source_episode = Some(23);
+            let files = vec![
+                candidate(&f.src, TEN, Some(10)),
+                candidate(&f.src, TWO, Some(2)),
+                double,
+                renamed,
+            ];
+            let mut g = group(files, entry(SHOW.0, SHOW.1));
+            g.picked_by_hand = by_hand;
+            let id = ready_session(&f.state, &f.src, ImportMode::Hardlink, vec![g]);
+            let report = run_import(f.state.clone(), id, OPTS).await.unwrap();
+            assert_eq!(report.files_written, 4, "{report:?}");
+
+            let sid: i64 = sqlx::query_scalar("SELECT id FROM series")
+                .fetch_one(db)
+                .await
+                .unwrap();
+            // One row for each episode, as for any import.
+            let rows: Vec<(i32, String, String, bool)> = sqlx::query_as(
+                "SELECT episode_number, release_title, quality_tag, picked_by_hand \
+                 FROM episode_grab_history WHERE state = 'completed' ORDER BY episode_number",
+            )
+            .fetch_all(db)
+            .await
+            .unwrap();
+            let row = |ep: i32, name: &str, quality: &str| {
+                (ep, name.to_string(), quality.to_string(), by_hand)
+            };
+            let quality_of = |ep: i32| rows.iter().find(|r| r.0 == ep).unwrap().2.clone();
+            assert_eq!(
+                rows,
+                [
+                    row(2, TWO, &quality_of(2)),
+                    row(7, "Kessoku Band - 07-08.mkv", &quality_of(7)),
+                    row(8, "Kessoku Band - 07-08.mkv", &quality_of(8)),
+                    row(10, TEN, &quality_of(10)),
+                    row(11, "Kessoku Band - 23.mkv", &quality_of(11)),
+                ]
+            );
+            let tags = episode_tags::get_for_series(db, sid).await.unwrap();
+            for ep in [2, 10] {
+                assert_eq!(tags[&ep].state, "completed");
+                assert_eq!(tags[&ep].quality_tag, quality_of(ep));
+            }
+
+            let detail = crate::test_support::finished_detail(SHOW.0, SHOW.1, SHOW.1, 12);
+            crate::models::metadata_cache::upsert(db, sid, SHOW.0, None, &detail)
+                .await
+                .unwrap();
+            let folder = f.media.join(media::sanitize_folder_name(SHOW.1));
+            let at = |name: &str| folder.join("Season 01").join(name);
+            touch(&at(STRANGER));
+            let removal = || async {
+                let root = f.media.to_str().unwrap();
+                let name = folder.file_name().unwrap().to_str().unwrap();
+                let files = media::scan_series_folder(root, name).await;
+                assert_eq!(files.len(), 5);
+                let removal =
+                    crate::services::own_season::files_to_delete(db, sid, files, &[], &[]).await;
+                (removal.files.len(), removal.stay)
+            };
+            assert_eq!(removal().await, if by_hand { (4, 1) } else { (1, 4) });
+
+            let delete = |episode: i32| {
+                let state = f.state.clone();
+                async move {
+                    let resp = delete_episode_file(
+                        State(state),
+                        axum_htmx::HxRequest(false),
+                        UrlPath((SHOW.0, episode)),
+                    )
+                    .await;
+                    let status = resp.status();
+                    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+                    let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+                    (status, body)
+                }
+            };
+            assert_eq!(delete(4).await.0, StatusCode::CONFLICT);
+            assert!(at(STRANGER).exists());
+            for (episode, name) in [(10, TEN), (2, TWO)] {
+                if !by_hand {
+                    assert_eq!(delete(episode).await.0, StatusCode::CONFLICT, "{name}");
+                    assert!(at(name).exists());
+                    continue;
+                }
+                let (status, body) = delete(episode).await;
+                assert_eq!((status, at(name).exists()), (StatusCode::OK, false));
+                // Undo gives back the same file, still the series'.
+                let entry = body["recycle_entry_id"].as_str().unwrap().to_string();
+                let back = restore(State(f.state.clone()), UrlPath(entry)).await;
+                assert_eq!((back.status(), at(name).exists()), (StatusCode::OK, true));
+                assert_eq!(removal().await, (4, 1));
+                assert_eq!(delete(episode).await.0, StatusCode::OK, "{name}");
+                assert!(!at(name).exists());
+                touch(&at(name));
+            }
         }
     }
 

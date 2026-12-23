@@ -71,6 +71,7 @@ async fn reviewed_import(fx: &ImportFixture, folder: &Path) -> (String, PathBuf)
         files: vec![file],
         candidates: vec![entry],
         pick: Some(0),
+        picked_by_hand: false,
         low_confidence: false,
         search_error: None,
         skipped: false,

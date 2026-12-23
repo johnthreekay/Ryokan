@@ -2392,6 +2392,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         "ALTER TABLE episode_grab_history ADD COLUMN match_phase TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE episode_grab_history ADD COLUMN matched_alias TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE episode_grab_history ADD COLUMN match_ratio REAL NOT NULL DEFAULT 0",
+        // A file Library Import filed under the match a person picked.
+        "ALTER TABLE episode_grab_history ADD COLUMN picked_by_hand INTEGER NOT NULL DEFAULT 0",
     ] {
         sqlx::query(sql).execute(db).await.ok();
     }

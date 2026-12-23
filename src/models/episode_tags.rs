@@ -703,6 +703,28 @@ pub async fn record_file_on_disk(
     if written.rows_affected() == 0 {
         return Ok(false);
     }
+    // Library Import wrote the row of a file matched by hand as it landed.
+    // Another file of that name gets a row of its own, without the mark.
+    let on_record = sqlx::query(
+        "UPDATE episode_grab_history SET quality_tag = ?
+         WHERE id = (SELECT id FROM episode_grab_history
+                      WHERE series_id = ? AND episode_number = ? AND state = 'completed'
+                        AND picked_by_hand = 1 AND release_title = ? AND file_name = ?
+                        AND size_bytes = ?
+                      ORDER BY id DESC LIMIT 1)",
+    )
+    .bind(&quality_tag)
+    .bind(series_id)
+    .bind(episode_number)
+    .bind(release_title)
+    .bind(file_name)
+    .bind(size_bytes)
+    .execute(&mut *tx)
+    .await?;
+    if on_record.rows_affected() > 0 {
+        tx.commit().await?;
+        return Ok(true);
+    }
     sqlx::query(
         "INSERT INTO episode_grab_history (
              series_id, episode_number, quality_tag, release_title, release_group,
@@ -711,7 +733,7 @@ pub async fn record_file_on_disk(
           WHERE NOT EXISTS (SELECT 1 FROM episode_grab_history
                              WHERE series_id = ?1 AND episode_number = ?2
                                AND release_title = ?4 AND file_name = ?5
-                               AND state = 'completed')",
+                               AND state = 'completed' AND picked_by_hand = 0)",
     )
     .bind(series_id)
     .bind(episode_number)
@@ -733,7 +755,9 @@ pub async fn record_file_on_disk(
 ///
 /// A pinned row the delete blanked is this release's again
 /// ([`name_pinned_row`]). Nothing is written where the release has no row
-/// naming the file (by stem: a script may have changed its container).
+/// naming the file (by stem: a script may have changed its container). A
+/// file matched by hand stays so, and another of its name does not become it
+/// ([`record_picked_by_hand`]).
 pub async fn record_restored_file(
     db: &SqlitePool,
     series_id: i64,
@@ -750,14 +774,15 @@ pub async fn record_restored_file(
         "INSERT INTO episode_grab_history (
              series_id, episode_number, quality_tag, release_title, release_group,
              file_name, size_bytes, is_batch, state,
-             match_kind, match_phase, matched_alias, match_ratio)
+             match_kind, match_phase, matched_alias, match_ratio, picked_by_hand)
          SELECT series_id, episode_number, quality_tag, release_title, release_group,
                 ?4, CASE WHEN COALESCE(is_batch, 0) = 1 THEN size_bytes ELSE ?5 END,
-                is_batch, 'completed', match_kind, match_phase, matched_alias, match_ratio
+                is_batch, 'completed', match_kind, match_phase, matched_alias, match_ratio,
+                picked_by_hand = 1 AND size_bytes = ?5
            FROM episode_grab_history
           WHERE series_id = ?1 AND episode_number = ?2 AND release_title = ?3
             AND instr(file_name, ?6) = 1
-          ORDER BY grabbed_at DESC, id DESC
+          ORDER BY (picked_by_hand = 1 AND size_bytes = ?5) DESC, grabbed_at DESC, id DESC
           LIMIT 1",
     )
     .bind(series_id)
@@ -783,6 +808,54 @@ pub async fn record_restored_file(
         }
     }
     tx.commit().await
+}
+
+/// Put on record that a person said which series a library file is, in
+/// Library Import. Its name may be nothing the series goes by, and the row
+/// the scan writes for a file says only that it was found.
+///
+/// The row that names the file for the episode gets the mark, or a new one
+/// does. `quality_tag` is only a new row's. `size_bytes` is the file's on
+/// disk: the mark is that file's alone (`ReleaseNames::picked_by_hand`).
+pub async fn record_picked_by_hand(
+    db: &SqlitePool,
+    series_id: i64,
+    episode_number: i32,
+    quality_tag: &str,
+    release_title: &str,
+    file_name: &str,
+    size_bytes: i64,
+) -> Result<(), sqlx::Error> {
+    let marked = sqlx::query(
+        "UPDATE episode_grab_history SET picked_by_hand = 1, size_bytes = ?
+         WHERE series_id = ? AND episode_number = ? AND state = 'completed'
+           AND release_title = ? AND file_name = ?",
+    )
+    .bind(size_bytes)
+    .bind(series_id)
+    .bind(episode_number)
+    .bind(release_title)
+    .bind(file_name)
+    .execute(db)
+    .await?;
+    if marked.rows_affected() > 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO episode_grab_history (
+             series_id, episode_number, quality_tag, release_title, release_group,
+             file_name, size_bytes, is_batch, state, picked_by_hand)
+         VALUES (?, ?, ?, ?, '', ?, ?, 0, 'completed', 1)",
+    )
+    .bind(series_id)
+    .bind(episode_number)
+    .bind(quality_tag)
+    .bind(release_title)
+    .bind(file_name)
+    .bind(size_bytes)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Pin a user's classification for an episode: upsert the row (inserted
@@ -1585,6 +1658,9 @@ pub struct FileRecord {
     pub size_bytes: i64,
     pub is_batch: bool,
     pub state: String,
+    /// Library Import's row for a file whose series a person picked
+    /// ([`record_picked_by_hand`]).
+    pub picked_by_hand: bool,
 }
 
 /// The history rows of a series whose `file_name` contains `part`, newest
@@ -1596,7 +1672,7 @@ pub async fn file_records_naming(
 ) -> Result<Vec<FileRecord>, sqlx::Error> {
     sqlx::query_as(
         "SELECT episode_number, release_title, release_group, file_name, size_bytes, \
-                COALESCE(is_batch, 0) AS is_batch, state \
+                COALESCE(is_batch, 0) AS is_batch, state, picked_by_hand \
          FROM episode_grab_history \
          WHERE series_id = ?1 AND (?2 = '' OR instr(file_name, ?2) > 0) \
          ORDER BY grabbed_at DESC, id DESC",

@@ -87,7 +87,7 @@ If you pick a match by hand, the files keep the numbers in their names, with one
 
 ## Correcting a match
 
-- The magnifier beside a title (**Change match**) opens the other candidates. Click one to use it, or type in the search box to look for any other title.
+- The magnifier beside a title (**Change match**) opens the other candidates. Click one to use it, or type in the search box to look for any other title. The files then belong to the series you picked, whatever their names say: Ryokan replaces and deletes them like its other episodes.
 - **None of these**: removes the match.
 - AniList lists some disc extras, picture dramas for example, as a series of their own. Pick that one and the files get their episode numbers back.
 - A series' checkbox excludes the whole series or brings it back.

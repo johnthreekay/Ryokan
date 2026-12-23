@@ -958,11 +958,13 @@ pub(crate) fn episode_is_in_doubt(
 /// `Some(Some(season))` when it does under a season marker other than 1
 /// outside a tag, for the caller to judge by the series' own season. The
 /// number itself is not compared with the slot: `own_season` may have read
-/// it as counted on from the earlier entries.
+/// it as counted on from the earlier entries. `any_name` for a file known to
+/// be the series' under whatever name it has.
 fn library_name_reading(
     rel_path: &str,
     anchors: &crate::services::release_title::SeriesAnchors,
     specials_are_episodes: bool,
+    any_name: bool,
 ) -> Option<Option<i32>> {
     use crate::services::release_title::{self, ClaimRule};
     if episode_is_in_doubt(rel_path, anchors, specials_are_episodes) {
@@ -986,10 +988,11 @@ fn library_name_reading(
     // in Code Geass's folder). `One Piece 151 - 100 Million Man!` stays
     // beside its upgrade for it: `Digimon Adventure 02 - 5 Title` is the
     // same shape, and there 02 is another show's name.
-    if parsed
-        .series_title
-        .as_deref()
-        .is_some_and(|name| !anchors.knows_every_word_of(name))
+    if !any_name
+        && parsed
+            .series_title
+            .as_deref()
+            .is_some_and(|name| !anchors.knows_every_word_of(name))
     {
         return None;
     }
@@ -1091,8 +1094,9 @@ pub(crate) async fn franchise_of(
 /// A series' library files split by their own names: those that say they
 /// are the episode the scan reads them as ([`library_name_reading`]), under
 /// no other season's marker or name, and the rest. A file Ryokan imported
-/// for the series is the series' whatever its name says. `files` carry the
-/// series' own numbers (`own_season::read_files`).
+/// for the series, or a person matched to it, is the series' whatever its
+/// name says. `files` carry the series' own numbers
+/// (`own_season::read_files`).
 pub(crate) async fn split_by_own_name(
     db: &sqlx::SqlitePool,
     row: &series::Series,
@@ -1108,10 +1112,13 @@ pub(crate) async fn split_by_own_name(
         &row.title_native,
     ];
     let specials_are_episodes = specials_are_episodes(row);
+    let imports = ReleaseNames::load(db, row.id).await;
     let read: Vec<(media::EpisodeFile, Option<Option<i32>>)> = files
         .into_iter()
         .map(|f| {
-            let reading = library_name_reading(&f.filename, &anchors, specials_are_episodes);
+            let any_name = imports.picked_by_hand(&f);
+            let reading =
+                library_name_reading(&f.filename, &anchors, specials_are_episodes, any_name);
             (f, reading)
         })
         .collect();
@@ -1120,7 +1127,6 @@ pub(crate) async fn split_by_own_name(
     }
     let season = OwnSeason::load(db, row.id).await;
     let franchise = franchise_of(db, row).await;
-    let imports = ReleaseNames::load(db, row.id).await;
     let (named, others): (Vec<_>, Vec<_>) = read.into_iter().partition(|(f, reading)| {
         let as_read = Owner::Series {
             first: f.episode_number,
@@ -1143,6 +1149,7 @@ pub(crate) async fn split_by_own_name(
                         && name_is_the_series(franchise.as_deref(), name, season.is_later())
                 };
                 imports.is_the_import(&f.filename, f.episode_number)
+                    || imports.picked_by_hand(f)
                     || is_the_series(&f.filename)
                     || without_the_titles_brackets(&titles, &f.filename)
                         .is_some_and(|name| is_the_series(&name))
@@ -4078,13 +4085,9 @@ async fn import_torrent(
         let mut commentaries: Vec<PathBuf> = Vec::new();
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
             let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
-            let files = media::scan_series_folders_batch(
-                &cfg.media_root,
-                vec![(ctx.series.id, ctx.folder_name.clone())],
-            )
-            .await
-            .remove(&ctx.series.id)
-            .unwrap_or_default();
+            // With sizes, which `ReleaseNames::picked_by_hand` tells two files
+            // of one name apart by.
+            let files = media::scan_series_folder(&cfg.media_root, &ctx.folder_name).await;
             let names = ReleaseNames::load(&state.db, ctx.series.id).await;
             let known = match folders_before.entry(ctx.series.id) {
                 std::collections::hash_map::Entry::Occupied(read) => read.into_mut(),

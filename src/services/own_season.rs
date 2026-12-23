@@ -383,7 +383,7 @@ impl OwnSeason {
         let counts_on =
             matches!(whose.owner, Owner::Series { .. }) && whose.first != file.episode_number;
         if counts_on || self.titles_its_folder(file) {
-            return names.imported_for_sure(file) || !shares.gives_away(season.unwrap_or(1), file);
+            return names.is_the_series(file) || !shares.gives_away(season.unwrap_or(1), file);
         }
         let has_it = shares.has(season.unwrap_or(1), file);
         self.deletes_of(file, season, has_it, names)
@@ -402,7 +402,7 @@ impl OwnSeason {
         match self.owner(season, file.episode_number, file.episode_last) {
             Owner::Series { .. } => {
                 let first_seasons = self.later && season.is_none_or(|season| season == 1);
-                names.imported_for_sure(file)
+                names.is_the_series(file)
                     || has_it.unwrap_or(!first_seasons || self.names_its_season(file))
             }
             Owner::Unclear => season.is_some_and(|season| {
@@ -4115,6 +4115,182 @@ mod tests {
         seed_series(&db, next.0, next.1).await;
         for own in [own, "Tokyo Revengers - S01E05.mkv", "TR - 05.mkv"] {
             assert_eq!(removal(&db, id, &[own]).await, (vec![own.into()], 0));
+        }
+    }
+
+    /// AniList tells shows of one name apart by a bracket, and files leave it
+    /// out. A name that two library shows then have is still not the series'.
+    #[tokio::test]
+    async fn a_library_show_is_known_without_the_bracket_its_title_has() {
+        for (at, titles) in [
+            &["JoJo's Bizarre Adventure (TV)"][..],
+            &["Golgo 13 (TV)"],
+            &["Kanon (2006)"],
+            &["Fruits Basket (2019)"],
+            &["Fruits Basket", "Fruits Basket (2019)"],
+            &["Hunter x Hunter", "Hunter x Hunter (2011)"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = in_memory_pool().await;
+            let id = amagi(&db, 7_100_382).await;
+            for (n, title) in titles.iter().enumerate() {
+                seed_series(&db, 7_100_383 + (at * 10 + n) as i64, title).await;
+            }
+            let title = titles[titles.len() - 1];
+            let plain = title.split(" (").next().unwrap();
+            let theirs = [
+                format!("{plain}/05.mkv"),
+                format!("{title}/05.mkv"),
+                format!("{title}/Season 1/S01E05.mkv"),
+                format!("{plain} (1980)/05.mkv"),
+                format!("{plain} - 05.mkv"),
+                format!("[Group] {plain} - 05 [1080p].mkv"),
+                format!("{plain} - S01E05.mkv"),
+                format!("{title} - S01E05.mkv"),
+            ];
+            let next = (7_100_499, "Amagi Brilliant Park 2", "", 13);
+            for cached in [false, true] {
+                if cached {
+                    crate::test_support::cache_sequel(&db, id, next).await;
+                }
+                for theirs in &theirs {
+                    let says = format!("{titles:?}, franchise {cached}: {theirs}");
+                    let left = removal(&db, id, &[AMAGI_5, theirs]).await;
+                    assert_eq!(left, (vec![AMAGI_5.to_string()], 1), "{says}");
+                    let read = read_files(&db, id, 13, named(&[theirs])).await;
+                    assert!(read.held().all(|f| read.is_unplaced(f)), "{says}");
+                    assert_eq!(read.held().count(), usize::from(!cached), "{says}");
+                }
+            }
+        }
+    }
+
+    /// A second season's folder numbered by the show, where a file with no
+    /// season in its name may be the first's. The person who matched it in
+    /// Library Import said it is not.
+    #[tokio::test]
+    async fn a_file_matched_by_hand_goes_with_a_later_season() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (7_100_600, 294_002, 2, 1, 13),
+            (7_100_601, 294_002, 1, 1, 13),
+        ])
+        .await;
+        let db = in_memory_pool().await;
+        let id = seed_counted(&db, 7_100_600, "Overlord II", 13).await;
+        set(&db, id, "format = 'TV'").await;
+        let (tagged, plain) = ("Overlord - S02E01.mkv", "Overlord - 05.mkv");
+        assert_eq!(
+            removal(&db, id, &[tagged, plain]).await,
+            (vec![tagged.to_string()], 1)
+        );
+        // The files `removal` makes up have no size.
+        crate::models::episode_tags::record_picked_by_hand(&db, id, 5, "", plain, plain, 0)
+            .await
+            .unwrap();
+        assert_eq!(removal(&db, id, &[tagged, plain]).await.1, 0);
+    }
+
+    /// The first season's file of the same name is not the one the person
+    /// picked: beside it in another folder, or in its place later on.
+    #[tokio::test]
+    async fn a_match_picked_by_hand_is_no_word_on_another_file_of_its_name() {
+        use crate::models::episode_tags::{
+            file_records_for_series, mark_grab_history_removed, record_file_on_disk,
+            record_picked_by_hand, record_restored_file,
+        };
+        const NAME: &str = "Overlord - 05.mkv";
+        const PICKED: &str = "Season 01/Overlord - 05.mkv";
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (7_100_602, 294_003, 2, 1, 13),
+            (7_100_603, 294_003, 1, 1, 13),
+        ])
+        .await;
+        let db = in_memory_pool().await;
+        let id = seed_counted(&db, 7_100_602, "Overlord II", 13).await;
+        set(&db, id, "format = 'TV'").await;
+        record_picked_by_hand(&db, id, 5, "", NAME, NAME, 700)
+            .await
+            .unwrap();
+        let taken = async |files: &[(&str, u64)]| -> Vec<(String, u64)> {
+            let tagged = ("Overlord - S02E01.mkv", 600);
+            let files = [&[tagged], files].concat().into_iter();
+            let files = files.map(|(name, size_bytes)| EpisodeFile {
+                size_bytes,
+                ..EpisodeFile::at(name).unwrap()
+            });
+            let go = files_to_delete(&db, id, files.collect(), &[], &[]).await;
+            let go = go.files.into_iter().skip(1);
+            go.map(|f| (f.filename, f.size_bytes)).collect()
+        };
+        let picked = [(PICKED.to_string(), 700)];
+        for theirs in [NAME, "Season 1/Overlord - 05.mkv"] {
+            assert_eq!(taken(&[(PICKED, 700), (theirs, 900)]).await, picked);
+            // A link whose drive is gone has no size.
+            assert_eq!(taken(&[(PICKED, 700), (theirs, 0)]).await, picked);
+        }
+        let stub = "Season 1/Overlord - 05.strm";
+        assert_eq!(taken(&[(PICKED, 700), (stub, 700)]).await, picked);
+        // Another file in its place, which Reclassify then puts on record.
+        assert_eq!(taken(&[(PICKED, 900)]).await, []);
+        let unknown = crate::services::source::ClassificationResult::unknown();
+        assert!(
+            record_file_on_disk(&db, id, 5, &unknown, NAME, NAME, 900, false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(taken(&[(PICKED, 900)]).await, []);
+        assert_eq!(taken(&[(PICKED, 700)]).await, picked);
+        let newest = async || {
+            let rows = file_records_for_series(&db, id).await.unwrap();
+            let row = &rows[&5][0];
+            (row.size_bytes, row.picked_by_hand, row.state.clone())
+        };
+        assert_eq!(newest().await, (900, false, "completed".to_string()));
+        // Deleted, and given back by Undo, which writes the row again.
+        for _ in 0..2 {
+            mark_grab_history_removed(&db, id, 5).await.unwrap();
+        }
+        assert_eq!(taken(&[(PICKED, 900)]).await, []);
+        assert_eq!(taken(&[(PICKED, 700)]).await, picked);
+        for (size, is_picked) in [(900, false), (700, true), (900, false)] {
+            record_restored_file(&db, id, 5, NAME, NAME, size)
+                .await
+                .unwrap();
+            assert_eq!(
+                newest().await,
+                (size, is_picked, "completed".to_string()),
+                "{size}"
+            );
+            assert_eq!(taken(&[(PICKED, 900)]).await, []);
+            assert_eq!(taken(&[(PICKED, 700)]).await, picked);
+            mark_grab_history_removed(&db, id, 5).await.unwrap();
+        }
+    }
+
+    /// Two library shows a bracket apart: files hardly ever carry it, so in
+    /// the folder of either the plain name is that show's.
+    #[tokio::test]
+    async fn a_plain_name_is_the_series_own_in_the_folder_of_either_of_a_pair() {
+        for (one, other) in [
+            ("Hunter x Hunter", "Hunter x Hunter (2011)"),
+            ("Fruits Basket", "Fruits Basket (2019)"),
+            ("JoJo's Bizarre Adventure", "JoJo's Bizarre Adventure (TV)"),
+        ] {
+            let db = in_memory_pool().await;
+            for (anilist_id, title) in [(7_100_500, one), (7_100_501, other)] {
+                let id = seed_counted(&db, anilist_id, title, 26).await;
+                set(&db, id, "format = 'TV'").await;
+            }
+            let own = format!("[Group] {one} - 05 [1080p].mkv");
+            for anilist_id in [7_100_500, 7_100_501] {
+                let row = series::get_by_anilist_id(&db, anilist_id).await.unwrap();
+                let id = row.unwrap().id;
+                assert_eq!(removal(&db, id, &[&own]).await, (vec![own.clone()], 0));
+            }
         }
     }
 }

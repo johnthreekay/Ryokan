@@ -21,6 +21,7 @@ use regex_lite::Regex;
 use super::graph::{Franchise, NameFields};
 use super::names::{self, NameForm};
 use crate::models::series::Series;
+use crate::services::media;
 use crate::services::release_title::{self, NameZones};
 
 /// Words that name a file and no show (`Disc 1 - 05`, `Track 05`), on top
@@ -203,7 +204,30 @@ fn joined(form: &NameForm) -> String {
     form.words.concat().replace('x', "")
 }
 
-/// The shows in the library by their names, seasons and years aside.
+/// The names the files of a show go by when `title` has a bracket: AniList
+/// tells shows of one name apart by it (`(TV)`, `(2019)`), and a file leaves
+/// it out or its reading ends there. A title with none is taken whole:
+/// `Special 7: Special Crime Investigation Unit` would read `Special`.
+fn without_its_brackets(title: &str) -> Vec<String> {
+    static BRACKETS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[(\[【（［][^)\]】）］]*[)\]】）］]").unwrap());
+    if !BRACKETS.is_match(title) {
+        return Vec::new();
+    }
+    let bare = BRACKETS.replace_all(title, " ");
+    [title, &*bare]
+        .into_iter()
+        .filter_map(|title| {
+            let file = format!("{} - 01", media::sanitize_folder_name(title));
+            let zones = release_title::parse(&file).name_zones();
+            zones.names.into_iter().next()
+        })
+        .filter(|name| names_a_show(&NameForm::of(name)))
+        .collect()
+}
+
+/// The shows in the library by their names, seasons, years and brackets
+/// aside. A name that two of them have finds both.
 #[derive(Default)]
 pub struct LibraryShows(HashMap<String, Vec<(i64, Option<i64>)>>);
 
@@ -220,7 +244,12 @@ impl LibraryShows {
             ]
             .into_iter()
             .chain(&alternates)
-            .map(|name| names::show_name(name))
+            .flat_map(|title| {
+                let mut names = without_its_brackets(title);
+                names.push(title.clone());
+                names
+            })
+            .map(|name| names::show_name(&name))
             .filter(|name| !name.is_empty())
             .collect();
             for name in names {
@@ -259,8 +288,29 @@ impl LibraryShows {
 
 #[cfg(test)]
 mod tests {
-    use super::{SeriesWords, is_titled_by_its_episode};
+    use super::{SeriesWords, is_titled_by_its_episode, without_its_brackets};
     use crate::services::release_title::parse;
+
+    #[test]
+    fn only_a_title_with_a_bracket_has_a_name_without_it() {
+        for (title, plain) in [
+            ("JoJo's Bizarre Adventure (TV)", "JoJo's Bizarre Adventure"),
+            ("Golgo 13 (TV)", "Golgo 13"),
+            ("Fruits Basket (2019)", "Fruits Basket"),
+            ("AKIRA (Shin Anime)", "AKIRA"),
+        ] {
+            let names = without_its_brackets(title);
+            assert!(names.iter().any(|name| name == plain), "{title}: {names:?}");
+        }
+        for title in [
+            "Special 7: Special Crime Investigation Unit",
+            "Golgo 13: The Professional",
+            // A number alone names no show.
+            "22/7 (nanabun no nijyuuni)",
+        ] {
+            assert_eq!(without_its_brackets(title), Vec::<String>::new(), "{title}");
+        }
+    }
 
     #[test]
     fn a_name_shares_nothing_with_a_series_it_has_no_word_of() {
