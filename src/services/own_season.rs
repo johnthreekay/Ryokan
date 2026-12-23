@@ -91,8 +91,8 @@ use sqlx::SqlitePool;
 use crate::models::{local_metadata, series};
 use crate::services::anilist::{AnimeEntry, plausible_episode_count};
 use crate::services::anime_relations::{self, EpisodeRange};
-use crate::services::grab_commit::{series_anchors, series_names};
-use crate::services::identify::{self, Franchise, SeasonName};
+use crate::services::grab_commit::{GrabSeries, series_anchors, series_names};
+use crate::services::identify::{self, Franchise, SeasonName, clean_title};
 use crate::services::manual_import::parse::folder_season;
 use crate::services::media::{self, EpisodeFile, folder_names_season, is_library_file};
 use crate::services::numbering::{OtherSeasons, Reading, TagSeason};
@@ -376,28 +376,22 @@ impl OwnSeason {
     /// Whether the file goes when the series is deleted with its files. A
     /// wrong yes destroys another season's episode, so this asks more than
     /// [`OwnSeason::owner`]. For a folder numbered by the show's seasons:
-    /// there `S01E05` is the episode TVDB calls that, unless Ryokan is
-    /// known to have imported it for this series.
+    /// there `S01E05` is the episode TVDB calls that, unless the file is
+    /// [`Known`] to be the series'.
     ///
     /// A number that surely counts on from the earlier entries
     /// ([`OwnSeason::whose`]) is no first season's, and neither is one in a
     /// folder under this season's whole name. Such a file only stays when the
     /// mappings give its episode to another entry all the same.
-    fn deletes(
-        &self,
-        file: &EpisodeFile,
-        whose: &Whose,
-        shares: &Shares,
-        names: &ReleaseNames,
-    ) -> bool {
+    fn deletes(&self, file: &EpisodeFile, whose: &Whose, shares: &Shares, known: &Known) -> bool {
         let season = season_of_name(file);
         let counts_on =
             matches!(whose.owner, Owner::Series { .. }) && whose.first != file.episode_number;
         if counts_on || self.titles_its_folder(file) {
-            return names.is_the_series(file) || !shares.gives_away(season.unwrap_or(1), file);
+            return known.is_the_series(file) || !shares.gives_away(season.unwrap_or(1), file);
         }
         let has_it = shares.has(season.unwrap_or(1), file);
-        self.deletes_of(file, season, has_it, names)
+        self.deletes_of(file, season, has_it, known)
     }
 
     /// [`OwnSeason::deletes`] for a file of `season`, by its own name or the
@@ -408,12 +402,12 @@ impl OwnSeason {
         file: &EpisodeFile,
         season: Option<i32>,
         has_it: Option<bool>,
-        names: &ReleaseNames,
+        known: &Known,
     ) -> bool {
         match self.owner(season, file.episode_number, file.episode_last) {
             Owner::Series { .. } => {
                 let first_seasons = self.later && season.is_none_or(|season| season == 1);
-                names.is_the_series(file)
+                known.is_the_series(file)
                     || has_it.unwrap_or(!first_seasons || self.names_its_season(file))
             }
             Owner::Unclear => season.is_some_and(|season| {
@@ -1793,6 +1787,102 @@ fn is_own(held: &[Share], episode: i32) -> bool {
         .is_some_and(|share| share.own)
 }
 
+/// What says that a file is the series' own, whatever number it has.
+struct Known {
+    imports: ReleaseNames,
+    /// The titles the providers give the series and no entry before it, not
+    /// the alternate ones, which can be the whole show's. Empty while the
+    /// earlier entries' are not cached.
+    titles: HashSet<String>,
+    count: i32,
+}
+
+impl Known {
+    /// `count` is how many episodes the series has, 0 when nothing says.
+    async fn load(
+        db: &SqlitePool,
+        series_id: i64,
+        row: Option<&series::Series>,
+        count: i32,
+    ) -> Self {
+        let mut titles = HashSet::new();
+        if let Some(row) = row {
+            let earlier = local_metadata::resolve_franchise_aliases(db, row.anilist_id).await;
+            let earlier: HashSet<String> = earlier.iter().map(|name| clean_title(name)).collect();
+            if !earlier.is_empty() {
+                titles = [&row.title_romaji, &row.title_english, &row.title_native]
+                    .map(|name| clean_title(name))
+                    .into();
+                titles.retain(|name| !name.is_empty() && !earlier.contains(name));
+            }
+        }
+        Self {
+            imports: ReleaseNames::load(db, series_id).await,
+            titles,
+            count,
+        }
+    }
+
+    fn is_the_series(&self, file: &EpisodeFile) -> bool {
+        self.imports.is_the_series(file) || self.goes_by_its_title(file)
+    }
+
+    /// Whether the file is called what the series is, word for word, under
+    /// no season but Ryokan's own `S01`: `Sengoku Youko The Thousandfold
+    /// Chaos Arc - S01E05`. An OVA's name goes on after its show's, and a
+    /// number past the last episode can be the next part's.
+    fn goes_by_its_title(&self, file: &EpisodeFile) -> bool {
+        !self.titles.is_empty()
+            && matches!(file.season_number, None | Some(1))
+            && file.episode_last <= self.count
+            && release_title::parse(base_name(file))
+                .series_title
+                .is_some_and(|show| self.titles.contains(&clean_title(&show)))
+    }
+}
+
+/// Whether the folder of a series with something before it can hold that as
+/// well, though no season in it says so: files that go only by the earlier
+/// entries' name (`Overlord - 05.mkv` in Overlord II's). By their paths, the
+/// files that may be an earlier entry's.
+///
+/// Where the series' folder has its name (`Overlord II/`), such files are
+/// taken for its own until one of them shares its episode with another file.
+async fn of_an_earlier_entry(
+    db: &SqlitePool,
+    row: &series::Series,
+    season: &OwnSeason,
+    known: &Known,
+    files: &[EpisodeFile],
+) -> HashSet<String> {
+    if !(season.later || season.later_part || season.offset > 0) {
+        return HashSet::new();
+    }
+    let names = GrabSeries::for_file_names(db, row).await;
+    let is_earlier = |name: &str| names.goes_by_an_earlier_name(&release_title::parse(name));
+    let folder = is_earlier(&row.folder_name);
+    let theirs: Vec<&EpisodeFile> = files
+        .iter()
+        .filter(|file| {
+            let show = taken::show_named_in(file);
+            !known.is_the_series(file) && show.map_or(folder, is_earlier)
+        })
+        .collect();
+    let has_a_twin = |file: &EpisodeFile| {
+        !file.is_commentary()
+            && files.iter().any(|f| {
+                f.filename != file.filename
+                    && !f.is_commentary()
+                    && f.episodes().any(|episode| file.holds(episode))
+            })
+    };
+    if folder || theirs.iter().any(|file| has_a_twin(file)) {
+        theirs.iter().map(|f| f.filename.clone()).collect()
+    } else {
+        HashSet::new()
+    }
+}
+
 /// What a delete of a series with its files takes from its folder.
 pub struct ToDelete {
     /// The episode files that go.
@@ -1809,9 +1899,11 @@ pub struct ToDelete {
 /// Ryokan numbers every import from 1 in the series' own numbering, so a
 /// folder is the series' alone unless something in it is numbered by the
 /// show: a later season's tag, or for an entry in season 1 a number past
-/// its own last episode. A file under another series' name stays whatever
-/// its number, and so does one whose name says nothing the series goes by.
-/// A special goes only with everything else.
+/// its own last episode. Without one, a file that goes by an earlier entry's
+/// name can still be that entry's ([`of_an_earlier_entry`]). A file under
+/// another series' name stays whatever its number, and so does one whose
+/// name says nothing the series goes by. A special goes only with everything
+/// else.
 pub async fn files_to_delete(
     db: &SqlitePool,
     series_id: i64,
@@ -1872,23 +1964,28 @@ async fn episodes_to_delete(
         || files
             .iter()
             .any(|file| last.is_some_and(|last| file.episode_last > last));
+    let season = OwnSeason::load(db, series_id).await;
+    let known = Known::load(db, series_id, row, season.count).await;
     if !by_the_show {
+        let theirs = match row {
+            Some(row) => of_an_earlier_entry(db, row, &season, &known, &files).await,
+            None => HashSet::new(),
+        };
         // `Show S1 [BDMV]` beside a later season's own files, which Ryokan
         // tags `S01` as well.
         let names_the_first = others.iter().any(|other| other.named);
-        let foreign_others = names_the_first && OwnSeason::load(db, series_id).await.later;
         return ToDelete {
-            files,
-            stay: 0,
-            foreign_others,
+            files: (files.into_iter())
+                .filter(|file| !theirs.contains(&file.filename))
+                .collect(),
+            stay: theirs.len(),
+            foreign_others: names_the_first && season.later,
         };
     }
-    let season = OwnSeason::load(db, series_id).await;
-    let names = ReleaseNames::load(db, series_id).await;
     let whose = season.whose(&files);
     let (mut go, mut stay) = (Vec::new(), 0);
     for (file, whose) in files.into_iter().zip(&whose) {
-        if season.deletes(&file, whose, &shares, &names) {
+        if season.deletes(&file, whose, &shares, &known) {
             go.push(file);
         } else {
             stay += 1;
@@ -1928,7 +2025,7 @@ async fn episodes_to_delete(
         let goes = if release {
             season.deletes_folder(of, last_segment(folder), number, has_it)
         } else {
-            season.deletes_of(file, Some(of), has_it, &names)
+            season.deletes_of(file, Some(of), has_it, &known)
                 && !season.is_another_part(of, base_name(file))
         };
         !beside_own && !goes
@@ -4306,6 +4403,111 @@ mod tests {
             assert_eq!(taken(&[(PICKED, 700)]).await, picked);
             mark_grab_history_removed(&db, id, 5).await.unwrap();
         }
+    }
+
+    /// No file in the folder says a season. One that goes by the show's name
+    /// alone is the sequel's own in the sequel's folder, until a file beside
+    /// it has the same episode.
+    #[tokio::test]
+    async fn a_first_season_s_files_stay_when_a_sequel_s_folder_holds_both() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (7_100_604, 294_004, 2, 1, 13),
+            (7_100_605, 294_004, 1, 1, 13),
+        ])
+        .await;
+        let db = in_memory_pool().await;
+        let id = seed_counted(&db, 7_100_604, "Overlord II", 13).await;
+        set(&db, id, "format = 'TV'").await;
+        let goes = async |files: &[(&str, u64)]| -> Vec<String> {
+            let files = files.iter().map(|(name, size_bytes)| EpisodeFile {
+                size_bytes: *size_bytes,
+                ..EpisodeFile::at(name).unwrap()
+            });
+            let go = files_to_delete(&db, id, files.collect(), &[], &[]).await;
+            go.files.into_iter().map(|f| f.filename).collect()
+        };
+        let (five, six) = (("Overlord - 05.mkv", 900), ("Overlord - 06.mkv", 900));
+        let imported = ("Season 01/Overlord II - S01E05.mkv", 700);
+        let short = ("Season 01/S01E05.mkv", 700);
+        let copy = ("Season 01/Overlord - 05.mkv", 700);
+        for cached in [false, true] {
+            if cached {
+                let sequel = crate::test_support::Sequel {
+                    anilist_id: 7_100_604,
+                    romaji: "Overlord II",
+                    english: "Overlord II",
+                    episodes: 13,
+                    prequel_id: 7_100_605,
+                    prequel_romaji: "Overlord",
+                    prequel_english: "Overlord",
+                    prequel_episodes: 13,
+                };
+                crate::test_support::make_sequel(&db, id, &sequel).await;
+            }
+            assert_eq!(goes(&[five, six]).await, [five.0, six.0]);
+            assert_eq!(goes(&[imported, six]).await, [imported.0, six.0]);
+            for own in [imported, short] {
+                assert_eq!(goes(&[own, five, six]).await, [own.0], "{cached}");
+            }
+            assert!(goes(&[copy, five, six]).await.is_empty(), "{cached}");
+        }
+        // A folder that has only the show's name says nothing either.
+        set(&db, id, "folder_name = 'Overlord'").await;
+        assert_eq!(goes(&[imported, six, short]).await, [imported.0]);
+        crate::models::episode_tags::record_picked_by_hand(&db, id, 5, "", five.0, five.0, 700)
+            .await
+            .unwrap();
+        for folder in ["Overlord", "Overlord II"] {
+            set(&db, id, &format!("folder_name = '{folder}'")).await;
+            assert_eq!(goes(&[copy, five]).await, [copy.0], "{folder}");
+        }
+        anibridge::clear_cache_for_tests().await;
+    }
+
+    /// An older version's import of a pack left no word on who wrote its
+    /// rows. Its files have the series' whole name, which no other season's
+    /// have.
+    #[tokio::test]
+    async fn files_under_the_series_whole_name_go_from_a_folder_of_several_seasons() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_tvdb_ranges_for_tests(&[
+            (7_100_610, 294_005, 1, 1, 13),
+            (7_100_611, 294_005, 2, 1, 22),
+        ])
+        .await;
+        let db = in_memory_pool().await;
+        let sequel = crate::test_support::Sequel {
+            anilist_id: 7_100_611,
+            romaji: "Sengoku Youko: Senma Konton-hen",
+            english: "Sengoku Youko: The Thousandfold Chaos Arc",
+            episodes: 22,
+            prequel_id: 7_100_610,
+            prequel_romaji: "Sengoku Youko: Yonaoshi Kyoudai-hen",
+            prequel_english: "Sengoku Youko",
+            prequel_episodes: 13,
+        };
+        let id = crate::test_support::seed_sequel(&db, &sequel).await;
+        set(&db, id, "alternate_titles = 'Thousandfold'").await;
+        let own = "Season 01/Sengoku Youko The Thousandfold Chaos Arc - S01E05.mkv";
+        for stays in [
+            "Sengoku Youko - S03E05.mkv",
+            "Season 01/Sengoku Youko - S01E05.mkv",
+            "Season 01/S01E06.mkv",
+            // A name a person typed in, which can be the whole show's.
+            "Season 01/Thousandfold - S01E05.mkv",
+            // Past the last episode, and an entry of its own.
+            "Season 01/Sengoku Youko The Thousandfold Chaos Arc - S01E23.mkv",
+            "Season 01/Sengoku Youko The Thousandfold Chaos Arc OVA - S01E01.mkv",
+        ] {
+            let another_season = "Sengoku Youko - S03E05.mkv";
+            let mut files = vec![own, another_season];
+            files.extend((stays != another_season).then_some(stays));
+            let left = files.len() - 1;
+            let expected = (vec![own.to_string()], left);
+            assert_eq!(removal(&db, id, &files).await, expected, "{stays}");
+        }
+        anibridge::clear_cache_for_tests().await;
     }
 
     /// Two library shows a bracket apart: files hardly ever carry it, so in

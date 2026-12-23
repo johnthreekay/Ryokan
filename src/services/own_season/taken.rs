@@ -351,8 +351,12 @@ fn left_open<'a>(
 /// know (`SPYxFAMILY - S01E13`).
 fn says_which_part(names: &GrabSeries, file: &EpisodeFile) -> bool {
     is_of_a_later_season(file)
-        || !says_only_a_number(file)
-            && names.is_named_in(&release_title::parse(up_to_the_number(file)))
+        || show_named_in(file).is_some_and(|show| names.is_named_in(&release_title::parse(show)))
+}
+
+/// The file's name up to its number, where that names a show.
+pub(super) fn show_named_in(file: &EpisodeFile) -> Option<&str> {
+    (!says_only_a_number(file)).then(|| up_to_the_number(file))
 }
 
 /// The file's name up to its episode number, and that. What follows is the
