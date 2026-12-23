@@ -140,13 +140,45 @@ pub struct CandidateFile {
     pub quality_label: String,
     /// Unticked in the preview means "leave this file alone".
     pub selected: bool,
-    /// The entry id of the match the scan unticked the file for
-    /// ([`untick_unsure`], [`untick_a_weak_mal_match`],
-    /// `mapping::untick_unplaced`), dropped once the
-    /// user ticks or unticks it by hand.
-    pub unticked_for: Option<i64>,
+    /// The match the scan unticked the file for ([`untick_unsure`],
+    /// [`untick_a_weak_mal_match`], `mapping::untick_unplaced`), dropped
+    /// once the user ticks or unticks it by hand.
+    pub unticked_for: Option<Unticked>,
     /// The episode number as parsed, when `episode` was renumbered.
     pub source_episode: Option<i32>,
+}
+
+/// A match that left a file out, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unticked {
+    /// The entry's id.
+    pub entry: i64,
+    pub why: Doubt,
+}
+
+/// Why the scan unticked a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Doubt {
+    /// Its number is higher than the entry has episodes.
+    PastTheEnd,
+    /// A group whose match is sure holds the episode.
+    SurerFile,
+    /// It can be an episode of the season before or after.
+    WhichSeason,
+    /// The match itself is one to check.
+    Match,
+}
+
+impl Doubt {
+    /// The line on the file's row.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::PastTheEnd => "Past the last episode.",
+            Self::SurerFile => "A surer file has this episode.",
+            Self::WhichSeason => "May be from another season.",
+            Self::Match => "Check the match first.",
+        }
+    }
 }
 
 impl CandidateFile {
@@ -158,9 +190,12 @@ impl CandidateFile {
 
     /// Untick the file because of its match with `entry`. Another pick
     /// ticks it again (`store_group`).
-    fn untick_for(&mut self, entry: &AnimeEntry) {
+    fn untick_for(&mut self, entry: &AnimeEntry, why: Doubt) {
         self.selected = false;
-        self.unticked_for = Some(entry.id);
+        self.unticked_for = Some(Unticked {
+            entry: entry.id,
+            why,
+        });
     }
 
     /// Every episode number the file holds.
@@ -1155,7 +1190,7 @@ fn split_off_numbered_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
                         .is_some_and(|span| span.first == 0);
                 if reads_zero {
                     a_lone_zero = true;
-                    f.untick_for(&entry);
+                    f.untick_for(&entry, Doubt::Match);
                 }
                 rest.push(f);
             }
@@ -1263,7 +1298,9 @@ fn untick_a_weak_mal_match(g: &mut SeriesGroup) {
         .picked()
         .filter(|e| e.id <= 0 && g.low_confidence && !g.skipped);
     if let Some(entry) = weak.cloned() {
-        g.files.iter_mut().for_each(|f| f.untick_for(&entry));
+        for f in &mut g.files {
+            f.untick_for(&entry, Doubt::Match);
+        }
     }
 }
 
@@ -1325,16 +1362,19 @@ fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
         return;
     };
     let taken = the_only_file(g).filter(|_| g.low_confidence);
+    let doubt = if g.low_confidence {
+        Doubt::Match
+    } else {
+        Doubt::WhichSeason
+    };
     let files = g.files.iter_mut().enumerate();
     for (at, f) in files.filter(|(_, f)| !f.is_special_of(&entry)) {
-        if taken == Some(at)
-            || f.episodes().any(|n| sure.contains(&(entry.id, n)))
-            || preview::would_replace(f, g.existing.as_ref())
-        {
+        let is_held = f.episodes().any(|n| sure.contains(&(entry.id, n)));
+        if is_held || taken == Some(at) || preview::would_replace(f, g.existing.as_ref()) {
             g.low_confidence = true;
             // One the user unticked stays theirs.
             if f.selected {
-                f.untick_for(&entry);
+                f.untick_for(&entry, if is_held { Doubt::SurerFile } else { doubt });
             }
         }
     }
@@ -1629,8 +1669,8 @@ fn store_group(
         for (f, current) in group.files.iter_mut().zip(slot.files.iter()) {
             f.selected = current.selected;
             f.unticked_for = current.unticked_for;
-            if f.unticked_for.is_some() {
-                f.selected = f.unticked_for != pick;
+            if let Some(unticked) = f.unticked_for {
+                f.selected = Some(unticked.entry) != pick;
             }
         }
         *slot = group;
@@ -1963,6 +2003,11 @@ mod tests {
         assert!(!doubt("Show Movie 04.mkv", "Show Movie", "MOVIE", "Show").await);
     }
 
+    /// Why the scan left out a group's file.
+    fn why(g: &SeriesGroup, file: usize) -> Option<Doubt> {
+        g.files[file].unticked_for.map(|u| u.why)
+    }
+
     #[test]
     fn an_unsure_match_takes_no_episode_a_sure_one_holds() {
         let show = picked_group(
@@ -1996,6 +2041,7 @@ mod tests {
             ticks,
             [vec![true, true], vec![false, true], vec![true, true]]
         );
+        assert_eq!(why(&groups[1], 0), Some(Doubt::SurerFile));
     }
 
     #[tokio::test]
@@ -2133,6 +2179,7 @@ mod tests {
             ticks(&groups),
             [(vec![false, true], true), (vec![true; 3], false)]
         );
+        assert_eq!(why(&groups[0], 0), Some(Doubt::WhichSeason));
 
         // From a card whose files are numbered as the entry is.
         let mut own = group_files(vec![cf(
@@ -2153,6 +2200,7 @@ mod tests {
             ticks(&groups),
             [(vec![true, false], true), (vec![true], false)]
         );
+        assert_eq!(why(&groups[0], 1), Some(Doubt::SurerFile));
 
         // Nothing held: nothing to ask.
         let mut groups = vec![run(2)];
@@ -2317,6 +2365,7 @@ mod tests {
             g.low_confidence = check;
             untick_unsure(&mut g, &HashSet::new());
             assert_eq!(g.files[0].selected, ticked, "{check}");
+            assert_eq!(why(&g, 0), check.then_some(Doubt::Match));
         }
     }
 

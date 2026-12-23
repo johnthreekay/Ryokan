@@ -827,7 +827,9 @@
     font-size: 12px;
 }
 
-/* A library file the row's Replace takes away. Never cut short. */
+/* Why a row is left out, and a library file its Replace takes away.
+   Never cut short. */
+.import-reason,
 .import-removes {
     display: block;
     margin-top: 2px;
@@ -835,6 +837,12 @@
     font-size: 12px;
     white-space: normal;
     overflow-wrap: anywhere;
+}
+
+/* Its column would shrink to the longest word. */
+.import-reason {
+    width: max-content;
+    max-width: 200px;
 }
 
 .import-removes strong {

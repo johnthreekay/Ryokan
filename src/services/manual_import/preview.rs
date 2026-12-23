@@ -144,6 +144,8 @@ pub struct FileView {
     pub status: FileStatus,
     pub status_class: &'static str,
     pub status_label: &'static str,
+    /// Why Ryokan leaves the file out, empty for one the user excluded.
+    pub reason: &'static str,
     /// Destination under the media root, empty when nothing is written.
     pub dest: String,
     /// The library's files a Replace takes away ([`super::replace`]).
@@ -751,6 +753,11 @@ pub fn project_group_among(
                 status,
                 status_class: status.as_str(),
                 status_label: status.label(),
+                reason: match status {
+                    FileStatus::Deselected => f.unticked_for.map_or("", |u| u.why.reason()),
+                    FileStatus::DuplicateEpisode => "Another copy is used.",
+                    _ => "",
+                },
                 dest,
                 removes: retired
                     .iter()
@@ -1452,9 +1459,15 @@ mod tests {
             statuses(&[one(web, 1), one(bd, 1)]),
             [DuplicateEpisode, Import]
         );
+        let reasons = |groups: &[SeriesGroup]| -> Vec<&'static str> {
+            let views = project_groups(groups, &ctx);
+            views.iter().map(|v| v.files[0].reason).collect()
+        };
+        assert_eq!(reasons(&groups), ["", "Another copy is used."]);
         // Left out, its file or its card, it makes room for the other.
         groups[0].files[0].selected = false;
         assert_eq!(statuses(&groups), [Deselected, Import]);
+        assert_eq!(reasons(&groups), ["", ""], "the user left it out");
         groups[0].files[0].selected = true;
         groups[0].skipped = true;
         assert_eq!(statuses(&groups), [Skipped, Import]);

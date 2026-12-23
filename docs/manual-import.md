@@ -55,7 +55,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |
 | No episode number | Ryokan couldn't read an episode number, so the file isn't imported. It also shows on a film's files when there are several, because Ryokan can't tell which one is the film. Disc extras like `Interview 04` or `Picture Drama 01` end up here too, because their number isn't an episode's. |
-| Excluded | You unticked it, or it started unticked because the match needs a check, Ryokan isn't sure which season the file belongs to, or the matched entry has fewer episodes than the number in the file name. Tick it to import it anyway. |
+| Excluded | You unticked it, or Ryokan did and says why: the number is past the show's last episode, a file Ryokan is surer of has the episode, the file could be another season's, or the match needs a check. Tick it to import it anyway. |
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
 | Duplicate episode | Another file in this import is the same episode, maybe under the show's other name. The better copy is imported, or the larger one if they are the same quality. Untick that one to import this one instead. |
 | Duplicate name | Another file in this import has the same destination name. Only the first is written. |

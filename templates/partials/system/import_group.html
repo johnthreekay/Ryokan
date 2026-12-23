@@ -153,6 +153,7 @@
                         <td class="import-nowrap">
                             <span class="import-status import-status-{{ f.status_class }}">{{ f.status_label }}</span>
                             {% if !f.existing_quality.is_empty() %}<span class="import-have">{{ f.existing_label() }}</span>{% endif %}
+                            {% if !f.reason.is_empty() %}<span class="import-reason">{{ f.reason }}</span>{% endif %}
                         </td>
                         <td>{% if !f.dest.is_empty() %}<span class="import-path" title="{{ f.dest }}">{{ f.dest }}</span>{% endif %}{% for old in f.removes %}<span class="import-removes" title="{{ old.path }}">{% if g.recycles %}To the recycle bin: {% else %}<strong>Deleted for good:</strong> {% endif %}{{ old.name }}</span>{% endfor %}</td>
                         <td class="import-nowrap">{{ f.size }}</td>

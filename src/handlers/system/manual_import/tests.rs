@@ -124,8 +124,15 @@ mod router_tests {
     use crate::models::config::{Config, save_config};
     use crate::services::anilist::AnimeEntry;
     use crate::services::manual_import::parse::TitleSource;
-    use crate::services::manual_import::{CandidateFile, ExistingSeries, SeriesGroup};
+    use crate::services::manual_import::{
+        CandidateFile, Doubt, ExistingSeries, SeriesGroup, Unticked,
+    };
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    /// By the scan, for the match every session here begins with.
+    fn unticked(why: Doubt) -> Unticked {
+        Unticked { entry: 100, why }
+    }
 
     fn router(state: AppState) -> Router {
         Router::new()
@@ -1025,7 +1032,7 @@ mod router_tests {
             g.low_confidence = true;
             for f in &mut g.files {
                 f.selected = false;
-                f.unticked_for = Some(100);
+                f.unticked_for = Some(unticked(Doubt::PastTheEnd));
             }
         });
         let app = router(state.clone());
@@ -1039,6 +1046,38 @@ mod router_tests {
         let body = body_text(post_form(&app, &uri, "action=toggle_file&file=0", true).await).await;
         assert!(body.contains("<strong>1</strong> new"), "{body}");
         assert!(!body.contains("</strong> skipped"), "{body}");
+    }
+
+    /// A file the scan left out says why. One the user leaves out doesn't.
+    #[tokio::test]
+    async fn an_excluded_file_says_why_unless_the_user_excluded_it() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        for why in [
+            Doubt::PastTheEnd,
+            Doubt::SurerFile,
+            Doubt::WhichSeason,
+            Doubt::Match,
+        ] {
+            let id = ready_session(&state);
+            session::update(&state.import_sessions, &id, |s| {
+                let f = &mut s.groups[0].files[1];
+                f.selected = false;
+                f.unticked_for = Some(unticked(why));
+            });
+            let app = router(state.clone());
+            let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
+            assert!(body.contains(why.reason()), "{body}");
+            assert_eq!(body.matches("import-reason").count(), 1, "{body}");
+
+            let uri = format!("/library/import/{id}/group/0");
+            for _ in ["ticked", "unticked"] {
+                let form = "action=toggle_file&file=1";
+                let body = body_text(post_form(&app, &uri, form, true).await).await;
+                assert!(!body.contains("import-reason"), "{body}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1056,7 +1095,7 @@ mod router_tests {
             session::update(&state.import_sessions, &id, |s| {
                 let f = &mut s.groups[0].files[1];
                 f.selected = false;
-                f.unticked_for = Some(100);
+                f.unticked_for = Some(unticked(Doubt::PastTheEnd));
             });
             let app = router(state.clone());
             let uri = format!("/library/import/{id}/group/0");

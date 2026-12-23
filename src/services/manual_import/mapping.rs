@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
 
-use super::{CandidateFile, SeriesGroup, entry_anchors, matching, parse};
+use super::{CandidateFile, Doubt, SeriesGroup, entry_anchors, matching, parse};
 use crate::models::{local_metadata, series};
 use crate::services::anibridge::{self, EpisodeSpan, map_tmdb_episode};
 use crate::services::anilist::{self, AnimeDetail, AnimeEntry};
@@ -963,7 +963,7 @@ async fn map_group(db: &SqlitePool, read: Read) -> Vec<SeriesGroup> {
         {
             for f in unmapped.iter_mut().filter(|f| !counts_specials(f, &pick)) {
                 if f.episode.is_some_and(|ep| ep > count) {
-                    f.untick_for(&pick);
+                    f.untick_for(&pick, Doubt::PastTheEnd);
                 }
             }
         }
@@ -1275,7 +1275,10 @@ mod tests {
         );
         assert_eq!(
             out[2].files[0].unticked_for,
-            Some(56),
+            Some(super::super::Unticked {
+                entry: 56,
+                why: Doubt::PastTheEnd
+            }),
             "another match ticks it again"
         );
         assert!(out[2].files[1].selected);
@@ -1768,7 +1771,7 @@ fn untick_past(group: &mut SeriesGroup, entry: &AnimeEntry, count: Option<i32>) 
             && number <= count + extras_allowed(count)
             && is_from_a_disc(&f.file_name);
         if !an_extra {
-            f.untick_for(entry);
+            f.untick_for(entry, Doubt::PastTheEnd);
             unticked = true;
         }
     }
@@ -2264,7 +2267,8 @@ mod absolute_tests {
             untick_unplaced(&mut g);
             // Another pick ticks it again.
             for f in &g.files {
-                assert_eq!(f.unticked_for, (!f.selected).then_some(1));
+                let unticked = f.unticked_for.map(|u| (u.entry, u.why));
+                assert_eq!(unticked, (!f.selected).then_some((1, Doubt::PastTheEnd)));
             }
             g.files.iter().map(|f| f.selected).collect()
         };
