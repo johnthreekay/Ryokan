@@ -1626,6 +1626,91 @@ fn a_pack_of_both_parts_is_handed_to_the_first() {
     }
 }
 
+/// A first season AniList has as two entries, the first with nothing before it
+/// to count on from: `01-23` is its eleven episodes and the second's twelve.
+#[test]
+fn a_pack_of_both_parts_of_a_first_season_is_the_first_parts() {
+    let two_parts = |first: (i64, &str, i32), second: (i64, &str, &str, i32), tvdb_id: i64| {
+        let mut graph = FranchiseGraph {
+            nodes: vec![
+                node(first.0, first.1, "TV", first.2, 2021),
+                node(second.0, second.1, "TV", second.3, 2021),
+            ],
+            edges: vec![
+                GraphEdge {
+                    from: first.0,
+                    to: second.0,
+                    relation: "SEQUEL".to_string(),
+                },
+                GraphEdge {
+                    from: second.0,
+                    to: first.0,
+                    relation: "PREQUEL".to_string(),
+                },
+            ],
+            tvdb: [(first.0, 0), (second.0, first.2)]
+                .map(|(id, before)| TvdbRow {
+                    id,
+                    tvdb_id,
+                    season: 1,
+                    episode_offset: Some(before),
+                })
+                .to_vec(),
+            offsets: vec![OffsetRow {
+                id: second.0,
+                episodes: first.2,
+            }],
+        };
+        graph.nodes[1].title_english = second.2.to_string();
+        graph
+    };
+    let eighty_six = two_parts(
+        (116589, "86: Eighty Six", 11),
+        (131586, "86: Eighty Six Part 2", "86 EIGHTY-SIX Part 2", 12),
+        378609,
+    );
+    let nier = two_parts(
+        (145665, "NieR:Automata Ver1.1a", 12),
+        (
+            167420,
+            "NieR:Automata Ver1.1a 2nd Season",
+            "NieR:Automata Ver1.1a Cour 2",
+            12,
+        ),
+        416998,
+    );
+    for (graph, first, second, title) in [
+        (
+            &eighty_six,
+            116589,
+            131586,
+            "[SubsPlease] 86 - Eighty Six (01-23) (1080p) [Batch]",
+        ),
+        (
+            &nier,
+            145665,
+            167420,
+            "[SavI0r] NieR:Automata Ver1.1a 01-24 [BD][1080p][AV1][OPUS][Multi Dual Audio]",
+        ),
+    ] {
+        for ids in [&[first][..], &[first, second], &[second, first]] {
+            let library = library_of(graph, ids);
+            let taken = identified_series_match(&item(title), &library)
+                .found()
+                .filter(|m| {
+                    let row = library.iter().find(|r| r.series.id == m.series.id);
+                    !row.unwrap().joins_a_pack_late(&m.parsed.title)
+                });
+            let taken = taken.map(|m| (m.series.anilist_id, m.alias_score, m.resolution_mode));
+            assert_eq!(
+                taken.map(|t| t.0),
+                Some(first),
+                "{title}: {ids:?} {taken:?}"
+            );
+        }
+    }
+}
+
 /// The third series can't take the pack, and the 2012 one is refused by
 /// nothing. It is still not what the pack begins with.
 #[test]

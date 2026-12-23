@@ -4604,12 +4604,13 @@ fn match_as_read(
             None => score -= 0.10,
         }
     }
-    if !reading.episodes.is_empty() {
-        if resolved_eps.is_empty() {
-            score -= 0.45;
-        } else {
-            score += 0.22;
-        }
+    if !resolved_eps.is_empty() && !reading.episodes.is_empty() {
+        score += 0.22;
+    } else if !reading.episodes.is_empty()
+        // A pack of a season in two entries runs on past the first.
+        && !meta.begins_a_two_part_pack(&parsed.title)
+    {
+        score -= 0.45;
     }
     if !resolved_eps.is_empty() {
         score += 0.08;

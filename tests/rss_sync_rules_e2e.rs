@@ -4993,9 +4993,10 @@ struct Part {
     /// The episodes before it in the show, and in its season.
     before: i32,
     in_season: i32,
+    season: i32,
 }
 
-/// A second season in two parts and a pack of both.
+/// A season in two parts and a pack of both.
 struct TwoParts {
     first: Part,
     second: Part,
@@ -5009,6 +5010,7 @@ const MUSHOKU_TENSEI_2: TwoParts = TwoParts {
         episodes: 12,
         before: 23,
         in_season: 0,
+        season: 2,
     },
     second: Part {
         id: 166873,
@@ -5016,6 +5018,7 @@ const MUSHOKU_TENSEI_2: TwoParts = TwoParts {
         episodes: 12,
         before: 12,
         in_season: 12,
+        season: 2,
     },
     pack: "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
 };
@@ -5027,6 +5030,7 @@ const RE_ZERO_2: TwoParts = TwoParts {
         episodes: 13,
         before: 25,
         in_season: 0,
+        season: 2,
     },
     second: Part {
         id: 119661,
@@ -5034,8 +5038,30 @@ const RE_ZERO_2: TwoParts = TwoParts {
         episodes: 12,
         before: 38,
         in_season: 13,
+        season: 2,
     },
     pack: "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 (01-25) (1080p) [Batch]",
+};
+
+/// A first season. Nothing comes before its first part to count on from.
+const EIGHTY_SIX: TwoParts = TwoParts {
+    first: Part {
+        id: 116589,
+        title: "86: Eighty Six",
+        episodes: 11,
+        before: 0,
+        in_season: 0,
+        season: 1,
+    },
+    second: Part {
+        id: 131586,
+        title: "86: Eighty Six Part 2",
+        episodes: 12,
+        before: 11,
+        in_season: 11,
+        season: 1,
+    },
+    pack: "[SubsPlease] 86 - Eighty Six (01-23) (1080p) [Batch]",
 };
 
 /// Adds one of the two parts, the other its `relation`.
@@ -5050,7 +5076,7 @@ async fn add_part(rig: &Rig, own: Part, other: Part, relation: &str) -> i64 {
          cumulative_offset_season = ?, cumulative_offset_season_prior = ? WHERE id = ?",
     )
     .bind(own.before)
-    .bind(in_season.map(|_| 2))
+    .bind(in_season.map(|_| own.season))
     .bind(in_season)
     .bind(id)
     .execute(&rig.db)
@@ -5117,7 +5143,7 @@ async fn a_pack_of_both_parts_is_the_firsts_whichever_was_added_first() {
         first,
         second,
         pack,
-    } in [MUSHOKU_TENSEI_2, RE_ZERO_2]
+    } in [MUSHOKU_TENSEI_2, RE_ZERO_2, EIGHTY_SIX]
     {
         for second_added_first in [false, true] {
             for unmonitored in [None, Some(second.id), Some(first.id)] {
@@ -5148,6 +5174,16 @@ async fn a_pack_of_both_parts_is_the_firsts_whichever_was_added_first() {
                 } else {
                     vec![first_row]
                 };
+                let recorded: Vec<String> =
+                    sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+                        .fetch_all(&rig.db)
+                        .await
+                        .unwrap();
+                for list in recorded {
+                    let episodes = serde_json::from_str::<Vec<i32>>(&list).unwrap();
+                    let has_them = (1..=first.episodes).all(|n| episodes.contains(&n));
+                    assert!(has_them, "{pack}: {episodes:?}");
+                }
                 let decisions = rig.decisions().await;
                 assert_eq!(
                     taken_for, want,
