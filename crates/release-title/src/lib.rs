@@ -211,6 +211,9 @@ pub struct ParsedTitle {
     pub special: bool,
     /// A pack that includes specials (`01-13+OVA`, `S01 + OVAs`).
     pub includes_specials: bool,
+    /// A pack that includes films (`S01 + Movies`), and not one of films
+    /// alone (`Show Movies`).
+    pub includes_films: bool,
     /// Creditless OP/ED, PV, CM, preview, trailer, menu.
     pub extra: bool,
     /// A half episode or recap (`- 07.5`, `07_5`, `S01E07.5`, `Ep07.5`,

@@ -257,6 +257,7 @@ const META: &[&str] = &[
     "multisub",
     "multi-sub",
     "multi-subs",
+    "multi-french",
     "multiple",
     "msubs",
     "sub",

@@ -6592,6 +6592,45 @@ mod one_episode_entry_tests {
         assert!(show.gate(&target, true, &hit(title, "")).0.is_some());
     }
 
+    /// A plus says that a pack holds the films beside the series. Without
+    /// one they are all it holds.
+    #[test]
+    fn a_series_pack_may_have_its_films_with_it() {
+        let show = |id, title, episodes, year| {
+            let show = detail((id, title, "TV", episodes, year), Vec::new());
+            Search::of(&show, &SearchTarget::Single, &[])
+        };
+        let initial_d = show(185, "Initial D", 26, 1998);
+        for (title, taken) in [
+            ("[Group] Initial D S01 + Movies [BD 1080p]", true),
+            (
+                "[Group] Initial D Complete Series + Movies + OVAs [BD 1080p]",
+                true,
+            ),
+            ("[Group] Initial D S01 [BD 1080p]", true),
+            ("[Group] Initial D Movies [BD 1080p]", false),
+            ("[Group] Initial D S01 - Movies [BD 1080p]", false),
+        ] {
+            assert_eq!(initial_d.takes(title), taken, "{title}");
+        }
+        let hunter = show(11061, "Hunter x Hunter (2011)", 148, 2011);
+        let title = "[Suki Desu] Hunter x Hunter (2011) (Complete Series + Movies) [BD 1080p][HEVC x265 10bit][Eng-Subs][Judas]";
+        assert!(hunter.takes(title));
+    }
+
+    #[test]
+    fn a_language_behind_the_year_is_no_other_name() {
+        let show = detail((11837, "Zetman", "TV", 13, 2012), Vec::new());
+        let search = Search::of(&show, &SearchTarget::Single, &[]);
+        for title in [
+            "Zetman S01 (2012) MULTi-FRENCH 1080p BluRay x264",
+            "Zetman S01 (2012) MULTi-FRENCH/VOSTFR 1080p 10bits BluRay AV1 Opus -Punisher694 (VF)",
+            "Zetman S01 (2012) VOSTFR 1080p BluRay x264",
+        ] {
+            assert!(search.takes(title), "{title}");
+        }
+    }
+
     /// A pack of the series' specials under Prowlarr's `S01` is the series'
     /// by its season, and never the film's of the same name.
     #[test]

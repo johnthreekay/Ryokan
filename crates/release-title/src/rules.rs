@@ -3303,7 +3303,8 @@ fn keywords(ctx: &Ctx, out: &mut ParsedTitle) {
                     out.batch_keyword = true;
                 }
             }
-            Class::Movies if !plus => {
+            Class::Movies if plus => out.includes_films = true,
+            Class::Movies => {
                 out.batch_keyword = true;
                 out.film = out.film.or_else(|| film_number(ctx, i));
             }

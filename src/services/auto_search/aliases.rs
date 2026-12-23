@@ -2127,6 +2127,7 @@ pub fn classify_match_detailed(
         |title: &ParsedTitle| numbering.season_allowed(title, expected_season, &gate.anchors);
     // `Show 1080p Movies`: a pack, and not of the series.
     let films = matches!(target, SearchTarget::Single)
+        && !release.includes_films
         && ["movies", "films"]
             .iter()
             .any(|word| words.all.contains(*word));
