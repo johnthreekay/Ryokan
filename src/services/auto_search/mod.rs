@@ -6628,10 +6628,42 @@ mod one_episode_entry_tests {
             for title in [
                 "[SubsPlease] Mushoku Tensei - 02 (1080p) [467969E0].mkv",
                 "[SSA] Mushoku Tensei - 02 [1080p].mkv",
+                "[SubsPlease] Mushoku Tensei S2 - 01 (1080p) [11111111].mkv",
+                "[Judas] Mushoku Tensei - S02E01",
+                "[ASW] Mushoku Tensei S2 - 01 [1080p HEVC x265 10Bit][AAC]",
             ] {
                 assert!(!search.takes(title), "{title}");
             }
+            for title in [
+                "[SubsPlease] Mushoku Tensei S2 - 00 (1080p) [11111111].mkv",
+                "[Judas] Mushoku Tensei - S02E00",
+                "[ASW] Mushoku Tensei S2 - 00 [1080p HEVC x265 10Bit][AAC]",
+            ] {
+                assert!(search.takes(title), "{title}");
+            }
         }
+    }
+
+    /// The OVA goes by `Mob Psycho 100 S2`, for the numeral in its name.
+    #[test]
+    fn an_ova_named_after_its_season_takes_no_episode_of_it() {
+        let season = (101338, "Mob Psycho 100 II", "TV", 13, 2019);
+        let romaji =
+            "Mob Psycho 100: Daiikkai Rei toka Soudansho Ian Ryokou - Kokoro Mitasu Iyashi no Tabi";
+        let mut ova = detail(
+            (109819, romaji, "OVA", 1, 2019),
+            vec![related("PARENT", season)],
+        );
+        ova.title_english = "Mob Psycho 100 II: The First Spirits and Such Company Trip ~A Journey that Mends the Heart and Heals the Soul~".into();
+        let search = Search::of(&ova, &SearchTarget::Single, &[]);
+        for title in [
+            "[MTBB] Mob Psycho 100 II - 01 (BD 1080p HEVC FLAC) [9E1B40E5].mkv",
+            "[ShafinKun] Mob Psycho 100 S2 - 01 720p Dual Audio x265.mkv",
+        ] {
+            assert!(!search.takes(title), "{title}");
+        }
+        let own = "[BlackRose] Mob Psycho 100 S2 - S00E08 (BD 1080p HEVC 10-bit Opus) [Dual-Audio] | Spirits and Such Company Trip";
+        assert!(search.takes(own));
     }
 
     /// `Urusei Yatsura (2022) - 02` is the first season's second episode, and

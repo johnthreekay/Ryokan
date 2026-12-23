@@ -309,6 +309,10 @@ struct SeriesMeta {
     /// The seasons the row's own names give, one it only comes beside left
     /// out (`beside_its_season`).
     own_seasons: HashSet<i32>,
+    /// `own_seasons` and the ones it only comes beside: 2 for "Mob Psycho 100
+    /// II: The First Spirits and Such Company Trip", which goes by `Mob Psycho
+    /// 100 S2` too.
+    named_after: HashSet<i32>,
     /// The row's names cut at their season marker
     /// (`auto_search::sequel_base`), collapsed, with the season: "mob
     /// psycho 100" and 3 for "Mob Psycho 100 III". Only for the season
@@ -763,6 +767,10 @@ impl SeriesMeta {
             .filter(|alias| !auto_search::names_beside_its_season(alias, can_be_a_season))
             .flat_map(|alias| seasons_named_by(alias))
             .collect();
+        let mut named_after: HashSet<i32> = own_aliases
+            .iter()
+            .flat_map(|alias| seasons_named_by(alias))
+            .collect();
         let mut season_bases: Vec<(String, i32)> = Vec::new();
         let mut side_season_bases: Vec<(String, i32)> = Vec::new();
         let mut whole_season_bases: Vec<(String, i32)> = Vec::new();
@@ -775,6 +783,7 @@ impl SeriesMeta {
             let Some(cut) = auto_search::sequel_base(alias, can_be_a_season) else {
                 continue;
             };
+            named_after.insert(cut.position as i32);
             let base = auto_search::normalize_title(&cut.name);
             let collapsed = collapse_alias(&base);
             if collapsed.is_empty() {
@@ -806,6 +815,7 @@ impl SeriesMeta {
             synonyms: Vec::new(),
             unrelated: false,
             own_seasons,
+            named_after,
             season_bases,
             side_season_bases,
             whole_season_bases,
@@ -1361,8 +1371,10 @@ impl SeriesMeta {
     /// - A run of episodes. A film of a numbered set given in full may hold
     ///   its neighbors (`Princess Principal Crown Handler 1-4`), when no
     ///   series of the franchise can have the run.
-    /// - An episode of a season, named by the show's name only (`ONE PIECE
-    ///   - S23E01`).
+    /// - An episode of a season, named by the show's name only
+    ///   (`ONE PIECE - S23E01`), or of the season the entry is named after,
+    ///   when a series of the franchise can have it (`Mushoku Tensei S2 - 01`,
+    ///   for the second season's episode 0).
     ///
     /// A special's or a film's number is its place among the others. But the
     /// entry is none of a run of specials that doesn't give its title: `Armitage
@@ -1400,7 +1412,21 @@ impl SeriesMeta {
             });
         let by_the_shows_name =
             || in_full().next().is_none() && self.own_titles.iter().any(|t| t.is_in(parsed));
-        another_season && (episodes.is_empty() || by_the_shows_name())
+        let its_seasons_episode = || {
+            !title.seasons.hint_only
+                && title
+                    .seasons
+                    .numbers
+                    .iter()
+                    .any(|s| *s > 0 && self.named_after.contains(s))
+                && episodes.iter().any(|episode| *episode > 0)
+                && in_full().next().is_none()
+                && self
+                    .franchise
+                    .as_ref()
+                    .is_some_and(|f| identify::may_be_a_series_episode(f, title))
+        };
+        another_season && (episodes.is_empty() || by_the_shows_name()) || its_seasons_episode()
     }
 
     /// The later film a release is, for a film that is the show's first:
