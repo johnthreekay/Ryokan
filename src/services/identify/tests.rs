@@ -530,10 +530,26 @@ fn a_films_place_is_the_number_that_tells_it_from_the_others() {
         "Evangelion: 3.0 You Can (Not) Redo",
         "Evangelion: 3.0+1.0 Thrice Upon a Time",
     ]);
+    let break_blade = films(&[
+        "Break Blade 1: Kakusei no Toki",
+        "Break Blade 2: Ketsubetsu no Michi",
+    ]);
+    let mut crown_handler = films(&[
+        "Princess Principal: Crown Handler - Chapter 1",
+        "Princess Principal: Crown Handler - Chapter 2",
+    ]);
+    crown_handler.nodes[0].title_english = "Princess Principal: ~Crown Handler~ 1".to_string();
+    crown_handler.nodes[1].title_english = "Princess Principal: ~Crown Handler~ 2".to_string();
     // One film, whose number no other film has a different one of.
     let lone = films(&["Digimon Adventure 02: Diablomon no Gyakushuu"]);
     let tri_01 = "[HorribleSubs] Digimon Adventure tri - 01 [1080p].mkv";
     let persona_01 = "[Group] Persona 3 the Movie - 01 [1080p]";
+    let ketsubetsu =
+        "[JacobSwaggedUp] Break Blade 2: Ketsubetsu no Michi (BD 1280x720) [MP4 Movie]";
+    let coexistence = "[Hayaisubs] Digimon Adventure tri. 5 - Coexistência";
+    let handler_1 = "Princess Principal - Crown Handler Chapter 1 + Extras [US BDMV]";
+    let handler_4 = "(SKMD) Princess Principal-Crown Handler 4";
+    let thrice = "[BDMV] [4KUHD] [US] EVANGELION:3.0+1.11 THRICE UPON A TIME";
     // The number is no place in a set.
     let special = "BOCCHI THE ROCK S06E00 BOCCHI THE ROCK Recap Part 1 1080p CR WEB-DL AAC2.0 H 264-VARYG (Bocchi the Rock!, Multi-Subs)";
     for (franchise, target, title, another) in [
@@ -545,6 +561,15 @@ fn a_films_place_is_the_number_that_tells_it_from_the_others() {
         (&persona, 2, persona_01, true),
         (&evangelion, 1, "[Group] Evangelion 3.33 [BD 1080p]", true),
         (&evangelion, 3, "[Group] Evangelion 3.33 [BD 1080p]", false),
+        (&evangelion, 4, thrice, false),
+        // The words after the number are none of a film's titles.
+        (&break_blade, 1, ketsubetsu, true),
+        (&break_blade, 2, ketsubetsu, false),
+        (&tri, 1, coexistence, true),
+        // A film with no entry yet.
+        (&crown_handler, 1, handler_4, true),
+        (&crown_handler, 1, handler_1, false),
+        (&crown_handler, 2, handler_1, true),
         (&lone, 1, "[Group] Digimon Adventure - 01", false),
         (&recap, 1, special, false),
     ] {
