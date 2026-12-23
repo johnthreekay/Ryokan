@@ -490,14 +490,21 @@ async fn cleanup_files(
         let series_dir = std::path::Path::new(root).join(folder_name);
         // In the empty folder an unmounted share leaves, no file of the
         // series is gone: they are only not to be seen.
-        let cfg = config::Config {
-            media_root: root.to_string(),
-            recycle_bin_path: recycle_bin_path.to_string(),
-            ..Default::default()
+        let not_there = match config::get_config(&state.db).await {
+            Ok(saved) => {
+                let cfg = config::Config {
+                    media_root: root.to_string(),
+                    recycle_bin_path: recycle_bin_path.to_string(),
+                    ..saved.unwrap_or_default()
+                };
+                let there = library_root::media_root_is_there(&state.db, &cfg).await;
+                (!there).then(|| library_root::describe_not_there(&cfg))
+            }
+            Err(err) => Some(format!("config lookup: {err}")),
         };
-        if !library_root::media_root_is_there(&state.db, &cfg).await {
+        if let Some(why) = not_there {
             report.folder_status = "error";
-            report.folder_detail = library_root::describe_not_there(&cfg);
+            report.folder_detail = why;
         } else {
             match tokio::fs::canonicalize(root).await {
                 Ok(media_root_canon) => match tokio::fs::canonicalize(&series_dir).await {
@@ -1359,9 +1366,10 @@ mod shared_folder_tests {
     use super::super::crud::remove_series;
     use super::super::pages::series_detail;
     use super::super::{RemoveSeriesForm, SeriesIdKind};
-    use crate::models::config::{Config, save_config};
+    use crate::models::config::{Config, get_config, get_library_root_seen, save_config};
     use crate::models::{episode_tags, metadata_cache};
     use crate::services::anibridge;
+    use crate::services::library_root::media_root_is_there;
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
     use axum::Json;
     use axum::extract::{Path as UrlPath, Query, State};
@@ -2235,6 +2243,30 @@ mod shared_folder_tests {
         assert_eq!(library.bulk_delete(false).await.failed.len(), 0);
         assert!(tagged(&library).await.is_empty());
         assert!(!library.show().join(OWN[0]).exists());
+    }
+
+    /// A backup made while the share was away leaves its folder in the mount
+    /// point. Removing any series must not take that for the library.
+    #[tokio::test]
+    async fn a_removal_does_not_take_a_mount_point_with_backups_for_the_library() {
+        let mut library = Library::with(&OWN, false).await;
+        tag(&library, &[5]).await;
+        episode_tags::mark_grab_history_completed(&library.db, library.id, 5, OWN[0], 1024)
+            .await
+            .unwrap();
+        let backups = library.media().join("backups");
+        let mut cfg = get_config(&library.db).await.unwrap().unwrap();
+        cfg.backup_directory = backups.display().to_string();
+        save_config(&library.db, &cfg).await.unwrap();
+        std::fs::rename(library.media(), library.root.path().join("nas")).unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+
+        library.id = seed_series(&library.db, 108632, "Re:Zero").await;
+        let answer = library.remove().await;
+
+        assert_eq!(answer["folder"], "error", "{answer}");
+        assert_eq!(get_library_root_seen(&library.db).await, None);
+        assert!(!media_root_is_there(&library.db, &cfg).await);
     }
 
     /// "Season 3 Part 2" over a folder with the whole third season: none of

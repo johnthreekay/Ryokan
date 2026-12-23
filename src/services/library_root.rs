@@ -108,7 +108,9 @@ fn looks_unmounted(now: &LibraryRoot, last: Option<&LibraryRoot>) -> bool {
 /// Whether the media root is the library now. A missing root is an
 /// unmounted share, and is never created: one made in its place is on the
 /// wrong disk. Once a library file is on record, a root that
-/// [`looks_unmounted`] is the same.
+/// [`looks_unmounted`] is the same. `cfg` is the whole saved config: a folder
+/// of Ryokan's own that it leaves out counts as a show, and the mount point is
+/// then stored as the library.
 pub async fn media_root_is_there(db: &SqlitePool, cfg: &config::Config) -> bool {
     let root = cfg.media_root.clone();
     let own_folders =
