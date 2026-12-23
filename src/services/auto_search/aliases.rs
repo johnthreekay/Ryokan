@@ -1943,14 +1943,21 @@ fn one_name_names_more(claimed: &str, known: &HashSet<String>) -> bool {
 /// spin-off `Naruto SD - 01`, which no relation of Naruto's leads to.
 /// `content_tokens` leaves the word out as a definition. Groups write that
 /// one in brackets or after the episode, so inside a name it is one only
-/// behind a number the series' names don't have (`One Piece 403 SD`).
+/// behind a number the series' names don't have (`One Piece 403 SD`) or a
+/// season (`Second Season SD`).
 fn says_sd(name: &str, known: &HashSet<String>) -> bool {
     let words: Vec<&str> = name.split_whitespace().collect();
+    let number = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+    let is_definition = |before: &str| {
+        number(before) && !known.contains(before)
+            || before == "season"
+            || before.strip_prefix('s').is_some_and(number)
+    };
     words.iter().enumerate().any(|(at, word)| {
-        let after_an_episode = at.checked_sub(1).is_some_and(|before| {
-            words[before].chars().all(|c| c.is_ascii_digit()) && !known.contains(words[before])
-        });
-        *word == "sd" && !after_an_episode
+        *word == "sd"
+            && !at
+                .checked_sub(1)
+                .is_some_and(|before| is_definition(words[before]))
     })
 }
 
@@ -2455,6 +2462,11 @@ mod tests {
                 "[BDMV] Blue Seed {Dual Audio} (US, Discotek) [SD.Blu-ray - 480i]",
                 "Blue Seed",
             ),
+            (
+                "[ASF]_Da_Capo_II_Second_Season_SD_h264",
+                "Da Capo II Second Season",
+            ),
+            ("[Group] Show S01 SD [Batch]", "Show"),
         ] {
             assert!(
                 !names_more_than_the_series(title, &[name.to_string()]),
