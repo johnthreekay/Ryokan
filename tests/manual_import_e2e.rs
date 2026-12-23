@@ -245,7 +245,7 @@ async fn absolute_numbering_walks_the_sequel_chain() {
     );
     assert_eq!(
         out[2].mapping_note.as_deref(),
-        Some("Absolute numbering; episodes 55 to 55 through the sequel chain")
+        Some("Absolute numbering. Episodes 55 to 55 through the sequel chain")
     );
 
     unsafe {

@@ -1103,7 +1103,7 @@ pub async fn grab_selection(
         (status = 400, description = "preview_id missing, file list not yet populated, or no file selected"),
         (status = 404, description = "Preview not found"),
         (status = 409, description = "The release is downloading for another series; nothing was changed"),
-        (status = 500, description = "The database did not take the grab; Confirm can be sent again"),
+        (status = 500, description = "The database did not take the grab. Confirm can be sent again"),
         (status = 502, description = "The download client rejected the selection or the resume; nothing was committed"),
         (status = 503, description = "The preview's download client is no longer available"),
     ),

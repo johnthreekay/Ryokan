@@ -394,7 +394,7 @@ pub async fn reconcile_fallbacks(
     request_body = RemoveSeriesForm,
     responses(
         (status = 200, description = "Series removed", body = serde_json::Value),
-        (status = 409, description = "An import or another delete of the series is running; nothing was removed"),
+        (status = 409, description = "An import or another delete of the series is running. Nothing was removed"),
         (status = 500, description = "Database error"),
     ),
 )]

@@ -3709,7 +3709,7 @@ async fn import_torrent(
                     continue;
                 }
                 Ok(SpecialOutcome::Occupied(existing)) => format!(
-                    "this special is already in the library as a different file, {}; not replacing it",
+                    "this special is already in the library as a different file, {}. Not replacing it",
                     existing.display()
                 ),
                 Ok(SpecialOutcome::DeadLink(existing)) => {

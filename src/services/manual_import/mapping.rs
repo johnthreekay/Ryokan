@@ -970,7 +970,7 @@ async fn map_group(db: &SqlitePool, read: Read) -> Vec<SeriesGroup> {
         g.files = unmapped;
         g.resolved_by_id = true;
         g.mapping_note = Some(format!(
-            "Outside the {site} mapping for season {season}; kept as parsed"
+            "Outside the {site} mapping for season {season}. Kept as parsed"
         ));
         out.push(unplaced(db, g, guessed).await);
     }
@@ -1949,7 +1949,7 @@ pub async fn apply_season_offset(db: &SqlitePool, mut group: SeriesGroup) -> Ser
         let count = pick.episodes.unwrap_or(0);
         group.low_confidence |= *hi <= count + extras_allowed(count);
         group.mapping_note = Some(format!(
-            "Absolute numbering; episodes {lo} to {hi} count on from the earlier seasons"
+            "Absolute numbering. Episodes {lo} to {hi} count on from the earlier seasons"
         ));
     }
     group
@@ -2097,9 +2097,9 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
         g.search_error = None;
         g.resolved_by_id = true;
         g.mapping_note = Some(if idx == 0 {
-            "Absolute numbering; first entry of the sequel chain".to_string()
+            "Absolute numbering. First entry of the sequel chain".to_string()
         } else {
-            format!("Absolute numbering; episodes {lo} to {hi} through the sequel chain")
+            format!("Absolute numbering. Episodes {lo} to {hi} through the sequel chain")
         });
         if idx + 1 < chain.len() || !ends {
             untick_unplaced(&mut g);
@@ -2110,7 +2110,7 @@ pub async fn apply_absolute_numbering(group: SeriesGroup) -> Vec<SeriesGroup> {
         let mut g = group;
         g.files = leftovers;
         g.resolved_by_id = true;
-        g.mapping_note = Some("Beyond the sequel chain; kept as parsed".to_string());
+        g.mapping_note = Some("Beyond the sequel chain. Kept as parsed".to_string());
         if untick_unplaced(&mut g) {
             g.low_confidence = true;
         }
