@@ -2779,6 +2779,34 @@ async fn run_once_imports_a_multi_episode_file_over_two_singles_in_every_mode() 
     }
 }
 
+/// Another release of the episode was grabbed since and is on its way. The
+/// episode's tag is that one's, and refusing this one says nothing of it.
+#[tokio::test]
+async fn a_refused_release_leaves_the_tag_of_the_one_grabbed_after_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[Group] Show Title - 03 (1080p)";
+    let since = "[Other] Show Title - 03-04 (1080p)";
+    let files = ["[Group] Show Title - 03 (1080p).mkv"];
+    let fx = seed_import_fixture("refusedbeside", title, &[3], false, &files).await;
+    fx.seed_grab_tags(title, &[3]).await;
+    fx.seed_grab_tags(since, &[3, 4]).await;
+    write_sources(&fx, &files);
+    let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    std::fs::write(season_dir.join("Show Title - S01E03-E04.mkv"), b"held").unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "failed");
+    let tag: (String, String) = sqlx::query_as(
+        "SELECT release_title, state FROM episode_quality_tags WHERE episode_number = 3",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(tag, (since.to_string(), "grabbed".to_string()));
+}
+
 /// A batch that refuses some files doesn't fail the rows of the files that
 /// land, and a pinned episode in the wider file keeps its row: singles `01`
 /// to `03` beside an `S01E02-E03` file with episode 2 pinned. 1 imports and

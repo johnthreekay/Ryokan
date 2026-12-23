@@ -129,7 +129,6 @@ impl Pass<'_> {
             slot,
         } = episode;
         let ctx = &*video.ctx;
-        let target_series_id = video.series_id;
         let covered = resolved.episodes();
         let mut replaced = place.replaces.iter();
         let Some(wider) = replaced.find(|old| old.holds_more_than(&covered)) else {
@@ -150,36 +149,8 @@ impl Pass<'_> {
             &reason,
         )
         .await;
-        // Fail only the refused episodes' grab-time rows (a batch's
-        // other files land in this pass, and `mark_completed` promotes
-        // `grabbed` rows only), then rebuild their tags from the file
-        // on disk. A pinned row is the user's and stays.
         let refused: Vec<i32> = resolved.episodes().collect();
-        let _ = episode_tags::mark_grab_failed_for_episodes(
-            &state.db,
-            target_series_id,
-            &grab.torrent_name,
-            &refused,
-        )
-        .await;
-        // A row the failure gave back (`completed`) is the file's own
-        // and stays.
-        let mut rebuild = false;
-        for ep in &refused {
-            let pinned = ctx.existing_tags.get(ep).is_some_and(|t| t.manual_override);
-            if !pinned && !episode_tags::is_completed(&state.db, target_series_id, *ep).await {
-                let _ = episode_tags::clear_episode_tag(&state.db, target_series_id, *ep).await;
-                rebuild = true;
-            }
-        }
-        if rebuild {
-            let _ = crate::handlers::library::crud::reclassify_on_disk_episode(
-                state,
-                target_series_id,
-                resolved.episode,
-            )
-            .await;
-        }
+        give_back_episodes(state, ctx, &grab.torrent_name, &refused).await;
         self.refused.episodes.extend(refused);
         Err(Leave::File)
     }
