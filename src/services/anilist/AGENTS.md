@@ -33,6 +33,15 @@ Touch the safety margin, threshold, or taxonomy carefully — they're load-beari
 
 Callers match on the **prefix string**, not HTTP codes. Adding new wordings requires updating the tag, not the policy.
 
+## Three tries for a scan
+
+A Library Import scan runs inside `patience::patiently` (a task-local, so no signature carries it): each search and each lookup by id in it takes up to three requests, 2 and 5 seconds apart. Everywhere else one failure is final, and a search then asks MAL.
+
+- **Once one search or lookup has failed all three, the rest of the scan gets one try each**, and those waiting beside it stop. Each card would pay for a dead AniList otherwise.
+- **A cooldown of up to 65 s is waited out, at most twice.** AniList's window is a minute. A Cloudflare block's five minutes send the card to MAL.
+- **A 5xx without `Retry-After` starts its cooldown only when the search gives up** (`SearchFailure::Down`), or it would stop that search's own next try. A lookup's 5xx starts none.
+- "AniList not found" is an answer and is not asked again.
+
 ## Jikan cooldown (the fallback side)
 
 `services::jikan::JIKAN_COOLDOWN_UNTIL` is the Jikan equivalent of the AL rate-limit machine, simpler. When Jikan 429s, sets "unavailable until Instant" so subsequent calls return a clean cooldown error rather than hammering the API and piling up more 429s. **60s default, 300s max**, honors response `Retry-After` when present. Read `services/jikan.rs` if you're touching how the fallback chain handles rate limits — the AL→Jikan handoff assumes both sides have working cooldowns.

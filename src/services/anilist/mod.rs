@@ -8,8 +8,11 @@ use tokio::sync::RwLock;
 use crate::services::{anibridge, jikan};
 
 pub mod airing_schedules;
+mod patience;
 mod rate_limit;
 use crate::services::http_body::CappedBody;
+use patience::Tries;
+pub use patience::patiently;
 #[cfg(any(test, feature = "test-support"))]
 pub use rate_limit::reset_state_for_tests;
 use rate_limit::{
@@ -488,22 +491,48 @@ pub async fn search_anime_with_options(
         return Ok(results);
     }
 
+    let mut tries = Tries::new();
+    let mut failure = None;
     // During an AniList cooldown go straight to Jikan, so a search doesn't
     // earn another 429 and spend Jikan's budget as well.
-    if anilist_cooldown_active() {
-        tracing::debug!(
-            "anilist search skipping AniList for {:?} (still in cooldown)",
-            query
-        );
-        let results = fallback_jikan(
-            query,
-            Some("AniList rate-limited (skipped during cooldown)".to_string()),
-        )
-        .await?;
-        search_cache_put(cache_key, results.clone());
-        return Ok(results);
+    while tries.ready().await {
+        match ask_for_search(query, &cache_key).await {
+            Ok(entries) => return Ok(entries),
+            Err(f) => failure = Some(f),
+        }
+        if !tries.again().await {
+            break;
+        }
     }
+    let reason = match failure {
+        Some(SearchFailure::Unreadable(message)) => return Err(message),
+        Some(SearchFailure::Down(reason)) => {
+            set_anilist_cooldown(None, ANILIST_COOLDOWN_DEFAULT);
+            reason
+        }
+        Some(SearchFailure::NoAnswer(reason)) => reason,
+        None => "AniList rate-limited (skipped during cooldown)".to_string(),
+    };
+    tracing::debug!("anilist search asks Jikan/MAL for {query:?}: {reason}");
+    let results = fallback_jikan(query, Some(reason)).await?;
+    search_cache_put(cache_key, results.clone());
+    Ok(results)
+}
 
+/// Why an AniList search request found nothing out.
+enum SearchFailure {
+    /// Unreachable, or throttled with a cooldown started.
+    NoAnswer(String),
+    /// A 5xx that names no time to come back. The caller starts the cooldown
+    /// once it gives up: before that it would only stop its own next try.
+    Down(String),
+    /// An answer that is an error or not AniList's JSON. The caller shows it,
+    /// and MAL isn't asked.
+    Unreadable(String),
+}
+
+/// One AniList search request. What it finds goes into the cache.
+async fn ask_for_search(query: &str, cache_key: &str) -> Result<Vec<AnimeEntry>, SearchFailure> {
     let gql = serde_json::json!({
         "query": &*SEARCH_QUERY,
         "variables": { "search": query }
@@ -515,15 +544,11 @@ pub async fn search_anime_with_options(
     let resp = match anilist_post(client).json(&gql).send().await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(
-                "AniList request failed for query {:?}: {}; falling back to Jikan/MAL",
-                query,
+            tracing::warn!("AniList request failed for query {:?}: {}", query, e);
+            return Err(SearchFailure::NoAnswer(format!(
+                "AniList unreachable: {}",
                 e
-            );
-            let results =
-                fallback_jikan(query, Some(format!("AniList unreachable: {}", e))).await?;
-            search_cache_put(cache_key, results.clone());
-            return Ok(results);
+            )));
         }
     };
 
@@ -541,7 +566,7 @@ pub async fn search_anime_with_options(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
         tracing::warn!(
-            "AniList search HTTP {} for query {:?} (retry-after={:?}); falling back to Jikan/MAL",
+            "AniList search HTTP {} for query {:?} (retry-after={:?})",
             status,
             query,
             retry_after_secs
@@ -553,7 +578,10 @@ pub async fn search_anime_with_options(
         } else {
             ANILIST_COOLDOWN_DEFAULT
         };
-        set_anilist_cooldown(retry_after_secs, default_cooldown);
+        let down = status.is_server_error() && retry_after_secs.is_none();
+        if !down {
+            set_anilist_cooldown(retry_after_secs, default_cooldown);
+        }
         let reason = match status.as_u16() {
             429 => format!(
                 "AniList rate-limited{}",
@@ -564,39 +592,52 @@ pub async fn search_anime_with_options(
             403 => "AniList blocked our request (Cloudflare challenge)".to_string(),
             code => format!("AniList upstream error (HTTP {})", code),
         };
-        let results = fallback_jikan(query, Some(reason)).await?;
-        search_cache_put(cache_key, results.clone());
-        return Ok(results);
+        return Err(if down {
+            SearchFailure::Down(reason)
+        } else {
+            SearchFailure::NoAnswer(reason)
+        });
     }
 
     // As text first, so a non-JSON error body makes a useful error.
-    let body_text = resp
-        .text_capped()
-        .await
-        .map_err(|e| format!("AniList response read failed (HTTP {}): {}", status, e))?;
+    let body_text = resp.text_capped().await.map_err(|e| {
+        SearchFailure::Unreadable(format!(
+            "AniList response read failed (HTTP {}): {}",
+            status, e
+        ))
+    })?;
 
     let body: serde_json::Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
         Err(parse_err) => {
             if !status.is_success() {
                 let snippet: String = body_text.chars().take(200).collect();
-                return Err(format!(
+                return Err(SearchFailure::Unreadable(format!(
                     "AniList search failed (HTTP {}): {}",
                     status,
                     snippet.trim()
-                ));
+                )));
             }
-            return Err(format!("Failed to parse AniList response: {}", parse_err));
+            return Err(SearchFailure::Unreadable(format!(
+                "Failed to parse AniList response: {}",
+                parse_err
+            )));
         }
     };
 
     if !status.is_success() {
         let msg = extract_graphql_error(&body).unwrap_or_else(|| body.to_string());
-        return Err(format!("AniList search failed (HTTP {}): {}", status, msg));
+        return Err(SearchFailure::Unreadable(format!(
+            "AniList search failed (HTTP {}): {}",
+            status, msg
+        )));
     }
 
     if let Some(msg) = extract_graphql_error(&body) {
-        return Err(format!("AniList search failed: {}", msg));
+        return Err(SearchFailure::Unreadable(format!(
+            "AniList search failed: {}",
+            msg
+        )));
     }
 
     let media = match body["data"]["Page"]["media"].as_array() {
@@ -642,7 +683,7 @@ pub async fn search_anime_with_options(
         leave_out_episode_zero(entry.id, &mut entry.episodes, &with_zero);
     }
 
-    search_cache_put(cache_key, entries.clone());
+    search_cache_put(cache_key.to_string(), entries.clone());
     Ok(entries)
 }
 
@@ -930,11 +971,26 @@ enum MediaSelector {
 }
 
 async fn fetch_anime_detail(id: i64) -> Result<AnimeDetail, String> {
-    fetch_media_detail(MediaSelector::Id(id))
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| "Anime not found".to_string())
+    let mut tries = Tries::new();
+    loop {
+        // In a cooldown the fetch itself says so.
+        let asked = tries.ready().await;
+        match fetch_media_detail(MediaSelector::Id(id)).await {
+            Ok(found) => {
+                return found
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "Anime not found".to_string());
+            }
+            // An id AniList doesn't have is an answer.
+            Err(e) if !asked || e.starts_with("AniList not found") => return Err(e),
+            Err(e) => {
+                if !tries.again().await {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 /// The detail query's `variables`. The unused selector must be omitted,

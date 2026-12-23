@@ -39,7 +39,7 @@ Under the title, **From "..."** is the name Ryokan read from your files.
 
 Three badges are worth checking:
 
-- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, some episode numbers are higher than the show has episodes, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here, and so can files numbered past the show's last episode. When AniList doesn't answer, the match comes from MyAnimeList, and if the name doesn't fit it, all of the files start unticked. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
+- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, some episode numbers are higher than the show has episodes, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here, and so can files numbered past the show's last episode. When AniList doesn't answer, Ryokan tries twice more. After that the match comes from MyAnimeList, and if the name doesn't fit it, all of the files start unticked. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
 - **Several series match**: AniList didn't answer, and MyAnimeList lists as one show what is several series in your library. Pick the one the files belong to, or scan again later.
 - **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
@@ -130,4 +130,4 @@ You can scan the same folder again. Episodes that were imported show as **Alread
 
 ---
 
-*Page last edited: 2026-12-22.*
+*Page last edited: 2026-12-23.*

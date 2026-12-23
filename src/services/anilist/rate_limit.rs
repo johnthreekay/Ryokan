@@ -425,6 +425,10 @@ pub(super) fn extract_graphql_error(body: &serde_json::Value) -> Option<String> 
         .map(|s| s.to_string())
 }
 
+/// Held by every test that touches this module's globals.
+#[cfg(test)]
+pub(super) static COOLDOWN_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,8 +559,7 @@ mod tests {
     }
 
     /// The failure is silent otherwise: `decide_wait` takes the wrong branch
-    /// and a sweep eats more 429s. Every test here that touches the globals
-    /// takes `COOLDOWN_TEST_LOCK`.
+    /// and a sweep eats more 429s.
     #[test]
     fn set_cooldown_clears_rate_limit_state() {
         let _g = COOLDOWN_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -579,8 +582,6 @@ mod tests {
             *g = None;
         }
     }
-
-    static COOLDOWN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn state(limit: u32, remaining: u32, reset_at: Option<Instant>) -> RateLimitState {
         RateLimitState {

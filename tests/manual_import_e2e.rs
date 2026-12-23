@@ -3874,6 +3874,70 @@ mod imports {
         stop_only_mal().await;
     }
 
+    /// AniList failing for a moment doesn't leave the card to MAL.
+    #[tokio::test]
+    async fn a_card_is_matched_on_anilist_when_its_first_two_tries_fail() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        anilist::clear_search_cache_for_tests();
+        let anilist_mock = start_franchises().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .with_priority(1)
+            .mount(&anilist_mock)
+            .await;
+        let l = library().await;
+        put(&l
+            .src
+            .join("[SubsPlease] Bleach - 01 (1080p) [0A1B2C3D].mkv"));
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        assert_eq!(s.groups[0].picked().map(|e| e.id), Some(269));
+
+        // A typed search has someone waiting, who can search again.
+        anilist::clear_search_cache_for_tests();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&anilist_mock)
+            .await;
+        assert!(
+            manual_import::live_search(&l.state, &id, 0, "Bleach")
+                .await
+                .is_err()
+        );
+        stop_only_mal().await;
+    }
+
+    /// The same for an entry looked up by its id. One AniList doesn't have is
+    /// not asked for again.
+    #[tokio::test]
+    async fn a_lookup_in_a_scan_is_tried_three_times() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        anilist::clear_detail_cache_for_tests().await;
+        let anilist_mock = start_franchises().await;
+        let fails = |status: u16, times: u64| {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .up_to_n_times(times)
+                .with_priority(1)
+                .mount(&anilist_mock)
+        };
+        fails(500, 1).await;
+        assert!(anilist::get_anime_detail(269).await.is_err());
+        fails(500, 2).await;
+        let found = anilist::patiently(anilist::get_anime_detail(269)).await;
+        assert_eq!(found.unwrap().id, 269);
+        fails(404, 1).await;
+        let gone = anilist::patiently(anilist::get_anime_detail(116674)).await;
+        assert!(gone.unwrap_err().starts_with("AniList not found"));
+        stop_franchises().await;
+    }
+
     /// The same files when MAL's answer leaves the show out. The best of the
     /// rest is another series, and an import must not make it.
     #[tokio::test]

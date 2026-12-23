@@ -493,7 +493,7 @@ async fn run_preview(state: AppState, id: String) -> Result<(), String> {
     // The scanning page's Cancel discards the session. Stop searching
     // then, rather than spend the shared AniList budget on a dead scan.
     let discarded = || !session::exists(&state.import_sessions, id);
-    match_groups(&state.db, &mut groups, &discarded).await;
+    anilist::patiently(match_groups(&state.db, &mut groups, &discarded)).await;
     if discarded() {
         scan_canceled(state, &session.root).await;
         return Ok(());
