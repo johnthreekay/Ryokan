@@ -1226,6 +1226,19 @@ pub fn holds_the_target_and_the_next(
         })
 }
 
+/// Whether the target and `entry` are, in that order, the entries AniList has
+/// one season as.
+pub fn is_the_next_part(franchise: &Franchise, entry: i64) -> bool {
+    let entries = franchise.entries();
+    entries
+        .iter()
+        .position(|e| e.id == entry)
+        .is_some_and(|at| {
+            let mut ends = entries[at].frames.spans.iter().filter_map(|s| s.last);
+            ends.any(|last| shared::ends_after_target(franchise, last) == Some(at))
+        })
+}
+
 /// Whether a pack of several seasons (`Season 1-3`) holds the target's and
 /// one before it. The import reads each season's files from their own
 /// episode 1, so unless it knows the earlier files for another entry's it

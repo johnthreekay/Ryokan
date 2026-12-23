@@ -15,7 +15,9 @@ use sqlx::SqlitePool;
 use super::{RssItem, RssSource, item_protocol};
 use crate::models::series::Series;
 use crate::services::download_client::protocol_for_indexer_kind;
+use crate::services::identify::{self, Franchise};
 use crate::services::numbering::{Numbering, Reading};
+use crate::services::release_title::{self, SeriesAnchors};
 use crate::services::{auto_search, cour_tags, grab_commit, media, torrent_file};
 
 /// File lists kept, all dropped when there are more.
@@ -181,6 +183,27 @@ pub(super) fn holds_the_part(row: &Series, numbering: Numbering, videos: &[Strin
         held.extend(episodes);
     }
     (1..=count).all(|episode| held.contains(&episode))
+}
+
+/// Whether the pack `item` holds the episodes of `franchise`'s target and of
+/// the next part of its season, each once and numbered through. The import
+/// splits such a pack between the two.
+pub(super) async fn check_both_parts(
+    franchise: &Franchise,
+    anchors: &SeriesAnchors,
+    item: &RssItem,
+) -> Result<(), PackRefusal> {
+    let videos = videos_of(item).await.ok_or(PackRefusal::Unread)?;
+    let read = |name: &String| media::parse_file_path_for(name, anchors);
+    let mut spans: Vec<_> = videos.iter().filter_map(read).collect();
+    spans.retain(|span| !span.special);
+    let mut numbers: Vec<i32> = spans.iter().flat_map(|s| s.first..=s.last).collect();
+    numbers.sort_unstable();
+    let title = release_title::parse(&item.title);
+    let holds_both = spans.iter().all(|span| span.season == spans[0].season)
+        && numbers.iter().copied().eq(1..=numbers.len() as i32)
+        && identify::holds_the_target_and_the_next(franchise, &title, &HashSet::from_iter(numbers));
+    holds_both.then_some(()).ok_or(PackRefusal::OtherFiles)
 }
 
 /// The videos the item's `.torrent` lists, extras left out. `None` when

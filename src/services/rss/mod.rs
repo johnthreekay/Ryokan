@@ -2526,7 +2526,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
             continue;
         }
 
-        let found = match identified_series_match(&item, &gates.all_meta) {
+        let found = match gates.series_match(&item).await {
             SeriesMatch::Found(found) => Some(found),
             SeriesMatch::LooksLike { winner, rival } => {
                 skipped += 1;
@@ -2548,7 +2548,7 @@ async fn sync_once_inner(state: &AppState, trigger: &str) -> Result<SyncSummary,
                 .await;
                 continue;
             }
-            SeriesMatch::Tied { winner, reason } => {
+            SeriesMatch::Tied { winner, reason, .. } => {
                 skipped += 1;
                 let reason = format!("{reason} | {}", build_match_diag(&item, Some(&winner), 0));
                 record_item(
@@ -3126,6 +3126,28 @@ impl<'a> Gates<'a> {
             .is_some_and(|m| found.parsed.title.is_special_for(&m.anchors))
     }
 
+    /// The series `item` is of. A pack named by a season that is two library
+    /// series is the first one's when its files are both parts' episodes, as
+    /// it is when its title gives their range.
+    async fn series_match(&self, item: &RssItem) -> SeriesMatch {
+        let matched = identified_series_match(item, &self.all_meta);
+        if let SeriesMatch::Tied {
+            winner,
+            both_parts: true,
+            ..
+        } = &matched
+            && let Some(meta) = self
+                .all_meta
+                .iter()
+                .find(|m| m.series.id == winner.series.id)
+            && let Some(franchise) = &meta.franchise
+            && let Ok(()) = pack_files::check_both_parts(franchise, &meta.anchors, item).await
+        {
+            return SeriesMatch::Found(winner.clone());
+        }
+        matched
+    }
+
     /// Whether `item` is still a pack now that its series is known. The
     /// feed's flag knows none, and takes `Digimon Adventure 02 - 25` for
     /// episodes 2 to 25.
@@ -3579,7 +3601,7 @@ pub async fn judge_push(
             kind: kind.unwrap_or_default().to_string(),
         };
     }
-    let found = match identified_series_match(&item, &gates.all_meta) {
+    let found = match gates.series_match(&item).await {
         SeriesMatch::Found(found) => found,
         SeriesMatch::LooksLike { rival, .. } => {
             return Err(format!(
@@ -4798,6 +4820,9 @@ enum SeriesMatch {
     Tied {
         winner: MatchResult,
         reason: String,
+        /// The entry is the next part of the winner's season, and the release
+        /// a pack: its files can say that it holds both.
+        both_parts: bool,
     },
     None,
 }
@@ -4929,6 +4954,7 @@ fn settle_tie(mut tied: Vec<(&SeriesMeta, MatchResult)>) -> ControlFlow<SeriesMa
         Some(other) => ControlFlow::Break(SeriesMatch::Tied {
             winner,
             reason: format!("Fits {other} as well, also in the library"),
+            both_parts: false,
         }),
     }
 }
@@ -5068,6 +5094,9 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
             if row_for(franchise, entry).is_some_and(|m| m.out_before_start != Some(0)) =>
         {
             return SeriesMatch::Tied {
+                both_parts: item.is_batch
+                    && identify::is_the_next_part(franchise, entry)
+                    && !identify::names_past_a_tie(franchise, entry, &winner.parsed.title),
                 winner,
                 reason: format!("Fits {title} as well, also in the library"),
             };
@@ -5078,6 +5107,7 @@ fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMat
             return SeriesMatch::Tied {
                 winner,
                 reason: format!("Fits {title} as well, and its name says more than either"),
+                both_parts: false,
             };
         }
         _ => return SeriesMatch::Found(winner),

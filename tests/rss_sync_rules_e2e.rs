@@ -5228,3 +5228,65 @@ async fn a_pack_of_both_parts_is_the_firsts_whichever_was_added_first() {
         }
     }
 }
+
+/// A title that gives the season and no range fits both parts alike. The files
+/// say that the pack holds both, and nothing less is taken.
+#[tokio::test]
+async fn a_season_pack_with_no_range_is_the_firsts_when_its_files_are_both_parts() {
+    let TwoParts { first, second, .. } = RE_ZERO_2;
+    let title = "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 [BD 1080p] [Batch]";
+    let files = |numbers| numbered("Re Zero - S02E", numbers, ".mkv");
+    let second_from_one = [files(1..=13), numbered("Re Zero - S03E", 1..=12, ".mkv")].concat();
+    for (n, (files, taken)) in (0x7a..).zip([
+        (files(1..=25), true),
+        (files(1..=13), false),
+        (files(14..=25), false),
+        (files(1..=12), false),
+        (files(1..=24), false),
+        (files(1..=26), false),
+        (second_from_one, false),
+    ]) {
+        for second_added_first in [false, true] {
+            let rig = Rig::new().await;
+            let mut ids = vec![];
+            for is_first in [!second_added_first, second_added_first] {
+                let (own, other, relation) = if is_first {
+                    (first, second, "SEQUEL")
+                } else {
+                    (second, first, "PREQUEL")
+                };
+                let id = add_part(&rig, own, other, relation).await;
+                ids.extend(is_first.then_some(id));
+            }
+            sync_pack(&rig, title, &hash(n), &files).await;
+            let taken_for: Vec<i64> = sqlx::query_scalar("SELECT series_id FROM grabbed_torrents")
+                .fetch_all(&rig.db)
+                .await
+                .unwrap();
+            let want = if taken { ids } else { vec![] };
+            let decisions = rig.decisions().await;
+            let case = format!("{} files, second first: {second_added_first}", files.len());
+            assert_eq!(taken_for, want, "{case}\n{decisions:#?}");
+            assert!(
+                taken || decisions[0].contains("as well, also in the library"),
+                "{case}\n{decisions:#?}"
+            );
+        }
+    }
+
+    // autobrr's push asks the same.
+    let rig = Rig::new().await;
+    add_part(&rig, first, second, "SEQUEL").await;
+    add_part(&rig, second, first, "PREQUEL").await;
+    Mock::given(method("GET"))
+        .and(path("/t/pushed-both.torrent"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(torrent_of(title, &files(1..=25))))
+        .mount(&rig.mock)
+        .await;
+    let link = format!("{}/t/pushed-both.torrent", rig.mock.uri());
+    let cfg = config::Config::default();
+    let pushed = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", &link, 0, None)
+        .await
+        .map(|grab| grab.series.anilist_id);
+    assert_eq!(pushed, Ok(first.id));
+}
