@@ -1949,3 +1949,33 @@ fn a_first_seasons_files_are_not_a_second_season_of_the_same_name() {
         }
     }
 }
+
+/// `Boku no Hero Academia - 40` begins like "Boku no Hero Academia 4".
+#[test]
+fn a_number_that_begins_like_a_later_seasons_name_is_the_files_own() {
+    let season = |id: i64, n: i32| {
+        let title = format!("Boku no Hero Academia {n}");
+        related(id, &title, &title, "SEQUEL", Some(25))
+    };
+    let mut parent = detail_with_titles("Boku no Hero Academia", "Boku no Hero Academia");
+    parent.format = "TV".to_string();
+    parent.id = 21459;
+    parent.episodes = Some(13);
+    parent.relations = vec![season(21856, 2), season(100166, 3), season(104276, 4)];
+    let facts = PackFacts {
+        sequels: HashMap::from([
+            (21459, vec![21856]),
+            (21856, vec![100166]),
+            (100166, vec![104276]),
+        ]),
+        ..PackFacts::default()
+    };
+    let files: Vec<String> = (1..=88)
+        .map(|n| format!("[Group] Boku no Hero Academia - {n:02} [BD 1080p].mkv"))
+        .collect();
+    let siblings = detect_with(&files, &parent, &facts);
+    for (id, first) in [(21856, 14), (100166, 39), (104276, 64)] {
+        assert_eq!(files_of(&siblings, id), Some((25, first - 1)), "{id}");
+    }
+    assert_eq!(siblings.len(), 3);
+}

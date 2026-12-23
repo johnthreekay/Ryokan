@@ -1670,12 +1670,18 @@ pub(super) fn best_alias_match<'a>(
 /// Whether `title` has `name` in it, both normalized, without cutting a word
 /// in two: "bocchi the rock re" is not in "bocchi the rock recap part 2".
 ///
-/// Only a cut between two letters counts. The variant `show s03` ends inside
-/// the tag of `show s03e06`, `show ova` before the number of `show ova1`, and
-/// kanji and kana have no word breaks. A tag glued to the name (`erasedv2`,
-/// `shows01e05`) is no part of its last word.
+/// Only a cut between two letters or two digits counts (`show 4` is not in
+/// `show 40`), zeros before a number aside (`3 falling down` is in `03 falling
+/// down`). The variant `show s03` ends inside the tag of `show s03e06`,
+/// `show ova` before the number of `show ova1`, and kanji and kana have no
+/// word breaks. A tag glued to the name (`erasedv2`, `shows01e05`) is no part
+/// of its last word.
 pub(super) fn holds_name(title: &str, name: &str) -> bool {
     let ends_in_letter = |text: &str| text.ends_with(|c: char| c.is_ascii_alphabetic());
+    let in_a_number = |before: &str, after: &str| {
+        before.ends_with(|c: char| c.is_ascii_digit())
+            && after.starts_with(|c: char| c.is_ascii_digit())
+    };
     let word_goes_on = |rest: &str| {
         let letters = rest.bytes().take_while(u8::is_ascii_alphabetic).count();
         let tag = letters <= 2 && rest[letters..].starts_with(|c: char| c.is_ascii_digit());
@@ -1683,9 +1689,9 @@ pub(super) fn holds_name(title: &str, name: &str) -> bool {
     };
     title.match_indices(name).any(|(start, _)| {
         let (before, rest) = (&title[..start], &title[start + name.len()..]);
-        let cut_at_start =
-            ends_in_letter(before) && name.starts_with(|c: char| c.is_ascii_alphabetic());
-        let cut_at_end = ends_in_letter(name) && word_goes_on(rest);
+        let cut_at_start = in_a_number(before.trim_end_matches('0'), name)
+            || ends_in_letter(before) && name.starts_with(|c: char| c.is_ascii_alphabetic());
+        let cut_at_end = in_a_number(name, rest) || ends_in_letter(name) && word_goes_on(rest);
         !cut_at_start && !cut_at_end
     })
 }
@@ -3817,6 +3823,18 @@ mod tests {
             (
                 "[Group] Bocchi the Rock! Recap - Bocchi the Rock! Re [1080p]",
                 "Bocchi the Rock! Re:",
+                true,
+            ),
+            // A longer number, and the same one behind a zero.
+            ("[Group] Show 40 [1080p]", "Show 4", false),
+            (
+                "[Group] Show 13 Falling Down [1080p]",
+                "3 Falling Down",
+                false,
+            ),
+            (
+                "[Group] Show 03 Falling Down [1080p]",
+                "3 Falling Down",
                 true,
             ),
             // A number or a tag right behind the name.

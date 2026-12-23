@@ -12,6 +12,7 @@ use crate::services::post_processing::OVERFLOW_ALLOWANCE;
 use crate::services::release_title::{ParsedTitle, SeriesAnchors};
 use crate::services::{media, release_title};
 
+use super::aliases::holds_name;
 use super::{
     is_media_filename, is_season_marker_token, normalize_subtitle, trailing_subtitle_of,
     within_episode_slack,
@@ -409,7 +410,7 @@ fn detect_siblings(
         for (cand_idx, (_, _, needle)) in candidates.iter().enumerate() {
             let matched_len = match by_full_name.get(&cand_idx) {
                 Some(full) => full.match_len(name, &release),
-                None => normalized.contains(needle).then_some(needle.len()),
+                None => holds_name(&normalized, needle).then_some(needle.len()),
             };
             let Some(len) = matched_len else {
                 continue;
@@ -1082,7 +1083,7 @@ fn detect_sibling_via_episode_range(
         let norm = normalize_subtitle(&filenames[*f_idx]);
         let mut best: Option<(NeedleSource, usize)> = None;
         for (source, needle) in &needles {
-            if !norm.contains(needle) {
+            if !holds_name(&norm, needle) {
                 continue;
             }
             let len = needle.len();
