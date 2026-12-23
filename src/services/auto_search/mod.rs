@@ -1145,22 +1145,55 @@ impl LaterPartPacks {
     }
 }
 
-/// The best batch release for a target, plus what the gate turned away.
-/// Non-batches are dropped before selection (picking the best and then
-/// filtering returned `None` whenever a weekly single topped the list), and
+/// The batch releases for a target, best first, each looked into only when
+/// it is asked for.
+pub struct FoundBatches<'a> {
+    db: &'a SqlitePool,
+    detail: &'a AnimeDetail,
+    indexers_cache: &'a crate::IndexerCache,
+    ranked: std::vec::IntoIter<SearchResult>,
+    later_part: LaterPartPacks,
+    /// What the gate turned away, and the packs passed over so far.
+    pub turned_away: GateDiagnostics,
+}
+
+impl FoundBatches<'_> {
+    /// The next best one. For a later part of a season, an earlier part's
+    /// pack is passed over ([`LaterPartPacks`]).
+    pub async fn next(&mut self) -> Option<SearchResult> {
+        for pack in self.ranked.by_ref() {
+            let judged = self
+                .later_part
+                .check(self.db, self.detail, &pack, self.indexers_cache)
+                .await;
+            match judged {
+                Ok(()) => return Some(pack),
+                Err(None) => {}
+                Err(Some(refusal)) => {
+                    tracing::debug!("auto-search: {:?}: {refusal}", pack.title);
+                    self.turned_away.note_earlier_part(&pack.title, refusal);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// The batch releases an automatic grab may take for a target. Non-batches
+/// are dropped before selection (picking the best and then filtering
+/// returned `None` whenever a weekly single topped the list), and
 /// batch-probe queries ("X batch", "X complete") run beside the standard
 /// sweep, since page 1 of a plain title query on a popular show is all
-/// weekly singles. For a later part of a season, an earlier part's pack is
-/// passed over ([`LaterPartPacks`]).
-pub async fn find_best_batch_for_target(
-    db: &SqlitePool,
-    detail: &AnimeDetail,
+/// weekly singles.
+pub async fn find_batches_for_target<'a>(
+    db: &'a SqlitePool,
+    detail: &'a AnimeDetail,
     config: &Config,
     target: &SearchTarget,
     cfs: &[CompiledCustomFormat],
-    indexers_cache: &crate::IndexerCache,
-) -> (Option<SearchResult>, GateDiagnostics) {
-    let (scored, mut rejected) = collect_scored_batches_for_target_with_diag(
+    indexers_cache: &'a crate::IndexerCache,
+) -> FoundBatches<'a> {
+    let (scored, turned_away) = collect_scored_batches_for_target_with_diag(
         db,
         detail,
         config,
@@ -1170,18 +1203,14 @@ pub async fn find_best_batch_for_target(
         BatchList::AutoGrab,
     )
     .await;
-    let mut later_part = LaterPartPacks::default();
-    for pack in scored {
-        match later_part.check(db, detail, &pack, indexers_cache).await {
-            Ok(()) => return (Some(pack), rejected),
-            Err(None) => {}
-            Err(Some(refusal)) => {
-                tracing::debug!("auto-search: {:?}: {refusal}", pack.title);
-                rejected.note_earlier_part(&pack.title, refusal);
-            }
-        }
+    FoundBatches {
+        db,
+        detail,
+        indexers_cache,
+        ranked: scored.into_iter(),
+        later_part: LaterPartPacks::default(),
+        turned_away,
     }
-    (None, rejected)
 }
 
 /// Who a batch list is for. The automatic batch grab takes only releases

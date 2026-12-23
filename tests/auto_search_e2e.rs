@@ -189,6 +189,26 @@ fn detail_for(id: i64, romaji: &str) -> AnimeDetail {
     }
 }
 
+/// The first batch the batch button would send, and what was turned away
+/// before it.
+async fn find_best_batch_for_target(
+    db: &sqlx::SqlitePool,
+    detail: &AnimeDetail,
+    config: &Config,
+    target: &SearchTarget,
+    cfs: &[ryokan::services::custom_formats::CompiledCustomFormat],
+    indexers: &ryokan::IndexerCache,
+) -> (
+    Option<ryokan::services::nyaa::SearchResult>,
+    ryokan::services::auto_search::GateDiagnostics,
+) {
+    let mut found = ryokan::services::auto_search::find_batches_for_target(
+        db, detail, config, target, cfs, indexers,
+    )
+    .await;
+    (found.next().await, found.turned_away)
+}
+
 fn default_config() -> Config {
     Config {
         preferred_resolution: "1080".into(),
@@ -3572,7 +3592,7 @@ async fn a_persons_list_asks_for_a_relatives_spelling_beside_exact_matches() {
 #[tokio::test]
 async fn a_batch_search_asks_for_a_relatives_spelling() {
     use ryokan::services::auto_search::{
-        BatchList, IdentityVerdict, collect_scored_batches_for_target, find_best_batch_for_target,
+        BatchList, IdentityVerdict, collect_scored_batches_for_target,
     };
     let _gate = ENV_LOCK.lock().await;
     let first = "[SubsPlease] Ao Ashi (01-24) (1080p) [Batch]";
@@ -6233,7 +6253,7 @@ async fn the_batch_auto_grab_takes_only_an_allowed_groups_pack() {
     let detail = detail_for(3311, "Pack Show");
     let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
 
-    let (best, diag) = ryokan::services::auto_search::find_best_batch_for_target(
+    let (best, diag) = find_best_batch_for_target(
         &state.db,
         &detail,
         &default_config(),
@@ -6263,7 +6283,7 @@ async fn the_batch_auto_grab_takes_only_an_allowed_groups_pack() {
     ryokan::test_support::mark_failed(&state.db, grab, "misgrab")
         .await
         .unwrap();
-    let (best, _) = ryokan::services::auto_search::find_best_batch_for_target(
+    let (best, _) = find_best_batch_for_target(
         &state.db,
         &detail,
         &default_config(),
@@ -6316,7 +6336,7 @@ async fn an_automatic_search_takes_nothing_the_settings_rule_out() {
             Asked::Automatically,
         )
         .await;
-        let (pack, _) = ryokan::services::auto_search::find_best_batch_for_target(
+        let (pack, _) = find_best_batch_for_target(
             &state.db,
             &detail,
             &cfg,
@@ -6357,9 +6377,7 @@ fn relation_card(detail: &AnimeDetail, relation: &str) -> ryokan::services::anil
 async fn the_batch_auto_grab_leaves_a_season_the_series_is_not() {
     // A series just added knows its sequel and nothing further, so no entry
     // of the franchise is the third season and none claims its pack.
-    use ryokan::services::auto_search::{
-        BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
-    };
+    use ryokan::services::auto_search::{BatchList, collect_scored_batches_for_target};
     const THIRD: &str =
         "[Judas] Sousou no Frieren (Season 3) [1080p][HEVC x265 10bit][Multi-Subs] (Batch)";
     const FIRST: &str =
@@ -7245,9 +7263,7 @@ async fn a_persons_search_reads_the_html_page_and_an_automatic_one_the_rss_form(
     // The RSS form is about half the bytes, but Nyaa's edge may serve it
     // up to 5 minutes old. The searches a person reads (an episode's,
     // the batch list) take the HTML page, the newest listing.
-    use ryokan::services::auto_search::{
-        BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
-    };
+    use ryokan::services::auto_search::{BatchList, collect_scored_batches_for_target};
     let _gate = ENV_LOCK.lock().await;
     let server = MockServer::start().await;
     let rows = [
@@ -7646,6 +7662,103 @@ async fn the_batch_button_grabs_no_pack_that_brings_nothing() {
         assert_eq!(grabs, Vec::<i64>::new());
         assert!(logs.contains("it would also replace episode 1"), "{logs}");
     }
+    unset_nyaa_base();
+}
+
+/// Press the series' "Search batch".
+async fn press_batch_button(
+    state: &AppState,
+    series_id: i64,
+) -> Result<ryokan::services::auto_search::AutoSearchReport, (axum::http::StatusCode, String)> {
+    ryokan::handlers::library::search::search_batch_releases(
+        axum::extract::State(state.clone()),
+        axum::extract::Path(series_id),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await
+    .map(|axum::response::Json(report)| report)
+}
+
+/// The packs of `nyaa_listing` below, best first.
+const FOUR_PACKS: [(&str, u64); 4] = [
+    ("[Grp] Taken Show - 01-03 [BD 1080p][Batch]", 0x9501),
+    ("[Grp] Taken Show - 01-03 [BD 720p][Batch]", 0x9502),
+    ("[Grp] Taken Show - 01-03 [WEB 720p][Batch]", 0x9503),
+    ("[Grp] Taken Show - 01-03 [WEB 480p][Batch]", 0x9504),
+];
+
+/// A dead link of the best pack says nothing of the next one, and a client
+/// that is down has said it for them all.
+#[tokio::test]
+async fn the_batch_button_goes_on_past_a_pack_the_client_refuses() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&FOUR_PACKS).await;
+    let down = "error sending request for url (http://qbit:8080/)";
+    for (refusals, taken) in [
+        (&["Fails."][..], Some(1)),
+        (&["Fails.", "Fails too."], Some(2)),
+        (&["Fails.", "Fails too.", "Fails."], None),
+        (&[down], None),
+    ] {
+        let (state, series_id, client, _root) =
+            series_on_disk(9412, "Taken Show", &[], default_config()).await;
+        for ((_, n), error) in FOUR_PACKS.iter().zip(refusals) {
+            client.refuse(&format!("{n:040x}"), error);
+        }
+        let pressed = press_batch_button(&state, series_id).await;
+        let grabbed: Vec<String> = client
+            .add_calls()
+            .into_iter()
+            .map(|(_, hash)| hash)
+            .collect();
+        let logs = dump_logs(&state.db).await;
+        let asked = logs.matches("Failed to add batch").count();
+        assert_eq!(asked, refusals.len(), "{logs}");
+        match taken {
+            Some(place) => {
+                assert_eq!(
+                    pressed.unwrap().grabbed[0].release_title,
+                    FOUR_PACKS[place].0
+                );
+                assert_eq!(grabbed, [format!("{:040x}", FOUR_PACKS[place].1)], "{logs}");
+            }
+            None => {
+                let (status, message) = pressed.map(|_| ()).unwrap_err();
+                assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+                assert_eq!(message, refusals[0]);
+                assert_eq!(grabbed, Vec::<String>::new(), "{logs}");
+            }
+        }
+        let rows = ryokan::test_support::count_grabs_for_series(&state.db, series_id).await;
+        assert_eq!(
+            rows,
+            i64::from(taken.is_some()),
+            "a refused pack leaves no row"
+        );
+    }
+    unset_nyaa_base();
+}
+
+/// The next pack would bring nothing: what the client said of the best one
+/// is the answer, not that there is no better pack.
+#[tokio::test]
+async fn the_batch_button_answers_with_the_refusal_when_the_next_pack_brings_nothing() {
+    let _gate = ENV_LOCK.lock().await;
+    let _nyaa = nyaa_listing(&FOUR_PACKS[..2]).await;
+    let on_disk = "(720p) [BD]";
+    let files = [(1, on_disk), (2, on_disk), (3, on_disk)];
+    let cfg = Config {
+        post_processing_enabled: true,
+        ..default_config()
+    };
+    let (state, series_id, client, _root) = series_on_disk(9413, "Taken Show", &files, cfg).await;
+    client.refuse(&format!("{:040x}", FOUR_PACKS[0].1), "Fails.");
+    let refused = press_batch_button(&state, series_id).await.map(|_| ());
+    assert_eq!(
+        refused,
+        Err((axum::http::StatusCode::BAD_GATEWAY, "Fails.".to_string()))
+    );
+    assert!(client.add_calls().is_empty());
     unset_nyaa_base();
 }
 
@@ -12665,9 +12778,7 @@ async fn a_search_that_finds_a_deleted_pack_again_takes_only_its_own_film() {
 async fn an_automatic_search_takes_no_season_zero_release_for_an_ona_series() {
     // `S00E01` is the show's special, AniList's entry of its own. A person
     // still sees it on episode 1's list.
-    use ryokan::services::auto_search::{
-        BatchList, collect_scored_batches_for_target, find_best_batch_for_target,
-    };
+    use ryokan::services::auto_search::{BatchList, collect_scored_batches_for_target};
     use ryokan::services::custom_formats::CompiledCustomFormat;
     let _gate = ENV_LOCK.lock().await;
     let _cache = ryokan::services::anibridge::TEST_CACHE_LOCK.lock().await;

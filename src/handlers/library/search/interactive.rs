@@ -702,8 +702,6 @@ async fn search_and_send_batch(
         .await
         .map_err(|e| (resolve_error_status(&e), e))?;
 
-    let series_id_for_grab = tracked_row.as_ref().map(|s| s.id);
-
     let cfg = config::get_config(&state.db)
         .await
         .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -725,7 +723,7 @@ async fn search_and_send_batch(
     // Filter to batches before picking the best, not after: the top
     // result of a popular show is usually a weekly single episode.
     let search_started = std::time::Instant::now();
-    let (best, looked_close) = auto_search::find_best_batch_for_target(
+    let mut found = auto_search::find_batches_for_target(
         &state.db,
         &detail,
         &cfg,
@@ -736,7 +734,7 @@ async fn search_and_send_batch(
     .await;
 
     // Is there a client any result could be sent to? The client itself is
-    // resolved per release below, so an NZB goes to SABnzbd.
+    // resolved per release (`BatchSearch::send`), so an NZB goes to SABnzbd.
     if let Err(why) = crate::services::upgrade::grab_routes(&state, &cfg).await {
         if let Some(h) = &progress_handle {
             h.emit("error", "error", &why, None, true).await;
@@ -744,241 +742,328 @@ async fn search_and_send_batch(
         return Err((axum::http::StatusCode::BAD_REQUEST, why));
     }
 
-    match best {
-        None => {
-            // As on the episode path: name batches the title gate turned
-            // away.
-            let message = match looked_close.describe("batch release") {
-                Some(message) => message,
-                None => {
-                    let asked = crate::services::nyaa::Asked::Automatically;
-                    let failures = search_failures(&state, &cfg, search_started, asked).await;
-                    nothing_found("No batch release found", &failures)
-                }
-            };
-            if let Some(h) = &progress_handle {
-                h.emit("done", "warn", &message, None, true).await;
+    let search = BatchSearch {
+        state: &state,
+        cfg: &cfg,
+        cfs: &cfs,
+        detail: &detail,
+        tracked: tracked_row.as_ref(),
+        progress: progress_handle.as_ref(),
+    };
+    // What the client said of the best batch, once it has refused it. A
+    // refusal says nothing of the next one.
+    let mut refused: Option<String> = None;
+    for _ in 0..crate::services::upgrade::MAX_REFUSALS_PER_TARGET {
+        let Some(result) = found.next().await else {
+            break;
+        };
+        match search.send(result).await {
+            Ok(report) => return Ok(Json(report)),
+            Err(NotSent::Refused(e)) => {
+                refused.get_or_insert(e);
             }
-            Err((axum::http::StatusCode::NOT_FOUND, message))
+            Err(NotSent::Passed(_)) if refused.is_some() => break,
+            Err(NotSent::Passed(why) | NotSent::Stopped(why)) => {
+                return Err(why.end(progress_handle.as_ref()).await);
+            }
         }
-        Some(result) => {
-            // The client downloading it already, else the indexer's client
-            // pin, or the Nyaa card's client.
-            let route = state
-                .client_for_grab(
-                    &result.info_hash,
-                    result.indexer_id,
-                    cfg.nyaa_download_client_id,
-                )
-                .await;
-            let (qbit, dispatch_client_id) = match route {
-                Ok(route) => route,
-                Err(why) => {
-                    if let Some(h) = &progress_handle {
-                        h.emit("error", "error", &why, None, true).await;
-                    }
-                    return Err((axum::http::StatusCode::BAD_REQUEST, why));
-                }
+    }
+    if let Some(e) = refused {
+        return Err(Why::by_the_client(e).end(progress_handle.as_ref()).await);
+    }
+    // As on the episode path: name batches the title gate turned away.
+    let message = match found.turned_away.describe("batch release") {
+        Some(message) => message,
+        None => {
+            let asked = crate::services::nyaa::Asked::Automatically;
+            let failures = search_failures(&state, &cfg, search_started, asked).await;
+            nothing_found("No batch release found", &failures)
+        }
+    };
+    if let Some(h) = &progress_handle {
+        h.emit("done", "warn", &message, None, true).await;
+    }
+    Err((axum::http::StatusCode::NOT_FOUND, message))
+}
+
+/// Why a batch the search found is not downloading.
+enum NotSent {
+    /// Its client would not take it.
+    Refused(String),
+    /// It is not one to send.
+    Passed(Why),
+    /// No other batch would do better, or one is downloading.
+    Stopped(Why),
+}
+
+/// The answer, and the event the progress window ends with.
+struct Why {
+    status: axum::http::StatusCode,
+    message: String,
+    step: &'static str,
+    level: &'static str,
+    /// What the window says above the message.
+    heading: Option<&'static str>,
+}
+
+impl Why {
+    fn error(status: axum::http::StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            step: "error",
+            level: "error",
+            heading: None,
+        }
+    }
+
+    fn warn(status: axum::http::StatusCode, message: String) -> Self {
+        Self {
+            step: "done",
+            level: "warn",
+            ..Self::error(status, message)
+        }
+    }
+
+    fn by_the_client(message: String) -> Self {
+        Self {
+            heading: Some("The download client refused the release"),
+            ..Self::error(axum::http::StatusCode::BAD_GATEWAY, message)
+        }
+    }
+
+    async fn end(
+        self,
+        progress: Option<&progress::ProgressHandle>,
+    ) -> (axum::http::StatusCode, String) {
+        if let Some(h) = progress {
+            let (said, detail) = match self.heading {
+                Some(heading) => (heading, Some(self.message.clone())),
+                None => (self.message.as_str(), None),
             };
-            // A pack of a franchise's films or seasons is narrowed to this
-            // entry's files, as on the other grab paths. The `.torrent`
-            // link then goes first: it carries the file list.
-            let wants_selective =
-                grab_narrowing::narrows_to_series(&*qbit, &result.info_hash, &detail);
-            let url = if wants_selective && !result.torrent.is_empty() {
-                result.torrent.clone()
-            } else if !result.magnet.is_empty() {
-                result.magnet.clone()
-            } else {
-                result.torrent.clone()
-            };
-            if url.is_empty() {
-                if let Some(h) = &progress_handle {
-                    h.emit(
-                        "error",
-                        "error",
-                        "No magnet/torrent URL for batch release",
-                        None,
-                        true,
-                    )
-                    .await;
-                }
-                return Err((
-                    axum::http::StatusCode::BAD_GATEWAY,
-                    "No magnet/torrent URL for batch release".to_string(),
-                ));
-            }
-            let classification = crate::services::source::classify_release(
-                &state.db,
-                &result.title,
-                Some(&result.resolution),
-                Some(crate::services::source::NyaaContext {
-                    info_hash: &result.info_hash,
-                    view_url: &result.link,
-                    is_batch: result.is_batch,
-                }),
-                Some(crate::services::source::SeriesContext {
-                    status: &detail.status,
-                    season_year: detail.season_year,
-                    end_year: detail.end_year,
-                }),
+            h.emit(self.step, self.level, said, detail, true).await;
+        }
+        (self.status, self.message)
+    }
+}
+
+/// What the batch button's search goes by.
+struct BatchSearch<'a> {
+    state: &'a AppState,
+    cfg: &'a config::Config,
+    cfs: &'a [crate::services::custom_formats::CompiledCustomFormat],
+    detail: &'a crate::services::anilist::AnimeDetail,
+    tracked: Option<&'a crate::models::series::Series>,
+    progress: Option<&'a progress::ProgressHandle>,
+}
+
+impl BatchSearch<'_> {
+    /// Send one batch to its client, unless it brings the series nothing.
+    async fn send(
+        &self,
+        result: crate::services::nyaa::SearchResult,
+    ) -> Result<auto_search::AutoSearchReport, NotSent> {
+        let Self {
+            state,
+            cfg,
+            cfs,
+            detail,
+            ..
+        } = *self;
+        let bad_gateway = axum::http::StatusCode::BAD_GATEWAY;
+        // The client downloading it already, else the indexer's client
+        // pin, or the Nyaa card's client.
+        let route = state
+            .client_for_grab(
+                &result.info_hash,
+                result.indexer_id,
+                cfg.nyaa_download_client_id,
             )
             .await;
-            // Every covered episode gets its tag row at grab time. A title
-            // with no range falls back to the series' episode count.
-            let ep_nums = match series_id_for_grab {
-                Some(sid) => grab_episode_list(
-                    &result.title,
-                    &GrabSeries::load(&state.db, sid)
-                        .await
-                        .with_episode_count(detail.episodes),
-                    GrabFor::Whole,
-                    true,
-                ),
-                None => Vec::new(),
-            };
-            if let Some(series) = &tracked_row
-                && let Some(refusal) = no_file_of_it_lands(
-                    &state,
-                    &cfg,
-                    &cfs,
-                    series,
-                    &result,
-                    &classification,
-                    &ep_nums,
-                )
-                .await
-            {
-                logger::info(
-                    &state.db,
-                    LogCategory::Grab,
-                    &format!("Batch not grabbed: {}", result.title),
-                    &format!("It has no missing episode, and it {refusal}"),
-                )
-                .await;
-                let why = if refusal.rejection
-                    == crate::services::source::UpgradeRejection::PrivateTracker
-                {
-                    "It has no episode you're missing. It has an upgrade for the ones you have, but it is from a private tracker, and Upgrades from private trackers is off for this series."
-                } else {
-                    "It has no episode you're missing and no upgrade for the ones you have."
-                };
-                let message = format!(
-                    "The best batch found is {}. {why} To take it anyway, use Pick a batch release.",
-                    result.title
-                );
-                if let Some(h) = &progress_handle {
-                    h.emit("done", "warn", &message, None, true).await;
-                }
-                return Err((axum::http::StatusCode::NOT_FOUND, message));
+        let (qbit, dispatch_client_id) = match route {
+            Ok(route) => route,
+            Err(why) => {
+                let status = axum::http::StatusCode::BAD_REQUEST;
+                return Err(NotSent::Passed(Why::error(status, why)));
             }
-            if let Some(h) = &progress_handle {
-                h.emit(
-                    "grab",
-                    "info",
-                    format!("Grabbing {}", result.title),
-                    None,
-                    false,
-                )
-                .await;
-            }
-            let grab = Grab {
-                client: &qbit,
-                client_id: dispatch_client_id,
-                series_id: series_id_for_grab,
-                title: &result.title,
+        };
+        // A pack of a franchise's films or seasons is narrowed to this
+        // entry's files, as on the other grab paths. The `.torrent`
+        // link then goes first: it carries the file list.
+        let wants_selective = grab_narrowing::narrows_to_series(&*qbit, &result.info_hash, detail);
+        let url = if wants_selective && !result.torrent.is_empty() {
+            result.torrent.clone()
+        } else if !result.magnet.is_empty() {
+            result.magnet.clone()
+        } else {
+            result.torrent.clone()
+        };
+        if url.is_empty() {
+            let why = "No magnet/torrent URL for batch release";
+            return Err(NotSent::Passed(Why::error(bad_gateway, why)));
+        }
+        let classification = crate::services::source::classify_release(
+            &state.db,
+            &result.title,
+            Some(&result.resolution),
+            Some(crate::services::source::NyaaContext {
                 info_hash: &result.info_hash,
-                url: &url,
+                view_url: &result.link,
                 is_batch: result.is_batch,
-                indexer_id: result.indexer_id,
-                usenet_post: result.usenet.as_ref(),
-                chosen_by: ChosenBy::BatchSearch,
-                chosen_under: None,
-            };
-            let begun = match grab.begin(&state.db).await {
-                Ok(begun) => begun,
-                Err(why) => {
-                    let (status, message) = not_begun(why);
-                    if let Some(h) = &progress_handle {
-                        h.emit("done", "warn", &message, None, true).await;
-                    }
-                    return Err((status, message));
-                }
-            };
-            let sent = match begun
-                .send(&state.db, wants_selective.then_some(&detail))
-                .await
-            {
-                Ok(sent) => sent,
-                Err(e) => {
-                    if let Some(h) = &progress_handle {
-                        let refused = "The download client refused the release";
-                        h.emit("error", "error", refused, Some(e.clone()), true)
-                            .await;
-                    }
-                    return Err((axum::http::StatusCode::BAD_GATEWAY, e));
-                }
-            };
-            let recorded = sent.record(&state.db, &ep_nums).await;
-            let tier_label = classification.label();
+            }),
+            Some(crate::services::source::SeriesContext {
+                status: &detail.status,
+                season_year: detail.season_year,
+                end_year: detail.end_year,
+            }),
+        )
+        .await;
+        // Every covered episode gets its tag row at grab time. A title
+        // with no range falls back to the series' episode count.
+        let ep_nums = match self.tracked {
+            Some(series) => grab_episode_list(
+                &result.title,
+                &GrabSeries::load(&state.db, series.id)
+                    .await
+                    .with_episode_count(detail.episodes),
+                GrabFor::Whole,
+                true,
+            ),
+            None => Vec::new(),
+        };
+        if let Some(series) = self.tracked
+            && let Some(refusal) =
+                no_file_of_it_lands(state, cfg, cfs, series, &result, &classification, &ep_nums)
+                    .await
+        {
             logger::info(
                 &state.db,
                 LogCategory::Grab,
-                &format!("Grabbed batch: {}", result.title),
-                &format!(
-                    "group={}, score={}, tier={}{}{}",
-                    result.group,
-                    result.score,
-                    tier_label,
-                    recorded.added.log_suffix(),
-                    auto_search::MatchProvenance::log_suffix(result.match_provenance.as_ref())
-                ),
+                &format!("Batch not grabbed: {}", result.title),
+                &format!("It has no missing episode, and it {refusal}"),
             )
             .await;
-            if let Err((status, message)) = grab_stands(&recorded.outcome) {
-                if let Some(h) = &progress_handle {
-                    h.emit("done", "warn", &message, None, true).await;
-                }
-                return Err((status, message));
-            }
-            recorded
-                .finish(
-                    &state,
-                    About {
-                        classification: &classification,
-                        group: &result.group,
-                        size_bytes: result.size_bytes,
-                        score: Some(result.score),
-                        match_provenance: result.match_provenance.as_ref(),
-                        source_name: None,
-                        detail: Some(&detail),
-                    },
-                )
-                .await;
-            if let Some(h) = &progress_handle {
-                h.emit(
-                    "done",
-                    "success",
-                    "Batch grabbed",
-                    Some(format!("{} ({})", result.title, tier_label)),
-                    true,
-                )
-                .await;
-            }
-            Ok(Json(auto_search::AutoSearchReport {
-                notes: Vec::new(),
-                grabbed: vec![auto_search::AutoSearchHit {
-                    target_label: "Batch".to_string(),
-                    release_title: result.title,
-                    release_group: result.group,
-                    quality_tier: tier_label,
-                    url,
-                    score: result.score,
-                }],
-                skipped: vec![],
-                cancelled: false,
-            }))
+            let why = if refusal.rejection
+                == crate::services::source::UpgradeRejection::PrivateTracker
+            {
+                "It has no episode you're missing. It has an upgrade for the ones you have, but it is from a private tracker, and Upgrades from private trackers is off for this series."
+            } else {
+                "It has no episode you're missing and no upgrade for the ones you have."
+            };
+            let message = format!(
+                "The best batch found is {}. {why} To take it anyway, use Pick a batch release.",
+                result.title
+            );
+            let status = axum::http::StatusCode::NOT_FOUND;
+            return Err(NotSent::Passed(Why::warn(status, message)));
         }
+        if let Some(h) = self.progress {
+            h.emit(
+                "grab",
+                "info",
+                format!("Grabbing {}", result.title),
+                None,
+                false,
+            )
+            .await;
+        }
+        let grab = Grab {
+            client: &qbit,
+            client_id: dispatch_client_id,
+            series_id: self.tracked.map(|series| series.id),
+            title: &result.title,
+            info_hash: &result.info_hash,
+            url: &url,
+            is_batch: result.is_batch,
+            indexer_id: result.indexer_id,
+            usenet_post: result.usenet.as_ref(),
+            chosen_by: ChosenBy::BatchSearch,
+            chosen_under: None,
+        };
+        let begun = match grab.begin(&state.db).await {
+            Ok(begun) => begun,
+            Err(why) => {
+                let (status, message) = not_begun(why);
+                return Err(NotSent::Passed(Why::warn(status, message)));
+            }
+        };
+        let sent = match begun
+            .send(&state.db, wants_selective.then_some(detail))
+            .await
+        {
+            Ok(sent) => sent,
+            Err(e) => {
+                logger::error(
+                    &state.db,
+                    LogCategory::DownloadClient,
+                    &format!("Failed to add batch: {}", result.title),
+                    &e,
+                )
+                .await;
+                // Every other add would wait out the same timeout.
+                return Err(if crate::services::upgrade::client_unreachable(&e) {
+                    NotSent::Stopped(Why::by_the_client(e))
+                } else {
+                    NotSent::Refused(e)
+                });
+            }
+        };
+        let recorded = sent.record(&state.db, &ep_nums).await;
+        let tier_label = classification.label();
+        logger::info(
+            &state.db,
+            LogCategory::Grab,
+            &format!("Grabbed batch: {}", result.title),
+            &format!(
+                "group={}, score={}, tier={}{}{}",
+                result.group,
+                result.score,
+                tier_label,
+                recorded.added.log_suffix(),
+                auto_search::MatchProvenance::log_suffix(result.match_provenance.as_ref())
+            ),
+        )
+        .await;
+        if let Err((status, message)) = grab_stands(&recorded.outcome) {
+            return Err(NotSent::Stopped(Why::warn(status, message)));
+        }
+        recorded
+            .finish(
+                state,
+                About {
+                    classification: &classification,
+                    group: &result.group,
+                    size_bytes: result.size_bytes,
+                    score: Some(result.score),
+                    match_provenance: result.match_provenance.as_ref(),
+                    source_name: None,
+                    detail: Some(detail),
+                },
+            )
+            .await;
+        if let Some(h) = self.progress {
+            h.emit(
+                "done",
+                "success",
+                "Batch grabbed",
+                Some(format!("{} ({})", result.title, tier_label)),
+                true,
+            )
+            .await;
+        }
+        Ok(auto_search::AutoSearchReport {
+            notes: Vec::new(),
+            grabbed: vec![auto_search::AutoSearchHit {
+                target_label: "Batch".to_string(),
+                release_title: result.title,
+                release_group: result.group,
+                quality_tier: tier_label,
+                url,
+                score: result.score,
+            }],
+            skipped: vec![],
+            cancelled: false,
+        })
     }
 }
 
