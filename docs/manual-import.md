@@ -39,7 +39,7 @@ Under the title, **From "..."** is the name Ryokan read from your files.
 
 Three badges are worth checking:
 
-- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, some episode numbers are higher than the show has episodes, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here, and so can files numbered past the show's last episode. When AniList doesn't answer, Ryokan tries twice more. After that the match comes from MyAnimeList, and if the name doesn't fit it, all of the files start unticked. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
+- **Check this match**: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, some episode numbers are higher than the show has episodes, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here, and so can files numbered past the show's last episode. A film's file with no number in its name starts unticked too. When AniList doesn't answer, Ryokan tries twice more. After that the match comes from MyAnimeList, and if the name doesn't fit it, all of the files start unticked. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.
 - **Several series match**: AniList didn't answer, and MyAnimeList lists as one show what is several series in your library. Pick the one the files belong to, or scan again later.
 - **Also matched by ...**: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.
 
@@ -54,7 +54,7 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 | Already have | You have it at the same or better quality, or in a file that holds more episodes than this one. Nothing happens. It also shows while Ryokan hasn't read the quality of a file you have yet. |
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |
-| No episode number | Ryokan couldn't read an episode number, so the file isn't imported. Disc extras like `Interview 04` or `Picture Drama 01` end up here too, because their number isn't an episode's. |
+| No episode number | Ryokan couldn't read an episode number, so the file isn't imported. It also shows on a film's files when there are several, because Ryokan can't tell which one is the film. Disc extras like `Interview 04` or `Picture Drama 01` end up here too, because their number isn't an episode's. |
 | Excluded | You unticked it, or it started unticked because the match needs a check, Ryokan isn't sure which season the file belongs to, or the matched entry has fewer episodes than the number in the file name. Tick it to import it anyway. |
 | Already on disk | A different file with the same name is already at the destination. It is left alone. |
 | Duplicate episode | Another file in this import is the same episode, maybe under the show's other name. The better copy is imported, or the larger one if they are the same quality. Untick that one to import this one instead. |
@@ -69,7 +69,7 @@ Files keep their original names. They are placed in `<media root>/<series folder
 
 Files with no series name in the file name or in any folder above them are listed at the bottom of the preview under **Files with no series hint**. Rename them, or move them into a folder named after the show, and scan again.
 
-**Episode number.** A file holding several episodes, such as `Title - 05-06.mkv`, is recorded for each of them.
+**Episode number.** A file holding several episodes, such as `Title - 05-06.mkv`, is recorded for each of them. A film needs no number: if a row matches a film, or anything else with a single episode, its only video is imported as it.
 
 **Season.** Ryokan reads it from `S02E01`, from a marker in the title (`S2`, `Season 2`, `2nd Season`, `II`), or from a `Season 3` folder. A marker in the title counts even when the file says `S01`: `The Apothecary Diaries Season 3 - S01E05.mkv`, the way Ryokan itself names files, is episode 5 of season 3. A year after the title, as in `Hunter x Hunter (2011)`, tells a remake from the original, in the file name or on the series folder. `(TV)` does the same for a series that shares its name with an OVA or a film, as in `Area 88 (TV)`.
 
@@ -124,7 +124,7 @@ You can scan the same folder again. Episodes that were imported show as **Alread
 ## Limits
 
 - Only one import runs at a time.
-- Files without an episode number are never imported. Rename them first.
+- Apart from a film's only video, files without an episode number are never imported. Rename them first.
 - Files aren't renamed to match your naming templates.
 - The quality in the preview is read from the file name. The series page can show a more specific quality after the import.
 

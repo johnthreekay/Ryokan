@@ -41,11 +41,10 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::{config, episode_tags, log::LogCategory, series};
 use crate::services::anilist::{self, AnimeEntry};
+use crate::services::post_processing::{self, single_entry};
 use crate::services::release_title::{self, ExtraNumber, SeriesAnchors};
 use crate::services::source::{self, ClassificationResult, WebKind};
-use crate::services::{
-    library_add, library_root, logger, media, own_season, post_processing, progress,
-};
+use crate::services::{library_add, library_root, logger, media, own_season, progress};
 
 /// AniList lookups in flight at once during matching. Every call still
 /// goes through the AniList throttle; this only stops a large library
@@ -963,7 +962,11 @@ pub async fn match_groups(
             // After the resolvers, which vouch for what they map: a
             // resolved season says nothing about a subtitle no name holds.
             for g in &mut resolved {
+                let took_it = take_the_only_file(g);
                 g.low_confidence |= names_do_not_fit(g)
+                    || took_it
+                        && g.picked()
+                            .is_some_and(|e| matching::says_more(&g.parsed_title, e))
                     || is_named_over_a_bracket(g)
                     || g.picked().is_some_and(|e| is_unlike_its_note(g, e));
                 untick_a_weak_mal_match(g);
@@ -1184,6 +1187,48 @@ fn split_off_numbered_names(mut g: SeriesGroup) -> Vec<SeriesGroup> {
     out
 }
 
+/// The one video of a group matched to a film or another one-episode entry,
+/// when its name says nothing against being that: `Movie Title (2010).mkv`
+/// has no number to go by. A season, an extra, a commentary, a half episode
+/// and a special of the entry say so. Extras beside the video don't count.
+fn the_only_file(g: &SeriesGroup) -> Option<usize> {
+    let entry = g
+        .picked()
+        .filter(|e| single_entry::one_slot(&e.format, e.episodes))?;
+    let anchors = entry_anchors(entry);
+    let mut videos = g.files.iter().enumerate().filter(|(_, f)| {
+        !media::path_names_extras(&f.rel_path)
+            && !post_processing::name_is_an_extra(&f.rel_path, &anchors)
+    });
+    let (at, f) = videos.next().filter(|_| videos.next().is_none())?;
+    let name = release_title::parse(&f.file_name);
+    let is_something_else = has_a_number(f, &anchors)
+        || name.half_episode
+        || !name.seasons.numbers.is_empty()
+        || f.season.is_some_and(|n| n > 1)
+        || name.names_only_an_extra()
+        || name.extra_number(&anchors) != ExtraNumber::No
+        || media::names_a_commentary(&f.file_name)
+        || f.is_special_of(entry);
+    (!is_something_else).then_some(at)
+}
+
+/// Whether a file's name has an episode number, for the entry `anchors`
+/// name.
+fn has_a_number(f: &CandidateFile, anchors: &SeriesAnchors) -> bool {
+    media::parse_file_path_for(&f.rel_path, anchors).is_some()
+}
+
+/// Make [`the_only_file`] the entry's one episode. Says whether there is one.
+fn take_the_only_file(g: &mut SeriesGroup) -> bool {
+    let Some(at) = the_only_file(g) else {
+        return false;
+    };
+    g.files[at].episode = Some(1);
+    g.files[at].episode_count = 1;
+    true
+}
+
 /// Whether a group's files name something its pick's names do not hold: a
 /// part of the title, or an extras label before the number. The label
 /// alone is a TV entry's extra for certain ([`reread_with_pick`]); another
@@ -1268,6 +1313,10 @@ fn sure_episodes(groups: &[SeriesGroup]) -> HashSet<(i64, i32)> {
 /// file the library holds or from one in a group whose match is sure, and
 /// flag the card. A wrong match may add a stray file, but it never removes
 /// a real one unless the user ticks it.
+///
+/// A file that is the entry's only for being the one there
+/// ([`take_the_only_file`]) has nothing but the match to say so, and waits
+/// with it.
 fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
     if !is_unsure(g) {
         return;
@@ -1275,8 +1324,11 @@ fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
     let Some(entry) = g.picked().cloned() else {
         return;
     };
-    for f in g.files.iter_mut().filter(|f| !f.is_special_of(&entry)) {
-        if f.episodes().any(|n| sure.contains(&(entry.id, n)))
+    let taken = the_only_file(g).filter(|_| g.low_confidence);
+    let files = g.files.iter_mut().enumerate();
+    for (at, f) in files.filter(|(_, f)| !f.is_special_of(&entry)) {
+        if taken == Some(at)
+            || f.episodes().any(|n| sure.contains(&(entry.id, n)))
             || preview::would_replace(f, g.existing.as_ref())
         {
             g.low_confidence = true;
@@ -1294,14 +1346,15 @@ fn untick_unsure(g: &mut SeriesGroup, sure: &HashSet<(i64, i32)>) {
 /// Interview 4.mkv`) is none either, and only the name can tell it from a
 /// show called that. So can only the name tell the marker of a TV series'
 /// special (`Show OAD - 08`) from the end of a show's own name. With no pick
-/// the plain reading returns. A file whose name reads nothing keeps the
-/// parse step's number. Whether a file in a specials folder is a special
-/// depends on the pick too.
+/// the plain reading returns. Whether a file in a specials folder is a
+/// special depends on the pick too.
 async fn reread_with_pick(g: &mut SeriesGroup) {
     let entry = g.picked().cloned();
     let anchors = entry.as_ref().map(entry_anchors);
     for f in &mut g.files {
         let Some(plain) = media::parse_file_path(&f.rel_path) else {
+            // The last pick may have taken it as its only one.
+            f.episode = None;
             continue;
         };
         // `Marginal#4 - 07 Title` reads as episode 4.
@@ -1643,6 +1696,7 @@ pub async fn pick_by_id(
     revert_renumbering(&mut group);
     reread_with_pick(&mut group).await;
     mapping::number_for_pick(&mut group).await;
+    take_the_only_file(&mut group);
     resolve_existing(&state.db, &mut group).await;
     store_group(state, session_id, idx, group)
 }
@@ -1668,6 +1722,7 @@ pub async fn research_group(
     group.picked_by_hand = group.pick.is_some() && !group.low_confidence;
     reread_with_pick(&mut group).await;
     mapping::number_for_pick(&mut group).await;
+    take_the_only_file(&mut group);
     resolve_existing(&state.db, &mut group).await;
     mapping::doubt_a_mal_match(&mut group);
     store_group(state, session_id, idx, group)
@@ -1695,6 +1750,7 @@ pub async fn pick_candidate(
     revert_renumbering(&mut group);
     reread_with_pick(&mut group).await;
     mapping::number_for_pick(&mut group).await;
+    take_the_only_file(&mut group);
     resolve_existing(&state.db, &mut group).await;
     store_group(state, session_id, idx, group)
 }
@@ -2183,6 +2239,85 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert!(groups[0].low_confidence);
         assert!(!groups[0].files[0].selected);
+    }
+
+    fn film(id: i64, title: &str) -> AnimeEntry {
+        let mut film = tv(id, title);
+        film.format = "MOVIE".into();
+        film.episodes = Some(1);
+        film
+    }
+
+    /// The episodes of a card's files once `entry` is its match.
+    async fn taken(paths: &[&str], entry: AnimeEntry) -> Vec<Option<i32>> {
+        let mut g = scanned_group(paths, vec![entry]);
+        reread_with_pick(&mut g).await;
+        take_the_only_file(&mut g);
+        g.files.iter().map(|f| f.episode).collect()
+    }
+
+    #[tokio::test]
+    async fn a_film_takes_the_only_video_though_it_has_no_number() {
+        let movie = "Movie Title (2010)/Movie Title (2010) [BD 1080p].mkv";
+        let zero = "Jujutsu Kaisen 0 (2021)/Jujutsu Kaisen 0 (2021) [v3] [BD 1080p HEVC Dual-Audio] [Vodes].mkv";
+        assert_eq!(taken(&[movie], film(1, "Movie Title")).await, [Some(1)]);
+        assert_eq!(taken(&[zero], film(2, "Jujutsu Kaisen 0")).await, [Some(1)]);
+        let mut ova = tv(3, "Movie Title");
+        ova.format = "OVA".into();
+        ova.episodes = Some(1);
+        assert_eq!(taken(&[movie], ova).await, [Some(1)]);
+        // The disc's own extras are no other video of the film.
+        let ending = "Movie Title (2010)/Movie Title - NCED [BD 1080p].mkv";
+        let card = |path| scanned_group(&[path], vec![film(1, "Movie Title")]);
+        let mut g = card(ending);
+        g.files.extend(card(movie).files);
+        assert_eq!(the_only_file(&g), Some(1));
+
+        // A series' file without a number can be any episode.
+        assert_eq!(taken(&[movie], tv(4, "Movie Title")).await, [None]);
+        // Which of two is the film isn't known.
+        let other = "Movie Title (2010)/Movie Title [DVD 480p].mkv";
+        let both = taken(&[movie, other], film(1, "Movie Title")).await;
+        assert_eq!(both, [None, None]);
+        for something_else in [
+            "Movie Title/Movie Title S01 [BD 1080p].mkv",
+            "Movie Title/Season 2/Movie Title [BD 1080p].mkv",
+            "Movie Title/Movie Title - NCOP [BD 1080p].mkv",
+            "Movie Title/Movie Title - PV [BD 1080p].mkv",
+            "Movie Title/Movie Title (2010) (Audio Commentary) [BD 1080p].mkv",
+            "Movie Title/Extras/Movie Title [BD 1080p].mkv",
+        ] {
+            let read = taken(&[something_else], film(1, "Movie Title")).await;
+            assert_eq!(read, [None], "{something_else}");
+        }
+        // One with a number keeps it.
+        let numbered = "Movie Title/Movie Title - 03 [BD 1080p].mkv";
+        assert_eq!(taken(&[numbered], film(1, "Movie Title")).await, [Some(3)]);
+    }
+
+    /// The number comes from the match, so it goes with it.
+    #[tokio::test]
+    async fn a_file_taken_as_the_film_has_no_number_under_a_series() {
+        let candidates = vec![film(1, "Movie Title"), tv(2, "Movie Title")];
+        let mut g = scanned_group(&["Movie Title [BD 1080p].mkv"], candidates);
+        for (pick, episode) in [(0, Some(1)), (1, None), (0, Some(1))] {
+            g.pick = Some(pick);
+            reread_with_pick(&mut g).await;
+            take_the_only_file(&mut g);
+            assert_eq!(g.files[0].episode, episode);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_film_to_check_is_not_ticked() {
+        for (check, ticked) in [(false, true), (true, false)] {
+            let entry = film(1, "Movie Title");
+            let mut g = scanned_group(&["Movie Title [BD 1080p].mkv"], vec![entry]);
+            assert!(take_the_only_file(&mut g));
+            g.low_confidence = check;
+            untick_unsure(&mut g, &HashSet::new());
+            assert_eq!(g.files[0].selected, ticked, "{check}");
+        }
     }
 
     /// The entry id, title and episodes of each card, from the candidates as

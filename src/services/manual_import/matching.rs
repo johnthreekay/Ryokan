@@ -839,6 +839,30 @@ pub fn names_something_else(title: &str, entry: &AnimeEntry) -> bool {
     })
 }
 
+/// True when `title` has a word that none of the entry's names has:
+/// `Show Special Talk Event` is not the film `Show Movie`. What only says
+/// that it is a film, or an OVA for another entry, is no such word.
+pub fn says_more(title: &str, entry: &AnimeEntry) -> bool {
+    let names: Vec<String> = title_slots(entry).map(normalize_title).collect();
+    let is_film = entry.format.eq_ignore_ascii_case("MOVIE");
+    let title = normalize_title(title);
+    let words: Vec<&str> = title
+        .split(' ')
+        .filter(|w| {
+            let kind: &[&str] = if is_film {
+                &["the", "movie", "film", "gekijouban", "gekijoban"]
+            } else {
+                &["the", "ova", "oad", "ona", "special"]
+            };
+            !kind.contains(w)
+        })
+        .collect();
+    // `Heavens Feel` against `Heaven's Feel`.
+    let whole = words.concat();
+    let known = |w: &&str| names.iter().any(|n| n.split(' ').any(|n| n == *w));
+    !words.iter().all(known) && !names.iter().any(|n| n.replace(' ', "").contains(&whole))
+}
+
 /// True when `title` names `pick` in full and not the show called
 /// `show_names`: [`names_over`], with every word of it one of `pick`'s name.
 /// `Show Picture Drama 2` is nearer to `Show 2` than to `Show` and names
@@ -1999,6 +2023,31 @@ mod tests {
         let other = entry(2, "Subtitle: Show Name", "", "TV", None);
         let title = "Show Name - Subtitle";
         assert_eq!(first(title, None, 5, &[part, other]), 1);
+    }
+
+    #[test]
+    fn a_word_no_name_has_says_more_than_the_title() {
+        let film = |romaji, english| entry(1, romaji, english, "MOVIE", None);
+        let show = film("Gekijouban Show", "Show the Movie");
+        for title in ["Show", "Show Movie", "Gekijouban Show", "SHOW: The Movie"] {
+            assert!(!says_more(title, &show), "{title}");
+        }
+        for title in ["Show Special Talk Event", "Show Special", "Show Movie 2"] {
+            assert!(says_more(title, &show), "{title}");
+        }
+        let feel = film(
+            "Fate/stay night: Heaven's Feel I. presage flower",
+            "Fate/stay night [Heaven's Feel] I. presage flower",
+        );
+        assert!(!says_more(
+            "Fate stay night Heavens Feel I presage flower",
+            &feel
+        ));
+        let eve = film("Eve no Jikan Movie", "Time of Eve: The Movie");
+        assert!(!says_more("Eve no Jikan", &eve));
+        let ova = entry(1, "Show", "", "OVA", None);
+        assert!(!says_more("Show OVA", &ova));
+        assert!(says_more("Show Talk Event", &ova));
     }
 
     #[test]

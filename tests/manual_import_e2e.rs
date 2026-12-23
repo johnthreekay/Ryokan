@@ -2042,7 +2042,7 @@ async fn a_name_and_its_number_go_to_the_entry_they_are() {
     assert_eq!(
         got,
         [
-            (131573, None, false),
+            (131573, Some(1), false),
             (113415, Some(1), false),
             (1535, Some(1), false),
             (1535, Some(2), false),
@@ -2817,7 +2817,7 @@ async fn a_note_or_a_number_in_the_name_tells_its_show() {
     ])
     .await;
     let film = "Gegege no Kitarou (1985 Movie)/Gegege no Kitarou (1985 Movie).mkv";
-    assert_eq!(proposed(&[film]).await, [(8152, None, false)]);
+    assert_eq!(proposed(&[film]).await, [(8152, Some(1), false)]);
     // The search knows no film of the name, so what it has is to be checked.
     let film = "Urusei Yatsura (Movie)/Urusei Yatsura (Movie).mkv";
     assert_eq!(proposed(&[film]).await, [(1293, None, true)]);
@@ -2825,7 +2825,8 @@ async fn a_note_or_a_number_in_the_name_tells_its_show() {
 }
 
 /// A film kept with its series under AniList's name for it is a card of its
-/// own, and says nothing about the episodes beside it.
+/// own and that card's one episode, and says nothing about the episodes
+/// beside it.
 #[tokio::test]
 async fn a_film_beside_a_series_does_not_take_its_episodes() {
     let _gate = ENV_LOCK.lock().await;
@@ -2843,7 +2844,7 @@ async fn a_film_beside_a_series_does_not_take_its_episodes() {
             (424, Some(5), false),
             (424, Some(6), false),
             (424, Some(7), false),
-            (1796, None, false),
+            (1796, Some(1), false),
         ]
     );
     assert_eq!(
@@ -2856,7 +2857,7 @@ async fn a_film_beside_a_series_does_not_take_its_episodes() {
         [
             (424, Some(5), false),
             (424, Some(6), false),
-            (1796, None, false),
+            (1796, Some(1), false),
         ]
     );
     assert_eq!(
@@ -2871,7 +2872,7 @@ async fn a_film_beside_a_series_does_not_take_its_episodes() {
             (170, Some(5), false),
             (170, Some(6), false),
             (170, Some(7), false),
-            (1764, None, false),
+            (1764, Some(1), false),
         ]
     );
     // The OVA's file is the OVA's though a `(TV)` file lies beside it.
@@ -3872,6 +3873,23 @@ mod imports {
         assert_eq!(confirm(&l, id).await.files_written, 5);
         assert_eq!(completed(&l, -61469).await, [2, 3, 4, 5, 6]);
         stop_only_mal().await;
+    }
+
+    /// The 0 is the film's name, and its file has no number.
+    #[tokio::test]
+    async fn a_film_with_one_file_is_imported() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let _mock = start_franchises().await;
+        let l = library().await;
+        put(&l
+            .src
+            .join("[Beatrice-Raws] Jujutsu Kaisen 0 [BDRip 1920x804 HEVC FLAC].mkv"));
+
+        let id = scan(&l, ImportMode::Copy).await;
+        assert_eq!(confirm(&l, id).await.files_written, 1);
+        assert_eq!(completed(&l, 131573).await, [1]);
+        stop_franchises().await;
     }
 
     /// AniList failing for a moment doesn't leave the card to MAL.
