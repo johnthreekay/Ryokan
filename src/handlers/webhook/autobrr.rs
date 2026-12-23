@@ -211,13 +211,18 @@ pub async fn webhook_autobrr(
             return err_json(StatusCode::BAD_REQUEST, "body too large or unreadable");
         }
     };
-    let payload: AutobrrPayload = match serde_json::from_slice(&bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            return err_json(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}"));
-        }
-    };
+    match serde_json::from_slice(&bytes) {
+        Ok(payload) => take_push(&state, payload).await,
+        Err(e) => err_json(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    }
+}
 
+/// Judge a pushed release and grab it. The Sonarr shim's `/release/push`
+/// takes its releases here too.
+pub(crate) async fn take_push(
+    state: &AppState,
+    payload: AutobrrPayload,
+) -> (StatusCode, Json<AutobrrResponse>) {
     if payload.torrent_name.trim().is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "torrent_name is required");
     }
@@ -331,7 +336,7 @@ pub async fn webhook_autobrr(
     // doesn't say what it holds: autobrr's filters can't know what the
     // library holds. A refusal is logged and skipped.
     let judged = match rss::judge_push(
-        &state,
+        state,
         &cfg,
         &payload.torrent_name,
         &info_hash_lc,
@@ -377,7 +382,7 @@ pub async fn webhook_autobrr(
         // Unmatched, hashless and no torrent client: most likely a Usenet
         // push on a Usenet-only install, which a 503 would retry forever.
         Err(_) if unmatched && info_hash_lc.is_empty() && !magnet => {
-            return skip_not_a_torrent(&state, &safe_indexer, &safe_release).await;
+            return skip_not_a_torrent(state, &safe_indexer, &safe_release).await;
         }
         Err(why) => {
             logger::error(
@@ -402,7 +407,7 @@ pub async fn webhook_autobrr(
         match read_release_link(payload.torrent_url.trim()).await {
             ReleaseLink::Torrent(hash) => info_hash_lc = hash,
             _ if unmatched && !magnet => {
-                return skip_not_a_torrent(&state, &safe_indexer, &safe_release).await;
+                return skip_not_a_torrent(state, &safe_indexer, &safe_release).await;
             }
             // Not a torrent: not sent, as in the RSS sync (the client
             // would answer Ok and add nothing). With a magnet the link
@@ -616,11 +621,11 @@ pub async fn webhook_autobrr(
         let _ =
             grabbed_torrents::set_download_client(&state.db, gid, Some(dispatch_client_id)).await;
         // `Grabbed` with no score: a push gets no scoring pass.
-        let indexer = crate::services::notifications::resolve_indexer_name(&state, indexer_id)
+        let indexer = crate::services::notifications::resolve_indexer_name(state, indexer_id)
             .await
             .or_else(|| Some(safe_indexer.clone()).filter(|name| !name.is_empty()));
         crate::services::notifications::emit_grabbed(
-            &state,
+            state,
             series.id,
             recorded.first().copied().unwrap_or(0),
             &payload.torrent_name,

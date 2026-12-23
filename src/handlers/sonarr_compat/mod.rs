@@ -32,7 +32,7 @@ use indexer::{
 };
 pub use queue::queue;
 use queue::queue_details;
-use release::parse;
+use release::{parse, push_release};
 use schedule::{calendar, wanted_missing};
 pub use series::{
     add_series, execute_command, get_series, list_series, series_lookup, update_series,
@@ -99,6 +99,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(arr_system::list_commands).post(execute_command),
         )
         .route("/api/v3/parse", get(parse))
+        .route("/api/v3/release/push", post(push_release))
         // Seerr's download-sync job reads this every minute.
         .route("/api/v3/queue", get(queue))
         // The dashboards.

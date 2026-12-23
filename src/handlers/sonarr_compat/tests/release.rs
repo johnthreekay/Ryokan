@@ -1,4 +1,4 @@
-//! `/parse` (cross-seed, qui).
+//! `/parse` (cross-seed, qui) and `/release/push` (autobrr).
 
 use std::sync::Arc;
 
@@ -9,10 +9,12 @@ use sqlx::SqlitePool;
 use crate::handlers::arr_queue::test_client::QueueClient;
 use crate::services::anibridge;
 use crate::test_support::{
-    ask_shim, build_test_app_state, in_memory_pool, seed_series, seed_sonarr_enabled, sonarr_router,
+    ask_shim, build_test_app_state, count_grabs_for_series, in_memory_pool, seed_series,
+    seed_sonarr_enabled, sonarr_router,
 };
 
 const KEY: &str = "test-sonarr-key-01234567";
+const MAGNET: &str = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
 
 /// A monitored show of 12 episodes and a client that takes everything.
 async fn app_with(title: &str) -> (axum::Router, SqlitePool, i64) {
@@ -75,4 +77,60 @@ async fn a_title_is_answered_with_the_shows_ids_and_its_episodes() {
     let (status, _, _) = ask_shim(&app, KEY, "GET", "/api/v3/parse?title=", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     anibridge::clear_cache_for_tests().await;
+}
+
+async fn push(app: &axum::Router, body: Value) -> (StatusCode, Value) {
+    let (status, _, answer) = ask_shim(app, KEY, "POST", "/api/v3/release/push", Some(body)).await;
+    (status, answer)
+}
+
+#[tokio::test]
+async fn autobrrs_sonarr_action_grabs_a_release() {
+    let (app, db, show) = app_with("Test Show").await;
+    // Its request as `runSonarr` writes it.
+    let release = |title: &str, magnet: &str| {
+        json!({
+            "title": title,
+            "infoUrl": "https://nyaa.si/view/1",
+            "downloadUrl": "",
+            "magnetUrl": magnet,
+            "size": 1_400_000_000_u64,
+            "indexer": "nyaa",
+            "downloadProtocol": "torrent",
+            "protocol": "torrent",
+            "publishDate": "2026-12-23T10:00:00Z",
+            "indexerFlags": 1,
+        })
+    };
+    let title = "[Group] Test Show - 03 [1080p]";
+    let (status, answer) = push(&app, release(title, MAGNET)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer[0]["approved"], true, "{answer}");
+    assert_eq!(answer[0]["rejected"], false);
+    assert_eq!(answer[0]["rejections"], json!([]));
+    assert_eq!(count_grabs_for_series(&db, show).await, 1);
+
+    // The same one again, and one of a show nobody follows.
+    for title in [title, "[Group] Another Name - 03 [1080p]"] {
+        let (status, answer) = push(&app, release(title, MAGNET)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer[0]["approved"], false, "{answer}");
+        assert_eq!(answer[0]["rejected"], true);
+        assert!(answer[0]["rejections"][0].is_string(), "{answer}");
+    }
+    assert_eq!(count_grabs_for_series(&db, show).await, 1);
+
+    // autobrr reads a 400 as a list of what is wrong.
+    let (status, answer) = push(&app, release(title, "")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(answer[0]["errorMessage"].is_string(), "{answer}");
+}
+
+#[tokio::test]
+async fn a_push_needs_the_shims_key() {
+    let (app, db, show) = app_with("Test Show").await;
+    let body = json!({"title": "[Group] Test Show - 03", "magnetUrl": MAGNET, "indexer": "nyaa"});
+    let answer = ask_shim(&app, "wrong", "POST", "/api/v3/release/push", Some(body)).await;
+    assert_eq!(answer.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(count_grabs_for_series(&db, show).await, 0);
 }
