@@ -85,7 +85,8 @@ Start at the most likely cause and grep down. The `logs` table (System → Logs)
 | picker / auto-commit | `src/handlers/grab.rs`, `src/services/grab_sweep.rs`, `src/services/grab_commit.rs` |
 | client resolution | `src/lib.rs` (`client_for_grab`, `client_for_source`, `resolve_grab_client`) |
 | misgrab verdict + remediation | `src/services/misgrab/verdict.rs`, `src/services/misgrab/mod.rs` |
-| import loop, preflight, stall timer | `src/services/post_processing/mod.rs` (`import_torrent`, `validate_batch_episode_map`, `escalate_if_stalled`) |
+| one download's import, stage by stage | `src/services/post_processing/import/` (`import_torrent`) |
+| import tick, preflight, stall timer | `src/services/post_processing/mod.rs` (`run_once`, `validate_batch_episode_map`, `escalate_if_stalled`) |
 | library scan / reclassify | `src/services/post_processing/state.rs`, `src/handlers/library/crud/mod.rs` |
 | client cleanup | `src/services/post_processing/client_cleanup.rs` |
 | recycle bin | `src/services/recycle/`, `src/handlers/library/recycle.rs` |
