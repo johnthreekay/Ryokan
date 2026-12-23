@@ -1567,6 +1567,36 @@ fn a_run_of_films_is_split_between_them() {
     assert_eq!(siblings[0].episode_offset, 1);
 }
 
+/// `Movie - 02` picked on the third Made in Abyss film's page is the second
+/// film, not the one that comes after the third.
+#[test]
+fn films_are_counted_from_the_first_of_their_run() {
+    let mut parent = detail_with_titles(
+        "Made in Abyss: Dawn of the Deep Soul",
+        "Made in Abyss: Fukaki Tamashii no Reimei",
+    );
+    let film = |id, english: &str, title: &str, relation: &str| RelatedEntry {
+        format: "MOVIE".to_string(),
+        ..related(id, english, title, relation, Some(1))
+    };
+    parent.relations = vec![
+        film(
+            101344,
+            "Made in Abyss: Wandering Twilight",
+            "Made in Abyss: Hourou Suru Tasogare",
+            "PREQUEL",
+        ),
+        film(160275, "", "Made in Abyss: Mezameru Shinpi", "SEQUEL"),
+    ];
+    let files = [
+        "[DB]Made in Abyss Movie - 02 - Hourou Suru Tasogare_-_(Dual Audio_10bit_BD1080p_x265).mkv"
+            .to_string(),
+    ];
+    let found = detect_sibling_entries_in_pack(&files, &parent);
+    let ids: Vec<i64> = found.iter().map(|sibling| sibling.anilist_id).collect();
+    assert_eq!(ids, Vec::<i64>::new());
+}
+
 /// The second cour of Thousand-Year Blood War: the season's name in its
 /// files is also the first cour's subtitle.
 #[test]

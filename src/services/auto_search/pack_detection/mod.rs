@@ -887,6 +887,15 @@ fn detect_sibling_via_episode_range(
     // would land an episode too low.
     let parent_is_single = parent_detail.episodes == Some(1);
     if parent_is_single {
+        // The run is counted from its first film. `parent_offset` has the
+        // films before this one when the pack says its place.
+        let follows_a_film = parent_detail.relations.iter().any(|rel| {
+            rel.relation_type.eq_ignore_ascii_case("PREQUEL") && rel.episodes == Some(1)
+        });
+        if follows_a_film && parent_offset == 0 {
+            tracing::debug!("auto-expand: fallback bail reason=not-the-first-of-its-run");
+            return Vec::new();
+        }
         let franchise = Franchise::from_detail(parent_detail, &[]);
         let a_series_run = overflow.iter().any(|(idx, _)| {
             let path = &filenames[*idx];
