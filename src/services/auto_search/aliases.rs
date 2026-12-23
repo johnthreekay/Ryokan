@@ -405,14 +405,16 @@ fn extract_sequel_position(alias: &str, can_be_a_season: bool) -> Option<(String
             return Some((base.to_string(), n, false));
         }
     }
-    if let Some(cap) = RE_ROMAN_TAIL.captures(alias) {
-        let base = cap.get(1)?.as_str().trim();
-        let n = release_title::roman_value(cap.get(2)?.as_str())?;
-        if !base.is_empty() {
-            return Some((base.to_string(), n, false));
-        }
-    }
-    None
+    numeral_position(alias).map(|(base, n)| (base, n, false))
+}
+
+/// The alias cut at the Roman numeral that ends it or its first part, and
+/// the numeral's value.
+fn numeral_position(alias: &str) -> Option<(String, u32)> {
+    let cap = RE_ROMAN_TAIL.captures(alias)?;
+    let base = cap.get(1)?.as_str().trim();
+    let n = release_title::roman_value(cap.get(2)?.as_str())?;
+    (!base.is_empty()).then(|| (base.to_string(), n))
 }
 
 /// Whether a sequel base is distinctive enough for variants. `Gundam S2`
@@ -485,6 +487,24 @@ pub fn sequel_variant_aliases(aliases: &[String], can_be_a_season: bool) -> Vec<
         }
     }
     dedupe_strings(out)
+}
+
+/// [`sequel_variant_aliases`] of an entry's own names. A Roman numeral gives
+/// `- {NN}` only to a film, whose place in its set it is. In any other
+/// entry's name it is the season ("Mushoku Tensei II", its episode 0 too),
+/// and `Mushoku Tensei - 02` is an episode of the first one.
+pub fn sequel_variants_of(detail: &AnimeDetail, aliases: &[String]) -> Vec<String> {
+    let can_be_a_season = can_be_a_season(&detail.format, detail.episodes);
+    let mut variants = sequel_variant_aliases(aliases, can_be_a_season);
+    if !detail.format.trim().eq_ignore_ascii_case("MOVIE") {
+        let numbered: HashSet<String> = aliases
+            .iter()
+            .filter_map(|alias| numeral_position(alias))
+            .map(|(base, n)| format!("{} - {:02}", base, n))
+            .collect();
+        variants.retain(|variant| !numbered.contains(variant));
+    }
+    variants
 }
 
 /// The variants of [`sequel_variant_aliases`] that name a season, for the

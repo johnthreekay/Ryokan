@@ -34,7 +34,7 @@ pub use aliases::{
     collect_sibling_aliases, dedupe_strings, distinctive_overlap_ratio, entry_name_segments,
     entry_names_for_single, franchise_names, is_generic_title_token, matches_target, name_marks,
     name_words, names_beside_its_season, names_more_than_the_series, normalize_title,
-    season_variant_aliases, sequel_base, sequel_variant_aliases, series_title_names_more,
+    season_variant_aliases, sequel_base, sequel_variants_of, series_title_names_more,
     sole_bracket_group, token_overlap_ratio, token_set, with_alternate_titles,
 };
 pub(crate) use aliases::{distinctive_words, is_season_marker_token, normalized_parts};
@@ -748,11 +748,7 @@ async fn find_all_for_target_with_probes(
     } else {
         Vec::new()
     };
-    let respelled = respelled_aliases(
-        &franchise,
-        &aliases,
-        can_be_a_season(&detail.format, detail.episodes),
-    );
+    let respelled = respelled_aliases(&franchise, &aliases, detail);
     if !extended.is_empty() || !respelled.is_empty() {
         let ext_queries = append_custom_tokens(
             build_queries_mixed(
@@ -1460,8 +1456,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
     let mut names_gate = None;
     let respelled = respelled_names(&franchise, &canonical_aliases);
     if !respelled.is_empty() {
-        let variants =
-            sequel_variant_aliases(&respelled, can_be_a_season(&detail.format, detail.episodes));
+        let variants = sequel_variants_of(detail, &respelled);
         let probes = quality::batch_probe_queries(&respelled);
         let respelled = [respelled, variants].concat();
         let queries = append_custom_tokens(
@@ -1825,11 +1820,7 @@ async fn collect_scored_for_target(
             SearchTarget::Single => collect_extended_aliases_for_single(detail),
             SearchTarget::Episode(_) => collect_extended_aliases(detail),
         };
-        let respelled = respelled_aliases(
-            &franchise,
-            &aliases,
-            can_be_a_season(&detail.format, detail.episodes),
-        );
+        let respelled = respelled_aliases(&franchise, &aliases, detail);
         if !extended.is_empty() || !respelled.is_empty() {
             let ext_queries = append_custom_tokens(
                 build_queries_mixed(
@@ -3289,10 +3280,7 @@ fn build_group_queries(
     } else {
         dedupe_strings([collect_aliases(detail), alternate_titles.to_vec()].concat())
     };
-    let variant_aliases = sequel_variant_aliases(
-        &canonical_aliases,
-        can_be_a_season(&detail.format, detail.episodes),
-    );
+    let variant_aliases = sequel_variants_of(detail, &canonical_aliases);
     let mut queries = Vec::new();
 
     for group in preferred_groups {
@@ -3668,8 +3656,7 @@ fn append_custom_tokens(queries: Vec<String>, tokens: &str) -> Vec<String> {
 /// (`build_queries_mixed`), to bound the request count.
 fn collect_aliases_with_variants(detail: &AnimeDetail) -> (Vec<String>, Vec<String>, Vec<String>) {
     let canonical = collect_aliases(detail);
-    let variants =
-        sequel_variant_aliases(&canonical, can_be_a_season(&detail.format, detail.episodes));
+    let variants = sequel_variants_of(detail, &canonical);
     let combined = if variants.is_empty() {
         canonical.clone()
     } else {
@@ -3694,10 +3681,10 @@ fn respelled_names(franchise: &identify::Franchise, names: &[String]) -> Vec<Str
 fn respelled_aliases(
     franchise: &identify::Franchise,
     aliases: &[String],
-    can_be_a_season: bool,
+    detail: &AnimeDetail,
 ) -> Vec<String> {
     let mut respelled = respelled_names(franchise, aliases);
-    respelled.extend(sequel_variant_aliases(&respelled, can_be_a_season));
+    respelled.extend(sequel_variants_of(detail, &respelled));
     dedupe_strings(respelled)
 }
 
@@ -5531,6 +5518,66 @@ mod tests {
         assert!(out.iter().any(|q| q == "Show 2"));
     }
 
+    /// A film's numeral is its place in the set. A season's or special's is
+    /// the season, and the number behind the show's name is an episode of the
+    /// first one. "Part 2" is the entry's own.
+    #[test]
+    fn a_numeral_gives_a_bare_number_only_to_a_film() {
+        let numbered = |title: &str, format: &str, episodes| {
+            let mut entry = detail(1, title, "", "");
+            entry.format = format.to_string();
+            entry.episodes = episodes;
+            let mut variants = sequel_variants_of(&entry, &collect_aliases(&entry));
+            assert!(variants.iter().any(|v| v.contains(" S0")), "{title}");
+            variants.retain(|variant| variant.contains(" - "));
+            variants
+        };
+        for (title, format, episodes) in [
+            (
+                "Mushoku Tensei II: Isekai Ittara Honki Dasu - Shugo Jutsushi Fitz",
+                "TV_SPECIAL",
+                Some(1),
+            ),
+            (
+                "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+                "TV",
+                Some(12),
+            ),
+            ("Date A Live II: Kurumi Star Festival", "OVA", Some(1)),
+            ("Strike the Blood II", "OVA", Some(8)),
+            ("Overlord IV", "TV", Some(13)),
+            ("Some Long Title II", "", None),
+        ] {
+            assert_eq!(
+                numbered(title, format, episodes),
+                Vec::<String>::new(),
+                "{title}"
+            );
+        }
+        for (title, format, episodes, variant) in [
+            (
+                "Kizumonogatari II: Nekketsu-hen",
+                "MOVIE",
+                Some(1),
+                "Kizumonogatari - 02",
+            ),
+            (
+                "Kizumonogatari III: Reiketsu-hen",
+                "MOVIE",
+                None,
+                "Kizumonogatari - 03",
+            ),
+            (
+                "Some Long Title Part 3",
+                "OVA",
+                Some(1),
+                "Some Long Title - 03",
+            ),
+        ] {
+            assert_eq!(numbered(title, format, episodes), [variant], "{title}");
+        }
+    }
+
     #[test]
     fn collect_aliases_with_variants_returns_non_empty_combined_canonical_variants() {
         let d = detail(
@@ -6631,6 +6678,57 @@ mod one_episode_entry_tests {
                 "[ShouryuuReppa] Shingeki no Kyojin (The Final Season Part 2) 1080p [HEVC][x265][10bit][AAC]",
             ] {
                 assert!(!search.takes(title), "{id}: {title}");
+            }
+        }
+    }
+
+    /// MAL 55818, the second season's episode 0: its name holds the season's
+    /// Roman numeral. `<show> - 02` is the first season's second episode.
+    #[test]
+    fn a_special_named_with_its_seasons_numeral_takes_no_episode_of_season_one() {
+        let mut special = detail(
+            (
+                -55818,
+                "Mushoku Tensei II: Isekai Ittara Honki Dasu - Shugo Jutsushi Fitz",
+                "TV_SPECIAL",
+                1,
+                2023,
+            ),
+            vec![
+                related(
+                    "PARENT",
+                    (
+                        -39535,
+                        "Mushoku Tensei: Isekai Ittara Honki Dasu",
+                        "TV",
+                        11,
+                        2021,
+                    ),
+                ),
+                related(
+                    "SEQUEL",
+                    (
+                        -51179,
+                        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+                        "TV",
+                        12,
+                        2023,
+                    ),
+                ),
+            ],
+        );
+        special.title_english =
+            "Mushoku Tensei: Jobless Reincarnation Season 2 - Episode 0 \"Guardian Fitz\"".into();
+        let single = SearchTarget::Single;
+        for search in [
+            Search::of(&special, &single, &[]),
+            Search::extended(&special, &single),
+        ] {
+            for title in [
+                "[SubsPlease] Mushoku Tensei - 02 (1080p) [467969E0].mkv",
+                "[SSA] Mushoku Tensei - 02 [1080p].mkv",
+            ] {
+                assert!(!search.takes(title), "{title}");
             }
         }
     }

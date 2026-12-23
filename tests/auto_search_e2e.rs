@@ -3289,6 +3289,25 @@ async fn a_cour_with_an_episode_0_ends_where_the_next_one_starts() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// "Mushoku Tensei II" is no name for `Mushoku Tensei - 02`: that is the
+/// first season's episode 2, whether or not the second's is listed too.
+#[tokio::test]
+async fn a_second_seasons_episode_2_is_not_the_first_seasons() {
+    let _gate = ENV_LOCK.lock().await;
+    let first = "[SubsPlease] Mushoku Tensei - 02 (1080p) [467969E0].mkv";
+    let second = "[SubsPlease] Mushoku Tensei S2 - 02 (1080p) [7EA9E789].mkv";
+    let listed = [(first, "17 Jan 2021"), (second, "16 Jul 2023")];
+    for (listed, expected) in [(&listed[..1], None), (&listed[..], Some(second))] {
+        let (grabs, _) =
+            search_one_entry(true, "mushoku-tensei", 146065, (23, "walk"), 2, "", listed).await;
+        let expected: Vec<_> = expected
+            .map(|title| (title.to_string(), "[2]".to_string()))
+            .into_iter()
+            .collect();
+        assert_eq!(grabs, expected);
+    }
+}
+
 /// An OVA whose release was posted after a spin-off of the show began. The
 /// spin-off's own name is nowhere in the title, which says `OVA`. Its short
 /// name is the user's: a piece of the entry's title is not searched
