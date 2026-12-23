@@ -453,10 +453,30 @@ fn counts_on_to<S: AsRef<str>>(words: &[S], name: &str, number: i32) -> bool {
     })
 }
 
-/// Whether `words` have film `number` in them: `movie 1`, `the movie 1st`.
-fn names_film<S: AsRef<str>>(words: &[S], number: i32) -> bool {
-    words.windows(2).any(|pair| {
-        is_movie_word(pair[0].as_ref()) && number_written(pair[1].as_ref()) == Some(number)
+/// Where `words` have film `number` in them (`movie 1`, `the movie 1st`): the
+/// index of each such movie word.
+fn film_named_at<S: AsRef<str>>(words: &[S], number: i32) -> impl Iterator<Item = usize> + '_ {
+    let pairs = words.windows(2).enumerate();
+    pairs.filter_map(move |(at, pair)| {
+        let is_it =
+            is_movie_word(pair[0].as_ref()) && number_written(pair[1].as_ref()) == Some(number);
+        is_it.then_some(at)
+    })
+}
+
+/// Whether one of the film's `names` gives it `number` in the release's own
+/// count: `words`, the release's, go on to the number from what that name has
+/// before it. "Demon Slayer Movie 2" counts the show's films, and `Demon Slayer
+/// Kimetsu no Yaiba Infinity Castle Movie 2` the parts of one.
+fn is_numbered_so<'a>(
+    words: &[String],
+    names: impl IntoIterator<Item = &'a String>,
+    number: i32,
+) -> bool {
+    names.into_iter().any(|name| {
+        let own: Vec<&str> = name.split_whitespace().collect();
+        film_named_at(&own, number)
+            .any(|at| counts_on_to(words, &collapse_alias(&own[..at].concat()), number))
     })
 }
 
@@ -1407,18 +1427,19 @@ impl SeriesMeta {
     /// Whether a title of the film calls it the first (`Movie 1`), and nothing
     /// says that a release naming film `number` is this one all the same: the
     /// name that title has behind its number, `Movie 1` as well, or a name of
-    /// the film with `number`.
+    /// the film with `number` ([`is_numbered_so`]).
     fn is_the_first_and_not(&self, number: i32, parsed: &ParsedRelease) -> bool {
         let mut own_names = (self.own_titles.iter())
             .filter_map(|own| own.behind_the_first.as_deref())
             .peekable();
         own_names.peek().is_some()
             && !own_names.any(|name| collapsed_runs(&parsed.all_words, name).next().is_some())
-            && !names_film(&parsed.all_words, 1)
-            && !self.own_names.iter().chain(&self.synonyms).any(|name| {
-                let words: Vec<&str> = name.split_whitespace().collect();
-                names_film(&words, number)
-            })
+            && film_named_at(&parsed.all_words, 1).next().is_none()
+            && !is_numbered_so(
+                &parsed.all_words,
+                self.own_names.iter().chain(&self.synonyms),
+                number,
+            )
     }
 
     /// Whether the title is a pack of a season that this OVA or special of
@@ -1496,12 +1517,9 @@ impl SeriesMeta {
         }
         // A film of several episodes is numbered by them. An alternate title
         // can give the film the number.
-        let is_called_that = parsed.title.film.is_some_and(|number| {
-            self.own_names.iter().any(|name| {
-                let words: Vec<&str> = name.split_whitespace().collect();
-                names_film(&words, number)
-            })
-        });
+        let film = parsed.title.film;
+        let is_called_that =
+            film.is_some_and(|number| is_numbered_so(&parsed.all_words, &self.own_names, number));
         if !self.has_several_episodes()
             && !is_called_that
             && self

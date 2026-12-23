@@ -2503,14 +2503,33 @@ fn a_film_called_movie_1_takes_no_later_film() {
             assert_eq!(taken_by(title, metas), Some(1), "{title}");
         }
     }
-    // An alternate title can give it the number.
+    // An alternate title can give it the number, in its own count alone: the
+    // show's second film is none of Infinity Castle's second.
     let mut row = first[0][0].series.clone();
     row.alternate_titles = "Demon Slayer Movie 2".to_string();
-    let named = SeriesMeta::from_series(&row)
-        .with_detail(Some(&cached_detail(&known, 178788)))
-        .with_franchise(first[0][0].franchise.clone());
-    let title = "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]";
-    assert_eq!(taken_by(title, &[named]), Some(1));
+    let meta_of = |row: &series::Series| {
+        SeriesMeta::from_series(row)
+            .with_detail(Some(&cached_detail(&known, 178788)))
+            .with_franchise(
+                known
+                    .build(178788, &row.alternate_title_list())
+                    .map(Arc::new),
+            )
+    };
+    let named = [meta_of(&row)];
+    for (title, taken) in [
+        ("[Group] Demon Slayer Movie 2 [BD 1080p]", Some(1)),
+        ("[Group] Demon Slayer Movie 3 [BD 1080p]", None),
+        (
+            "[Group] Demon Slayer Kimetsu no Yaiba Infinity Castle Movie 2 [BD 1080p]",
+            None,
+        ),
+    ] {
+        assert_eq!(taken_by(title, &named), taken, "{title}");
+    }
+    row.alternate_titles = "Demon Slayer Infinity Castle Movie 2".to_string();
+    let title = "[Group] Demon Slayer Infinity Castle Movie 2 [BD 1080p]";
+    assert_eq!(taken_by(title, &[meta_of(&row)]), Some(1));
 }
 
 /// What a title says behind `Movie 1`. The `I` of a sentence is no number.
