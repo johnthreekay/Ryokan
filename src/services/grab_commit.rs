@@ -403,8 +403,8 @@ pub(crate) fn is_its_one_episode(series: &Series, episodes: &[i32]) -> bool {
     episodes == [1] && single_entry::has_one_slot(series)
 }
 
-/// Write the tag rows of a grab's `episodes`. `joined`: they were added to a
-/// grab that was there already.
+/// Write the tag and history rows of a grab's `episodes`. `joined`: they were
+/// added to a grab that was there already.
 pub(crate) async fn tag_as_downloading(
     db: &SqlitePool,
     series_id: i64,
@@ -418,18 +418,12 @@ pub(crate) async fn tag_as_downloading(
         .await
         .unwrap_or_default();
     for ep in episodes {
-        // An episode with a file keeps its `completed` row: the upsert would take
-        // the pack's classification, and a cancelled download would then delete the
-        // row (`clear_tags_for_removal`) with the file still there. A hand-picked
-        // upgrade reads as downloading only once the import replaces the file.
-        if tags.get(ep).is_some_and(|t| t.state == "completed") {
-            continue;
-        }
-        // Joined: the grab's own rows are there already.
+        // Joined: the grab's own rows are there already, some of them imported.
         if joined
-            && tags
-                .get(ep)
-                .is_some_and(|t| t.state == "grabbed" && t.release_title == release_title)
+            && tags.get(ep).is_some_and(|t| {
+                matches!(t.state.as_str(), "grabbed" | "completed")
+                    && t.release_title == release_title
+            })
         {
             continue;
         }
@@ -1901,6 +1895,91 @@ mod tests {
             assert!(!grabbed_torrents::files_were_picked(&db, id).await.unwrap());
             assert_eq!(on_the_row().await, None);
         }
+    }
+
+    /// A pack picked by hand over episodes the library has is in each one's
+    /// history. The rows go on describing the files once it is cancelled.
+    #[tokio::test]
+    async fn commit_records_a_pack_over_episodes_with_a_file() {
+        const PACK: &str = "[G] Show 01-02 [1080p]";
+        const SINGLE: &str = "[H] Show - 01 [720p]";
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 300, "Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        crate::models::episode_tags::record_grab(
+            &db,
+            series_id,
+            1,
+            &crate::services::source::classify_release_sync(SINGLE, None),
+            SINGLE,
+            "H",
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+        for table in ["episode_quality_tags", "episode_grab_history"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET state = 'completed'"
+            )))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let of_episode_1 = || async {
+            let tags = crate::models::episode_tags::get_for_series(&db, series_id)
+                .await
+                .unwrap();
+            let history: Vec<(String, String)> = sqlx::query_as(
+                "SELECT release_title, state FROM episode_grab_history \
+                 WHERE series_id = ? AND episode_number = 1 ORDER BY id",
+            )
+            .bind(series_id)
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            let tag = &tags[&1];
+            (tag.release_title.clone(), tag.state.clone(), history)
+        };
+        let line = |title: &str, state: &str| (title.to_string(), state.to_string());
+        let row = pending_grab_for(Some(series_id), "pack-hash");
+        let files = || vec!["[G] Show - 01.mkv".into(), "[G] Show - 02.mkv".into()];
+
+        let grab_id = commit_grab_and_expand(&state, &row, files(), PACK, true)
+            .await
+            .unwrap()
+            .expect("commit");
+        let downloading = (
+            PACK.to_string(),
+            "grabbed".to_string(),
+            vec![line(SINGLE, "completed"), line(PACK, "grabbed")],
+        );
+        assert_eq!(of_episode_1().await, downloading);
+
+        // Picked once more while it downloads, it is not listed twice.
+        commit_grab_and_expand(&state, &row, files(), PACK, true)
+            .await
+            .unwrap()
+            .expect("join");
+        assert_eq!(of_episode_1().await, downloading);
+
+        crate::models::episode_tags::end_rows_of_grab(
+            &db,
+            grab_id,
+            series_id,
+            PACK,
+            crate::models::episode_tags::GrabEnd::Removed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            of_episode_1().await,
+            (
+                SINGLE.to_string(),
+                "completed".to_string(),
+                vec![line(SINGLE, "completed"), line(PACK, "removed")],
+            )
+        );
     }
 
     #[tokio::test]
