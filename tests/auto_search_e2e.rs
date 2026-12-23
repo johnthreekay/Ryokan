@@ -2950,7 +2950,7 @@ impl wiremock::Respond for Index {
                 nyaa_row_posted(hash, *view_id, title, "1.4 GiB", *seeders, day)
             })
             .collect();
-        ResponseTemplate::new(200).set_body_string(nyaa_results_page(&rows))
+        Listing(nyaa_results_page(&rows)).respond(request)
     }
 }
 
@@ -3036,19 +3036,63 @@ async fn search_one_entry(
     alternate: &str,
     titles: &[(&'static str, &'static str)],
 ) -> (Vec<(String, String)>, Vec<String>) {
-    let hashes: Vec<&'static str> = (1..=titles.len())
-        .map(|n| &*format!("{n:040x}").leak())
+    let (server, state, series_id) =
+        entry_in_library(related, franchise, anilist_id, offset, alternate, titles).await;
+    let _client = install_recording_default_torrent_client(&state).await;
+
+    let result = auto_search_episode(
+        axum::extract::State(state.clone()),
+        axum::extract::Path((anilist_id, episode)),
+        axum::extract::Query(AutoSearchQuery::default()),
+    )
+    .await;
+    assert!(result.is_ok(), "auto-search must succeed");
+    let grabs: Vec<(String, String)> =
+        sqlx::query_as("SELECT hash, episode_numbers FROM grabbed_torrents WHERE series_id = ?")
+            .bind(series_id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap();
+    let asked = received_queries(&server).await;
+    unset_nyaa_base();
+    let grabs = grabs
+        .into_iter()
+        .map(|(hash, episodes)| {
+            let at = (0..titles.len())
+                .find(|n| indexed_hash(*n) == hash)
+                .unwrap();
+            (titles[at].0.to_string(), episodes)
+        })
         .collect();
+    (grabs, asked)
+}
+
+/// The info hash of the `n`th release [`entry_in_library`] puts on Nyaa.
+fn indexed_hash(n: usize) -> String {
+    format!("{:040x}", n + 1)
+}
+
+/// What [`search_one_entry`] searches: `titles` on Nyaa and the entry in the
+/// library, with its library id.
+async fn entry_in_library(
+    related: bool,
+    franchise: &str,
+    anilist_id: i64,
+    offset: (i32, &str),
+    alternate: &str,
+    titles: &[(&'static str, &'static str)],
+) -> (MockServer, AppState, i64) {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/"))
-        .and(query_param("page", "rss"))
         .respond_with(Index(
             titles
                 .iter()
-                .zip(&hashes)
-                .zip(1_000_000..)
-                .map(|(((title, day), hash), view_id)| (*hash, *title, view_id, 50, *day))
+                .enumerate()
+                .map(|(n, (title, day))| {
+                    let hash = &*indexed_hash(n).leak();
+                    (hash, *title, 1_000_000 + n as u64, 50, *day)
+                })
                 .collect(),
         ))
         .mount(&server)
@@ -3105,31 +3149,7 @@ async fn search_one_entry(
             .unwrap();
         }
     }
-    let _client = install_recording_default_torrent_client(&state).await;
-
-    let result = auto_search_episode(
-        axum::extract::State(state.clone()),
-        axum::extract::Path((anilist_id, episode)),
-        axum::extract::Query(AutoSearchQuery::default()),
-    )
-    .await;
-    assert!(result.is_ok(), "auto-search must succeed");
-    let grabs: Vec<(String, String)> =
-        sqlx::query_as("SELECT hash, episode_numbers FROM grabbed_torrents WHERE series_id = ?")
-            .bind(series_id)
-            .fetch_all(&state.db)
-            .await
-            .unwrap();
-    let asked = received_queries(&server).await;
-    unset_nyaa_base();
-    let grabs = grabs
-        .into_iter()
-        .map(|(hash, episodes)| {
-            let at = hashes.iter().position(|h| *h == hash).unwrap();
-            (titles[at].0.to_string(), episodes)
-        })
-        .collect();
-    (grabs, asked)
+    (server, state, series_id)
 }
 
 #[tokio::test]
@@ -3407,6 +3427,262 @@ async fn a_release_spelled_as_a_relatives_name_is_searched_for() {
     }
     let (grabs, _) = search_one_cour(true, "aoashi", 191788, (0, ""), 12, &titles[..1]).await;
     assert!(grabs.is_empty(), "{grabs:?}");
+}
+
+/// An entry of the Aoashi franchise in the library with `titles` on Nyaa,
+/// and its details.
+async fn aoashi_in_library(
+    anilist_id: i64,
+    titles: &[&'static str],
+) -> (MockServer, AppState, AnimeDetail) {
+    let posted: Vec<_> = titles.iter().map(|title| (*title, "21 Dec 2026")).collect();
+    let (server, state, _) =
+        entry_in_library(true, "aoashi", anilist_id, (0, ""), "", &posted).await;
+    let detail = franchise_details(&franchise_graph("aoashi"))
+        .into_iter()
+        .find(|d| d.id == anilist_id)
+        .unwrap();
+    (server, state, detail)
+}
+
+/// The queries sent in the spelling of the first season's synonym.
+async fn respelled_queries(server: &MockServer) -> Vec<String> {
+    let mut asked = received_queries(server).await;
+    asked.retain(|q| q.to_lowercase().contains("ao ashi"));
+    asked.sort();
+    asked
+}
+
+fn sorted_titles(rows: &[ryokan::services::nyaa::SearchResult]) -> Vec<&str> {
+    let mut titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+    titles.sort_unstable();
+    titles
+}
+
+/// The releases of Aoashi's second season that write its name as AniList
+/// does carry the season as `S02E12`, which matches only loosely.
+const AOASHI_2_LOOSE: [&str; 3] = [
+    "Aoashi S02E12 Premonition of Complete 1080p CR WEB-DL AAC2.0 H.264-VARYG (Aoashi 2nd Season, Multi-Subs)",
+    "[AnoZu] Aoashi S02E12 1080p CR WEB-DL AAC 2.0 H.264 | Ao Ashi Season 2",
+    "Aoashi S02E12 Premonition of Complete 1080p NF WEB-DL AAC2.0 H.264-VARYG (Aoashi 2nd Season, Multi-Subs)",
+];
+const AOASHI_2_APART: [&str; 4] = [
+    "[ASW] Ao Ashi S2 - 12 [1080p HEVC x265 10Bit][AAC]",
+    "[Erai-raws] Ao Ashi Season 2 - 12 [1080p CR WEB-DL AVC AAC][MultiSub][B95A6696]",
+    "[SubsPlease] Ao Ashi S2 - 11 (1080p) [30B4C969].mkv",
+    "[SubsPlease] Ao Ashi S2 - 12 (1080p) [D3FD6543].mkv",
+];
+
+/// A person's list held only the loose matches, which kept it from asking
+/// for the spelling the other groups use.
+#[tokio::test]
+async fn a_persons_list_asks_for_a_relatives_spelling_beside_loose_matches() {
+    let _gate = ENV_LOCK.lock().await;
+    let on_nyaa = [&AOASHI_2_LOOSE[..], &AOASHI_2_APART[..]].concat();
+    let (server, state, detail) = aoashi_in_library(191788, &on_nyaa).await;
+    let cfg = default_config();
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Episode(12),
+        true,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    let mut expected = on_nyaa.clone();
+    expected.retain(|title| !title.contains("S2 - 11"));
+    expected.sort_unstable();
+    assert_eq!(sorted_titles(&listed), expected);
+    let respelled = [
+        "ao ashi  02 12",
+        "ao ashi 2nd Season 12",
+        "ao ashi II 12",
+        "ao ashi S02 12",
+        "ao ashi S2 12",
+        "ao ashi Season 2 12",
+    ];
+    assert_eq!(respelled_queries(&server).await, respelled);
+
+    // The Wanted page's list of several episodes.
+    let hits = ryokan::services::auto_search::find_all_for_episodes(
+        &state.db,
+        &detail,
+        &cfg,
+        &[11, 12],
+        &[],
+        &state.indexers,
+    )
+    .await;
+    for title in AOASHI_2_APART {
+        assert!(hits.iter().any(|h| h.result.title == title), "{hits:#?}");
+    }
+
+    // The first season's list takes none of them.
+    let (_server, state, detail) = aoashi_in_library(134732, &on_nyaa).await;
+    let listed = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Episode(12),
+        true,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    assert_eq!(sorted_titles(&listed), Vec::<&str>::new());
+    unset_nyaa_base();
+}
+
+/// A few groups do write the first season's name as AniList does. Their
+/// releases name the series exactly, and hid every other group's.
+#[tokio::test]
+async fn a_persons_list_asks_for_a_relatives_spelling_beside_exact_matches() {
+    let _gate = ENV_LOCK.lock().await;
+    let mut on_nyaa = vec![
+        "[LostYears] Aoashi - S01E05 (WEB 1080p x264 AAC E-AC-3) [Dual-Audio] (Ao Ashi)",
+        "[mal lu zen] Aoashi - 05 [720p] 10-bit [HEVC]",
+        "[Yameii] Ao Ashi - 05 | Aoashi [English Dub] [WEB-DL 1080p] [75A0AE63]",
+        "[ASW] Ao Ashi - 05 [1080p HEVC x265 10Bit][AAC]",
+        "[Erai-raws] Ao Ashi - 05 [1080p][Multiple Subtitle][94CCACD6].mkv",
+        "[SubsPlease] Ao Ashi - 05 (1080p) [5FD23670].mkv",
+    ];
+    let (server, state, detail) = aoashi_in_library(134732, &on_nyaa).await;
+    let cfg = default_config();
+    let rows = find_all_for_target(
+        &state.db,
+        &detail,
+        &cfg,
+        &SearchTarget::Episode(5),
+        true,
+        &[],
+        &state.indexers,
+    )
+    .await;
+    on_nyaa.sort_unstable();
+    assert_eq!(sorted_titles(&rows), on_nyaa);
+    assert_eq!(respelled_queries(&server).await, ["ao ashi 05"]);
+
+    let hits = ryokan::services::auto_search::find_all_for_episodes(
+        &state.db,
+        &detail,
+        &cfg,
+        &[5, 6],
+        &[],
+        &state.indexers,
+    )
+    .await;
+    let rows: Vec<_> = hits.into_iter().map(|hit| hit.result).collect();
+    assert_eq!(sorted_titles(&rows), on_nyaa);
+    unset_nyaa_base();
+}
+
+/// Search batch and the batch list ask for a pack in a relative's spelling,
+/// beside one in the series' own too: that one can be a part of the season.
+#[tokio::test]
+async fn a_batch_search_asks_for_a_relatives_spelling() {
+    use ryokan::services::auto_search::{
+        BatchList, IdentityVerdict, collect_scored_batches_for_target, find_best_batch_for_target,
+    };
+    let _gate = ENV_LOCK.lock().await;
+    let first = "[SubsPlease] Ao Ashi (01-24) (1080p) [Batch]";
+    let unnumbered = "[Shiniori-Raws] Ao Ashi (BD 1920x1080 x265 10bit FLAC)";
+    let second = "[Group] Ao Ashi S2 (01-24) (1080p) [Batch]";
+    let weekly = "[SubsPlease] Ao Ashi S2 - 12 (1080p) [D3FD6543].mkv";
+    let loose = AOASHI_2_LOOSE[1];
+    let own_part = "[mal lu zen] Aoashi (12-17) [720p] 10-bit [HEVC]";
+    let own_first = "[Group] Aoashi (01-24) (1080p) [Batch]";
+    let own_second = "[Group] Aoashi 2nd Season (01-24) (1080p) [Batch]";
+    let all = [first, unnumbered, second, weekly, loose];
+    let with = |own: &'static str| [&all[..], &[own]].concat();
+    // (entry, on Nyaa, the button's pack, the list without what it labels
+    // as another entry's, queries in the other spelling)
+    type Case = (
+        i64,
+        Vec<&'static str>,
+        Option<&'static str>,
+        Vec<&'static str>,
+        usize,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            134732,
+            all.to_vec(),
+            Some(first),
+            vec![unnumbered, first],
+            4,
+        ),
+        (191788, all.to_vec(), Some(second), vec![second], 12),
+        // The other season's pack is no better for being found.
+        (134732, vec![second, weekly], None, vec![], 4),
+        (191788, vec![first, unnumbered], None, vec![], 12),
+        (
+            134732,
+            with(own_part),
+            Some(first),
+            vec![own_part, unnumbered, first],
+            4,
+        ),
+        (
+            134732,
+            with(own_first),
+            Some(own_first),
+            vec![own_first, unnumbered, first],
+            4,
+        ),
+        (
+            191788,
+            with(own_second),
+            Some(own_second),
+            vec![own_second, second],
+            12,
+        ),
+    ];
+    let cfg = default_config();
+    let mut failures = Vec::new();
+    for (id, on_nyaa, grabbed, listed, asked) in cases {
+        let (server, state, detail) = aoashi_in_library(id, &on_nyaa).await;
+        let best = find_best_batch_for_target(
+            &state.db,
+            &detail,
+            &cfg,
+            &SearchTarget::Single,
+            &[],
+            &state.indexers,
+        )
+        .await
+        .map(|b| b.title);
+        let queries = respelled_queries(&server).await;
+        if best.as_deref() != grabbed || queries.len() != asked {
+            failures.push(format!("{id} button, {on_nyaa:?}: {best:?} {queries:#?}"));
+        }
+
+        let (server, state, detail) = aoashi_in_library(id, &on_nyaa).await;
+        let mut rows = collect_scored_batches_for_target(
+            &state.db,
+            &detail,
+            &cfg,
+            &SearchTarget::Single,
+            &[],
+            &state.indexers,
+            BatchList::Interactive,
+        )
+        .await;
+        rows.retain(|row| {
+            let provenance = row.match_provenance.as_ref().unwrap();
+            let identity = provenance.identity.as_ref();
+            identity.is_none_or(|i| i.verdict != IdentityVerdict::Rival)
+        });
+        let mut listed = listed;
+        listed.sort_unstable();
+        let queries = respelled_queries(&server).await;
+        if sorted_titles(&rows) != listed || queries.len() != asked {
+            failures.push(format!("{id} list, {on_nyaa:?}: {rows:#?} {queries:#?}"));
+        }
+    }
+    unset_nyaa_base();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 // ─── Ids that collide across numberings ──────────────────────────

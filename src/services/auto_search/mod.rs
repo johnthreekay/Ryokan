@@ -738,41 +738,45 @@ async fn find_all_for_target_with_probes(
         run_queries_interactive(&probe_queries, ctx, &mut seen, &mut candidates).await;
     }
 
-    // Try extended aliases if primary queries found nothing. The gate is
-    // rebuilt so the episode check reads the extended aliases and the
-    // franchise names as the series' names.
-    if candidates.is_empty() {
-        let extended = collect_extended_aliases(detail);
-        let respelled = respelled_aliases(
-            &franchise,
-            &aliases,
-            can_be_a_season(&detail.format, detail.episodes),
+    // Try extended aliases if primary queries found nothing. The names in a
+    // relative's spelling are always asked for: no query above can find
+    // those releases, whatever it did find. The gate is rebuilt so the
+    // episode check reads the extended aliases and the franchise names as
+    // the series' names.
+    let extended = if candidates.is_empty() {
+        collect_extended_aliases(detail)
+    } else {
+        Vec::new()
+    };
+    let respelled = respelled_aliases(
+        &franchise,
+        &aliases,
+        can_be_a_season(&detail.format, detail.episodes),
+    );
+    if !extended.is_empty() || !respelled.is_empty() {
+        let ext_queries = append_custom_tokens(
+            build_queries_mixed(
+                &extended,
+                &respelled,
+                &query_target,
+                !series_ctx.restrict_user.is_empty(),
+            ),
+            &series_ctx.custom_tokens,
         );
-        if !extended.is_empty() || !respelled.is_empty() {
-            let ext_queries = append_custom_tokens(
-                build_queries_mixed(
-                    &extended,
-                    &respelled,
-                    &query_target,
-                    !series_ctx.restrict_user.is_empty(),
-                ),
-                &series_ctx.custom_tokens,
-            );
-            let all_aliases = [aliases.clone(), extended, respelled].concat();
-            let ext_precompute =
-                GatePrecompute::build_with_anchors(&all_aliases, &franchise_names(detail))
-                    .with_series_format(&detail.format)
-                    .with_franchise(franchise.clone())
-                    .with_tracked(tracked.clone())
-                    .with_whole_entry(whole_entry.clone());
-            let ext_ctx = InteractiveQueryCtx {
-                phase: MatchPhase::Extended,
-                aliases: &all_aliases,
-                gate: &ext_precompute,
-                ..ctx
-            };
-            run_queries_interactive(&ext_queries, ext_ctx, &mut seen, &mut candidates).await;
-        }
+        let all_aliases = [aliases.clone(), extended, respelled].concat();
+        let ext_precompute =
+            GatePrecompute::build_with_anchors(&all_aliases, &franchise_names(detail))
+                .with_series_format(&detail.format)
+                .with_franchise(franchise.clone())
+                .with_tracked(tracked.clone())
+                .with_whole_entry(whole_entry.clone());
+        let ext_ctx = InteractiveQueryCtx {
+            phase: MatchPhase::Extended,
+            aliases: &all_aliases,
+            gate: &ext_precompute,
+            ..ctx
+        };
+        run_queries_interactive(&ext_queries, ext_ctx, &mut seen, &mut candidates).await;
     }
 
     // Skipped under a Nyaa uploader restriction: every request is already
@@ -1448,6 +1452,45 @@ pub async fn collect_scored_batches_for_target_with_diag(
     )
     .await;
 
+    // The names in a relative's spelling, asked for whatever was found: a
+    // part of the season in the series' own spelling (`Aoashi (12-17)`) is no
+    // reason to miss the whole of it in the other. Their variants name the
+    // season, so a pack is on the first page without a probe.
+    let mut names = aliases.clone();
+    let mut names_gate = None;
+    let respelled = respelled_names(&franchise, &canonical_aliases);
+    if !respelled.is_empty() {
+        let variants =
+            sequel_variant_aliases(&respelled, can_be_a_season(&detail.format, detail.episodes));
+        let probes = quality::batch_probe_queries(&respelled);
+        let respelled = [respelled, variants].concat();
+        let queries = append_custom_tokens(
+            [build_queries_from_aliases(&respelled, target, true), probes].concat(),
+            &series_ctx.custom_tokens,
+        );
+        names.extend(respelled);
+        let gate = names_gate.insert(
+            GatePrecompute::build(&names)
+                .with_series_format(&detail.format)
+                .with_franchise(franchise.clone())
+                .with_tracked(tracked.clone())
+                .with_whole_entry(whole_entry.clone()),
+        );
+        run_queries(
+            &queries,
+            AutoQueryCtx {
+                phase: MatchPhase::Extended,
+                aliases: &names,
+                gate,
+                ..ctx
+            },
+            &mut seen,
+            &mut candidates,
+        )
+        .await;
+    }
+    let anchors = names_gate.as_ref().unwrap_or(&gate).anchors();
+
     // Preferred-group queries, only when no such group has a usable hit yet. A
     // series' own group list replaces the preferred list on the automatic
     // grab and joins it on the interactive list.
@@ -1496,7 +1539,6 @@ pub async fn collect_scored_batches_for_target_with_diag(
     // (2019)` for the 2001 series). A SeaDex pick of that shape is marked
     // the same way.
     if list == BatchList::Interactive {
-        let anchors = gate.anchors();
         let start = detail.season_year;
         let end = detail.end_year.or(start);
         for c in candidates.iter_mut() {
@@ -1504,8 +1546,8 @@ pub async fn collect_scored_batches_for_target_with_diag(
                 continue;
             }
             let kind = c.match_provenance.as_ref().map(|p| p.kind);
-            let named = kind == Some(MatchKind::Verbatim)
-                && !names_more_than_the_series(&c.title, &aliases);
+            let named =
+                kind == Some(MatchKind::Verbatim) && !names_more_than_the_series(&c.title, &names);
             if !named && kind != Some(MatchKind::SeadexCurated) {
                 continue;
             }
@@ -1527,7 +1569,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
         drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
         drop_unplaced_ranges(
             &mut candidates,
-            gate.anchors(),
+            anchors,
             series_ctx.numbering,
             &fuzzy_rejected,
         );
@@ -3636,18 +3678,25 @@ fn collect_aliases_with_variants(detail: &AnimeDetail) -> (Vec<String>, Vec<Stri
     (combined, canonical, variants)
 }
 
-/// The series' names as a relative's name spaces them
-/// (`identify::respelled`), with their sequel variants, for a franchise
-/// whose cached names hold both spellings.
+/// The names of `names` a relative's name spaces otherwise, as it does
+/// (`identify::respelled`), for a franchise whose cached names hold both
+/// spellings.
+fn respelled_names(franchise: &identify::Franchise, names: &[String]) -> Vec<String> {
+    dedupe_strings(
+        names
+            .iter()
+            .filter_map(|name| identify::respelled(franchise, name))
+            .collect(),
+    )
+}
+
+/// [`respelled_names`] with their sequel variants.
 fn respelled_aliases(
     franchise: &identify::Franchise,
     aliases: &[String],
     can_be_a_season: bool,
 ) -> Vec<String> {
-    let mut respelled: Vec<String> = aliases
-        .iter()
-        .filter_map(|alias| identify::respelled(franchise, alias))
-        .collect();
+    let mut respelled = respelled_names(franchise, aliases);
     respelled.extend(sequel_variant_aliases(&respelled, can_be_a_season));
     dedupe_strings(respelled)
 }
