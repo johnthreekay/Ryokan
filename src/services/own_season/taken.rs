@@ -148,7 +148,8 @@ impl TakenNames {
     ///
     /// `now` and `imports` are as for [`Self::own`]: a file that can be
     /// either of two episodes goes once the other one is there under
-    /// another name.
+    /// another name. Its commentary does not: an import of the episode
+    /// leaves that where it is.
     pub(crate) fn is_something_else(
         &self,
         path: &str,
@@ -178,7 +179,7 @@ impl TakenNames {
                 .open
                 .get(path)
                 .cloned()
-                .is_some_and(may_be_the_only_one)
+                .is_some_and(|on| file.is_commentary() || may_be_the_only_one(on))
     }
 }
 

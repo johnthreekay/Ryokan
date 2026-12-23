@@ -259,8 +259,8 @@ async fn bin_path(state: &AppState) -> Result<(String, String), Box<Response>> {
 /// row of the file's own `release` back, then the reclassify core re-tags
 /// the file under it (every episode it holds). A pinned row only gets its
 /// state and release back. A commentary that is back beside its episode
-/// changes none of it: the rows are about the episode. Best-effort: the
-/// restore already succeeded, so failures only log.
+/// changes none of it: the rows are about the file the page shows for the
+/// episode. Best-effort: the restore already succeeded, so failures only log.
 async fn retag_restored_episode(
     state: &AppState,
     media_root: &str,
@@ -295,11 +295,20 @@ async fn retag_restored_episode(
                 return;
             }
             let restored = files.held().find(is_it).cloned();
-            if restored
-                .as_ref()
-                .is_some_and(|f| files.is_commentary_beside(f))
+            if let Some(file) = &restored
+                && files.is_commentary_beside(file)
             {
-                return;
+                // As Delete takes them. The other file can be one that says
+                // less of the series than the commentary does.
+                let files =
+                    crate::services::own_season::surest_first(&state.db, series_id, files).await;
+                let is_another_files = |episode: i32| {
+                    let first = files.held().find(|f| f.holds(episode));
+                    first.is_some_and(|f| f.filename != file.filename)
+                };
+                if file.episodes().any(is_another_files) {
+                    return;
+                }
             }
             restored
         }

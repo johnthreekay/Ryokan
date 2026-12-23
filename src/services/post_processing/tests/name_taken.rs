@@ -1164,6 +1164,49 @@ async fn a_number_left_alone_by_an_earlier_download_is_not_replaced() {
     }
 }
 
+/// Both old episodes were replaced, and the commentary of the first one
+/// stayed. That episode 1 is in says nothing of it: `S01E13` in its name is
+/// still not episode 13.
+#[tokio::test]
+async fn a_commentary_left_alone_by_an_earlier_download_is_not_replaced() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&SPY_FAMILY_2).await;
+    let library = [
+        "Season 01/S01E13.mkv",
+        "Season 01/S01E13 [Commentary].mkv",
+        "Season 01/S01E14.mkv",
+    ];
+    let grab = (
+        "[Group] SPY x FAMILY Part 2 - 01-02 (BD 1080p)",
+        &[1, 2][..],
+    );
+    let files = [
+        "[Group] SPY x FAMILY Part 2 - 01 (BD 1080p).mkv",
+        "[Group] SPY x FAMILY Part 2 - 02 (BD 1080p).mkv",
+    ];
+    let (fx, bin) =
+        sequel_download("copyfirst", &SPY_FAMILY_2, TAGGED, grab, &files, &library).await;
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    let gone = [library[0], library[2]].map(|path| {
+        let name = path.trim_start_matches("Season 01/");
+        (name.to_string(), path.to_string())
+    });
+    assert_eq!(binned(bin.path()), gone);
+
+    let title = "[Group] SPY x FAMILY Part 2 - 13 (BD 1080p)";
+    let file = format!("{title}.mkv");
+    let next = next_download(&fx, "copynext", title, &[13], &[&file]).await;
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(grab_state(&fx, next).await, "imported");
+    let new = body(&fx, "Season 01/S01E13.mkv");
+    assert_eq!(new.as_deref(), Some("video content"));
+    assert_eq!(body(&fx, library[1]).as_deref(), Some(library[1]));
+    assert_eq!(binned(bin.path()), gone);
+}
+
 /// A part longer than the one before it. The numbers of its first nine
 /// episodes, counted on, are all numbers it has itself.
 #[tokio::test]

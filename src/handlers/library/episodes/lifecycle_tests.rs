@@ -2396,6 +2396,50 @@ async fn a_delete_takes_the_episode_and_leaves_its_commentary() {
     assert!(!left.contains(&pairs[11][1]));
 }
 
+/// Beside a file that goes by a name the series does not have, the page
+/// shows the commentary and Delete takes it. Undo gives the episode its row
+/// back.
+#[tokio::test]
+async fn a_commentary_the_page_shows_is_the_episodes_again_after_an_undo() {
+    let lib = library(9058).await;
+    let copy = "Princess Principal - 02 (Audio Commentary) [BD].mkv";
+    let files = [copy, "[Group] Purinpuri - 02.mkv"];
+    lib.becomes("Princess Principal", 12, &files).await;
+    let mut cfg = config::get_config(&lib.db).await.unwrap().unwrap();
+    cfg.recycle_bin_path = lib._tmp.path().join("bin").to_string_lossy().into_owned();
+    config::save_config(&lib.db, &cfg).await.unwrap();
+    let state = build_test_app_state(lib.db.clone(), None);
+    let row = async || {
+        episode_tags::get_for_series(&lib.db, lib.series_id)
+            .await
+            .unwrap()
+            .remove(&2)
+            .map(|tag| (tag.release_title, tag.state))
+    };
+    let described = Some((copy.to_string(), "completed".to_string()));
+    crate::services::post_processing::scan_library_for_unclassified(&state).await;
+    assert_eq!(row().await, described);
+
+    let answer = delete_episode_file(
+        State(state.clone()),
+        HxRequest(false),
+        Path((lib.anilist_id, 2)),
+    )
+    .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["deleted"], copy);
+    assert_eq!(row().await, None);
+
+    let entry = body["recycle_entry_id"].as_str().unwrap().to_string();
+    let undone = crate::handlers::library::recycle::restore(State(state), Path(entry)).await;
+    assert_eq!(undone.status(), StatusCode::OK);
+    assert_eq!(row().await, described);
+}
+
 /// The row the scan writes for files Ryokan did not import is about the
 /// episode: the page shows its quality, and an upgrade is judged by it.
 #[tokio::test]
