@@ -34,9 +34,6 @@ impl Pass<'_> {
         }
 
         let left = self.left_behind();
-        if self.library_gone && !self.nothing_landed() {
-            self.log_library_gone(&left).await;
-        }
         if refused_by_library.is_none() {
             self.clear_claims_never_filled().await;
             if self.landed.files == 0 {
@@ -116,27 +113,6 @@ impl Pass<'_> {
                     .to_string()
             })
             .collect()
-    }
-
-    async fn log_library_gone(&self, left: &[String]) {
-        let Import {
-            state, cfg, grab, ..
-        } = self.import;
-        logger::warn(
-            &state.db,
-            LogCategory::PostProcess,
-            &format!(
-                "Import of '{}' stopped: the media root is not there anymore",
-                grab.torrent_name
-            ),
-            &format!(
-                "{} is not a folder Ryokan can see; {} file(s) were not placed and stay in the download. hash={}",
-                cfg.media_root,
-                left.len(),
-                grab.hash
-            ),
-        )
-        .await;
     }
 
     /// The `grabbed` tag rows written for the claimed episodes: a file that
@@ -244,7 +220,7 @@ impl Pass<'_> {
         }
         // Every file of the batch search's pack was kept out, and no later
         // pass would take one.
-        if !refused.kept.is_empty() && !self.library_gone {
+        if !refused.kept.is_empty() {
             notifications::emit_import_failed(
                 state,
                 grab.series_id,
@@ -467,7 +443,7 @@ impl Pass<'_> {
     /// its destination's folders, the media root included.
     async fn write_series_files(&self) {
         let Import { state, cfg, .. } = self.import;
-        if self.library_gone || !media_root_is_there(&state.db, cfg).await {
+        if !media_root_is_there(&state.db, cfg).await {
             return;
         }
         for series_id in &self.landed.series {

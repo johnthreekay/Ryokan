@@ -83,8 +83,6 @@ pub(super) struct Pass<'a> {
 
     /// What the library would not take, and the series it was for.
     pub(super) refused_by_library: Vec<(library_refuses::Refusal, i64)>,
-    /// Set when the media root went away while the pass was filing.
-    pub(super) library_gone: bool,
 }
 
 /// Who asked for the release, which decides what it may replace.
@@ -248,7 +246,6 @@ impl<'a> Pass<'a> {
             old_grabs_touched: HashMap::new(),
             old_grabs_linked: HashSet::new(),
             refused_by_library: Vec::new(),
-            library_gone: false,
         };
         pass.count_the_part_landed_before();
         if download.is_the_rest {
@@ -349,10 +346,15 @@ impl<'a> Pass<'a> {
             }) {
                 continue;
             }
-            // A share that drops mid-pack ends the pass: what landed stays,
-            // the rest stays in the download.
+            // A share that drops mid-pack ends the pass. The rest is filed
+            // once it is back.
             if !media_root_is_there(&state.db, cfg).await {
-                self.library_gone = true;
+                let gone =
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "the folder was not there");
+                let refusal =
+                    library_refuses::Refusal::of_folder(Path::new(&cfg.media_root), &gone);
+                let series_id = self.reading.target_of(file_idx);
+                self.refused_by_library.push((refusal, series_id));
                 break;
             }
             match self.file_one(file_idx, file).await {

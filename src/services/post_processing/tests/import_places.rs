@@ -264,10 +264,10 @@ async fn a_download_waits_until_an_empty_media_root_is_accepted() {
 }
 
 /// The root is looked for before each file. A share that drops mid-pack is
-/// not made again on the local disk. Here the root goes away once the
-/// first file has landed.
+/// not made again on the local disk, and the rest of the pack is imported
+/// once it is back. Here the root goes away once the first file has landed.
 #[tokio::test]
-async fn a_media_root_that_goes_away_mid_pack_is_not_made_again() {
+async fn a_pack_whose_media_root_goes_away_midway_waits_for_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let names: Vec<String> = (1..=40)
         .map(|n| format!("[G] Show Title - {n:02}.mkv"))
@@ -316,15 +316,22 @@ async fn a_media_root_that_goes_away_mid_pack_is_not_made_again() {
                 .count()
         })
         .unwrap_or(0);
-    // What landed stays, and the rest is still in the download, which is
-    // kept.
+    assert!(placed > 0);
     if placed < files.len() {
-        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
-        assert_eq!(
-            crate::models::grabbed_torrents::import_mode(&fx.db, fx.grab_id)
-                .await
-                .as_deref(),
-            Some("partial")
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    }
+
+    std::fs::rename(&unmounted, &root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let mode = crate::models::grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_ne!(mode.as_deref(), Some("partial"));
+    let season = root.join("Show Title").join("Season 01");
+    for n in 1..=40 {
+        assert!(
+            season
+                .join(format!("Show Title - S01E{n:02}.mkv"))
+                .is_file()
         );
     }
 }
