@@ -1008,6 +1008,47 @@ fn usenet_client() -> Arc<Recorder> {
     })
 }
 
+/// SABnzbd leaves the file a hard link was made from, and a grab from
+/// before source paths were stamped has only the job folder to look in.
+/// The client names it by its own path, which the client's Download path
+/// turns into Ryokan's.
+#[cfg(unix)]
+#[tokio::test]
+async fn deleting_a_usenet_episode_finds_its_source_below_the_clients_download_path() {
+    let lib = library(9031).await;
+    on_disk(&lib.db, lib.series_id, 5, ON_DISK, "nzo-done").await;
+    let job = lib.downloads.join("the.job");
+    std::fs::create_dir(&job).unwrap();
+    let source = job.join("episode.mkv");
+    std::fs::hard_link(&lib.file, &source).unwrap();
+    // The same file under another job is not this download's to remove.
+    let elsewhere = lib.downloads.join("another.job");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::hard_link(&lib.file, elsewhere.join("episode.mkv")).unwrap();
+    sqlx::query(
+        "INSERT INTO download_clients (id, name, kind, url, download_path, enabled) \
+         VALUES (1, 'SABnzbd', 'sabnzbd', 'http://sab', ?, 1)",
+    )
+    .bind(lib.downloads.to_string_lossy())
+    .execute(&lib.db)
+    .await
+    .unwrap();
+    let on_the_client = "/config/Downloads/complete/the.job".to_string();
+    let client = Arc::new(Recorder {
+        usenet: true,
+        ..Recorder::holding(vec![DownloadItem {
+            save_path: on_the_client.clone(),
+            content_path: on_the_client,
+            ..item("nzo-done", ON_DISK)
+        }])
+    });
+
+    assert_eq!(lib.delete_episode(client).await, StatusCode::OK);
+
+    assert!(!source.exists());
+    assert!(elsewhere.join("episode.mkv").exists());
+}
+
 #[tokio::test]
 async fn deleting_a_file_leaves_the_upgrade_in_flight_its_rows() {
     // The tag and the `grabbed` history row are the upgrade's: they

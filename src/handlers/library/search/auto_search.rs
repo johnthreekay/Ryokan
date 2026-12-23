@@ -154,7 +154,6 @@ pub async fn run_replacement_search(
             notes: Vec::new(),
             grabbed: Vec::new(),
             skipped: Vec::new(),
-            quality_profile: cfg.quality_profile,
             cancelled: false,
         }
     } else {
@@ -609,7 +608,6 @@ async fn run_auto_search_targets_with_upgrades(
                 notes: notes.clone(),
                 grabbed,
                 skipped,
-                quality_profile: cfg.quality_profile,
                 cancelled: true,
             });
         }
@@ -1102,7 +1100,6 @@ async fn run_auto_search_targets_with_upgrades(
                         notes: notes.clone(),
                         grabbed,
                         skipped,
-                        quality_profile: cfg.quality_profile,
                         cancelled: true,
                     });
                 }
@@ -1475,7 +1472,7 @@ async fn run_auto_search_targets_with_upgrades(
             grabbed.len(),
             skipped.len()
         ),
-        &format!("profile={}", cfg.quality_profile),
+        "",
     )
     .await;
 
@@ -1483,7 +1480,6 @@ async fn run_auto_search_targets_with_upgrades(
         notes,
         grabbed,
         skipped,
-        quality_profile: cfg.quality_profile,
         cancelled: false,
     })
 }

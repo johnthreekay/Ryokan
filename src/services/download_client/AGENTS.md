@@ -63,8 +63,6 @@ Ryokan and the client don't always see the same filesystem (Docker volumes on di
 
 Post-processing maps a client's paths through `post_processing::client_paths` (`resolve`, then `ClientPathMap::apply`), which works out the client's side of the folder per item so a torrent saved in a subfolder of it keeps the subfolder: **`src/services/post_processing/AGENTS.md`** ("The Download path"). A path outside the client's download folder comes back unchanged, never silently rewritten, which would mask a wrong setting as a later "file not found".
 
-`translate_client_path`, the older plain prefix swap, and `per_client_download_path(&config)` have one caller left, the episode delete's inode-match fallback (`handlers::library::episodes`). An item's own save path as the prefix drops whatever lies between the download folder and the item.
-
 Do not reintroduce a single shared global remote-path mapping.
 
 ## Selective downloads — two flows

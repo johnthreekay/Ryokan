@@ -84,7 +84,6 @@ pub struct AutoSearchHit {
 pub struct AutoSearchReport {
     pub grabbed: Vec<AutoSearchHit>,
     pub skipped: Vec<String>,
-    pub quality_profile: String,
     /// Set when the per-target loop was stopped from outside (the series
     /// was removed). `emit_auto_search_terminal` then sends no terminal
     /// event, so the "cancelled" toast isn't overwritten.

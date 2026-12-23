@@ -1095,7 +1095,6 @@ async fn search_and_send_batch(
                     score: result.score,
                 }],
                 skipped: vec![],
-                quality_profile: cfg.quality_profile,
                 cancelled: false,
             }))
         }

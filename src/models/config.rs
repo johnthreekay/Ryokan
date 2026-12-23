@@ -65,44 +65,6 @@ settings! {
     }
 
     saved {
-        /// Legacy single-client choice. The client pool reads the
-        /// `download_clients` table instead; this only seeds that table's
-        /// default row on upgrade. One of `qbittorrent`, `deluge`,
-        /// `transmission`, `rtorrent`, `sabnzbd`; anything else is saved as
-        /// `qbittorrent`.
-        active_client: String = "qbittorrent".to_string();
-        qbit_url: String = String::new();
-        qbit_user: String = String::new();
-        qbit_pass: String = String::new();
-        qbit_category: String = String::new();
-        /// Where Ryokan finds qBit's completed files on its own filesystem,
-        /// overriding qBit's `save_path` (qBit in a container, or a seedbox
-        /// mounted over SSHFS / NFS). The other clients' `*_download_path`
-        /// fields work the same way.
-        qbit_download_path: String = String::new();
-        /// Deluge Web UI base URL (`http://host:8112`); the client appends
-        /// `/json`.
-        deluge_url: String = String::new();
-        deluge_password: String = String::new();
-        /// Label on every Ryokan torrent in Deluge, so several Ryokan
-        /// instances can share one daemon. Same for Transmission and rtorrent.
-        deluge_label: String = "ryokan".to_string();
-        deluge_download_path: String = String::new();
-        /// Transmission RPC base URL (`http://host:9091`); the client
-        /// appends `/transmission/rpc`.
-        transmission_url: String = String::new();
-        transmission_user: String = String::new();
-        transmission_password: String = String::new();
-        transmission_label: String = "ryokan".to_string();
-        transmission_download_path: String = String::new();
-        /// rtorrent XML-RPC endpoint (`http://seedbox.example.com/RPC2`),
-        /// taken verbatim: deployments vary too much to append a path.
-        rtorrent_url: String = String::new();
-        rtorrent_user: String = String::new();
-        rtorrent_password: String = String::new();
-        /// Stored in rtorrent's `custom1` field (ruTorrent's convention).
-        rtorrent_label: String = "ryokan".to_string();
-        rtorrent_download_path: String = String::new();
         jellyfin_url: String = String::new();
         jellyfin_api_key: String = String::new();
         /// Which server `jellyfin_url` / `jellyfin_api_key` belong to
@@ -124,11 +86,6 @@ settings! {
         preferred_source: String = "web".to_string();
         cutoff_source: String = "bluray".to_string();
         cutoff_resolution: String = "1080".to_string();
-        /// Legacy combined preferred quality. Read `preferred_source` and
-        /// `preferred_resolution` instead.
-        quality_profile: String = "web_1080".to_string();
-        /// Legacy combined cutoff field. See `quality_profile`.
-        quality_cutoff: String = "bd_1080".to_string();
         finished_series_quality: String = "prefer_bd".to_string();
         media_root: String = String::new();
         title_language: String = "english".to_string();

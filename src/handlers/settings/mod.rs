@@ -323,47 +323,11 @@ pub struct JellyfinTestForm {
     pub media_server_kind: String,
 }
 
-/// The Connections tab's form. The legacy single-slot download-client
-/// columns (`qbit_*`, `deluge_*`, `transmission_*`, `rtorrent_*`) ride
-/// along as hidden inputs and are saved verbatim so a save doesn't blank
-/// them; the `download_clients` table is what the app runs on.
+/// The Connections tab's form.
 #[derive(Deserialize)]
 pub struct IntegrationsForm {
     // Every String defaults to empty so a POST missing a field (a hand
-    // written request, a template without a hidden input) still parses
-    // instead of answering 422.
-    #[serde(default)]
-    active_client: String,
-    #[serde(default)]
-    qbit_url: String,
-    #[serde(default)]
-    qbit_user: String,
-    #[serde(default)]
-    qbit_category: String,
-    #[serde(default)]
-    qbit_download_path: String,
-    #[serde(default)]
-    deluge_url: String,
-    #[serde(default)]
-    deluge_label: String,
-    #[serde(default)]
-    deluge_download_path: String,
-    #[serde(default)]
-    transmission_url: String,
-    #[serde(default)]
-    transmission_user: String,
-    #[serde(default)]
-    transmission_label: String,
-    #[serde(default)]
-    transmission_download_path: String,
-    #[serde(default)]
-    rtorrent_url: String,
-    #[serde(default)]
-    rtorrent_user: String,
-    #[serde(default)]
-    rtorrent_label: String,
-    #[serde(default)]
-    rtorrent_download_path: String,
+    // written request) still parses instead of answering 422.
     #[serde(default)]
     jellyfin_url: String,
     #[serde(default)]
@@ -729,20 +693,6 @@ async fn load_suggestions(db: &sqlx::SqlitePool) -> Vec<group_source_map::GroupS
     group_source_map::compute_suggestions(db, 2)
         .await
         .unwrap_or_default()
-}
-
-/// Trim a download-client label and strip control characters, falling back
-/// to `"ryokan"` when nothing is left. A newline would end rtorrent's
-/// inline `d.custom1.set="..."` command early and run the rest as another
-/// command.
-fn sanitize_label(raw: &str) -> String {
-    let filtered: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let trimmed = filtered.trim();
-    if trimmed.is_empty() {
-        "ryokan".to_string()
-    } else {
-        trimmed.to_string()
-    }
 }
 
 /// The canonical lowercase form of a submitted source, or `default` when
@@ -1678,9 +1628,8 @@ async fn quality_answer(
     Html(template.render().unwrap_or_default()).into_response()
 }
 
-/// `POST /settings/integrations` (Connections): the media server, the
-/// Sonarr / Radarr shims and the legacy single-slot download-client
-/// columns. Tries the media server after saving and reports the result.
+/// `POST /settings/integrations` (Connections): the media server and the
+/// Sonarr / Radarr shims. Tries the media server after saving and reports the result.
 pub async fn settings_integrations_submit(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
@@ -1704,8 +1653,7 @@ pub async fn settings_integrations_submit(
         Some(&existing_cfg),
     );
 
-    // The legacy client passwords are no longer posted; keep what is
-    // stored. The Jellyfin key is write-only.
+    // The Jellyfin key is write-only.
     let jellyfin_api_key = match crate::handlers::secret_field::resolve(
         form.jellyfin_api_key.trim(),
         Some((
@@ -1723,51 +1671,6 @@ pub async fn settings_integrations_submit(
         }
     };
     let cfg = config::Config {
-        active_client: match form.active_client.trim() {
-            "deluge" => "deluge".to_string(),
-            "transmission" => "transmission".to_string(),
-            "rtorrent" => "rtorrent".to_string(),
-            _ => "qbittorrent".to_string(),
-        },
-        qbit_url: form.qbit_url.trim().to_string(),
-        qbit_user: form.qbit_user.trim().to_string(),
-        qbit_pass: existing_cfg.qbit_pass.clone(),
-        qbit_category: form.qbit_category.trim().to_string(),
-        qbit_download_path: form
-            .qbit_download_path
-            .trim()
-            .trim_end_matches('/')
-            .to_string(),
-        deluge_url: form.deluge_url.trim().trim_end_matches('/').to_string(),
-        deluge_password: existing_cfg.deluge_password.clone(),
-        deluge_label: sanitize_label(&form.deluge_label),
-        deluge_download_path: form
-            .deluge_download_path
-            .trim()
-            .trim_end_matches('/')
-            .to_string(),
-        transmission_url: form
-            .transmission_url
-            .trim()
-            .trim_end_matches('/')
-            .to_string(),
-        transmission_user: form.transmission_user.trim().to_string(),
-        transmission_password: existing_cfg.transmission_password.clone(),
-        transmission_label: sanitize_label(&form.transmission_label),
-        transmission_download_path: form
-            .transmission_download_path
-            .trim()
-            .trim_end_matches('/')
-            .to_string(),
-        rtorrent_url: form.rtorrent_url.trim().trim_end_matches('/').to_string(),
-        rtorrent_user: form.rtorrent_user.trim().to_string(),
-        rtorrent_password: existing_cfg.rtorrent_password.clone(),
-        rtorrent_label: sanitize_label(&form.rtorrent_label),
-        rtorrent_download_path: form
-            .rtorrent_download_path
-            .trim()
-            .trim_end_matches('/')
-            .to_string(),
         jellyfin_url: form.jellyfin_url.trim().trim_end_matches('/').to_string(),
         jellyfin_api_key,
         media_server_kind: match form.media_server_kind.as_deref() {

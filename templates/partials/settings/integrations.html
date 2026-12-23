@@ -1,25 +1,4 @@
 {% import "ui.html" as ui %}
-        {# Hidden inputs carry the legacy single-slot download-client columns
-           through the save so the form parser keeps their values. Routing reads
-           `download_clients` and the indexer and Nyaa pins instead. Their
-           passwords are never sent: the save keeps what is stored. #}
-        <input type="hidden" name="active_client" value="{{ config.active_client }}">
-        <input type="hidden" name="qbit_url" value="{{ config.qbit_url }}">
-        <input type="hidden" name="qbit_user" value="{{ config.qbit_user }}">
-        <input type="hidden" name="qbit_category" value="{{ config.qbit_category }}">
-        <input type="hidden" name="qbit_download_path" value="{{ config.qbit_download_path }}">
-        <input type="hidden" name="deluge_url" value="{{ config.deluge_url }}">
-        <input type="hidden" name="deluge_label" value="{{ config.deluge_label }}">
-        <input type="hidden" name="deluge_download_path" value="{{ config.deluge_download_path }}">
-        <input type="hidden" name="transmission_url" value="{{ config.transmission_url }}">
-        <input type="hidden" name="transmission_user" value="{{ config.transmission_user }}">
-        <input type="hidden" name="transmission_label" value="{{ config.transmission_label }}">
-        <input type="hidden" name="transmission_download_path" value="{{ config.transmission_download_path }}">
-        <input type="hidden" name="rtorrent_url" value="{{ config.rtorrent_url }}">
-        <input type="hidden" name="rtorrent_user" value="{{ config.rtorrent_user }}">
-        <input type="hidden" name="rtorrent_label" value="{{ config.rtorrent_label }}">
-        <input type="hidden" name="rtorrent_download_path" value="{{ config.rtorrent_download_path }}">
-
         <div class="cf-section">
             {# One connection, three server kinds. Ids, field names and
                endpoints keep the `jellyfin` name; `media_server_kind` says

@@ -652,47 +652,6 @@ impl DownloadItemState {
     }
 }
 
-/// The single-client-era `<client>_download_path` for
-/// `config.active_client`. Empty means no rewrite. Only the episode
-/// delete's fallback still reads it; post-processing uses the
-/// `download_clients` rows.
-pub fn per_client_download_path(config: &crate::models::config::Config) -> &str {
-    match config.active_client.as_str() {
-        "deluge" => &config.deluge_download_path,
-        "transmission" => &config.transmission_download_path,
-        "rtorrent" => &config.rtorrent_download_path,
-        _ => &config.qbit_download_path,
-    }
-}
-
-/// Swap the client's `client_save_path` prefix on `path` for
-/// `local_download_path`, Ryokan's view of the same folder
-/// (`/downloads/Show.mkv` with `/downloads` and `/mnt/dl` gives
-/// `/mnt/dl/Show.mkv`). Trailing slashes on the prefixes don't matter.
-///
-/// An empty prefix, or a path outside `client_save_path`, comes back
-/// unchanged: a silent rewrite of an unexpected path would hide a wrong
-/// setting behind a later "file not found".
-pub fn translate_client_path(
-    path: &str,
-    client_save_path: &str,
-    local_download_path: &str,
-) -> String {
-    let remote = client_save_path.trim_end_matches('/');
-    let local = local_download_path.trim_end_matches('/');
-    if local.is_empty() {
-        return path.to_string();
-    }
-    if remote.is_empty() {
-        return path.to_string();
-    }
-    if let Some(rest) = path.strip_prefix(remote) {
-        format!("{local}{rest}")
-    } else {
-        path.to_string()
-    }
-}
-
 /// `"torrent"` or `"usenet"` for a `download_clients.kind`, so an
 /// indexer can only be pinned to a client of its protocol. `None` for an
 /// unknown kind, which callers let through (`rebuild_clients_cache`
@@ -1189,62 +1148,6 @@ mod tests {
     #[test]
     fn content_path_empty_files_returns_empty() {
         assert_eq!(compute_content_path("/downloads", &[]), "");
-    }
-
-    #[test]
-    fn translate_client_path_rewrites_matching_prefix() {
-        assert_eq!(
-            translate_client_path("/downloads/anime/file.mkv", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox/anime/file.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_trims_trailing_slashes() {
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "/downloads/", "/mnt/seedbox/"),
-            "/mnt/seedbox/x.mkv"
-        );
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox/x.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_empty_local_passes_through() {
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "/downloads", ""),
-            "/downloads/x.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_non_matching_prefix_unchanged() {
-        assert_eq!(
-            translate_client_path("/other/path.mkv", "/downloads", "/mnt/seedbox"),
-            "/other/path.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_empty_remote_passes_through() {
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "", "/mnt/seedbox"),
-            "/downloads/x.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_exact_match_collapses_to_local() {
-        assert_eq!(
-            translate_client_path("/downloads", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox"
-        );
-        assert_eq!(
-            translate_client_path("/downloads/", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox/"
-        );
     }
 
     #[test]

@@ -1,29 +1,6 @@
 use super::*;
 
 #[test]
-fn sanitize_label_strips_control_chars() {
-    // A newline would end rtorrent's inline `d.custom1.set="..."` early.
-    assert_eq!(sanitize_label("ryokan\nmalicious"), "ryokanmalicious");
-    assert_eq!(sanitize_label("ry\tokan"), "ryokan");
-    assert_eq!(sanitize_label("ryokan\0"), "ryokan");
-    assert_eq!(sanitize_label("  ryokan  "), "ryokan");
-}
-
-#[test]
-fn sanitize_label_defaults_to_ryokan_when_empty_or_only_control() {
-    assert_eq!(sanitize_label(""), "ryokan");
-    assert_eq!(sanitize_label("   "), "ryokan");
-    assert_eq!(sanitize_label("\n\t\r"), "ryokan");
-}
-
-#[test]
-fn sanitize_label_preserves_unicode_and_spaces() {
-    // Only control characters go: spaces and non-ASCII survive.
-    assert_eq!(sanitize_label("anime batch"), "anime batch");
-    assert_eq!(sanitize_label("アニメ"), "アニメ");
-}
-
-#[test]
 fn extract_trash_description_returns_string_when_present() {
     let json = serde_json::json!({
         "name": "Example",
@@ -415,26 +392,6 @@ mod non_htmx_path {
     async fn seed_distinct_config(db: &SqlitePool) {
         let cfg = config::Config {
             // Integrations seeds.
-            active_client: "deluge".to_string(),
-            qbit_url: "http://qbit.seed:8080".to_string(),
-            qbit_user: "qbit-seed-user".to_string(),
-            qbit_pass: "qbit-seed-pass".to_string(),
-            qbit_category: "qbit-seed-cat".to_string(),
-            qbit_download_path: "/seed/qbit".to_string(),
-            deluge_url: "http://deluge.seed:8112".to_string(),
-            deluge_password: "deluge-seed-pass".to_string(),
-            deluge_label: "deluge-seed-label".to_string(),
-            deluge_download_path: "/seed/deluge".to_string(),
-            transmission_url: "http://trans.seed:9091".to_string(),
-            transmission_user: "trans-seed-user".to_string(),
-            transmission_password: "trans-seed-pass".to_string(),
-            transmission_label: "trans-seed-label".to_string(),
-            transmission_download_path: "/seed/trans".to_string(),
-            rtorrent_url: "http://rt.seed:8081".to_string(),
-            rtorrent_user: "rt-seed-user".to_string(),
-            rtorrent_password: "rt-seed-pass".to_string(),
-            rtorrent_label: "rt-seed-label".to_string(),
-            rtorrent_download_path: "/seed/rt".to_string(),
             jellyfin_url: "http://jelly.seed:8096".to_string(),
             jellyfin_api_key: "jelly-seed-key".to_string(),
             media_server_kind: "plex".to_string(),
@@ -626,7 +583,6 @@ mod non_htmx_path {
             "#315: another tab keeps the type"
         );
         assert!(!saved.write_nfo_files, "another tab keeps the files switch");
-        assert_eq!(saved.qbit_url, "http://qbit.seed:8080");
     }
 
     #[tokio::test]
@@ -640,22 +596,6 @@ mod non_htmx_path {
             State(state),
             HxRequest(false),
             axum::Form(IntegrationsForm {
-                active_client: "transmission".to_string(), // seed=deluge
-                qbit_url: "http://qbit.submit:9090".to_string(), // seed=...:8080
-                qbit_user: "qbit-submit-user".to_string(),
-                qbit_category: "qbit-submit-cat".to_string(),
-                qbit_download_path: "/submit/qbit".to_string(),
-                deluge_url: "http://deluge.submit:8112".to_string(),
-                deluge_label: "deluge-submit-label".to_string(),
-                deluge_download_path: "/submit/deluge".to_string(),
-                transmission_url: "http://trans.submit:9091".to_string(),
-                transmission_user: "trans-submit-user".to_string(),
-                transmission_label: "trans-submit-label".to_string(),
-                transmission_download_path: "/submit/trans".to_string(),
-                rtorrent_url: "http://rt.submit:8081".to_string(),
-                rtorrent_user: "rt-submit-user".to_string(),
-                rtorrent_label: "rt-submit-label".to_string(),
-                rtorrent_download_path: "/submit/rt".to_string(),
                 jellyfin_url: String::new(), // empty — skips connection-test
                 jellyfin_api_key: String::new(),
                 media_server_kind: None,
@@ -688,26 +628,6 @@ mod non_htmx_path {
             .await
             .expect("get_config")
             .expect("config row");
-        assert_eq!(saved.active_client, "transmission");
-        assert_eq!(saved.qbit_url, "http://qbit.submit:9090");
-        assert_eq!(saved.qbit_user, "qbit-submit-user");
-        assert_eq!(saved.qbit_pass, "qbit-seed-pass", "never posted, kept");
-        assert_eq!(saved.qbit_category, "qbit-submit-cat");
-        assert_eq!(saved.qbit_download_path, "/submit/qbit");
-        assert_eq!(saved.deluge_url, "http://deluge.submit:8112");
-        assert_eq!(saved.deluge_password, "deluge-seed-pass");
-        assert_eq!(saved.deluge_label, "deluge-submit-label");
-        assert_eq!(saved.deluge_download_path, "/submit/deluge");
-        assert_eq!(saved.transmission_url, "http://trans.submit:9091");
-        assert_eq!(saved.transmission_user, "trans-submit-user");
-        assert_eq!(saved.transmission_password, "trans-seed-pass");
-        assert_eq!(saved.transmission_label, "trans-submit-label");
-        assert_eq!(saved.transmission_download_path, "/submit/trans");
-        assert_eq!(saved.rtorrent_url, "http://rt.submit:8081");
-        assert_eq!(saved.rtorrent_user, "rt-submit-user");
-        assert_eq!(saved.rtorrent_password, "rt-seed-pass");
-        assert_eq!(saved.rtorrent_label, "rt-submit-label");
-        assert_eq!(saved.rtorrent_download_path, "/submit/rt");
         assert!(saved.jellyfin_url.is_empty());
         assert!(saved.jellyfin_api_key.is_empty());
         // A form with no Type field (an older page) keeps the stored type.
@@ -1184,79 +1104,9 @@ mod non_htmx_path {
         assert_eq!(saved.finished_series_quality, "prefer_bd");
     }
 
-    #[tokio::test]
-    async fn integrations_save_coerces_unknown_active_client_to_qbittorrent() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let _ = settings_integrations_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(IntegrationsForm {
-                active_client: "garbage".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(),
-                jellyfin_api_key: String::new(),
-                media_server_kind: None,
-                write_nfo_files: None,
-                write_nfo_files_shown: None,
-                sonarr_enabled: None,
-                sonarr_api_key: None,
-                sonarr_season_numbers: None,
-                radarr_enabled: None,
-                radarr_api_key: None,
-                external_sync_interval_minutes: None,
-                ext_prefs: None,
-                ext_import_watching: None,
-                ext_import_planning: None,
-                ext_import_paused: None,
-                ext_import_dropped: None,
-                ext_import_completed: None,
-                ext_skip_already_watched: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.active_client, "qbittorrent");
-    }
-
     /// A Connections form with every field blank.
     fn integrations_form() -> IntegrationsForm {
         IntegrationsForm {
-            active_client: String::new(),
-            qbit_url: String::new(),
-            qbit_user: String::new(),
-            qbit_category: String::new(),
-            qbit_download_path: String::new(),
-            deluge_url: String::new(),
-            deluge_label: String::new(),
-            deluge_download_path: String::new(),
-            transmission_url: String::new(),
-            transmission_user: String::new(),
-            transmission_label: String::new(),
-            transmission_download_path: String::new(),
-            rtorrent_url: String::new(),
-            rtorrent_user: String::new(),
-            rtorrent_label: String::new(),
-            rtorrent_download_path: String::new(),
             jellyfin_url: String::new(),
             jellyfin_api_key: String::new(),
             media_server_kind: None,
@@ -1764,66 +1614,26 @@ mod non_htmx_path {
         );
     }
 
-    // ─── Integrations active_client coercion ──────────────────────
-    // The round-trip test only posts "transmission"; these cover the other
-    // named arms. Unknown values are covered above.
-
     #[tokio::test]
-    async fn integrations_save_preserves_active_client_deluge() {
+    async fn integrations_save_stores_the_media_server_kind() {
         let db = in_memory_pool().await;
         seed_initial_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
-        let _ = settings_integrations_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(IntegrationsForm {
-                active_client: "deluge".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(),
-                jellyfin_api_key: String::new(),
-                media_server_kind: Some("Emby".to_string()),
-                write_nfo_files: None,
-                write_nfo_files_shown: None,
-                sonarr_enabled: None,
-                sonarr_api_key: None,
-                sonarr_season_numbers: None,
-                radarr_enabled: None,
-                radarr_api_key: None,
-                external_sync_interval_minutes: None,
-                ext_prefs: None,
-                ext_import_watching: None,
-                ext_import_planning: None,
-                ext_import_paused: None,
-                ext_import_dropped: None,
-                ext_import_completed: None,
-                ext_skip_already_watched: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
+        for (posted, stored) in [("Emby", "emby"), ("plex", "plex"), ("kodi", "jellyfin")] {
+            let form = IntegrationsForm {
+                media_server_kind: Some(posted.to_string()),
+                ..integrations_form()
+            };
+            let _ = settings_integrations_submit(
+                State(state.clone()),
+                HxRequest(true),
+                axum::Form(form),
+            )
             .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.active_client, "deluge");
-        assert_eq!(
-            saved.media_server_kind, "emby",
-            "#315: the posted type is stored"
-        );
+            .into_response();
+            let saved = config::get_config(&db).await.unwrap().unwrap();
+            assert_eq!(saved.media_server_kind, stored);
+        }
     }
 
     /// The Media Server card's files switch is saved as the box says when
@@ -1895,64 +1705,6 @@ mod non_htmx_path {
         assert_eq!(stored().await, SeasonNumbers::Tmdb);
     }
 
-    #[tokio::test]
-    async fn integrations_save_preserves_active_client_rtorrent() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let _ = settings_integrations_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(IntegrationsForm {
-                active_client: "rtorrent".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(),
-                jellyfin_api_key: String::new(),
-                media_server_kind: Some("kodi".to_string()),
-                write_nfo_files: None,
-                write_nfo_files_shown: None,
-                sonarr_enabled: None,
-                sonarr_api_key: None,
-                sonarr_season_numbers: None,
-                radarr_enabled: None,
-                radarr_api_key: None,
-                external_sync_interval_minutes: None,
-                ext_prefs: None,
-                ext_import_watching: None,
-                ext_import_planning: None,
-                ext_import_paused: None,
-                ext_import_dropped: None,
-                ext_import_completed: None,
-                ext_skip_already_watched: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.active_client, "rtorrent");
-        assert_eq!(
-            saved.media_server_kind, "jellyfin",
-            "#315: an unknown type is Jellyfin"
-        );
-    }
-
     // ─── Jellyfin connection-test gate ────────────────────────────
     // The test runs only when both URL and key are set; these cover each
     // one alone, which a test with both set can't tell apart.
@@ -1967,7 +1719,6 @@ mod non_htmx_path {
         let state = build_test_app_state(db.clone(), None);
         // Nothing listens on port 1.
         let mut form = integrations_form();
-        form.active_client = "qbittorrent".to_string();
         form.jellyfin_url = "http://127.0.0.1:1".to_string();
         form.jellyfin_api_key = "media-key".to_string();
         let resp =
@@ -1998,7 +1749,6 @@ mod non_htmx_path {
             "media-key",
         ));
         let mut form = integrations_form();
-        form.active_client = "qbittorrent".to_string();
         form.jellyfin_api_key = crate::handlers::secret_field::CLEAR.to_string();
         let _ =
             settings_integrations_submit(State(state.clone()), HxRequest(false), axum::Form(form))
@@ -2016,22 +1766,6 @@ mod non_htmx_path {
             State(state),
             HxRequest(false),
             axum::Form(IntegrationsForm {
-                active_client: "qbittorrent".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
                 jellyfin_url: "http://127.0.0.1:1".to_string(), // would-fail address
                 jellyfin_api_key: String::new(),                // empty — gate must skip
                 media_server_kind: None,
@@ -2076,23 +1810,7 @@ mod non_htmx_path {
             State(state),
             HxRequest(false),
             axum::Form(IntegrationsForm {
-                active_client: "qbittorrent".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(), // empty — gate must skip
+                jellyfin_url: String::new(),              // empty — gate must skip
                 jellyfin_api_key: "some-key".to_string(), // present
                 media_server_kind: None,
                 write_nfo_files: None,
@@ -2663,44 +2381,38 @@ async fn an_install_with_a_short_shim_key_still_saves_the_tab_and_is_warned() {
 #[tokio::test]
 async fn the_legacy_client_passwords_are_cleared_once_after_the_seed() {
     let db = crate::test_support::in_memory_pool().await;
-    let cfg = config::Config {
-        qbit_pass: "old-qbit".into(),
-        deluge_password: "old-deluge".into(),
-        ..Default::default()
+    config::save_config(&db, &config::Config::default())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE config SET qbit_pass = 'old-qbit', deluge_password = 'old-deluge'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let passwords = || {
+        sqlx::query_as::<_, (String, String)>("SELECT qbit_pass, deluge_password FROM config")
+            .fetch_one(&db)
     };
-    config::save_config(&db, &cfg).await.unwrap();
     sqlx::query("DELETE FROM schema_migrations WHERE id = 'legacy_client_passwords_cleared_v1'")
         .execute(&db)
         .await
         .unwrap();
     crate::models::migrate(&db).await.unwrap();
-    let saved = config::get_config(&db).await.unwrap().unwrap();
-    assert_eq!(
-        (saved.qbit_pass.as_str(), saved.deluge_password.as_str()),
-        ("", "")
-    );
+    assert_eq!(passwords().await.unwrap(), (String::new(), String::new()));
     // Once: a later value (a restore, a hand edit) is not touched again.
     sqlx::query("UPDATE config SET qbit_pass = 'later'")
         .execute(&db)
         .await
         .unwrap();
     crate::models::migrate(&db).await.unwrap();
-    assert_eq!(
-        config::get_config(&db).await.unwrap().unwrap().qbit_pass,
-        "later"
-    );
+    assert_eq!(passwords().await.unwrap().0, "later");
 }
 
 #[tokio::test]
 async fn the_integrations_tab_never_carries_a_saved_credential() {
-    // Neither the Jellyfin key nor the legacy passwords (hidden inputs)
-    // may appear in the page.
     let db = crate::test_support::in_memory_pool().await;
     let cfg = config::Config {
         jellyfin_url: "http://jelly:8096".into(),
         jellyfin_api_key: "jf-secret-321".into(),
-        qbit_pass: "legacy-secret-654".into(),
-        rtorrent_password: "legacy-secret-987".into(),
         ..Default::default()
     };
     config::save_config(&db, &cfg).await.unwrap();
@@ -2717,9 +2429,7 @@ async fn the_integrations_tab_never_carries_a_saved_credential() {
     .await
     .render()
     .unwrap();
-    for secret in ["jf-secret-321", "legacy-secret-654", "legacy-secret-987"] {
-        assert!(!page.contains(secret), "{secret} reached the page");
-    }
+    assert!(!page.contains("jf-secret-321"));
     assert!(page.contains(crate::handlers::secret_field::KEEP_PLACEHOLDER));
 }
 

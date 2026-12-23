@@ -13,9 +13,10 @@ use serde::Serialize;
 
 use crate::AppState;
 use crate::models::log::LogCategory;
-use crate::models::{config, episode_tags, grabbed_torrents};
+use crate::models::{config, download_clients, episode_tags, grabbed_torrents};
 use crate::services::own_season::{self, Doubts};
 use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
+use crate::services::post_processing::client_paths;
 use crate::services::recycle::{self, RecycleKind, RecycleOutcome};
 use crate::services::{auto_search, logger, media};
 
@@ -713,16 +714,16 @@ async fn delete_file_of(
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or(stamped_path);
                         if !content_path.trim().is_empty() {
-                            let local = crate::services::download_client::translate_client_path(
-                                &content_path,
-                                &content_path,
-                                crate::services::download_client::per_client_download_path(&cfg),
-                            );
-                            let candidate = if local.is_empty() {
-                                content_path
-                            } else {
-                                local
-                            };
+                            let download_path = download_clients::get_by_id(&state.db, client_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|row| row.download_path)
+                                .unwrap_or_default();
+                            let candidate =
+                                client_paths::resolve(&content_path, "", &download_path, true)
+                                    .await
+                                    .apply(&content_path);
                             let removed =
                                 remove_hardlinks_with_inode(std::path::Path::new(&candidate), ino)
                                     .await;
