@@ -924,26 +924,30 @@ pub async fn settings_download_clients_test(
     match client.test().await {
         Ok(version) => {
             // SABnzbd's answer has its warnings in it already.
-            let warning = match split_test_warnings(&version).1 {
-                Some(_) => None,
-                None => client.settings_warning().await,
-            };
-            let message = match warning {
-                Some(warning) => format!("Connected: {version}. Warning: {warning}"),
-                None => format!("Connected: {version}"),
-            };
-            test_result_response(true, &message)
+            let mut warned = split_test_warnings(&version).1.is_some();
+            let mut message = format!("Connected: {version}");
+            if !warned && let Some(warning) = client.settings_warning().await {
+                warned = true;
+                message = format!("{message}. Warning: {warning}");
+            }
+            test_answer(true, warned, &message)
         }
         Err(err) => test_result_response(false, &err),
     }
 }
 
-/// The Test answer: an empty body, with the result in `HX-Trigger` for
-/// the toast listener in `static/js/settings.js`.
 fn test_result_response(ok: bool, message: &str) -> Response {
+    test_answer(ok, false, message)
+}
+
+/// The Test answer: an empty body, with the result in `HX-Trigger` for
+/// the toast listener in `static/js/settings.js`. `warned`: the message
+/// asks for something to be changed, so the toast stays up.
+fn test_answer(ok: bool, warned: bool, message: &str) -> Response {
     let payload = serde_json::json!({
         "ryokan-dc-test-result": {
             "ok": ok,
+            "warned": warned,
             "message": crate::handlers::responses::trigger_message(message),
         }
     });
@@ -2228,10 +2232,56 @@ mod write_only_secret_tests {
             let result = &result["ryokan-dc-test-result"];
             let message = result["message"].as_str().unwrap();
             assert_eq!(result["ok"], true);
+            assert_eq!(result["warned"], warns);
             assert!(message.starts_with("Connected: v5.3.0"), "{message}");
             assert_eq!(message.contains("seeding limit"), warns, "{message}");
             // The toast's length cap leaves the advice whole.
             assert!(!warns || message.ends_with("instead."), "{message}");
+        }
+    }
+
+    /// SABnzbd's warnings come inside its version answer.
+    #[tokio::test]
+    async fn test_says_when_sabnzbd_answered_with_a_warning() {
+        use wiremock::matchers::query_param;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (retention, warns) in [("all-delete", true), ("all", false)] {
+            let sab = MockServer::start().await;
+            for (mode, answer) in [
+                ("version", serde_json::json!({"version": "5.2.0"})),
+                ("queue", serde_json::json!({"queue": {"slots": []}})),
+                (
+                    "get_cats",
+                    serde_json::json!({"categories": ["*", "ryokan"]}),
+                ),
+                (
+                    "get_config",
+                    serde_json::json!({"config": {"misc": {"history_retention_option": retention}}}),
+                ),
+            ] {
+                Mock::given(query_param("mode", mode))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                    .mount(&sab)
+                    .await;
+            }
+            let state = build_test_app_state(in_memory_pool().await, None);
+            let resp = settings_download_clients_test(
+                State(state),
+                Form(DownloadClientTestForm {
+                    id: None,
+                    kind: "sabnzbd".into(),
+                    url: sab.uri(),
+                    username: String::new(),
+                    password: "key".into(),
+                    label: "ryokan".into(),
+                }),
+            )
+            .await;
+            let trigger = resp.headers()["HX-Trigger"].to_str().unwrap();
+            let result: serde_json::Value = serde_json::from_str(trigger).unwrap();
+            let result = &result["ryokan-dc-test-result"];
+            assert_eq!(result["ok"], true, "{trigger}");
+            assert_eq!(result["warned"], warns, "{trigger}");
         }
     }
 

@@ -3,6 +3,8 @@
 // attribute breaks them while handler tests pass. Checks of server-rendered
 // output alone belong in `tests/htmx_settings_modal_handlers.rs`.
 
+import http from 'node:http';
+
 import { test, expect, exec, assertHtmxLoaded } from './harness.js';
 
 // Clicking an indexer card loads its edit form into the modal, filled with
@@ -232,6 +234,72 @@ test('provider_dialogs_are_rows', async ({ page }) => {
   const narrow = await rows();
   expect(narrow.fields.every((f) => f.over), 'on a phone each name goes over its field').toBe(true);
   expect(narrow.ticks.every((t) => t.beside), 'a tick box stays beside its name').toBe(true);
+});
+
+// A qBittorrent that answers Test. `limits` are its seeding limits.
+async function fakeQbittorrent(limits) {
+  const answers = {
+    '/api/v2/auth/login': 'Ok.',
+    '/api/v2/app/version': 'v5.3.0',
+    '/api/v2/app/preferences': JSON.stringify(limits),
+  };
+  const server = http.createServer((request, response) => {
+    const answer = answers[request.url];
+    response.writeHead(answer ? 200 : 404).end(answer || '');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() };
+}
+
+// A Test answer that asks for a setting to be changed is 40 words long: it
+// stays until it is closed, whole at the foot of a full sidebar. A plain
+// answer goes by itself.
+test('a_client_test_warning_stays_and_is_whole', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.install();
+  await page.goto('/settings?tab=downloads');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openDcAddModal();');
+  const form = page.locator('#dc-modal-body form');
+  const toast = page.locator('#ryokan-toast-stack .ryokan-toast');
+  const press = async (qbit) => {
+    await form.locator('input[name="url"]').fill(qbit.url);
+    await page.locator('#dc-modal').getByRole('button', { name: 'Test', exact: true }).click();
+    await expect(toast.locator('.ryokan-toast-body')).toContainText('Connected: v5.3.0');
+  };
+
+  const removes = await fakeQbittorrent({ max_ratio_enabled: true, max_ratio: 0, max_ratio_act: 3 });
+  const stops = await fakeQbittorrent({ max_ratio_enabled: true, max_ratio: 0, max_ratio_act: 0 });
+  try {
+    await press(removes);
+    await expect(toast).toContainText('choose to stop the torrent instead.');
+    await expect(toast).toHaveClass(/ryokan-toast-warn/);
+    await page.clock.fastForward(60_000);
+    await expect(toast).toBeVisible();
+    const seen = await page.evaluate(() => {
+      const stack = document.getElementById('ryokan-toast-stack');
+      const card = stack.querySelector('.ryokan-toast').getBoundingClientRect();
+      return {
+        above: stack.getBoundingClientRect().top - card.top,
+        below: card.bottom - window.innerHeight,
+        cut: stack.classList.contains('is-cut') && stack.scrollHeight > stack.clientHeight + 1,
+      };
+    });
+    expect(seen.above, 'the card starts inside the stack').toBeLessThanOrEqual(0);
+    expect(seen.below, 'and ends inside the window').toBeLessThanOrEqual(0);
+    expect(seen.cut).toBe(false);
+    await toast.locator('.ryokan-toast-close').click();
+    await page.clock.fastForward(1_000);
+    await expect(toast).toHaveCount(0);
+
+    await press(stops);
+    await expect(toast).toHaveClass(/ryokan-toast-success/);
+    await page.clock.fastForward(5_000);
+    await expect(toast).toHaveCount(0);
+  } finally {
+    removes.close();
+    stops.close();
+  }
 });
 
 // The indexer form by type: the API key hint and URL placeholder follow

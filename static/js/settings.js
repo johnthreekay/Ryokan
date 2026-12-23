@@ -153,7 +153,9 @@ if (!window.__ryokanSettingsTriggerListeners) {
     document.body.addEventListener('ryokan-dc-test-result', function (ev) {
         const detail = ev.detail || {};
         window.ryokanToast({
-            kind: detail.ok ? 'success' : 'error',
+            kind: !detail.ok ? 'error' : (detail.warned ? 'warn' : 'success'),
+            // A warning is a setting to go and change: it stays to be read.
+            sticky: !!detail.warned,
             title: detail.ok ? 'Connection OK' : 'Connection failed',
             body: detail.message || '',
         });

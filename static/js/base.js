@@ -402,10 +402,11 @@ function bindModalKeys(kind, handler) {
     // The stack never covers anything. Docked in the sidebar, its room is
     // what is left under the last entry, and the sidebar ends where the
     // stack begins (`--toast-area`, topbar.css). If that is less than
-    // `TOAST_FLOOR` (two cards), the stack takes that much anyway and the
-    // entries scroll. Floating, the stylesheet sizes it, hung under the
-    // page toolbar's current height (`--toolbar-now`, modals.css; a phone
-    // toolbar can wrap). Overflow scrolls, newest in view.
+    // `TOAST_FLOOR` (two short cards) or the tallest card up to half the
+    // window, the stack takes that much anyway and the entries scroll.
+    // Floating, the stylesheet sizes it, hung under the page toolbar's
+    // current height (`--toolbar-now`, modals.css; a phone toolbar can
+    // wrap). Overflow scrolls, newest in view.
     const TOAST_FLOOR = 150;
 
     function isDocked() {
@@ -427,7 +428,16 @@ function bindModalKeys(kind, handler) {
         const top = nav.getBoundingClientRect().top;
         const end = last ? last.getBoundingClientRect().bottom - top + nav.scrollTop : 0;
         const under = parseFloat(getComputedStyle(nav).paddingBottom) || 0;
-        const limit = Math.max(Math.floor(window.innerHeight - top - end - under), TOAST_FLOOR);
+        const box = getComputedStyle(stack);
+        let card = 0;
+        stack.querySelectorAll('.ryokan-toast').forEach(function (el) { card = Math.max(card, el.offsetHeight); });
+        const whole = Math.ceil(card + parseFloat(box.paddingTop) + parseFloat(box.paddingBottom)
+            + parseFloat(box.borderTopWidth));
+        const limit = Math.max(
+            Math.floor(window.innerHeight - top - end - under),
+            TOAST_FLOOR,
+            Math.min(whole, Math.floor(window.innerHeight / 2))
+        );
         stack.style.maxHeight = limit + 'px';
     }
 
