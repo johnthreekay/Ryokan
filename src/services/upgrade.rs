@@ -1417,8 +1417,12 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
     }
 
     let mut detail = format!(
-        "Checked {} series, {} episodes, grabbed {} upgrades",
-        total_series_checked, total_episodes_checked, total_upgrades_grabbed
+        "Checked {} series, {} episode{}, grabbed {} upgrade{}",
+        total_series_checked,
+        total_episodes_checked,
+        if total_episodes_checked == 1 { "" } else { "s" },
+        total_upgrades_grabbed,
+        if total_upgrades_grabbed == 1 { "" } else { "s" },
     );
     let mut status = "ok";
     if let Some((category, message, why)) = &stopped {
