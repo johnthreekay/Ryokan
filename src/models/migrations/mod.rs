@@ -2652,8 +2652,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // Under Future Episodes, how many episodes had aired when the
         // mode was applied (`monitoring::future_after`). NULL: not known.
         "ALTER TABLE series ADD COLUMN future_after INTEGER",
-        // 1 while the background work of an add is not done
-        // (`library_add::resume_hydration`).
+        // Not 0 while the background work of an add is not done
+        // (`series::Hydration`).
         "ALTER TABLE series ADD COLUMN hydration_pending INTEGER NOT NULL DEFAULT 0",
     ] {
         sqlx::query(sql).execute(db).await.ok();

@@ -344,6 +344,33 @@ mod tests {
         assert!(!awaits_metadata(&db, 4), "a fetch that broke off");
     }
 
+    /// The series a grab added: its fetch is on record for the next start, and
+    /// the grab and its import go on as if there were none.
+    #[tokio::test]
+    async fn a_series_added_by_a_grab_is_not_held_back() {
+        let db = in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 306, "Grabbed Series").await;
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        super::super::hydrate_beside_grab(&db, &[row]);
+        assert!(!awaits_metadata(&db, id));
+        let on_record = async {
+            while series::with_hydration_pending(&db)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), on_record)
+            .await
+            .expect("the fetch is on record");
+        assert!(!awaits_metadata(&db, id));
+        let pending = series::with_hydration_pending(&db).await.unwrap();
+        assert_eq!(pending[0].0.id, id);
+        assert_eq!(pending[0].1, series::Hydration::BesideGrab);
+    }
+
     /// After a failed fetch only automatic grabs stay off the series, until
     /// something is known of it or half an hour has passed.
     #[tokio::test]
@@ -352,7 +379,9 @@ mod tests {
         let id = crate::test_support::seed_series(&db, 305, "Pack Series").await;
         assert!(takes_no_release_yet(&db).await.is_empty(), "never fetched");
 
-        series::set_hydration_pending(&db, id, true).await.unwrap();
+        series::set_hydration(&db, id, series::Hydration::Awaited)
+            .await
+            .unwrap();
         drop(begin_fetch(&db, id));
         assert_eq!(takes_no_release_yet(&db).await, [id]);
         assert!(!awaits_metadata(&db, id));

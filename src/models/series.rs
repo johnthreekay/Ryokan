@@ -195,16 +195,27 @@ pub async fn get_all(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     Ok(rows.into_iter().map(map_series_row).collect())
 }
 
+/// How the background work of an add stands (`series.hydration_pending`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hydration {
+    Done = 0,
+    /// Not done, and a release of the series waits for it.
+    Awaited = 1,
+    /// Not done, for a series a grab added. The grab was read without it, and
+    /// its import waits for nothing.
+    BesideGrab = 2,
+}
+
 /// Record that the background work of an add has started for a series, or
 /// that it is done. A stop in between leaves it recorded, which is what
 /// `services::library_add::resume_hydration` reads at the next start.
-pub async fn set_hydration_pending(
+pub async fn set_hydration(
     db: &SqlitePool,
     id: i64,
-    pending: bool,
+    hydration: Hydration,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE series SET hydration_pending = ? WHERE id = ?")
-        .bind(pending)
+        .bind(hydration as i32)
         .bind(id)
         .execute(db)
         .await?;
@@ -213,20 +224,28 @@ pub async fn set_hydration_pending(
 
 /// The series whose background work after an add was started and not done,
 /// oldest add first.
-pub async fn with_hydration_pending(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
-    let ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM series WHERE hydration_pending != 0 ORDER BY id")
-            .fetch_all(db)
-            .await?;
-    let mut rows = Vec::with_capacity(ids.len());
-    for id in ids {
-        rows.extend(get_by_id(db, id).await?);
+pub async fn with_hydration_pending(
+    db: &SqlitePool,
+) -> Result<Vec<(Series, Hydration)>, sqlx::Error> {
+    let pending: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT id, hydration_pending FROM series WHERE hydration_pending != 0 ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut rows = Vec::with_capacity(pending.len());
+    for (id, stored) in pending {
+        let hydration = if stored == Hydration::BesideGrab as i32 {
+            Hydration::BesideGrab
+        } else {
+            Hydration::Awaited
+        };
+        rows.extend(get_by_id(db, id).await?.map(|row| (row, hydration)));
     }
     Ok(rows)
 }
 
 /// The series added in the last `secs` seconds whose metadata has been asked
-/// for ([`set_hydration_pending`]) and is not cached.
+/// for ([`set_hydration`]) and is not cached.
 pub async fn added_without_metadata(db: &SqlitePool, secs: u64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM series WHERE hydration_pending != 0 AND added_at > datetime('now', ?) \

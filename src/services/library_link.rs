@@ -57,8 +57,7 @@ use crate::services::numbering::{Numbering, NumberingSetting};
 use crate::services::post_processing::{self, single_entry};
 use crate::services::release_title::{self, ParsedTitle, SeriesAnchors};
 use crate::services::{
-    anilist, anime_relations, auto_expand, auto_search, library_add, logger, media, metadata_sync,
-    rss,
+    anilist, anime_relations, auto_expand, auto_search, library_add, logger, media, rss,
 };
 use cour::{Holder, Named, PastTheEnd};
 
@@ -1086,25 +1085,7 @@ pub async fn resolve_or_add_series_for_grab(
         }
     };
 
-    // The same detached metadata hydration the Add New page starts.
-    let db_clone = state.db.clone();
-    let series_clone = series_row.clone();
-    tokio::spawn(async move {
-        if let Err(e) =
-            metadata_sync::refresh_series_metadata(&db_clone, &series_clone, false).await
-        {
-            logger::warn(
-                &db_clone,
-                LogCategory::AniList,
-                &format!(
-                    "Failed to hydrate metadata for auto-added series {}",
-                    series_clone.title
-                ),
-                &e,
-            )
-            .await;
-        }
-    });
+    library_add::hydrate_beside_grab(&state.db, std::slice::from_ref(&series_row));
 
     let mut eps = match part_episodes {
         Some(episodes) => episodes,

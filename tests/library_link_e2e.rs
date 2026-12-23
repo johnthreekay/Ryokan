@@ -264,6 +264,64 @@ async fn auto_added_inserts_series_and_links_when_toggle_on() {
     teardown();
 }
 
+/// A second season's numbering starts where the first one ends. Ryokan stops
+/// while AniList is still to say where that is, and asks again after.
+#[tokio::test]
+async fn what_a_series_added_by_a_grab_still_lacks_is_fetched_at_the_next_start() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    let first_season = "\"id\":21507";
+    Mock::given(method("POST"))
+        .and(body_string_contains(first_season))
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(60)))
+        .mount(&mock)
+        .await;
+    mount_season(&mock, &MOB[..2], 1).await;
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    let outcome = resolve_or_add_series_for_grab(
+        &state,
+        "[Erai-raws] Mob Psycho 100 II - 05 [1080p][Multiple Subtitle].mkv",
+        false,
+        ReleaseFiles::Listed(vec![]),
+    )
+    .await;
+    let LibraryLinkOutcome::AutoAdded { series: row, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(row.anilist_id, MOB[1].0);
+
+    let asked_for_the_first = async {
+        let asked = |request: &wiremock::Request| {
+            String::from_utf8_lossy(&request.body).contains(first_season)
+        };
+        while !mock.received_requests().await.unwrap().iter().any(asked) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), asked_for_the_first)
+        .await
+        .expect("its numbering is looked for");
+    let start = async || series::absolute_offset_if_known(&db, row.id).await.unwrap();
+    assert_eq!(start().await, None);
+
+    mock.reset().await;
+    anilist::reset_state_for_tests();
+    let mut first = detail_response(MOB[0].0, MOB[0].1);
+    first["data"]["Media"]["status"] = json!("FINISHED");
+    Mock::given(method("POST"))
+        .and(body_string_contains(first_season))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .mount(&mock)
+        .await;
+    mount_season(&mock, &MOB[..2], 1).await;
+    for (_, task) in library_add::resume_hydration(&state).await {
+        task.await.expect("the metadata task");
+    }
+    assert_eq!(start().await, Some(12));
+    teardown();
+}
+
 #[tokio::test]
 async fn auto_add_disabled_returns_disabled_outcome_without_upsert() {
     let _gate = ENV_LOCK.lock().await;

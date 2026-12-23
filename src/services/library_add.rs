@@ -15,6 +15,9 @@
 //! provider answered is made again after a while ([`RETRY_WAITS`]).
 //!
 //! Until the metadata is in, the series takes no release ([`fetching`]).
+//!
+//! A series the Search page or a pack added is fetched the same way
+//! ([`hydrate_beside_grab`]), but its download waits for nothing.
 
 mod fetching;
 
@@ -483,7 +486,22 @@ pub fn start_hydration_tracked(
     state: &AppState,
     tracked: &series::Series,
 ) -> tokio::task::JoinHandle<()> {
-    Hydration::start(state, std::slice::from_ref(tracked)).of(state, tracked)
+    let work = Work::of_an_add(state);
+    Hydration::start(&work.db, [tracked]).of(&work, tracked)
+}
+
+/// The metadata and air dates of the series a grab or its pack added. The
+/// grab was read without them, so neither it nor its import is held back.
+/// [`RETRY_WAITS`] and [`resume_hydration`] apply as to any add.
+pub(crate) fn hydrate_beside_grab(db: &sqlx::SqlitePool, added: &[series::Series]) {
+    if added.is_empty() {
+        return;
+    }
+    let work = Work::beside_a_grab(db);
+    let hydration = Hydration::start(db, added);
+    for tracked in added {
+        drop(hydration.of(&work, tracked));
+    }
 }
 
 /// Test-only: [`start_hydration_tracked`] with `waits` for [`RETRY_WAITS`].
@@ -493,9 +511,10 @@ pub fn start_hydration_with_waits_for_tests(
     tracked: &series::Series,
     waits: &'static [Duration],
 ) -> tokio::task::JoinHandle<()> {
-    let mut hydration = Hydration::start(state, std::slice::from_ref(tracked));
+    let work = Work::of_an_add(state);
+    let mut hydration = Hydration::start(&work.db, [tracked]);
     hydration.waits = waits;
-    hydration.of(state, tracked)
+    hydration.of(&work, tracked)
 }
 
 /// [`start_hydration_tracked`] for every series one request added (a
@@ -510,10 +529,11 @@ pub fn start_hydration_group(
     if added.is_empty() {
         return Vec::new();
     }
-    let hydration = Hydration::start(state, added);
+    let work = Work::of_an_add(state);
+    let hydration = Hydration::start(&work.db, added);
     added
         .iter()
-        .map(|tracked| (tracked.id, hydration.of(state, tracked)))
+        .map(|tracked| (tracked.id, hydration.of(&work, tracked)))
         .collect()
 }
 
@@ -539,12 +559,59 @@ pub async fn resume_hydration(state: &AppState) -> Vec<(i64, tokio::task::JoinHa
         ),
         &cut_short
             .iter()
-            .map(|s| s.title.as_str())
+            .map(|(s, _)| s.title.as_str())
             .collect::<Vec<_>>()
             .join(", "),
     )
     .await;
-    start_hydration_group(state, &cut_short)
+    let hydration = Hydration::start(&state.db, cut_short.iter().map(|(s, _)| s));
+    cut_short
+        .iter()
+        .map(|(tracked, was)| {
+            let work = match was {
+                series::Hydration::BesideGrab => Work::beside_a_grab(&state.db),
+                _ => Work::of_an_add(state),
+            };
+            (tracked.id, hydration.of(&work, tracked))
+        })
+        .collect()
+}
+
+/// What an add's background work goes by.
+#[derive(Clone)]
+struct Work {
+    db: sqlx::SqlitePool,
+    /// `None` for a series a grab added: no release waits for its metadata,
+    /// it has no folder of its own to scan, and no mode a person chose.
+    state: Option<AppState>,
+}
+
+impl Work {
+    fn of_an_add(state: &AppState) -> Self {
+        Self {
+            db: state.db.clone(),
+            state: Some(state.clone()),
+        }
+    }
+
+    fn beside_a_grab(db: &sqlx::SqlitePool) -> Self {
+        Self {
+            db: db.clone(),
+            state: None,
+        }
+    }
+
+    /// Hold the series' releases back until the fetch is done.
+    fn hold(&self, id: i64) -> Option<Fetching> {
+        self.state.as_ref().map(|_| begin_fetch(&self.db, id))
+    }
+
+    fn pending(&self) -> series::Hydration {
+        match self.state {
+            Some(_) => series::Hydration::Awaited,
+            None => series::Hydration::BesideGrab,
+        }
+    }
 }
 
 /// What the series of one add share.
@@ -557,16 +624,16 @@ struct Hydration {
 }
 
 impl Hydration {
-    fn start(state: &AppState, added: &[series::Series]) -> Self {
+    fn start<'a>(
+        db: &sqlx::SqlitePool,
+        added: impl IntoIterator<Item = &'a series::Series>,
+    ) -> Self {
         // Now, so the calendar shows them before the next 12h
         // `airing_refresh` tick, which also covers a failure.
-        let db = state.db.clone();
-        let ids: Vec<i64> = added.iter().map(|s| s.id).collect();
-        let titles = added
-            .iter()
-            .map(|s| s.title.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let db = db.clone();
+        let (ids, titles): (Vec<i64>, Vec<String>) =
+            added.into_iter().map(|s| (s.id, s.title.clone())).unzip();
+        let titles = titles.join(", ");
         let (done, airings) = watch::channel(false);
         tokio::spawn(async move {
             if let Err(err) = airing_refresh::refresh_for_added(&db, &ids).await {
@@ -588,21 +655,23 @@ impl Hydration {
     }
 
     /// Start one series' part, and hand back its metadata task.
-    fn of(&self, state: &AppState, tracked: &series::Series) -> tokio::task::JoinHandle<()> {
+    fn of(&self, work: &Work, tracked: &series::Series) -> tokio::task::JoinHandle<()> {
         let (hydrated, metadata_in) = tokio::sync::oneshot::channel();
-        start_classify_scan(state, tracked, metadata_in);
-        let state = state.clone();
+        if let Some(state) = &work.state {
+            start_classify_scan(state, tracked, metadata_in);
+        }
+        let work = work.clone();
         let tracked = tracked.clone();
         let airings = self.airings.clone();
         let turn = self.turn.clone();
         let mut waits = self.waits;
         // Now, not in the task: the add's answer is a grab's cue.
-        let fetching = begin_fetch(&state.db, tracked.id);
+        let fetching = work.hold(tracked.id);
         let held_until = Instant::now() + FETCH_LIMIT;
         tokio::spawn(async move {
             let id = tracked.id;
             let mut known =
-                hydrate_metadata(&state, &tracked, airings.clone(), &turn, fetching).await;
+                hydrate_metadata(&work, &tracked, airings.clone(), &turn, fetching).await;
             // What follows an add (its search) waits for as long as the
             // series is held back.
             while known == Known::Nothing
@@ -610,13 +679,13 @@ impl Hydration {
                 && Instant::now() + *wait < held_until
             {
                 waits = later;
-                known = try_again(&state, id, *wait, airings.clone()).await;
+                known = try_again(&work, id, *wait, airings.clone()).await;
             }
             let _ = hydrated.send(());
             if known != Known::All {
                 tokio::spawn(async move {
                     for wait in waits {
-                        if try_again(&state, id, *wait, airings.clone()).await == Known::All {
+                        if try_again(&work, id, *wait, airings.clone()).await == Known::All {
                             break;
                         }
                     }
@@ -629,12 +698,7 @@ impl Hydration {
 /// Fetch the metadata of an added series again, `wait` from now and not
 /// before AniList's cooldown is over. Answers what is known after it. A
 /// series that was removed meanwhile has nothing left to fetch.
-async fn try_again(
-    state: &AppState,
-    id: i64,
-    wait: Duration,
-    airings: watch::Receiver<bool>,
-) -> Known {
+async fn try_again(work: &Work, id: i64, wait: Duration, airings: watch::Receiver<bool>) -> Known {
     /// One at a time over all adds: when AniList still throttles, the first
     /// finds out and the others make no request.
     static TURN: Mutex<()> = Mutex::const_new(());
@@ -643,18 +707,18 @@ async fn try_again(
     while let Some(left) = anilist::anilist_cooldown_left() {
         tokio::time::sleep(left).await;
     }
-    // Before `begin_fetch`: a series in line is not held back for it.
+    // Before `Work::hold`: a series in line is not held back for it.
     let _turn = TURN.lock().await;
-    let Ok(Some(row)) = series::get_by_id(&state.db, id).await else {
+    let Ok(Some(row)) = series::get_by_id(&work.db, id).await else {
         return Known::All;
     };
     // A refresh got it meanwhile, from the series page or the sweep.
-    if what_is_known(&state.db, id).await == Known::All {
-        settle_from_metadata(state, id, airings).await;
+    if what_is_known(&work.db, id).await == Known::All {
+        settle_from_metadata(work, id, airings).await;
         return Known::All;
     }
-    let fetching = begin_fetch(&state.db, id);
-    hydrate_metadata(state, &row, airings, &Mutex::new(()), fetching).await
+    let fetching = work.hold(id);
+    hydrate_metadata(work, &row, airings, &Mutex::new(()), fetching).await
 }
 
 /// One series' metadata fetch and what follows it. Answers what is known of
@@ -663,22 +727,21 @@ async fn try_again(
 /// stored. A series that was here before, with its metadata, is let go at
 /// once.
 async fn hydrate_metadata(
-    state: &AppState,
+    work: &Work,
     tracked: &series::Series,
     airings: watch::Receiver<bool>,
     turn: &Mutex<()>,
-    fetching: Fetching,
+    mut fetching: Option<Fetching>,
 ) -> Known {
-    let db = &state.db;
+    let db = &work.db;
     let id = tracked.id;
-    let fetching = if what_is_known(db, id).await == Known::All {
+    if what_is_known(db, id).await == Known::All
+        && let Some(fetching) = fetching.take()
+    {
         fetching.done().await;
-        None
-    } else {
-        Some(fetching)
-    };
+    }
     // Until all of this is done, a stop must not lose it.
-    let _ = series::set_hydration_pending(db, id, true).await;
+    let _ = series::set_hydration(db, id, work.pending()).await;
     let force_fallback = crate::models::config::get_config(db)
         .await
         .ok()
@@ -712,7 +775,7 @@ async fn hydrate_metadata(
                 ),
             )
             .await;
-            settle_from_metadata(state, id, airings).await;
+            settle_from_metadata(work, id, airings).await;
             return known;
         }
         Ok(_) => "No provider answered with the series' own entry".to_string(),
@@ -729,8 +792,8 @@ async fn hydrate_metadata(
 }
 
 /// What waited for the series' metadata, now that it is cached.
-async fn settle_from_metadata(state: &AppState, id: i64, mut airings: watch::Receiver<bool>) {
-    let db = &state.db;
+async fn settle_from_metadata(work: &Work, id: i64, mut airings: watch::Receiver<bool>) {
+    let db = &work.db;
     // After the air dates, which say how far it has aired. Not
     // waited for long: throttled, that can take minutes, and the
     // cached detail's next episode is a bound of its own.
@@ -749,10 +812,12 @@ async fn settle_from_metadata(state: &AppState, id: i64, mut airings: watch::Rec
         .ok()
         .flatten()
         .map(|row| row.monitor_mode_enum());
-    if mode == Some(MonitorMode::FutureSeasons) {
+    if mode == Some(MonitorMode::FutureSeasons)
+        && let Some(state) = &work.state
+    {
         future_seasons::check_series(state, id).await;
     }
-    let _ = series::set_hydration_pending(db, id, false).await;
+    let _ = series::set_hydration(db, id, series::Hydration::Done).await;
 }
 
 /// Store what the rules and the TVDB mappings alone say of where a row just

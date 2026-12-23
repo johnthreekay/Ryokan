@@ -19,7 +19,7 @@ use sqlx::SqlitePool;
 
 use crate::models::local_metadata::aired_later;
 use crate::models::log::LogCategory;
-use crate::models::{config, episode_tags, grabbed_torrents, metadata_cache, series};
+use crate::models::{episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::{self, DownloadClient};
 use crate::services::grab_commit::GrabSeries;
@@ -31,7 +31,7 @@ use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::post_processing::{self, first_season_only};
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::ClassificationResult;
-use crate::services::{anibridge, anilist, auto_search, cour_tags, logger, media, metadata_sync};
+use crate::services::{anibridge, anilist, auto_search, cour_tags, library_add, logger, media};
 
 /// What each sibling's `episode_quality_tags` / `episode_grab_history` rows
 /// are written with, so its page shows the download before the import.
@@ -1366,6 +1366,7 @@ async fn expand(
 
     let siblings_considered = siblings.len();
     let mut added = 0_usize;
+    let mut new_rows = Vec::new();
     let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut claimed_by_films: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut routes: Vec<grabbed_torrents::GrabSeriesRoute> = Vec::new();
@@ -1497,22 +1498,7 @@ async fn expand(
                 ),
             )
             .await;
-
-            // Fill in the full detail in the background.
-            let db_clone = db.clone();
-            tokio::spawn(async move {
-                if let Ok(Some(tracked)) = series::get_by_id(&db_clone, sibling_id).await {
-                    let force_fallback = config::get_config(&db_clone)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|c| c.force_mal_fallback)
-                        .unwrap_or(false);
-                    let _ =
-                        metadata_sync::refresh_series_metadata(&db_clone, &tracked, force_fallback)
-                            .await;
-                }
-            });
+            new_rows.extend(series::get_by_id(db, sibling_id).await.ok().flatten());
         }
 
         // The sibling's episodes, relative (offset removed), so
@@ -1579,6 +1565,8 @@ async fn expand(
             episode_offset: sibling.episode_offset,
         });
     }
+
+    library_add::hydrate_beside_grab(db, &new_rows);
 
     if !left_to_the_import.is_empty() {
         keep_for_the_import(db, &walked.neighbors, &left_to_the_import).await;
@@ -2773,6 +2761,55 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rows, (2..=12).collect::<Vec<_>>());
+    }
+
+    /// The details of a season a pack added are asked for until they come,
+    /// after a restart too.
+    #[tokio::test]
+    async fn the_seasons_a_pack_adds_have_their_metadata_on_order() {
+        let db = crate::test_support::in_memory_pool().await;
+        let first = crate::test_support::seed_series(&db, 21507, "Mob Psycho 100").await;
+        let mut detail = empty_anime_detail(21507, "Mob Psycho 100", Some(12));
+        let mut sequel = related_entry(101338, "Mob Psycho 100 II", Some(13));
+        sequel.relation_type = "SEQUEL".to_string();
+        detail.relations.push(sequel);
+        let title = "[ShafinKun] Mob Psycho 100 Complete [S01-S03 + OVA] [720p Dual Audio CC]";
+        let grab_id = grabbed_torrents::record_grab(&db, "moborder", title, first, &[], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = (1..=12)
+            .map(|n| format!("[ShafinKun] Mob Psycho 100 - {n:02} 720p BD Dual Audio HEVC.mkv"))
+            .chain((1..=13).map(|n| {
+                format!("[ShafinKun] Mob Psycho 100 S2 - {n:02} 720p Dual Audio x265.mkv")
+            }))
+            .collect();
+        let added = expand_from_files(
+            &db,
+            &files,
+            &detail,
+            first,
+            &[],
+            grab_id,
+            title,
+            &unknown_ctx(),
+        )
+        .await;
+        assert_eq!(added, 1);
+
+        let mut pending = Vec::new();
+        for _ in 0..200 {
+            pending = series::with_hydration_pending(&db).await.unwrap();
+            if !pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let pending: Vec<_> = pending
+            .iter()
+            .map(|(row, how)| (row.anilist_id, *how))
+            .collect();
+        assert_eq!(pending, [(101338, series::Hydration::BesideGrab)]);
     }
 
     /// The whole show grabbed for its second part, as one run: nothing in it
