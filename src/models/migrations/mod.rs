@@ -2698,6 +2698,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The search an add has not begun yet (`series::OwedSearch`).
+    sqlx::query("ALTER TABLE series ADD COLUMN owed_search INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
     // When the upgrade search last started on a series (unix seconds;
     // NULL = never). Its pass starts with the least recently checked.
     sqlx::query("ALTER TABLE series ADD COLUMN upgrade_checked_at INTEGER")

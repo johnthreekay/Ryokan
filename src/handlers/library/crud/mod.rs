@@ -176,12 +176,12 @@ pub async fn add_series(
         // The search (and the sync choice's list pass) waits for the
         // hydration: what is monitored depends on the count and air dates.
         if added.created && matches!(chosen, Some(Ok(_))) {
-            follow_new_series(
-                &state,
-                id,
-                choice == Some(MONITOR_MODE_SYNC_SENTINEL),
-                hydrated,
-            );
+            let owed = if choice == Some(MONITOR_MODE_SYNC_SENTINEL) {
+                series::OwedSearch::ChosenBySync
+            } else {
+                series::OwedSearch::Chosen
+            };
+            follow_new_series(&state, id, owed, hydrated).await;
         }
     }
 
@@ -907,24 +907,53 @@ pub(crate) async fn apply_monitor_choice(
     })
 }
 
-/// What follows the Add New choice on a new series once `hydrated` (the
-/// metadata task, which writes the monitor rows from the count and air
-/// dates) is done: the sync choice's watch-list pass, then the search of
-/// whatever is monitored. Decided earlier, an airing show was never
-/// searched.
-fn follow_new_series(
+/// What follows the add of a new series once `hydrated` (the metadata task,
+/// which writes the monitor rows from the count and air dates) is done: the
+/// sync choice's watch-list pass, then the search of whatever is monitored.
+/// Decided earlier, an airing show was never searched. It is on record until
+/// the search begins, for [`resume_adds`].
+pub(crate) async fn follow_new_series(
     state: &AppState,
     series_id: i64,
-    sync: bool,
+    owed: series::OwedSearch,
     hydrated: tokio::task::JoinHandle<()>,
+) {
+    let _ = series::set_owed_search(&state.db, series_id, Some(owed)).await;
+    start_owed_search(state, series_id, owed, Some(hydrated));
+}
+
+/// Finish the adds the last stop cut short: the metadata, and the searches
+/// that were waiting for it. Called once, at startup.
+pub async fn resume_adds(state: &AppState) {
+    let mut hydrating: std::collections::HashMap<_, _> = library_add::resume_hydration(state)
+        .await
+        .into_iter()
+        .collect();
+    for (id, owed) in series::owed_searches(&state.db).await.unwrap_or_default() {
+        start_owed_search(state, id, owed, hydrating.remove(&id));
+    }
+}
+
+fn start_owed_search(
+    state: &AppState,
+    series_id: i64,
+    owed: series::OwedSearch,
+    hydrated: Option<tokio::task::JoinHandle<()>>,
 ) {
     let state = state.clone();
     tokio::spawn(async move {
         // A hydration that panicked or failed leaves the request-time
         // monitoring in place; the search still runs on that.
-        let _ = hydrated.await;
-        if sync {
+        if let Some(hydrated) = hydrated {
+            let _ = hydrated.await;
+        }
+        if owed == series::OwedSearch::ChosenBySync {
             crate::services::external_sync::sync_after_choice(&state).await;
+        }
+        let _ = series::set_owed_search(&state.db, series_id, None).await;
+        if owed == series::OwedSearch::Requested {
+            super::search::queue_shim_search(state, series_id, std::time::Duration::ZERO).await;
+            return;
         }
         let wanted = monitoring::get_grabbable_episode_numbers(&state.db, series_id).await;
         if wanted.is_ok_and(|eps| !eps.is_empty()) && search_follows_choice(&state, true).await {

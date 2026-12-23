@@ -244,6 +244,49 @@ pub async fn with_hydration_pending(
     Ok(rows)
 }
 
+/// The search that follows an add once its metadata is in
+/// (`series.owed_search`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwedSearch {
+    /// Add New's, where the settings want one.
+    Chosen = 1,
+    /// The same, after the watch lists have set the mode.
+    ChosenBySync = 2,
+    /// The one Seerr asked for.
+    Requested = 3,
+}
+
+/// Record the search an add still owes, or that it has begun (`None`).
+pub async fn set_owed_search(
+    db: &SqlitePool,
+    id: i64,
+    owed: Option<OwedSearch>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE series SET owed_search = ? WHERE id = ?")
+        .bind(owed.map_or(0, |owed| owed as i32))
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The searches adds still owe, oldest add first.
+pub async fn owed_searches(db: &SqlitePool) -> Result<Vec<(i64, OwedSearch)>, sqlx::Error> {
+    let rows: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT id, owed_search FROM series WHERE owed_search != 0 ORDER BY id")
+            .fetch_all(db)
+            .await?;
+    let owed = |stored| match stored {
+        2 => OwedSearch::ChosenBySync,
+        3 => OwedSearch::Requested,
+        _ => OwedSearch::Chosen,
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(id, stored)| (id, owed(stored)))
+        .collect())
+}
+
 /// The series added in the last `secs` seconds whose metadata has been asked
 /// for ([`set_hydration`]) and is not cached.
 pub async fn added_without_metadata(db: &SqlitePool, secs: u64) -> Result<Vec<i64>, sqlx::Error> {

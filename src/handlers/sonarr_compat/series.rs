@@ -725,17 +725,8 @@ async fn add_requested(
             // A new series is searched once its metadata is in: what is
             // monitored and what has aired is only known then.
             if let Some(hydrated) = hydrating.remove(&s.id) {
-                let state = state.clone();
-                let id = s.id;
-                tokio::spawn(async move {
-                    let _ = hydrated.await;
-                    super::super::library::search::queue_shim_search(
-                        state,
-                        id,
-                        std::time::Duration::ZERO,
-                    )
-                    .await;
-                });
+                let owed = series::OwedSearch::Requested;
+                super::super::library::crud::follow_new_series(&state, s.id, owed, hydrated).await;
                 continue;
             }
             super::super::library::search::queue_shim_search(

@@ -748,6 +748,129 @@ async fn an_add_cut_short_by_a_stop_is_finished_at_the_next_start() {
     assert!(library_add::resume_hydration(&state).await.is_empty());
 }
 
+/// Ryokan stops while a new series still waits for its metadata. The search
+/// that was to follow is made after the next start, and only once.
+#[tokio::test]
+async fn the_search_after_an_add_survives_a_restart() {
+    use ryokan::models::config::{Config, save_config};
+    use ryokan::models::monitoring::MonitorMode;
+    use ryokan::test_support::IdleClient;
+    use series::OwedSearch;
+    use std::time::Duration;
+
+    // A series for each: the first one's later searches go to the second one's
+    // server.
+    for (owed, al_id, title) in [
+        (OwedSearch::Chosen, 41050, "Chosen Late"),
+        (OwedSearch::Requested, 41053, "Requested Late"),
+    ] {
+        let fx = fixture().await;
+        unsafe {
+            std::env::set_var("RYOKAN_NYAA_API_BASE", fx.mock.uri());
+        }
+        save_config(&fx.db, &Config::default()).await.unwrap();
+        let mut node = media(al_id, None, title);
+        node["format"] = json!("TV");
+        node["episodes"] = json!(12);
+        Mock::given(method("POST"))
+            .and(body_string_contains(format!("\"id\":{al_id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "data": { "Media": node.clone() } }))
+                    .set_delay(Duration::from_secs(60)),
+            )
+            .mount(&fx.mock)
+            .await;
+        let id = seed_series(&fx.db, al_id, title).await;
+        ryokan::services::monitoring::set_mode(&fx.db, id, MonitorMode::Missing, Some(true))
+            .await
+            .unwrap();
+        let row = series::get_by_id(&fx.db, id).await.unwrap().unwrap();
+        // As an add leaves it, until the stop.
+        let task = library_add::start_hydration_tracked(&fx.state, &row);
+        series::set_owed_search(&fx.db, id, Some(owed))
+            .await
+            .unwrap();
+        while !is_pending(&fx.db).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        task.abort();
+        let _ = task.await;
+
+        fx.mock.reset().await;
+        anilist::reset_state_for_tests();
+        anilist_has(&fx.mock, al_id, node).await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html></html>"))
+            .mount(&fx.mock)
+            .await;
+        let word = title.split(' ').next().unwrap();
+        let searches = async || {
+            let requests = fx.mock.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|request| request.method == wiremock::http::Method::GET)
+                .filter(|request| request.url.query().unwrap_or("").contains(word))
+                .count()
+        };
+        let restarted =
+            || build_test_app_state(fx.db.clone(), Some(std::sync::Arc::new(IdleClient)));
+        ryokan::handlers::library::crud::resume_adds(&restarted()).await;
+        let searched = async {
+            while searches().await == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), searched)
+            .await
+            .unwrap_or_else(|_| panic!("{owed:?}: nothing was searched"));
+        assert!(!is_pending(&fx.db).await, "{owed:?}: after its metadata");
+        assert_eq!(series::owed_searches(&fx.db).await.unwrap(), []);
+    }
+}
+
+/// The add itself puts its search on record, and one that chose none has
+/// none to make up.
+#[tokio::test]
+async fn an_add_puts_its_search_on_record() {
+    let fx = fixture().await;
+    for (id, mode, owed) in [
+        (41051, Some("missing"), Some(series::OwedSearch::Chosen)),
+        (41052, None, None),
+    ] {
+        let node = media(id, None, &format!("On Record {id}"));
+        let answer = json!({ "data": { "Media": node } });
+        // The add's own look, then the metadata, which doesn't come.
+        Mock::given(method("POST"))
+            .and(body_string_contains(format!("\"id\":{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+            .up_to_n_times(1)
+            .mount(&fx.mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_string_contains(format!("\"id\":{id}")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(answer)
+                    .set_delay(std::time::Duration::from_secs(60)),
+            )
+            .mount(&fx.mock)
+            .await;
+        let mut body = json!({ "anilist_id": id });
+        if let Some(mode) = mode {
+            body["monitor_mode"] = json!(mode);
+        }
+        let Json(answer) = add_series(State(fx.state.clone()), form(body))
+            .await
+            .expect("the add");
+        let row = answer["id"].as_i64().unwrap();
+        let on_record = series::owed_searches(&fx.db).await.unwrap();
+        let on_record = on_record.iter().find(|(id, _)| *id == row);
+        assert_eq!(on_record.map(|(_, owed)| *owed), owed, "{mode:?}");
+    }
+}
+
 const SOON: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// A TV series of 12 episodes, `id` on AniList, added with every episode

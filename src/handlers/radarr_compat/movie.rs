@@ -315,16 +315,8 @@ async fn add_requested(
         match hydrated {
             // A new film is searched once its metadata is in.
             Some(hydrated) => {
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let _ = hydrated.await;
-                    super::super::library::search::queue_shim_search(
-                        state,
-                        id,
-                        std::time::Duration::ZERO,
-                    )
-                    .await;
-                });
+                let owed = series::OwedSearch::Requested;
+                super::super::library::crud::follow_new_series(&state, id, owed, hydrated).await;
             }
             None => {
                 super::super::library::search::queue_shim_search(

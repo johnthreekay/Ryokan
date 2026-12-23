@@ -1489,7 +1489,7 @@ async fn async_main() {
                 services::metadata_sync::apply_tag_seasons(&db).await;
             }
             release_free_memory().await;
-            drop(services::library_add::resume_hydration(&state).await);
+            handlers::library::crud::resume_adds(&state).await;
         });
     }
 
