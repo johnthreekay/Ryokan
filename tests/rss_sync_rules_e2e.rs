@@ -3596,23 +3596,21 @@ async fn a_pack_of_more_than_the_season_or_of_another_part_is_not_taken() {
             .push("That Time I Got Reincarnated as a Slime - S00E07 - (S1 Recap E24.9).mkv".into());
         files
     };
-    let by_files = "its files don't hold this series' episodes";
     let another_season = "Holds earlier seasons too";
-    for (n, title, files, reason, lists_read) in [
+    let past_the_end = "Its episode range runs past the last episode of the season";
+    for (n, title, files, reason) in [
         // The first part's, and the recap before it.
         (
             0xd1,
             "[neoHEVC] That Time I Got Reincarnated as a Slime [Season 2 + Season 1 Recap E24.9] [BD 1080p x265 HEVC AAC] [Dual Audio]",
             slime(1..=12),
             another_season,
-            0,
         ),
         (
             0xd2,
             "[Group] That Time I Got Reincarnated as a Slime [Season 2 + Season 1 Recap] [BD 1080p]",
             slime(1..=24),
             another_season,
-            0,
         ),
         // A range that is the second part's own numbers as well.
         (
@@ -3620,17 +3618,15 @@ async fn a_pack_of_more_than_the_season_or_of_another_part_is_not_taken() {
             "[Group] Tensei Shitara Slime Datta Ken S2 Part 1 (01-12) [BD 1080p]",
             slime(1..=12),
             "Looks like Tensei Shitara Slime Datta Ken 2nd Season",
-            0,
         ),
-        // Another part, which no other entry here is either.
+        // Another part, by its range.
         (
             0xd4,
             "[EMBER] Shingeki no Kyojin (2023) (Season 4 Part 03 [EP: 29-31]) [1080p] [Dual Audio HEVC WEBRip DDP] (Attack on Titan Season 4 Part 3) (Batch)",
             vec![
                 "[EMBER] Shingeki no Kyojin - The Final Season Part 3 [BDRip] [1080p Dual Audio HEVC DDP].mkv".to_string(),
             ],
-            by_files,
-            1,
+            past_the_end,
         ),
     ] {
         let rig = Rig::new().await;
@@ -3642,7 +3638,7 @@ async fn a_pack_of_more_than_the_season_or_of_another_part_is_not_taken() {
         sync_pack(&rig, title, &hash(n), &files).await;
         let decisions = rig.decisions().await;
         assert_eq!(rig.client.added(), Vec::<String>::new(), "{title}");
-        assert_eq!(reads(&rig).await, lists_read, "{title}");
+        assert_eq!(reads(&rig).await, 0, "{title}");
         assert!(decisions[0].contains(reason), "{title}\n{decisions:#?}");
     }
 }
@@ -4985,15 +4981,17 @@ async fn a_range_no_offset_explains_is_refused_where_numbers_only_count_on() {
 /// after it came as `S04E29-35`, and the first file landed as the part's
 /// episode 13.
 #[tokio::test]
-async fn a_tagged_range_past_a_later_parts_end_is_not_sent_for_it() {
+async fn a_range_past_a_later_parts_end_is_not_sent_for_it() {
     const SPECIALS: &str = "Attack on Titan S04E29-35 1080p WEB H.264 AAC -Tsundere-Raws (DSNP) (Shingeki no Kyojin: The Final Season - Kanketsu-hen, Attack on Titan: Final Season - The Final Chapters)";
     const TWO_SPECIALS: &str = "[Group] Attack on Titan S04E29-S04E30 [1080p] [Batch]";
     const THE_END_AND_THEM: &str = "[Group] Attack on Titan S04E28-S04E30 [1080p] [Batch]";
+    const NO_TAG: &str = "[Group] Attack on Titan S4 - 29~35 [1080p] [Batch]";
     const PART_2: &str = "[Group] Attack on Titan S04E17-S04E28 [1080p] [Batch]";
     for (n, title, recorded) in [
         (0x26, SPECIALS, None),
         (0x27, TWO_SPECIALS, None),
         (0x29, THE_END_AND_THEM, None),
+        (0x2a, NO_TAG, None),
         (0x28, PART_2, Some((1..=12).collect::<Vec<i32>>())),
     ] {
         let rig = Rig::new().await;

@@ -3841,7 +3841,7 @@ fn a_range_after_the_tracked_first_season_maps_without_a_stored_offset() {
 /// the part ends at `S04E28`. Neither special holds a range of them, so
 /// `identify` has nobody else to name.
 #[test]
-fn a_tagged_range_past_a_later_parts_end_is_none_of_its_episodes() {
+fn a_range_past_a_later_parts_end_is_none_of_its_episodes() {
     const PART_2: (i64, i64) = (1, 131681);
     let graph = franchise_graph("shingeki-no-kyojin");
     let part_2 = |rows: &[(i64, i64)]| {
@@ -3864,6 +3864,8 @@ fn a_tagged_range_past_a_later_parts_end_is_none_of_its_episodes() {
             "Attack on Titan S04E29-35 1080p WEB H.264 AAC -Tsundere-Raws (DSNP) (Shingeki no Kyojin: The Final Season - Kanketsu-hen, Attack on Titan: Final Season - The Final Chapters)",
             "[Judas] Shingeki no Kyojin (Attack on Titan) - S04E29-31v2 [1080p][HEVC x265 10bit][Multi-Subs] (Weekly)",
             "[Group] Attack on Titan S04E27-S04E35 [1080p]",
+            "[Group] Attack on Titan S4 - 29~35 [1080p] [Batch]",
+            "[Group] Attack on Titan Season 4 (29-35) [1080p] [Batch]",
         ] {
             let found = identified_series_match(&item(title), &metas).found();
             assert!(

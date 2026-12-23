@@ -663,13 +663,29 @@ impl Numbering {
             && !self.tag_season.is_some_and(|tag| starts_after(tag.prior))
     }
 
-    /// Whether a release's season tag puts its `numbers` past the series'
-    /// last episode in the TVDB season the series starts part-way into. All
-    /// of them, as `S04E29-35` for The Final Season Part 2, which is
-    /// `S04E17` to `S04E28`, or a range that isn't cut where the series is
-    /// ([`Numbering::runs_past_the_end`]), as `S04E27-35`.
-    fn is_tagged_past_the_end(&self, tag: Option<i32>, numbers: &HashSet<i32>) -> bool {
-        let prior = tag
+    /// The season a release's `numbers` count in: its tag's. With no tag it is
+    /// the TVDB season the series starts part-way into, for a range with no
+    /// number that is one of the series' episodes by its own count or by
+    /// [`Numbering::offset`]: `S4 - 29~35` says what `S04E29-35` does.
+    fn season_counted_in(&self, tag: Option<i32>, numbers: &HashSet<i32>) -> Option<i32> {
+        let count = self.own_count.unwrap_or(0);
+        let held = |n: &i32| {
+            let counted_on = n.saturating_sub(self.absolute_offset());
+            *n <= count || (1..=count).contains(&counted_on)
+        };
+        tag.or_else(|| {
+            self.tag_season
+                .filter(|_| numbers.len() > 1 && !numbers.iter().any(held))
+                .map(|tag| tag.season)
+        })
+    }
+
+    /// Whether the season a release counts in puts its `numbers` past the
+    /// series' last episode there. All of them, as `S04E29-35` for The Final
+    /// Season Part 2, which is `S04E17` to `S04E28`, or a range that isn't cut
+    /// where the series is ([`Numbering::runs_past_the_end`]), as `S04E27-35`.
+    fn is_past_the_end_of(&self, season: Option<i32>, numbers: &HashSet<i32>) -> bool {
+        let prior = season
             .and_then(|season| self.tag_prior(season))
             .filter(|prior| *prior > 0);
         let (Some(prior), Some(count)) = (prior, self.own_count) else {
@@ -684,8 +700,8 @@ impl Numbering {
     /// the series' end.
     ///
     /// `None` when nothing says which episodes the range holds, so no
-    /// automatic path takes it: its tag puts it past the series' end
-    /// ([`Numbering::is_tagged_past_the_end`]), or it is the whole season
+    /// automatic path takes it: its season puts it past the series' end
+    /// ([`Numbering::is_past_the_end_of`]), or it is the whole season
     /// counted from a number that fits neither the season nor the offset, or
     /// the title names a later season and its range runs past that season's
     /// end without fitting the offset.
@@ -698,7 +714,7 @@ impl Numbering {
         if tag.is_none() && self.counts_from_elsewhere(numbers) {
             return None;
         }
-        if self.is_tagged_past_the_end(tag, numbers) {
+        if self.is_past_the_end_of(self.season_counted_in(tag, numbers), numbers) {
             return None;
         }
         if tag.is_some() || self.reading == Reading::Absolute || !self.runs_past_the_end(numbers) {
@@ -1656,8 +1672,33 @@ mod tests {
     // Cut where the series isn't.
     #[case::its_last_and_the_specials("[Group] Attack on Titan S04E28-30 [1080p]")]
     #[case::its_last_two_and_the_specials("[Group] Attack on Titan S04E27-35 [1080p]")]
-    fn a_tag_past_the_series_last_episode_is_not_placed(#[case] title: &str) {
+    // The season without a tag.
+    #[case::the_season_as_a_marker("[Group] Attack on Titan S4 - 29~35 [1080p] [Batch]")]
+    #[case::the_season_in_words("[Group] Attack on Titan 4th Season - 29-35 [1080p] [Batch]")]
+    #[case::a_marker_and_its_last_two("[Group] Attack on Titan S4 - 27~35 [1080p] [Batch]")]
+    #[case::no_season_named("[Group] Attack on Titan (29-35) [1080p] [Batch]")]
+    #[case::the_specials_by_their_part(
+        "[EMBER] Shingeki no Kyojin (2023) (Season 4 Part 03 [EP: 29-31]) [1080p] [Dual Audio HEVC WEBRip DDP] (Attack on Titan Season 4 Part 3) (Batch)"
+    )]
+    fn a_range_past_the_series_last_episode_is_not_placed(#[case] title: &str) {
         assert_eq!(held(title, final_season_part_2()), None);
+    }
+
+    /// A second cour of 13 after 12, which the next season counts on from.
+    #[test]
+    fn the_next_seasons_range_is_past_a_second_cours_last_episode() {
+        let cour = after(12, 13).with_tag_season(Some(TagSeason {
+            season: 1,
+            prior: 12,
+        }));
+        assert_eq!(
+            held("[SubsPlease] Spy x Family (26-37) (1080p) [Batch]", cour),
+            None
+        );
+        assert_eq!(
+            held("[SubsPlease] Spy x Family (13-25) (1080p) [Batch]", cour),
+            Some((1..=13).collect())
+        );
     }
 
     #[rstest]
@@ -1708,6 +1749,17 @@ mod tests {
     // The last of one season and the next: no season named, no claim.
     #[case::no_season_named("[Group] Show - 11-20 [1080p]", after(11, 13))]
     #[case::unknown_count("[Group] Show S2 - 12~24 [1080p]", Numbering::either(11))]
+    // The part's place in its season, and in the show.
+    #[case::the_part_in_its_season("[Group] Show S4 (17-28) [1080p]", final_season_part_2())]
+    #[case::some_of_the_part("[Group] Show S4 - 20~25 [1080p]", final_season_part_2())]
+    #[case::the_whole_season("[Group] Show S4 (01-28) [1080p]", final_season_part_2())]
+    #[case::the_part_and_more("[Group] Show S4 (17-30) [1080p]", final_season_part_2())]
+    #[case::the_part_in_the_show("[Group] Show (76-87) [1080p]", final_season_part_2())]
+    #[case::the_season_in_the_show("[Group] Show (60-87) [1080p]", final_season_part_2())]
+    #[case::past_an_unknown_count(
+        "[Group] Show S4 - 29~35 [1080p]",
+        final_season_part_2().with_own_count(None)
+    )]
     fn any_other_range_keeps_the_series_reading(#[case] title: &str, #[case] numbering: Numbering) {
         let release = crate::services::release_title::parse(title);
         let numbers = release.release_episodes();

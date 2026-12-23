@@ -5526,16 +5526,23 @@ fn resolve_episode_numbers(
         && meta.series.cumulative_prior_episodes > 0)
         || tag_prior.is_some();
     if let Some(item_season) = parsed.season_hint {
-        match meta.season_num {
-            _ if absolute && numbering.tag_counts_on(item_season) => {}
-            _ if meta.gives_its_numbered_season(parsed) => {}
-            Some(season) if season != item_season => {
-                return (HashSet::new(), "season_hint_miss");
-            }
-            None if item_season > 1 => {
-                return (HashSet::new(), "season_hint_miss");
-            }
-            _ => {}
+        let counts_on = numbering.tag_counts_on(item_season);
+        let is_another = match meta.season_num {
+            _ if absolute && counts_on => false,
+            _ if meta.gives_its_numbered_season(parsed) => false,
+            Some(season) => season != item_season,
+            None => item_season > 1,
+        };
+        if is_another {
+            // The TVDB season the series is a later part of, with no tag
+            // (`S4 - 29~35`).
+            let past_the_end = counts_on && numbering.for_release(&parsed.title, reading).is_none();
+            let mode = if past_the_end {
+                PAST_THE_END
+            } else {
+                "season_hint_miss"
+            };
+            return (HashSet::new(), mode);
         }
     }
     let Some(&first) = reading.iter().min() else {
@@ -5569,7 +5576,7 @@ fn resolve_episode_numbers(
         if tag.is_some() && tag_prior.is_none() {
             return (reading.clone(), "explicit_season");
         }
-        // A whole season from a number the offset doesn't give, or a tag past
+        // A whole season from a number the offset doesn't give, or numbers past
         // the part's end (`S04E29-35` for one that ends at `S04E28`). As a
         // plain miss it would pass for a pack that names no range.
         if numbering.for_release(&parsed.title, reading).is_none() {
