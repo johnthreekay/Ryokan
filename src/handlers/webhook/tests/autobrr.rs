@@ -1492,6 +1492,14 @@ async fn a_push_of_both_parts_is_grabbed_for_the_first_part() {
             .await
             .unwrap();
     }
+    let client = AcceptingClient {
+        adds: count.clone(),
+        files: (1..=24)
+            .map(|n| format!("Pack/[SubsPlease] Mushoku Tensei S2 - {n:02} (1080p).mkv"))
+            .collect(),
+        ..Default::default()
+    };
+    let state = build_test_app_state(state.db.clone(), Some(std::sync::Arc::new(client)));
 
     let (status, body) =
         post_payload(autobrr_webhook_router(state.clone()), &push(PACK, 'a')).await;
@@ -1503,6 +1511,23 @@ async fn a_push_of_both_parts_is_grabbed_for_the_first_part() {
         .await
         .unwrap();
     assert_eq!(taken_for, [first]);
+
+    // The title says 1 to 24. Once the files are listed the first part's
+    // own are left, and the import gives the rest to the second.
+    let own: Vec<i32> = (1..=12).collect();
+    let mut recorded = Vec::new();
+    for _ in 0..200 {
+        let row: String = sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        recorded = serde_json::from_str::<Vec<i32>>(&row).unwrap();
+        if recorded == own {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(recorded, own);
 }
 
 /// Both shows match `Ranma1-2` alike. Told apart by the year or not at all,

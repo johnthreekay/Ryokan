@@ -1225,13 +1225,20 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             ),
         ),
     ];
-    for (hash, pack, file, (title, count, offset), before, (after, rest, in_library)) in cases {
+    // A push records the title's numbers as they stand, and a usenet job gets no
+    // routes before its import.
+    for (case, as_titled) in cases
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
+        let (hash, pack, file, (title, count, offset), before, (after, rest, in_library)) = case;
+        let hash = format!("{hash}{as_titled}");
         let names: Vec<String> = (1..=count + rest)
             .map(|n| file.replace("{}", &format!("{n:02}")))
             .collect();
         let files: Vec<&str> = names.iter().map(String::as_str).collect();
-        let own: Vec<i32> = (1..=count).collect();
-        let fx = seed_import_fixture(hash, pack, &own, true, &files).await;
+        let recorded: Vec<i32> = (1..=if as_titled { count + rest } else { count }).collect();
+        let fx = seed_import_fixture(&hash, pack, &recorded, true, &files).await;
         write_sources(&fx, &files);
         sqlx::query(
             "UPDATE series SET format = 'TV', episodes = ?, title = ?, title_romaji = ?, \
@@ -1316,7 +1323,7 @@ async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
             .await
             .unwrap();
             let whole: Vec<i32> = (1..=count).collect();
-            assert_eq!(landed, whole, "{pack}: entry {anilist_id}");
+            assert_eq!(landed, whole, "{pack}: entry {anilist_id}, {recorded:?}");
         }
     }
 }
