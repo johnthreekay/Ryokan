@@ -96,6 +96,7 @@ pub use pack::{FileOwner, OwnerEntry, PackOwners, files_of_other_entries};
 pub use specials::{SpecialOf, Specials, is_titled_as_another, special_of, whose_specials};
 pub use unrelated::{LibraryShows, SeriesWords, is_titled_by_its_episode, say_a_show};
 
+use crate::services::auto_search::numbered_show;
 use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};
 use graph::{Field, NameFields};
@@ -1819,19 +1820,19 @@ fn letter_at_the_end<'a>(show: &str, run: &'a NameForm) -> Option<&'a String> {
 
 /// Whether the file with `number` in a run of films named `show` can be the
 /// target's. `counted` is its number by [`read_run_of_films`], and `last` the
-/// run's highest. A name of the target with the number goes first: the third
-/// part of a season can be the first of its last chapters. With no `counted`,
-/// a target whose titles give it another number in this run has that one only.
-/// The films known to come before it and after it have theirs, and so does one
-/// whose titles write a number after the run's name: a film between `Movie 16`
-/// and `Movie 23` is one of 17 to 22. A run named after another show (`Dragon
-/// Ball Z Movie 1`) has none of it.
+/// run's highest, unknown for a release by itself. A name of the target with
+/// the number goes first: the third part of a season can be the first of its
+/// last chapters. With no `counted`, a target whose titles give it another
+/// number in this run has that one only. The films known to come before it and
+/// after it have theirs, and so does one whose titles write a number after the
+/// run's name: a film between `Movie 16` and `Movie 23` is one of 17 to 22. A
+/// run named after another show (`Dragon Ball Z Movie 1`) has none of it.
 pub fn may_be_the_targets_number(
     franchise: &Franchise,
     show: &str,
     number: i32,
     counted: Option<i32>,
-    last: i32,
+    last: Option<i32>,
 ) -> bool {
     let target = franchise.target();
     if has_number(target, number) {
@@ -1897,7 +1898,12 @@ pub fn may_be_the_targets_number(
     });
     let count = |films: usize| i32::try_from(films).unwrap_or(i32::MAX);
     let place = number - below.map_or(0, |(theirs, _)| theirs);
-    let places = above.map_or(last, |(theirs, _)| theirs - 1) - (number - place);
+    let Some(end) = above.map(|(theirs, _)| theirs - 1).or(last) else {
+        // The franchise can lack films that no cache has, so nothing says
+        // how long the run is.
+        return place > 0;
+    };
+    let places = end - (number - place);
     let before = films.iter().filter(|film| comes_before(film, target));
     let after = films.iter().filter(|film| comes_before(target, film));
     // Shorts and crossovers are films on AniList that no release numbers. By
@@ -1907,6 +1913,35 @@ pub fn may_be_the_targets_number(
     let first = (count(before.count()) + 1 - spare).max(1);
     let end = (places.max(all) - count(after.count())).min(places);
     (first..=end).contains(&place)
+}
+
+/// Whether a release says by its number that it is another film of a run than
+/// the target (`Patlabor 2: The Movie` for the first), and not by a word that
+/// it is the target.
+pub fn is_numbered_as_another_film(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    // The number the name stops at, when it is no episode's.
+    let beside = match parsed.beside_name {
+        Some(release_title::BesideName::Number(number)) if parsed.episodes.is_none() => {
+            Some(number)
+        }
+        _ => None,
+    };
+    let is_another = |(i, name): (usize, &String)| {
+        let beside = beside
+            .filter(|_| i == 0)
+            .map(|number| (name.clone(), number));
+        let (show, number) = numbered_show(name).or(beside)?;
+        let counted = match read_run_of_films(franchise, &show, true) {
+            RunOfFilms::No => return None,
+            RunOfFilms::Counts(own) => Some(own),
+            RunOfFilms::TargetUnknown => None,
+        };
+        let is_named = names_the_target_film(franchise, name) == Some(true);
+        let may_be = may_be_the_targets_number(franchise, &show, number, counted, None);
+        Some(!is_named && !may_be)
+    };
+    let names = parsed.name_zones().names;
+    parsed.movie && (names.iter().enumerate()).any(|name| is_another(name) == Some(true))
 }
 
 /// Whether a file's name is the target's, said in full with nothing

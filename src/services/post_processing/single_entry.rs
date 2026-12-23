@@ -583,7 +583,7 @@ fn read_run_of_films(videos: &[Video], franchise: Option<&Franchise>) -> SingleE
             };
             let may_be_its_number = || {
                 let counted = own_numbers.get(name).copied();
-                let last = highest(run);
+                let last = Some(highest(run));
                 identify::may_be_the_targets_number(franchise, show, place.0, counted, last)
             };
             let is_the_film = is_named.unwrap_or_else(may_be_its_number);

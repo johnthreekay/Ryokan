@@ -2893,6 +2893,166 @@ fn a_film_takes_no_other_film_of_its_set() {
     }
 }
 
+/// With the show's name as an alternate title, a release that says which film
+/// it is goes to that one: by the film's own number, else by the numbers of
+/// the films around it. AniList numbers one of these two Shin-chan films, and
+/// with no other film known the number decides nothing.
+#[test]
+fn a_film_named_by_its_show_takes_no_other_number() {
+    let graph = small_graph(
+        &[
+            (
+                1288,
+                "Kidou Keisatsu Patlabor",
+                "Mobile Police Patlabor",
+                "OVA",
+                7,
+                1988,
+            ),
+            (
+                1095,
+                "Kidou Keisatsu Patlabor: The Movie",
+                "Patlabor: The Movie",
+                "MOVIE",
+                1,
+                1989,
+            ),
+            (
+                1096,
+                "Kidou Keisatsu Patlabor 2: the Movie",
+                "Mobile Police Patlabor 2: The Movie",
+                "MOVIE",
+                1,
+                1993,
+            ),
+            (
+                1290,
+                "WXIII Kidou Keisatsu Patlabor",
+                "Mobile Police Patlabor: WXIII",
+                "MOVIE",
+                1,
+                2002,
+            ),
+            (
+                80,
+                "Kidou Senshi Gundam",
+                "Mobile Suit Gundam",
+                "TV",
+                43,
+                1979,
+            ),
+            (
+                1090,
+                "Kidou Senshi Gundam I",
+                "Mobile Suit Gundam I",
+                "MOVIE",
+                1,
+                1981,
+            ),
+            (
+                1091,
+                "Kidou Senshi Gundam II: Ai Senshi-hen",
+                "Mobile Suit Gundam II: Soldiers of Sorrow",
+                "MOVIE",
+                1,
+                1981,
+            ),
+            (966, "Crayon Shin-chan", "Shin Chan", "TV", 0, 1992),
+            (
+                8365,
+                "Crayon Shin-chan: Densetsu wo Yobu Buriburi 3 Pun Dai Shingeki",
+                "Crayon Shin-chan the Movie: The Legend Called Buri Buri 3 Minutes Charge",
+                "MOVIE",
+                1,
+                2005,
+            ),
+            (
+                100289,
+                "Crayon Shin-chan: Bakusui! Yumemi World Dai Totsugeki",
+                "Crayon Shin-chan Movie 24: Bakusui! Yumemi World Dai Totsugeki",
+                "MOVIE",
+                1,
+                2016,
+            ),
+        ],
+        &[
+            (1288, 1095, "SEQUEL"),
+            (1095, 1288, "PREQUEL"),
+            (1095, 1290, "SEQUEL"),
+            (1290, 1095, "PREQUEL"),
+            (1290, 1096, "SEQUEL"),
+            (1096, 1290, "PREQUEL"),
+            (80, 1090, "SIDE_STORY"),
+            (1090, 80, "PARENT"),
+            (1090, 1091, "SEQUEL"),
+            (1091, 1090, "PREQUEL"),
+            (966, 8365, "SIDE_STORY"),
+            (8365, 966, "PARENT"),
+            (966, 100289, "SIDE_STORY"),
+            (100289, 966, "PARENT"),
+        ],
+    );
+    let shin_chan_13 =
+        "Crayon Shin-chan - Movie 13 - The Legend Called Buri Buri 3 Minutes Charge [1080p]";
+    for (id, alternate, title, with_every_film, with_its_relations) in [
+        (
+            1095,
+            "Patlabor",
+            "[Group] Patlabor 2: The Movie [BD 1080p]",
+            false,
+            false,
+        ),
+        (
+            1095,
+            "Patlabor",
+            "[Group] Patlabor: The Movie [BD 1080p]",
+            true,
+            true,
+        ),
+        (
+            1090,
+            "Mobile Suit Gundam Movie",
+            "[Group] Mobile Suit Gundam Movie 2 [BD 1080p]",
+            false,
+            false,
+        ),
+        (
+            1090,
+            "Mobile Suit Gundam Movie",
+            "[Group] Mobile Suit Gundam Movie I [BD 1080p]",
+            true,
+            true,
+        ),
+        (8365, "Crayon Shin-chan", shin_chan_13, true, true),
+        (
+            8365,
+            "Crayon Shin-chan",
+            "[BuriBuri-Raws] Crayon Shin-chan - Movie 26 [1080p]",
+            false,
+            true,
+        ),
+    ] {
+        let detail = cached_detail(&graph, id);
+        let mut row = unlisted_row(&detail);
+        row.alternate_titles = alternate.to_string();
+        let names = row.alternate_title_list();
+        for (franchise, taken) in [
+            (graph.build(id, &names).unwrap(), with_every_film),
+            (
+                identify::Franchise::from_detail(&detail, &names),
+                with_its_relations,
+            ),
+        ] {
+            let meta = SeriesMeta::from_series(&row)
+                .with_detail(Some(&detail))
+                .with_franchise(Some(Arc::new(franchise)));
+            let found = best_series_match(&item(title), &[meta])
+                .filter(|m| m.alias_score >= 1.0 && !m.resolved_eps.is_empty());
+            assert_eq!(found.is_some(), taken, "{id} {title}");
+        }
+    }
+}
+
 /// The special's MAL name holds its season, and what follows is the name of
 /// one episode: neither the season's pack nor its first episode is it.
 #[test]

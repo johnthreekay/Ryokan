@@ -1668,7 +1668,8 @@ impl SeriesMeta {
 
     /// What keeps a release from being this one-episode entry's one
     /// release, if anything. It is another film (`later_film`, or by its
-    /// place in a run of films, `identify::is_another_film_of_the_run`), it
+    /// place in a run of films, `identify::is_another_film_of_the_run`, or
+    /// its number there, `identify::is_numbered_as_another_film`), it
     /// holds more than the entry (`is_more_than_the_entry`), or it names no
     /// episode and something else can claim it. A series' disc
     /// release names no episode either (`[Asenshi] Little Witch Academia
@@ -1697,10 +1698,10 @@ impl SeriesMeta {
             film.is_some_and(|number| is_numbered_so(&parsed.all_words, &self.own_names, number));
         if !self.has_several_episodes()
             && !is_called_that
-            && self
-                .franchise
-                .as_ref()
-                .is_some_and(|f| identify::is_another_film_of_the_run(f, &parsed.title))
+            && self.franchise.as_ref().is_some_and(|f| {
+                identify::is_another_film_of_the_run(f, &parsed.title)
+                    || identify::is_numbered_as_another_film(f, &parsed.title)
+            })
         {
             return Some(WholeEntryRefusal::AnotherFilm);
         }
