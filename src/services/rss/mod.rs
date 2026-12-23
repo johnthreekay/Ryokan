@@ -1324,8 +1324,8 @@ impl SeriesMeta {
     /// - An episode of a season, named by the show's name only (`ONE PIECE
     ///   - S23E01`).
     ///
-    /// A special's or a film's number is its place among the others. But a
-    /// film is none of a run of specials that doesn't give its title: `Armitage
+    /// A special's or a film's number is its place among the others. But the
+    /// entry is none of a run of specials that doesn't give its title: `Armitage
     /// III OVA 1-4` is the series "Armitage III: Dual Matrix" follows.
     fn is_more_than_the_entry(&self, parsed: &ParsedRelease, episodes: &HashSet<i32>) -> bool {
         let title = &parsed.title;
@@ -1338,9 +1338,7 @@ impl SeriesMeta {
                 .filter(|t| t.is_given_in_full(parsed))
         };
         if title.special {
-            return self.series.format == "MOVIE"
-                && episodes.len() > 1
-                && in_full().next().is_none();
+            return episodes.len() > 1 && in_full().next().is_none();
         }
         if episodes.len() > 1 {
             let has_a_number = |own: &OwnTitle| {

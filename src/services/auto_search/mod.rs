@@ -7221,6 +7221,104 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// The same for a one-episode OVA or special: a pack of the show's others
+    /// is not it, whatever its synonyms say.
+    #[test]
+    fn an_automatic_search_for_a_special_takes_no_run_of_specials() {
+        let titled = |entry: Entry<'_>, english: &str, synonyms: &[&str], relations| {
+            let mut special = detail(entry, relations);
+            special.title_english = english.to_string();
+            special.synonyms = synonyms.iter().map(ToString::to_string).collect();
+            special
+        };
+        let one_punch = titled(
+            (21386, "One Punch Man: Road to Hero", "OVA", 1, 2015),
+            "One-Punch Man: Road to Hero",
+            &["One Punch Man OVA 1"],
+            vec![related("SEQUEL", (21087, "One Punch Man", "TV", 12, 2015))],
+        );
+        let tamayura = titled(
+            (
+                11793,
+                "Tamayura: hitotose - Attakai Kaze no Omoide Nanode",
+                "SPECIAL",
+                1,
+                2012,
+            ),
+            "",
+            &["Tamayura: Hitotose OVA", "Tamayura (TV) OVA"],
+            vec![related(
+                "PARENT",
+                (10232, "Tamayura: hitotose", "TV", 12, 2011),
+            )],
+        );
+        let love_ru = titled(
+            (
+                100659,
+                "To LOVE-Ru: Multiplication - Mae kara Ushiro kara",
+                "OVA",
+                1,
+                2017,
+            ),
+            "",
+            &["To LOVE-Ru (2017)"],
+            vec![related(
+                "PREQUEL",
+                (21853, "To LOVE-Ru Darkness 2nd OVA", "OVA", 3, 2016),
+            )],
+        );
+        let yamada = titled(
+            (20359, "Yamada-kun to 7-nin no Majo (ONA)", "ONA", 1, 2013),
+            "",
+            &["Yamada-kun and the 7 Witches"],
+            vec![],
+        );
+        // The pack holds this one, and its title doesn't say so.
+        let haganai = titled(
+            (
+                10897,
+                "Boku wa Tomodachi ga Sukunai Episode 0: Yaminabe wa Bishoujo ga Zannen na Nioi",
+                "OVA",
+                1,
+                2011,
+            ),
+            "Haganai: Episode 0",
+            &["Boku wa Tomodachi ga Sukunai OVA", "Haganai OVA"],
+            vec![related(
+                "SEQUEL",
+                (10719, "Boku wa Tomodachi ga Sukunai", "TV", 12, 2011),
+            )],
+        );
+        for (special, title, taken) in [
+            (
+                &one_punch,
+                "[Group] One Punch Man OVA 1-6 [BD 1080p]",
+                false,
+            ),
+            (&one_punch, "[Group] One Punch Man OVA 1 [BD 1080p]", true),
+            (
+                &one_punch,
+                "[Group] One Punch Man - Road to Hero [BD 1080p]",
+                true,
+            ),
+            (&tamayura, "[Group] Tamayura OVA - 01-02 [BD 1080p]", false),
+            (&love_ru, "[Group] To LOVE-Ru OVA 1-6 [DVD]", false),
+            (
+                &love_ru,
+                "[Group] To LOVE-Ru: Multiplication - Mae kara Ushiro kara [BD 1080p]",
+                true,
+            ),
+            (
+                &yamada,
+                "[Group] Yamada-kun to 7-nin no Majo OVA - 01 ~ 02 [1080p]",
+                false,
+            ),
+            (&haganai, "[Group] Haganai OVA 1 - 2 [BD 1080p]", false),
+        ] {
+            assert_eq!(takes_by_any_name(special, title), taken, "{title}");
+        }
+    }
+
     /// A film with a name of its own keeps the number a group puts behind it,
     /// also when another of its titles ends with `Movie`, and a tag behind the
     /// title is no number.
