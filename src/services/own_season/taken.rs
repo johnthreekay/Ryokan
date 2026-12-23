@@ -13,7 +13,8 @@ use std::path::Path;
 
 use sqlx::SqlitePool;
 
-use super::{SeriesFiles, base_name, is_commentary_among, names_a_later_part, read_files, run_of};
+use super::names::Library;
+use super::{SeriesFiles, base_name, is_commentary_among, names_a_later_part, read_for, run_of};
 use crate::models::series::Series;
 use crate::services::grab_commit::GrabSeries;
 use crate::services::media::EpisodeFile;
@@ -47,7 +48,7 @@ pub(crate) struct TakenNames {
 }
 
 impl TakenNames {
-    /// `scanned` is the scan of the whole folder, before [`read_files`].
+    /// `scanned` is the scan of the whole folder, before [`super::read_files`].
     pub(crate) async fn load(
         db: &SqlitePool,
         row: &Series,
@@ -55,14 +56,16 @@ impl TakenNames {
         imports: &ReleaseNames,
     ) -> Self {
         let mistaken = named_by_mistake(scanned, imports);
+        let standing = standing_imports(scanned, imports);
         let others: Vec<EpisodeFile> = scanned
             .iter()
-            .filter(|f| !is_import(imports, f) || mistaken.contains(&f.filename))
+            .filter(|f| !standing.contains(&f.filename))
             .cloned()
             .collect();
         let strangers = others.iter().map(|f| f.filename.clone()).collect();
         let total = i64::from(row.episodes.unwrap_or(0));
-        let read = read_files(db, row.id, total, others).await;
+        let library = Library::default();
+        let read = read_for(db, row.id, Some(row), total, others, &library, true).await;
         let count = monitoring::known_episode_count(db, row, None).await;
         let offset = row.numbering().absolute_offset();
         // The ones that surely count on are read as another episode than
@@ -188,6 +191,17 @@ impl TakenNames {
 
 fn is_import(imports: &ReleaseNames, file: &EpisodeFile) -> bool {
     imports.is_the_import(&file.filename, file.episode_number)
+}
+
+/// The files Ryokan's imports left that are still there, by their path. Each
+/// has the number of its episode in its name. `scanned` is the whole folder.
+pub(super) fn standing_imports(scanned: &[EpisodeFile], imports: &ReleaseNames) -> HashSet<String> {
+    let mistaken = named_by_mistake(scanned, imports);
+    scanned
+        .iter()
+        .filter(|f| is_import(imports, f) && !mistaken.contains(&f.filename))
+        .map(|f| f.filename.clone())
+        .collect()
 }
 
 fn stem(file: &EpisodeFile) -> Option<&OsStr> {

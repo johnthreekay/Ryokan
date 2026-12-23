@@ -57,6 +57,11 @@
 //! downloaded by itself ([`SeriesFiles::maybe`]). An import does not
 //! replace it ([`TakenNames`]).
 //!
+//! A file that Ryokan's own import left has the number of its episode, and
+//! never counts on. A template without the series' name gives it the name of
+//! an old file's kind: `S01E12` is episode 12 beside an `S01E13` that is
+//! episode 2 ([`OwnSeason::imports`]).
+//!
 //! Several files can read as one episode, and one of them by mistake
 //! (`Show - 23 The Origin of Blind Obedience - 2` is episode 23). The one
 //! whose name or import says it best is shown and deleted for it
@@ -144,6 +149,10 @@ pub struct OwnSeason {
     /// The numbers the relation rules give to another entry, whatever the
     /// season (`anime_relations::numbers_elsewhere`).
     elsewhere: &'static [EpisodeRange],
+    /// The files of the folder that Ryokan's imports left, by their path
+    /// (`taken::standing_imports`). Only looked up for a folder with files
+    /// that count on.
+    imports: HashSet<String>,
 }
 
 /// Whose a file is and the episodes it holds, numbered as the series'
@@ -282,6 +291,7 @@ impl OwnSeason {
                     .collect(),
                 others: None,
                 elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
+                imports: HashSet::new(),
                 titles,
             };
         };
@@ -336,6 +346,7 @@ impl OwnSeason {
             placed,
             others,
             elsewhere: anime_relations::numbers_elsewhere(row.anilist_id, offset),
+            imports: HashSet::new(),
             titles,
         }
     }
@@ -533,20 +544,14 @@ impl OwnSeason {
     /// (`S01E12` in a second part of 12 episodes) is read as the ones
     /// beside it are.
     pub fn whose(&self, files: &[EpisodeFile]) -> Vec<Whose> {
-        let mut runs: HashMap<&str, Vec<&EpisodeFile>> = HashMap::new();
-        for file in files {
-            runs.entry(run_of(file)).or_default().push(file);
-        }
-        let counts_on: HashMap<&str, CountsOn> = runs
-            .into_iter()
-            .filter_map(|(run, files)| Some((run, self.counts_on(&files)?)))
-            .collect();
+        let counts_on = self.runs_counting_on(files);
         files
             .iter()
             .map(|file| {
                 let (first, last) = (file.episode_number, file.episode_last);
                 let mut maybe = None;
                 if let Some(run) = counts_on.get(run_of(file))
+                    && !self.imports.contains(&file.filename)
                     && self.is_own_counted_on(run.offset, first, last)
                 {
                     let (first, last) = (first - run.offset, last - run.offset);
@@ -579,6 +584,17 @@ impl OwnSeason {
                     maybe,
                 }
             })
+            .collect()
+    }
+
+    /// The runs of `files` named alike ([`run_of`]) that count on.
+    fn runs_counting_on<'a>(&self, files: &'a [EpisodeFile]) -> HashMap<&'a str, CountsOn> {
+        let mut runs: HashMap<&str, Vec<&EpisodeFile>> = HashMap::new();
+        for file in files {
+            runs.entry(run_of(file)).or_default().push(file);
+        }
+        runs.into_iter()
+            .filter_map(|(run, files)| Some((run, self.counts_on(&files)?)))
             .collect()
     }
 
@@ -1409,9 +1425,13 @@ pub async fn read_files(
         series::get_by_id(db, series_id).await.ok().flatten()
     };
     let library = names::Library::default();
-    read_for(db, series_id, row.as_ref(), known_total, files, &library).await
+    let row = row.as_ref();
+    read_for(db, series_id, row, known_total, files, &library, false).await
 }
 
+/// [`read_files`], for a row and a library that are at hand. `strangers`: none
+/// of the files is an import of Ryokan's, though one can seem to be by its name
+/// (`taken::named_by_mistake`).
 async fn read_for(
     db: &SqlitePool,
     series_id: i64,
@@ -1419,6 +1439,7 @@ async fn read_for(
     known_total: i64,
     mut files: Vec<EpisodeFile>,
     library: &names::Library,
+    strangers: bool,
 ) -> SeriesFiles {
     let (mut named_otherwise, mut another_entrys) = (Vec::new(), Vec::new());
     let mut unplaced = Vec::new();
@@ -1434,11 +1455,18 @@ async fn read_for(
         .iter()
         .chain(&unplaced)
         .any(|f| f.season_number.is_some_and(|s| s > 1) || i64::from(f.episode_last) > known_total);
-    let season = if needs_season {
+    let mut season = if needs_season {
         OwnSeason::load(db, series_id).await
     } else {
         OwnSeason::default()
     };
+    let counts_on = |files: &[EpisodeFile]| !season.runs_counting_on(files).is_empty();
+    if !strangers && (counts_on(&files) || counts_on(&unplaced)) {
+        let lists = [&files, &unplaced, &named_otherwise, &another_entrys];
+        let scanned = lists.map(Vec::as_slice).concat();
+        let history = ReleaseNames::load(db, series_id).await;
+        season.imports = taken::standing_imports(&scanned, &history);
+    }
     let mut read = SeriesFiles {
         another_entrys,
         named_otherwise,
@@ -1997,7 +2025,8 @@ pub async fn read_batch(
     let library = names::Library::default();
     let mut read = HashMap::with_capacity(scans.len());
     for (id, files) in scans {
-        let files = read_for(db, id, rows.get(&id), known_total(id), files, &library).await;
+        let (row, total) = (rows.get(&id), known_total(id));
+        let files = read_for(db, id, row, total, files, &library, false).await;
         read.insert(id, files);
     }
     read

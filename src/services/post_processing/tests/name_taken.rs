@@ -3,6 +3,9 @@
 //! templates whose names do not say enough for `files_to_retire`, and such
 //! a file must be judged and recycled like any other old one.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{
     OLD_BODY, grab_state, landed, library_bodies, run_recording_deletes, tag_of_episode_1,
@@ -10,7 +13,7 @@ use super::import_guards::{
 };
 use super::run_once::{ImportFixture, seed_import_fixture, state_and_reason, write_sources};
 use crate::models::{episode_tags, grabbed_torrents};
-use crate::services::media::EpisodeFile;
+use crate::services::media::{self, EpisodeFile};
 use crate::services::post_processing;
 use crate::services::{anibridge, naming, own_season, source};
 use crate::test_support::{STONE_OCEAN_2, Sequel, YOUJO_SENKI_2, make_sequel};
@@ -838,6 +841,105 @@ async fn an_episode_ryokan_imported_does_not_renumber_the_old_files() {
         let binned: Vec<String> = binned(bin.path()).into_iter().map(|(_, b)| b).collect();
         assert_eq!(binned.first().map(String::as_str), gone, "{hash}");
         assert_eq!(binned.len(), usize::from(gone.is_some()), "{hash}");
+    }
+}
+
+/// The page's file for each episode of `part`, as its name in the season
+/// folder.
+async fn on_the_page(fx: &ImportFixture, part: &Sequel) -> BTreeMap<i32, String> {
+    let files = media::scan_series_folder(fx.media_root.path().to_str().unwrap(), "Show Title");
+    let total = i64::from(part.episodes);
+    let read = own_season::read_files(&fx.db, fx.series_id, total, files.await).await;
+    let read = own_season::surest_first(&fx.db, fx.series_id, read).await;
+    let mut shown = BTreeMap::new();
+    for file in read.shown() {
+        let name = file.filename.trim_start_matches("Season 01/");
+        shown.entry(file.episode_number).or_insert(name.to_string());
+    }
+    shown
+}
+
+/// One old file with TVDB's number, and the last episode, which Ryokan
+/// imports beside it. That stays the last episode on the page and for the
+/// library scan, and so for the import of episode 1.
+#[tokio::test]
+async fn ryokans_own_file_does_not_count_on_with_the_old_ones() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let by_default = naming::DEFAULT_EPISODE_FILE_FORMAT;
+    for (hash, part, template, name, last, old) in [
+        (
+            "own86",
+            &EIGHTY_SIX_2,
+            TAGGED,
+            "86 EIGHTY-SIX Part 2",
+            12,
+            "S01E13.mkv",
+        ),
+        (
+            "ownspy",
+            &SPY_FAMILY_2,
+            TAGGED,
+            "SPY x FAMILY Part 2",
+            13,
+            "S01E14.mkv",
+        ),
+        (
+            "own86default",
+            &EIGHTY_SIX_2,
+            by_default,
+            "86 EIGHTY-SIX Part 2",
+            12,
+            "86 EIGHTY-SIX - S01E13.mkv",
+        ),
+        (
+            "ownspydefault",
+            &SPY_FAMILY_2,
+            by_default,
+            "SPY x FAMILY Part 2",
+            13,
+            "SPY x FAMILY - S01E14.mkv",
+        ),
+    ] {
+        split_season_1(part).await;
+        let title = |n: i32| format!("[Group] {name} - {n:02} (BD 1080p)");
+        let old_path = format!("Season 01/{old}");
+        let file = format!("{}.mkv", title(last));
+        let grab = (title(last), [last]);
+        let grab = (grab.0.as_str(), &grab.1[..]);
+        let (fx, bin) = sequel_download(hash, part, template, grab, &[&file], &[&old_path]).await;
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(grab_state(&fx, fx.grab_id).await, "imported", "{hash}");
+        let imported = landed(&fx).into_iter().find(|name| name != old).unwrap();
+
+        let page = BTreeMap::from([(2, old.to_string()), (last, imported.clone())]);
+        assert_eq!(on_the_page(&fx, part).await, page, "{hash}");
+        post_processing::scan_library_for_unclassified(&fx.state).await;
+        assert_eq!(on_the_page(&fx, part).await, page, "{hash}: after a scan");
+        let tags = episode_tags::get_for_series(&fx.db, fx.series_id).await;
+        let mut filed: Vec<i32> = tags.unwrap().into_keys().collect();
+        filed.sort_unstable();
+        assert_eq!(filed, [2, last], "{hash}");
+
+        // Another file of that name is not the import.
+        let namesake = Path::new(&imported).with_extension("mp4");
+        let namesake = namesake.to_str().unwrap();
+        if template == TAGGED {
+            std::fs::write(season_dir(&fx).join(namesake), "old episode 1").unwrap();
+            let mut with_it = page.clone();
+            with_it.insert(1, namesake.to_string());
+            assert_eq!(on_the_page(&fx, part).await, with_it, "{hash}");
+            std::fs::remove_file(season_dir(&fx).join(namesake)).unwrap();
+        }
+
+        let first = format!("{}.mkv", title(1));
+        let grab = next_download(&fx, &format!("{hash}1"), &title(1), &[1], &[&first]).await;
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(grab_state(&fx, grab).await, "imported", "{hash}");
+        assert_eq!(binned(bin.path()), Vec::new(), "{hash}");
+        let here = landed(&fx);
+        assert_eq!(here.len(), 3, "{hash}: {here:?}");
+        assert!(here.contains(&imported), "{hash}: {here:?}");
     }
 }
 
