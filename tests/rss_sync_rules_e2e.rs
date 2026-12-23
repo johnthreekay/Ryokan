@@ -3418,6 +3418,69 @@ const FINAL_PART_2: Entry = Entry {
     year: 2022,
 };
 
+const SEASON_3: Entry = Entry {
+    id: 99147,
+    romaji: "Shingeki no Kyojin Season 3",
+    english: "Attack on Titan Season 3",
+    episodes: 12,
+    year: 2018,
+};
+const SEASON_3_PART_2: Entry = Entry {
+    id: 104578,
+    romaji: "Shingeki no Kyojin Season 3 Part 2",
+    english: "Attack on Titan Season 3 Part 2",
+    episodes: 10,
+    year: 2019,
+};
+
+/// MiniMTBB counts the show through: `38` to `49` are the first part's, `50`
+/// to `59` the second's. The feed and autobrr take the pack for the second
+/// part, and not one of the first part alone.
+#[tokio::test]
+async fn a_season_numbered_through_the_show_is_taken_for_its_second_part() {
+    let title = "[MiniMTBB] Shingeki no Kyojin S3 (BD 1080p) | Attack on Titan S3";
+    let files = |numbers| {
+        numbered(
+            "[MiniMTBB] Shingeki no Kyojin - ",
+            numbers,
+            " (BD 1080p).mkv",
+        )
+    };
+    for (n, numbers, taken) in [(0xe1, 38..=59, true), (0xe2, 38..=49, false)] {
+        let rig = Rig::new().await;
+        later_part(&rig, &SEASON_3, &SEASON_3_PART_2, (3, 37), true).await;
+        sync_pack(&rig, title, &hash(n), &files(numbers)).await;
+        let expected = if taken { vec![hash(n)] } else { Vec::new() };
+        assert_eq!(rig.client.added(), expected, "{:#?}", rig.decisions().await);
+
+        let rig = Rig::new().await;
+        later_part(&rig, &SEASON_3, &SEASON_3_PART_2, (3, 37), true).await;
+        let link = format!("{}/t/pushed-{n}.torrent", rig.mock.uri());
+        let list = files(if taken { 38..=59 } else { 38..=49 });
+        Mock::given(method("GET"))
+            .and(path(format!("/t/pushed-{n}.torrent")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(torrent_of(title, &list)))
+            .mount(&rig.mock)
+            .await;
+        let cfg = config::Config::default();
+        let pushed = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", &link, None)
+            .await
+            .map(|grab| grab.series.anilist_id);
+        if taken {
+            assert_eq!(pushed, Ok(SEASON_3_PART_2.id));
+        } else {
+            assert_eq!(
+                pushed,
+                Err(
+                    "Its name fits another part of the season as well, and its files don't \
+                     hold this series' episodes"
+                        .to_string()
+                )
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_pack_of_more_than_the_season_or_of_another_part_is_not_taken() {
     let slime = |numbers| {

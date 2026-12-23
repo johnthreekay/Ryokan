@@ -1119,7 +1119,7 @@ pub async fn run_once(state: &AppState) -> Result<UpgradeSummary, String> {
                         &state.db,
                         LogCategory::AutoSearch,
                         &format!(
-                            "Upgrade: {title} {label} passed over a pack that may be an earlier part of the season"
+                            "Upgrade: {title} {label} passed over a pack that may be another part of the season"
                         ),
                         &format!(
                             "{} ({})",

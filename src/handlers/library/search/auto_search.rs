@@ -872,7 +872,7 @@ async fn run_auto_search_targets_with_upgrades(
                             &state.db,
                             LogCategory::AutoSearch,
                             &format!(
-                                "{label}: passed over a pack that may be an earlier part of the season"
+                                "{label}: passed over a pack that may be another part of the season"
                             ),
                             &format!(
                                 "{} ({})",
@@ -882,7 +882,7 @@ async fn run_auto_search_targets_with_upgrades(
                         )
                         .await;
                         passed_over.get_or_insert(
-                            "the pack found may be an earlier part of the season".to_string(),
+                            "the pack found may be another part of the season".to_string(),
                         );
                         continue;
                     }

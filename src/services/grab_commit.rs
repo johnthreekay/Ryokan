@@ -808,10 +808,9 @@ impl GrabSeries {
     ///
     /// The series' own reading, [`Reading::Relative`] for a release in the
     /// series' own numbers ([`Self::numbers_are_own`]), or
-    /// [`Reading::Absolute`] for one that counts on past the series' end
-    /// ([`Self::counts_on_past_the_end`]) or numbers the parts before the
-    /// series and the series itself in one run
-    /// ([`Self::is_numbered_through`]).
+    /// [`Reading::Absolute`] for one that counts on from the entries before
+    /// it ([`Self::counts_on`]) or numbers the parts before the series and
+    /// the series itself in one run ([`Self::is_numbered_through`]).
     pub(crate) fn numbering_of<'a>(
         &self,
         title: &str,
@@ -841,7 +840,7 @@ impl GrabSeries {
         }
         let numbered_through = self.is_numbered_through(&release, &in_files);
         numbers.extend(in_files);
-        let reading = if numbered_through || self.counts_on_past_the_end(&numbers) {
+        let reading = if numbered_through || self.counts_on(&numbers) {
             Reading::Absolute
         } else if self.numbers_are_own(&release, numbers) {
             Reading::Relative
@@ -854,12 +853,15 @@ impl GrabSeries {
         }
     }
 
-    /// [`Numbering::counts_on_past_the_end`] by the episode count the grab
-    /// knows.
-    fn counts_on_past_the_end(&self, numbers: &HashSet<i32>) -> bool {
-        self.numbering
-            .with_own_count(self.episode_count)
-            .counts_on_past_the_end(numbers)
+    /// Whether the bare `numbers` of one release can only count on from the
+    /// entries before the series ([`Numbering::counts_on_past_the_end`], and
+    /// for a later part of a season [`Numbering::runs_into_the_series`]), by
+    /// the episode count the grab knows.
+    fn counts_on(&self, numbers: &HashSet<i32>) -> bool {
+        let numbering = self.numbering.with_own_count(self.episode_count);
+        let is_later_part = self.own_part.is_some() || numbering.tag_season.is_some();
+        numbering.counts_on_past_the_end(numbers)
+            || (is_later_part && numbering.runs_into_the_series(numbers))
     }
 
     /// Whether a pack holds the parts before the series and the series
@@ -1081,9 +1083,8 @@ pub(crate) fn relative_title_episodes(
 /// past `cumulative_prior_episodes` is absolute, judged on its first
 /// number (`fallback_ep_offset`), unless `searched` shows the numbering or
 /// the release counts in the series' own episodes
-/// ([`GrabSeries::numbers_are_own`]). A range that runs past the series' end
-/// says its numbering itself, whatever was searched
-/// ([`GrabSeries::counts_on_past_the_end`]).
+/// ([`GrabSeries::numbers_are_own`]). A range that can only count on says its
+/// numbering itself, whatever was searched ([`GrabSeries::counts_on`]).
 ///
 /// That is `Reading::Either`. A series with one reading reads every bare run
 /// that way, tags aside: a split part's `- 07` is its episode 6 whatever was
@@ -1127,7 +1128,7 @@ fn relative_episodes(
         _ if tag.is_some() => numbering.file_offset(tag, first),
         Reading::Relative => 0,
         Reading::Absolute => series.numbering.file_offset(None, first),
-        Reading::Either if series.counts_on_past_the_end(&numbers) => cumulative,
+        Reading::Either if series.counts_on(&numbers) => cumulative,
         Reading::Either => match searched {
             _ if bound_and_fits => 0,
             Some(ep) if raw.contains(&ep) => 0,
@@ -1405,8 +1406,8 @@ mod tests {
         }
     }
     use crate::test_support::{
-        NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, build_test_app_state, in_memory_pool, seed_sequel,
-        seed_series,
+        NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, TITAN_3_PART_2, build_test_app_state,
+        in_memory_pool, seed_sequel, seed_series,
     };
 
     /// The list handed to auto-expand keeps every file in its place, so a
@@ -2779,6 +2780,63 @@ mod tests {
         ] {
             assert_eq!(read(title, run(38)), Reading::Either, "{title}");
         }
+    }
+
+    /// `38` to `59` for ten episodes after 49: the title says the season and
+    /// no part, and `38` to `49` are past the series' own last number.
+    #[tokio::test]
+    async fn a_pack_that_runs_from_the_first_part_into_the_second_counts_on() {
+        let titan = load_sequel(&TITAN_3_PART_2).await;
+        let read = |numbers: std::ops::RangeInclusive<i32>| {
+            let names: Vec<String> = numbers
+                .map(|n| format!("[MiniMTBB] Shingeki no Kyojin - {n:02} (BD 1080p).mkv"))
+                .collect();
+            titan
+                .numbering_of(
+                    "[MiniMTBB] Shingeki no Kyojin S3 (BD 1080p) | Attack on Titan S3",
+                    names.iter().map(String::as_str),
+                )
+                .reading
+        };
+        assert_eq!(read(38..=59), Reading::Absolute);
+        assert_eq!(read(38..=49), Reading::Either);
+        assert_eq!(read(1..=59), Reading::Either);
+        assert_eq!(read(38..=58), Reading::Either);
+        // A title with the range records the series' episodes alone.
+        assert_eq!(
+            grab_episode_list(
+                "[Group] Shingeki no Kyojin S3 (38-59) [BD 1080p]",
+                &titan,
+                GrabFor::Whole,
+                true
+            ),
+            (1..=10).collect::<Vec<i32>>()
+        );
+    }
+
+    /// The same shape for a series that is no later part: `13` to `36` are
+    /// the 24 episodes of the season after it, counted on from its own 12.
+    #[tokio::test]
+    async fn a_pack_that_can_be_the_next_season_does_not_count_on() {
+        let second = load_sequel(&Sequel {
+            anilist_id: 9402,
+            romaji: "Show Title Season 2",
+            english: "Show Title Season 2",
+            episodes: 12,
+            prequel_id: 9401,
+            prequel_romaji: "Show Title",
+            prequel_english: "Show Title",
+            prequel_episodes: 24,
+        })
+        .await;
+        let names: Vec<String> = (13..=36)
+            .map(|n| format!("[Group] Show Title - {n} [BD 1080p].mkv"))
+            .collect();
+        let read = second.numbering_of(
+            "[Group] Show Title [BD 1080p]",
+            names.iter().map(String::as_str),
+        );
+        assert_eq!(read.reading, Reading::Either);
     }
 
     /// A pack of one season's parts can count from the season's start, and

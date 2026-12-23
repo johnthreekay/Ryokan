@@ -8646,7 +8646,7 @@ async fn the_batch_button_leaves_a_first_parts_pack_for_the_second_part() {
             )
         } else {
             format!(
-                "1 batch release(s) could be an earlier part of the season, for example \
+                "1 batch release(s) could be another part of the season, for example \
                  \"{title}\" (its files don't hold this series' episodes). Interactive search \
                  still lists them."
             )
@@ -8663,6 +8663,41 @@ async fn the_batch_button_goes_on_to_the_pack_that_holds_the_second_part() {
     assert_eq!(pressed.refused, None);
     assert_eq!(pressed.read, [0, 1], "the first part ranks first");
     assert_eq!(pressed.grabbed, [1]);
+}
+
+/// MiniMTBB's third season, numbered through the show: `38` to `49` are the
+/// first part's, `50` to `59` the second's.
+fn numbered_through_the_show(numbers: std::ops::RangeInclusive<i32>) -> Pack {
+    Pack {
+        title: "[MiniMTBB] Shingeki no Kyojin S3 (BD 1080p) | Attack on Titan S3",
+        seeders: 40,
+        files: Some(numbered(
+            "[MiniMTBB] Shingeki no Kyojin - ",
+            numbers,
+            " (BD 1080p).mkv",
+        )),
+    }
+}
+
+#[tokio::test]
+async fn the_batch_button_takes_a_season_numbered_through_the_show() {
+    let _gate = ENV_LOCK.lock().await;
+    let pressed = press_search_batch(&TITAN, 3, &[numbered_through_the_show(38..=59)]).await;
+    assert_eq!(pressed.refused, None);
+    assert_eq!(pressed.read, [0]);
+    assert_eq!(pressed.grabbed, [0]);
+    // The first part alone, one episode short, and a run the import reads
+    // the first part's `01` to `10` of as the second's own.
+    for numbers in [38..=49, 38..=58, 1..=59] {
+        let pack = numbered_through_the_show(numbers.clone());
+        let pressed = press_search_batch(&TITAN, 3, &[pack]).await;
+        assert_eq!(pressed.grabbed, Vec::<usize>::new(), "{numbers:?}");
+        let refused = pressed.refused.expect("nothing was grabbed");
+        assert!(
+            refused.contains("(its files don't hold this series' episodes)"),
+            "{numbers:?}: {refused}"
+        );
+    }
 }
 
 #[tokio::test]

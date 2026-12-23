@@ -250,6 +250,20 @@ pub const STONE_OCEAN_2: Sequel = Sequel {
     prequel_episodes: 12,
 };
 
+/// Ten episodes after the show's 49. TVDB keeps them in one season with the
+/// entry before, so a group's `S3` is `38` to `59`, both parts. The entry
+/// before stands in for the whole show here.
+pub const TITAN_3_PART_2: Sequel = Sequel {
+    anilist_id: 104578,
+    romaji: "Shingeki no Kyojin Season 3 Part 2",
+    english: "Attack on Titan Season 3 Part 2",
+    episodes: 10,
+    prequel_id: 99147,
+    prequel_romaji: "Shingeki no Kyojin Season 3",
+    prequel_english: "Attack on Titan Season 3",
+    prequel_episodes: 49,
+};
+
 /// A finished TV entry's AniList detail, with its names and count.
 pub fn finished_detail(
     id: i64,

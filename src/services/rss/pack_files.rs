@@ -15,7 +15,7 @@ use sqlx::SqlitePool;
 use super::{RssItem, RssSource, item_protocol};
 use crate::models::series::Series;
 use crate::services::download_client::protocol_for_indexer_kind;
-use crate::services::numbering::Numbering;
+use crate::services::numbering::{Numbering, Reading};
 use crate::services::{auto_search, cour_tags, grab_commit, media, torrent_file};
 
 /// File lists kept, all dropped when there are more.
@@ -33,7 +33,7 @@ static LISTS: LazyLock<Mutex<HashMap<String, Listed>>> = LazyLock::new(Mutex::de
 
 type Listed = (Instant, Option<Arc<Vec<String>>>);
 
-/// Why a pack that may be an earlier part of the season is not taken for a
+/// Why a pack that may be another part of the season is not taken for a
 /// later one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackRefusal {
@@ -57,13 +57,13 @@ impl std::fmt::Display for PackRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Its name fits an earlier part of the season as well, and {}",
+            "Its name fits another part of the season as well, and {}",
             self.reason()
         )
     }
 }
 
-/// Whether `item`, a pack whose name fits an earlier part of the season
+/// Whether `item`, a pack whose name fits another part of the season
 /// as well as `row`, holds every episode of `row`. `named` is the range its
 /// title gives (`S01 (14-23)`), empty for most.
 pub(super) async fn check(
@@ -78,8 +78,9 @@ pub(super) async fn check(
     let Some(videos) = videos_of(item).await else {
         return Err(PackRefusal::Unread);
     };
-    // The import's own reading of the download (`cour_tags`), `None` where
-    // it files nothing.
+    // The import's own reading of the download: its season tags
+    // (`cour_tags`), `None` where it files nothing, and its bare numbers as
+    // one pack (`GrabSeries::numbering_of`).
     let release = cour_tags::Release {
         title: &item.title,
         files: &videos,
@@ -89,9 +90,23 @@ pub(super) async fn check(
         is_batch: true,
         left_over: false,
     };
-    match cour_tags::numbering_for(db, row, None, &release).await {
-        Some(numbering) if holds_the_part(row, numbering, &videos) => Ok(()),
-        _ => Err(PackRefusal::OtherFiles),
+    let Some(tags) = cour_tags::numbering_for(db, row, None, &release).await else {
+        return Err(PackRefusal::OtherFiles);
+    };
+    let pack = grab_commit::GrabSeries::of(db, row)
+        .await
+        .numbering_of(&item.title, videos.iter().map(String::as_str));
+    let numbering = match pack.reading {
+        Reading::Absolute => Numbering {
+            reading: pack.reading,
+            ..tags
+        },
+        _ => tags,
+    };
+    if holds_the_part(row, numbering, &videos) {
+        Ok(())
+    } else {
+        Err(PackRefusal::OtherFiles)
     }
 }
 
@@ -129,9 +144,11 @@ fn names_the_part(row: &Series, named: &HashSet<i32>) -> bool {
 /// the import places them. `numbering` is what it reads them with.
 ///
 /// A season's tag counts from its start, and the import leaves the earlier
-/// part's files. A bare number at or below what came before says nothing:
-/// where the import reads the first cour's `- 01` to `- 13` as this series'
-/// own, a pack with one is refused whole.
+/// part's files. So it does with a pack numbered through from an earlier part
+/// into this one (`38` to `59` for ten episodes after 49), read absolute. Any
+/// other bare number at or below what came before says nothing: where the
+/// import reads the first cour's `- 01` to `- 13` as this series' own, a pack
+/// with one is refused whole.
 pub(super) fn holds_the_part(row: &Series, numbering: Numbering, videos: &[String]) -> bool {
     let Some(count) = row.episodes.filter(|count| *count > 0) else {
         return false;

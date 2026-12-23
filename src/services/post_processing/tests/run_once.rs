@@ -16,7 +16,7 @@ use crate::services::download_client::{
 use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
 use crate::test_support::{
-    NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, build_test_app_state, in_memory_pool,
+    NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, TITAN_3_PART_2, build_test_app_state, in_memory_pool,
     record_notifications, seed_sequel, seed_series,
 };
 use async_trait::async_trait;
@@ -3247,6 +3247,37 @@ async fn run_once_leaves_the_first_part_of_a_pack_of_every_part() {
         .collect();
     assert_eq!(landed.library, expected);
     assert_eq!(landed.completed, (1..=26).collect::<Vec<i32>>());
+}
+
+/// A pack numbered from the first part through the second, for the second:
+/// the first part's files stay in the download, and none is an extra past
+/// the second's end. Two of them are as few as a season's extras.
+#[tokio::test]
+async fn run_once_leaves_the_first_part_of_a_season_numbered_through() {
+    let file = |n: i32| format!("[MiniMTBB] Shingeki no Kyojin - {n} (BD 1080p).mkv");
+    let own: Vec<i32> = (1..=10).collect();
+    for first in [38, 48] {
+        let files: Vec<String> = (first..=59)
+            .map(|n| format!("[MiniMTBB] Shingeki no Kyojin S3 (BD 1080p)/{}", file(n)))
+            .collect();
+        let landed = import_a_picked_pack(PickedPack {
+            sequel: &TITAN_3_PART_2,
+            held: &[],
+            held_title: "[Group] Shingeki no Kyojin Season 3 Part 2 [720p][Batch]",
+            title: "[MiniMTBB] Shingeki no Kyojin S3 (BD 1080p) | Attack on Titan S3",
+            picked: (0..files.len()).collect(),
+            files,
+        })
+        .await;
+        let expected: Vec<(String, String)> = own
+            .iter()
+            .map(|ep| (format!("S01E{ep:02}"), file(ep + 49)))
+            .collect();
+        assert_eq!(landed.library, expected, "from {first}");
+        assert_eq!(landed.completed, own, "from {first}");
+        let list = serde_json::to_string(&own).unwrap();
+        assert_eq!(landed.grabs[1], ("imported".to_string(), list));
+    }
 }
 
 /// The part in a bracket of its own, and extras numbered `12` to `14`.

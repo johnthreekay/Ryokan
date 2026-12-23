@@ -519,6 +519,26 @@ impl Numbering {
                 .all(|n| *n > self.offset && self.own_count.is_some_and(|c| n - self.offset <= c))
     }
 
+    /// Whether the bare `numbers` of a pack run from the part before the
+    /// series to the series' last episode: `38` to `59` for ten episodes
+    /// after 49. None of them is a number the series itself has, so the ones
+    /// up to the offset are the earlier part's.
+    ///
+    /// It has to end on that very number, as a run counted from another start
+    /// passes it or stops short. Ask it for a later part of a season only:
+    /// for a second season of 12 after a first of 24, `13` to `36` can be the
+    /// 24 of a third one, counted on from the second.
+    pub fn runs_into_the_series(&self, numbers: &HashSet<i32>) -> bool {
+        let Some(count) = self.own_count.filter(|count| *count > 1) else {
+            return false;
+        };
+        let last = self.offset.saturating_add(count);
+        self.reading == Reading::Either
+            && self.offset > 0
+            && numbers.iter().all(|n| (count + 1..=last).contains(n))
+            && (self.offset..=last).all(|n| numbers.contains(&n))
+    }
+
     /// Whether the bare `numbers` are one run as long as the series, ending
     /// past its count, from a start nothing known explains: `(14-26)` for 13
     /// episodes after 12, whose group counts 13 before them. It is this
@@ -1443,5 +1463,47 @@ mod tests {
         let numbers = release.release_episodes();
         assert!(!numbers.is_empty(), "{title}");
         assert_eq!(numbering.for_release(&release, &numbers), Some(numbering));
+    }
+
+    /// Attack on Titan Season 3 Part 2: ten episodes after 49.
+    #[rstest]
+    #[case::both_parts(38..=59, true)]
+    #[case::from_the_end_of_the_first(48..=59, true)]
+    #[case::the_first_part(38..=49, false)]
+    #[case::the_series_alone(50..=59, false)]
+    #[case::one_episode_short(38..=58, false)]
+    // The group counts one more before it.
+    #[case::one_number_on(39..=60, false)]
+    // `1` to `10` can be its own.
+    #[case::the_whole_show(1..=59, false)]
+    #[case::from_its_own_last_number(10..=59, false)]
+    fn a_pack_runs_into_the_series_past_its_own_numbers(
+        #[case] numbers: std::ops::RangeInclusive<i32>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            after(49, 10).runs_into_the_series(&numbers.collect()),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_pack_runs_into_no_series_that_can_have_its_numbers() {
+        let run = |first, last| (first..=last).collect::<HashSet<i32>>();
+        // As long as what came before, or its count unknown.
+        assert!(!after(12, 12).runs_into_the_series(&run(1, 24)));
+        assert!(!after(12, 12).runs_into_the_series(&run(12, 24)));
+        assert!(!Numbering::either(49).runs_into_the_series(&run(38, 59)));
+        // A film's file is told by its name.
+        assert!(!after(2, 1).runs_into_the_series(&run(2, 3)));
+        // The next entry's 24 counted on from 24 episodes after 26.
+        assert!(!after(26, 24).runs_into_the_series(&run(25, 48)));
+        // Every number is read one way already.
+        let chosen = Numbering::resolve(49, OffsetSource::Walk, NumberingSetting::AniList);
+        assert!(
+            !chosen
+                .with_own_count(Some(10))
+                .runs_into_the_series(&run(38, 59))
+        );
     }
 }

@@ -2383,6 +2383,72 @@ mod tests {
         assert_eq!(recorded, "[]");
     }
 
+    /// A season's pack numbered through both its parts, grabbed for the
+    /// second. The 24 files start right past the second part's twelve, as
+    /// many as the next season has, and none of them is its episode.
+    #[tokio::test]
+    async fn a_pack_of_a_seasons_two_parts_adds_no_later_season() {
+        // The neighbor fetch goes to a dead address.
+        unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+        use crate::test_support::{Sequel, count_series, in_memory_pool, seed_sequel};
+        const SECOND_PART: Sequel = Sequel {
+            anilist_id: 9303,
+            romaji: "Show Title Season 2 Part 2",
+            english: "Show Title Season 2 Part 2",
+            episodes: 12,
+            prequel_id: 9302,
+            prequel_romaji: "Show Title Season 2",
+            prequel_english: "Show Title Season 2",
+            prequel_episodes: 24,
+        };
+        let db = in_memory_pool().await;
+        let second_part = seed_sequel(&db, &SECOND_PART).await;
+        let mut detail = empty_anime_detail(SECOND_PART.anilist_id, SECOND_PART.english, Some(12));
+        for (id, title, episodes, relation) in [
+            (9302, "Show Title Season 2", 12, "PREQUEL"),
+            (9304, "Show Title Season 3", 24, "SEQUEL"),
+        ] {
+            let mut related = related_entry(id, title, Some(episodes));
+            related.relation_type = relation.to_string();
+            detail.relations.push(related);
+        }
+        let title = "[Group] Show Title S2 [BD 1080p]";
+        let grab_id = grabbed_torrents::record_grab(&db, "twoparts", title, second_part, &[], true)
+            .await
+            .unwrap()
+            .unwrap();
+        let files: Vec<String> = (13..=36)
+            .map(|n| format!("[Group] Show Title - {n} [BD 1080p].mkv"))
+            .collect();
+
+        let added = expand_from_files(
+            &db,
+            &files,
+            &detail,
+            second_part,
+            &[],
+            grab_id,
+            title,
+            &unknown_ctx(),
+        )
+        .await;
+
+        assert_eq!(added, 0);
+        assert_eq!(count_series(&db).await, 1);
+        let routes = grabbed_torrents::get_series_routes(&db, grab_id)
+            .await
+            .unwrap();
+        assert!(
+            routes.iter().all(|r| r.series_id == second_part),
+            "{routes:?}"
+        );
+        let grab = grabbed_torrents::get_by_id(&db, grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, (1..=12).collect::<Vec<_>>());
+    }
+
     /// Two one-film parts of a trilogy in the library, the second with the
     /// offset a relations rule gives it, and a sequel relation to the
     /// third. Returns (second, third, the second's detail).

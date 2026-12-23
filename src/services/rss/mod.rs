@@ -1793,7 +1793,7 @@ impl LaterPart {
         })
     }
 
-    /// Whether the pack `title` can be an earlier part of the season and no
+    /// Whether the pack `title` can be another part of the season and no
     /// more, so that its files have to say.
     pub fn is_asked_about(&self, title: &str) -> bool {
         self.meta

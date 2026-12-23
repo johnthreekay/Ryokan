@@ -129,7 +129,7 @@ pub struct GateDiagnostics {
     /// (`identify::names_another_season`), or of earlier ones too
     /// (`identify::holds_an_earlier_season`).
     pub other_season: Vec<(String, &'static str)>,
-    /// Packs that may be an earlier part of the series' season, by their
+    /// Packs that may be another part of the series' season, by their
     /// names, and why their files don't make them the series' own
     /// (`rss::LaterPart`).
     pub earlier_part: Vec<(String, rss::PackRefusal)>,
@@ -415,7 +415,7 @@ impl GateDiagnostics {
                 .collect::<Vec<_>>()
                 .join(", ");
             parts.push(format!(
-                "{} {noun}(s) could be an earlier part of the season, for example {}. Interactive search still lists them.",
+                "{} {noun}(s) could be another part of the season, for example {}. Interactive search still lists them.",
                 self.earlier_part.len(),
                 sample
             ));
@@ -1181,7 +1181,7 @@ pub struct LaterPartPacks {
 }
 
 impl LaterPartPacks {
-    /// Why `pack` is not taken: by its name it may be an earlier part, and
+    /// Why `pack` is not taken: by its name it may be another part, and
     /// its files don't make it the series'. `Err(None)` when enough file
     /// lists were read already. A SeaDex pick is curated for the series and
     /// not asked.
