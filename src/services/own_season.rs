@@ -52,9 +52,10 @@
 //! series' own numbering or an earlier entry has. Otherwise every file
 //! keeps its number, and so it does where a number is the next part's or
 //! an OVA's (`Hataraku Maou-sama!! 15` after 12 episodes). Where that
-//! cannot be ruled out, the file is read as its name says (shown,
-//! replaced and deleted under that number only), and the episode it may
-//! hold is not downloaded by itself ([`SeriesFiles::maybe`]).
+//! cannot be ruled out, the file is read as its name says (shown and
+//! deleted under that number only), and the episode it may hold is not
+//! downloaded by itself ([`SeriesFiles::maybe`]). An import does not
+//! replace it ([`TakenNames`]).
 //!
 //! Several files can read as one episode, and one of them by mistake
 //! (`Show - 23 The Origin of Blind Obedience - 2` is episode 23). The one
@@ -75,6 +76,7 @@
 //! library kept under season folders keeps its files on the pages.
 
 mod names;
+mod taken;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -93,6 +95,8 @@ use crate::services::post_processing::{self, ReleaseNames, franchise_of, single_
 use crate::services::release_title::SeriesAnchors;
 use crate::services::source::UpgradeRejection;
 use crate::services::{anibridge, grab_commit, monitoring, release_title};
+
+pub(crate) use taken::TakenNames;
 
 /// A series' season as the tags of its files are read by it. The default
 /// knows nothing: a later season's tag is unclear.

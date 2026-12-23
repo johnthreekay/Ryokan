@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -1141,7 +1141,7 @@ pub(crate) async fn split_by_own_name(
                     !leaves_the_season_out(row, name)
                         && name_is_the_series(franchise.as_deref(), name, season.is_later())
                 };
-                imports.imported_for_sure(f)
+                imports.is_the_import(&f.filename, f.episode_number)
                     || is_the_series(&f.filename)
                     || without_the_titles_brackets(&titles, &f.filename)
                         .is_some_and(|name| is_the_series(&name))
@@ -1167,19 +1167,37 @@ pub(crate) async fn files_to_retire(
     slot: &str,
 ) -> Vec<media::EpisodeFile> {
     let (named, others) = split_by_own_name(db, row, files).await;
-    for f in others {
-        logger::info(
-            db,
-            log,
-            &format!(
-                "Left '{}' in the folder of '{}': its name does not say it is this series' {}",
-                f.filename, row.title, slot
-            ),
-            "",
-        )
-        .await;
+    for f in &others {
+        log_left_in_folder(db, log, row, f, slot, false).await;
     }
     named
+}
+
+/// Say that an import of `slot` left `file` where it is: for its name, or
+/// because it is `unsure` which episode it is (`own_season::TakenNames`).
+pub(crate) async fn log_left_in_folder(
+    db: &sqlx::SqlitePool,
+    log: LogCategory,
+    row: &series::Series,
+    file: &media::EpisodeFile,
+    slot: &str,
+    unsure: bool,
+) {
+    let why = if unsure {
+        "it may not be this series'"
+    } else {
+        "its name does not say it is this series'"
+    };
+    logger::info(
+        db,
+        log,
+        &format!(
+            "Left '{}' in the folder of '{}': {why} {slot}",
+            file.filename, row.title
+        ),
+        "",
+    )
+    .await;
 }
 
 pub(crate) fn requires_episode_map_preflight(is_batch: bool, video_file_count: usize) -> bool {
@@ -2485,6 +2503,12 @@ pub(crate) enum ImportOutcome {
     CannotRetire {
         reason: String,
     },
+    /// The library file at the name the new one gets is not known to be the
+    /// same episode, so it is neither replaced nor overwritten. Nothing was
+    /// placed; the grab waits for the name.
+    NameTaken {
+        file: PathBuf,
+    },
 }
 
 /// Why [`import_torrent`] has no outcome.
@@ -3421,7 +3445,13 @@ async fn import_torrent(
 
     // Set when the media root went away while the pass was filing.
     let mut library_gone = false;
-    for (file_idx, file) in &video_files {
+    let mut to_file: VecDeque<_> = video_files.iter().collect();
+    // The files put off for a held name, and how many had landed by then.
+    let mut put_off: HashMap<usize, usize> = HashMap::new();
+    // Each series' folder as it was before the pass changed it.
+    let mut folders_before: HashMap<i64, crate::services::own_season::TakenNames> = HashMap::new();
+    while let Some(next) = to_file.pop_front() {
+        let (file_idx, file) = next;
         debug_assert!(!unsafe_video_indices.contains(file_idx));
         // A share that drops mid-pack ends the pass: what landed stays,
         // the rest stays in the download.
@@ -4022,11 +4052,17 @@ async fn import_torrent(
         // file's, whatever the extension, or the one it has for the old
         // file's quality and group (`named_by_the_template`). Without the
         // series' name (`{episode.number:00}{ext}`) it reads as nothing
-        // alone. A file under exactly the new one's name is among them
-        // whatever the scan makes of it: unlisted it would be overwritten,
-        // unjudged and past the recycle bin.
+        // alone, and that is enough unless the file is known to be something
+        // else (`TakenNames`) or another one says by its own name that it is
+        // the episode. A file at exactly the new one's name is then not
+        // replaced, and nothing can be placed over it (`name_held`). Else it
+        // is among them even when the scan reads nothing off it: unlisted it
+        // would be overwritten, unjudged and past the recycle bin.
         // NFOs and subtitles go with their file through the recycle bin's
         // companion sweep. A `.strm` stub counts as the episode's file.
+        let mut name_held = false;
+        // The files read as the episode that may be another one.
+        let mut left_unsure: Vec<PathBuf> = Vec::new();
         let existing_for_ep: Vec<(PathBuf, media::EpisodeSpan)> = {
             let series_root = Path::new(&cfg.media_root).join(&ctx.folder_name);
             let files = media::scan_series_folders_batch(
@@ -4036,22 +4072,79 @@ async fn import_torrent(
             .await
             .remove(&ctx.series.id)
             .unwrap_or_default();
-            let total = i64::from(ctx.series.episodes.unwrap_or(0));
-            let mut holding =
-                crate::services::own_season::read_files(&state.db, ctx.series.id, total, files)
-                    .await
-                    .own;
-            holding.retain(|f| {
-                f.episode_number <= ep_last
-                    && f.episode_last >= ep_num
-                    && series_root.join(&f.filename) != dest_video
-            });
-            let new_name = dest_video.with_extension("");
             let names = ReleaseNames::load(&state.db, ctx.series.id).await;
-            let (mut existing, others): (Vec<_>, Vec<_>) = holding.into_iter().partition(|f| {
+            let known = match folders_before.entry(ctx.series.id) {
+                std::collections::hash_map::Entry::Occupied(read) => read.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                    crate::services::own_season::TakenNames::load(
+                        &state.db,
+                        &ctx.series,
+                        &files,
+                        &names,
+                    )
+                    .await,
+                ),
+            };
+            let is_else =
+                |path: &str| known.is_something_else(path, ep_num..=ep_last, &files, &names);
+            let (unsure, holding): (Vec<_>, Vec<_>) = known
+                .own(&files, &names)
+                .into_iter()
+                .filter(|f| f.episode_number <= ep_last && f.episode_last >= ep_num)
+                .partition(|f| is_else(&f.filename));
+            let new_name = dest_video.with_extension("");
+            let (by_template, mut others): (Vec<_>, Vec<_>) = holding.into_iter().partition(|f| {
                 series_root.join(&f.filename).with_extension("") == new_name
                     || named_by_the_template(cfg, ctx, &names, f, &joined_titles(f.episodes()))
             });
+            // Links are not followed, and only "not found" means the name is
+            // free: a link whose drive is offline is still the episode's
+            // file, and placing the new one would replace the link.
+            let taken = match tokio::fs::symlink_metadata(&dest_video).await {
+                Ok(meta) => !meta.is_dir(),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            };
+            let mut existing: Vec<media::EpisodeFile> = Vec::new();
+            if taken || !by_template.is_empty() {
+                let own_name = dest_video
+                    .strip_prefix(&series_root)
+                    .unwrap_or(&dest_video)
+                    .to_string_lossy();
+                let (named, unread) = split_by_own_name(&state.db, &ctx.series, by_template).await;
+                let (others_named, _) =
+                    split_by_own_name(&state.db, &ctx.series, others.clone()).await;
+                let one_says_it = !named.is_empty() || !others_named.is_empty();
+                let is_ours = |path: &str| {
+                    !one_says_it || known.is_the_import(path, ep_num..=ep_last, &names)
+                };
+                let (ours, not_ours): (Vec<_>, Vec<_>) =
+                    unread.into_iter().partition(|f| is_ours(&f.filename));
+                existing.extend(named);
+                existing.extend(ours);
+                name_held = taken
+                    && !existing.iter().any(|f| f.filename == own_name)
+                    && (is_else(&own_name) || !is_ours(&own_name));
+                if name_held {
+                    // A wait comes back every tick, so no line for each file
+                    // that stays.
+                    existing.extend(others_named);
+                    others.clear();
+                } else {
+                    others.extend(not_ours);
+                }
+            }
+            for f in unsure.iter().filter(|_| !name_held) {
+                log_left_in_folder(
+                    &state.db,
+                    LogCategory::PostProcess,
+                    &ctx.series,
+                    f,
+                    &slot,
+                    true,
+                )
+                .await;
+            }
+            left_unsure.extend(unsure.iter().map(|f| series_root.join(&f.filename)));
             existing.extend(
                 files_to_retire(
                     &state.db,
@@ -4065,15 +4158,9 @@ async fn import_torrent(
             let mut existing: Vec<(PathBuf, media::EpisodeSpan)> = existing
                 .into_iter()
                 .map(|f| (series_root.join(&f.filename), f.span()))
+                .filter(|(path, _)| *path != dest_video)
                 .collect();
-            // Links are not followed, and only "not found" means the name is
-            // free: a link whose drive is offline is still the episode's
-            // file, and placing the new one would replace the link.
-            let taken = match tokio::fs::symlink_metadata(&dest_video).await {
-                Ok(meta) => !meta.is_dir(),
-                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-            };
-            if taken {
+            if taken && !name_held {
                 let span = media::EpisodeSpan {
                     season: Some(season),
                     first: ep_num,
@@ -4085,6 +4172,18 @@ async fn import_torrent(
             }
             existing
         };
+        // The file at the name can be the one another file of the pack
+        // replaces, so the rest go first, and again as long as some of them
+        // land: the one it waits for may itself wait for a name. Not settled
+        // until it is its turn again: the pass can stop before.
+        if name_held
+            && !to_file.is_empty()
+            && put_off.insert(*file_idx, imported_count) != Some(imported_count)
+        {
+            settled.remove(file_idx);
+            to_file.push_back(next);
+            continue;
+        }
 
         // The file is in the library already (same inode or same bytes: a
         // release grabbed again). It is no upgrade of itself: it stays
@@ -4095,6 +4194,8 @@ async fn import_torrent(
             let candidates: Vec<PathBuf> = existing_for_ep
                 .iter()
                 .map(|(path, _)| path.clone())
+                .chain(left_unsure)
+                .chain(name_held.then(|| dest_video.clone()))
                 .collect();
             tokio::task::spawn_blocking(move || {
                 candidates
@@ -4343,6 +4444,41 @@ async fn import_torrent(
             refused_by_settings |= rejection.rests_on_settings();
             not_upgrades.extend(refused.iter().copied());
             failed_episodes.extend(refused);
+            continue;
+        }
+        if name_held && already_there.is_none() {
+            // Once some of a pack is dealt with, the pass is never repeated for
+            // the rest.
+            if imported_count + specials_imported == 0
+                && failed_episodes.is_empty()
+                && specials_refused.is_empty()
+            {
+                return Ok(ImportOutcome::NameTaken { file: dest_video });
+            }
+            let reason = format!(
+                "{} in the library has the name it would get, and is not known to be {}",
+                dest_video.display(),
+                slot
+            );
+            logger::warn(
+                &state.db,
+                LogCategory::PostProcess,
+                &format!(
+                    "Import of '{}' for '{}' skipped: another video has the name it would get",
+                    filename_only, ctx.series.title
+                ),
+                &format!("existing={} grab_id={}", dest_video.display(), grab.id),
+            )
+            .await;
+            crate::services::notifications::emit_import_failed(
+                state,
+                target_series_id,
+                Some(ep_num),
+                &src.display().to_string(),
+                &reason,
+            )
+            .await;
+            failed_episodes.extend(resolved.episodes());
             continue;
         }
         // The preflight asked this for a whole pack. Once a file of the
@@ -6187,6 +6323,43 @@ async fn import_pending(
                         &grab.torrent_name,
                         &format!(
                             "the file it replaces can't be moved out of the library ({reason}). The import waits and is tried again until it can"
+                        ),
+                    )
+                    .await;
+                }
+            }
+            Ok(ImportOutcome::NameTaken { file }) => {
+                // The library's side too: only a person can say what that
+                // file is.
+                let _ = grabbed_torrents::restart_stall_clock(&state.db, grab.id).await;
+                if logger::first_in_window(
+                    &format!(
+                        "import-name-taken:{}:{}:{}",
+                        grab.id, grab.hash, grab.grabbed_at
+                    ),
+                    std::time::Duration::from_secs(24 * 3600),
+                ) {
+                    let file = file.display();
+                    logger::warn(
+                        &state.db,
+                        LogCategory::PostProcess,
+                        &format!(
+                            "Import waiting for '{}': another video has the name its file would get",
+                            grab.torrent_name
+                        ),
+                        &format!(
+                            "{file} is not known to be the same episode. It is imported once that file is renamed or deleted, or the episode file template changes. hash={}",
+                            grab.hash
+                        ),
+                    )
+                    .await;
+                    crate::services::notifications::emit_import_failed(
+                        state,
+                        grab.series_id,
+                        grab.episode_numbers.first().copied(),
+                        &grab.torrent_name,
+                        &format!(
+                            "{file} in the library has the name its file would get, and is not known to be the same episode. The import waits until you rename or delete that file, or change the episode file template"
                         ),
                     )
                     .await;

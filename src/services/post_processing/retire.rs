@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{ResolvedEpisode, files_same_content, files_share_inode, split_by_own_name};
+use super::{
+    ReleaseNames, ResolvedEpisode, files_same_content, files_share_inode, split_by_own_name,
+};
 use crate::models::grabbed_torrents::{self, GrabbedTorrent};
 use crate::models::{config, episode_tags, series};
+use crate::services::own_season::TakenNames;
 use crate::services::{media, recycle};
 
 /// How long after an old file refused to leave the library its upgrade is
@@ -158,9 +161,6 @@ async fn replaced_by_a_pack(
     claimed: &[Claimed<'_>],
     only_upgrades: bool,
 ) -> Vec<Replacing> {
-    let overlaps = |f: &media::EpisodeFile, slot: &ResolvedEpisode| {
-        f.episode_number <= slot.episode_last && f.episode_last >= slot.episode
-    };
     let mut replacing = Vec::new();
     let series_ids: BTreeSet<i64> = claimed.iter().map(|c| c.series_id).collect();
     for series_id in series_ids {
@@ -172,11 +172,15 @@ async fn replaced_by_a_pack(
         }
         let claimed = || claimed.iter().filter(|c| c.series_id == series_id);
         let files = media::scan_series_folder(media_root, &row.folder_name).await;
-        let total = i64::from(row.episodes.unwrap_or(0));
-        let mut held = crate::services::own_season::read_files(db, series_id, total, files)
-            .await
-            .own;
-        held.retain(|f| claimed().any(|c| overlaps(f, c.slot)));
+        let imports = ReleaseNames::load(db, series_id).await;
+        let known = TakenNames::load(db, &row, &files, &imports).await;
+        let is_in = |f: &media::EpisodeFile, slot: &ResolvedEpisode| {
+            f.episode_number <= slot.episode_last
+                && f.episode_last >= slot.episode
+                && !known.is_something_else(&f.filename, slot.episodes(), &files, &imports)
+        };
+        let mut held = known.own(&files, &imports);
+        held.retain(|f| claimed().any(|c| is_in(f, c.slot)));
         let (named, _) = split_by_own_name(db, &row, held).await;
         if named.is_empty() {
             continue;
@@ -196,8 +200,7 @@ async fn replaced_by_a_pack(
             ..
         } in claimed()
         {
-            let there: Vec<&media::EpisodeFile> =
-                named.iter().filter(|f| overlaps(f, slot)).collect();
+            let there: Vec<&media::EpisodeFile> = named.iter().filter(|f| is_in(f, slot)).collect();
             let covers_more = |f: &&media::EpisodeFile| {
                 f.episode_number < slot.episode || f.episode_last > slot.episode_last
             };

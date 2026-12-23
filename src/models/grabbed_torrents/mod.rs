@@ -2756,6 +2756,24 @@ pub async fn titles_for_series(
     Ok(titles.into_iter().collect())
 }
 
+/// [`titles_for_series`] for the grabs that are still under way.
+pub async fn titles_under_way_for_series(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<std::collections::HashSet<String>, sqlx::Error> {
+    let titles: Vec<String> = sqlx::query_scalar(
+        "SELECT torrent_name FROM grabbed_torrents WHERE series_id = ?1 AND state = 'pending'
+         UNION
+         SELECT g.torrent_name FROM grabbed_torrents g
+         JOIN grabbed_torrent_series r ON r.grab_id = g.id
+         WHERE r.series_id = ?1 AND g.state = 'pending'",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await?;
+    Ok(titles.into_iter().collect())
+}
+
 /// Remove a grabbed torrent record entirely.
 pub async fn remove(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM grabbed_torrents WHERE id = ?")

@@ -3217,23 +3217,15 @@ async fn run_once_counts_a_second_part_on_from_the_first() {
 
 /// The whole show in one run, grabbed for its second part: `01` to `12` are
 /// the first part's and stay where they are, and the good 13 and 14 in the
-/// library make way for the second part's own.
+/// library make way for the second part's own. With no group in the title the
+/// history has none for the files that landed, and they are the pack's all the
+/// same.
 #[tokio::test]
 async fn run_once_leaves_the_first_part_of_a_pack_of_every_part() {
-    let title = "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) \
-                 [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]";
+    use crate::services::release_title::release_fields;
     let files: Vec<String> = (1..=38)
         .map(|n| format!("Stone Ocean/JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n:02}.mkv"))
         .collect();
-    let landed = import_a_picked_pack(PickedPack {
-        sequel: &STONE_OCEAN_2,
-        held: &[13, 14],
-        held_title: "[Group] JoJo no Kimyou na Bouken - Stone Ocean Part 3 [720p][Batch]",
-        title,
-        picked: (0..files.len()).collect(),
-        files,
-    })
-    .await;
     let expected: Vec<(String, String)> = (1..=26)
         .map(|ep| {
             (
@@ -3245,8 +3237,30 @@ async fn run_once_leaves_the_first_part_of_a_pack_of_every_part() {
             )
         })
         .collect();
-    assert_eq!(landed.library, expected);
-    assert_eq!(landed.completed, (1..=26).collect::<Vec<i32>>());
+    for (title, group) in [
+        (
+            "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) \
+             [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]",
+            "Anime Time",
+        ),
+        (
+            "JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) (BD 1080p) [Batch]",
+            "",
+        ),
+    ] {
+        assert_eq!(release_fields(title).group, group);
+        let landed = import_a_picked_pack(PickedPack {
+            sequel: &STONE_OCEAN_2,
+            held: &[13, 14],
+            held_title: "[Group] JoJo no Kimyou na Bouken - Stone Ocean Part 3 [720p][Batch]",
+            title,
+            picked: (0..files.len()).collect(),
+            files: files.clone(),
+        })
+        .await;
+        assert_eq!(landed.library, expected, "{title}");
+        assert_eq!(landed.completed, (1..=26).collect::<Vec<i32>>(), "{title}");
+    }
 }
 
 /// A pack numbered from the first part through the second, for the second:

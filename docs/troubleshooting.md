@@ -42,6 +42,8 @@ If it still can't find or read the files after 24 hours, Ryokan marks the downlo
 
 If the problem is your library, Ryokan waits as long as it takes and imports once it is fixed. That covers a media root that is missing, like a network share that isn't mounted, a full disk, and a folder Ryokan can't write to. See [The library's disk or share isn't mounted](#the-librarys-disk-or-share-isnt-mounted).
 
+Ryokan also waits when another video in the series folder already has the name the new file would get, and it isn't sure that it's the same episode. This can happen if your **Episode file** template leaves out the series name and the series is a second part: if your files are numbered through from the first part, `S01E12` can be its first episode. **System → Logs** names the file. If it's another episode, rename it to that episode's own number. If it's the same one, delete it. You can also add `{series.title}` to the template under Settings → General. Ryokan then imports the download.
+
 ### The library's disk or share isn't mounted
 
 A share that isn't mounted often leaves an empty folder in its place. If your media root is missing or empty, or holds far fewer folders than it did, Ryokan takes it for an unmounted share. Until the library is back:
