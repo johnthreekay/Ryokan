@@ -1197,6 +1197,17 @@ mod tests {
         let err = validate_path(in_bin.to_str().unwrap(), &policy).unwrap_err();
         assert!(err.contains("inside the recycle bin"), "{err}");
 
+        // Named through a link in the settings, the library is still the
+        // folder the script is in.
+        let link = dir.path().join("media-link");
+        std::os::unix::fs::symlink(&library, &link).unwrap();
+        let linked = PathPolicy {
+            media_root: link.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let err = validate_path(in_library.to_str().unwrap(), &linked).unwrap_err();
+        assert!(err.contains("inside the media library"), "{err}");
+
         // A sibling folder whose name merely starts the same is fine.
         let beside = dir.path().join("media-scripts");
         std::fs::create_dir_all(&beside).unwrap();
@@ -1929,7 +1940,11 @@ echo "to stderr" >&2"#,
             .unwrap();
         }
 
-        for refused in [&single, &inside] {
+        // A link of the user's own to a downloaded file is that file.
+        let link = dir.path().join("link.sh");
+        std::os::unix::fs::symlink(&single, &link).unwrap();
+
+        for refused in [&single, &inside, &link] {
             let err = check_path(&db, refused.to_str().unwrap())
                 .await
                 .unwrap_err();

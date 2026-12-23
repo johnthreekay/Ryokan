@@ -286,8 +286,9 @@ async fn an_imported_episode_whose_file_is_gone_stops_counting_as_downloaded() {
 }
 
 /// What the scan can't tell is kept: a download finished with
-/// post-processing off has no library file by design, and a series folder
-/// that is a link to nowhere is on a disk that went away.
+/// post-processing off has no library file by design, a folder that can't
+/// be looked at is not one that is gone, and a season or series folder that
+/// is a link to nowhere is on a disk that went away.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
@@ -308,11 +309,25 @@ async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
     lib.scan().await;
     assert_eq!(lib.tag(3).await.unwrap().0, "completed");
 
-    std::fs::remove_dir_all(lib.series_dir()).unwrap();
-    std::os::unix::fs::symlink(lib.media_root.path().join("gone"), lib.series_dir()).unwrap();
+    // Listed, but not entered.
+    let set_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(lib.media_root.path(), mode).unwrap();
+    };
+    set_mode(0o600);
     lib.scan().await;
+    set_mode(0o755);
     assert_eq!(lib.tag(1).await.unwrap().0, "completed");
-    assert_eq!(lib.tag(3).await.unwrap().0, "completed");
+
+    for folder in [lib.series_dir().join("Season 01"), lib.series_dir()] {
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(lib.media_root.path().join("gone"), &folder).unwrap();
+        lib.scan().await;
+        for episode in [1, 3] {
+            assert_eq!(lib.tag(episode).await.unwrap().0, "completed");
+        }
+    }
 }
 
 /// A series whose whole folder was deleted outside Ryokan, or that a restored

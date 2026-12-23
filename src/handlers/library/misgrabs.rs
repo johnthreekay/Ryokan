@@ -769,6 +769,27 @@ mod tests {
         );
     }
 
+    /// Failed since it was flagged (it stopped importing, or a person marked
+    /// it), it is no longer in the client.
+    #[tokio::test]
+    async fn restore_on_a_flagged_row_that_failed_since_adds_it_again() {
+        let db = in_memory_pool().await;
+        let sid = seed(&db).await;
+        let id = flagged_misgrab(&db, sid).await;
+        crate::test_support::mark_failed(&db, id, "import_stalled")
+            .await
+            .unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        let resp = restore_misgrab(State(state), HxRequest(true), Path(id)).await;
+        assert!(trigger(&resp).contains("\"ok\":true"), "{}", trigger(&resp));
+        assert_eq!(client.add_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            grabbed_torrents::get_all_pending(&db).await.unwrap().len(),
+            1
+        );
+    }
+
     #[tokio::test]
     async fn dismiss_sets_reviewed_at_and_keeps_failed_state() {
         let db = in_memory_pool().await;

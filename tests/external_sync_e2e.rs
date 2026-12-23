@@ -669,6 +669,7 @@ async fn a_failed_entry_is_retried_by_the_next_delta_pass_and_nothing_else_is() 
     let retried = series::get_by_anilist_id(&db, FAILS).await.unwrap();
     let removed = series::get_by_anilist_id(&db, FINE).await.unwrap();
     let third = external_sync::tick_once(&state).await.expect("third pass");
+    let unchanged = series::get_by_anilist_id(&db, FAILS).await.unwrap();
 
     unsafe {
         std::env::remove_var("RYOKAN_ANILIST_API_BASE");
@@ -681,6 +682,11 @@ async fn a_failed_entry_is_retried_by_the_next_delta_pass_and_nothing_else_is() 
     assert!(second.contains("[delta]"), "{second}");
     assert!(removed.is_none(), "added a removed series again: {second}");
     assert!(third.contains("kept 0"), "retried once it is in: {third}");
+    assert_eq!(
+        unchanged.map(|row| row.monitor_mode).as_deref(),
+        Some(MonitorMode::All.as_str()),
+        "read as taken off the list: {third}"
+    );
 }
 
 /// A Plan to Watch entry the AniList mappings don't have yet is added from

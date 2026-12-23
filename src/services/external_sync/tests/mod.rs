@@ -1028,6 +1028,57 @@ async fn detect_removals_downgrades_missing_synced_series() {
     );
 }
 
+/// A delta pass over a MAL list has none of the entries that didn't change.
+/// Only a full one reads a missing entry as taken off the list.
+#[tokio::test]
+async fn a_mal_delta_pass_takes_nothing_off_the_list() {
+    let db = crate::test_support::in_memory_pool().await;
+    seed_account_id(&db, 1, "mal").await;
+    let id = crate::test_support::seed_series(&db, 100, "Show").await;
+    force_synced_from(&db, id, 1).await;
+    force_monitor_mode(&db, id, MonitorMode::All).await;
+    let account = external_accounts::ExternalAccount {
+        id: 1,
+        provider: external_accounts::PROVIDER_MAL.to_string(),
+        provider_user_id: "user-1".to_string(),
+        username: "user-1".to_string(),
+        access_token: String::new(),
+        refresh_token: String::new(),
+        access_token_expires_at: None,
+        score_format: String::new(),
+        list_last_synced_at: None,
+        list_full_resync_at: None,
+        linked_at: 0,
+        import_watching: true,
+        import_planning: true,
+        import_paused: false,
+        import_dropped: false,
+        import_completed: false,
+        skip_already_watched: false,
+        last_sync_deferred_count: 0,
+        last_sync_auth_failed: false,
+        sync_failed_entries: String::new(),
+    };
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+    let now = 1_700_000_900;
+
+    for (cursor, listed, expected) in [
+        (
+            Some(1_700_000_000),
+            vec![mal_entry(5, "watching")],
+            MonitorMode::All,
+        ),
+        (None, Vec::new(), MonitorMode::None),
+    ] {
+        let is_full = cursor.is_none();
+        merge_mal_list(&state, account.clone(), listed, cursor, is_full, now)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, expected.as_str(), "full pass: {is_full}");
+    }
+}
+
 #[tokio::test]
 async fn detect_removals_leaves_manually_added_series_alone() {
     // A series added by hand (no synced-from account) is never touched.

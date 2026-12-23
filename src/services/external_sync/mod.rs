@@ -472,7 +472,18 @@ async fn sync_mal(
         }
         Err(mal::MalFetchError::Other(msg)) => return Err(format!("MAL fetch failed: {msg}")),
     };
+    merge_mal_list(state, account, entries, delta_cursor, is_full_sync, now).await
+}
 
+/// `sync_mal` from the fetched list on.
+async fn merge_mal_list(
+    state: &AppState,
+    account: external_accounts::ExternalAccount,
+    entries: Vec<mal::MalAnimeListEntry>,
+    delta_cursor: Option<i64>,
+    is_full_sync: bool,
+    now: i64,
+) -> Result<PassReport, String> {
     let raw_total = entries.len();
     let prefs = ImportPreferences {
         import_watching: account.import_watching,

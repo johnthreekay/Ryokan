@@ -725,6 +725,32 @@ mod tests {
         assert_eq!(stale_chain_entries(&db, &root, &excluded).await, [200, 300]);
     }
 
+    /// Added while AniList was down, the sequel is a MAL row. The check gives
+    /// it its AniList id and leaves the mode its owner chose.
+    #[tokio::test]
+    async fn a_sequel_in_the_library_as_a_mal_row_keeps_its_mode() {
+        let state = crate::test_support::build_test_app_state(
+            crate::test_support::in_memory_pool().await,
+            None,
+        );
+        let db = &state.db;
+        let s1 = crate::test_support::seed_series(db, 100, "Season 1").await;
+        series_edge(db, s1, sequel(200, "NOT_YET_RELEASED")).await;
+        let mal_row = crate::test_support::seed_series(db, -100_200, "Season 2").await;
+        sqlx::query("UPDATE series SET mal_id = 100200 WHERE id = ?")
+            .bind(mal_row)
+            .execute(db)
+            .await
+            .unwrap();
+        set_mode(db, mal_row, MonitorMode::All).await;
+        set_mode(db, s1, MonitorMode::FutureSeasons).await;
+
+        assert_eq!(check_series_with(&state, s1, no_hydration).await, 0);
+
+        let row = series::get_by_id(db, mal_row).await.unwrap().unwrap();
+        assert_eq!((row.anilist_id, row.monitor_mode.as_str()), (200, "all"));
+    }
+
     #[tokio::test]
     async fn the_check_adds_the_sequel_with_future_episodes_pinned() {
         let state = crate::test_support::build_test_app_state(
