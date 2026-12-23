@@ -70,8 +70,8 @@ impl FolderPlan {
     pub(super) fn kept_because(&self) -> String {
         match self.others {
             0 => "part of it could not be read".to_string(),
-            1 => "1 other video in it may belong to another season".to_string(),
-            n => format!("{n} other videos in it may belong to another season"),
+            1 => "1 other video in it may belong to another season or show".to_string(),
+            n => format!("{n} other videos in it may belong to another season or show"),
         }
     }
 }
@@ -1554,7 +1554,7 @@ mod shared_folder_tests {
                     dialog,
                     format!(
                         "Its 2 episode files (2 KiB) {how}. The series folder stays: \
-                         3 other videos in it may belong to another season."
+                         3 other videos in it may belong to another season or show."
                     )
                 );
 
@@ -1563,7 +1563,7 @@ mod shared_folder_tests {
                 assert_eq!(answer["folder"], "kept", "{answer}");
                 assert_eq!(
                     answer["folder_detail"],
-                    "3 other videos in it may belong to another season"
+                    "3 other videos in it may belong to another season or show"
                 );
                 if bin {
                     let bin = library.root.path().join("bin");
@@ -1620,7 +1620,7 @@ mod shared_folder_tests {
                     library.dialog().await,
                     format!(
                         "Its 2 episode files (2 KiB) {how}. The series folder stays: \
-                         2 other videos in it may belong to another season."
+                         2 other videos in it may belong to another season or show."
                     )
                 );
                 if bulk {
@@ -1664,7 +1664,7 @@ mod shared_folder_tests {
                 assert!(outcome.failed[0].removed, "{outcome:?}");
                 assert_eq!(
                     outcome.failed[0].reason,
-                    "series folder kept: 3 other videos in it may belong to another season"
+                    "series folder kept: 3 other videos in it may belong to another season or show"
                 );
             } else {
                 assert_eq!(outcome.succeeded, [library.id], "{outcome:?}");
@@ -1695,7 +1695,7 @@ mod shared_folder_tests {
         assert_eq!(
             library.dialog().await,
             "Its 12 episode files (12 KiB) will be deleted from disk. The series folder stays: \
-             13 other videos in it may belong to another season."
+             13 other videos in it may belong to another season or show."
         );
         assert_eq!(library.remove().await["folder"], "kept");
         assert_eq!(library.left(), [&["Season 1"], &files[12..]].concat());
@@ -1944,7 +1944,7 @@ mod shared_folder_tests {
             assert_eq!(
                 library.dialog().await,
                 "Its 2 episode files (2 KiB) will be deleted from disk. The series folder stays: \
-                 1 other video in it may belong to another season.",
+                 1 other video in it may belong to another season or show.",
                 "{second}"
             );
             assert_eq!(library.remove().await["folder"], "kept", "{second}");
@@ -2001,7 +2001,7 @@ mod shared_folder_tests {
             assert_eq!(
                 library.dialog().await,
                 "Its 2 episode files (2 KiB) will be deleted from disk. The series folder stays: \
-                 1 other video in it may belong to another season.",
+                 1 other video in it may belong to another season or show.",
                 "{second}"
             );
             assert_eq!(library.remove().await["folder"], "kept", "{second}");
@@ -2297,7 +2297,7 @@ mod shared_folder_tests {
         assert_eq!(
             failed.reason,
             "nothing was deleted from the series folder: \
-             10 other videos in it may belong to another season"
+             10 other videos in it may belong to another season or show"
         );
         assert!(!failed.files_deleted && !failed.removed);
         assert_eq!(tagged(&library).await, [1, 2, 10]);
