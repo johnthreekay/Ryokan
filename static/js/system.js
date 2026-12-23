@@ -451,18 +451,32 @@ function bindNotifModalForm(form) {
 
     var kindSelect = form.querySelector('[data-notif-kind-select]');
     if (kindSelect) {
+        // The rows of events the picked kind does nothing with are hidden.
+        var offerEvents = function () {
+            var only = kindSelect.selectedOptions[0].dataset.events;
+            form.querySelectorAll('input[type="checkbox"][name^="event_"]').forEach(function (cb) {
+                var offered = !only || only.split(' ').indexOf(cb.name.slice('event_'.length)) !== -1;
+                cb.closest('.setting-row').style.display = offered ? '' : 'none';
+            });
+            return !!only;
+        };
+        offerEvents();
         kindSelect.addEventListener('change', function () {
             var k = kindSelect.value;
             form.querySelectorAll('[data-notif-field-group]').forEach(function (g) {
                 g.style.display = (g.dataset.notifFieldGroup === k) ? '' : 'none';
             });
+            var fewEvents = offerEvents();
             // Add form only (no hidden id): a new custom script starts
             // with only Imported checked, since a script that processes
-            // a file has nothing to do on a grab or failure. Other kinds
-            // get the form's defaults back.
+            // a file has nothing to do on a grab or failure. A kind with
+            // few events (Kodi) starts with all of them, and its own
+            // switches decide. Other kinds get the form's defaults back.
             if (!form.querySelector('input[name="id"]')) {
                 form.querySelectorAll('input[type="checkbox"][name^="event_"]').forEach(function (cb) {
-                    cb.checked = (k === 'script') ? cb.name === 'event_Imported' : cb.defaultChecked;
+                    if (k === 'script') cb.checked = cb.name === 'event_Imported';
+                    else if (fewEvents) cb.checked = cb.closest('.setting-row').style.display !== 'none';
+                    else cb.checked = cb.defaultChecked;
                 });
             }
         });

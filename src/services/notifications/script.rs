@@ -998,6 +998,10 @@ impl NotificationProvider for ScriptProvider {
     }
 
     /// Queues the run and returns; the worker logs how it ended.
+    fn queues(&self, _event: &NotificationEvent) -> bool {
+        true
+    }
+
     async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
         self.runner.submit(Job {
             db: self.db.clone(),
@@ -1057,6 +1061,7 @@ mod tests {
             source_path: "/downloads/[G] Frieren - 03.mkv".into(),
             dest_path: "/media/Frieren/Season 01/Frieren - S01E03.mkv".into(),
             quality_tag: "WEB-DL 1080p".into(),
+            change: Default::default(),
         }
     }
 
@@ -1505,6 +1510,7 @@ echo "to stderr" >&2"#,
             source_path: String::new(),
             dest_path: file.display().to_string(),
             quality_tag: String::new(),
+            change: Default::default(),
         }
     }
 

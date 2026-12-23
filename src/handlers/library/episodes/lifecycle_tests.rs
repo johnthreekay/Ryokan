@@ -987,8 +987,11 @@ async fn deleting_an_episodes_file_is_told_once() {
     assert!(
         matches!(
             &sent[..],
-            [NotificationEvent::Deleted { series_id, episode_number: Some(5), path, .. }]
-                if *series_id == library.series_id && *path == library.file.display().to_string()
+            [NotificationEvent::Deleted { series_id, episode_number: Some(5), path, change, .. }]
+                if *series_id == library.series_id
+                    && *path == library.file.display().to_string()
+                    && change.anilist_id == library.anilist_id
+                    && change.file_gone
         ),
         "{sent:?}"
     );

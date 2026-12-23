@@ -116,6 +116,7 @@ This section sets where Ryokan sends notifications.
 
 - **Discord**: posts to a Discord webhook URL.
 - **Generic webhook**: posts JSON to any URL, for ntfy, Apprise, n8n or your own receiver.
+- **Kodi**: updates the library of a Kodi box and shows messages on its screen. See [Kodi](#kodi).
 - **Custom script**: runs a program on the machine Ryokan runs on, for jobs like re-encoding a file once it's imported. See [Custom scripts](#custom-scripts).
 
 For each one, choose which events it gets: Grabbed, Imported, Import failed, Misgrab detected, Deleted, Needs review, Indexer down, Download client unreachable, Account re-link required, Health issue, Health issue resolved, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.
@@ -135,6 +136,25 @@ Health issue is sent once for each new problem on the [Health](#health) list. Th
     - `X-Ryokan-Signature-V2` is `t=<timestamp>,sha256=<hex>`, computed over `<timestamp>.<body>`. Check this one and reject old timestamps to guard against replays.
 
 The autobrr webhook, which sends releases *to* Ryokan, is under **Settings → Indexers**.
+
+### Kodi
+
+Add one entry for each Kodi box you have. This is for a Kodi that keeps its own library. If yours plays from Jellyfin or Emby through an add-on, set up **Media Server** under [Settings → Connections](configuration.md#connections) instead.
+
+In Kodi, turn on **Allow remote control via HTTP** under Settings → Services → Control, and set a username and password there. Enter the same ones in Ryokan, with the box's name or IP address as the host. Save, open the entry again and press **Send test**: it asks Kodi for its version and changes nothing.
+
+The form offers the three events Kodi can use: Grabbed, Imported and Deleted. For an event you untick, Ryokan tells Kodi nothing.
+
+- **GUI notification**: shows a short message on the TV when an episode is grabbed or imported.
+- **Update library**: after an import, an upgrade or a delete, Kodi looks through the show's folder again. If Kodi doesn't have the show yet, it looks through its whole library.
+- **Clean library**: after an upgrade or a delete, Kodi removes the episodes whose files are gone. If a drive is offline at the time, Kodi keeps what is on it.
+- **Always update**: by default Ryokan leaves Kodi alone while a video is playing. That update is skipped, not done later. The episode shows up after the show's next import, or when you update the library in Kodi yourself.
+
+A season pack is one update, a few seconds after the whole pack is imported.
+
+When you delete a whole series, Kodi removes its episodes but still lists the show. To hide such shows, turn off **Show empty TV shows** in Kodi under Settings → Media → Videos.
+
+To have Kodi show Ryokan's titles and descriptions, set the information provider of your anime folder in Kodi to **Local information only**. Kodi then reads the NFO files Ryokan writes and nothing else, so it needs [Write NFO files](configuration.md#media-server-files) on. Without them, Kodi doesn't add the show. Ryokan writes none while the Media Server type is Plex.
 
 ### Custom scripts
 

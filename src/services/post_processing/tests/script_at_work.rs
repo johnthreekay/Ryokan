@@ -222,6 +222,7 @@ fn claim_on(file: &Path, episode_number: i32) -> script::Claim {
         source_path: String::new(),
         dest_path: file.display().to_string(),
         quality_tag: String::new(),
+        change: Default::default(),
     })
     .expect("an import names its file")
 }

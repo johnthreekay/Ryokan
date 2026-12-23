@@ -1633,7 +1633,12 @@ mod shared_folder_tests {
                 series_title,
                 episode_number: None,
                 path,
-            } => (*series_id, series_title.clone(), path.clone()),
+                change,
+            } => {
+                assert!(change.anilist_id > 0 && change.file_gone);
+                assert_eq!(change.titles[0], SHOW);
+                (*series_id, series_title.clone(), path.clone())
+            }
             other => panic!("not a series delete: {other:?}"),
         };
         for remove_series in [true, false] {

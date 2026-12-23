@@ -2088,6 +2088,7 @@ mod tests {
                 source_path: String::new(),
                 dest_path: old.display().to_string(),
                 quality_tag: String::new(),
+                change: Default::default(),
             },
         );
 

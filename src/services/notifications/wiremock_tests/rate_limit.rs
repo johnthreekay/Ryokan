@@ -127,6 +127,7 @@ fn imported(episode: i32) -> NotificationEvent {
             "/media/FX Senshi Kurumi-chan/Season 01/FX Senshi Kurumi-chan - S01E{episode:02}.mkv"
         ),
         quality_tag: "WEB-1080p".into(),
+        change: Default::default(),
     }
 }
 

@@ -3287,3 +3287,40 @@ async fn an_automatic_batch_whose_page_only_mentions_bluray_is_refused() {
     assert_eq!(release, "[Old] Show Title - 01 [1080p WEB-DL]");
     assert_eq!(quality, "WEB-1080p", "{evidence}");
 }
+
+/// A media player with a library of its own is asked to clean it.
+#[tokio::test]
+async fn an_import_says_whether_it_replaced_a_file() {
+    use crate::services::notifications::NotificationEvent;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[G] Show Title - 01 (1080p).mkv",
+        "[G] Show Title - 02 (1080p).mkv",
+    ];
+    let title = "[G] Show Title - 01-02 (1080p)";
+    let fx = seed_import_fixture("replacesone", title, &[1, 2], true, &files).await;
+    write_sources(&fx, &files);
+    write_library_episode(&fx, 1);
+    let events = crate::test_support::record_notifications(&fx.state).await;
+
+    post_processing::run_once(&fx.state).await;
+    // Each file is flagged for review too.
+    let mut replaced: Vec<(i32, bool)> = events
+        .wait_for(4)
+        .await
+        .iter()
+        .filter_map(|event| match event {
+            NotificationEvent::Imported {
+                episode_number,
+                change,
+                ..
+            } => {
+                assert_eq!(change.titles[0], "Show Title");
+                Some((*episode_number, change.file_gone))
+            }
+            _ => None,
+        })
+        .collect();
+    replaced.sort();
+    assert_eq!(replaced, [(1, true), (2, false)]);
+}

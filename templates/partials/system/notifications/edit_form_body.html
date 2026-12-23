@@ -21,6 +21,7 @@
                 <select id="notif-edit-kind-{{ row.id }}" name="kind" data-notif-kind-select>
                     <option value="webhook" {% if row.kind == "webhook" %}selected{% endif %}>Generic webhook</option>
                     <option value="discord" {% if row.kind == "discord" %}selected{% endif %}>Discord</option>
+                    <option value="kodi" data-events="{{ crate::services::notifications::kodi::EVENTS }}" {% if row.kind == "kodi" %}selected{% endif %}>Kodi</option>
                     {# Offered while scripts are allowed, and always for a
                        row that already is one, so its kind still shows. #}
                     {% if row.kind == "script" || crate::services::notifications::script::enabled() %}
@@ -81,6 +82,13 @@
                 <span class="form-hint">Leave blank to keep the saved URL.</span>
                 {% endif %}
             </div>
+        </div>
+
+        <div data-notif-field-group="kodi"{% if row.kind != "kodi" %} style="display:none"{% endif %}>
+            {% let kodi = &row.kodi %}
+            {% let kodi_has_password = row.kodi_has_password %}
+            {%- let kodi_prefix %}notif-edit-kodi-{{ row.id }}{% endlet -%}
+{%~ include "partials/system/notifications/kodi_fields.html" ~%}
         </div>
 
         <div data-notif-field-group="script"{% if row.kind != "script" %} style="display:none"{% endif %}>

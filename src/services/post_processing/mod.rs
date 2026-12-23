@@ -3785,6 +3785,7 @@ async fn import_torrent(
                         ctx.series.id,
                         span.first,
                         true,
+                        false,
                         &src.display().to_string(),
                         &dest.display().to_string(),
                     )
@@ -5060,6 +5061,7 @@ async fn import_torrent(
                     target_series_id,
                     ep_num,
                     false,
+                    is_upgrade,
                     &src.display().to_string(),
                     &dest_video.display().to_string(),
                 )

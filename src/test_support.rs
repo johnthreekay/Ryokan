@@ -1100,6 +1100,19 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/system/health/check",
                 post(crate::handlers::system::health_check_form),
             )
+            // The notification dialogs (`notification-kinds.spec.js`).
+            .route(
+                "/system/notifications/upsert",
+                post(crate::handlers::system::notifications::notifications_upsert),
+            )
+            .route(
+                "/system/notifications/{id}/edit-form",
+                get(crate::handlers::system::notifications::notifications_edit_form),
+            )
+            .route(
+                "/system/notifications/add-form",
+                get(crate::handlers::system::notifications::notifications_add_form),
+            )
             // Inside the protected layer, as in `main.rs`: the auth
             // middleware reads the cookie before logout clears it.
             .route("/logout", post(crate::handlers::auth::logout))

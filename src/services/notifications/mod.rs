@@ -16,6 +16,7 @@ use tokio::sync::RwLock;
 
 pub mod discord;
 pub mod event;
+pub mod kodi;
 mod lane;
 pub mod script;
 pub mod store;
@@ -24,7 +25,7 @@ pub mod webhook;
 #[cfg(test)]
 mod wiremock_tests;
 
-pub use event::{ALL_EVENT_KINDS, DEFAULT_ON_EVENT_KINDS, NotificationEvent};
+pub use event::{ALL_EVENT_KINDS, DEFAULT_ON_EVENT_KINDS, LibraryChange, NotificationEvent};
 pub use store::list_enabled;
 
 use crate::models::log::LogCategory;
@@ -55,6 +56,18 @@ pub trait NotificationProvider: Send + Sync {
         None
     }
 
+    /// Whether it does anything with this event. One it doesn't is not
+    /// sent, ticked or not.
+    fn handles(&self, _event: &NotificationEvent) -> bool {
+        true
+    }
+
+    /// Whether `send` leaves this event's work to a worker of its own,
+    /// which logs how it ended.
+    fn queues(&self, _event: &NotificationEvent) -> bool {
+        false
+    }
+
     /// `Err` on a transport failure or a non-2xx answer. The dispatcher
     /// does the logging.
     async fn send(&self, event: &NotificationEvent) -> Result<(), SendError>;
@@ -69,15 +82,18 @@ pub enum SendError {
         retry_after: Option<Duration>,
         reason: String,
     },
+    /// No answer from a receiver that is switched off as often as not (a
+    /// TV box). Logged, but no problem with the setup.
+    Unreachable(String),
     Failed(String),
 }
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SendError::RateLimited { reason, .. } | SendError::Failed(reason) => {
-                f.write_str(reason)
-            }
+            SendError::RateLimited { reason, .. }
+            | SendError::Unreachable(reason)
+            | SendError::Failed(reason) => f.write_str(reason),
         }
     }
 }
@@ -85,6 +101,16 @@ impl std::fmt::Display for SendError {
 impl From<String> for SendError {
     fn from(reason: String) -> Self {
         SendError::Failed(reason)
+    }
+}
+
+/// Tells System, Health how a send to a provider went.
+fn tell_health<T>(provider_id: i64, sent: Result<T, &SendError>) {
+    let provider = Service::Provider(provider_id);
+    match sent {
+        Ok(_) => outcomes::worked(provider),
+        Err(SendError::Unreachable(_)) => {}
+        Err(e) => outcomes::failed(provider, &e.to_string()),
     }
 }
 
@@ -181,19 +207,21 @@ pub async fn send_to(
     }
 }
 
-/// The provider as it is now, if it wants events of `kind`. A missing
-/// matrix row means off; provider creation seeds `DEFAULT_ON_EVENT_KINDS`.
+/// The provider as it is now, if it wants `event`. A missing matrix row
+/// means off; provider creation seeds `DEFAULT_ON_EVENT_KINDS`.
 async fn wanted_by(
     cache: &NotificationProviders,
     db: &SqlitePool,
     provider_id: i64,
-    kind: &str,
+    event: &NotificationEvent,
 ) -> Option<Arc<dyn NotificationProvider>> {
     let providers = cache.read().await.clone();
-    let provider = providers.iter().find(|p| p.id() == provider_id)?;
+    let provider = providers
+        .iter()
+        .find(|p| p.id() == provider_id && p.handles(event))?;
     match store::matrix_for_provider(db, provider_id).await {
         Ok(matrix) => matrix
-            .get(kind)
+            .get(event.kind())
             .copied()
             .unwrap_or(false)
             .then(|| provider.clone()),
@@ -222,7 +250,7 @@ async fn fan_out_one(
     event: NotificationEvent,
 ) {
     let event_kind = event.kind();
-    let Some(provider) = wanted_by(&cache, &db, provider_id, event_kind).await else {
+    let Some(provider) = wanted_by(&cache, &db, provider_id, &event).await else {
         return;
     };
     let lane = match provider.receiver() {
@@ -256,7 +284,7 @@ async fn fan_out_one(
     loop {
         // Asked again after every wait, so deleting, disabling or changing
         // the provider, or unticking the event, reaches what still waits.
-        let Some(provider) = wanted_by(&cache, &db, provider_id, event_kind).await else {
+        let Some(provider) = wanted_by(&cache, &db, provider_id, &event).await else {
             return;
         };
         let who = format!(
@@ -268,12 +296,10 @@ async fn fan_out_one(
         tries += 1;
         match tokio::time::timeout(PROVIDER_SEND_TIMEOUT, provider.send(&event)).await {
             Ok(Ok(())) => {
-                outcomes::worked(Service::Provider(provider_id));
-                // A script's `send` only queues the run; its own worker
-                // logs how the run ended.
-                let message = if provider.kind() == "script" {
+                let message = if provider.queues(&event) {
                     "queued"
                 } else {
+                    outcomes::worked(Service::Provider(provider_id));
                     "sent"
                 };
                 crate::services::logger::info(&db, LogCategory::Notifications, message, &who).await;
@@ -285,7 +311,7 @@ async fn fan_out_one(
                     tokio::time::sleep(wait).await;
                     continue;
                 }
-                outcomes::failed(Service::Provider(provider_id), &e.to_string());
+                tell_health::<()>(provider_id, Err(&e));
                 crate::services::logger::warn(
                     &db,
                     LogCategory::Notifications,
@@ -356,6 +382,29 @@ async fn resolve_series_title(db: &SqlitePool, series_id: i64) -> Option<String>
     .ok()
     .flatten()
     .filter(|s: &String| !s.is_empty())
+}
+
+/// What the event says about the library for a provider that looks the
+/// series up in one of its own.
+async fn library_change(db: &SqlitePool, series_id: i64, file_gone: bool) -> LibraryChange {
+    let row = crate::models::series::get_by_id(db, series_id).await;
+    let Ok(Some(series)) = row else {
+        return LibraryChange {
+            file_gone,
+            ..Default::default()
+        };
+    };
+    let titles = [
+        series.title_english,
+        series.title_romaji,
+        series.title_native,
+        series.title,
+    ];
+    LibraryChange {
+        anilist_id: series.anilist_id,
+        titles: titles.into_iter().filter(|t| !t.is_empty()).collect(),
+        file_gone,
+    }
 }
 
 /// Dispatches a `Grabbed` event.
@@ -430,12 +479,14 @@ pub async fn emit_misgrabbed(
 
 /// Dispatches an `Imported` event for one imported file. `special`: it
 /// went to the Specials folder, and `episode_number` counts there.
+/// `replaced`: it is an upgrade, and the old file is gone.
 #[allow(clippy::too_many_arguments)]
 pub async fn emit_imported(
     state: &crate::AppState,
     series_id: i64,
     episode_number: i32,
     special: bool,
+    replaced: bool,
     source_path: &str,
     dest_path: &str,
 ) {
@@ -471,6 +522,7 @@ pub async fn emit_imported(
         source_path: source_path.to_string(),
         dest_path: dest_path.to_string(),
         quality_tag,
+        change: library_change(&state.db, series_id, replaced).await,
     };
     // Claimed here, not only when the spawned task queues the run: the
     // import goes straight on to the next download, which can be a better
@@ -547,6 +599,7 @@ pub async fn emit_deleted(
             series_title,
             episode_number,
             path: path.to_string(),
+            change: library_change(&state.db, series_id, true).await,
         },
     );
 }
@@ -765,6 +818,10 @@ fn build_providers(
                 db.clone(),
             )
             .map(|p| Arc::new(p) as Arc<dyn NotificationProvider>),
+            kodi::KIND => {
+                kodi::KodiProvider::from_row(row.id, row.name.clone(), &row.config_json, db.clone())
+                    .map(|p| Arc::new(p) as Arc<dyn NotificationProvider>)
+            }
             // The row stays, so turning the switch back on restores it.
             "script" if !scripts_enabled => {
                 Err(format!("custom scripts are off ({})", script::SWITCH_VAR))
@@ -879,7 +936,17 @@ mod tests {
         let folder = library.path().join("Show");
         let file = folder.join("Season 01/Show - S01E05.mkv");
         let state = crate::test_support::build_test_app_state(db.clone(), None);
-        let import = || emit_imported(&state, series_id, 5, false, "", file.to_str().unwrap());
+        let import = || {
+            emit_imported(
+                &state,
+                series_id,
+                5,
+                false,
+                false,
+                "",
+                file.to_str().unwrap(),
+            )
+        };
 
         let sent = Arc::new(AtomicUsize::new(0));
         let id = build_provider(&db, 1, "hook", true).await;
@@ -1221,6 +1288,7 @@ mod tests {
                 source_path: "/downloads/Test - 07.mkv".into(),
                 dest_path: "/media/Test/Test - S01E07.mkv".into(),
                 quality_tag: String::new(),
+                change: Default::default(),
             },
         );
 

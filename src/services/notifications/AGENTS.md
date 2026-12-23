@@ -1,6 +1,6 @@
 # services/notifications/AGENTS.md
 
-Outbound notifications: the webhook and Discord senders, and what a custom script means for the library. Loads with any file under `src/services/notifications/`. How a script is run and the dispatcher's rules are in `src/services/AGENTS.md` ("Notifications").
+Outbound notifications: the webhook, Discord and Kodi senders, and what a custom script means for the library. Loads with any file under `src/services/notifications/`. How a script is run and the dispatcher's rules are in `src/services/AGENTS.md` ("Notifications").
 
 Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code session with a 200K context window is given only its start. `tests/agents_md_audit.rs` enforces it.
 
@@ -13,10 +13,24 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 - **An event that waited asks again whether it is still wanted** (`wanted_by`): deleting or disabling the provider, changing its address, or unticking the event reaches what is still waiting. Waiting events are in memory, and a stop drops them.
 - **`dispatch_holding` waits for the scripts alone**: its claim on the imported file (below) holds up the episode's next import, and must not last as long as a receiver's rate limit.
 
-## Import events
+## Library events
 
 - **Every file an import places sends `Imported`, a special too** (Sonarr's On Import), with `special: true`: `episode_number` is then its number in `Specials/`, not the series' episode of that number. So `emit_imported` reads no tag row for it (`quality_tag` is empty; Discord refuses a message with an empty field, so the embed leaves Quality out) and `script::claim` makes no claim, which would hold up that episode's import.
 - **Every import that fails sends `Import failed`**: per file, or once for the download when it fails as a whole (`run_once`'s `Err` arm, a client error, a stall), only after the grab's own write landed. A refused special has no `episode_number`.
+- **A delete sends `Deleted`**, off by default: one for an episode's file, one for a series whose files went (`cleanup_files`), and none when nothing was removed. The file an upgrade replaces is part of `Imported`. Library Import and the recycle bin's Restore send no event.
+
+## Kodi
+
+`kodi.rs`, after Sonarr's Kodi connection. The Kodi behavior below was read in Kodi 21's source and checked against a running one (`kodi::tests::live_smoke`, gated by `RYOKAN_KODI_E2E` and `RYOKAN_KODI_MEDIA`).
+
+- **A popup goes out with its event, a library update does not.** `send` queues the change, and one worker per provider updates once no change has come for 10 seconds and no import pass runs (`POST_PROC_LOCK`). A pack is then one update, and a new show's NFOs, which a pass writes after the files, are there when Kodi reads the folder. A change that comes in later starts the next worker, so none is left out. Waiting changes are in memory, and a stop drops them. The next change of the show scans the same folder.
+- **Kodi does one scan or clean at a time.** `VideoLibrary.Scan` during another scan stops that one and starts none (the same command is Kodi's own "stop scanning" button), and `VideoLibrary.Clean` during a scan is dropped. So `may_start` waits for `Library.IsScanningVideo` to be false before every step, and two updates of one box take turns (`lane`, by address). Sonarr sends both without waiting.
+- **`Clean` always goes with `showdialogs: false`.** With dialogs, Kodi covers the TV with a progress window and asks whether to keep what is on a source that is offline, and Back on the remote removes all of it. Without, it keeps what is on such a source.
+- **A show is found by the AniList id, then by title.** `uniqueid` carries what Ryokan's `tvshow.nfo` names (`myanimelist` for a series with a negated MAL id). The title counts only for a Kodi show without an AniList id, since a remake can share its name. Kodi's own `file` is the folder scanned: its path for the library is not Ryokan's. A series Kodi doesn't have means a scan of everything, as in Sonarr.
+- **While a video plays the update is skipped, not put off** (Sonarr's rule). Music doesn't count.
+- **What a player needs to find the series is `LibraryChange`, on `Imported` and `Deleted`**, `#[serde(skip)]` so the webhook's JSON, a script's variables and the OpenAPI schema stay as they are. `file_gone` is what asks for a clean: a delete, or an import that replaced a file.
+- **`handles` says which events a provider does something with.** A ticked event it does nothing with is not logged as sent. The form offers the kinds in `kodi::EVENTS`.
+- **A box that can't be reached is logged and no health problem** (`SendError::Unreachable`): a TV box is switched off half the day. A refused sign-in is one.
 
 ## What leaves with a request
 

@@ -162,11 +162,12 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
     }
 
     // Notification providers: a Discord URL carries its token, a webhook its
-    // URL, HMAC secret and headers. Restored, they simply can't send.
+    // URL, HMAC secret and headers, a Kodi its sign-in. Restored, they simply can't send.
     let notification_rows = sqlx::query(
         "UPDATE notification_providers SET config_json = json_replace( \
              config_json, '$.url', '[REDACTED]', '$.webhook_url', '[REDACTED]', \
-             '$.secret', '[REDACTED]', '$.headers', json('[]')) \
+             '$.secret', '[REDACTED]', '$.headers', json('[]'), \
+             '$.username', '[REDACTED]', '$.password', '[REDACTED]') \
           WHERE json_valid(config_json)",
     )
     .execute(&pool)
@@ -1048,6 +1049,10 @@ mod tests {
                     "webhook",
                     r#"{"url":"https://hooks.example/in?token=hook-sekrit","secret":"hmac-sekrit","headers":[["Authorization","Bearer header-sekrit"]]}"#,
                 ),
+                (
+                    "kodi",
+                    r#"{"host":"kodi.lan","username":"kodi-name-sekrit","password":"kodi-pass-sekrit"}"#,
+                ),
             ] {
                 sqlx::query(
                     "INSERT INTO notification_providers (name, kind, config_json) VALUES (?, ?, ?)",
@@ -1075,7 +1080,7 @@ mod tests {
         }
         let out = dir.join("sanitized.db");
         let summary = run_sanitize(&live, &out).await.unwrap();
-        assert_eq!(summary.notification_configs, 2);
+        assert_eq!(summary.notification_configs, 3);
         assert!(summary.log_rows >= 1);
 
         // Nothing secret is left anywhere in the file, free pages
@@ -1087,6 +1092,8 @@ mod tests {
             "hook-sekrit",
             "hmac-sekrit",
             "header-sekrit",
+            "kodi-name-sekrit",
+            "kodi-pass-sekrit",
             "path-passkey-sekrit",
             "sab-sekrit",
             "poll-sekrit",

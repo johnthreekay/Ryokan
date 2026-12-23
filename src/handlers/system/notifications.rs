@@ -5,7 +5,7 @@
 //!
 //! Sensitive fields:
 //! Discord webhook URLs, generic webhook URLs (their path or query often
-//! carries a token) and HMAC secrets are write-only: never echoed into the
+//! carries a token), HMAC secrets and Kodi passwords are write-only: never echoed into the
 //! page (the webhook card shows the URL's origin only). On save:
 //! - Empty: keep the stored value, so renaming a provider doesn't clear it.
 //! - `__CLEAR__` (the "Clear secret" button): wipe it.
@@ -25,7 +25,7 @@ use crate::handlers::responses::htmx_aware_redirect;
 use crate::models::log::LogCategory;
 use crate::services::logger;
 use crate::services::notifications::{
-    self, ALL_EVENT_KINDS, DEFAULT_ON_EVENT_KINDS, discord, script, store, webhook,
+    self, ALL_EVENT_KINDS, DEFAULT_ON_EVENT_KINDS, discord, kodi, script, store, webhook,
 };
 
 /// Submitted by the "Clear secret" button, to tell a deliberate clear from
@@ -75,6 +75,10 @@ pub struct ProviderView {
     /// Script-only: the time limit in minutes; the default for other
     /// kinds, so switching an Add form's kind shows it filled in.
     pub script_timeout_minutes: u64,
+    /// Kodi-only, without the password; the defaults for other kinds.
+    pub kodi: kodi::KodiConfig,
+    /// Kodi-only: whether a password is saved.
+    pub kodi_has_password: bool,
 }
 
 impl ProviderView {
@@ -82,6 +86,14 @@ impl ProviderView {
     /// off: saved, listed, and not run.
     pub fn script_turned_off(&self) -> bool {
         self.kind == "script" && !script::enabled()
+    }
+
+    /// The Kodi box's address on the card.
+    pub fn kodi_address(&self) -> String {
+        self.kodi
+            .url()
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_default()
     }
 }
 
@@ -110,9 +122,29 @@ pub struct UpsertForm {
     pub script_path: String,
     #[serde(default)]
     pub script_timeout_minutes: String,
+    // Kodi fields. Before `events`, which takes whatever is left.
+    #[serde(flatten)]
+    pub kodi: KodiFields,
     // Event checkboxes: `event_<Kind>` = "on" when checked.
     #[serde(flatten)]
     pub events: std::collections::HashMap<String, String>,
+}
+
+/// The Kodi part of [`UpsertForm`]. A checkbox posts "on" or nothing.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct KodiFields {
+    pub kodi_host: String,
+    pub kodi_port: String,
+    pub kodi_ssl: Option<String>,
+    pub kodi_url_base: String,
+    pub kodi_username: String,
+    pub kodi_password: String,
+    pub kodi_notify: Option<String>,
+    pub kodi_display_secs: String,
+    pub kodi_update_library: Option<String>,
+    pub kodi_clean_library: Option<String>,
+    pub kodi_always_update: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,6 +176,8 @@ pub async fn load_provider_views(db: &sqlx::SqlitePool) -> Vec<ProviderView> {
             let mut discord_has_url = false;
             let mut script_path = String::new();
             let mut script_timeout_minutes = script::DEFAULT_TIMEOUT_MINUTES;
+            let mut kodi = kodi::KodiConfig::default();
+            let mut kodi_has_password = false;
             match r.kind.as_str() {
                 "webhook" => {
                     if let Ok(cfg) = serde_json::from_str::<webhook::WebhookConfig>(&r.config_json)
@@ -175,6 +209,10 @@ pub async fn load_provider_views(db: &sqlx::SqlitePool) -> Vec<ProviderView> {
                         script_path = cfg.path;
                     }
                 }
+                kodi::KIND => {
+                    kodi = serde_json::from_str(&r.config_json).unwrap_or_default();
+                    kodi_has_password = !std::mem::take(&mut kodi.password).is_empty();
+                }
                 _ => {}
             }
             ProviderView {
@@ -189,6 +227,8 @@ pub async fn load_provider_views(db: &sqlx::SqlitePool) -> Vec<ProviderView> {
                 discord_has_url,
                 script_path,
                 script_timeout_minutes,
+                kodi,
+                kodi_has_password,
             }
         })
         .collect()
@@ -323,6 +363,10 @@ pub async fn notifications_upsert(
             Err(e) => return redirect_with_err(is_htmx, &e),
         },
         "script" => match build_script_config(&form, &state.db, script::enabled()).await {
+            Ok(s) => s,
+            Err(e) => return redirect_with_err(is_htmx, &e),
+        },
+        kodi::KIND => match build_kodi_config(&form.kodi, existing_row.as_ref()) {
             Ok(s) => s,
             Err(e) => return redirect_with_err(is_htmx, &e),
         },
@@ -567,6 +611,66 @@ async fn build_script_config(
     .map_err(|e| format!("Couldn't save the script settings: {e}"))
 }
 
+/// The Kodi `config_json`. A blank password keeps the saved one while the
+/// address stays the same.
+fn build_kodi_config(
+    form: &KodiFields,
+    existing: Option<&store::ProviderRow>,
+) -> Result<String, String> {
+    let defaults = kodi::KodiConfig::default();
+    let port = match form.kodi_port.trim() {
+        "" => defaults.port,
+        typed => typed
+            .parse()
+            .ok()
+            .filter(|port| *port > 0)
+            .ok_or("Port must be a number from 1 to 65535")?,
+    };
+    let display_secs = match form.kodi_display_secs.trim() {
+        "" => defaults.display_secs,
+        typed => typed
+            .parse()
+            .ok()
+            .filter(|secs| (kodi::MIN_DISPLAY_SECS..=kodi::MAX_DISPLAY_SECS).contains(secs))
+            .ok_or_else(|| {
+                format!(
+                    "Display time must be a whole number of seconds from {} to {}",
+                    kodi::MIN_DISPLAY_SECS,
+                    kodi::MAX_DISPLAY_SECS
+                )
+            })?,
+    };
+    let url_base = match form.kodi_url_base.trim() {
+        "" => defaults.url_base,
+        typed => typed.to_string(),
+    };
+    let mut config = kodi::KodiConfig {
+        host: form.kodi_host.trim().to_string(),
+        port,
+        ssl: form.kodi_ssl.is_some(),
+        url_base,
+        username: form.kodi_username.trim().to_string(),
+        password: String::new(),
+        notify: form.kodi_notify.is_some(),
+        display_secs,
+        update_library: form.kodi_update_library.is_some(),
+        clean_library: form.kodi_clean_library.is_some(),
+        always_update: form.kodi_always_update.is_some(),
+    };
+    let url = config.url()?;
+    let saved = existing
+        .and_then(|row| serde_json::from_str::<kodi::KodiConfig>(&row.config_json).ok())
+        .and_then(|saved| Some((saved.url().ok()?, saved.password)));
+    config.password = crate::handlers::secret_field::resolve(
+        &form.kodi_password,
+        saved
+            .as_ref()
+            .map(|(url, password)| (password.as_str(), url.as_str())),
+        url.as_str(),
+    )?;
+    serde_json::to_string(&config).map_err(|e| format!("Couldn't save the Kodi settings: {e}"))
+}
+
 /// Write one `notification_settings` row per kind in `ALL_EVENT_KINDS`:
 /// enabled when its `event_<Kind>` field is "on", disabled otherwise.
 async fn persist_matrix(
@@ -789,6 +893,7 @@ mod tests {
             discord_webhook_url: "".into(),
             script_path: "".into(),
             script_timeout_minutes: "".into(),
+            kodi: Default::default(),
             events: Default::default(),
         }
     }
@@ -939,6 +1044,7 @@ mod tests {
             discord_webhook_url: "".into(),
             script_path: "".into(),
             script_timeout_minutes: "".into(),
+            kodi: Default::default(),
             events: Default::default(),
         };
         let json = build_webhook_config(&form, Some(&existing)).unwrap();
@@ -966,6 +1072,7 @@ mod tests {
             discord_webhook_url: "".into(),
             script_path: "".into(),
             script_timeout_minutes: "".into(),
+            kodi: Default::default(),
             events: Default::default(),
         };
         let json = build_webhook_config(&form, Some(&existing)).unwrap();
@@ -1017,6 +1124,7 @@ mod tests {
             discord_webhook_url: "".into(),
             script_path: "".into(),
             script_timeout_minutes: "".into(),
+            kodi: Default::default(),
             events: Default::default(),
         };
         let json = build_webhook_config(&form, None).unwrap();
@@ -1044,6 +1152,7 @@ mod tests {
             discord_webhook_url: "".into(),
             script_path: "".into(),
             script_timeout_minutes: "".into(),
+            kodi: Default::default(),
             events: Default::default(),
         };
         let r = build_webhook_config(&form, None);
@@ -1070,6 +1179,7 @@ mod tests {
             discord_webhook_url: "".into(),
             script_path: "".into(),
             script_timeout_minutes: "".into(),
+            kodi: Default::default(),
             events: Default::default(),
         };
         let json = build_discord_config(&form, Some(&existing)).unwrap();
@@ -1091,6 +1201,176 @@ mod tests {
                 .any(|k| *k == "ExternalSyncReLinkRequired")
         );
         assert!(!pre_checked.iter().any(|k| *k == "Health"));
+    }
+
+    // ── Kodi ──
+
+    const KODI: &str = r#"{"host":"kodi.lan","port":8081,"ssl":false,"url_base":"/jsonrpc","username":"tv","password":"kodi-pass-123","notify":true,"display_secs":9,"update_library":true,"clean_library":true,"always_update":false}"#;
+
+    async fn kodi_state() -> AppState {
+        let db = in_memory_pool().await;
+        sqlx::query(
+            "INSERT INTO notification_providers (id, name, kind, enabled, config_json) \
+             VALUES (1, 'tv', 'kodi', 1, ?)",
+        )
+        .bind(KODI)
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::test_support::build_test_app_state(db, None)
+    }
+
+    /// Posts `body` as the page does, and answers the error shown, if any.
+    async fn post(state: &AppState, body: &str) -> Option<String> {
+        use axum::extract::FromRequest;
+        let request = axum::http::Request::post("/system/notifications/upsert")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let form = Form::from_request(request, &()).await.unwrap();
+        let resp =
+            notifications_upsert(State(state.clone()), axum::http::HeaderMap::new(), form).await;
+        let location = resp.headers()[axum::http::header::LOCATION]
+            .to_str()
+            .unwrap();
+        location
+            .split_once("error=")
+            .map(|(_, error)| error.to_string())
+    }
+
+    async fn saved(state: &AppState, id: i64) -> kodi::KodiConfig {
+        let row = store::get_provider(&state.db, id).await.unwrap().unwrap();
+        assert_eq!(row.kind, "kodi");
+        serde_json::from_str(&row.config_json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_kodi_is_saved_as_the_form_was_filled() {
+        let db = in_memory_pool().await;
+        let state = crate::test_support::build_test_app_state(db, None);
+        let body = "name=tv&kind=kodi&enabled=on&event_Imported=on&event_Deleted=on\
+                    &kodi_host=192.168.1.20&kodi_port=443&kodi_ssl=on&kodi_url_base=%2Fkodi%2Fjsonrpc\
+                    &kodi_username=tv&kodi_password=p%26ss&kodi_display_secs=7&kodi_notify=on\
+                    &kodi_clean_library=on";
+        assert_eq!(post(&state, body).await, None);
+        let config = saved(&state, 1).await;
+        assert_eq!(
+            config.url().unwrap().as_str(),
+            "https://192.168.1.20/kodi/jsonrpc"
+        );
+        assert_eq!((&*config.username, &*config.password), ("tv", "p&ss"));
+        assert_eq!((config.notify, config.display_secs), (true, 7));
+        assert_eq!((config.update_library, config.clean_library), (false, true));
+        assert!(!config.always_update);
+        let ticked = store::matrix_for_provider(&state.db, 1).await.unwrap();
+        assert!(ticked["Deleted"] && !ticked["Grabbed"]);
+        let providers = state.notification_providers.read().await.clone();
+        assert_eq!(providers[0].kind(), "kodi");
+
+        // Blank fields are the defaults.
+        assert_eq!(
+            post(&state, "name=tv&kind=kodi&kodi_host=kodi.lan").await,
+            None
+        );
+        let config = saved(&state, 2).await;
+        assert_eq!(
+            config.url().unwrap().as_str(),
+            "http://kodi.lan:8080/jsonrpc"
+        );
+        assert_eq!(config.display_secs, 5);
+    }
+
+    #[tokio::test]
+    async fn a_kodi_that_can_t_work_is_refused_on_save() {
+        let db = in_memory_pool().await;
+        let state = crate::test_support::build_test_app_state(db, None);
+        for (fields, expected) in [
+            ("kodi_host=", "Host+is+required"),
+            ("kodi_host=http%3A%2F%2Fkodi.lan", "Enter+the+host+alone"),
+            ("kodi_host=kodi.lan&kodi_port=0", "Port+must+be"),
+            ("kodi_host=kodi.lan&kodi_port=70000", "Port+must+be"),
+            (
+                "kodi_host=kodi.lan&kodi_display_secs=1",
+                "Display+time+must+be",
+            ),
+        ] {
+            let error = post(&state, &format!("name=tv&kind=kodi&{fields}")).await;
+            let error = error.unwrap_or_else(|| panic!("{fields} was saved"));
+            assert!(error.starts_with(expected), "{fields}: {error}");
+        }
+        assert!(load_provider_views(&state.db).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blank_kodi_password_is_kept_for_the_same_box_only() {
+        let state = kodi_state().await;
+        let form = "id=1&name=tv&kind=kodi&enabled=on&kodi_username=tv";
+        let same = format!("{form}&kodi_host=kodi.lan&kodi_port=8081&kodi_url_base=%2Fother");
+        assert_eq!(post(&state, &same).await, None);
+        let config = saved(&state, 1).await;
+        assert_eq!(config.password, "kodi-pass-123");
+        assert_eq!(config.url_base, "/other");
+
+        for address in [
+            "kodi_host=other.lan&kodi_port=8081",
+            "kodi_host=kodi.lan&kodi_port=8082",
+            "kodi_host=kodi.lan&kodi_port=8081&kodi_ssl=on",
+        ] {
+            let error = post(&state, &format!("{form}&{address}")).await;
+            assert!(
+                error.is_some_and(|e| e.contains("saved+secret")),
+                "{address}"
+            );
+            assert_eq!(saved(&state, 1).await.host, "kodi.lan");
+        }
+
+        let typed = format!("{form}&kodi_host=other.lan&kodi_password=new");
+        assert_eq!(post(&state, &typed).await, None);
+        assert_eq!(saved(&state, 1).await.password, "new");
+        let cleared = format!("{form}&kodi_host=other.lan&kodi_password={CLEAR_SENTINEL}");
+        assert_eq!(post(&state, &cleared).await, None);
+        assert_eq!(saved(&state, 1).await.password, "");
+    }
+
+    #[tokio::test]
+    async fn a_kodi_shows_its_settings_and_never_its_password() {
+        let state = kodi_state().await;
+        let read = async |resp: Response| {
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+            String::from_utf8(bytes.unwrap().to_vec()).unwrap()
+        };
+        let section = read(notifications_section(State(state.clone())).await).await;
+        assert!(
+            section.contains("notif-kind-pill-kodi\">Kodi<"),
+            "{section}"
+        );
+        assert!(section.contains("<code>http://kodi.lan:8081</code>"));
+        // The Add form in the section starts from the defaults.
+        for field in [
+            r#"<option value="kodi" data-events="Grabbed Imported Deleted">Kodi</option>"#,
+            r#"name="kodi_port" min="1" max="65535" step="1" value="8080""#,
+            r#"name="kodi_update_library" checked"#,
+        ] {
+            assert!(section.contains(field), "{field}: {section}");
+        }
+
+        let form = read(notifications_edit_form(State(state), Path(1)).await).await;
+        for field in [
+            r#"data-events="Grabbed Imported Deleted" selected>Kodi</option>"#,
+            r#"name="kodi_host" autocomplete="off" spellcheck="false" value="kodi.lan""#,
+            r#"value="8081""#,
+            r#"step="1" value="9""#,
+            r#"name="kodi_notify" checked"#,
+            r#"name="kodi_clean_library" checked"#,
+            r#"data-notif-clear-secret="notif-edit-kodi-1-password""#,
+            crate::handlers::secret_field::KEEP_PLACEHOLDER,
+        ] {
+            assert!(form.contains(field), "{field}: {form}");
+        }
+        assert!(!form.contains(r#"name="kodi_always_update" checked"#));
+        for page in [section, form] {
+            assert!(!page.contains("kodi-pass-123"), "{page}");
+        }
     }
 
     // ── custom script ──

@@ -9,6 +9,19 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+/// What a media player needs to find the changed series in a library of
+/// its own. Not part of any receiver's contract, so never serialized.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryChange {
+    /// `series.anilist_id`: a MyAnimeList-only series' is `-mal_id`.
+    pub anilist_id: i64,
+    /// Every title the series has. The one in its `tvshow.nfo` is among
+    /// them.
+    pub titles: Vec<String>,
+    /// A file left the library: deleted, or replaced by an upgrade.
+    pub file_gone: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", content = "data")]
 pub enum NotificationEvent {
@@ -39,6 +52,8 @@ pub enum NotificationEvent {
         source_path: String,
         dest_path: String,
         quality_tag: String,
+        #[serde(skip)]
+        change: LibraryChange,
     },
     /// Per file that failed to import or was skipped by a precondition
     /// check. `episode_number` is None when the file name didn't parse,
@@ -71,6 +86,8 @@ pub enum NotificationEvent {
         series_title: String,
         episode_number: Option<i32>,
         path: String,
+        #[serde(skip)]
+        change: LibraryChange,
     },
     /// A classification was written with `needs_review = true`.
     /// `confidence` is a percent.
@@ -127,6 +144,15 @@ impl NotificationEvent {
             NotificationEvent::HealthIssue { .. } => "HealthIssue",
             NotificationEvent::HealthRestored { .. } => "HealthRestored",
             NotificationEvent::Health { .. } => "Health",
+        }
+    }
+
+    /// What it changed in the library's files, if it did.
+    pub fn library_change(&self) -> Option<&LibraryChange> {
+        match self {
+            NotificationEvent::Imported { change, .. }
+            | NotificationEvent::Deleted { change, .. } => Some(change),
+            _ => None,
         }
     }
 }
@@ -186,6 +212,7 @@ mod tests {
                 source_path: String::new(),
                 dest_path: String::new(),
                 quality_tag: String::new(),
+                change: Default::default(),
             }
             .kind(),
             NotificationEvent::Misgrabbed {
@@ -202,6 +229,7 @@ mod tests {
                 series_title: String::new(),
                 episode_number: None,
                 path: String::new(),
+                change: Default::default(),
             }
             .kind(),
             NotificationEvent::ImportFailed {
@@ -272,6 +300,46 @@ mod tests {
                 "{k:?} default-on but not in ALL_EVENT_KINDS"
             );
         }
+    }
+
+    /// The players' part stays out of the JSON a webhook posts.
+    #[test]
+    fn a_library_change_is_not_serialized() {
+        let fields = |event: NotificationEvent| {
+            let json = serde_json::to_value(&event).unwrap();
+            let data = json["data"].as_object().unwrap();
+            data.keys().cloned().collect::<Vec<_>>().join(" ")
+        };
+        let change = LibraryChange {
+            anilist_id: 1,
+            titles: vec!["Kanon".into()],
+            file_gone: true,
+        };
+        let imported = NotificationEvent::Imported {
+            series_id: 1,
+            series_title: "Kanon".into(),
+            episode_number: 1,
+            special: false,
+            source_path: String::new(),
+            dest_path: String::new(),
+            quality_tag: String::new(),
+            change: change.clone(),
+        };
+        assert_eq!(
+            fields(imported),
+            "series_id series_title episode_number special source_path dest_path quality_tag"
+        );
+        let deleted = NotificationEvent::Deleted {
+            series_id: 1,
+            series_title: "Kanon".into(),
+            episode_number: None,
+            path: String::new(),
+            change,
+        };
+        assert_eq!(
+            fields(deleted),
+            "series_id series_title episode_number path"
+        );
     }
 
     #[test]

@@ -1,0 +1,56 @@
+{% import "ui.html" as ui %}
+{# The Kodi fields of the Add and Edit forms. The form sets `kodi` (the
+   values, never the password), `kodi_has_password` and `kodi_prefix` (for
+   the ids). #}
+{%- let host_id %}{{ kodi_prefix }}-host{% endlet -%}
+{%- let port_id %}{{ kodi_prefix }}-port{% endlet -%}
+{%- let base_id %}{{ kodi_prefix }}-url-base{% endlet -%}
+{%- let user_id %}{{ kodi_prefix }}-username{% endlet -%}
+{%- let password_id %}{{ kodi_prefix }}-password{% endlet -%}
+{%- let display_id %}{{ kodi_prefix }}-display{% endlet -%}
+<div class="form-row">
+    {% call ui::field("Host", for_id = host_id) %}
+        <input id="{{ host_id }}" type="text" name="kodi_host" autocomplete="off" spellcheck="false" value="{{ kodi.host }}" placeholder="192.168.1.20">
+    {% endcall %}
+    {% call ui::field("Port", for_id = port_id) %}
+        <input id="{{ port_id }}" type="number" name="kodi_port" min="1" max="65535" step="1" value="{{ kodi.port }}">
+    {% endcall %}
+</div>
+<div class="setting-rows">
+    {% call ui::setting_row("Use SSL") %}
+        <input type="checkbox" name="kodi_ssl" {% if kodi.ssl %}checked{% endif %}>
+    {% endcall %}
+</div>
+{% call ui::field("URL base", for_id = base_id) %}
+    <input id="{{ base_id }}" type="text" name="kodi_url_base" autocomplete="off" spellcheck="false" value="{{ kodi.url_base }}">
+{% endcall %}
+<div class="form-row">
+    {% call ui::field("Username", for_id = user_id) %}
+        <input id="{{ user_id }}" type="text" name="kodi_username" autocomplete="off" spellcheck="false" value="{{ kodi.username }}">
+    {% endcall %}
+    {% call ui::field("Password", for_id = password_id) %}
+        <input id="{{ password_id }}" type="password" name="kodi_password" autocomplete="new-password"{% if kodi_has_password %} placeholder="{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}"{% endif %}>
+        {% if kodi_has_password %}
+        <button type="button" class="btn btn-danger" data-notif-clear-secret="{{ password_id }}">Clear password</button>
+        {% endif %}
+    {% endcall %}
+</div>
+<div class="setting-rows">
+    {% call ui::setting_row("GUI notification", "On a grab and an import.") %}
+        <input type="checkbox" name="kodi_notify" {% if kodi.notify %}checked{% endif %}>
+    {% endcall %}
+</div>
+{% call ui::field("Display time (seconds)", for_id = display_id) %}
+    <input id="{{ display_id }}" type="number" name="kodi_display_secs" min="{{ crate::services::notifications::kodi::MIN_DISPLAY_SECS }}" max="{{ crate::services::notifications::kodi::MAX_DISPLAY_SECS }}" step="1" value="{{ kodi.display_secs }}">
+{% endcall %}
+<div class="setting-rows">
+    {% call ui::setting_row("Update library") %}
+        <input type="checkbox" name="kodi_update_library" {% if kodi.update_library %}checked{% endif %}>
+    {% endcall %}
+    {% call ui::setting_row("Clean library", "After an upgrade or a delete.") %}
+        <input type="checkbox" name="kodi_clean_library" {% if kodi.clean_library %}checked{% endif %}>
+    {% endcall %}
+    {% call ui::setting_row("Always update", "Even while a video is playing.") %}
+        <input type="checkbox" name="kodi_always_update" {% if kodi.always_update %}checked{% endif %}>
+    {% endcall %}
+</div>

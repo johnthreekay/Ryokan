@@ -522,6 +522,7 @@ mod tests {
             source_path: "/downloads/ova.mkv".into(),
             dest_path: "/media/Mob Psycho 100 II/Specials/ova.mkv".into(),
             quality_tag: String::new(),
+            change: Default::default(),
         };
         let embed = &build_payload(&event, None)["embeds"][0];
         assert_eq!(embed["title"], "Imported: Mob Psycho 100 II Special 1");
@@ -581,6 +582,7 @@ mod tests {
             series_title: "Frieren".into(),
             episode_number,
             path: "/media/Frieren".into(),
+            change: Default::default(),
         };
         let embed = &build_payload(&deleted(Some(5)), None)["embeds"][0];
         assert_eq!(embed["title"], "Deleted: Frieren E05");
