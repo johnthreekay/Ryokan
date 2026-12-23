@@ -791,7 +791,24 @@ pub(crate) async fn episodes_of_linked(
         return Vec::new();
     }
     let grab_series = GrabSeries::of(db, row).await.posted(posted);
-    grab_episode_list(title, &grab_series, GrabFor::Whole, is_batch)
+    recorded_episodes(title, &release, &grab_series, is_batch)
+}
+
+/// The episodes a grab of `title` records for `series`. None for a disc volume
+/// that names none: it is less than the series, and the client's file list
+/// says which it holds (`auto_expand`).
+fn recorded_episodes(
+    title: &str,
+    release: &ParsedTitle,
+    series: &GrabSeries,
+    is_batch: bool,
+) -> Vec<i32> {
+    let mut episodes = grab_episode_list(title, series, GrabFor::Whole, is_batch);
+    let names_none = release.for_series(series.anchors()).episodes.is_empty();
+    if episodes.len() > 1 && names_none && release.is_of_volumes() {
+        episodes.clear();
+    }
+    episodes
 }
 
 /// Orchestrator. See module docs for the resolution chain.
@@ -966,7 +983,7 @@ pub async fn resolve_or_add_series_for_grab(
         }
         let mut eps = match part_episodes {
             Some(episodes) => episodes,
-            None => grab_episode_list(title, &grab_series, GrabFor::Whole, is_batch),
+            None => recorded_episodes(title, &release, &grab_series, is_batch),
         };
         eps.retain(|ep| *ep <= last);
         return LibraryLinkOutcome::LinkedByAnilist {
@@ -1089,12 +1106,12 @@ pub async fn resolve_or_add_series_for_grab(
 
     let mut eps = match part_episodes {
         Some(episodes) => episodes,
-        None => grab_episode_list(
+        None => recorded_episodes(
             title,
+            &release,
             &GrabSeries::of(&state.db, &series_row)
                 .await
                 .with_episode_count(detail.episodes),
-            GrabFor::Whole,
             is_batch,
         ),
     };

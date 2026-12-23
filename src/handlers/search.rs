@@ -1125,9 +1125,10 @@ async fn send_release(
                 )
                 .await;
 
-                // Not a pack of a series whose place in its franchise is not
-                // known yet: the import splits it.
-                if is_batch
+                // `Show [BD]` doesn't read as a pack and may be one. Not a
+                // pack of a series whose place in its franchise is not known
+                // yet: the import splits it.
+                if (is_batch || episode_numbers.is_empty())
                     && !being_added
                     && let Some(grab_id) = grab_id
                 {

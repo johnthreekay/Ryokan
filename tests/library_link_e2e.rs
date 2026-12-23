@@ -1651,6 +1651,52 @@ async fn a_season_pack_claims_no_more_than_its_season() {
     }
 }
 
+/// A disc of a series AniList finds, in the library under another name or not
+/// there yet, holds less than the series. What it has none of would read as
+/// downloading, and no search would take it.
+#[tokio::test]
+async fn a_volume_of_a_series_anilist_finds_does_not_claim_every_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = al_mock_server().await;
+    let name = "Sousou no Frieren";
+    for asked in [name, "Sousou no Frieren Vol 2"] {
+        mount_show(&mock, asked, &[(154587, name, 28)]).await;
+    }
+    let every: Vec<i32> = (1..=28).collect();
+    for (title, expected) in [
+        (
+            "[ReinForce] Sousou no Frieren Vol 2 (BDRip 1920x1080 x264 FLAC)",
+            vec![],
+        ),
+        ("[Group] Sousou no Frieren [BD 1080p]", every),
+    ] {
+        for in_library in [false, true] {
+            let db = in_memory_pool().await;
+            let state = build_test_app_state(db.clone(), None);
+            if in_library {
+                let id = seed_series(&db, 154587, "Frieren: Beyond Journey's End").await;
+                sqlx::query("UPDATE series SET format = 'TV', episodes = 28 WHERE id = ?")
+                    .bind(id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            let files = ReleaseFiles::Listed(vec![]);
+            let episodes = match resolve_or_add_series_for_grab(&state, title, true, files).await {
+                LibraryLinkOutcome::AutoAdded {
+                    episode_numbers, ..
+                } if !in_library => episode_numbers,
+                LibraryLinkOutcome::LinkedByAnilist {
+                    episode_numbers, ..
+                } if in_library => episode_numbers,
+                other => panic!("in the library: {in_library}, {other:?}"),
+            };
+            assert_eq!(episodes, expected, "in the library: {in_library}, {title}");
+        }
+    }
+    teardown();
+}
+
 // ─── A one-episode hit and a release that holds more ────────────────
 //
 // Through the two Search-page handlers: the file picker's confirm, which
@@ -2789,6 +2835,36 @@ async fn a_pack_with_no_range_is_grabbed_for_every_episode() {
         );
     }
     teardown();
+}
+
+/// `Show [BD]` says neither that it is a pack nor which episodes it has. The
+/// client's file list does.
+#[tokio::test]
+async fn a_season_that_does_not_read_as_a_pack_gets_its_episodes_from_its_files() {
+    let _gate = ENV_LOCK.lock().await;
+    let _mock = al_mock_server().await;
+    let (db, id) = holding_series(990_500, "Paper Harbor", 12).await;
+    let detail = season_detail(&[(990_500, "Paper Harbor")], 0);
+    metadata_cache::upsert(&db, id, 990_500, None, &detail)
+        .await
+        .unwrap();
+    let title = "[Group] Paper Harbor [BD 1080p]";
+    let files: Vec<String> = (1..=12)
+        .map(|n| format!("{title}/[Group] Paper Harbor - {n:02} [BD 1080p].mkv"))
+        .collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    assert_eq!(grab_directly(&db, title, &files).await, "linked");
+    let every: Vec<i32> = (1..=12).collect();
+    let mut recorded = claimed(&db, id).await;
+    for _ in 0..100 {
+        if recorded.1 == every {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        recorded = claimed(&db, id).await;
+    }
+    teardown();
+    assert_eq!(recorded, (json!(every).to_string(), every));
 }
 
 /// The episodes a pack linked to a series of the library is grabbed for.

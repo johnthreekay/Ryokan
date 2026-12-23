@@ -490,6 +490,12 @@ impl ParsedTitle {
         self.seasons.numbers.iter().any(|&n| n > 0) && !self.seasons.numbers.contains(&expected)
     }
 
+    /// One or more disc volumes (`Vol 2`, `Vol 01-02`): a pack of some of a
+    /// season's episodes, and nothing says which.
+    pub fn is_of_volumes(&self) -> bool {
+        self.volume_range || self.seasons.part_is_volume
+    }
+
     /// Whether the title's only season is 0 (`S00E01`), where TVDB files a
     /// show's specials. It is a place in the show's numbering and not a
     /// name, so whose number it is depends on where the entry is filed

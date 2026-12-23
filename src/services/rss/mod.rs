@@ -3499,10 +3499,10 @@ async fn picked_episodes(
     let seasons = &release.seasons;
     // A range the series has no place for is not a range left out.
     let has_a_range = !release.for_series(&meta.anchors).episodes.is_empty();
-    let is_a_part = release.volume_range
+    let is_a_part = release.is_of_volumes()
         || seasons
             .part
-            .is_some_and(|part| seasons.part_is_volume || !meta.named_parts.contains(&part));
+            .is_some_and(|part| !meta.named_parts.contains(&part));
     if has_a_range || is_a_part || meta.named_by_a_shared_season(&found.parsed) {
         return Vec::new();
     }
