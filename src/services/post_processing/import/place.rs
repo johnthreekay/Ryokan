@@ -9,22 +9,23 @@ use crate::services::jellyfin::MetadataFiles;
 use crate::services::source::{self, SeriesContext};
 use crate::services::{logger, nfo, notifications, recycle};
 
+use super::super::old_files::OldFiles;
 use super::super::{
     automatic_replacement_refusal, do_file_op_below, extras, give_back_episodes, is_file,
     is_video_file, library_refuses, mode_used, playable, probe_sources, resolves_to_file_inside,
     retire, staging_path, unstage_upgrade, validate_relative_path_fragment,
 };
 use super::pass::{Episode, Leave, Pass, SEASON};
-use super::slot::{Holders, Place, nfo_entries};
+use super::slot::{Place, nfo_entries};
 use super::{Import, ImportOutcome};
 
 impl Pass<'_> {
     pub(super) async fn place(&mut self, episode: &Episode<'_>) -> Result<(), Leave> {
         let cfg = self.import.cfg;
         let dest = self.destination_of(episode).await;
-        let holders = self.holders_of(episode, &dest.video).await;
-        self.put_off_for_a_name(episode, &holders)?;
-        let place = self.place_for(episode, dest, holders).await;
+        let old = self.old_files_of(episode, &dest.video).await;
+        self.put_off_for_a_name(episode, &old)?;
+        let place = self.place_for(episode, dest, old).await;
 
         self.refuse_fewer_episodes(episode, &place).await?;
         self.probe(episode, &place).await;
@@ -71,14 +72,10 @@ impl Pass<'_> {
     /// replaces, so the rest go first, and again as long as some of them
     /// land: the one it waits for may itself wait for a name. Not settled
     /// until it is its turn again: the pass can stop before.
-    fn put_off_for_a_name(
-        &mut self,
-        episode: &Episode<'_>,
-        holders: &Holders,
-    ) -> Result<(), Leave> {
+    fn put_off_for_a_name(&mut self, episode: &Episode<'_>, old: &OldFiles) -> Result<(), Leave> {
         let file_idx = episode.video.idx;
         let landed = self.landed.files;
-        if holders.name_held
+        if old.name_held
             && !self.to_file.is_empty()
             && self.put_off.insert(file_idx, landed) != Some(landed)
         {
@@ -133,16 +130,14 @@ impl Pass<'_> {
         } = episode;
         let ctx = &*video.ctx;
         let target_series_id = video.series_id;
-        let Some((wider, wider_span)) = place
-            .replaces
-            .iter()
-            .find(|(_, s)| s.first < resolved.episode || s.last > resolved.episode_last)
-        else {
+        let covered = resolved.episodes();
+        let mut replaced = place.replaces.iter();
+        let Some(wider) = replaced.find(|old| old.holds_more_than(&covered)) else {
             return Ok(());
         };
         let reason = format!(
             "the file on disk holds {} and this release only covers {}; not replacing it",
-            wider_span.label(),
+            wider.label(),
             slot
         );
         self.say_refused(
@@ -151,7 +146,7 @@ impl Pass<'_> {
                 "Import of '{}' for '{}' skipped: {}",
                 video.name, ctx.series.title, reason
             ),
-            &format!("existing={}", wider.display()),
+            &format!("existing={}", wider.path.display()),
             &reason,
         )
         .await;
@@ -300,7 +295,7 @@ impl Pass<'_> {
         let Some((rejection, measured)) = refusal else {
             return Ok(());
         };
-        let existing = place.replaces[0].0.display();
+        let existing = place.replaces[0].path.display();
         let refused: Vec<i32> = resolved.episodes().collect();
         if measured.rank() > self.refused.best.rank() {
             self.refused.best = measured;
@@ -407,7 +402,7 @@ impl Pass<'_> {
         if !self.nothing_landed() {
             return Ok(());
         }
-        let old_files: Vec<PathBuf> = place.replaces.iter().map(|(p, _)| p.clone()).collect();
+        let old_files = place.old_files();
         match retire::refusal(self.import.cfg, self.import.grab, &old_files).await {
             Some(reason) => Err(Leave::Import(ImportOutcome::CannotRetire { reason })),
             None => Ok(()),
@@ -469,11 +464,7 @@ impl Pass<'_> {
         // Retire the old files through the recycle bin, each with its
         // companions by its own stem (an old NFO's stem may differ
         // from the new one): all of them, or none.
-        let old_files: Vec<PathBuf> = place
-            .replaces
-            .iter()
-            .map(|(path, _)| path.clone())
-            .collect();
+        let old_files = place.old_files();
         let mut replaces_a_link = false;
         for old_file in &old_files {
             replaces_a_link |= tokio::fs::symlink_metadata(old_file)
@@ -596,9 +587,9 @@ impl Pass<'_> {
         if MetadataFiles::of(cfg) == MetadataFiles::Nfo && !kept_nfo {
             let _ = nfo::write_multi_episode_nfo(
                 &dest.nfo,
-                &ctx.series_title,
+                &ctx.names.series_title,
                 SEASON,
-                &nfo_entries(ctx, resolved.episodes()),
+                &nfo_entries(&ctx.names, resolved.episodes()),
                 ctx.runtime_minutes,
             )
             .await;

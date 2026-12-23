@@ -1,6 +1,6 @@
 //! A library file at the very name an import renders is that episode's
 //! file, unless it is known to be something else. Settings accepts
-//! templates whose names do not say enough for `files_to_retire`, and such
+//! templates whose names do not say enough for `split_by_own_name`, and such
 //! a file must be judged and recycled like any other old one.
 
 use std::collections::BTreeMap;

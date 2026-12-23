@@ -23,6 +23,7 @@ mod artwork_copy;
 pub mod client_cleanup;
 pub(crate) mod client_paths;
 mod cut_short;
+mod episode_names;
 pub mod extras;
 mod film;
 mod hashless;
@@ -31,6 +32,7 @@ pub mod library_refuses;
 mod library_use;
 pub(crate) mod listings;
 mod lost_pick;
+pub(crate) mod old_files;
 pub(crate) mod other_files;
 mod playable;
 mod retire;
@@ -46,6 +48,7 @@ use artwork_copy::{copy_series_and_season_poster, copy_series_banner_and_backdro
 pub use client_cleanup::{
     remove_stamped_source_paths, sweep_finished_seeds, sweep_finished_seeds_now,
 };
+use episode_names::EpisodeNames;
 pub(crate) use hashless::download_of as hashless_download;
 use import::{ImportError, ImportOutcome, import_torrent};
 use listings::{Download, Found, Listings};
@@ -1179,50 +1182,6 @@ pub(crate) async fn split_by_own_name(
     (files_of(named), files_of(others))
 }
 
-/// Of the library files the scan puts in an episode's slot, the ones an
-/// import of that episode may retire ([`split_by_own_name`]). The rest stay
-/// in the folder beside the new file, each with a log line.
-pub(crate) async fn files_to_retire(
-    db: &sqlx::SqlitePool,
-    log: LogCategory,
-    row: &series::Series,
-    files: Vec<media::EpisodeFile>,
-    slot: &str,
-) -> Vec<media::EpisodeFile> {
-    let (named, others) = split_by_own_name(db, row, files).await;
-    for f in &others {
-        log_left_in_folder(db, log, row, f, slot, false).await;
-    }
-    named
-}
-
-/// Say that an import of `slot` left `file` where it is: for its name, or
-/// because it is `unsure` which episode it is (`own_season::TakenNames`).
-pub(crate) async fn log_left_in_folder(
-    db: &sqlx::SqlitePool,
-    log: LogCategory,
-    row: &series::Series,
-    file: &media::EpisodeFile,
-    slot: &str,
-    unsure: bool,
-) {
-    let why = if unsure {
-        "it may not be this series'"
-    } else {
-        "its name does not say it is this series'"
-    };
-    logger::info(
-        db,
-        log,
-        &format!(
-            "Left '{}' in the folder of '{}': {why} {slot}",
-            file.filename, row.title
-        ),
-        "",
-    )
-    .await;
-}
-
 pub(crate) fn requires_episode_map_preflight(is_batch: bool, video_file_count: usize) -> bool {
     is_batch || video_file_count > 1
 }
@@ -1851,8 +1810,9 @@ async fn import_special_file(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("mkv");
-    let mut name_ctx =
-        episode_name_context(ctx, None, span.first, span.last, "", filename_only, ext);
+    let mut name_ctx = ctx
+        .names
+        .context(None, span.first..=span.last, "", filename_only, ext);
     name_ctx.season_number = 0;
     name_ctx.episode_absolute = None;
     let name = naming::episode_file(&cfg.episode_file_format, &name_ctx);
@@ -2015,7 +1975,7 @@ async fn automatic_replacement_refusal(
     ctx: &SeriesImportCtx,
     grab: &grabbed_torrents::GrabbedTorrent,
     resolved: &ResolvedEpisode,
-    existing: &[(PathBuf, media::EpisodeSpan)],
+    existing: &[old_files::OldFile],
     src: &Path,
     source_name: &str,
     source_size: i64,
@@ -2034,7 +1994,7 @@ async fn automatic_replacement_refusal(
             .is_some_and(|t| t.manual_override)
     };
     if resolved.episodes().any(pinned)
-        || existing.iter().any(|(_, span)| span.episodes().any(pinned))
+        || existing.iter().any(|old| old.episodes.clone().any(pinned))
     {
         return Some((source::UpgradeRejection::Pinned, unread));
     }
@@ -2090,19 +2050,21 @@ async fn automatic_replacement_refusal(
     let picked = grabbed_torrents::titles_picked_by_ryokan(&state.db, Some(ctx.series.id))
         .await
         .unwrap_or_default();
-    for (path, span) in existing {
-        let file_name = path
+    for old in existing {
+        let first = *old.episodes.start();
+        let file_name = old
+            .path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        let stored = ctx.existing_tags.get(&span.first).filter(|t| {
+        let stored = ctx.existing_tags.get(&first).filter(|t| {
             t.state == "completed" && (!t.source.is_empty() || !t.resolution.is_empty())
         });
         // The release the file came from; empty for a file from outside
         // Ryokan.
         let title = match stored {
             Some(tag) if tag.release_title != grab.torrent_name => tag.release_title.clone(),
-            _ => release_title_on_disk(&state.db, ctx.series.id, span.first, &grab.torrent_name)
+            _ => release_title_on_disk(&state.db, ctx.series.id, first, &grab.torrent_name)
                 .await
                 .unwrap_or_default(),
         };
@@ -2132,7 +2094,7 @@ async fn automatic_replacement_refusal(
                 .unwrap_or(false);
                 source::classify_post_download(
                     &state.db,
-                    path,
+                    &old.path,
                     Some(&series_root),
                     classify_title,
                     Some(series_context()),
@@ -2149,7 +2111,7 @@ async fn automatic_replacement_refusal(
         } else {
             release_fields(&title).group
         };
-        let size = tokio::fs::metadata(path)
+        let size = tokio::fs::metadata(&old.path)
             .await
             .map(|m| m.len() as i64)
             .unwrap_or(0);
@@ -2215,91 +2177,6 @@ async fn replaced_whole(
     !claimed.is_empty() && claimed.iter().all(|slot| landed.contains(slot))
 }
 
-/// The naming template's values for a file. `tag` is the tag row that
-/// describes it, when there is one: a special has no row of its own and
-/// must not read the main run's.
-fn episode_name_context(
-    ctx: &SeriesImportCtx,
-    tag: Option<&episode_tags::EpisodeQualityTag>,
-    ep_num: i32,
-    ep_last: i32,
-    ep_title: &str,
-    source_name: &str,
-    ext: &str,
-) -> naming::NameContext {
-    let (resolution, source_label, group) = match tag {
-        Some(t) if !t.source.is_empty() || !t.resolution.is_empty() => (
-            if t.resolution.eq_ignore_ascii_case("unknown") {
-                String::new()
-            } else {
-                t.resolution.clone()
-            },
-            naming::quality_source_label(&t.source, t.is_remux, &t.web_kind),
-            t.release_group.clone(),
-        ),
-        _ => {
-            let (resolution, source_label, name_group) = quality_from_name(source_name);
-            let group = tag
-                .map(|t| t.release_group.clone())
-                .filter(|g| !g.is_empty())
-                .unwrap_or(name_group);
-            (resolution, source_label, group)
-        }
-    };
-    let group = if group.is_empty() {
-        crate::services::source_filename::classify_filename(source_name)
-            .release_group
-            .unwrap_or_default()
-    } else {
-        group
-    };
-    naming::NameContext {
-        series_title: ctx.series_title.clone(),
-        series_year: ctx.series.season_year,
-        season_number: 1,
-        episode_number: ep_num,
-        episode_last: ep_last,
-        episode_absolute: ctx.absolute_offset.map(|offset| offset + ep_num),
-        episode_title: ep_title.to_string(),
-        quality_resolution: resolution,
-        quality_source: source_label,
-        release_group: group,
-        ext: ext.to_string(),
-    }
-}
-
-/// Whether the episode template gives the library file `f` the very path it
-/// has. That says which episode it is where the name alone reads as nothing
-/// (`01 [1080p BluRay].mkv`). The quality can be any the template writes:
-/// the file's tag may have changed since. The group could be any word, so it
-/// has to be the one on record for the file: a `01 [Commentary].mkv`
-/// somebody added is not the episode.
-fn named_by_the_template(
-    cfg: &config::Config,
-    ctx: &SeriesImportCtx,
-    names: &ReleaseNames,
-    f: &media::EpisodeFile,
-    title: &str,
-) -> bool {
-    let path = Path::new(&cfg.media_root)
-        .join(&ctx.folder_name)
-        .join(&f.filename);
-    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let (first, last) = (f.episode_number, f.episode_last);
-    let mut name = episode_name_context(ctx, None, first, last, title, base, ext);
-    name.release_group = names.group_of(f);
-    naming::QUALITY_SOURCES.into_iter().any(|source| {
-        name.quality_source = source.to_string();
-        // The episode's title is often known only after the file landed.
-        [title, ""].into_iter().any(|title| {
-            name.episode_title = title.to_string();
-            let given = naming::episode_file(&cfg.episode_file_format, &name).file_name;
-            ctx.season_dir.join(given) == path
-        })
-    })
-}
-
 /// The naming tokens a file name alone gives (resolution, source label,
 /// release group), each empty when the name doesn't say.
 pub(crate) fn quality_from_name(source_name: &str) -> (String, String, String) {
@@ -2321,12 +2198,7 @@ pub(crate) fn quality_from_name(source_name: &str) -> (String, String, String) {
 struct SeriesImportCtx {
     series: series::Series,
     folder_name: String,
-    series_title: String,
-    season_dir: PathBuf,
-    /// The offset once known (`series::absolute_offset_if_known`), for the
-    /// `{episode.absolute}` naming token. `None` renders no absolute number.
-    absolute_offset: Option<i32>,
-    ep_meta: HashMap<i32, local_metadata::CachedEpisodeMetadata>,
+    names: EpisodeNames,
     /// Cached detail for the NFOs (plot, genres, runtime). `None` writes
     /// the minimal series-row-only shape.
     cached_detail: Option<crate::services::anilist::AnimeDetail>,
@@ -2354,7 +2226,10 @@ impl SeriesImportCtx {
                     .as_ref()
                     .and_then(|d| plausible(d.effective_episode_count()))
             })
-            .or_else(|| self.ep_meta.keys().copied().filter_map(plausible).max())
+            .or_else(|| {
+                let numbers = self.names.metadata.keys().copied();
+                numbers.filter_map(plausible).max()
+            })
             .unwrap_or(0)
     }
 }
@@ -2422,20 +2297,11 @@ async fn load_series_import_ctx(
         series.folder_name.clone()
     };
 
-    // Follows `title_language` (NFO `<showtitle>`, file names). The folder
-    // name is persisted once, so a later preference change renames nothing.
-    let series_title = nfo::title_for_preference(&series, &cfg.title_language);
-    let season_dir = Path::new(&cfg.media_root)
-        .join(&folder_name)
-        .join(naming::season_folder(
-            &cfg.season_folder_format,
-            &cfg.title_language,
-            &naming::SeriesNames::from_series(&series),
-            1,
-        ));
+    let root = Path::new(&cfg.media_root).join(&folder_name);
+    let names = EpisodeNames::load(&state.db, cfg, &series, &root).await;
 
     {
-        let folder = season_dir.clone();
+        let folder = names.season_dir.clone();
         let media_root = PathBuf::from(&cfg.media_root);
         tokio::task::spawn_blocking(move || {
             // Only folders below the media root are this import's to make.
@@ -2449,12 +2315,10 @@ async fn load_series_import_ctx(
         })
         .await
         .map_err(|e| format!("create season dir join: {}", e))?
-        .map_err(|e| CtxError::Library(library_refuses::Refusal::of_folder(&season_dir, &e)))?;
+        .map_err(|e| {
+            CtxError::Library(library_refuses::Refusal::of_folder(&names.season_dir, &e))
+        })?;
     }
-
-    let ep_meta = local_metadata::get_episode_map_for_series(&state.db, series.id)
-        .await
-        .unwrap_or_default();
 
     let cached_detail = metadata_cache::get_by_series_id(&state.db, series.id)
         .await
@@ -2466,18 +2330,12 @@ async fn load_series_import_ctx(
     let existing_tags = episode_tags::get_for_series(&state.db, series.id)
         .await
         .unwrap_or_default();
-    let absolute_offset = series::absolute_offset_if_known(&state.db, series.id)
-        .await
-        .unwrap_or(None);
     let first_season_only = first_season_only(&state.db, &series).await;
 
     Ok(SeriesImportCtx {
         series,
         folder_name,
-        series_title,
-        season_dir,
-        absolute_offset,
-        ep_meta,
+        names,
         cached_detail,
         runtime_minutes,
         existing_tags,

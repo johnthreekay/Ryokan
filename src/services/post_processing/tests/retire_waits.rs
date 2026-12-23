@@ -113,6 +113,46 @@ async fn a_pack_waits_whole_for_the_recycle_bin() {
     assert_eq!(library_bodies(&fx), vec![NEW_BODY, NEW_BODY]);
 }
 
+/// `02.mkv` says nothing alone, and is episode 2 where the template gives it
+/// that name. The pack replaces it, so it waits for the bin before episode 1
+/// is filed.
+#[tokio::test]
+async fn a_pack_waits_for_an_old_file_only_the_template_names() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (i, (template, old)) in [
+        ("{episode.number:00}{ext}", "02.mkv"),
+        (
+            "{episode.number:00} [{quality.full}]{ext}",
+            "02 [480p WEB-DL].mkv",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hash = format!("binunread{i}");
+        let title = "[G] Show Title - 01-02 (1080p)";
+        let fx = seed_import_fixture(&hash, title, &[1, 2], true, &PACK).await;
+        write_sources(&fx, &PACK);
+        sqlx::query("UPDATE config SET episode_file_format = ? WHERE id = 1")
+            .bind(template)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let held = write_library_episode(&fx, 2);
+        std::fs::rename(&held, held.with_file_name(old)).unwrap();
+        let blocker = use_broken_bin(&fx).await;
+
+        post_processing::run_once(&fx.state).await;
+        assert_waiting(&fx, &hash).await;
+        assert_eq!(library_bodies(&fx), vec![OLD_BODY], "{old}");
+
+        std::fs::remove_file(&blocker).unwrap();
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(library_bodies(&fx), vec![NEW_BODY, NEW_BODY], "{old}");
+    }
+}
+
 #[tokio::test]
 async fn a_new_episode_needs_no_recycle_bin() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

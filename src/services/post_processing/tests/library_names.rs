@@ -842,14 +842,7 @@ async fn a_file_ryokan_imported_is_retired_under_any_name() {
     let files = crate::services::media::scan_series_folder(&root, "Show Title").await;
     assert_eq!(files.len(), 4, "{files:?}");
 
-    let retired = post_processing::files_to_retire(
-        &fx.db,
-        crate::models::log::LogCategory::Library,
-        &row,
-        files,
-        "E02",
-    )
-    .await;
+    let (retired, _) = post_processing::split_by_own_name(&fx.db, &row, files).await;
 
     let names: Vec<&str> = retired.iter().map(|f| f.filename.as_str()).collect();
     assert_eq!(names, vec![name]);
@@ -876,8 +869,7 @@ async fn a_file_matched_by_hand_is_retired_under_a_name_that_is_not_the_series()
     let root = fx.media_root.path().to_string_lossy().into_owned();
     let retired = || async {
         let files = crate::services::media::scan_series_folder(&root, "Show Title").await;
-        let library = crate::models::log::LogCategory::Library;
-        let retired = post_processing::files_to_retire(&fx.db, library, &row, files, "E02").await;
+        let (retired, _) = post_processing::split_by_own_name(&fx.db, &row, files).await;
         let names = retired.into_iter().map(|f| f.filename);
         names.collect::<Vec<String>>()
     };
@@ -1083,8 +1075,7 @@ async fn brackets_in_a_sequels_title_leave_the_first_seasons_file() {
         let files = crate::services::media::scan_series_folder(&root, "Oshi").await;
         assert_eq!(files.len(), 3, "{files:?}");
 
-        let category = crate::models::log::LogCategory::Library;
-        let retired = post_processing::files_to_retire(&db, category, &row, files, "E02").await;
+        let (retired, _) = post_processing::split_by_own_name(&db, &row, files).await;
 
         let mut names: Vec<&str> = retired.iter().map(|f| f.filename.as_str()).collect();
         names.sort_unstable();

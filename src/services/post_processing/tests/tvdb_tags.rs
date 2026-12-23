@@ -707,6 +707,38 @@ async fn import_rezero_weekly(title: &str, claimed: &[i32], file: &str) -> Vec<S
         .collect()
 }
 
+/// `S02E02` in the folder of the season's second half may be the first
+/// half's episode, also where it is a copy of the download. Taken for this
+/// series' import, the next upgrade would replace it.
+#[tokio::test]
+async fn a_copy_under_a_tag_of_an_unclear_season_stays_out_of_the_import() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let file = "[EMBER] Re Zero kara Hajimeru Isekai Seikatsu S2 - 15.mkv";
+    let fx = seed_import_fixture("unclearcopy", EMBER_TITLE, &[2], false, &[file]).await;
+    make_rezero_part_2(&fx).await;
+    std::fs::create_dir_all(&fx.source_dir).unwrap();
+    std::fs::write(fx.source_dir.join(file), "the download").unwrap();
+    let theirs = fx.media_root.path().join("Show Title/Season 02/S02E02.mkv");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "the download").unwrap();
+
+    import_offline(&fx).await;
+
+    let placed = landed(&fx);
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    let recorded: Vec<String> =
+        sqlx::query_scalar("SELECT file_name FROM episode_grab_history WHERE state = 'completed'")
+            .fetch_all(&fx.db)
+            .await
+            .unwrap();
+    assert!(
+        !recorded.iter().any(|name| name == "S02E02.mkv"),
+        "{recorded:?}"
+    );
+    assert!(theirs.exists());
+}
+
 /// EMBER titles the release `S02E15` and names its file `S2 - 15`. The
 /// season, the number and the grab all say Part 2's episode 2.
 #[tokio::test]

@@ -2,18 +2,16 @@
 //! The recycle bin is asked before anything is placed. A grab it refuses
 //! waits (`ImportOutcome::CannotRetire`), and a pack waits whole.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::{
-    ReleaseNames, ResolvedEpisode, files_same_content, files_share_inode, split_by_own_name,
-};
+use super::old_files::{NewFile, OldFiles, Untouched};
+use super::{ResolvedEpisode, files_same_content, files_share_inode};
 use crate::models::grabbed_torrents::{self, GrabbedTorrent};
 use crate::models::{config, episode_tags, series};
 use crate::process_wide::ProcessWide;
-use crate::services::own_season::TakenNames;
 use crate::services::{media, recycle};
 
 /// How long after an old file refused to leave the library its upgrade is
@@ -99,12 +97,10 @@ pub(super) struct Claimed<'a> {
     pub(super) came_along: bool,
 }
 
-/// A file of a pack and the library files it replaces.
+/// A file of a pack and what the library has in its place.
 struct Replacing {
     source: PathBuf,
-    old_files: Vec<PathBuf>,
-    /// The commentaries kept beside them, which stay.
-    commentaries: Vec<PathBuf>,
+    old: OldFiles,
 }
 
 /// [`refusal`] for all a pack replaces, read once before any file is placed.
@@ -116,7 +112,7 @@ pub(super) async fn pack_refusal(
 ) -> Option<String> {
     let only_upgrades = grabbed_torrents::is_automatic(db, grab.id).await
         || grabbed_torrents::is_found_by_batch_search(db, grab.id).await;
-    let replacing = replaced_by_a_pack(db, &cfg.media_root, claimed, only_upgrades).await;
+    let replacing = replaced_by_a_pack(db, cfg, grab, claimed, only_upgrades).await;
     let replacing = without_those_there(replacing, files_share_inode).await;
     let reason = refusal(cfg, grab, &old_files(&replacing)).await?;
     if not_yet(grab).is_some() {
@@ -135,7 +131,8 @@ pub(super) async fn pack_refusal(
 }
 
 fn old_files(replacing: &[Replacing]) -> Vec<PathBuf> {
-    let files: BTreeSet<&PathBuf> = replacing.iter().flat_map(|r| &r.old_files).collect();
+    let replaced = replacing.iter().flat_map(|r| r.old.replaced());
+    let files: BTreeSet<&PathBuf> = replaced.map(|old| &old.path).collect();
     files.into_iter().cloned().collect()
 }
 
@@ -145,10 +142,7 @@ async fn without_those_there(
     same: fn(&Path, &Path) -> bool,
 ) -> Vec<Replacing> {
     tokio::task::spawn_blocking(move || {
-        replacing.retain(|r| {
-            let mut there = r.old_files.iter().chain(&r.commentaries);
-            !there.any(|file| same(&r.source, file))
-        });
+        replacing.retain(|r| !r.old.that_may_be_it().any(|file| same(&r.source, file)));
         replacing
     })
     .await
@@ -163,7 +157,8 @@ async fn without_those_there(
 /// takes a probe of each file, on every pass of the wait.
 async fn replaced_by_a_pack(
     db: &sqlx::SqlitePool,
-    media_root: &str,
+    cfg: &config::Config,
+    grab: &GrabbedTorrent,
     claimed: &[Claimed<'_>],
     only_upgrades: bool,
 ) -> Vec<Replacing> {
@@ -176,64 +171,43 @@ async fn replaced_by_a_pack(
         if !media::usable_folder_name(&row.folder_name) {
             continue;
         }
-        let claimed = || claimed.iter().filter(|c| c.series_id == series_id);
-        let files = media::scan_series_folder(media_root, &row.folder_name).await;
-        let imports = ReleaseNames::load(db, series_id).await;
-        let known = TakenNames::load(db, &row, &files, &imports).await;
-        let is_in = |f: &media::EpisodeFile, slot: &ResolvedEpisode| {
-            f.episode_number <= slot.episode_last
-                && f.episode_last >= slot.episode
-                && !known.is_something_else(&f.filename, slot.episodes(), &files, &imports)
-        };
-        let (commentaries, mut held): (Vec<_>, Vec<_>) = known
-            .own(&files, &imports)
-            .into_iter()
-            .partition(|f| known.is_commentary_beside(f, &files, &imports));
-        held.retain(|f| claimed().any(|c| is_in(f, c.slot)));
-        let (named, _) = split_by_own_name(db, &row, held).await;
-        if named.is_empty() {
-            continue;
-        }
-        let pinned: HashSet<i32> = episode_tags::get_for_series(db, series_id)
+        let tags = episode_tags::get_for_series(db, series_id)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, tag)| tag.manual_override)
-            .map(|(episode, _)| episode)
+            .unwrap_or_default();
+        let folder = Untouched::read(db, cfg, &cfg.media_root, &row).await;
+        let claimed: Vec<&Claimed> = claimed
+            .iter()
+            .filter(|c| c.series_id == series_id)
             .collect();
-        let folder = Path::new(media_root).join(&row.folder_name);
-        for Claimed {
-            slot,
-            source,
-            came_along,
-            ..
-        } in claimed()
-        {
-            let there: Vec<&media::EpisodeFile> = named.iter().filter(|f| is_in(f, slot)).collect();
-            let covers_more = |f: &&media::EpisodeFile| {
-                f.episode_number < slot.episode || f.episode_last > slot.episode_last
-            };
-            let mut episodes = there
-                .iter()
-                .flat_map(|f| f.episodes())
-                .chain(slot.episodes());
-            if there.iter().any(covers_more)
-                || (only_upgrades || *came_along)
-                    && (!row.allow_upgrades || episodes.any(|n| pinned.contains(&n)))
-            {
+        let new: Vec<NewFile> = claimed
+            .iter()
+            .map(|c| {
+                let source = c.source.file_name().unwrap_or_default().to_string_lossy();
+                let names = folder.names();
+                let (name, _) =
+                    names.of_import(&tags, &grab.torrent_name, c.slot.episodes(), &source);
+                NewFile {
+                    episodes: c.slot.episodes(),
+                    path: names.season_dir.join(name.file_name),
+                    named_by_template: true,
+                }
+            })
+            .collect();
+        let is_pinned = |n: i32| tags.get(&n).is_some_and(|tag| tag.manual_override);
+        let found = folder.in_place_of(db, &row, &new).await;
+        for (c, old) in claimed.into_iter().zip(found) {
+            let slot = c.slot.episodes();
+            let replaced: Vec<_> = old.replaced().map(|old| old.episodes.clone()).collect();
+            if replaced.is_empty() || old.replaced().any(|old| old.holds_more_than(&slot)) {
                 continue;
             }
-            if !there.is_empty() {
-                replacing.push(Replacing {
-                    source: source.clone(),
-                    old_files: there.iter().map(|f| folder.join(&f.filename)).collect(),
-                    commentaries: commentaries
-                        .iter()
-                        .filter(|f| slot.episodes().any(|n| f.holds(n)))
-                        .map(|f| folder.join(&f.filename))
-                        .collect(),
-                });
+            let only_as_an_upgrade = only_upgrades || c.came_along;
+            let mut episodes = replaced.into_iter().flatten().chain(slot);
+            if only_as_an_upgrade && (!row.allow_upgrades || episodes.any(is_pinned)) {
+                continue;
             }
+            let source = c.source.clone();
+            replacing.push(Replacing { source, old });
         }
     }
     replacing

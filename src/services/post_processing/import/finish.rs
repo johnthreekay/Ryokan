@@ -485,7 +485,7 @@ impl Pass<'_> {
         // files that are there: a missing one makes Jellyfin log an error
         // every scan.
         let poster_dest = series_root.join("poster.jpg");
-        let season_poster_dest = ctx.season_dir.join("folder.jpg");
+        let season_poster_dest = ctx.names.season_dir.join("folder.jpg");
         let banner_dest = series_root.join("banner.jpg");
         let backdrop_dest = series_root.join("backdrop.jpg");
 
@@ -542,7 +542,7 @@ impl Pass<'_> {
         )
         .await;
 
-        let season_nfo = ctx.season_dir.join("season.nfo");
+        let season_nfo = ctx.names.season_dir.join("season.nfo");
         if nfo::is_free_or_ryokans(&season_nfo, "season", &ctx.series).await {
             let _ = nfo::write_season_nfo(
                 &season_nfo,

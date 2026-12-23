@@ -13,7 +13,7 @@
 //! files are placed under its folder gate (`library_import_into`), so no
 //! download is imported into it meanwhile.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -31,6 +31,7 @@ use crate::services::jellyfin::MetadataFiles;
 use crate::services::monitoring as monitoring_service;
 use crate::services::naming;
 use crate::services::notifications::script;
+use crate::services::post_processing::old_files::OldFiles;
 use crate::services::recycle;
 use crate::services::{
     library_link, library_root, logger, media, metadata_sync, nfo, plexmatch, post_processing,
@@ -632,17 +633,19 @@ pub async fn run_import(
             .map(|e| e.on_record())
             .unwrap_or_default();
         // The library as it is before any of these files lands
-        // (`library_files`). What a Replace takes is told from this alone.
-        let wanted: Vec<_> = group
-            .files
-            .iter()
-            .filter(|f| f.episode.is_some())
-            .map(|f| {
-                let dest = replace::destination(&cfg, &media_root, &row, f);
-                (f.episodes(), dest)
-            })
-            .collect();
-        let before = replace::library_files(&state.db, &media_root, &row, &wanted).await;
+        // (`replace::old_files`). What a Replace takes is told from this
+        // alone.
+        let numbered = || group.files.iter().filter(|f| f.episode.is_some());
+        let before = replace::old_files(
+            &state.db,
+            &cfg,
+            &media_root,
+            &row,
+            &numbered().collect::<Vec<_>>(),
+        )
+        .await;
+        let before: HashMap<&Path, OldFiles> =
+            numbered().map(|f| f.path.as_path()).zip(before).collect();
 
         for at in preview::landing_order(&group.files) {
             let (file, fv, said) = (&group.files[at], &view.files[at], &reviewed.files[at]);
@@ -741,12 +744,12 @@ pub async fn run_import(
             // The preview's name for it (`import_file_name`): a renumbered
             // file is renamed so later disk checks read the right episode.
             let dest = replace::destination(&cfg, &media_root, &row, file);
-            let episodes = file.episodes();
             // A Replace's old files, retired once the new one is in place.
             let mut old_files: Vec<PathBuf> = Vec::new();
             if replacing {
                 // The review's question again.
-                let decision = replace::decide(file, &dest, &before, &on_record);
+                let before = &before[file.path.as_path()];
+                let decision = replace::decide(file, &dest, before, &on_record);
                 if decision == Replacement::SameFile {
                     gr.skipped += 1;
                     report.files_skipped += 1;
@@ -789,37 +792,20 @@ pub async fn run_import(
                     old_files = old;
                 }
                 let slot = preview::episode_label(file.episode, file.episode_count);
-                for left in before
-                    .in_slot(&episodes)
-                    .into_iter()
-                    .filter(|f| !f.commentary && !old_files.contains(&f.path))
-                {
-                    post_processing::log_left_in_folder(
-                        &state.db,
-                        LogCategory::Library,
-                        &row,
-                        &left.file,
-                        &slot,
-                        left.unsure,
-                    )
+                before
+                    .log_left(&state.db, LogCategory::Library, &row, &slot)
                     .await;
-                }
             }
 
             // Backstop for a preview that knew of no file for the episode:
             // another group of this run (two folders, one series) or a new
             // arrival may have placed one. Never a second file per episode.
             if !replacing
-                && replace::library_files(
-                    &state.db,
-                    &media_root,
-                    &row,
-                    &[(episodes.clone(), dest.clone())],
-                )
-                .await
-                .in_slot(&episodes)
-                .iter()
-                .any(|f| !post_processing::files_share_inode(&file.path, &f.path))
+                && replace::old_files(&state.db, &cfg, &media_root, &row, &[file])
+                    .await
+                    .iter()
+                    .flat_map(|old| &old.files)
+                    .any(|f| !post_processing::files_share_inode(&file.path, &f.path))
             {
                 gr.errors.push(format!(
                     "{}: the library already has a file for this episode, left alone",
@@ -1160,13 +1146,12 @@ mod tests {
         row: &series::Series,
         episode: i32,
     ) -> Vec<String> {
-        let episodes = episode..episode + 1;
-        let wanted = [(episodes.clone(), PathBuf::new())];
-        let library = replace::library_files(db, media_root, row, &wanted).await;
-        library
-            .in_slot(&episodes)
-            .into_iter()
-            .map(|f| f.file.filename.clone())
+        let file = candidate(Path::new(media_root), "new.mkv", Some(episode));
+        let cfg = config::Config::default();
+        let old = replace::old_files(db, &cfg, media_root, row, &[&file]).await;
+        old.into_iter()
+            .flat_map(|old| old.files)
+            .map(|f| f.name)
             .collect()
     }
 
@@ -3171,6 +3156,40 @@ mod tests {
                 .count();
             assert_eq!(recycled, 1, "{old} goes to the recycle bin");
             assert!(folder.join(FIRST_SEASON).exists(), "{old}");
+        }
+    }
+
+    /// `02 [1080p WEB-DL].mkv` says nothing alone. It is episode 2 where the
+    /// template gives the episode that name, whatever quality the new file
+    /// is, and nothing in particular under any other template.
+    #[tokio::test]
+    async fn a_replace_takes_an_old_file_only_the_template_names() {
+        const SHOW: (i64, &str) = (98505, "Princess Principal");
+        const OLD: &str = "Season 01/02 [1080p WEB-DL].mkv";
+        const NEW: &str = "[Group] Princess Principal - 02 [BD 1080p].mkv";
+        for (template, status) in [
+            (
+                "{episode.number:00} [{quality.full}]{ext}",
+                FileStatus::WouldReplace,
+            ),
+            (
+                naming::DEFAULT_EPISODE_FILE_FORMAT,
+                FileStatus::ImportBeside,
+            ),
+        ] {
+            let f = fixture("hardlink", true).await;
+            let mut cfg = config::get_config(&f.state.db).await.unwrap().unwrap();
+            cfg.episode_file_format = template.into();
+            save_config(&f.state.db, &cfg).await.unwrap();
+            let (_, folder) = library_from_before(&f, SHOW, 2, &[OLD]).await;
+
+            assert_eq!(review_one(&f, SHOW, 2, NEW).await.status, status);
+            let report = import_one(&f, SHOW, 2, NEW).await;
+
+            assert_eq!(report.files_failed, 0, "{report:?}");
+            assert!(folder.join("Season 01").join(NEW).exists());
+            let goes = status == FileStatus::WouldReplace;
+            assert_eq!(folder.join(OLD).exists(), !goes, "{template}");
         }
     }
 
