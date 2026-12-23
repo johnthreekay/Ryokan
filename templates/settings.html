@@ -37,9 +37,7 @@
 <div class="tabbed-layout">
 <div class="tabbed-content setting-list">
 
-{# Each tab's form posts only its own fields. The plain `/settings` POST
-   (`settings_submit`) stays mounted for outside callers. No page uses
-   it. #}
+{# Each tab's form posts only its own fields. #}
 {% if tab == "integrations" %}
 {%~ include "partials/settings/integrations_form.html" ~%}
 {% endif %}

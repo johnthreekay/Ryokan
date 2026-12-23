@@ -55,151 +55,27 @@ fn extract_trash_description_returns_none_for_missing_or_invalid() {
 }
 
 #[test]
-fn resolve_grab_preview_mode_general_tab_accepts_form_value() {
-    assert_eq!(
-        resolve_grab_preview_mode(Some("never"), Some("general"), Some("batches_only")),
-        "never"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(Some("batches_only"), Some("general"), Some("never")),
-        "batches_only"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_unknown_form_value_coerces_to_default() {
-    // An unknown value (a hand-written POST) becomes "batches_only".
-    assert_eq!(
-        resolve_grab_preview_mode(Some(""), Some("general"), Some("never")),
-        "batches_only"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(Some("always"), Some("general"), Some("never")),
-        "batches_only"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("general"), Some("never")),
-        "batches_only"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_other_tabs_preserve_existing() {
-    // Every tab posts the same form shape, without the picker outside
-    // General, so other tabs must not reset it.
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("quality"), Some("never")),
-        "never"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("groups"), Some("batches_only")),
-        "batches_only"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(Some("never"), Some("library"), Some("batches_only")),
-        "batches_only"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_missing_tab_uses_form_value() {
-    // No tab: treated like General.
-    assert_eq!(
-        resolve_grab_preview_mode(Some("never"), None, Some("batches_only")),
-        "never"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_missing_existing_defaults_to_batches_only() {
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("quality"), None),
-        "batches_only"
-    );
+fn an_unknown_grab_preview_mode_becomes_the_default() {
+    assert_eq!(grab_preview_mode_or_default(Some("never")), "never");
+    for posted in [Some("batches_only"), Some(""), Some("always"), None] {
+        assert_eq!(grab_preview_mode_or_default(posted), "batches_only");
+    }
 }
 
 // ── watch-list sync interval resolver ─────────────────────
 
 #[test]
-fn resolve_external_sync_interval_integrations_tab_accepts_in_range() {
+fn a_sync_interval_in_range_is_kept_and_any_other_resets() {
+    let saved = |posted| resolve_external_sync_interval_minutes(posted, 60);
     // 15 and 10080 are inclusive bounds.
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(15), Some("integrations"), Some(30)),
-        15
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(10080), Some("integrations"), Some(30)),
-        10080
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(60), Some("integrations"), Some(30)),
-        60
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_out_of_range_coerces_to_default() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(14), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(10081), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(0), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(-1), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_other_tabs_preserve_existing() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("quality"), Some(60)),
-        60
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(120), Some("quality"), Some(60)),
-        60
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_tab_uses_form_value() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(120), None, Some(30)),
-        120
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_form_value_preserves_existing() {
-    // Field absent: keep the stored value, so a UI bug can't reset it.
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("integrations"), Some(60)),
-        60
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_existing_uses_default() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("quality"), None),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_form_and_existing_uses_default() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("integrations"), None),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
+    for v in [15, 120, 10080] {
+        assert_eq!(saved(Some(v)), v);
+    }
+    for v in [14, 10081, 0, -1] {
+        assert_eq!(saved(Some(v)), EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN);
+    }
+    // An absent field keeps the stored value.
+    assert_eq!(saved(None), 60);
 }
 
 // ── validate_source ───────────────────────────────────────────────
@@ -2782,69 +2658,6 @@ async fn an_install_with_a_short_shim_key_still_saves_the_tab_and_is_warned() {
         page.contains("shorter than 20 characters"),
         "the tab says to replace the short key"
     );
-}
-
-#[tokio::test]
-async fn the_legacy_bulk_save_refuses_a_short_shim_key_too() {
-    // `POST /settings` writes the shim keys too.
-    use axum::extract::FromRequest;
-    let db = crate::test_support::in_memory_pool().await;
-    config::save_config(&db, &config::Config::default())
-        .await
-        .unwrap();
-    let state = crate::test_support::build_test_app_state(db.clone(), None);
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri("/settings")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(axum::body::Body::from(
-            "tab=integrations&sonarr_api_key=seerr&radarr_api_key=\
-             &qbit_url=&qbit_user=&qbit_pass=&qbit_category=&qbit_download_path=\
-             &jellyfin_url=&jellyfin_api_key=&preferred_groups=&blocked_groups=\
-             &preferred_source=&preferred_resolution=&cutoff_source=&cutoff_resolution=\
-             &finished_series_quality=&media_root=&title_language=romaji\
-             &rss_interval_minutes=15&post_processing_mode=hardlink&prefer_subs=",
-        ))
-        .unwrap();
-    let form = Form::<SettingsForm>::from_request(req, &()).await.unwrap();
-    let page = settings_submit(State(state), form).await.0;
-    assert!(page.contains("at least"), "the refusal is shown");
-    let saved = config::get_config(&db).await.unwrap().unwrap();
-    assert_ne!(saved.sonarr_api_key, "seerr");
-}
-
-#[tokio::test]
-async fn the_legacy_bulk_save_keeps_the_nyaa_card_settings() {
-    // `POST /settings` writes a whole row; the Nyaa card's columns come
-    // from the saved row, since only the card's own save writes them.
-    use axum::extract::FromRequest;
-    let db = crate::test_support::in_memory_pool().await;
-    let seed = config::Config {
-        allow_non_english: true,
-        skip_native_script_queries: true,
-        ..Default::default()
-    };
-    config::save_config(&db, &seed).await.unwrap();
-    let state = crate::test_support::build_test_app_state(db.clone(), None);
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri("/settings")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(axum::body::Body::from(
-            "tab=general&sonarr_api_key=&radarr_api_key=\
-             &qbit_url=&qbit_user=&qbit_pass=&qbit_category=&qbit_download_path=\
-             &jellyfin_url=&jellyfin_api_key=&preferred_groups=&blocked_groups=\
-             &preferred_source=&preferred_resolution=&cutoff_source=&cutoff_resolution=\
-             &finished_series_quality=&media_root=&title_language=romaji\
-             &rss_interval_minutes=20&post_processing_mode=hardlink&prefer_subs=",
-        ))
-        .unwrap();
-    let form = Form::<SettingsForm>::from_request(req, &()).await.unwrap();
-    let _ = settings_submit(State(state), form).await;
-    let saved = config::get_config(&db).await.unwrap().unwrap();
-    assert_eq!(saved.rss_interval_minutes, 20, "the save went through");
-    assert!(saved.allow_non_english);
-    assert!(saved.skip_native_script_queries);
 }
 
 #[tokio::test]

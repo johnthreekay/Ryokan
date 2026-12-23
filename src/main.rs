@@ -1040,10 +1040,7 @@ async fn async_main() {
             "/api/library/misgrabs/{id}/dismiss",
             post(handlers::library::misgrabs::dismiss_misgrab),
         )
-        .route(
-            "/settings",
-            get(handlers::settings::settings_page).post(handlers::settings::settings_submit),
-        )
+        .route("/settings", get(handlers::settings::settings_page))
         // First-run library step; `/setup` sends a new account here.
         .route(
             "/setup/library",

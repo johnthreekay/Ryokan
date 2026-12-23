@@ -156,10 +156,8 @@ async fn render_section(state: &AppState) -> Response {
 // Nyaa is never an `indexers` row: the `Indexer` trait is for torznab /
 // newznab, and the source classifier reads Nyaa's description body
 // directly. Its settings live on `config`. This endpoint is the only
-// writer of those seven columns; every tab form preserves them
-// (`settings_submit`, `settings_general_submit`,
-// `settings_quality_submit`), so a General save can't clobber a Nyaa
-// change made a moment earlier.
+// writer of those seven columns; every tab form preserves them, so a
+// General save can't clobber a Nyaa change made a moment earlier.
 
 /// Modal body for the built-in Nyaa card.
 #[derive(Template)]
