@@ -310,6 +310,7 @@ fn recycle_blocking_force_copy_matches_rename_path() {
         Some(1),
         "Show",
         &video,
+        None,
         true,
     );
     let Ok(Inner::Recycled { manifest, .. }) = out else {
@@ -521,6 +522,7 @@ fn seed_entry(bin: &Path, date: &str, id: &str, bytes: u64) {
         size_bytes: bytes,
         files: vec!["x.mkv".into()],
         links: vec![],
+        release: None,
     };
     fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec(&m).unwrap()).unwrap();
     fs::write(dir.join("x.mkv"), vec![0u8; bytes as usize]).unwrap();
@@ -923,6 +925,7 @@ fn a_link_crosses_filesystems_as_a_link() {
         None,
         "Show",
         &link,
+        None,
         true,
     )
     else {
@@ -1058,6 +1061,7 @@ async fn a_folder_that_only_goes_in_part_keeps_its_copy_in_the_bin() {
         Some(1),
         "A Certain Dark Item",
         &series,
+        None,
         true,
     );
 
@@ -1109,6 +1113,7 @@ fn a_folder_nothing_can_be_removed_from_stays_whole_and_leaves_no_entry() {
         Some(1),
         "A Certain Dark Item",
         &series,
+        None,
         true,
     );
 
@@ -1140,6 +1145,7 @@ fn an_episode_that_cannot_be_removed_keeps_its_companions() {
         Some(1),
         "Show",
         &video,
+        None,
         true,
     );
 

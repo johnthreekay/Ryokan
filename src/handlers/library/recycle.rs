@@ -255,15 +255,17 @@ async fn bin_path(state: &AppState) -> Result<(String, String), Box<Response>> {
 }
 
 /// Undoes the delete's database side for a restored episode file: the tag
-/// was cleared and the history marked `removed`. The reclassify core
-/// re-tags the file (every episode it holds) and records a `completed`
-/// history row; a pinned row just gets its state back. Best-effort: the
-/// restore already succeeded, so failures only log.
+/// was cleared and the history marked `removed`. The history first gets the
+/// row of the file's own `release` back, then the reclassify core re-tags
+/// the file under it (every episode it holds). A pinned row only gets its
+/// state and release back. Best-effort: the restore already succeeded, so
+/// failures only log.
 async fn retag_restored_episode(
     state: &AppState,
     media_root: &str,
     series_id: i64,
     final_path: &std::path::Path,
+    release: Option<&str>,
 ) {
     let name = final_path
         .file_name()
@@ -297,6 +299,17 @@ async fn retag_restored_episode(
     };
     let held = held.map_or(span.episodes(), |f| f.episodes());
     let episode_number = *held.start();
+    if let Some(release) = release {
+        let size = tokio::fs::metadata(final_path)
+            .await
+            .map_or(0, |m| m.len() as i64);
+        for episode in held.clone() {
+            let _ = crate::models::episode_tags::record_restored_file(
+                &state.db, series_id, episode, release, &name, size,
+            )
+            .await;
+        }
+    }
     match crate::handlers::library::crud::reclassify_on_disk_episode(
         state,
         series_id,
@@ -418,8 +431,9 @@ async fn restore_entry(state: AppState, entry_id: String) -> Response {
         Ok(b) => b,
         Err(r) => return *r,
     };
-    // Read the manifest before the move, for the re-tag's series.
-    let (series_id, restored_folder_of) = match recycle::find_entry(&bin, &entry_id).await {
+    // Read the manifest before the move, for the re-tag's series and release.
+    let (series_id, release, restored_folder_of) = match recycle::find_entry(&bin, &entry_id).await
+    {
         Ok(Some(entry)) if entry.manifest.kind == RecycleKind::Episode => {
             if let Some(holder) = file_holding_its_episode(&state, &media_root, &entry).await {
                 return json_err(
@@ -429,12 +443,12 @@ async fn restore_entry(state: AppState, entry_id: String) -> Response {
                     ),
                 );
             }
-            (entry.manifest.series_id, None)
+            (entry.manifest.series_id, entry.manifest.release, None)
         }
         // A folder: its series, if still in the library ("Delete
         // files" keeps it), is scanned below.
-        Ok(Some(entry)) => (None, entry.manifest.series_id),
-        Ok(None) => (None, None),
+        Ok(Some(entry)) => (None, None, entry.manifest.series_id),
+        Ok(None) => (None, None, None),
         Err(e) => return json_err(status_for(&e), &e),
     };
     // Placement in the library belongs to the importers, under their
@@ -465,7 +479,14 @@ async fn restore_entry(state: AppState, entry_id: String) -> Response {
     match recycle::restore(&bin, &entry_id, &media_root).await {
         Ok(RestoreOutcome::Restored { final_path }) => {
             if let Some(series_id) = series_id {
-                retag_restored_episode(&state, &media_root, series_id, &final_path).await;
+                retag_restored_episode(
+                    &state,
+                    &media_root,
+                    series_id,
+                    &final_path,
+                    release.as_deref(),
+                )
+                .await;
             }
             // A whole folder back under a series still in the library: its
             // tags went with the files, so scan it rather than wait for the
@@ -1230,6 +1251,7 @@ mod tests {
                 size_bytes: 0,
                 files: vec![],
                 links: vec![],
+                release: None,
             },
         };
         assert_eq!(

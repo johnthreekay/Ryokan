@@ -47,6 +47,12 @@ pub struct RecycleManifest {
     /// other link for the entry's own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+    /// The release an episode file came from, as the grab history had it. By
+    /// the time of a restore the history names every release that was ever
+    /// under the file's name. `None` for a file it doesn't name, and in an
+    /// entry an older version made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 pub const MANIFEST_FILE: &str = "manifest.json";

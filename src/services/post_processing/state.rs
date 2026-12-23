@@ -129,6 +129,46 @@ fn stem_of(name: &str) -> &str {
         .unwrap_or(base)
 }
 
+/// Of `rows`, newest first, the one `file` came from. Rows name a file by
+/// stem: a script may have changed its container.
+///
+/// Every release of an episode lands under one name, so several rows can
+/// name the file. A `completed` one goes before a replaced or removed one,
+/// then a single download's with the file's exact size, then the newest. A
+/// batch's row holds the pack's size, which says nothing.
+fn row_of_file<'a>(
+    rows: impl DoubleEndedIterator<Item = &'a episode_tags::FileRecord>,
+    file_name: &str,
+    size_bytes: u64,
+) -> Option<&'a episode_tags::FileRecord> {
+    let stem = stem_of(file_name);
+    // `max_by_key` keeps the last of equals.
+    rows.rev()
+        .filter(|r| !r.release_title.is_empty() && stem_of(&r.file_name) == stem)
+        .max_by_key(|r| {
+            let its_size = !r.is_batch && size_bytes > 0 && r.size_bytes as u64 == size_bytes;
+            (r.state == "completed", its_size)
+        })
+}
+
+/// The release the series' library file at `path` came from, by the history.
+/// `None` for a file no row names, and for one with the name of an import
+/// that is gone, which is another file ([`ReleaseNames::is_the_import`]).
+pub(crate) async fn release_of_library_file(
+    db: &sqlx::SqlitePool,
+    series_id: i64,
+    path: &Path,
+) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let rows = episode_tags::file_records_naming(db, series_id, stem_of(name))
+        .await
+        .ok()?;
+    let size_bytes = tokio::fs::metadata(path).await.map_or(0, |m| m.len());
+    row_of_file(rows.iter(), name, size_bytes)
+        .filter(|r| r.state == "completed")
+        .map(|r| r.release_title.clone())
+}
+
 impl ReleaseNames {
     pub(crate) async fn load(db: &sqlx::SqlitePool, series_id: i64) -> Self {
         let mut imported_grabs = grabbed_torrents::imported_grabs_for_series(db, series_id)
@@ -170,19 +210,10 @@ impl ReleaseNames {
             .find(|r| r.state == "completed" && !r.file_name.is_empty())
     }
 
-    /// A history row that names this file (by stem: a script may have
-    /// changed its container). Every release of an episode lands under one
-    /// name, so a `completed` row goes before a replaced or removed one.
+    /// The history row that names this file ([`row_of_file`]).
     fn names(&self, file: &media::EpisodeFile) -> Option<&episode_tags::FileRecord> {
-        let stem = stem_of(&file.filename);
-        let naming = || {
-            self.records(file.episode_number)
-                .iter()
-                .filter(|r| !r.release_title.is_empty() && stem_of(&r.file_name) == stem)
-        };
-        naming()
-            .find(|r| r.state == "completed")
-            .or_else(|| naming().next())
+        let rows = self.records(file.episode_number).iter();
+        row_of_file(rows, &file.filename, file.size_bytes)
     }
 
     /// The group of the release `file` came from, empty for a file that is

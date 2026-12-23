@@ -35,6 +35,7 @@ mod own_season;
 mod pack_corpus;
 mod pack_names;
 mod pack_subtitles;
+mod restored_files;
 mod retire_waits;
 mod run_once;
 mod sabnzbd_failures;

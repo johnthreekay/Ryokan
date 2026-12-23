@@ -165,7 +165,7 @@ pub struct PurgeReport {
 }
 
 /// Move `path` into the recycle bin, or delete it when the bin is off.
-/// `series_id` and `series_title` only feed the list page.
+/// `series_title` only feeds the list page.
 pub async fn recycle(
     db: &SqlitePool,
     bin_path: &str,
@@ -177,6 +177,13 @@ pub async fn recycle(
     let bin = bin_path.trim().to_string();
     let path_owned = path.to_path_buf();
     let title = series_title.to_string();
+    // Asked before the caller writes the delete into the history.
+    let release = match series_id {
+        Some(id) if kind == RecycleKind::Episode && !bin.is_empty() => {
+            crate::services::post_processing::release_of_library_file(db, id, path).await
+        }
+        _ => None,
+    };
 
     let bin_for_task = bin.clone();
     let path_for_task = path_owned.clone();
@@ -187,6 +194,7 @@ pub async fn recycle(
             series_id,
             &title,
             &path_for_task,
+            release,
             false,
         )
     })
@@ -562,6 +570,7 @@ fn recycle_blocking(
     series_id: Option<i64>,
     series_title: &str,
     path: &Path,
+    release: Option<String>,
     force_copy: bool,
 ) -> Result<Inner, InnerErr> {
     match kind {
@@ -703,6 +712,7 @@ fn recycle_blocking(
         size_bytes,
         files: names(false),
         links: names(true),
+        release,
     };
     if let Err(e) = write_manifest(&entry_dir, &manifest) {
         rollback(&moved, &entry_dir);

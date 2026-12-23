@@ -662,7 +662,8 @@ pub async fn classify_file_under_download(
 
 /// The tag row and the `completed` history row of a library file for an
 /// episode that has no tag row. `false`, with nothing written, when a grab
-/// or an import has made one since the file was picked to classify.
+/// or an import has made one since the file was picked to classify. A
+/// history row that says the same already is not written twice.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_file_on_disk(
     db: &SqlitePool,
@@ -706,7 +707,11 @@ pub async fn record_file_on_disk(
         "INSERT INTO episode_grab_history (
              series_id, episode_number, quality_tag, release_title, release_group,
              file_name, size_bytes, is_batch, state)
-         VALUES (?, ?, ?, ?, '', ?, ?, ?, 'completed')",
+         SELECT ?1, ?2, ?3, ?4, '', ?5, ?6, ?7, 'completed'
+          WHERE NOT EXISTS (SELECT 1 FROM episode_grab_history
+                             WHERE series_id = ?1 AND episode_number = ?2
+                               AND release_title = ?4 AND file_name = ?5
+                               AND state = 'completed')",
     )
     .bind(series_id)
     .bind(episode_number)
@@ -719,6 +724,65 @@ pub async fn record_file_on_disk(
     .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+/// A release's file is back in the library from the recycle bin: its history
+/// row is written again, `completed` and the newest. Every release of an
+/// episode lands under one file name, so with none of their rows `completed`
+/// the file would pass for the last one that went.
+///
+/// A pinned row the delete blanked is this release's again
+/// ([`name_pinned_row`]). Nothing is written where the release has no row
+/// naming the file (by stem: a script may have changed its container).
+pub async fn record_restored_file(
+    db: &SqlitePool,
+    series_id: i64,
+    episode_number: i32,
+    release_title: &str,
+    file_name: &str,
+    size_bytes: i64,
+) -> Result<(), sqlx::Error> {
+    let stem = file_name
+        .rfind('.')
+        .map_or(file_name, |dot| &file_name[..=dot]);
+    let mut tx = db.begin().await?;
+    let written = sqlx::query(
+        "INSERT INTO episode_grab_history (
+             series_id, episode_number, quality_tag, release_title, release_group,
+             file_name, size_bytes, is_batch, state,
+             match_kind, match_phase, matched_alias, match_ratio)
+         SELECT series_id, episode_number, quality_tag, release_title, release_group,
+                ?4, CASE WHEN COALESCE(is_batch, 0) = 1 THEN size_bytes ELSE ?5 END,
+                is_batch, 'completed', match_kind, match_phase, matched_alias, match_ratio
+           FROM episode_grab_history
+          WHERE series_id = ?1 AND episode_number = ?2 AND release_title = ?3
+            AND instr(file_name, ?6) = 1
+          ORDER BY grabbed_at DESC, id DESC
+          LIMIT 1",
+    )
+    .bind(series_id)
+    .bind(episode_number)
+    .bind(release_title)
+    .bind(file_name)
+    .bind(size_bytes)
+    .bind(stem)
+    .execute(&mut *tx)
+    .await?;
+    if written.rows_affected() > 0 {
+        let blanked = sqlx::query(
+            "UPDATE episode_quality_tags SET state = 'completed'
+             WHERE series_id = ? AND episode_number = ?
+               AND manual_override = 1 AND state = ''",
+        )
+        .bind(series_id)
+        .bind(episode_number)
+        .execute(&mut *tx)
+        .await?;
+        if blanked.rows_affected() > 0 {
+            name_pinned_row(&mut *tx, series_id, episode_number, release_title).await?;
+        }
+    }
+    tx.commit().await
 }
 
 /// Pin a user's classification for an episode: upsert the row (inserted
@@ -1523,20 +1587,32 @@ pub struct FileRecord {
     pub state: String,
 }
 
+/// The history rows of a series whose `file_name` contains `part`, newest
+/// first. An empty `part` is in every one.
+pub async fn file_records_naming(
+    db: &SqlitePool,
+    series_id: i64,
+    part: &str,
+) -> Result<Vec<FileRecord>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT episode_number, release_title, release_group, file_name, size_bytes, \
+                COALESCE(is_batch, 0) AS is_batch, state \
+         FROM episode_grab_history \
+         WHERE series_id = ?1 AND (?2 = '' OR instr(file_name, ?2) > 0) \
+         ORDER BY grabbed_at DESC, id DESC",
+    )
+    .bind(series_id)
+    .bind(part)
+    .fetch_all(db)
+    .await
+}
+
 /// Every history row of a series by episode, newest first.
 pub async fn file_records_for_series(
     db: &SqlitePool,
     series_id: i64,
 ) -> Result<std::collections::HashMap<i32, Vec<FileRecord>>, sqlx::Error> {
-    let rows: Vec<FileRecord> = sqlx::query_as(
-        "SELECT episode_number, release_title, release_group, file_name, size_bytes, \
-                COALESCE(is_batch, 0) AS is_batch, state \
-         FROM episode_grab_history WHERE series_id = ? \
-         ORDER BY grabbed_at DESC, id DESC",
-    )
-    .bind(series_id)
-    .fetch_all(db)
-    .await?;
+    let rows = file_records_naming(db, series_id, "").await?;
     let mut by_episode: std::collections::HashMap<i32, Vec<FileRecord>> = Default::default();
     for row in rows {
         by_episode.entry(row.episode_number).or_default().push(row);

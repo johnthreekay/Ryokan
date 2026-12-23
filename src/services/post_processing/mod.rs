@@ -44,6 +44,7 @@ pub use client_cleanup::{
 pub(crate) use hashless::download_of as hashless_download;
 pub(crate) use state::{
     ReleaseNames, claimed_ep_offset, fallback_ep_offset, folder_is_known, folder_read_whole,
+    release_of_library_file,
 };
 pub use state::{grab_is_stale, scan_library_for_unclassified, scan_series_for_unclassified};
 
