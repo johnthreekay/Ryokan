@@ -2132,11 +2132,7 @@ pub fn classify_match_detailed(
     let season_allowed =
         |title: &ParsedTitle| numbering.season_allowed(title, expected_season, &gate.anchors);
     // `Show 1080p Movies`: a pack, and not of the series.
-    let films = matches!(target, SearchTarget::Single)
-        && !release.includes_films
-        && ["movies", "films"]
-            .iter()
-            .any(|word| words.all.contains(*word));
+    let films = matches!(target, SearchTarget::Single) && release.only_films;
     // The checks below know a sequel by its relation, and AniList relates
     // some to nothing (Cyberpunk: Edgerunners 2).
     if films || says_more_than_the_name(&release, aliases, gate, target, season_allowed) {

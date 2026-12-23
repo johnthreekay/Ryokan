@@ -22,7 +22,7 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 
 - **A one-word synonym of an OVA or film that follows a series is no name of it** (`aliases::names_the_show_or_an_episode`, automatic searches) unless its own titles have the word: AniList's "Monster" for a Golden Kamuy OVA is an episode's title, and took the show.
 - **A name in brackets keeps its words when its season stands behind it** (`aliases::bracketed_name`): "[Oshi no Ko] 2nd Season" was left as `2nd season`, which every show's release has.
-- **`S01 + Movies` is the series with its films** (`ParsedTitle::includes_films`), while `Show Movies` doesn't count as naming the show.
+- **`S01 + Movies` is the series, `Show Movies` only its films** (`ParsedTitle::only_films`), which no automatic grab takes for a TV series (`is_the_films_of`).
 - **A chibi spin-off, named by `SD` alone** (`aliases::says_sd`, in the names-more check RSS shares): AniList relates `Naruto SD` to Naruto by nothing. The word is a definition only behind an episode number (`One Piece 403 SD`).
 
 - **Adult titles (#219)**: Nyaa hosts adult releases on sukebei, which Ryokan does not search; auto-search logs a warn for an adult title (`AnimeDetail.is_adult`) instead of skipping it, since an indexer can still find it. When no indexer is configured at all (`handlers::library::adult_needs_indexer`), the series page shows an `alert-warn` banner and the auto-search terminal toast carries the same note through `AutoSearchReport.notes`.

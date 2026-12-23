@@ -22,6 +22,34 @@ fn a_volume_holds_the_episodes_named_after_it() {
     assert_eq!(episodes("[Group] Show - 05 - Episode 3 [1080p]"), [5]);
 }
 
+#[test]
+fn a_pack_of_films_alone_is_told_from_a_series_with_its_films() {
+    for title in [
+        "[uP] Naruto - Movies (BDRip 1080p x264 AC3 Multi)",
+        "[Cleo] Hunter x Hunter (2011) Movies [Dual Audio 10bit BD1080p][HEVC-x265]",
+        "[RUBaDUB] City Hunter (Movies & TV Specials) (1080p) (Dual Audio)",
+        "[Anipakku] BLEACH: Movies 1-4 [USBD 1080p x265 OPUS][DUAL][DUAL][PT-BR] (Filmes |Dublado)",
+        "[RUELL-Sub] Evangelion Movie 1~3 (BD 720p UTW-THORA)",
+        "[Anime Time] Naruto Movie Collection (Naruto + Naruto Shippuden) [BD] [Dual Audio] [1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch]",
+    ] {
+        assert!(parse(title).only_films, "{title}");
+    }
+    for title in [
+        "[Group] Initial D S01 + Movies [BD 1080p]",
+        "Initial D Complete All Seasons OVAs and Movies [BD] [1080p] [AV1]",
+        "City Hunter 1-3 and 91 and films dvdrip (JPN audio ENG sub)",
+        "[A-E] and [uNF] and [ALF] Slam Dunk 1-101 + 4 Movies COMPLETE",
+        "[WBDP] Kiniro Mosaic (Complete) (S1, S2, Movies) [BD][1080p-FLAC][HEVC]",
+        "Full Metal Alchemist Complete (Movies+Both Series)(Bluray Remux TrueHD 5.1 Dual Audio)",
+        "[Koten_Gars] Hell Teacher {Jigoku Sensei Nube | TV, Movies, & OVAs} [BD][Hi10][1080p][FLAC] (English Subbed)",
+        "Dragon Quest - The Adventure of Dai Blu-ray (Episodes 43-46, Short Films 1-3 Plus Extras)",
+        // One film, posted as a batch.
+        "[Anime Time] Kaguya-Sama wa Kokurasetai - First Kiss wa Owaranai (Movie) [BD] [1080p][HEVC 10bit x265][AAC][Multi Sub] [Batch]",
+    ] {
+        assert!(!parse(title).only_films, "{title}");
+    }
+}
+
 /// An airing span with no episode claim is a whole-run pack.
 #[test]
 fn airing_span_pack() {

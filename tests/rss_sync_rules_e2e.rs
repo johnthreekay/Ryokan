@@ -4450,6 +4450,46 @@ async fn a_release_too_small_for_an_episode_is_not_taken() {
     );
 }
 
+#[tokio::test]
+async fn a_pack_of_a_shows_films_is_not_the_show() {
+    let rig = Rig::new().await;
+    for (anilist_id, title, episodes, alternate) in [
+        (20, "Naruto", 220, ""),
+        (121, "Fullmetal Alchemist", 51, ""),
+        (30, "Neon Genesis Evangelion", 26, "Evangelion"),
+    ] {
+        let id = rig.series(anilist_id, title, episodes, "FINISHED").await;
+        sqlx::query("UPDATE series SET format = 'TV', alternate_titles = ? WHERE id = ?")
+            .bind(alternate)
+            .bind(id)
+            .execute(&rig.db)
+            .await
+            .unwrap();
+    }
+    let films = "[uP] Naruto - Movies (BDRip 1080p x264 AC3 Multi)";
+    let with_ovas =
+        "[Koten_Gars] Fullmetal Alchemist {Movies + OVAs} [JP.BD][Hi10][1080p][FLAC] (Dual Audio)";
+    let numbered = "[RUELL-Sub] Evangelion Movie 1~3 (BD 720p UTW-THORA)";
+    rig.serve(&[
+        item(films, &hash(0xa1)),
+        item(with_ovas, &hash(0xa3)),
+        item(numbered, &hash(0xa4)),
+    ])
+    .await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    let why = "A pack of the show's films";
+    let refused = decisions.iter().filter(|d| d.contains(why)).count();
+    assert_eq!(refused, 2, "{decisions:#?}");
+
+    let series = "[Anime Time] Naruto Complete (001-220 + Movies) [BD] [Dual Audio][1080p][HEVC 10bit x265][AAC][Eng Sub] [Batch]";
+    rig.serve(&[item(series, &hash(0xa2))]).await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), [hash(0xa2)], "{decisions:#?}");
+}
+
 /// `item`, a feed's or an indexer's, with the day it was posted.
 fn posted(item: String, days_ago: i64) -> String {
     let day = (time::OffsetDateTime::now_utc() - time::Duration::days(days_ago))

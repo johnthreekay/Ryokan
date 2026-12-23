@@ -2157,6 +2157,16 @@ impl AutoQueryCtx<'_> {
             return None;
         }
         if self.require_verbatim
+            && release_title::parse(&result.title).is_the_films_of(self.gate.anchors())
+        {
+            tracing::debug!("auto-search: {:?} holds only films", result.title);
+            self.fuzzy_rejected
+                .lock()
+                .unwrap()
+                .note_looked_like(&result.title, "the show's films");
+            return None;
+        }
+        if self.require_verbatim
             && let Some(why) = self.other_seasons(&result.title)
         {
             tracing::debug!("auto-search: {:?} {why}", result.title);
@@ -6554,6 +6564,37 @@ mod one_episode_entry_tests {
         let title = "[Lumen] Hunter x Hunter (2013) 1080p movies Ven Vostfr Vosten AV1";
         assert!(!search.takes(title));
         assert!(search.takes("Hunter x Hunter (2011) Complete 1080p Ven Vostfr Vosten AV1"));
+    }
+
+    #[test]
+    fn a_pack_of_the_shows_films_is_not_the_show() {
+        let single = SearchTarget::Single;
+        for (id, name, episodes, year, title) in [
+            (
+                20,
+                "Naruto",
+                220,
+                2002,
+                "[uP] Naruto - Movies (BDRip 1080p x264 AC3 Multi)",
+            ),
+            (
+                11061,
+                "Hunter x Hunter (2011)",
+                148,
+                2011,
+                "[Cleo] Hunter x Hunter (2011) Movies [Dual Audio 10bit BD1080p][HEVC-x265]",
+            ),
+        ] {
+            let show = detail((id, name, "TV", episodes, year), Vec::new());
+            let search = Search::of(&show, &single, &[]);
+            let (kept, report) = search.gate(&single, true, &hit(title, ""));
+            assert!(kept.is_none(), "{title}");
+            let why = (title.to_string(), "the show's films".to_string());
+            assert_eq!(report.looked_like, [why]);
+            // A person's batch list still has it.
+            let listed = search.gate(&single, false, &hit(title, "")).0;
+            assert!(listed.is_some(), "{title}");
+        }
     }
 
     /// A one-word film takes its release by the year, and neither another

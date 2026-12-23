@@ -3319,6 +3319,9 @@ impl<'a> Gates<'a> {
         {
             return Err("Special release of a TV series".to_string());
         }
+        if meta.is_some_and(|m| found.parsed.title.is_the_films_of(&m.anchors)) {
+            return Err("A pack of the show's films".to_string());
+        }
         if self
             .all_meta
             .iter()

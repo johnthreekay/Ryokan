@@ -211,9 +211,10 @@ pub struct ParsedTitle {
     pub special: bool,
     /// A pack that includes specials (`01-13+OVA`, `S01 + OVAs`).
     pub includes_specials: bool,
-    /// A pack that includes films (`S01 + Movies`), and not one of films
-    /// alone (`Show Movies`).
-    pub includes_films: bool,
+    /// A pack of the show's films and nothing of the show itself (`Show -
+    /// Movies`, `Show Movie 1~3`), and not a series with its films (`S01 +
+    /// Movies`).
+    pub only_films: bool,
     /// Creditless OP/ED, PV, CM, preview, trailer, menu.
     pub extra: bool,
     /// A half episode or recap (`- 07.5`, `07_5`, `S01E07.5`, `Ep07.5`,
@@ -680,6 +681,12 @@ impl ParsedTitle {
     pub fn numbers_a_film_of(&self, anchors: &SeriesAnchors) -> bool {
         let several = |w: &anchors::Word| w.text == "movies";
         self.numbers_an_extra_of(anchors) && (self.movie || self.anchor_words.iter().any(several))
+    }
+
+    /// Whether the release is a pack of the films of the TV series `anchors`
+    /// names, with nothing of the series in it.
+    pub fn is_the_films_of(&self, anchors: &SeriesAnchors) -> bool {
+        self.only_films && anchors.name_a_tv_series()
     }
 
     /// Whether an untagged episode number is followed by nothing but the

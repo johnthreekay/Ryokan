@@ -769,6 +769,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
     (out.special, out.special_from_title_word) = special(&ctx, out.episodes.as_ref(), &out.seasons);
     out.tagged_special = tagged_special(&ctx, out.episodes.as_ref());
     keywords(&ctx, &mut out);
+    out.only_films = only_films(&ctx, &out);
     // `[Unofficial HorribleSubs Batch]`: a batch word in the group bracket.
     if out.group.as_deref().is_some_and(|g| {
         g.split(|c: char| !c.is_alphanumeric())
@@ -3271,6 +3272,49 @@ fn film_number(ctx: &Ctx, i: usize) -> Option<i32> {
     (value > 0 && digits <= 2 && !measures).then_some(value as i32)
 }
 
+/// `ParsedTitle::only_films`. A series is in the pack when the films are
+/// joined to something (`+ 4 Movies`, `1-3 and films`), when the title says
+/// so (`Series`, `TV`, a season), or when its episodes are not the films'
+/// numbers (`1-51, Movies`).
+fn only_films(ctx: &Ctx, out: &ParsedTitle) -> bool {
+    let is = |i: usize, classes: &[Class]| classes.contains(&ctx.class[i]);
+    let joined = |i: usize| {
+        let before_and = ctx
+            .prev(i)
+            .filter(|&p| ctx.toks[p].kind == Kind::Amp || ctx.toks[p].lower == "and")
+            .and_then(|p| ctx.prev(p));
+        after_plus(ctx, i)
+            || before_and.is_some_and(|p| !is(p, &[Class::Special, Class::Sp, Class::Extra]))
+    };
+    // `Movie 1~3`, `Movie Collection`. One film can be posted as a batch.
+    let several = |i: usize| {
+        let of_films = |n: usize| {
+            let word = ctx.toks[n].lower.as_str();
+            matches!(word, "collection" | "pack" | "trilogy" | "batch")
+        };
+        out.episodes
+            .as_ref()
+            .is_some_and(EpisodeClaim::spans_several)
+            || ctx.next(i).is_some_and(of_films)
+    };
+    let films =
+        |i: usize| (is(i, &[Class::Movies]) || is(i, &[Class::Movie]) && several(i)) && !joined(i);
+    let says_the_series = |i: usize| match ctx.toks[i].lower.as_str() {
+        "series" => true,
+        // `TV Specials` are no series.
+        "tv" => !ctx
+            .next(i)
+            .is_some_and(|n| is(n, &[Class::Special, Class::Sp, Class::Movie, Class::Movies])),
+        _ => is(i, &[Class::SeasonWord]),
+    };
+    let read = || (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]);
+    let counts_films = (out.episodes.as_ref()).is_none_or(|claim| out.film == Some(claim.first));
+    out.seasons.numbers.is_empty()
+        && counts_films
+        && read().any(films)
+        && !read().any(says_the_series)
+}
+
 fn keywords(ctx: &Ctx, out: &mut ParsedTitle) {
     for i in 0..ctx.toks.len() {
         if ctx.skip[i] {
@@ -3303,8 +3347,7 @@ fn keywords(ctx: &Ctx, out: &mut ParsedTitle) {
                     out.batch_keyword = true;
                 }
             }
-            Class::Movies if plus => out.includes_films = true,
-            Class::Movies => {
+            Class::Movies if !plus => {
                 out.batch_keyword = true;
                 out.film = out.film.or_else(|| film_number(ctx, i));
             }
