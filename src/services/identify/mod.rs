@@ -1257,31 +1257,84 @@ fn names_hold(entry: &EntryCard, word: &str) -> bool {
         .any(|form| form.latin.iter().any(|w| w == word))
 }
 
+/// The numbers a film's titles count it by: its [`film_part`], and a number
+/// where another film's title has a different one after the same words
+/// (`Crown Handler - Chapter 2` beside `Chapter 1`). Every film has the 3 of
+/// `Persona 3 the Movie: #1`, the show's own.
+fn film_places(franchise: &Franchise, film: &EntryCard) -> Vec<i32> {
+    let number_at = |name: &NameForm, at: usize| {
+        let number = name.words.get(at)?.parse::<i32>().ok()?;
+        (1..100).contains(&number).then_some(number)
+    };
+    let others = || {
+        franchise
+            .entries
+            .iter()
+            .filter(|entry| entry.id != film.id && entry.is_single_entry())
+            .flat_map(|entry| entry.names.all())
+    };
+    let told_by = |name: &NameForm| {
+        (1..name.words.len()).rev().find_map(|at| {
+            let own = number_at(name, at)?;
+            others()
+                .filter(|other| other.words.get(..at) == name.words.get(..at))
+                .any(|other| number_at(other, at).is_some_and(|number| number != own))
+                .then_some(own)
+        })
+    };
+    let names = film.names.all().filter(|_| film.is_single_entry());
+    film_part(film)
+        .into_iter()
+        .chain(names.filter_map(told_by))
+        .collect()
+}
+
 /// Whether the release is another film of the run the target is one part
 /// of. Groups number such films by their place, so `Girls und Panzer das
 /// Finale - 01` is the first film, though 1 is also the number of Part 3's
 /// one episode. A release that says its part, or a word no other film of
-/// the run has (`Nekketsu-hen - 01`), has named its film.
+/// the run has (`Nekketsu-hen - 01`), has named its film. No film's place is
+/// 0: `S06E00 Recap Part 1` is a show's special.
 pub fn is_another_film_of_the_run(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
     let view = TitleView::of_in(parsed, franchise);
-    let target = franchise.target();
-    let (Some(own), Some((first, last))) = (film_part(target), view.claims.episodes) else {
+    let own = film_places(franchise, franchise.target());
+    // `Kizumonogatari 01`, with nothing to say it is an episode's. Not a
+    // number after the film's own (`Evangelion 3.33`).
+    let is_said = |own: &i32| view.latin.iter().any(|word| word.parse() == Ok(*own));
+    let lone = view.lone_number.filter(|n| {
+        view.claims.episodes.is_none() && !own.iter().any(|own| own != n && is_said(own))
+    });
+    let Some((first, last)) = view.claims.episodes.or(lone.map(|n| (n, n))) else {
         return false;
     };
-    let says_its_part = view.claims.states(own)
-        || parsed.name_zones().names.iter().any(|name| {
-            let form = NameForm::of(name);
-            [form.season, form.part, form.sequence].contains(&Some(own))
-        });
-    if (first..=last).contains(&own) || view.claims.special || says_its_part {
+    if own.is_empty() || first < 1 || view.claims.special || view.latin.is_empty() {
         return false;
     }
-    !view.latin.is_empty()
-        && franchise
-            .entries
-            .iter()
-            .filter(|entry| film_part(entry).is_some_and(|part| part != own))
-            .any(|entry| view.latin.iter().all(|word| names_hold(entry, word)))
+    let says_its_part = |own: i32| {
+        view.claims.states(own)
+            || parsed.name_zones().names.iter().any(|name| {
+                let form = NameForm::of(name);
+                [form.season, form.part, form.sequence].contains(&Some(own))
+            })
+    };
+    if own
+        .iter()
+        .any(|own| (first..=last).contains(own) || says_its_part(*own))
+    {
+        return false;
+    }
+    let is_the_number = |word: &str| lone.is_some_and(|n| word.parse() == Ok(n));
+    franchise
+        .entries
+        .iter()
+        .filter(|entry| {
+            let mut words = view.latin.iter();
+            words.all(|word| is_the_number(word) || names_hold(entry, word))
+        })
+        .any(|entry| {
+            let places = film_places(franchise, entry);
+            places.iter().any(|place| !own.contains(place))
+        })
 }
 
 /// Whether `file` is one of a run, numbered no higher than `highest`, that

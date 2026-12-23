@@ -2691,6 +2691,141 @@ fn a_one_episode_entry_is_not_named_by_a_part_others_share() {
     }
 }
 
+/// Groups number the films of a set by their place, so `- 01` is the first
+/// one and no episode 1 of a later film. A film is matched by the set's name
+/// when its own titles end in the place, or when the user added the short
+/// name. AniList's titles, with every film known and as right after an add,
+/// when only the film's own relations are.
+#[test]
+fn a_film_takes_no_other_film_of_its_set() {
+    let graph = small_graph(
+        &[
+            (
+                99938,
+                "Girls und Panzer: Saishuushou 1",
+                "Girls und Panzer das Finale - Part 1",
+                "MOVIE",
+                1,
+                2017,
+            ),
+            (
+                107208,
+                "Girls und Panzer: Saishuushou 2",
+                "Girls und Panzer das Finale - Part 2",
+                "MOVIE",
+                1,
+                2019,
+            ),
+            (98505, "Princess Principal", "", "TV", 12, 2017),
+            (
+                101595,
+                "Princess Principal: Crown Handler - Chapter 1",
+                "Princess Principal: ~Crown Handler~ 1",
+                "MOVIE",
+                1,
+                2021,
+            ),
+            (
+                129759,
+                "Princess Principal: Crown Handler - Chapter 2",
+                "Princess Principal: ~Crown Handler~ 2",
+                "MOVIE",
+                1,
+                2021,
+            ),
+            (
+                112308,
+                "Soukyuu no Fafner: Dead Aggressor - THE BEYOND Part 2",
+                "Fafner THE BEYOND Part 2",
+                "MOVIE",
+                3,
+                2019,
+            ),
+            (
+                117758,
+                "Soukyuu no Fafner: Dead Aggressor - THE BEYOND Part 3",
+                "Fafner THE BEYOND Part 3",
+                "MOVIE",
+                3,
+                2020,
+            ),
+        ],
+        &[
+            (99938, 107208, "SEQUEL"),
+            (107208, 99938, "PREQUEL"),
+            (98505, 101595, "SEQUEL"),
+            (101595, 98505, "PREQUEL"),
+            (101595, 129759, "SEQUEL"),
+            (129759, 101595, "PREQUEL"),
+            (112308, 117758, "SEQUEL"),
+            (117758, 112308, "PREQUEL"),
+        ],
+    );
+    let finale = "[SubsPlease] Girls und Panzer das Finale - 01 (1080p) [7B9F3A3C].mkv";
+    let crown = "[Erai-raws] Princess Principal - Crown Handler - 01 [1080p][7D25ADF1].mkv";
+    let short = "Princess Principal: Crown Handler";
+    for (id, alternate, title, taken) in [
+        (99938, "", finale, true),
+        (107208, "", finale, false),
+        (
+            107208,
+            "",
+            "[ak-Submarines] Girls und Panzer - das Finale 2 [BD 1080p][F0D1DC71].mkv",
+            true,
+        ),
+        (101595, "", crown, true),
+        (101595, short, crown, true),
+        (129759, "", crown, false),
+        (129759, short, crown, false),
+        (
+            129759,
+            short,
+            "[Yarashii] Princess Principal - Crown Handler 01 VOSTFR (BDRip 1920x1080 x264 AAC 10 bits)",
+            false,
+        ),
+        (129759, short, "Princess Principal-Crown Handler 2", true),
+        (
+            129759,
+            short,
+            "[Group] Princess Principal - Crown Handler Chapter 2 - 01 [1080p]",
+            true,
+        ),
+        // Three episodes, the seventh to the ninth of the set.
+        (
+            117758,
+            "",
+            "[Group] Soukyuu no Fafner - Dead Aggressor - The Beyond - 07 [1080p]",
+            true,
+        ),
+    ] {
+        let detail = cached_detail(&graph, id);
+        let mut row = unlisted_row(&detail);
+        row.alternate_titles = alternate.to_string();
+        if row.episodes == Some(3) {
+            row.cumulative_prior_episodes = 6;
+        }
+        let names = row.alternate_title_list();
+        for (known, franchise) in [
+            ("every film", graph.build(id, &names).unwrap()),
+            (
+                "its relations",
+                identify::Franchise::from_detail(&detail, &names),
+            ),
+        ] {
+            let meta = SeriesMeta::from_series(&row)
+                .with_detail(Some(&detail))
+                .with_franchise(Some(Arc::new(franchise)));
+            let found = best_series_match(&item(title), &[meta])
+                .filter(|m| m.alias_score >= 1.0 && !m.resolved_eps.is_empty());
+            assert_eq!(
+                found.is_some(),
+                taken,
+                "{id} {alternate:?} {title}: {known}"
+            );
+        }
+    }
+}
+
 /// The special's MAL name holds its season, and what follows is the name of
 /// one episode: neither the season's pack nor its first episode is it.
 #[test]

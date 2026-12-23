@@ -8078,4 +8078,41 @@ mod one_episode_entry_tests {
             "[ReinForce+AK-Submarines] Girls und Panzer Das Finale 03 (+02v2 OP) Retime v2"
         ));
     }
+
+    /// The set's short name as an alternate title brings the film's own
+    /// release, and no other film's.
+    #[test]
+    fn a_film_takes_no_other_film_of_its_set_by_an_alternate_title() {
+        let single = SearchTarget::Single;
+        let film = |id, title| (id, title, "MOVIE", 1, 2021);
+        let films = [
+            (
+                film(101595, "Princess Principal: Crown Handler - Chapter 1"),
+                "Princess Principal: ~Crown Handler~ 1",
+            ),
+            (
+                film(129759, "Princess Principal: Crown Handler - Chapter 2"),
+                "Princess Principal: ~Crown Handler~ 2",
+            ),
+        ];
+        let searches = [("SEQUEL", 0, 1), ("PREQUEL", 1, 0)].map(|(relation, own, other)| {
+            let ((film, english), (other, others_english)) = (films[own], films[other]);
+            let relations = vec![related_as(relation, other, others_english)];
+            let entry = titled(film, english, relations);
+            let short = "Princess Principal: Crown Handler";
+            Search::extended(&aliases::with_alternate_titles(entry, short), &single)
+        });
+        for (title, takes) in [
+            (
+                "[SubsPlease] Princess Principal - Crown Handler - 01 (1080p) [332032C1].mkv",
+                [true, false],
+            ),
+            (
+                "[Yarashii] Princess Principal - Crown Handler 02 VOSTFR (BDRip 1920x1080 x264 AAC 10 bits)",
+                [false, true],
+            ),
+        ] {
+            assert_eq!([0, 1].map(|n| searches[n].takes(title)), takes, "{title}");
+        }
+    }
 }

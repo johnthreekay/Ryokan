@@ -466,6 +466,10 @@ fn the_first_film_of_a_run_is_none_of_the_later_ones() {
         (part_2, "[MTBB] Kizumonogatari - 02 (BD 1080p)", false),
         (part_1, "[MTBB] Kizumonogatari - 01 (BD 1080p)", false),
         (part_1, "[MTBB] Kizumonogatari - 02 (BD 1080p)", true),
+        // No dash says the number is an episode's.
+        (part_2, "[Catullus] Kizumonogatari 01", true),
+        (part_2, "[Group] Kizumonogatari 02", false),
+        (part_1, "[Catullus] Kizumonogatari 01", false),
         // The pack holds the film.
         (part_2, "[Group] Kizumonogatari - 01-03 (BD 1080p)", false),
         (part_2, "[Group] Kizumonogatari - 01-02 (BD 1080p)", false),
@@ -492,6 +496,65 @@ fn the_first_film_of_a_run_is_none_of_the_later_ones() {
         ),
     ] {
         assert_eq!(is_another(target, title), another, "{target}: {title}");
+    }
+}
+
+/// A film's place is any number of its title that another film's title has a
+/// different one in place of. AniList's titles.
+#[test]
+fn a_films_place_is_the_number_that_tells_it_from_the_others() {
+    let films = |titles: &[&'static str]| {
+        let nodes: Vec<Node> = titles
+            .iter()
+            .zip(1..)
+            .map(|(title, id)| movie(id, title, 2015))
+            .collect();
+        let edges: Vec<(i64, i64)> = (2..=nodes.len() as i64).map(|id| (id, id - 1)).collect();
+        graph(&nodes, &edges)
+    };
+    let tri = films(&[
+        "Digimon Adventure tri. 1: Saikai",
+        "Digimon Adventure tri. 2: Ketsui",
+    ]);
+    let persona = films(&[
+        "PERSONA 3 THE MOVIE: #1 Spring of Birth",
+        "PERSONA 3 THE MOVIE: #2 Midsummer Knight's Dream",
+    ]);
+    let recap = films(&[
+        "BOCCHI THE ROCK! Recap Part 1",
+        "BOCCHI THE ROCK! Recap Part 2",
+    ]);
+    let evangelion = films(&[
+        "Evangelion: 1.0 You Are (Not) Alone",
+        "Evangelion: 2.0 You Can (Not) Advance",
+        "Evangelion: 3.0 You Can (Not) Redo",
+        "Evangelion: 3.0+1.0 Thrice Upon a Time",
+    ]);
+    // One film, whose number no other film has a different one of.
+    let lone = films(&["Digimon Adventure 02: Diablomon no Gyakushuu"]);
+    let tri_01 = "[HorribleSubs] Digimon Adventure tri - 01 [1080p].mkv";
+    let persona_01 = "[Group] Persona 3 the Movie - 01 [1080p]";
+    // The number is no place in a set.
+    let special = "BOCCHI THE ROCK S06E00 BOCCHI THE ROCK Recap Part 1 1080p CR WEB-DL AAC2.0 H 264-VARYG (Bocchi the Rock!, Multi-Subs)";
+    for (franchise, target, title, another) in [
+        (&tri, 1, tri_01, false),
+        (&tri, 2, tri_01, true),
+        (&tri, 2, "[Group] Digimon Adventure tri - 02", false),
+        (&tri, 2, "[Group] Digimon Adventure tri. 2 - 01", false),
+        (&persona, 1, persona_01, false),
+        (&persona, 2, persona_01, true),
+        (&evangelion, 1, "[Group] Evangelion 3.33 [BD 1080p]", true),
+        (&evangelion, 3, "[Group] Evangelion 3.33 [BD 1080p]", false),
+        (&lone, 1, "[Group] Digimon Adventure - 01", false),
+        (&recap, 1, special, false),
+    ] {
+        let franchise = franchise.build(target, &[]).unwrap();
+        let parsed = crate::services::release_title::parse(title);
+        assert_eq!(
+            is_another_film_of_the_run(&franchise, &parsed),
+            another,
+            "{target}: {title}"
+        );
     }
 }
 

@@ -1395,9 +1395,10 @@ impl SeriesMeta {
     }
 
     /// What keeps a release from being this one-episode entry's one
-    /// release, if anything. It is another film (`later_film`), it holds more
-    /// than the entry (`is_more_than_the_entry`), or it names no episode and
-    /// something else can claim it. A series' disc
+    /// release, if anything. It is another film (`later_film`, or by its
+    /// place in a run of films, `identify::is_another_film_of_the_run`), it
+    /// holds more than the entry (`is_more_than_the_entry`), or it names no
+    /// episode and something else can claim it. A series' disc
     /// release names no episode either (`[Asenshi] Little Witch Academia
     /// [BD 810p AAC]` is the 25-episode series, and the 2013 film has the
     /// same name), so not when another entry of the franchise fits the
@@ -1416,6 +1417,23 @@ impl SeriesMeta {
     ) -> Option<WholeEntryRefusal> {
         if let Some(number) = self.later_film(parsed, episodes) {
             return Some(WholeEntryRefusal::LaterFilm(number));
+        }
+        // A film of several episodes is numbered by them. An alternate title
+        // can give the film the number.
+        let is_called_that = parsed.title.film.is_some_and(|number| {
+            self.own_names.iter().any(|name| {
+                let words: Vec<&str> = name.split_whitespace().collect();
+                names_film(&words, number)
+            })
+        });
+        if !self.has_several_episodes()
+            && !is_called_that
+            && self
+                .franchise
+                .as_ref()
+                .is_some_and(|f| identify::is_another_film_of_the_run(f, &parsed.title))
+        {
+            return Some(WholeEntryRefusal::AnotherFilm);
         }
         let more = || {
             self.is_more_than_the_entry(parsed, episodes)
@@ -1663,6 +1681,9 @@ pub enum WholeEntryRefusal {
     MoreThanOne,
     /// A later film of the show, by its number (`SeriesMeta::later_film`).
     LaterFilm(i32),
+    /// Another film of the run the entry is one part of, by its place
+    /// (`identify::is_another_film_of_the_run`).
+    AnotherFilm,
 }
 
 impl WholeEntryRefusal {
@@ -1675,6 +1696,7 @@ impl WholeEntryRefusal {
             Self::PastTheEntry(number) => format!("numbered {number}"),
             Self::MoreThanOne => "episodes of a series".to_string(),
             Self::LaterFilm(number) => format!("movie {number} of the show"),
+            Self::AnotherFilm => "another film of the set".to_string(),
         }
     }
 }
