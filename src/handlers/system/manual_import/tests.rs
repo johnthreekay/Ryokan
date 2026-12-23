@@ -1120,6 +1120,7 @@ mod router_tests {
                 season_year: None,
                 folder_name: "Show On Disk".into(),
                 tags,
+                replaces: HashMap::new(),
             });
         });
         let app = router(state);

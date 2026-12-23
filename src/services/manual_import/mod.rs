@@ -23,6 +23,7 @@ pub mod mapping;
 pub mod matching;
 pub mod parse;
 pub mod preview;
+pub mod replace;
 pub mod session;
 pub mod specials;
 pub mod walk;
@@ -210,6 +211,20 @@ pub struct ExistingSeries {
     pub episodes: Option<i32>,
     pub folder_name: String,
     pub tags: HashMap<i32, ExistingTag>,
+    /// What importing each better file does with the library's, by the
+    /// file's path ([`replace::decide_all`]).
+    pub replaces: HashMap<PathBuf, replace::Replacement>,
+}
+
+impl ExistingSeries {
+    /// The episodes with a quality on record for a file on disk.
+    pub fn on_record(&self) -> HashSet<i32> {
+        self.tags
+            .iter()
+            .filter(|(_, t)| t.state == "completed")
+            .map(|(ep, _)| *ep)
+            .collect()
+    }
 }
 
 /// Files that parsed to the same series title (and season).
@@ -1290,9 +1305,9 @@ async fn reread_with_pick(g: &mut SeriesGroup) {
 
 /// Snapshot of a tracked series' episode tags, for the merge preview.
 /// `title` follows `config.title_language`, not `series.title`.
-async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeries {
+async fn existing_from_row(db: &SqlitePool, row: &series::Series) -> ExistingSeries {
     let pref = crate::services::library_link::title_language(db).await;
-    let title = crate::services::nfo::title_for_preference(&row, &pref);
+    let title = crate::services::nfo::title_for_preference(row, &pref);
     let mut tags = episode_tags::get_for_series(db, row.id)
         .await
         .unwrap_or_default()
@@ -1320,7 +1335,7 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
             )
         })
         .collect();
-    drop_pins_with_no_file(db, &row, &mut tags).await;
+    drop_pins_with_no_file(db, row, &mut tags).await;
     ExistingSeries {
         id: row.id,
         title_romaji: row.title_romaji.clone(),
@@ -1330,8 +1345,9 @@ async fn existing_from_row(db: &SqlitePool, row: series::Series) -> ExistingSeri
         episodes: row.episodes,
         anilist_id: row.anilist_id,
         title,
-        folder_name: row.folder_name,
+        folder_name: row.folder_name.clone(),
         tags,
+        replaces: HashMap::new(),
     }
 }
 
@@ -1424,7 +1440,9 @@ async fn resolve_to(
         (None, None) => None,
     };
     if let Some(row) = row {
-        group.existing = Some(existing_from_row(db, row).await);
+        let mut existing = existing_from_row(db, &row).await;
+        existing.replaces = replace::decide_all(db, &row, &group.files, &existing).await;
+        group.existing = Some(existing);
     }
 }
 
@@ -1983,6 +2001,7 @@ mod tests {
             season_year: None,
             folder_name: "Show 2".into(),
             tags: [(1, held("WEB 720p"))].into(),
+            replaces: HashMap::new(),
         };
         let mut sequel = tv(2, "Show 2");
         sequel.episodes = Some(3);

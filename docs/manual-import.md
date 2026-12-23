@@ -49,9 +49,9 @@ Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 a
 
 | Action | Meaning |
 |---|---|
-| Import | You don't have this episode. |
+| Import | You don't have this episode. If it says **keeps** and a quality, a file with this episode's number is in the series folder, but Ryokan can't tell that it is this episode. That file stays, and the new one is added. |
 | Replace | You have it at a lower quality. The import replaces your file. A file that holds several episodes has to be better than what you have of each. |
-| Already have | You have it at the same or better quality. Nothing happens. |
+| Already have | You have it at the same or better quality, or in a file that holds more episodes than this one. Nothing happens. It also shows while Ryokan hasn't read the quality of a file you have yet. |
 | Downloading | A download for this episode is in progress. |
 | Pinned | Your existing file has a manual quality override and is never replaced. |
 | No episode number | Ryokan couldn't read an episode number, so the file isn't imported. Disc extras like `Interview 04` or `Picture Drama 01` end up here too, because their number isn't an episode's. |
@@ -110,7 +110,7 @@ What the import does:
 
 - **New series** are added the way **Add New** adds them, monitored as you chose in the bar or on their row. If the media root already has a folder of that name, or another series uses it, the new one gets a number: `Dororo (2)`.
 - **Series already in your library** keep their monitoring and folder.
-- **Replaced files** go to the recycle bin if you have one, and are deleted otherwise. Only a file whose name says it is that episode is replaced. Specials, extras, other seasons' files and files named after a different show stay where they are, and so does a file whose season Ryokan can't tell.
+- **Replaced files** go to the recycle bin if you have one, and are deleted otherwise. Only a file whose name says it is that episode is replaced, and not if the files beside it show that it can be another one: next to `S01E23`, the `S01E12` of a second part can be its first episode. With a naming format that leaves out the show's name (`S01E02.mkv`), a file that already has the new file's name counts as that episode too, unless it may be another episode or another season's. A high number with none of the first episodes beside it may be: a lone `S01E13` can be the first episode of a second part. Such a file stays, and the new file reads **Already on disk**. Specials, extras, other seasons' files and files named after a different show stay where they are, and so does a file whose season Ryokan can't tell.
 - Each imported episode gets a quality tag, and Ryokan writes artwork and the [files your media server reads](configuration.md#media-server-files).
 
 **Cancel import** stops after the current file. Files already imported stay imported.

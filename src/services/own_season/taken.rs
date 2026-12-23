@@ -106,6 +106,15 @@ impl TakenNames {
             .collect()
     }
 
+    /// The files whose season may be the series' or another's. An import
+    /// replaces none of them, and lands beside them. Not the ones that are
+    /// named after something else for all anyone can tell: they say nothing
+    /// of the episode.
+    pub(crate) fn unclear(&self) -> impl Iterator<Item = &EpisodeFile> {
+        let read = &self.read;
+        read.unclear.iter().filter(|f| !read.is_unplaced(f))
+    }
+
     /// Whether the file at `path` is the one Ryokan imported for one of
     /// `episodes`.
     pub(crate) fn is_the_import(

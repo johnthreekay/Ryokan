@@ -152,7 +152,7 @@
                         <td class="import-nowrap">{{ f.quality_label }}</td>
                         <td class="import-nowrap">
                             <span class="import-status import-status-{{ f.status_class }}">{{ f.status_label }}</span>
-                            {% if !f.existing_quality.is_empty() %}<span class="import-have">have {{ f.existing_quality }}</span>{% endif %}
+                            {% if !f.existing_quality.is_empty() %}<span class="import-have">{{ f.existing_label() }}</span>{% endif %}
                         </td>
                         <td>{% if !f.dest.is_empty() %}<span class="import-path" title="{{ f.dest }}">{{ f.dest }}</span>{% endif %}</td>
                         <td class="import-nowrap">{{ f.size }}</td>

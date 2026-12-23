@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::replace::Replacement;
 use super::{CandidateFile, ExistingSeries, ExistingTag, ImportSession, SeriesGroup};
 use crate::services::library_link::pick_title;
 use crate::services::recycle::human_bytes;
@@ -48,6 +49,10 @@ impl GroupKind {
 pub enum FileStatus {
     /// Would be imported.
     Import,
+    /// Would be imported, and nothing replaced, though the tags have a
+    /// lower quality for the episode: no file there is known to be the
+    /// episode ([`Replacement::Adds`]).
+    ImportBeside,
     /// Ryokan already has this episode at equal or better quality.
     AlreadyPresent,
     /// A grab for this episode is in flight.
@@ -81,7 +86,7 @@ pub enum FileStatus {
 impl FileStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Import => "import",
+            Self::Import | Self::ImportBeside => "import",
             Self::AlreadyPresent => "present",
             Self::Downloading => "downloading",
             Self::WouldReplace => "replace",
@@ -98,7 +103,7 @@ impl FileStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Import => "Import",
+            Self::Import | Self::ImportBeside => "Import",
             Self::AlreadyPresent => "Already have",
             Self::Downloading => "Downloading",
             Self::WouldReplace => "Replace",
@@ -116,7 +121,10 @@ impl FileStatus {
 
     /// Counts toward "will be written".
     pub fn writes(self) -> bool {
-        matches!(self, Self::Import | Self::WouldReplace | Self::Special)
+        matches!(
+            self,
+            Self::Import | Self::ImportBeside | Self::WouldReplace | Self::Special
+        )
     }
 }
 
@@ -130,7 +138,8 @@ pub struct FileView {
     /// `was E18` when the file was renumbered, else empty.
     pub episode_note: String,
     pub quality_label: String,
-    /// What Ryokan already holds, for the Replace and Already-have rows.
+    /// What Ryokan already holds, for the Replace and Already-have rows
+    /// and for an Import that leaves a file beside the new one.
     pub existing_quality: String,
     pub status: FileStatus,
     pub status_class: &'static str,
@@ -141,6 +150,22 @@ pub struct FileView {
     pub size: String,
     pub size_bytes: u64,
     pub title_from_folder: bool,
+}
+
+impl FileView {
+    /// `have WEB-1080p`, or `keeps WEB-1080p` where the import leaves that
+    /// file beside the new one. Empty when the library has none.
+    pub fn existing_label(&self) -> String {
+        if self.existing_quality.is_empty() {
+            return String::new();
+        }
+        let verb = if self.status == FileStatus::ImportBeside {
+            "keeps"
+        } else {
+            "have"
+        };
+        format!("{verb} {}", self.existing_quality)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -473,7 +498,31 @@ fn episode_status(f: &CandidateFile, existing: Option<&ExistingSeries>) -> (File
     (status, held.join(", "))
 }
 
-/// Whether importing `f` as an episode would replace the library's file.
+/// The status of a file the tags say is better than the library's, once the
+/// files on disk have been asked ([`super::replace`]).
+fn settle_replace(replacement: &Replacement, held: &mut String) -> FileStatus {
+    match replacement {
+        Replacement::Retires(_) => FileStatus::WouldReplace,
+        Replacement::Adds { keeps_old } => {
+            if !keeps_old {
+                held.clear();
+            }
+            FileStatus::ImportBeside
+        }
+        Replacement::SameFile => FileStatus::AlreadyPresent,
+        Replacement::HoldsMore(episodes) => {
+            held.push_str(&format!(" as {episodes}"));
+            FileStatus::AlreadyPresent
+        }
+        Replacement::NotJudged(episodes) => {
+            held.push_str(&format!(", {episodes} not classified yet"));
+            FileStatus::AlreadyPresent
+        }
+    }
+}
+
+/// Whether the tags say `f` is better than what the library has for its
+/// episodes.
 pub(super) fn would_replace(f: &CandidateFile, existing: Option<&ExistingSeries>) -> bool {
     f.episode.is_some() && episode_status(f, existing).0 == FileStatus::WouldReplace
 }
@@ -513,6 +562,15 @@ pub fn project_groups(groups: &[SeriesGroup], ctx: &ProjectionContext<'_>) -> Ve
         .collect()
 }
 
+/// The order a group's files land in: by episode. An old library file can be
+/// numbered from the parts before the series, so a second part's episode 12
+/// gets the name its old episode 1 has, and lands once that one is replaced.
+pub(super) fn landing_order(files: &[CandidateFile]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by_key(|at| files[*at].episode);
+    order
+}
+
 /// One group's projection when it is the only one.
 #[cfg(test)]
 pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupView {
@@ -550,14 +608,20 @@ pub fn project_group_among(
     // Destination-keyed: a special goes to the Specials folder and an
     // episode to the season folder, and one name is free in each.
     let mut names_taken: HashSet<(&str, String)> = HashSet::new();
+    // What the rows so far replace: names that are free by the time the
+    // rows after them land.
+    let mut freed: HashSet<&std::path::Path> = HashSet::new();
     let series_names = group_names(group);
     let mut counts = GroupCounts::default();
-    let files = group
-        .files
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| {
+    let mut files: Vec<FileView> = landing_order(&group.files)
+        .into_iter()
+        .map(|idx| {
+            let f = &group.files[idx];
             let mut existing_quality = String::new();
+            let replacement = group
+                .existing
+                .as_ref()
+                .and_then(|e| e.replaces.get(&f.path));
             let mut status = match kind {
                 GroupKind::Skipped => FileStatus::Skipped,
                 GroupKind::NoMatch => FileStatus::Unmatched,
@@ -573,7 +637,12 @@ pub fn project_group_among(
                     } else {
                         let (status, held) = episode_status(f, group.existing.as_ref());
                         existing_quality = held;
-                        status
+                        match replacement {
+                            Some(r) if status == FileStatus::WouldReplace => {
+                                settle_replace(r, &mut existing_quality)
+                            }
+                            _ => status,
+                        }
                     }
                 }
             };
@@ -588,13 +657,26 @@ pub fn project_group_among(
             } else {
                 import_file_name(f, &series_names, ctx.title_pref, ctx.episode_file_format)
             };
-            if matches!(status, FileStatus::Import | FileStatus::Special) && folder_on_disk {
+            // A file the Replace retires is gone when the new one lands.
+            let retired: &[std::path::PathBuf] = match replacement {
+                Some(Replacement::Retires(old)) => old,
+                _ => &[],
+            };
+            let may_be_taken = match status {
+                FileStatus::WouldReplace => !retired.is_empty(),
+                _ => status.writes(),
+            };
+            if may_be_taken && folder_on_disk {
                 let dest = std::path::Path::new(ctx.media_root)
                     .join(&folder_name)
                     .join(dest_sub)
                     .join(&dest_name);
                 if post_processing::name_is_taken(&dest)
                     && !post_processing::files_share_inode(&f.path, &dest)
+                    && !freed.contains(dest.as_path())
+                    && !retired
+                        .iter()
+                        .any(|old| *old == dest || post_processing::files_share_inode(old, &dest))
                 {
                     status = FileStatus::AlreadyOnDisk;
                 }
@@ -607,10 +689,13 @@ pub fn project_group_among(
                 status = FileStatus::DuplicateName;
             }
             match status {
-                FileStatus::Import => counts.import += 1,
+                FileStatus::Import | FileStatus::ImportBeside => counts.import += 1,
                 FileStatus::AlreadyPresent => counts.present += 1,
                 FileStatus::Downloading => counts.downloading += 1,
-                FileStatus::WouldReplace => counts.replace += 1,
+                FileStatus::WouldReplace => {
+                    counts.replace += 1;
+                    freed.extend(retired.iter().map(|old| old.as_path()));
+                }
                 FileStatus::Pinned => counts.pinned += 1,
                 FileStatus::NoEpisodeNumber => counts.no_episode += 1,
                 FileStatus::Deselected => counts.deselected += 1,
@@ -656,6 +741,7 @@ pub fn project_group_among(
             }
         })
         .collect();
+    files.sort_by_key(|view| view.idx);
 
     GroupView {
         kind,
@@ -974,6 +1060,7 @@ mod tests {
                     .into_iter()
                     .filter_map(|(n, t)| Some((n, t?)))
                     .collect(),
+                replaces: HashMap::new(),
             });
             let (owned, disk) = (HashSet::new(), HashSet::new());
             let v = project_group(&g, &ctx(&owned, &disk)).files.remove(0);
@@ -1037,6 +1124,7 @@ mod tests {
             folder_name: "Show".into(),
             season_year: Some(2020),
             tags: HashMap::new(),
+            replaces: HashMap::new(),
         });
         let owned: HashSet<String> = ["Show".to_string()].into_iter().collect();
         let mut c = ctx(&owned, &owned);
@@ -1107,6 +1195,7 @@ mod tests {
             season_year: None,
             folder_name: "Show Folder".into(),
             tags,
+            replaces: HashMap::new(),
         });
         let v = project_group(&g, &ctx(&owned, &disk));
         assert_eq!(v.kind, GroupKind::Merge);
@@ -1187,6 +1276,7 @@ mod tests {
             season_year: None,
             folder_name: "Show Folder".into(),
             tags: HashMap::new(),
+            replaces: HashMap::new(),
         });
         let owned: HashSet<String> = ["Show Folder".to_string()].into_iter().collect();
         let disk: HashSet<String> = ["Show Folder".to_string()].into_iter().collect();
