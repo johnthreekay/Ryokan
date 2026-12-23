@@ -1670,6 +1670,9 @@ struct Shares {
     seasons: HashMap<(i64, i32), Vec<Share>>,
     /// The mappings are not in yet, so any episode may be another entry's.
     unknown: bool,
+    /// The series' last episode, where a sequel can go on from it that the
+    /// mappings leave out ([`has_unplaced_sequel`]).
+    goes_on_after: Option<i32>,
 }
 
 #[derive(Debug)]
@@ -1725,8 +1728,15 @@ impl Shares {
         self.seasons
             .iter()
             .filter(|((_, of), _)| *of == season)
-            .map(|(_, held)| file.episodes().all(|episode| is_own(held, episode)))
+            .map(|(_, held)| {
+                file.episodes()
+                    .all(|episode| is_own(held, episode, self.goes_on_after.is_some()))
+            })
             .reduce(|a, b| a && b)
+            .or_else(|| {
+                let end = self.goes_on_after?;
+                (file.episode_last > end).then_some(false)
+            })
     }
 
     /// The same for a disc of the season, which has all of it.
@@ -1771,8 +1781,8 @@ impl Shares {
 
 /// An episode no entry has (a bonus one TVDB counts in the season) goes
 /// with the entry that ends last before it, and an episode 0 with the
-/// first.
-fn is_own(held: &[Share], episode: i32) -> bool {
+/// first. Not where the series `goes_on` in an entry that is not listed.
+fn is_own(held: &[Share], episode: i32, goes_on: bool) -> bool {
     let episode = episode.max(1);
     let mut has_it = held
         .iter()
@@ -1784,7 +1794,23 @@ fn is_own(held: &[Share], episode: i32) -> bool {
     held.iter()
         .filter(|share| share.first <= episode)
         .max_by_key(|share| (share.last, !share.own))
-        .is_some_and(|share| share.own)
+        .is_some_and(|share| share.own && !goes_on)
+}
+
+/// Whether a season that follows the entry has no place in the mappings, as
+/// Bungo Stray Dogs' second part has none: TVDB can have it in the entry's
+/// own season, after its last episode.
+async fn has_unplaced_sequel(db: &SqlitePool, anilist_id: i64) -> bool {
+    let related = local_metadata::get_relations_for_provider(db, anilist_id).await;
+    for next in related.unwrap_or_default() {
+        if local_metadata::normalize_relation_type(next.relation_type.trim()) == "SEQUEL"
+            && matches!(next.format.trim(), "TV" | "TV_SHORT" | "ONA" | "")
+            && anibridge::tvdb_placements(next.id).await.is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// What says that a file is the series' own, whatever number it has.
@@ -1954,11 +1980,15 @@ async fn episodes_to_delete(
         .map(|file| season_of_name(file).unwrap_or(1))
         .chain(others.iter().map(|other| other.season))
         .collect();
-    let shares = Shares::load(row.map_or(0, |row| row.anilist_id), &seasons).await;
-    let count = row.and_then(|row| row.episodes);
+    let anilist_id = row.map_or(0, |row| row.anilist_id);
+    let mut shares = Shares::load(anilist_id, &seasons).await;
+    let count = row.and_then(|row| row.episodes).filter(|count| *count > 0);
+    if has_unplaced_sequel(db, anilist_id).await {
+        shares.goes_on_after = Some(count.unwrap_or(i32::MAX));
+    }
     let last = match shares.starts_after() {
-        None if !shares.unknown => None,
-        start => count.filter(|count| *count > 0).or(start),
+        None if !shares.unknown => shares.goes_on_after,
+        start => count.or(start),
     };
     let by_the_show = seasons.iter().any(|season| *season > 1)
         || files
@@ -2843,6 +2873,42 @@ mod tests {
         assert_eq!(deleted(&db, id, &files).await, tags_for(1, 1..=11));
         anibridge::clear_cache_for_tests().await;
         assert_eq!(deleted(&db, id, &files).await, tags_for(1, 1..=11));
+    }
+
+    /// Bungo Stray Dogs' second part is episodes 13 to 24 of TVDB's season 1,
+    /// and the mappings place the first part alone. The same where they know
+    /// neither.
+    #[tokio::test]
+    async fn a_delete_leaves_the_numbers_a_sequel_nobody_placed_can_have() {
+        let _guard = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = in_memory_pool().await;
+        let id = seed_counted(&db, 21311, "Bungou Stray Dogs", 12).await;
+        set(&db, id, "format = 'TV'").await;
+        let first = [(21311, 305075, 1, 1, 12)];
+        let files = tagged(1, 1..=24);
+        anibridge::seed_tvdb_ranges_for_tests(&first).await;
+        assert_eq!(deleted(&db, id, &files).await, tags_for(1, 1..=24));
+
+        let second = (
+            21679,
+            "Bungou Stray Dogs 2nd Season",
+            "Bungo Stray Dogs 2",
+            12,
+        );
+        crate::test_support::cache_sequel(&db, id, second).await;
+        assert_eq!(deleted(&db, id, &files).await, tags_for(1, 1..=12));
+        let untagged: Vec<_> = (1..=24).map(|episode| (None, episode)).collect();
+        assert_eq!(deleted(&db, id, &untagged).await, tags_for(0, 1..=12));
+        let own = tagged(1, 1..=12);
+        assert_eq!(deleted(&db, id, &own).await, tags_for(1, 1..=12));
+        // Placed in a season of its own, it has none of them.
+        let placed = [first[0], (21679, 305075, 2, 1, 12)];
+        anibridge::seed_tvdb_ranges_for_tests(&placed).await;
+        assert_eq!(deleted(&db, id, &files).await, tags_for(1, 1..=24));
+
+        anibridge::clear_cache_for_tests().await;
+        assert_eq!(deleted(&db, id, &files).await, tags_for(1, 1..=12));
+        assert_eq!(deleted(&db, id, &own).await, tags_for(1, 1..=12));
     }
 
     /// The mappings list an entry in the season of one show that another
