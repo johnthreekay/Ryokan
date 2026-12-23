@@ -461,13 +461,15 @@ impl TransmissionClient {
             .map_err(|e| format!("Reading the release's link failed: {e}"))
     }
 
-    /// `torrent-add`, natively paused or not.
+    /// `torrent-add`, natively paused or not, and the torrent's own hash:
+    /// Transmission's answer, else what Ryokan handed it, else the caller's.
+    /// Empty when none of them has one.
     async fn add_torrent_inner(
         &self,
         url: &str,
         info_hash: &str,
         paused: bool,
-    ) -> Result<AddOutcome, String> {
+    ) -> Result<(AddOutcome, String), String> {
         // Before the link is read: an indexer can count every read.
         let (_, rpc_version) = self.session_version().await?;
         let caller_hash = Some(info_hash.to_ascii_lowercase()).filter(|h| !h.is_empty());
@@ -503,7 +505,7 @@ impl TransmissionClient {
                     return Err(e);
                 }
                 self.adopt(&hash).await?;
-                return Ok(AddOutcome::AlreadyPresent);
+                return Ok((AddOutcome::AlreadyPresent, hash));
             }
             (Err(e), Some(why)) => {
                 return Err(format!(
@@ -521,19 +523,21 @@ impl TransmissionClient {
                 .and_then(|v| v.as_str())
                 .map(str::to_string)
                 .or_else(|| known_hash.clone())
+                .unwrap_or_default()
         };
         if args.get("torrent-duplicate").is_some() {
+            let hash = answered_hash("torrent-duplicate");
             // A duplicate keeps its old labels, which say whose it is.
-            if let Some(hash) = answered_hash("torrent-duplicate") {
+            if !hash.is_empty() {
                 self.adopt(&hash).await?;
             }
-            return Ok(AddOutcome::AlreadyPresent);
+            return Ok((AddOutcome::AlreadyPresent, hash));
         }
+        let hash = answered_hash("torrent-added");
         if rpc_version.is_some_and(|v| v < RPC_WITH_LABELS_ON_ADD) {
-            let hash = answered_hash("torrent-added").unwrap_or_default();
             self.label_added(&hash).await?;
         }
-        Ok(AddOutcome::Added)
+        Ok((AddOutcome::Added, hash))
     }
 }
 
@@ -544,8 +548,21 @@ impl DownloadClient for TransmissionClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
+        Ok(self.add_torrent_returning_id(url, info_hash).await?.0)
+    }
+
+    /// The torrent's own hash when the caller knew none, or another.
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        info_hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
-        self.add_torrent_inner(url, info_hash, false).await
+        let (outcome, hash) = self.add_torrent_inner(url, info_hash, false).await?;
+        if hash.eq_ignore_ascii_case(info_hash) {
+            return Ok((outcome, info_hash.to_string()));
+        }
+        Ok((outcome, hash))
     }
 
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
@@ -555,10 +572,10 @@ impl DownloadClient for TransmissionClient {
         // add running, wait for metadata, mark every file unwanted, stop.
         if info_hash.is_empty() {
             // Nothing to address it by: fall back to a native paused add.
-            return self.add_torrent_inner(url, info_hash, true).await;
+            return Ok(self.add_torrent_inner(url, info_hash, true).await?.0);
         }
 
-        let outcome = self.add_torrent_inner(url, info_hash, false).await?;
+        let (outcome, _) = self.add_torrent_inner(url, info_hash, false).await?;
         // Leave an existing torrent's wanted files and state alone: marking
         // every file unwanted and stopping would wipe an earlier grab's
         // selection and stop its download for good.

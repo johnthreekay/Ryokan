@@ -6,7 +6,7 @@
 
 - BT clients address torrents by **v1 infohash, lowercase hex at the trait boundary** — each impl case-munges internally for its wire format.
 - SABnzbd has no infohash. SAB hands back an opaque **`nzo_id`** (`"SABnzbd_nzo_abc123def"` up to 4.x, a UUID since 5.x) when an NZB is added, and every subsequent op keys off that. There's no formula to derive `nzo_id` from the NZB URL.
-- The trait method **`add_torrent_returning_id`** captures whatever opaque id the wire format uses and returns it — BT impls return the precomputed infohash unchanged (qBit and rTorrent: the one read from the release); SAB returns the captured `nzo_id`. Callers persist the returned id on `grabbed_torrents.hash`. Subsequent ops receive that string as the trait's `info_hash` parameter and use it verbatim. Pattern lifted from Sonarr's `Download(...) -> string`.
+- The trait method **`add_torrent_returning_id`** captures whatever opaque id the wire format uses and returns it — BT impls return the torrent's own infohash (the client's answer, or read from the release), else the caller's; SAB returns the captured `nzo_id`. Callers persist the returned id on `grabbed_torrents.hash`. Subsequent ops receive that string as the trait's `info_hash` parameter and use it verbatim. Pattern lifted from Sonarr's `Download(...) -> string`.
 - The 40-char-hex contract only applies inside the four BT impls' add paths.
 - The `pick` callback in `add_torrent_with_file_filter` is `&mut dyn FnMut` (not generic) to keep the trait object-safe for `Arc<dyn DownloadClient>` storage on `AppState`.
 

@@ -481,6 +481,61 @@ async fn a_link_that_redirects_to_a_magnet_is_sent_as_the_magnet() {
     );
 }
 
+/// A grab through such a link starts with no hash. It is stored under the
+/// one the add names, or the import has to read the link again.
+#[tokio::test]
+async fn an_add_through_a_link_to_a_magnet_names_its_torrent() {
+    for answer in [
+        json!({"torrent-added": {"id": 1, "name": "t", "hashString": HASH}}),
+        json!({"torrent-duplicate": {"id": 1, "name": "t", "hashString": HASH}}),
+        // An answer with no hash: the magnet has it.
+        json!({"torrent-added": {"id": 1, "name": "t"}}),
+    ] {
+        let (server, client) = new_fixture().await;
+        Mock::given(method("GET"))
+            .and(path("/1/download"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", MAGNET))
+            .expect(1)
+            .mount(&server)
+            .await;
+        install_rpc(&server, "torrent-add", answer.clone()).await;
+        install_rpc(
+            &server,
+            "torrent-get",
+            json!({"torrents": [{"hashString": HASH, "labels": ["ryokan-test"]}]}),
+        )
+        .await;
+
+        let link = format!("{}/1/download", server.uri());
+        let (_, id) = client
+            .add_torrent_returning_id(&link, "")
+            .await
+            .expect("add");
+
+        assert_eq!(id, HASH, "{answer}");
+    }
+}
+
+/// The indexer named another torrent than the link leads to.
+#[tokio::test]
+async fn an_add_names_the_torrent_the_link_led_to() {
+    let (server, client) = new_fixture().await;
+    let (link, hash) = serve_torrent(&server, Duration::ZERO).await;
+    install_rpc(
+        &server,
+        "torrent-add",
+        json!({"torrent-added": {"id": 1, "name": "t", "hashString": hash}}),
+    )
+    .await;
+
+    let (_, id) = client
+        .add_torrent_returning_id(&link, HASH)
+        .await
+        .expect("add");
+
+    assert_eq!(id, hash);
+}
+
 /// A link only Transmission can open (its network, not Ryokan's) is left
 /// to it. When it can't either, the error says what each of them got.
 #[tokio::test]

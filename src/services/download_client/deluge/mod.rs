@@ -934,13 +934,15 @@ impl DelugeClient {
     }
 
     /// The add, duplicate detection and labeling behind `add_torrent` and
-    /// `add_torrent_paused`.
+    /// `add_torrent_paused`, and the torrent's own hash: Deluge's answer,
+    /// else what Ryokan handed it, else the caller's. Empty when none of
+    /// them has one.
     async fn add_torrent_inner(
         &self,
         url: &str,
         info_hash: &str,
         add_paused: bool,
-    ) -> Result<AddOutcome, String> {
+    ) -> Result<(AddOutcome, String), String> {
         // Before the link is read: an indexer can count every read.
         if !self.connected.load(Ordering::SeqCst) {
             self.connect().await?;
@@ -988,10 +990,11 @@ impl DelugeClient {
             Ok(Value::String(hash)) if !hash.is_empty() => Some(hash),
             Ok(_) => known_hash,
             Err(msg) if is_duplicate_add_error(&msg) => {
-                if let Some(hash) = duplicate_hash(&msg).or(known_hash) {
-                    self.adopt(&hash).await?;
+                let hash = duplicate_hash(&msg).or(known_hash);
+                if let Some(hash) = &hash {
+                    self.adopt(hash).await?;
                 }
-                return Ok(AddOutcome::AlreadyPresent);
+                return Ok((AddOutcome::AlreadyPresent, hash.unwrap_or_default()));
             }
             // The answer was lost, not the add: a daemon that is only slow
             // has the torrent by now.
@@ -1002,7 +1005,7 @@ impl DelugeClient {
                 return match self.held_label(&hash).await {
                     Ok(Some(_)) => {
                         self.adopt(&hash).await?;
-                        Ok(AddOutcome::AlreadyPresent)
+                        Ok((AddOutcome::AlreadyPresent, hash))
                     }
                     _ => Err(msg),
                 };
@@ -1013,8 +1016,8 @@ impl DelugeClient {
         // A labeling failure doesn't fail the grab (the torrent is in the
         // client), but an unlabeled torrent never shows in `list_scoped`,
         // so it is logged.
-        if let Some(hash) = hash
-            && let Err(e) = self.set_label(&hash).await
+        if let Some(hash) = &hash
+            && let Err(e) = self.set_label(hash).await
         {
             tracing::warn!(
                 target: "ryokan::download_client::deluge",
@@ -1025,7 +1028,7 @@ impl DelugeClient {
             );
         }
 
-        Ok(AddOutcome::Added)
+        Ok((AddOutcome::Added, hash.unwrap_or_default()))
     }
 }
 
@@ -1147,8 +1150,21 @@ impl DownloadClient for DelugeClient {
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
+        Ok(self.add_torrent_returning_id(url, info_hash).await?.0)
+    }
+
+    /// The torrent's own hash when the caller knew none, or another.
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        info_hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
-        self.add_torrent_inner(url, info_hash, false).await
+        let (outcome, hash) = self.add_torrent_inner(url, info_hash, false).await?;
+        if hash.eq_ignore_ascii_case(info_hash) {
+            return Ok((outcome, info_hash.to_string()));
+        }
+        Ok((outcome, hash))
     }
 
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
@@ -1163,10 +1179,10 @@ impl DownloadClient for DelugeClient {
         // Confirm leaves one it can't remove (`make_removable`).
         if info_hash.is_empty() {
             // No hash to poll by: a plain paused add.
-            return self.add_torrent_inner(url, info_hash, true).await;
+            return Ok(self.add_torrent_inner(url, info_hash, true).await?.0);
         }
 
-        let outcome = self.add_torrent_inner(url, info_hash, false).await?;
+        let (outcome, _) = self.add_torrent_inner(url, info_hash, false).await?;
         // Leave an existing torrent running: a pause would stop an earlier
         // grab's download for good.
         if outcome == AddOutcome::AlreadyPresent {

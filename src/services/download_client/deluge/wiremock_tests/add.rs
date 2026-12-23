@@ -132,6 +132,67 @@ async fn a_link_that_redirects_to_a_magnet_is_sent_as_the_magnet() {
     assert_eq!(outcome, AddOutcome::Added);
 }
 
+/// A grab through such a link starts with no hash. It is stored under the
+/// one the add names, or the import has to read the link again.
+#[tokio::test]
+async fn an_add_through_a_link_to_a_magnet_names_its_torrent() {
+    for answer in [
+        json!({"result": HASH, "error": null, "id": 1}),
+        // An answer with no hash: the magnet has it.
+        json!({"result": null, "error": null, "id": 1}),
+        json!({
+            "result": null,
+            "error": {"code": 4, "message": "Failure: Torrent already in session"},
+            "id": 1,
+        }),
+    ] {
+        let (server, client) = new_fixture().await;
+        Mock::given(method("GET"))
+            .and(path("/1/download"))
+            .respond_with(ResponseTemplate::new(301).insert_header("Location", MAGNET))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/json"))
+            .and(body_partial_json(
+                json!({"method": "core.add_torrent_magnet"}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+            .mount(&server)
+            .await;
+        install_rpc(
+            &server,
+            "core.get_torrent_status",
+            json!({"hash": HASH, "label": "ryokan-test"}),
+        )
+        .await;
+
+        let link = format!("{}/1/download", server.uri());
+        let (_, id) = client
+            .add_torrent_returning_id(&link, "")
+            .await
+            .expect("add");
+
+        assert_eq!(id, HASH, "{answer}");
+    }
+}
+
+/// The indexer named another torrent than the link leads to.
+#[tokio::test]
+async fn an_add_names_the_torrent_the_link_led_to() {
+    let (server, client) = new_fixture().await;
+    let (link, hash) = serve_torrent(&server, Duration::ZERO).await;
+    install_rpc(&server, "core.add_torrent_file", json!(hash)).await;
+
+    let (_, id) = client
+        .add_torrent_returning_id(&link, HASH)
+        .await
+        .expect("add");
+
+    assert_eq!(id, hash);
+}
+
 /// A link that never comes: Deluge is sent nothing, or it would add the
 /// torrent whenever the link did answer. The link is what is slow, so a
 /// search goes on to its next release.

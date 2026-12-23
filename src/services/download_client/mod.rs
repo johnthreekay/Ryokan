@@ -167,9 +167,11 @@ pub trait DownloadClient: Send + Sync {
     /// `Download(...) -> string`). The id is stored on
     /// `grabbed_torrents.hash` and passed to every later call.
     ///
-    /// The default returns `info_hash`, which is the id for every BT
-    /// client. SABnzbd overrides it to return the `nzo_id` its add
-    /// answers with.
+    /// Every client overrides it. A BT client returns the torrent's own
+    /// hash: the caller has none for a link that leads to a magnet, and a
+    /// grab stored without one has to read the link again to be followed.
+    /// SABnzbd returns the `nzo_id` its add answers with. The default
+    /// returns `info_hash`.
     async fn add_torrent_returning_id(
         &self,
         url: &str,
