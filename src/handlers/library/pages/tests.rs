@@ -726,6 +726,18 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
     )
     .await;
     assert_eq!(unaired_of(&episodes), (7..=13).collect::<Vec<_>>());
+    // Their dates come from the schedule, in UTC as the calendar's days.
+    let day_7: String = sqlx::query_scalar(
+        "SELECT date(airing_at, 'unixepoch') FROM episode_airings WHERE episode = 7",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let aired_of = |n: i32| {
+        let episode = episodes.iter().find(|e| e.number == n);
+        episode.map(|e| e.aired.clone()).unwrap_or_default()
+    };
+    assert_eq!((aired_of(6), aired_of(7)), (String::new(), day_7));
 
     // An untracked series has no schedule rows: the detail's next
     // airing episode answers instead.

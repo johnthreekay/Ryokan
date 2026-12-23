@@ -1013,12 +1013,22 @@ pub(super) async fn build_episodes(
         }
     };
 
-    let ((disk_files, removal), mut cached_eps, monitored_lookup, quality_tags, aired_count) = tokio::join!(
+    let slots_fut = async move {
+        match db_id {
+            Some(id) => crate::models::episode_airings::slots_of(db, id)
+                .await
+                .unwrap_or_default(),
+            None => HashMap::new(),
+        }
+    };
+
+    let ((disk_files, removal), mut cached_eps, monitored_lookup, quality_tags, aired_count, slots) = tokio::join!(
         disk_files_fut,
         cached_eps_fut,
         monitored_fut,
         quality_tags_fut,
         aired_count_fut,
+        slots_fut,
     );
     let cached_matches_force =
         !force_kitsu_fallback || cached_eps.values().any(|ep| ep.source == "kitsu");
@@ -1239,6 +1249,17 @@ pub(super) async fn build_episodes(
                     }
                 }
             };
+
+        // A provider lists an episode once it has aired, the schedule before.
+        let ep_aired = if ep_aired.is_empty() {
+            slots
+                .get(&ep_num)
+                .and_then(|&at| crate::services::datetime::from_unix(at))
+                .map(|at| crate::services::datetime::format_date(at.date()))
+                .unwrap_or_default()
+        } else {
+            ep_aired
+        };
 
         let monitored = monitored_lookup.contains(&ep_num);
         if monitored {
