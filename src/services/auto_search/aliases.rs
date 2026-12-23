@@ -27,6 +27,9 @@ pub fn normalize_title(input: &str) -> String {
     if let Some(inner) = sole_bracket_group(input) {
         return normalize_title(inner);
     }
+    if let Some((name, season)) = bracketed_name(input) {
+        return format!("{} {}", normalize_title(name), normalize_title(season));
+    }
     let lower = input.to_lowercase();
     let mut cleaned = String::with_capacity(lower.len());
     let mut in_brackets = 0i32;
@@ -98,12 +101,48 @@ pub fn sole_bracket_group(input: &str) -> Option<&str> {
     None
 }
 
+/// A name in brackets with its season behind it, and the text from the season
+/// on: `[Oshi no Ko] 2nd Season`, `[DB] [Oshi no Ko] 3rd Season [1080p]`. Only
+/// bracket groups may come before it. The one group before `S2 - 05` is who
+/// released it.
+fn bracketed_name(input: &str) -> Option<(&str, &str)> {
+    let mut rest = input.trim_start();
+    let mut groups = 0;
+    let mut name = "";
+    while let Some(inside) = rest.strip_prefix('[') {
+        let (group, after) = inside.split_once(']')?;
+        name = group;
+        groups += 1;
+        rest = after.trim_start();
+    }
+    if groups == 0 || name.contains('[') {
+        return None;
+    }
+    let text = rest.to_lowercase();
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(5)
+        .collect();
+    let number = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+    let after = match words.as_slice() {
+        ["final", "season", after @ ..] | ["the", "final", "season", after @ ..] => after,
+        ["season", n, after @ ..] if number(n) => after,
+        [nth, "season", after @ ..] if nth.starts_with(|c: char| c.is_ascii_digit()) => after,
+        [tag, after @ ..] if tag.strip_prefix('s').is_some_and(number) => after,
+        _ => return None,
+    };
+    let ends_there = matches!(after, [] | ["part" | "cour", _]);
+    (groups > 1 || ends_there).then_some((name, rest))
+}
+
 /// The words [`normalize_title`] drops with their brackets, lowercased:
 /// `movie` for "ONE PIECE (Movie)", whose normalized name is the show's.
 pub fn bracketed_words(title: &str) -> Vec<String> {
     if sole_bracket_group(title).is_some() {
         return Vec::new();
     }
+    let title = bracketed_name(title).map_or(title, |(_, season)| season);
     let mut depth = 0i32;
     let inside: String = title
         .to_lowercase()
@@ -482,9 +521,11 @@ pub fn sequel_variant_aliases(aliases: &[String], can_be_a_season: bool) -> Vec<
         if side_entry || !is_distinctive_base(&base) {
             continue;
         }
+        let film = film_variant(&base, pos);
+        let base = without_brackets(&base);
         out.push(format!("{} S{}", base, pos));
         out.push(format!("{} S{:02}", base, pos));
-        out.push(format!("{} - {:02}", base, pos));
+        out.push(film);
         if let Some(roman) = n_to_roman(pos) {
             let duplicate = alias
                 .to_ascii_lowercase()
@@ -498,6 +539,17 @@ pub fn sequel_variant_aliases(aliases: &[String], can_be_a_season: bool) -> Vec<
     dedupe_strings(out)
 }
 
+/// `- {NN}` behind a sequel's base.
+fn film_variant(base: &str, position: u32) -> String {
+    format!("{} - {:02}", without_brackets(base), position)
+}
+
+/// A name out of the brackets that hold all of it, which with a number behind
+/// them would read as the release's group: "[Oshi no Ko]".
+fn without_brackets(name: &str) -> &str {
+    sole_bracket_group(name).unwrap_or(name)
+}
+
 /// [`sequel_variant_aliases`] of an entry's own names. A Roman numeral gives
 /// `- {NN}` only to a film, whose place in its set it is. In any other
 /// entry's name it is the season ("Mushoku Tensei II", its episode 0 too),
@@ -509,7 +561,7 @@ pub fn sequel_variants_of(detail: &AnimeDetail, aliases: &[String]) -> Vec<Strin
         let numbered: HashSet<String> = aliases
             .iter()
             .filter_map(|alias| numeral_position(alias))
-            .map(|(base, n)| format!("{} - {:02}", base, n))
+            .map(|(base, n)| film_variant(&base, n))
             .collect();
         variants.retain(|variant| !numbered.contains(variant));
     }
@@ -523,8 +575,8 @@ pub fn season_variant_aliases(aliases: &[String]) -> Vec<String> {
     aliases
         .iter()
         .flat_map(|alias| {
-            let film = extract_sequel_position(alias, true)
-                .map(|(base, pos, _)| format!("{} - {:02}", base, pos));
+            let film =
+                extract_sequel_position(alias, true).map(|(base, pos, _)| film_variant(&base, pos));
             sequel_variant_aliases(std::slice::from_ref(alias), true)
                 .into_iter()
                 .filter(move |variant| Some(variant) != film.as_ref())
@@ -3845,6 +3897,56 @@ mod tests {
         };
         assert!(!matches("[Group] Kaiju No. 8 - 01 (1080p) [ABCD1234].mkv"));
         assert!(matches("[Group] Oshi no Ko - 01 (1080p) [ABCD1234].mkv"));
+    }
+
+    /// AniList 166531 and 182587. Dropped with its brackets, the name left
+    /// `2nd season`, `s2` and `02`, which any show's release has.
+    #[test]
+    fn a_bracketed_name_with_its_season_matches_only_its_own_releases() {
+        for (title, normalized) in [
+            ("[Oshi no Ko] 2nd Season", "oshi no ko 2nd season"),
+            ("[Oshi no Ko] Final Season", "oshi no ko final season"),
+            ("[OSHI NO KO] Season 2", "oshi no ko season 2"),
+            ("[Group] [Oshi no Ko] S2 - 05 (1080p)", "oshi no ko s2 05"),
+            // Who released it, and what the release is.
+            ("[Group] S2 - 05 (1080p)", "s2 05"),
+            ("[Group] Oshi no Ko [BD] S2 - 05", "oshi no ko s2 05"),
+            ("[Group] 86 - 05 [1080p]", "86 05"),
+        ] {
+            assert_eq!(normalize_title(title), normalized, "{title}");
+        }
+        assert!(bracketed_words("[Oshi no Ko] 2nd Season").is_empty());
+
+        let gate = |season: i32, names: [&str; 2]| {
+            let mut aliases: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            aliases.extend(sequel_variant_aliases(&aliases, true));
+            let precompute = GatePrecompute::build(&aliases);
+            move |title: &str, target: SearchTarget| {
+                matches_target(title, &aliases, &precompute, &target, season, true, 0)
+            }
+        };
+        let second = gate(2, ["[Oshi no Ko] 2nd Season", "OSHI NO KO Season 2"]);
+        let third = gate(3, ["[Oshi no Ko] 3rd Season", "OSHI NO KO Season 3"]);
+        let episode = SearchTarget::Episode;
+        assert!(!second(
+            "[HorribleSubs] Seisen Cerberus - 02 [720p].mkv",
+            episode(2)
+        ));
+        assert!(!third(
+            "[HorribleSubs] Chihayafuru S3 - 02 [720p].mkv",
+            episode(2)
+        ));
+        for title in [
+            "[Erai-raws] Oshi no Ko 2nd Season - 03 [1080p][HEVC][Multiple Subtitle] [ENG][FRE]",
+            "[Group] [Oshi no Ko] S2 - 03 (1080p)",
+            "[Group] [Oshi no Ko] 2nd Season - 03 (1080p)",
+        ] {
+            assert!(second(title, episode(3)), "{title}");
+        }
+        assert!(third(
+            "[DB] [Oshi no Ko] 3rd Season | [Oshi No Ko] Season 3 [Dual Audio 10bit 1080p][HEVC-x265]",
+            SearchTarget::Single
+        ));
     }
 
     #[test]
