@@ -1311,7 +1311,8 @@ async fn a_namesake_of_an_import_that_is_gone_is_not_that_import() {
 
 /// Reclassify and the library scan write a history row for whatever is in an
 /// episode's place. For a show the mappings do not have, that says nothing
-/// of which episode it is, also once the batch it names is gone.
+/// of which episode it is, also once the batch it names is gone, and in a
+/// history that does not say who wrote the row.
 #[tokio::test]
 async fn a_file_the_history_only_has_as_found_is_no_import() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1320,11 +1321,15 @@ async fn a_file_the_history_only_has_as_found_is_no_import() {
     let library = tagged(12..=14, "mkv");
     let library = strs(&library);
     let file = format!("{EIGHTY_SIX_12}.mkv");
-    for (hash, batch_state) in [
-        ("foundreclassify", None),
-        ("foundscan", Some("imported")),
-        ("foundremoved", Some("removed")),
-        ("foundreplaced", Some("replaced")),
+    for (hash, batch_state, marked) in [
+        ("foundreclassify", None, true),
+        ("foundscan", Some("imported"), true),
+        ("foundremoved", Some("removed"), true),
+        ("foundreplaced", Some("replaced"), true),
+        ("oldreclassify", None, false),
+        ("oldscan", Some("imported"), false),
+        ("oldremoved", Some("removed"), false),
+        ("oldreplaced", Some("replaced"), false),
     ] {
         let grab = (EIGHTY_SIX_12, &[12][..]);
         let (fx, bin) =
@@ -1341,10 +1346,122 @@ async fn a_file_the_history_only_has_as_found_is_no_import() {
             .await
             .unwrap();
         }
+        if !marked {
+            forget_who_wrote_it(&fx).await;
+        }
 
         post_processing::run_once(&fx.state).await;
 
         assert_waits(&fx, &bin, &library, hash).await;
+    }
+}
+
+/// A history an older version wrote, which has no word on who wrote what.
+async fn forget_who_wrote_it(fx: &ImportFixture) {
+    sqlx::query("UPDATE episode_grab_history SET written_by = ''")
+        .execute(&fx.db)
+        .await
+        .unwrap();
+}
+
+/// A pack that names no group brings episodes 2 and 13. The old `S01E13` is
+/// in 13's way, and the library scan or Reclassify files it under the pack,
+/// as the import filed episode 2. When 13 is grabbed again it is still the
+/// only copy of episode 1.
+#[tokio::test]
+async fn an_old_file_the_scan_filed_under_a_pack_is_not_from_that_pack() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&SPY_FAMILY_2).await;
+    let library = tagged([13, 14], "mkv");
+    let library = strs(&library);
+    let pack = "SPY x FAMILY Part 2 (BD 1080p)";
+    let files = [
+        "SPY x FAMILY Part 2 - 02 (BD 1080p).mkv",
+        "SPY x FAMILY Part 2 - 13 (BD 1080p).mkv",
+    ];
+    let next = "[Other] SPY x FAMILY Part 2 - 13 (BD 1080p)";
+    let next_file = format!("{next}.mkv");
+    for (hash, reclassified) in [("packscan", false), ("packreclassify", true)] {
+        let grab = (pack, &[2, 13][..]);
+        let (fx, bin) = sequel_download(hash, &SPY_FAMILY_2, TAGGED, grab, &files, &library).await;
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(import_mode(&fx).await, "partial", "{hash}");
+        let gone = vec![("S01E14.mkv".to_string(), library[1].to_string())];
+        assert_eq!(binned(bin.path()), gone, "{hash}");
+        if reclassified {
+            let (series_id, episode) = (fx.series_id, 13);
+            crate::handlers::library::crud::reclassify_on_disk_episode(
+                &fx.state, series_id, episode,
+            )
+            .await
+            .unwrap();
+        } else {
+            post_processing::scan_library_for_unclassified(&fx.state).await;
+        }
+        let filed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM episode_grab_history \
+             WHERE episode_number = 13 AND file_name = 'S01E13.mkv' AND release_title = ?",
+        )
+        .bind(pack)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap();
+        assert_eq!(filed, 1, "{hash}: the old file is not filed under the pack");
+
+        let grab = next_download(&fx, &format!("{hash}b"), next, &[13], &[&next_file]).await;
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(body(&fx, library[0]).as_deref(), Some(library[0]), "{hash}");
+        assert_eq!(binned(bin.path()), gone, "{hash}");
+        assert_eq!(grab_state(&fx, grab).await, "pending", "{hash}");
+
+        // The user gives the file its own episode's name.
+        let dir = fx.media_root.path().join("Show Title/Season 01");
+        std::fs::rename(dir.join("S01E13.mkv"), dir.join("S01E01.mkv")).unwrap();
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(grab_state(&fx, grab).await, "imported", "{hash}");
+        assert_eq!(
+            body(&fx, "Season 01/S01E01.mkv").as_deref(),
+            Some(library[0]),
+            "{hash}"
+        );
+        assert_eq!(binned(bin.path()), gone, "{hash}");
+    }
+}
+
+/// What a pack with no group left is Ryokan's own, though all its files are
+/// numbers the part has twice and no first episode is there to say which.
+#[tokio::test]
+async fn an_episode_of_a_pack_with_no_group_is_still_upgraded() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&SENGOKU_YOUKO_2).await;
+    let show = "Sengoku Youko The Thousandfold Chaos Arc";
+    let pack = format!("{show} - 14-15 (WEB 1080p)");
+    let files = [14, 15].map(|n| format!("{show} - {n} (WEB 1080p).mkv"));
+    let next = format!("[Other] {show} - 14 (BD 1080p)");
+    let next_file = format!("{next}.mkv");
+    for (hash, scanned) in [("nogroupown", false), ("nogroupscanned", true)] {
+        let grab = (pack.as_str(), &[14, 15][..]);
+        let (fx, bin) =
+            sequel_download(hash, &SENGOKU_YOUKO_2, TAGGED, grab, &strs(&files), &[]).await;
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(landed(&fx), ["S01E14.mkv", "S01E15.mkv"], "{hash}");
+        // Another release has other bytes.
+        let own = fx.media_root.path().join("Show Title/Season 01/S01E14.mkv");
+        std::fs::write(own, OLD_BODY).unwrap();
+        if scanned {
+            post_processing::scan_library_for_unclassified(&fx.state).await;
+        }
+
+        let grab = next_download(&fx, &format!("{hash}b"), &next, &[14], &[&next_file]).await;
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(grab_state(&fx, grab).await, "imported", "{hash}");
+        assert_eq!(landed(&fx), ["S01E14.mkv", "S01E15.mkv"], "{hash}");
+        let gone = vec![("S01E14.mkv".to_string(), OLD_BODY.to_string())];
+        assert_eq!(binned(bin.path()), gone, "{hash}");
     }
 }
 
@@ -1398,6 +1515,74 @@ async fn an_old_file_found_after_a_delete_is_not_the_deleted_import() {
             assert_eq!(body(&fx, name).as_deref(), Some(name), "{hash}");
         }
         assert_eq!(binned(bin.path()), Vec::new(), "{hash}");
+    }
+}
+
+/// The same, and then the release that was deleted is picked again. The scan
+/// filed the old episode 1 under that very title, in the history of an older
+/// version (`old`) too.
+#[tokio::test]
+async fn an_old_file_is_not_of_the_deleted_release_that_is_picked_again() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    let web = "[Group] 86 EIGHTY-SIX Part 2 - 12 (WEB 1080p)";
+    let web_file = format!("{web}.mkv");
+    // The file picker writes no history row for an episode with a file, the
+    // other grabs do.
+    for (hash, mapped, numbers, has_row) in [
+        ("sameall", false, 12..=14, false),
+        ("samelone", false, 12..=12, false),
+        ("sameallrow", false, 12..=14, true),
+        ("samelonerow", false, 12..=12, true),
+        ("samemapped", true, 12..=14, false),
+        ("samemappedlone", true, 12..=12, false),
+    ] {
+        if mapped {
+            split_season_1(&EIGHTY_SIX_2).await;
+        } else {
+            anibridge::seed_tvdb_placements_for_tests(&[]).await;
+        }
+        let library = tagged(numbers, "mp4");
+        let library = strs(&library);
+        for hash in [hash.to_string(), format!("old{hash}")] {
+            let grab = (web, &[12][..]);
+            let (fx, bin) =
+                sequel_download(&hash, &EIGHTY_SIX_2, TAGGED, grab, &[&web_file], &library).await;
+            post_processing::run_once(&fx.state).await;
+            let own = fx.media_root.path().join("Show Title/Season 01/S01E12.mkv");
+            std::fs::remove_file(own).expect("Ryokan's episode 12 landed beside the old files");
+            episode_tags::clear_episode_tag(&fx.db, fx.series_id, 12)
+                .await
+                .unwrap();
+            episode_tags::mark_grab_history_removed(&fx.db, fx.series_id, 12)
+                .await
+                .unwrap();
+            set_grab_state(&fx, &hash, "removed").await;
+            post_processing::scan_library_for_unclassified(&fx.state).await;
+            if hash.starts_with("old") {
+                forget_who_wrote_it(&fx).await;
+            }
+
+            let next = next_download(&fx, &hash, web, &[12], &[&web_file]).await;
+            if has_row {
+                let class = source::classify_release_sync(web, None);
+                episode_tags::record_grab(&fx.db, fx.series_id, 12, &class, web, "Group", 1, false)
+                    .await
+                    .unwrap();
+            }
+            post_processing::run_once(&fx.state).await;
+
+            for name in &library {
+                assert_eq!(body(&fx, name).as_deref(), Some(*name), "{hash}");
+            }
+            assert_eq!(binned(bin.path()), Vec::new(), "{hash}");
+            assert_eq!(grab_state(&fx, next).await, "imported", "{hash}");
+            assert_eq!(
+                body(&fx, "Season 01/S01E12.mkv").as_deref(),
+                Some("video content"),
+                "{hash}"
+            );
+        }
     }
 }
 
@@ -1476,7 +1661,8 @@ async fn a_scanned_file_of_the_first_season_is_not_replaced() {
 /// What has to go on working: a second part's library numbered from 1. Its
 /// late episodes have numbers the first part's end has too, and are replaced
 /// by the old files beside them, by Ryokan's own episode 1 where only the
-/// last old file is left, and by the pack that brings episode 1 along.
+/// last old file is left, and by the pack that brings episode 1 along. Under
+/// `old`, the history does not say who wrote its rows.
 #[tokio::test]
 async fn a_part_numbered_from_1_is_still_upgraded() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -1508,6 +1694,15 @@ async fn a_part_numbered_from_1_is_still_upgraded() {
         ),
         ("fromonenone", "", &whole[11..], &whole[..11], &whole[11..]),
         ("fromoneallours", "", &whole[..0], &whole[1..], &whole[11..]),
+        (
+            "oldgroup",
+            "[Group] ",
+            &whole[..0],
+            &whole[11..],
+            &whole[11..],
+        ),
+        ("oldnone", "", &whole[11..], &whole[..11], &whole[11..]),
+        ("oldallours", "", &whole[..0], &whole[1..], &whole[11..]),
         (
             "fromonepack",
             "[Group] ",
@@ -1566,6 +1761,9 @@ async fn a_part_numbered_from_1_is_still_upgraded() {
                 .await
                 .unwrap();
         }
+        if hash.starts_with("old") {
+            forget_who_wrote_it(&fx).await;
+        }
 
         post_processing::run_once(&fx.state).await;
 
@@ -1577,5 +1775,111 @@ async fn a_part_numbered_from_1_is_still_upgraded() {
         assert_eq!(binned(bin.path()), gone, "{hash}");
         let there = library.len().max(grabbed.len());
         assert_eq!(landed(&fx).len(), there, "{hash}: {:?}", landed(&fx));
+    }
+}
+
+/// Deletes `episode` on the series page and restores its file from the bin.
+async fn delete_and_restore(fx: &ImportFixture, bin: &std::path::Path, episode: i32) {
+    use crate::handlers::library;
+    use axum::extract::{Path, State};
+    // Nothing here may ask a live provider, and background work can outlive
+    // the test.
+    for base in [
+        "RYOKAN_ANILIST_API_BASE",
+        "JIKAN_API_BASE",
+        "RYOKAN_KITSU_API_BASE",
+    ] {
+        unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+    }
+    let state = || State(fx.state.clone());
+    let deleted = library::episodes::delete_episode_file(
+        state(),
+        axum_htmx::HxRequest(false),
+        Path((fx.series_id, episode)),
+    )
+    .await;
+    assert_eq!(deleted.status(), axum::http::StatusCode::OK);
+    let name = format!("S01E{episode:02}.mkv");
+    let entry = crate::services::recycle::list_entries(bin.to_str().unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.dir.join(&name).exists())
+        .expect("the deleted file is in the bin");
+    let restored = library::recycle::restore(state(), Path(entry.entry_id)).await;
+    assert_eq!(restored.status(), axum::http::StatusCode::OK);
+}
+
+/// The same with a pack an older version imported, whose rows do not say who
+/// wrote them, and the old file deleted on the series page and put back.
+#[tokio::test]
+async fn an_old_file_back_from_the_bin_is_still_not_from_the_pack() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&SPY_FAMILY_2).await;
+    let library = tagged([13, 14], "mkv");
+    let library = strs(&library);
+    let pack = "SPY x FAMILY Part 2 (BD 1080p)";
+    let files = [
+        "SPY x FAMILY Part 2 - 02 (BD 1080p).mkv",
+        "SPY x FAMILY Part 2 - 13 (BD 1080p).mkv",
+    ];
+    let next = "[Other] SPY x FAMILY Part 2 - 13 (BD 1080p)";
+    let next_file = format!("{next}.mkv");
+    for (hash, restored) in [("oldpackfound", false), ("oldpackrestored", true)] {
+        let grab = (pack, &[2, 13][..]);
+        let (fx, bin) = sequel_download(hash, &SPY_FAMILY_2, TAGGED, grab, &files, &library).await;
+        post_processing::run_once(&fx.state).await;
+        assert_eq!(import_mode(&fx).await, "partial", "{hash}");
+        forget_who_wrote_it(&fx).await;
+        post_processing::scan_library_for_unclassified(&fx.state).await;
+        if restored {
+            delete_and_restore(&fx, bin.path(), 13).await;
+        }
+
+        let grab = next_download(&fx, &format!("{hash}b"), next, &[13], &[&next_file]).await;
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(body(&fx, library[0]).as_deref(), Some(library[0]), "{hash}");
+        assert_eq!(grab_state(&fx, grab).await, "pending", "{hash}");
+    }
+}
+
+/// A file Ryokan placed is still its own once it is back from the bin.
+#[tokio::test]
+async fn a_restored_episode_of_a_pack_with_no_group_is_still_upgraded() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+    split_season_1(&SENGOKU_YOUKO_2).await;
+    let show = "Sengoku Youko The Thousandfold Chaos Arc";
+    let pack = format!("{show} - 14-15 (WEB 1080p)");
+    let files = [14, 15].map(|n| format!("{show} - {n} (WEB 1080p).mkv"));
+    let next = format!("[Other] {show} - 14 (BD 1080p)");
+    let next_file = format!("{next}.mkv");
+    for mode in ["hardlink", "copy", "move"] {
+        let grab = (pack.as_str(), &[14, 15][..]);
+        let hash = format!("restored{mode}");
+        let (fx, bin) =
+            sequel_download(&hash, &SENGOKU_YOUKO_2, TAGGED, grab, &strs(&files), &[]).await;
+        sqlx::query("UPDATE config SET post_processing_mode = ? WHERE id = 1")
+            .bind(mode)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        post_processing::run_once(&fx.state).await;
+        // Another release has other bytes. Not through the link to the
+        // download.
+        let own = fx.media_root.path().join("Show Title/Season 01/S01E14.mkv");
+        std::fs::remove_file(&own).unwrap();
+        std::fs::write(&own, OLD_BODY).unwrap();
+        delete_and_restore(&fx, bin.path(), 14).await;
+
+        let grab = next_download(&fx, &format!("{hash}b"), &next, &[14], &[&next_file]).await;
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(grab_state(&fx, grab).await, "imported", "{mode}");
+        assert_eq!(landed(&fx), ["S01E14.mkv", "S01E15.mkv"], "{mode}");
+        let gone = vec![("S01E14.mkv".to_string(), OLD_BODY.to_string())];
+        assert_eq!(binned(bin.path()), gone, "{mode}");
     }
 }

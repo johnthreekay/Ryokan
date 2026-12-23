@@ -117,8 +117,6 @@ pub(crate) struct ReleaseNames {
     /// Every grab's, ended ones too: a row the scan filed under one outlives
     /// its `imported` state. `None` when they could not be read.
     grab_titles: Option<HashSet<String>>,
-    /// The titles of the grabs still under way.
-    under_way: HashSet<String>,
 }
 
 fn base_of(name: &str) -> &str {
@@ -196,9 +194,6 @@ impl ReleaseNames {
             grab_titles: grabbed_torrents::titles_for_series(db, series_id)
                 .await
                 .ok(),
-            under_way: grabbed_torrents::titles_under_way_for_series(db, series_id)
-                .await
-                .unwrap_or_default(),
         }
     }
 
@@ -239,9 +234,12 @@ impl ReleaseNames {
     }
 
     /// The history rows that name the file at `path` as `episode` under a
-    /// release that is not the file's own name. The classify scan files a
-    /// file it only found under its own name, and Reclassify under its path
-    /// in the series folder.
+    /// release that is not the file's own name, and may be an import's.
+    ///
+    /// The library scan and Reclassify file what they find in an episode's
+    /// place under that episode's release ([`Self::release_of`]), which is no
+    /// word on what the file is, or under its own name or path. Their rows say
+    /// who wrote them, except those older than that mark.
     fn under_a_release(
         &self,
         path: &str,
@@ -252,6 +250,7 @@ impl ReleaseNames {
             // Its own name in this container, or in the one on record.
             let own_names = [base_of(path), base_of(&r.file_name), stem];
             stem_of(&r.file_name) == stem
+                && r.written_by != "scan"
                 && !r.release_title.is_empty()
                 && !own_names.contains(&base_of(&r.release_title))
         })
@@ -289,28 +288,33 @@ impl ReleaseNames {
             .filter(move |r| !is_stub && r.picked_by_hand && stem_of(&r.file_name) == stem)
     }
 
-    /// True when an import of the series left this file, by the history.
+    /// True when an import of the series may have left this file, by the
+    /// history.
     pub(crate) fn imported(&self, file: &media::EpisodeFile) -> bool {
         self.release_on_record(file).is_some()
     }
 
-    /// The release the history has this file under, whoever wrote the row.
+    /// The release the history has this file under, by a row that may be an
+    /// import's.
     pub(crate) fn release_on_record(&self, file: &media::EpisodeFile) -> Option<&str> {
         self.under_a_release(&file.filename, file.episode_number)
             .next()
             .map(|row| row.release_title.as_str())
     }
 
-    /// Whether only an import can have written `row`, one of `episode`'s.
-    /// The scan and Reclassify file what they find in an episode's place
-    /// under that episode's release ([`Self::release_of`]), which is no word
-    /// on what the file is. They write no group, and a grab's row has its
-    /// release's. A row with none counts where its title is no grab's and no
-    /// other file's: Library Import's, which keeps the name the file came
-    /// with. The scan's row outlives the grab (its pack handed to another
-    /// series, its blocklist entry removed), so the other files are asked too.
+    /// Whether `row`, one of [`Self::under_a_release`]'s, says for sure that
+    /// an import left the file. An import's own does while it stands: once its
+    /// file is gone, what has the name can be another.
+    ///
+    /// One with no mark can be the scan's, which writes no group, where a
+    /// grab's row has its release's. Without one it counts where its title is
+    /// no grab's and no other file's: Library Import's, which keeps the name
+    /// the file came with. The scan's row outlives the grab (its pack handed
+    /// to another series, its blocklist entry removed), so the other files are
+    /// asked too.
     fn is_an_imports(&self, row: &episode_tags::FileRecord) -> bool {
-        !row.release_group.is_empty()
+        row.written_by == "import" && row.state == "completed"
+            || !row.release_group.is_empty()
             || self
                 .grab_titles
                 .as_ref()
@@ -349,9 +353,9 @@ impl ReleaseNames {
     ///
     /// Only a row that still stands counts: a `removed` or `replaced` one
     /// says that Ryokan's file is gone, and what has its name now is
-    /// another. A release with no group is known by its grab, where that is
-    /// of this one episode. An old batch's list says nothing: it can be
-    /// empty, or the whole series.
+    /// another. A row with no mark and no group is known by its grab, where
+    /// that is of this one episode. An old batch's list says nothing: it can
+    /// be empty, or the whole series.
     pub(crate) fn is_the_import(&self, path: &str, episode: i32) -> bool {
         self.under_a_release(path, episode).any(|row| {
             let of_this_one = || {
@@ -360,17 +364,7 @@ impl ReleaseNames {
                     && grabbed.all(|episodes| episodes == [episode])
                     && !self.is_shared(row)
             };
-            // What the pass under way has placed so far. Its grab's title is
-            // no word against it yet.
-            let of_this_pass = || {
-                self.under_way.contains(&row.release_title)
-                    && self.episodes_grabbed(row).next().is_none()
-                    && !self.records(episode).iter().any(|r| {
-                        r.release_title == row.release_title
-                            && stem_of(&r.file_name) != stem_of(&row.file_name)
-                    })
-            };
-            row.state == "completed" && (self.is_an_imports(row) || of_this_one() || of_this_pass())
+            row.state == "completed" && (self.is_an_imports(row) || of_this_one())
         })
     }
 
@@ -394,7 +388,7 @@ impl ReleaseNames {
         let own = base(&file.filename);
         self.records(file.episode_number)
             .iter()
-            .any(|r| base(&r.file_name) == own)
+            .any(|r| r.written_by != "scan" && base(&r.file_name) == own)
     }
 
     /// Whether the file is the series' whatever its name says of the show.
@@ -1360,6 +1354,66 @@ mod tests {
         for (ep, tag) in &written {
             let want = if ep % 2 == 1 { "1080p" } else { "720p" };
             assert!(tag.contains(want), "episode {ep} tagged {tag}");
+        }
+    }
+
+    // ── who wrote a history row ───────────────────────────────────────
+
+    /// The scan's row names the release a file likely is, and says nothing of
+    /// whether Ryokan put it there. An import that lands under the same name
+    /// makes the row its own.
+    #[tokio::test]
+    async fn only_an_imports_row_makes_a_file_ryokans_own() {
+        const RELEASE: &str = "Show (BD 1080p)";
+        const NAME: &str = "Show - S01E05.mkv";
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 1, "Show").await;
+        crate::test_support::seed_grabbed_torrent(&db, id, "h", RELEASE, &[4, 5]).await;
+        let file = media::EpisodeFile::at(NAME).unwrap();
+        let is_ours = async || {
+            let names = ReleaseNames::load(&db, id).await;
+            assert_eq!(names.release_of(&file), Some(RELEASE));
+            [
+                names.imported(&file),
+                names.imported_for_sure(&file),
+                names.is_the_import(NAME, 5),
+                names.has_the_recorded_name(&file),
+            ]
+        };
+        let unknown = source::ClassificationResult::unknown();
+        episode_tags::record_file_on_disk(&db, id, 5, &unknown, RELEASE, NAME, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(is_ours().await, [false; 4]);
+
+        let landed = episode_tags::LandedFile {
+            release_title: RELEASE,
+            release_group: "",
+            quality_tag: "BD-1080p",
+            file_name: NAME,
+            size_bytes: 1,
+            is_batch: false,
+        };
+        for _ in 0..2 {
+            episode_tags::complete_grab_history(&db, id, 5, &landed)
+                .await
+                .unwrap();
+            assert_eq!(is_ours().await, [true; 4]);
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episode_grab_history")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // Once the file is gone, another can have its name. An older
+        // version's row can be the scan's.
+        for sql in [
+            "UPDATE episode_grab_history SET state = 'removed'",
+            "UPDATE episode_grab_history SET state = 'completed', written_by = ''",
+        ] {
+            sqlx::query(sql).execute(&db).await.unwrap();
+            assert_eq!(is_ours().await, [true, false, false, true], "{sql}");
         }
     }
 }

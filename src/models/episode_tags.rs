@@ -664,6 +664,9 @@ pub async fn classify_file_under_download(
 /// episode that has no tag row. `false`, with nothing written, when a grab
 /// or an import has made one since the file was picked to classify. A
 /// history row that says the same already is not written twice.
+///
+/// For the library scan and Reclassify, which found the file there. The
+/// history row says so (`written_by`): its release is only the likely one.
 #[allow(clippy::too_many_arguments)]
 pub async fn record_file_on_disk(
     db: &SqlitePool,
@@ -728,8 +731,8 @@ pub async fn record_file_on_disk(
     sqlx::query(
         "INSERT INTO episode_grab_history (
              series_id, episode_number, quality_tag, release_title, release_group,
-             file_name, size_bytes, is_batch, state)
-         SELECT ?1, ?2, ?3, ?4, '', ?5, ?6, ?7, 'completed'
+             file_name, size_bytes, is_batch, state, written_by)
+         SELECT ?1, ?2, ?3, ?4, '', ?5, ?6, ?7, 'completed', 'scan'
           WHERE NOT EXISTS (SELECT 1 FROM episode_grab_history
                              WHERE series_id = ?1 AND episode_number = ?2
                                AND release_title = ?4 AND file_name = ?5
@@ -758,6 +761,12 @@ pub async fn record_file_on_disk(
 /// naming the file (by stem: a script may have changed its container). A
 /// file matched by hand stays so, and another of its name does not become it
 /// ([`record_picked_by_hand`]).
+///
+/// The row keeps its `written_by`: a file that was only found in the library
+/// is no import after a restore either. An old file can share the import's
+/// stem or whole name, so the row with the very name goes first, then the one
+/// with the file's size. The scan's row of a pack's file has that too, and an
+/// import's has the pack's, which is no one file's of several.
 pub async fn record_restored_file(
     db: &SqlitePool,
     series_id: i64,
@@ -773,16 +782,18 @@ pub async fn record_restored_file(
     let written = sqlx::query(
         "INSERT INTO episode_grab_history (
              series_id, episode_number, quality_tag, release_title, release_group,
-             file_name, size_bytes, is_batch, state,
+             file_name, size_bytes, is_batch, state, written_by,
              match_kind, match_phase, matched_alias, match_ratio, picked_by_hand)
          SELECT series_id, episode_number, quality_tag, release_title, release_group,
                 ?4, CASE WHEN COALESCE(is_batch, 0) = 1 THEN size_bytes ELSE ?5 END,
-                is_batch, 'completed', match_kind, match_phase, matched_alias, match_ratio,
+                is_batch, 'completed', written_by,
+                match_kind, match_phase, matched_alias, match_ratio,
                 picked_by_hand = 1 AND size_bytes = ?5
            FROM episode_grab_history
           WHERE series_id = ?1 AND episode_number = ?2 AND release_title = ?3
             AND instr(file_name, ?6) = 1
-          ORDER BY (picked_by_hand = 1 AND size_bytes = ?5) DESC, grabbed_at DESC, id DESC
+          ORDER BY (picked_by_hand = 1 AND size_bytes = ?5) DESC, file_name = ?4 DESC,
+                   (size_bytes = ?5) DESC, grabbed_at DESC, id DESC
           LIMIT 1",
     )
     .bind(series_id)
@@ -827,7 +838,8 @@ pub async fn record_picked_by_hand(
     size_bytes: i64,
 ) -> Result<(), sqlx::Error> {
     let marked = sqlx::query(
-        "UPDATE episode_grab_history SET picked_by_hand = 1, size_bytes = ?
+        "UPDATE episode_grab_history
+            SET picked_by_hand = 1, written_by = 'import', size_bytes = ?
          WHERE series_id = ? AND episode_number = ? AND state = 'completed'
            AND release_title = ? AND file_name = ?",
     )
@@ -844,8 +856,8 @@ pub async fn record_picked_by_hand(
     sqlx::query(
         "INSERT INTO episode_grab_history (
              series_id, episode_number, quality_tag, release_title, release_group,
-             file_name, size_bytes, is_batch, state, picked_by_hand)
-         VALUES (?, ?, ?, ?, '', ?, ?, 0, 'completed', 1)",
+             file_name, size_bytes, is_batch, state, written_by, picked_by_hand)
+         VALUES (?, ?, ?, ?, '', ?, ?, 0, 'completed', 'import', 1)",
     )
     .bind(series_id)
     .bind(episode_number)
@@ -1173,9 +1185,9 @@ pub struct LandedFile<'a> {
 ///
 /// A grab that wrote no row (the file picker writes none for an episode
 /// with a file on disk) gets one here, so the file's release is known. A
-/// `completed` row is not written twice. A row whose group the grab did not
-/// know (a pack's, for another series it also holds) gets it here: the group
-/// is what tells an import's row from the library scan's.
+/// `completed` row is not written twice: the one the library scan wrote for
+/// an older file of this name becomes the import's. A row whose group the grab
+/// did not know (a pack's, for another series it also holds) gets it here.
 pub async fn complete_grab_history(
     db: &SqlitePool,
     series_id: i64,
@@ -1185,6 +1197,7 @@ pub async fn complete_grab_history(
     let completed = sqlx::query(
         "UPDATE episode_grab_history
          SET state = 'completed',
+             written_by = 'import',
              file_name = ?,
              size_bytes = CASE WHEN COALESCE(is_batch, 0) = 1 THEN size_bytes ELSE ? END,
              release_group = CASE WHEN release_group = '' THEN ? ELSE release_group END
@@ -1208,15 +1221,26 @@ pub async fn complete_grab_history(
     if completed > 0 {
         return Ok(());
     }
+    let there = sqlx::query(
+        "UPDATE episode_grab_history SET written_by = 'import'
+         WHERE series_id = ? AND episode_number = ?
+           AND release_title = ? AND file_name = ? AND state = 'completed'",
+    )
+    .bind(series_id)
+    .bind(episode_number)
+    .bind(landed.release_title)
+    .bind(landed.file_name)
+    .execute(db)
+    .await?
+    .rows_affected();
+    if there > 0 {
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO episode_grab_history
              (series_id, episode_number, quality_tag, release_title, release_group,
-              file_name, size_bytes, is_batch, state)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'completed'
-          WHERE NOT EXISTS (SELECT 1 FROM episode_grab_history
-                             WHERE series_id = ?1 AND episode_number = ?2
-                               AND release_title = ?4 AND file_name = ?6
-                               AND state = 'completed')",
+              file_name, size_bytes, is_batch, state, written_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'completed', 'import')",
     )
     .bind(series_id)
     .bind(episode_number)
@@ -1283,6 +1307,7 @@ pub async fn mark_grab_history_completed(
     sqlx::query(
         "UPDATE episode_grab_history
          SET state = 'completed',
+             written_by = 'import',
              file_name = ?,
              size_bytes = CASE WHEN COALESCE(is_batch, 0) = 1 THEN size_bytes ELSE ? END
          WHERE id = (
@@ -1658,6 +1683,10 @@ pub struct FileRecord {
     pub size_bytes: i64,
     pub is_batch: bool,
     pub state: String,
+    /// `import` (Library Import too) for a file Ryokan placed, `scan` (or
+    /// Reclassify) for one that was found there. Empty until a grab lands,
+    /// and on every row older than the column, which can be either's.
+    pub written_by: String,
     /// Library Import's row for a file whose series a person picked
     /// ([`record_picked_by_hand`]).
     pub picked_by_hand: bool,
@@ -1672,7 +1701,7 @@ pub async fn file_records_naming(
 ) -> Result<Vec<FileRecord>, sqlx::Error> {
     sqlx::query_as(
         "SELECT episode_number, release_title, release_group, file_name, size_bytes, \
-                COALESCE(is_batch, 0) AS is_batch, state, picked_by_hand \
+                COALESCE(is_batch, 0) AS is_batch, state, written_by, picked_by_hand \
          FROM episode_grab_history \
          WHERE series_id = ?1 AND (?2 = '' OR instr(file_name, ?2) > 0) \
          ORDER BY grabbed_at DESC, id DESC",
@@ -3942,5 +3971,93 @@ mod grab_history_state_tests {
             .unwrap();
         mark_completed(&db, sid, &[1]).await.unwrap();
         assert_eq!(tag_of(&db, sid, 1).await.unwrap().0, "completed");
+    }
+
+    /// The library scan files an old `.mp4` under the release that left the
+    /// `.mkv` beside it.
+    #[tokio::test]
+    async fn a_restored_file_keeps_who_wrote_its_history_row() {
+        const RELEASE: &str = "[Group] Show - 12 (WEB 1080p)";
+        let db = in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 1, "Show").await;
+        let unknown = ClassificationResult::unknown();
+        record_file_on_disk(&db, id, 12, &unknown, RELEASE, "S01E12.mp4", 1, false)
+            .await
+            .unwrap();
+        let landed = LandedFile {
+            release_title: RELEASE,
+            release_group: "Group",
+            quality_tag: "WEB-1080p",
+            file_name: "S01E12.mkv",
+            size_bytes: 1,
+            is_batch: false,
+        };
+        complete_grab_history(&db, id, 12, &landed).await.unwrap();
+        for (file, written_by) in [
+            ("S01E12.mp4", "scan"),
+            ("S01E12.mkv", "import"),
+            ("S01E12.avi", "import"),
+        ] {
+            sqlx::query("UPDATE episode_grab_history SET state = 'removed'")
+                .execute(&db)
+                .await
+                .unwrap();
+            record_restored_file(&db, id, 12, RELEASE, file, 1)
+                .await
+                .unwrap();
+            let on_disk: Vec<(String, String)> = sqlx::query_as(
+                "SELECT file_name, written_by FROM episode_grab_history WHERE state = 'completed'",
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            assert_eq!(on_disk, [(file.to_string(), written_by.to_string())]);
+        }
+    }
+
+    /// Two files of one name, one matched by hand in Library Import and one
+    /// the library scan found. The size says which of them is back.
+    #[tokio::test]
+    async fn a_restored_file_takes_no_mark_of_another_of_its_name() {
+        const RELEASE: &str = "Show - 05.mkv";
+        const NAME: &str = "S01E05.mkv";
+        for is_batch in [false, true] {
+            let db = in_memory_pool().await;
+            let id = crate::test_support::seed_series(&db, 1, "Show").await;
+            record_picked_by_hand(&db, id, 5, "", RELEASE, NAME, 700)
+                .await
+                .unwrap();
+            let unknown = ClassificationResult::unknown();
+            record_file_on_disk(&db, id, 5, &unknown, RELEASE, NAME, 500, is_batch)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE episode_grab_history SET is_batch = ?")
+                .bind(is_batch)
+                .execute(&db)
+                .await
+                .unwrap();
+            for (size, marks) in [
+                (700, ("import", true)),
+                (500, ("scan", false)),
+                (700, ("import", true)),
+            ] {
+                sqlx::query("UPDATE episode_grab_history SET state = 'removed'")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                record_restored_file(&db, id, 5, RELEASE, NAME, size)
+                    .await
+                    .unwrap();
+                let on_disk: Vec<(i64, String, bool)> = sqlx::query_as(
+                    "SELECT size_bytes, written_by, picked_by_hand
+                       FROM episode_grab_history WHERE state = 'completed'",
+                )
+                .fetch_all(&db)
+                .await
+                .unwrap();
+                let marks = (size, marks.0.to_string(), marks.1);
+                assert_eq!(on_disk, [marks], "is_batch: {is_batch}");
+            }
+        }
     }
 }
