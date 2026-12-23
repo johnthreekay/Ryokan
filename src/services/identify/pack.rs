@@ -104,6 +104,13 @@
 //!   `PackOwners::split_at` tells auto-expand what the target's files count on
 //!   from. A run it can't place whole is read as if it had not been asked:
 //!   the offset's rule holds back what it can't tell, this one does not.
+//! - **A season's later part is told by where TVDB has it**
+//!   (`leave_earlier_parts`). A pack titled `S2 (01-25)` can number its files
+//!   with no word of the season, and AniList starts Re:Zero's second part over
+//!   at 1. The title says which season they count in, so the part's files are
+//!   the ones past the episodes before it there. Where the run is too long for
+//!   the part and does not end with it, all of it is `Unclear`: by their own
+//!   numbers the first part's files would land as the second's.
 //! - **A special goes with the episodes written like it**
 //!   (`give_specials_to_their_season`): `Show S2 [SP01]` beside `Show S2
 //!   [01]` is the second season's, whichever the pack was taken for.
@@ -342,6 +349,9 @@ pub fn files_of_other_entries(
     // that an earlier season is in the pack.
     let one_name = owners.windows(2).all(|pair| pair[0] == pair[1]);
     if one_name && owners.first() != Some(&None) {
+        if counts_on.is_some() {
+            leave_earlier_parts(franchise, release, names, &files, &mut out);
+        }
         return out;
     }
     // `Dragon Ball Z - S01E01` could be Dragon Ball Z Kai's. Beside a
@@ -391,12 +401,14 @@ pub fn files_of_other_entries(
         );
         if let Some(split) = split {
             begins_after = split.begins_after;
-        } else if owners.iter().all(Option::is_none)
-            && let Some(split) =
-                give_back_earlier_episodes_on_tvdb(franchise, &files, &mut owners, goes_by)
-        {
-            begins_after = split.begins_after;
-            out.split_at = split.counts_on;
+        } else if owners.iter().all(Option::is_none) {
+            match give_back_earlier_episodes_on_tvdb(franchise, &files, &mut owners, goes_by) {
+                Some(split) => {
+                    begins_after = split.begins_after;
+                    out.split_at = split.counts_on;
+                }
+                None => leave_earlier_parts(franchise, release, names, &files, &mut out),
+            }
         }
     }
     for ((file, owner), begins_after) in files.iter().zip(owners).zip(begins_after) {
@@ -772,6 +784,73 @@ fn counted_on_tvdb(franchise: &Franchise, show: &EntryCard) -> Vec<Place> {
     } else {
         Vec::new()
     }
+}
+
+/// `Show S2 (01-25)` taken for the second part of that season, with files that
+/// leave the season out: `Show - 01` to `- 25`. AniList counts the part from 1,
+/// so the first part's files would pass for its own.
+///
+/// The title says which season the numbers count in and TVDB how many episodes
+/// of it come before the target. A run that begins among those and is too long
+/// for the target alone is the season's. Where it ends as the season does with
+/// the target, the target's files are the ones past the earlier parts, which
+/// stay in the download as they do where the files say `S2 - 01`. Where it does
+/// not, no file is known to be the target's. Files that state a season for
+/// their numbers are for `cour_tags` to read.
+fn leave_earlier_parts(
+    franchise: &Franchise,
+    release: &str,
+    names: &[String],
+    files: &[File],
+    out: &mut PackOwners,
+) {
+    let target = franchise.target();
+    let mut parsed = release_title::parse(release);
+    parsed.episodes = None;
+    let Some(season) = tagged_season(&TitleView::of(&parsed)) else {
+        return;
+    };
+    let before = tvdb_place(target, season).and_then(|place| place.before);
+    let Some((before, count)) = before
+        .zip(target.episodes)
+        .filter(|(b, c)| *b > 0 && *c > 0)
+    else {
+        return;
+    };
+    let spans: Vec<(usize, media::EpisodeSpan)> = names
+        .iter()
+        .enumerate()
+        .filter_map(|(index, name)| Some((index, span_of(name)?)))
+        .filter(|(_, span)| !span.special)
+        .collect();
+    let say_where_they_count = spans
+        .iter()
+        .any(|(_, span)| span.season.or(span.marked_season).is_some())
+        || files.iter().any(|f| {
+            let (_, verbatim, stated, part) = &f.name;
+            *verbatim || part.is_some() || stated.is_some_and(|s| s != season)
+        });
+    let mut numbers: Vec<i32> = spans.iter().flat_map(|(_, span)| span.episodes()).collect();
+    numbers.sort_unstable();
+    let (Some(&first), Some(&last)) = (numbers.first(), numbers.last()) else {
+        return;
+    };
+    let end = before + count;
+    let fits = last == end
+        && numbers.windows(2).all(|pair| pair[0] < pair[1])
+        && (before + 1..=end).all(|episode| numbers.contains(&episode));
+    // A disc can hold a few episodes more than AniList counts, so a run a
+    // little longer than the target can still be its own, unless it fits.
+    let spare = if fits { 1 } else { A_COUNT_OFF };
+    if say_where_they_count || first > before || last <= before.max(count + spare) {
+        return;
+    }
+    for (index, span) in spans {
+        if !fits || span.first <= before {
+            out.files[index] = Some(FileOwner::Unclear);
+        }
+    }
+    out.split_at = fits.then_some(before);
 }
 
 /// The places of `show`, the target and the TV seasons between and after them
@@ -2136,6 +2215,101 @@ mod tests {
         let franchise = graph.build(3, &[]).unwrap();
         let read = read_as(&franchise, &files, "Show (01-36)", Some(0));
         assert_eq!(read, (vec![(None, 36)], None));
+    }
+
+    /// A season TVDB has in one and AniList in two parts, of 13 and 12.
+    fn for_the_second_part(
+        release: &str,
+        files: &[String],
+        counts_on: Option<i32>,
+    ) -> (Vec<(Option<i64>, usize)>, Option<i32>) {
+        let entries = [
+            (1, "Show", 12),
+            (2, "Show 2nd Season", 13),
+            (3, "Show 2nd Season Part 2", 12),
+        ];
+        let franchise = placed(3, &entries, &[(1, 1, 0), (2, 2, 0), (3, 2, 13)]);
+        read_as(&franchise, files, release, counts_on)
+    }
+
+    /// The title says the season, the files only how far into it they are.
+    #[test]
+    fn a_season_numbered_through_is_split_for_its_second_part() {
+        for (release, name) in [
+            ("[Group] Show S2 (01-25)", "[Group] Show - {}.mkv"),
+            ("[Group] Show 2nd Season", "Show 2nd Season/Show - {}.mkv"),
+            ("[Group] Show Season 2 (01-25)", "[Group] Show 2 - {}.mkv"),
+            ("[Group] Show S2 + OVA [BD]", "Episode {}.mkv"),
+        ] {
+            let mut files = run(name, 1..=25);
+            files.push("Show - OVA.mkv".to_string());
+            assert_eq!(
+                for_the_second_part(release, &files, Some(25)),
+                (vec![(Some(0), 13), (None, 13)], Some(13)),
+                "{release} {name}"
+            );
+        }
+    }
+
+    /// Too long for the second part alone and not the whole season: none of
+    /// the files is known to be the part's.
+    #[test]
+    fn a_season_that_does_not_fit_its_second_part_is_left_whole() {
+        let bare = "[Group] Show - {}.mkv";
+        for files in [
+            run(bare, 1..=24),
+            run(bare, 1..=26),
+            [run(bare, 1..=19), run(bare, 21..=25)].concat(),
+            [
+                run("a/Show - {}.mkv", 1..=25),
+                run("b/Show - {}.mkv", 1..=25),
+            ]
+            .concat(),
+        ] {
+            assert_eq!(
+                for_the_second_part("[Group] Show S2 [1080p]", &files, Some(25)),
+                (vec![(Some(0), files.len())], None)
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_can_be_the_second_parts_own_is_not_split() {
+        let bare = "[Group] Show - {}.mkv";
+        let (season, whole) = ("[Group] Show S2 [1080p]", 1..=25);
+        for (release, name, episodes, counts_on) in [
+            // Its own numbers, a disc's extra ones, and TVDB's.
+            (season, bare, 1..=12, Some(25)),
+            (season, bare, 1..=15, Some(25)),
+            (season, bare, 14..=25, Some(25)),
+            // The title states another season, the part, or several.
+            ("[Group] Show S3", bare, whole.clone(), Some(25)),
+            ("[Group] Show S2 Part 2", bare, whole.clone(), Some(25)),
+            (
+                "[Group] Show S1-S2",
+                "[Group] Show X - {}.mkv",
+                whole.clone(),
+                Some(25),
+            ),
+            // The files state what their numbers count in.
+            (season, "[Group] Show S2 - {}.mkv", whole.clone(), Some(25)),
+            (season, "[Group] Show S02E{}.mkv", whole.clone(), Some(25)),
+            (
+                season,
+                "[Group] Show 2nd Season Part 2 - {}.mkv",
+                whole.clone(),
+                Some(25),
+            ),
+            // The user picked how they count.
+            (season, bare, whole, None),
+        ] {
+            let files = run(name, episodes);
+            assert_eq!(
+                for_the_second_part(release, &files, counts_on),
+                (vec![(None, files.len())], None),
+                "{release} {name}"
+            );
+        }
     }
 
     /// Every season of a disc set numbers its specials from 1.

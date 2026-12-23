@@ -1179,3 +1179,52 @@ async fn a_season_in_a_folder_of_its_own_is_taken_beside_a_longer_one() {
     let own: Vec<String> = (1..=12).map(|n| name(2, n)).collect();
     assert_eq!(old_paths(&pack.fx, second).await, own);
 }
+
+/// The second part's files are the ones past the first part's episodes, which
+/// stay in the download. That is so where the files state the season, and
+/// where only the pack's title does.
+#[rstest::rstest]
+#[case::the_files_state_the_season(166873, "Mushoku Tensei S2", "Mushoku Tensei S2", 12, 12)]
+#[case::the_title_alone_does(
+    119661,
+    "Re Zero kara Hajimeru Isekai Seikatsu S2",
+    "Re Zero kara Hajimeru Isekai Seikatsu",
+    13,
+    12
+)]
+#[case::with_a_season_after_it(104578, "Shingeki no Kyojin S3", "Shingeki no Kyojin", 12, 10)]
+#[case::with_no_season_after_it(155168, "Hataraku Maou-sama! S2", "Hataraku Maou-sama!", 12, 12)]
+#[tokio::test]
+async fn a_season_pack_gives_its_second_part_its_own_files(
+    #[case] second: i64,
+    #[case] release: &str,
+    #[case] file: &str,
+    #[case] before: i32,
+    #[case] count: i32,
+) {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let end = before + count;
+    let (pack, landed) = numbered_through(second, (release, file), end).await;
+    assert_eq!(
+        landed,
+        BTreeMap::from([(second, (before + 1..=end).collect())])
+    );
+    let (state, ..) = state_and_reason(&pack.fx.db, pack.fx.grab_id).await;
+    assert_eq!(state, "imported");
+}
+
+/// One file short or one over, the numbers no longer say which are the second
+/// part's.
+#[rstest::rstest]
+#[case::one_short(23)]
+#[case::one_over(25)]
+#[tokio::test]
+async fn a_season_pack_that_does_not_fit_gives_its_second_part_nothing(#[case] last: i32) {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let second = 166873;
+    let names = ("Mushoku Tensei S2", "Mushoku Tensei");
+    let (pack, landed) = numbered_through(second, names, last).await;
+    assert_eq!(landed, BTreeMap::from([(second, Vec::new())]));
+    let (state, ..) = state_and_reason(&pack.fx.db, pack.fx.grab_id).await;
+    assert_eq!(state, "pending");
+}

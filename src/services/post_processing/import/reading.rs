@@ -360,7 +360,7 @@ async fn leave_other_entries(
             &state.db,
             LogCategory::PostProcess,
             &format!(
-                "Left {} file(s) of '{}' in the download: their names give another entry than the series it was grabbed for",
+                "Left {} file(s) of '{}' in the download: their names or numbers give another entry than the series it was grabbed for",
                 left_elsewhere.len(),
                 grab.torrent_name
             ),
