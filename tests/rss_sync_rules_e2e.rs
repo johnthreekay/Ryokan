@@ -1806,6 +1806,31 @@ async fn the_bluray_replaces_a_2160p_episode_only_when_ryokan_chose_that() {
 // ── Hashes and Usenet ────────────────────────────────────────────────
 
 /// A feed item whose only download is `url` (no hash, no magnet).
+/// Which kind of client a feed can be pinned to is told by what it last
+/// carried, not by what it carried first.
+#[tokio::test]
+async fn a_sync_notes_which_protocol_a_feed_carries() {
+    let rig = Rig::new().await;
+    let noted = async || {
+        let feed = direct_rss_feeds::get_by_id(&rig.db, rig.feed_id).await;
+        feed.unwrap().unwrap().detected_protocol
+    };
+    for (link, protocol) in [
+        ("http://feed.example/get/8", ""),
+        ("http://feed.example/get/8.nzb?key=1", "usenet"),
+        ("http://feed.example/get/8.torrent", "torrent"),
+        ("http://feed.example/get/8", "torrent"),
+    ] {
+        rig.serve(&[link_item(
+            "[BHU] Yoru no Kurage wa Oyogenai - 08 (1080p)",
+            link,
+        )])
+        .await;
+        rig.sync().await;
+        assert_eq!(noted().await, protocol, "{link}");
+    }
+}
+
 fn link_item(title: &str, url: &str) -> String {
     format!("<item><title>{title}</title><link>{url}</link><guid>{url}</guid></item>")
 }

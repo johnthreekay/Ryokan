@@ -81,8 +81,7 @@ async fn resolve_dispatch_for_item(
 
 /// What a feed item's download is, read off its links: a magnet or a
 /// `.torrent` is a torrent, a `.nzb` is Usenet. `None` when the links
-/// don't say. The feed's Test button reads the first item with it, and
-/// the client pin is checked against its answer.
+/// don't say.
 pub fn item_protocol(item: &RssItem) -> Option<&'static str> {
     if !item.magnet.is_empty() {
         return Some("torrent");
@@ -2212,6 +2211,14 @@ async fn fetch_all_sources(
         match fetched {
             Ok(fetched) => {
                 let count = fetched.len() as i32;
+                if let Some(protocol) = fetched.first().and_then(item_protocol)
+                    && protocol != row.detected_protocol
+                {
+                    let _ = crate::models::direct_rss_feeds::set_detected_protocol(
+                        &state.db, row.id, protocol,
+                    )
+                    .await;
+                }
                 items.extend(fetched);
                 let _ = crate::models::direct_rss_feeds::record_poll_metrics(
                     &state.db, row.id, count, "",

@@ -2155,8 +2155,8 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
-    // `detected_protocol` is set by the Test button; once set, a client
-    // pin must match it.
+    // `detected_protocol` is set by a sync. Once set, a client pin must
+    // match it.
     sqlx::query("ALTER TABLE direct_rss_feeds ADD COLUMN request_timeout_secs INTEGER")
         .execute(db)
         .await

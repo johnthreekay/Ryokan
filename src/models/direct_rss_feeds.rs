@@ -3,9 +3,9 @@
 //! search). The sync loop polls each enabled feed alongside Nyaa and the
 //! indexers' RSS, sharing the `rss_seen` dedup.
 //!
-//! `detected_protocol` (`torrent`, `usenet`, or empty until a Test
-//! succeeds) gates the download-client pin: once known, a feed can only
-//! be pinned to a client of that protocol.
+//! `detected_protocol` (`torrent`, `usenet`, or empty until a sync has
+//! read the feed) gates the download-client pin: once known, a feed can
+//! only be pinned to a client of that protocol.
 
 use serde::Serialize;
 use sqlx::{Row, SqlitePool};
@@ -21,7 +21,7 @@ pub struct DirectRssFeed {
     pub download_client_id: Option<i64>,
     /// Request timeout override; `None` uses the default.
     pub request_timeout_secs: Option<i64>,
-    /// `torrent`, `usenet`, or empty (not tested: any pin is allowed).
+    /// `torrent`, `usenet`, or empty (not read yet: any pin is allowed).
     pub detected_protocol: String,
     /// Unix time of the last poll attempt.
     pub last_polled_at: Option<i64>,
@@ -175,8 +175,8 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Stamp the protocol a successful Test found. Separate from the form,
-/// so a Save can't clear it.
+/// Stamp the protocol a sync found. Separate from the form, so a Save
+/// can't clear it.
 pub async fn set_detected_protocol(
     db: &SqlitePool,
     id: i64,
