@@ -14,7 +14,7 @@ use super::fixture::{
     torrent_file,
 };
 use crate::services::download_client::AddOutcome;
-use crate::services::download_client::DownloadClient;
+use crate::services::download_client::{DownloadClient, is_link_error};
 use crate::services::upgrade::client_unreachable;
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
@@ -450,6 +450,7 @@ async fn a_link_that_never_answers_sends_transmission_nothing() {
     let err = client.add_torrent(&link, &hash).await.unwrap_err();
 
     assert!(err.contains("did not answer"), "{err}");
+    assert!(is_link_error(&err), "{err}");
     assert!(!client_unreachable(&err), "{err}");
     assert!(calls_to(&server, "torrent-add").await.is_empty());
 }
@@ -594,6 +595,7 @@ async fn a_link_that_is_a_web_page_is_refused() {
     let err = client.add_torrent(&link, HASH).await.unwrap_err();
 
     assert!(err.contains("web page"), "{err}");
+    assert!(is_link_error(&err), "{err}");
     assert!(calls_to(&server, "torrent-add").await.is_empty());
 }
 
@@ -605,7 +607,7 @@ async fn a_link_that_is_a_web_page_is_refused() {
 async fn an_add_whose_answer_is_lost_is_looked_up() {
     for (labels, set) in [(json!(["ryokan-test"]), 0), (json!([]), 1)] {
         let (server, mut client) = new_fixture().await;
-        client.link_timeout = Duration::from_millis(400);
+        client.add_timeout = Duration::from_millis(400);
         Mock::given(method("POST"))
             .and(path("/transmission/rpc"))
             .and(header("x-transmission-session-id", TEST_SESSION_ID))
@@ -632,7 +634,7 @@ async fn an_add_whose_answer_is_lost_is_looked_up() {
 #[tokio::test]
 async fn a_lost_answer_does_not_take_another_apps_torrent() {
     let (server, mut client) = new_fixture().await;
-    client.link_timeout = Duration::from_millis(400);
+    client.add_timeout = Duration::from_millis(400);
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
         .and(header("x-transmission-session-id", TEST_SESSION_ID))
@@ -659,7 +661,7 @@ async fn a_lost_answer_does_not_take_another_apps_torrent() {
 #[tokio::test]
 async fn an_add_whose_answer_is_lost_and_that_added_nothing_is_an_error() {
     let (server, mut client) = new_fixture().await;
-    client.link_timeout = Duration::from_millis(400);
+    client.add_timeout = Duration::from_millis(400);
     Mock::given(method("POST"))
         .and(path("/transmission/rpc"))
         .and(header("x-transmission-session-id", TEST_SESSION_ID))

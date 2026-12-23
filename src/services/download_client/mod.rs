@@ -84,6 +84,16 @@ pub(crate) fn link_error(why: &str) -> String {
     format!("{LINK_ERROR}: {why}")
 }
 
+/// [`link_error`] for a link with no answer within `limit`. The client is
+/// sent nothing then: it would wait on the same link, and add the torrent
+/// whenever it comes, to a grab that has ended.
+pub(crate) fn link_too_slow(limit: Duration) -> String {
+    link_error(&format!(
+        "it did not answer within {} seconds",
+        limit.as_secs()
+    ))
+}
+
 /// Whether a failed add is the link's doing. The same link again would
 /// fail again.
 pub(crate) fn is_link_error(err: &str) -> bool {

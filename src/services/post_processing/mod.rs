@@ -6528,8 +6528,9 @@ async fn lost_its_label(state: &AppState, grab: &grabbed_torrents::GrabbedTorren
 ///
 /// The minute counts up to `listed_at`, when the list was taken, not to
 /// now: a slow pass would otherwise mark a fresh grab removed while it
-/// downloaded (its row is written before the client is asked). Tags are
-/// cleared only when the write landed.
+/// downloaded (its row is written before the client is asked). A grab whose
+/// client has yet to answer is left alone (`grabbed_torrents::end_if_gone`).
+/// Tags are cleared only when the write landed.
 async fn end_if_gone_from_client(
     state: &AppState,
     grab: &grabbed_torrents::GrabbedTorrent,
@@ -6541,7 +6542,7 @@ async fn end_if_gone_from_client(
     if !stale_when_listed
         || grabbed_torrents::may_get_its_client_back(&state.db, grab.id).await
         || lost_its_label(state, grab).await
-        || !grabbed_torrents::mark_removed_if_pending(&state.db, grab.id)
+        || !grabbed_torrents::end_if_gone(&state.db, grab)
             .await
             .unwrap_or(false)
     {

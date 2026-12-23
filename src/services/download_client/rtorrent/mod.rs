@@ -46,10 +46,6 @@ use xmlrpc::{XmlValue, decode_response, encode_request, xml_attr_escape};
 /// longer, and falling back to a full download is worse than waiting.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long Ryokan waits for a release's link. An indexer proxy fetches
-/// from the tracker on the way, some through a challenge solver.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
-
 /// How long a load has to show in the list. A file and a magnet are there
 /// on the next turn of rtorrent's loop; the rest is for a busy one.
 const LISTED_WAIT: Duration = if cfg!(test) {
@@ -580,19 +576,15 @@ async fn read_release(url: &str) -> Result<Release, String> {
     if torrent_file::is_magnet(url) {
         return Ok(Release::Magnet(url.to_string()));
     }
-    match torrent_file::fetch_release(url, FETCH_TIMEOUT).await {
+    match torrent_file::fetch_release(url, torrent_file::LINK_TIMEOUT).await {
         Ok(FetchedRelease::Torrent(file)) => Ok(Release::File(file)),
         Ok(FetchedRelease::Magnet(uri)) => Ok(Release::Magnet(uri)),
-        Ok(FetchedRelease::Nzb | FetchedRelease::NoRelease) => {
-            Err("The release's download link did not lead to a .torrent file.".to_string())
-        }
-        Err(LinkError::TooSlow) => Err(format!(
-            "The release's download link did not answer within {} seconds.",
-            FETCH_TIMEOUT.as_secs()
+        Ok(FetchedRelease::Nzb) => Err(super::link_error(
+            "it is an NZB, and rTorrent takes torrents",
         )),
-        Err(e) => Err(format!(
-            "The release's download link could not be read: {e}."
-        )),
+        Ok(FetchedRelease::NoRelease) => Err(super::link_error("it is a web page")),
+        Err(LinkError::TooSlow) => Err(super::link_too_slow(torrent_file::LINK_TIMEOUT)),
+        Err(e) => Err(super::link_error(&e.to_string())),
     }
 }
 

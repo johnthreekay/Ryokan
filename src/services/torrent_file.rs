@@ -19,6 +19,11 @@ const TORRENT_BODY_CAP: usize = 10 << 20;
 /// handed the link all the same.
 const HASH_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a grab waits for its release's link to answer, whichever
+/// client it goes to. An indexer behind FlareSolverr needs 10 to 60 s, and
+/// a person can be waiting on the page.
+pub(crate) const LINK_TIMEOUT: Duration = Duration::from_secs(60);
+
 const MAX_REDIRECTS: usize = 5;
 
 /// Follows no redirect by itself, `follow` does. A release's link can lead

@@ -381,7 +381,8 @@ pub struct GrabAhead<'a> {
 /// release is, so Ryokan writes down what it meant to grab first. A death
 /// after the write leaves a row the reconcile in
 /// `post_processing::run_once` handles: found in the client, it is
-/// imported; not found, it is marked removed within a minute.
+/// imported; not found, it is marked removed within a minute. Not while
+/// the client is still being asked ([`end_if_gone`]).
 ///
 /// Three outcomes, each one call:
 ///
@@ -424,6 +425,30 @@ pub struct AheadGrab {
     usenet_post: Option<UsenetPost>,
     /// Held until the grab has its outcome, or is dropped.
     _open: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    /// The same.
+    _being_sent: Option<BeingSent>,
+}
+
+/// The rows whose client has not answered yet, by [`gate_key`]. In memory,
+/// so that none is left when the process dies while a client is asked.
+static BEING_SENT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(usize, i64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A row's place in [`BEING_SENT`].
+struct BeingSent((usize, i64));
+
+impl BeingSent {
+    fn new(db: &SqlitePool, grab_id: i64) -> Self {
+        let key = gate_key(db, grab_id);
+        BEING_SENT.lock().unwrap().insert(key);
+        Self(key)
+    }
+}
+
+impl Drop for BeingSent {
+    fn drop(&mut self) {
+        BEING_SENT.lock().unwrap().remove(&self.0);
+    }
 }
 
 /// One gate per series id: shared by any number of grabs, closed by a
@@ -489,6 +514,7 @@ impl AheadGrab {
                 found_by: None,
                 usenet_post: None,
                 _open: None,
+                _being_sent: None,
             };
         }
         let id = if grab.hash.is_empty() {
@@ -538,6 +564,7 @@ impl AheadGrab {
             found_by: None,
             usenet_post: grab.usenet_post.cloned(),
             _open: Some(open),
+            _being_sent: id.map(|id| BeingSent::new(db, id)),
         }
     }
 
@@ -553,6 +580,7 @@ impl AheadGrab {
             found_by: None,
             usenet_post: None,
             _open: None,
+            _being_sent: None,
         }
     }
 
@@ -627,9 +655,13 @@ impl AheadGrab {
                 .await;
         };
         let eps_json = serde_json::to_string(episode_numbers).unwrap_or_else(|_| "[]".to_string());
+        // The time is the answer's: a client asked for over a minute has only
+        // just got the release, and lists taken before do not have it
+        // ([`end_if_gone`]).
         let finished: Option<i64> = sqlx::query_scalar(
             "UPDATE OR IGNORE grabbed_torrents
-             SET hash = ?, torrent_name = ?, series_id = ?, episode_numbers = ?, is_batch = ?
+             SET hash = ?, torrent_name = ?, series_id = ?, episode_numbers = ?, is_batch = ?,
+                 grabbed_at = CURRENT_TIMESTAMP
              WHERE id = ? AND state = 'pending'
              RETURNING id",
         )
@@ -643,8 +675,8 @@ impl AheadGrab {
         .await?;
         match finished {
             Some(id) => Ok(Some(id)),
-            // No longer pending (the reconcile gave up on a slow client,
-            // or it was removed), but the client has it: record it.
+            // No longer pending (a person cancelled it meanwhile), but the
+            // client has it: record it.
             None => {
                 self.record_afresh(hash, torrent_name, series_id, episode_numbers, is_batch)
                     .await
@@ -1881,6 +1913,29 @@ pub async fn mark_removed_if_pending(db: &SqlitePool, id: i64) -> Result<bool, s
         "UPDATE grabbed_torrents SET state = 'removed' WHERE id = ? AND state = 'pending'",
     )
     .bind(id)
+    .execute(db)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// [`mark_removed_if_pending`] for a grab that is not in its client's list,
+/// `grab` being the row as it was read before the list was taken.
+///
+/// Not while the client is still being asked for it: a link can take a
+/// minute to answer, and a refusal then deletes the row, which a `removed`
+/// one would outlive as a download that never was. Nor when the client took
+/// it since: the list is older than the download, and nobody would record
+/// it again.
+pub async fn end_if_gone(db: &SqlitePool, grab: &GrabbedTorrent) -> Result<bool, sqlx::Error> {
+    if BEING_SENT.lock().unwrap().contains(&gate_key(db, grab.id)) {
+        return Ok(false);
+    }
+    let result = sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'removed' \
+         WHERE id = ? AND state = 'pending' AND grabbed_at = ?",
+    )
+    .bind(grab.id)
+    .bind(&grab.grabbed_at)
     .execute(db)
     .await?;
     Ok(result.rows_affected() > 0)

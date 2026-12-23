@@ -3074,9 +3074,9 @@ mod tests {
             "invalid or corrupt torrent file",
             "SAB rejected addurl: no error provided",
             "Deluge HTTP 500 Internal Server Error: boom",
-            // rTorrent's add reads the release's link itself.
-            "The release's download link could not be read: no connection to its server.",
-            "The release's download link could not be read: it answered 502 Bad Gateway.",
+            // An add reads the release's link itself.
+            "No torrent from the release's link: no connection to its server",
+            "No torrent from the release's link: it answered 502 Bad Gateway",
             "rTorrent did not add the release. rTorrent's own log may say why.",
         ] {
             assert!(!client_unreachable(err), "{err}");

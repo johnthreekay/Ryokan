@@ -980,6 +980,61 @@ async fn a_download_gone_from_a_qbittorrent_that_removes_torrents_says_why() {
     assert!(detail.contains("Seeding Limits"), "{detail}");
 }
 
+/// The release's link takes over a minute, and the client is asked all that
+/// time. The grab is no download that was removed: when the link fails, its
+/// row goes and leaves no trace.
+#[tokio::test]
+async fn a_grab_whose_client_has_not_answered_yet_is_not_taken_for_a_removed_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for refused in [true, false] {
+        let db = in_memory_pool().await;
+        seed_config(&db).await;
+        let series_id = seed_series(&db, 1, "Show").await;
+        let ahead = grabbed_torrents::AheadGrab::write(
+            &db,
+            grabbed_torrents::GrabAhead {
+                usenet_post: None,
+                hash: "376e5df8406871656eff027a17d3ada6500fe6c8",
+                torrent_name: "Show - 03",
+                series_id,
+                is_batch: false,
+                download_client_id: Some(1),
+                source_url: "http://indexer.example/1/download",
+                automatic: false,
+                indexer_id: None,
+            },
+        )
+        .await;
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-90 seconds')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(RecordingClient::new(Vec::new()));
+        install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+        let states = || async {
+            sqlx::query_scalar::<_, String>("SELECT state FROM grabbed_torrents")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        };
+
+        post_processing::run_once(&state).await;
+        assert_eq!(states().await, ["pending"]);
+
+        if refused {
+            ahead.refused().await;
+            assert_eq!(states().await, Vec::<String>::new());
+        } else {
+            // The grab was cut off: nobody is waiting for the answer now, and
+            // the next pass decides.
+            drop(ahead);
+            post_processing::run_once(&state).await;
+            assert_eq!(states().await, ["removed"]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_yet() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;

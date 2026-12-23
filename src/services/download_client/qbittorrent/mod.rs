@@ -74,6 +74,8 @@ pub struct QbitClient {
     /// How long `set_seed_rules` waits for a fresh add to appear in the
     /// session ([`SESSION_WAIT`]; tests shorten it).
     session_wait: Duration,
+    /// [`torrent_file::LINK_TIMEOUT`], shorter in tests.
+    link_timeout: Duration,
     /// How long an add waits for a link qBittorrent fetches itself
     /// ([`LINK_WAIT`]; tests shorten it).
     link_wait: Duration,
@@ -106,10 +108,6 @@ const START: [AddOption; 2] = [("stopped", "false"), ("paused", "false")];
 /// files download. An older qBittorrent ignores it (4.5 stops a magnet
 /// only, 4.4 nothing) and downloads until the files are picked.
 const STOP_AT_FILE_LIST: [AddOption; 1] = [("stopCondition", "MetadataReceived")];
-
-/// How long a release's link may take to answer Ryokan. qBittorrent gets
-/// to try it after that.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// qBittorrent 5.x gives a link 30 s to answer.
 const LINK_WAIT: Duration = Duration::from_secs(35);
@@ -193,6 +191,23 @@ struct QbitRawFile {
     priority: i32,
 }
 
+/// One entry of `/log/main`.
+#[derive(Debug, Deserialize)]
+struct QbitLogEntry {
+    /// Counts up from 0, from when qBittorrent started.
+    id: i64,
+    message: String,
+}
+
+/// Whether `message` holds `link` itself, not a longer link that starts or
+/// ends with it.
+fn names_link(message: &str, link: &str) -> bool {
+    let in_link = |c: char| c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c);
+    message.match_indices(link).any(|(at, _)| {
+        !message[..at].ends_with(in_link) && !message[at + link.len()..].starts_with(in_link)
+    })
+}
+
 /// The seeding limits in `/app/preferences`. Times are minutes. A build
 /// without one of them (inactive limits arrived in 4.6) has no such limit.
 #[derive(Debug, Default, Deserialize)]
@@ -245,6 +260,7 @@ impl QbitClient {
             torrents_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             torrents_fetch_done: Arc::new(Notify::new()),
             session_wait: SESSION_WAIT,
+            link_timeout: torrent_file::LINK_TIMEOUT,
             link_wait: LINK_WAIT,
         }
     }
@@ -600,7 +616,7 @@ impl QbitClient {
         // An indexer counts every fetch: none for a client that would not
         // let Ryokan in.
         self.ensure_login().await?;
-        match torrent_file::fetch_release(url, FETCH_TIMEOUT).await {
+        match torrent_file::fetch_release(url, self.link_timeout).await {
             Ok(FetchedRelease::Torrent(file)) => {
                 // A torrent with a v2 hash can be listed under that one, so
                 // its v1 hash is not an id to go by.
@@ -638,6 +654,7 @@ impl QbitClient {
                     .await
             }
             Err(e @ LinkError::Refused(_)) => Err(super::link_error(&e.to_string())),
+            Err(LinkError::TooSlow) => Err(super::link_too_slow(self.link_timeout)),
             Err(e) => {
                 self.add_unread_link(url, info_hash, options, &e.to_string())
                     .await
@@ -648,7 +665,8 @@ impl QbitClient {
     /// Let qBittorrent fetch a link whose torrent Ryokan could not give it
     /// (`why`): it may hold the site's cookie or reach a host Ryokan can't.
     /// Added only once a torrent turns up, since its answer comes before
-    /// the fetch.
+    /// the fetch. The wait ends early when its log says that the link failed
+    /// (5.0 and later).
     async fn add_unread_link(
         &self,
         url: &str,
@@ -665,12 +683,18 @@ impl QbitClient {
         } else {
             HashSet::new()
         };
+        let logged = self.last_warning().await;
         let outcome = self.add_url(url, info_hash, options).await?;
         if outcome == AddOutcome::AlreadyPresent {
             return Ok((outcome, info_hash.to_string()));
         }
         let deadline = tokio::time::Instant::now() + self.link_wait;
         loop {
+            // Asked before the look below, which is then the last one.
+            let failed = match logged {
+                Some(id) => self.warned_of(url, id).await,
+                None => false,
+            };
             let arrived = if info_hash.is_empty() {
                 // A new torrent shows that something came. Whether it is
                 // this release's can't be told (another add may be
@@ -685,6 +709,11 @@ impl QbitClient {
                 self.invalidate_torrents_cache().await;
                 return Ok((outcome, info_hash.to_string()));
             }
+            if failed {
+                return Err(super::link_error(&format!(
+                    "{why}, and qBittorrent could not use the link either (its log says why)"
+                )));
+            }
             if tokio::time::Instant::now() >= deadline {
                 return Err(super::link_error(&format!(
                     "{why}, and qBittorrent did not get it from the link within {} seconds",
@@ -693,6 +722,33 @@ impl QbitClient {
             }
             tokio::time::sleep(Duration::from_secs(1).min(self.link_wait)).await;
         }
+    }
+
+    /// The warnings and errors in qBittorrent's log after the entry `after`,
+    /// oldest first. `None` when the log can't be read.
+    async fn warnings(&self, after: i64) -> Option<Vec<QbitLogEntry>> {
+        let log = format!("/api/v2/log/main?normal=false&info=false&last_known_id={after}");
+        let resp = self.do_get(&log).await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json().await.ok()
+    }
+
+    /// The id of the last warning in qBittorrent's log, -1 when it has none.
+    async fn last_warning(&self) -> Option<i64> {
+        let warnings = self.warnings(-1).await?;
+        Some(warnings.iter().map(|entry| entry.id).max().unwrap_or(-1))
+    }
+
+    /// Whether qBittorrent has logged a warning about `link` after the entry
+    /// `after`: it could not fetch it, or found no torrent there. In the
+    /// user's language, but with the link as it was given. A torrent that is
+    /// there already is no warning.
+    async fn warned_of(&self, link: &str, after: i64) -> bool {
+        self.warnings(after)
+            .await
+            .is_some_and(|new| new.iter().any(|entry| names_link(&entry.message, link)))
     }
 
     /// [`already_present`](Self::already_present) for the hash a link

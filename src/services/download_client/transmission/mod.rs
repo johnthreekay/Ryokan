@@ -60,10 +60,10 @@ const RPC_WITH_LABELS_ON_ADD: i64 = 17;
 /// How long one RPC call may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long a release's link may take to answer (an indexer behind
-/// FlareSolverr needs 10 to 60 s), and how long Transmission gets to
-/// answer an add.
-const LINK_TIMEOUT: Duration = Duration::from_secs(100);
+/// How long Transmission gets to answer an add. It answers nothing while
+/// it moves a finished download to another disk or reads a link itself, and
+/// has taken the torrent all the same.
+const ADD_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// What [`TransmissionClient::send`] puts before a transport error.
 const REQUEST_FAILED: &str = "Transmission request failed";
@@ -79,8 +79,10 @@ pub struct TransmissionClient {
     http: Client,
     /// [`REQUEST_TIMEOUT`], shorter in tests.
     request_timeout: Duration,
-    /// [`LINK_TIMEOUT`], shorter in tests.
+    /// [`torrent_file::LINK_TIMEOUT`], shorter in tests.
     link_timeout: Duration,
+    /// [`ADD_TIMEOUT`], shorter in tests.
+    add_timeout: Duration,
     /// CSRF session id from the last 409; `None` before the first one.
     session_id: Arc<RwLock<Option<String>>>,
 }
@@ -196,9 +198,18 @@ impl TransmissionClient {
             },
             http,
             request_timeout: REQUEST_TIMEOUT,
-            link_timeout: LINK_TIMEOUT,
+            link_timeout: torrent_file::LINK_TIMEOUT,
+            add_timeout: ADD_TIMEOUT,
             session_id: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// A shorter wait for a release's link, for a test of one that never
+    /// answers.
+    #[cfg(test)]
+    pub(crate) fn with_link_timeout(mut self, limit: Duration) -> Self {
+        self.link_timeout = limit;
+        self
     }
 
     fn rpc_url(&self) -> String {
@@ -434,22 +445,14 @@ impl TransmissionClient {
             // Transmission can't follow a redirect to a magnet.
             Ok(FetchedRelease::Magnet(uri)) => return Ok(AddSource::Magnet(uri)),
             Ok(FetchedRelease::Nzb) => {
-                return Err(
-                    "The release's link is an NZB, and Transmission takes torrents".to_string(),
-                );
-            }
-            Ok(FetchedRelease::NoRelease) => {
-                return Err("The release's link is a web page, not a torrent".to_string());
-            }
-            // Nothing sent: Transmission would wait on the same link, and
-            // add the torrent whenever it comes.
-            Err(LinkError::TooSlow) => {
-                return Err(format!(
-                    "The release's link did not answer within {} seconds, so nothing was sent to \
-                     Transmission",
-                    self.link_timeout.as_secs()
+                return Err(super::link_error(
+                    "it is an NZB, and Transmission takes torrents",
                 ));
             }
+            Ok(FetchedRelease::NoRelease) => {
+                return Err(super::link_error("it is a web page"));
+            }
+            Err(LinkError::TooSlow) => return Err(super::link_too_slow(self.link_timeout)),
             // Transmission may be on a network that reaches it.
             Err(e) => return Ok(AddSource::Link { why: e.to_string() }),
         };
@@ -483,7 +486,7 @@ impl TransmissionClient {
         };
         let answer = self
             .send_within(
-                self.link_timeout,
+                self.add_timeout,
                 "torrent-add",
                 json!({
                     key: release,

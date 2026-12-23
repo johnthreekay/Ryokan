@@ -1190,7 +1190,7 @@ async fn a_dead_link_does_not_keep_the_rest_of_the_sync_from_rtorrent() {
     assert!(
         decisions
             .iter()
-            .any(|d| d.contains("- 08") && d.contains("error: The release's download link")),
+            .any(|d| d.contains("- 08") && d.contains("error: No torrent from the release's link")),
         "{decisions:#?}"
     );
 }

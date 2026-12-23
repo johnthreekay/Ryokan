@@ -14,7 +14,7 @@ use super::fixture::{
 };
 use crate::services::download_client::DownloadClient;
 use crate::services::download_client::deluge::DelugeClient;
-use crate::services::download_client::{AddOutcome, SelectiveOutcome};
+use crate::services::download_client::{AddOutcome, SelectiveOutcome, is_link_error};
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
 const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
@@ -203,6 +203,7 @@ async fn a_link_that_never_answers_sends_deluge_nothing() {
     let (link, hash) = serve_torrent(&server, Duration::from_secs(30)).await;
     let err = client.add_torrent(&link, &hash).await.unwrap_err();
     assert!(err.contains("did not answer"), "{err}");
+    assert!(is_link_error(&err), "{err}");
     assert!(!crate::services::upgrade::client_unreachable(&err));
     let calls = methods_called(&server).await;
     assert!(
@@ -260,6 +261,7 @@ async fn a_link_that_is_a_web_page_is_refused() {
     let link = format!("{}/release.torrent", server.uri());
     let err = client.add_torrent(&link, HASH).await.unwrap_err();
     assert!(err.contains("web page"), "{err}");
+    assert!(is_link_error(&err), "{err}");
     let calls = methods_called(&server).await;
     assert!(
         !calls.iter().any(|m| m.starts_with("core.add_torrent")),

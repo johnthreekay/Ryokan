@@ -2,7 +2,9 @@
 //! fetches a link, so the impl fetches the link and hands over what it
 //! holds: the `.torrent` as an upload, or the magnet it redirects to.
 
-use wiremock::matchers::{method, path};
+use std::time::{Duration, Instant};
+
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::fixture::new_fixture;
@@ -313,6 +315,129 @@ async fn a_link_neither_can_fetch_fails_the_grab() {
         assert!(!err.contains("apikey"), "{err}");
         assert!(!crate::services::upgrade::client_unreachable(&err), "{err}");
     }
+}
+
+/// qBittorrent's log as `/log/main` gives it: `before` the add, and `since`.
+async fn logs(qbit: &MockServer, before: &[(i64, String)], since: &[(i64, String)]) {
+    let last = before.last().map_or(-1, |(id, _)| *id);
+    for (after, entries) in [(-1, before), (last, since)] {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(id, message)| {
+                serde_json::json!({
+                    "id": id, "message": message, "timestamp": 1_766_440_000, "type": 4
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/api/v2/log/main"))
+            .and(query_param("last_known_id", after.to_string()))
+            .and(query_param("normal", "false"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entries))
+            .up_to_n_times(if after == -1 { 1 } else { u64::MAX })
+            .mount(qbit)
+            .await;
+    }
+}
+
+/// The indexer is down. qBittorrent 5 says so in its log at once, in the
+/// language it is set to, and nobody waits out the time it could take.
+#[tokio::test]
+async fn a_dead_link_ends_the_wait_once_qbittorrent_has_logged_it() {
+    let link = "http://127.0.0.1:9/1/download?apikey=k&file=x";
+    for (hash, said) in [
+        (
+            "aabbccddeeff00112233445566778899aabbccdd",
+            format!("Failed to add torrent. Source: \"{link}\". Reason: \"Connection refused\""),
+        ),
+        (
+            "",
+            format!("无法添加 Torrent。来源：“{link}”。原因：“Connection refused”"),
+        ),
+    ] {
+        let (qbit, client) = new_fixture().await;
+        takes_adds(&qbit).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/torrents/info"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&qbit)
+            .await;
+        logs(&qbit, &[(11, "UPnP: no router".into())], &[(19, said)]).await;
+
+        let asked = Instant::now();
+        let err = client
+            .add_torrent_returning_id(link, hash)
+            .await
+            .unwrap_err();
+
+        assert!(asked.elapsed() < Duration::from_secs(10), "{hash:?}");
+        assert!(err.contains("no connection to its server"), "{err}");
+        assert!(is_link_error(&err), "{err}");
+        assert!(!err.contains("apikey"), "{err}");
+        assert!(!crate::services::upgrade::client_unreachable(&err), "{err}");
+    }
+}
+
+/// What the log says of this link before the add is an earlier try's, and
+/// what it says since can be another link's. The torrent still comes.
+#[tokio::test]
+async fn a_warning_that_is_not_about_this_add_does_not_end_the_wait() {
+    const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
+    let link = "http://127.0.0.1:9/1/download?apikey=k&file=x";
+    let failed = |link: &str| {
+        format!("Failed to add torrent. Source: \"{link}\". Reason: \"Connection refused\"")
+    };
+    let (qbit, client) = new_fixture().await;
+    takes_adds(&qbit).await;
+    arrives_after(&qbit, 2, HASH).await;
+    logs(
+        &qbit,
+        &[(11, failed(link))],
+        &[(19, failed(&format!("{link}2")))],
+    )
+    .await;
+
+    let added = client.add_torrent_returning_id(link, HASH).await;
+
+    assert_eq!(added, Ok((AddOutcome::Added, HASH.to_string())));
+}
+
+/// The link failed by the log, and qBittorrent has the torrent all the same:
+/// somebody gave it the release another way meanwhile.
+#[tokio::test]
+async fn a_torrent_that_is_there_outweighs_the_log() {
+    const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
+    let link = "http://127.0.0.1:9/1/download";
+    let (qbit, client) = new_fixture().await;
+    takes_adds(&qbit).await;
+    arrives_after(&qbit, 1, HASH).await;
+    let said = format!("Failed to add torrent. Source: \"{link}\". Reason: \"Timeout\"");
+    logs(&qbit, &[], &[(0, said)]).await;
+
+    let added = client.add_torrent_returning_id(link, HASH).await;
+
+    assert_eq!(added, Ok((AddOutcome::Added, HASH.to_string())));
+}
+
+/// A link that never comes: qBittorrent would only wait on it in turn, and
+/// add the torrent after the grab has ended if it came by then.
+#[tokio::test]
+async fn a_link_that_never_answers_sends_qbittorrent_nothing() {
+    let (_indexer, link) = indexer(
+        ResponseTemplate::new(200)
+            .set_body_bytes(TORRENT)
+            .set_delay(Duration::from_secs(30)),
+    )
+    .await;
+    let (qbit, mut client) = new_fixture().await;
+    client.link_timeout = Duration::from_millis(200);
+    takes_adds(&qbit).await;
+
+    let err = client.add_torrent(&link, "").await.unwrap_err();
+
+    assert!(err.contains("did not answer"), "{err}");
+    assert!(is_link_error(&err), "{err}");
+    assert_eq!(adds(&qbit).await, Vec::<String>::new());
 }
 
 /// A pack narrowed by its `.torrent` link: the upload is held at its file

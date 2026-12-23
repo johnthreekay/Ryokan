@@ -406,6 +406,55 @@ async fn a_release_the_client_refuses_is_a_failed_grab() {
     assert_eq!(refused.unwrap_err(), "rejected");
 }
 
+/// A client is sent nothing when the link never answers, so there is
+/// nothing to look for with a second add: it would only wait on the same
+/// link again, with the page.
+#[tokio::test]
+async fn a_link_that_never_answers_is_waited_for_once() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/1/download"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/transmission/rpc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "result": "success",
+            "arguments": {"version": "4.1.1", "rpc-version": 19, "torrents": []},
+        })))
+        .mount(&server)
+        .await;
+    let client = download_client::transmission::TransmissionClient::new(
+        &server.uri(),
+        "",
+        "",
+        "ryokan-test",
+    )
+    .with_link_timeout(Duration::from_millis(200));
+    let db = in_memory_pool().await;
+    let series_id = seed_series(&db, 21399, "Kizumonogatari Part 2: Nekketsu").await;
+    let ahead = row_ahead(&db, series_id).await;
+
+    let err = add(
+        &db,
+        &client,
+        &ahead,
+        &format!("{}/1/download", server.uri()),
+        HASH,
+        PACK,
+        Some(&part_two()),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.contains("did not answer"), "{err}");
+}
+
 /// With no details cached there is nothing to narrow by. One video is
 /// the series' own; which of several is, nobody can tell.
 #[tokio::test]

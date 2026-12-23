@@ -1324,10 +1324,41 @@ async fn a_live_row_for_the_hash_is_left_to_record_grab() {
     assert_eq!(rows(&db).await[0].2, "pending");
 }
 
+/// The client took over a minute to answer, and an import pass listed it
+/// just before it did. Its list has no such download, and the row is old
+/// enough to be judged by it.
 #[tokio::test]
-async fn a_row_the_reconcile_gave_up_on_does_not_lose_the_grab() {
-    // The client took over a minute; the reconcile marked the waiting
-    // row removed. The release is in the client, so it is recorded.
+async fn a_list_older_than_the_clients_answer_does_not_end_the_grab() {
+    let (db, series_id) = ahead_fixture().await;
+    let ahead = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
+    let id = ahead.id().unwrap();
+    sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-90 seconds')")
+        .execute(&db)
+        .await
+        .unwrap();
+    let as_listed = get_by_id(&db, id).await.unwrap().unwrap();
+    assert!(!end_if_gone(&db, &as_listed).await.unwrap(), "being asked");
+
+    let recorded = ahead
+        .sent("abc", "[G] Show - 03", series_id, &[3], false)
+        .await
+        .unwrap();
+    assert_eq!(recorded, Some(id));
+
+    assert!(!end_if_gone(&db, &as_listed).await.unwrap(), "just taken");
+    let grab = get_by_id(&db, id).await.unwrap().unwrap();
+    assert_eq!(grab.state, "pending");
+    // Its minute starts with the answer, and then it is judged as ever.
+    let age = crate::services::datetime::sqlite_age_secs(&grab.grabbed_at).unwrap();
+    assert!(age < 60, "{age}");
+    assert!(end_if_gone(&db, &grab).await.unwrap());
+    assert_eq!(rows(&db).await[0].2, "removed");
+}
+
+#[tokio::test]
+async fn a_row_that_was_ended_meanwhile_does_not_lose_the_grab() {
+    // A person cancelled the grab while the client was asked. The release
+    // is in the client all the same, so it is recorded.
     let (db, series_id) = ahead_fixture().await;
     let ahead = AheadGrab::write(&db, ahead_spec("abc", series_id)).await;
     let first = ahead.id().unwrap();

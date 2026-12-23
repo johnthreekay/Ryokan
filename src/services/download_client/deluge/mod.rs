@@ -69,9 +69,9 @@ const RECHECK_POLL: Duration = Duration::from_millis(50);
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long a release's link may take to answer. An indexer behind
-/// FlareSolverr needs 10 to 60 s.
-const LINK_TIMEOUT: Duration = Duration::from_secs(100);
+/// How long Deluge gets for a link it has to read itself. It adds the
+/// torrent however late the link answers, so giving up early loses it.
+const ADD_URL_TIMEOUT: Duration = Duration::from_secs(100);
 
 /// How long a daemon gets to say whether it is running. One that can't be
 /// reached at all takes the web process much longer to give up on.
@@ -110,7 +110,7 @@ pub struct DelugeClient {
     http: Client,
     /// [`REQUEST_TIMEOUT`], shorter in tests.
     request_timeout: Duration,
-    /// [`LINK_TIMEOUT`], shorter in tests.
+    /// [`torrent_file::LINK_TIMEOUT`], shorter in tests.
     link_timeout: Duration,
     /// Set after the handshake succeeds. A lost session or daemon clears
     /// it so the next call runs the handshake again.
@@ -218,7 +218,7 @@ impl DelugeClient {
             label: label_id(label),
             http,
             request_timeout: REQUEST_TIMEOUT,
-            link_timeout: LINK_TIMEOUT,
+            link_timeout: torrent_file::LINK_TIMEOUT,
             connected: Arc::new(AtomicBool::new(false)),
             last_answer: std::sync::Mutex::new(None),
             last_host: std::sync::Mutex::new(LastHost::NoneYet),
@@ -908,20 +908,12 @@ impl DelugeClient {
             // Deluge can't follow a redirect to a magnet.
             Ok(FetchedRelease::Magnet(uri)) => return Ok(AddSource::Magnet(uri)),
             Ok(FetchedRelease::Nzb) => {
-                return Err("The release's link is an NZB, and Deluge takes torrents".to_string());
+                return Err(super::link_error("it is an NZB, and Deluge takes torrents"));
             }
             Ok(FetchedRelease::NoRelease) => {
-                return Err("The release's link is a web page, not a torrent".to_string());
+                return Err(super::link_error("it is a web page"));
             }
-            // Nothing sent: Deluge would wait on the same link, and add
-            // the torrent whenever it comes.
-            Err(LinkError::TooSlow) => {
-                return Err(format!(
-                    "The release's link did not answer within {} seconds, so nothing was sent to \
-                     Deluge",
-                    self.link_timeout.as_secs()
-                ));
-            }
+            Err(LinkError::TooSlow) => return Err(super::link_too_slow(self.link_timeout)),
             // Deluge may be on a network that reaches it.
             Err(e) => return Ok(AddSource::Link { why: e.to_string() }),
         };
@@ -967,7 +959,7 @@ impl DelugeClient {
             ),
             AddSource::Link { why } => (
                 self.connected_rpc_within(
-                    self.link_timeout,
+                    ADD_URL_TIMEOUT,
                     "core.add_torrent_url",
                     json!([url, options, Value::Null]),
                 )

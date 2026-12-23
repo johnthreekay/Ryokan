@@ -11,8 +11,8 @@ use super::fixture::{
     int_response, link_server, methods, new_fixture, torrent_file,
 };
 use crate::services::download_client::AddOutcome;
-use crate::services::download_client::DownloadClient;
 use crate::services::download_client::rtorrent::RtorrentClient;
+use crate::services::download_client::{DownloadClient, is_link_error};
 use crate::services::upgrade::client_unreachable;
 
 const MAGNET: &str = "magnet:?xt=urn:btih:aabbccddeeff00112233445566778899aabbccdd";
@@ -244,6 +244,8 @@ async fn a_link_with_no_release_behind_it_is_never_loaded() {
         .await
         .unwrap_err();
     assert!(err.contains("404"), "{err}");
+    // Nothing was sent, so a narrowed grab has nothing to ask twice for.
+    assert!(is_link_error(&err), "{err}");
     assert!(calls(&server, "load.start_verbose").await.is_empty());
 }
 
