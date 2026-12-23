@@ -324,13 +324,28 @@ struct Group {
     titles: Vec<String>,
 }
 
-/// Every labeled title judged. Franchises are built once per entry and
-/// kept while the titles of one franchise run.
-fn judge_corpus() -> Vec<Judged> {
-    judge_titles(labeled_titles())
+/// Every labeled title judged, and beside it the same title tagged as a
+/// first season ([`tagged_as_a_first_season`]) where Prowlarr would tag it.
+fn judge_corpus() -> Vec<(Judged, Option<Judged>)> {
+    let titles = labeled_titles()
+        .into_iter()
+        .flat_map(|(title, aid)| {
+            let tagged = tagged_as_a_first_season(&title);
+            std::iter::once(title).chain(tagged).map(move |t| (t, aid))
+        })
+        .collect();
+    let mut judged = judge_titles(titles).into_iter().peekable();
+    let mut corpus = Vec::new();
+    while let Some(plain) = judged.next() {
+        let tagged = tagged_as_a_first_season(&plain.title)
+            .map(|title| judged.next_if(|j| j.title == title).expect("judged next"));
+        corpus.push((plain, tagged));
+    }
+    corpus
 }
 
-/// [`judge_corpus`] over other titles, each with its AniDB anime.
+/// Titles judged, each with its AniDB anime. Franchises are built once per
+/// entry and kept while the titles of one franchise run.
 fn judge_titles(labeled: Vec<(String, i64)>) -> Vec<Judged> {
     let vendored = vendored();
     // Each entry's titles as the gate compares them.
@@ -454,19 +469,27 @@ fn verdicts(v: &[(i64, Verdict)]) -> String {
         .join(", ")
 }
 
+/// The two checks over the whole corpus, which is judged once for both: it
+/// is most of what either costs.
+#[test]
+fn identify_over_the_corpus_holds_its_numbers() {
+    let corpus = judge_corpus();
+    a_first_season_tag_hands_the_corpus_to_no_other_entry(&corpus);
+    let plain: Vec<Judged> = corpus.into_iter().map(|(plain, _)| plain).collect();
+    the_corpus_holds_its_numbers(&plain);
+}
+
 /// The corpus through `identify`, held to its numbers. A change that
 /// improves one tightens the limit; a deliberate trade loosens it with
 /// the reason in the commit. The snapshot lists every missed, wrong and
 /// tied title, so a moved number shows which titles moved.
-#[test]
-fn identify_over_the_corpus_holds_its_numbers() {
+fn the_corpus_holds_its_numbers(judged: &[Judged]) {
     const RECOGNIZED_MIN: usize = 16_100;
     const MISSED_MAX: usize = 1_260;
     const BLOCKED_MIN: usize = 6_626;
     const WRONG_TARGET_MAX: usize = 1_170;
     const WRONG_TIE_MAX: usize = 270;
 
-    let judged = judge_corpus();
     let count = |f: fn(&Judged) -> bool| judged.iter().filter(|j| f(j)).count();
     let (recognized, missed, blocked, wrong_target, wrong_tie) = (
         count(Judged::recognized),
@@ -485,7 +508,7 @@ fn identify_over_the_corpus_holds_its_numbers() {
     );
 
     let mut groups: BTreeMap<String, (usize, &str)> = BTreeMap::new();
-    for j in &judged {
+    for j in judged {
         for (kind, hit) in [
             ("missed", j.missed()),
             ("wrong", j.wrong_target()),
@@ -1364,29 +1387,14 @@ fn tagged_as_a_first_season(title: &str) -> Option<String> {
 /// Professional`, the film) or a namesake's as well (`You're Under Arrest
 /// S01`, the OVA and the series), and two of `Lupin III S01  - Part IV`,
 /// whose part is a season to no parser rule.
-#[test]
-fn a_first_season_tag_hands_the_corpus_to_no_other_entry() {
+fn a_first_season_tag_hands_the_corpus_to_no_other_entry(corpus: &[(Judged, Option<Judged>)]) {
     const HANDED_OVER_MAX: usize = 8;
     // Tagged, `Doraemon S01 (2005) 041` is this one's by its year. Plain, it
     // is read as the 1979 series', "Doraemon" in English.
     const DORAEMON_2005: i64 = 8687;
-    // Each title, then the same one tagged.
-    let judged = judge_titles(
-        labeled_titles()
-            .into_iter()
-            .filter_map(|(title, aid)| {
-                let tagged = tagged_as_a_first_season(&title)?;
-                Some([(title, aid), (tagged, aid)])
-            })
-            .flatten()
-            .collect(),
-    );
+    let pairs = || corpus.iter().filter_map(|(p, t)| Some((p, t.as_ref()?)));
     let mut handed_over = Vec::new();
-    for [plain, tagged] in judged.as_chunks::<2>().0 {
-        assert_eq!(
-            tagged_as_a_first_season(&plain.title).as_ref(),
-            Some(&tagged.title)
-        );
+    for (plain, tagged) in pairs() {
         for (id, _) in plain.relatives.iter().filter(|(_, v)| v.is_veto()) {
             if let Some((_, v)) = tagged.relatives.iter().find(|(i, _)| i == id)
                 && !v.is_veto()
@@ -1398,7 +1406,7 @@ fn a_first_season_tag_hands_the_corpus_to_no_other_entry() {
     }
     eprintln!(
         "{} titles tagged, {} handed over",
-        judged.len() / 2,
+        pairs().count(),
         handed_over.len()
     );
     assert!(
