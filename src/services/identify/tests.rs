@@ -4613,6 +4613,7 @@ fn the_number_a_name_ends_in_is_the_season() {
         "[Group] First Show 2 - 01 (1080p)",
         "[Group][First Show 2][01][1080p][JPSC].mp4",
         "[Group] First Show 2 - 01 ~ 12 [1080p] [BATCH]",
+        "[Group] First Show 2 (01-12) [1080p]",
         "[Group] First Show 2 [BD 1080p] [Batch]",
     ] {
         assert_rival(verdict(&g, 1, title), 2, Tier::Structure);

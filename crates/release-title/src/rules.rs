@@ -4049,6 +4049,18 @@ fn alternates(ctx: &Ctx, name: &TitleZone) -> Vec<String> {
         .collect()
 }
 
+/// Whether a bracket opens at `open` and starts with a range of episodes
+/// (`(01-12)`, `[01-12 Fin]`), as [`bracket_claim`] reads one.
+fn opens_a_range(ctx: &Ctx, open: usize) -> bool {
+    matches!(ctx.toks[open].kind, Kind::Open(_))
+        && ctx.group(ctx.toks[open].group).is_some_and(|g| {
+            g.kind != '{'
+                && ctx.content(g).first().is_some_and(|&first| {
+                    ctx.episode_num(first).is_some() && ctx.range_after(first, true).is_some()
+                })
+        })
+}
+
 /// The words [`title_zone`] read, and the token it stopped at (`None` at
 /// the end of the run).
 struct TitleZone {
@@ -4324,7 +4336,13 @@ fn title_zone(ctx: &Ctx, run: &[usize], last_number_is_name: bool) -> Option<Tit
                         && ctx
                             .num(run[at - 2])
                             .is_some_and(|(before, _, _)| value <= before);
-                    let ends_name = last_number_is_name && next.is_none();
+                    // `Steins;Gate 0 (01-23)`: the bracket has the episodes,
+                    // so the number is the name's. `Show 1 (01-12)` is the
+                    // show's own first season.
+                    let before_its_pack = value != 1
+                        && !is_year(value, digits)
+                        && next.is_some_and(|n| opens_a_range(ctx, n));
+                    let ends_name = last_number_is_name && next.is_none() || before_its_pack;
                     let episode_like = !continues && !ends_name
                         || padded && next.is_some_and(|n| ctx.toks[n].is_word());
                     if (episode_like && !marked && !thousands || opens_range)

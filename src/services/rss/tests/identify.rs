@@ -1790,6 +1790,13 @@ fn a_bare_number_after_the_name_is_the_season_in_the_library() {
         assert_eq!(named_exactly(&all[..3], title, 2025), None, "{title}");
     }
 
+    let pack = "[Group] Spy X Family 3 (01-13) [BD][1080p]";
+    for library in [&all, &alone] {
+        let taken = named_exactly(library, pack, 2025);
+        assert_eq!(taken, Some((third, (1..=13).collect())));
+    }
+    assert_eq!(named_exactly(&all[..3], pack, 2025), None);
+
     // The second cour is the show's second entry and `2` as well.
     let either = "[Naruto-Kun.Hu] Spy x Family 2 - 05 [1080p].mkv";
     for library in [&all, &library_of(&graph, &[second])] {

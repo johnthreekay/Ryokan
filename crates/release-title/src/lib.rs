@@ -1834,11 +1834,36 @@ mod tests {
     }
 
     #[test]
+    fn a_number_before_a_packs_bracket_is_the_names() {
+        for (title, name) in [
+            (
+                "[HorribleSubs] Steins;Gate 0 (01-23) [1080p] (Unofficial Batch)",
+                "Steins;Gate 0",
+            ),
+            ("[Group] Show 3 (01-12) [1080p]", "Show 3"),
+            ("[Group] Show 3 [01-12 Fin][1080p]", "Show 3"),
+            ("[Group] Show 100 (01-12) [1080p]", "Show 100"),
+            ("[Group] Show 02 (01-50) [1080p]", "Show 02"),
+            // Its first season, a year, and brackets that hold no pack.
+            ("[Group] Show 1 (01-12) [1080p]", "Show"),
+            ("[Group] Show 2016 (01-12) [1080p]", "Show"),
+            ("[Group] Show 05 (17) [1080p]", "Show"),
+            ("[Group] Show 05 (1080p)", "Show"),
+        ] {
+            let parsed = super::parse(title);
+            assert_eq!(parsed.series_title.as_deref(), Some(name), "{title}");
+        }
+        assert_eq!(
+            super::parse("[Group] Show 3 (01-12) [1080p]").release_episodes(),
+            (1..=12).collect()
+        );
+    }
+
+    #[test]
     fn what_stands_right_after_the_name_is_told_from_the_episode() {
         let beside = |t: &str| super::parse(t).beside_name;
         for title in [
             "Show 2 1080p WEB-DL AAC2.0 H.264-GRP (Batch)",
-            "Show 2 (01-10) 1080p WEB-DL AAC2.0 H.264-GRP",
             "Show (2) 1080p WEB-DL AAC2.0 H.264-GRP",
             "Show 2 (2022) S01E05 1080p WEB-DL AAC2.0 H.264-GRP",
             "Show (2022) 2 1080p WEB-DL AAC2.0 H.264-GRP",
@@ -1860,6 +1885,7 @@ mod tests {
             "Show S01E05 1080p WEB-DL AAC2.0 H.264-GRP",
             "Show (2022) - 05 [1080p]",
             "Show 01-12 1080p WEB-DL AAC2.0 H.264-GRP",
+            "Show 2 (01-10) 1080p WEB-DL AAC2.0 H.264-GRP",
             "Show S01 1080p WEB-DL AAC2.0 H.264-GRP",
             "Show 2022 1080p WEB-DL AAC2.0 H.264-GRP",
             "[Group] Show (BD 1080p) [Batch]",
