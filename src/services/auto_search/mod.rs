@@ -6634,6 +6634,59 @@ mod one_episode_entry_tests {
         }
     }
 
+    /// `Urusei Yatsura (2022) - 02` is the first season's second episode, and
+    /// says no word of the second season, whether or not the first is known.
+    /// Beside its season or its own year the number is the entry's.
+    #[test]
+    fn a_later_seasons_number_alone_names_no_episode_of_it() {
+        const URUSEI: Entry<'static> = (143277, "Urusei Yatsura (2022)", "TV", 23, 2022);
+        const KIMI: Entry<'static> = (6045, "Kimi ni Todoke", "TV", 25, 2009);
+        const UBW: Entry<'static> = (
+            19603,
+            "Fate/stay night: Unlimited Blade Works",
+            "TV",
+            12,
+            2014,
+        );
+        let second = SearchTarget::Episode(2);
+        for (id, first, episodes, year, wrong, right) in [
+            (
+                155645,
+                URUSEI,
+                23,
+                2024,
+                "[Yameii] Urusei Yatsura (2022) - 02 [English Dub] [CR WEB-DL 1080p] [ABCD1234]",
+                "[Group] Urusei Yatsura (2024) - 02 [1080p].mkv",
+            ),
+            (
+                9656,
+                KIMI,
+                12,
+                2011,
+                "[Group] Kimi ni Todoke - 02 [720p].mkv",
+                "[Group] Kimi ni Todoke (2nd Season) - 02 [720p].mkv",
+            ),
+            (
+                20792,
+                UBW,
+                13,
+                2015,
+                "[Group] Fate/stay night: Unlimited Blade Works - 02 [720p].mkv",
+                "[Group] Fate/stay night: Unlimited Blade Works (2015) - 02 [720p].mkv",
+            ),
+        ] {
+            let title = format!("{} 2nd Season", first.1);
+            for relations in [vec![related("PREQUEL", first)], Vec::new()] {
+                let known = relations.len();
+                let entry = detail((id, &title, "TV", episodes, year), relations);
+                let search = Search::of(&entry, &second, &[]);
+                let takes = |release| search.gate(&second, true, &hit(release, "")).0.is_some();
+                assert!(!takes(wrong), "{wrong}, {known} known");
+                assert!(takes(right), "{right}, {known} known");
+            }
+        }
+    }
+
     /// The film follows an OVA series titled "Armitage III", which is all that
     /// is left of its releases' names with `Dual` read as an audio word. The
     /// other film's name then differs from it by no word it lacks.

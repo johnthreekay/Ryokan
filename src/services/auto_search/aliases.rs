@@ -1613,9 +1613,9 @@ pub(super) const RELAXED_ALIAS_POLICY: AliasPolicy = AliasPolicy {
 /// and budgets distinctive tokens only: `Risa THE ANIMATION` is a one-word
 /// alias, so "The Animation" alone doesn't match and "Risa" can't carry a
 /// whole other title around it.
-pub(super) fn best_alias_match(
+pub(super) fn best_alias_match<'a>(
     title: &TitleWords,
-    aliases: &[String],
+    aliases: impl IntoIterator<Item = &'a String>,
     policy: AliasPolicy,
 ) -> Option<AliasMatch> {
     let mut best: Option<AliasMatch> = None;
@@ -2021,10 +2021,24 @@ pub fn classify_match_detailed(
     if films || says_more_than_the_name(&release, aliases, gate, target, season_allowed) {
         words.name.clear();
     }
-    let alias_match = match best_alias_match(&words, aliases, STRICT_ALIAS_POLICY) {
+    // `Show - 02`, a name made up for the second season, is also how the
+    // show's own second episode is written.
+    let is_an_episode_of_the_show = |alias: &String| match target {
+        SearchTarget::Episode(n) => {
+            alias.ends_with(&format!(" - {n:02}"))
+                && release.season_hint() != Some(*n)
+                && !(gate.franchise.as_ref())
+                    .is_some_and(|f| identify::began_alone_in_its_year(f, &release))
+        }
+        SearchTarget::Single => false,
+    };
+    let mut names = aliases
+        .iter()
+        .filter(|alias| !is_an_episode_of_the_show(alias));
+    let alias_match = match best_alias_match(&words, names.clone(), STRICT_ALIAS_POLICY) {
         Some(found) => Ok(found),
         // Told apart from no match only once the episode fits.
-        None => match aliases.iter().find(|alias| words.say(alias)) {
+        None => match names.find(|alias| words.say(alias)) {
             Some(alias) => Err(alias.clone()),
             None => return MatchOutcome::NoMatch,
         },

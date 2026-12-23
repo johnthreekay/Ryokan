@@ -2112,6 +2112,17 @@ pub fn is_target_by_year(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
         )
 }
 
+/// Whether the year beside the title's name is the one the target began in, and
+/// no other series of the franchise did: `Unlimited Blade Works (2015) - 02` is
+/// the second season's.
+pub fn began_alone_in_its_year(franchise: &Franchise, parsed: &ParsedTitle) -> bool {
+    let target = franchise.target();
+    parsed.name_year.is_some()
+        && parsed.name_year == target.season_year
+        && !(franchise.entries().iter())
+            .any(|e| e.id != target.id && e.is_series() && e.season_year == target.season_year)
+}
+
 /// Whether the title's name says a word that neither side of a tie has:
 /// not the target, nor `entry`, which [`identify`] answered `Ambiguous`
 /// with. `Rurouni Kenshin: Meiji Kenkaku Romantan - Kyoto Douran` names
