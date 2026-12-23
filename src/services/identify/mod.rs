@@ -100,7 +100,7 @@ use graph::{Field, NameFields};
 use names::NameForm;
 pub(crate) use names::{clean_title, is_the_name_of, is_the_show_of};
 use pack_title::Pack;
-use structure::{Claims, Fit, Fits, OtherYear};
+use structure::{Claims, Fit, Fits, ToldBy};
 
 /// Which tier a rival's veto rests on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -742,11 +742,15 @@ fn judge(franchise: &Franchise, view: &TitleView) -> Verdict {
             .iter()
             .filter(|r| r.fits.year == Some(Fit::Yes) && r.unsaid_marked == Some(0))
             .min_by_key(|r| closeness(r));
-        let reason = match another {
-            Some(OtherYear {
-                titled: Some(own), ..
-            }) => format!("the title says {year}, and {} is of {own}", target.title),
-            Some(_) => format!("the title says {year}, after {} ended", target.title),
+        let reason = match another.map(|other| other.told_by) {
+            Some(ToldBy::Title(own)) => {
+                format!("the title says {year}, and {} is of {own}", target.title)
+            }
+            Some(ToldBy::End) => format!("the title says {year}, after {} ended", target.title),
+            Some(ToldBy::Start(last)) => format!(
+                "the title says {year} to {last}, before {} began",
+                target.title
+            ),
             None => format!("the title says {year}, the year of a later show of that name"),
         };
         return match of_that_year {

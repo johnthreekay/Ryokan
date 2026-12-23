@@ -75,6 +75,8 @@ pub(super) struct Claims {
     pub name_year_after_film: bool,
     /// The year a span there ends in (`ParsedTitle::name_year_end`).
     pub name_year_end: Option<i32>,
+    /// The years a pack spans (`ParsedTitle::year_span`).
+    pub year_span: Option<(i32, i32)>,
 }
 
 impl Claims {
@@ -135,6 +137,7 @@ impl Claims {
             name_year: parsed.name_year,
             name_year_after_film: parsed.name_year_after_film,
             name_year_end: parsed.name_year_end,
+            year_span: parsed.year_span,
         }
     }
 
@@ -385,9 +388,43 @@ pub(super) fn is_only_its_shows_year(entry: &EntryCard, year: i32) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct OtherYear {
     pub year: i32,
-    /// The year the target's own title has, when that tells the two apart;
-    /// `None` when the target had ended by `year`.
-    pub titled: Option<i32>,
+    pub told_by: ToldBy,
+}
+
+/// What of the target's an [`OtherYear`] does not go with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToldBy {
+    /// It had ended by that year.
+    End,
+    /// It began after this year, the last of the title's span.
+    Start(i32),
+    /// Its own title has this year.
+    Title(i32),
+}
+
+/// A year of the title that is none of the target's.
+pub(super) fn another_shows_year(franchise: &Franchise, claims: &Claims) -> Option<OtherYear> {
+    over_before(franchise.target(), claims).or_else(|| another_name_year(franchise, claims))
+}
+
+/// The years of a pack that were over before the entry began, with a year to
+/// spare: it holds nothing of the entry, whatever show it is
+/// (`Monster [2004-2005]` for an OVA of 2019 with that synonym) and even when
+/// the span starts with the entry's TVDB show (`Fairy Tail (2009-2014)` for
+/// the series of 2018). A lone year says less: groups write the first
+/// season's on every later one.
+fn over_before(entry: &EntryCard, claims: &Claims) -> Option<OtherYear> {
+    let (first, last) = claims.year_span?;
+    let over = last + 1 < entry.season_year?;
+    let titled = (first..=last).any(|year| is_titled_with(entry, year));
+    // Numbered on into the entry, the pack holds it whatever its years say
+    // (`Gintama EP 001-316 (2006-2013)`, where 266 is of 2015).
+    let before = entry.frames.absolute;
+    let reached = before > 0 && claims.episodes.is_some_and(|(_, to)| to > before);
+    (over && !titled && !reached).then_some(OtherYear {
+        year: first,
+        told_by: ToldBy::Start(last),
+    })
 }
 
 /// The year beside the title's name when it is none of the target's: the
@@ -402,7 +439,7 @@ pub(super) struct OtherYear {
 /// one of the user's alternate titles has. An earlier year says nothing of a
 /// target titled without one, nor does an earlier season's of any: groups
 /// write the first season's on a later one (`Show S02 (2013)`).
-pub(super) fn another_shows_year(franchise: &Franchise, claims: &Claims) -> Option<OtherYear> {
+fn another_name_year(franchise: &Franchise, claims: &Claims) -> Option<OtherYear> {
     let year = claims.name_year?;
     let entry = franchise.target();
     let by_alternate = titled_in(entry, &[Field::Alternates], year);
@@ -410,7 +447,10 @@ pub(super) fn another_shows_year(franchise: &Franchise, claims: &Claims) -> Opti
         return None;
     }
     if entry.end_year.is_some_and(|end| year > end + 1) {
-        return Some(OtherYear { year, titled: None });
+        return Some(OtherYear {
+            year,
+            told_by: ToldBy::End,
+        });
     }
     let earlier_season = franchise.entries().iter().any(|e| {
         e.on_chain && e.season_year == Some(year) && entry.season_year.is_some_and(|own| year < own)
@@ -425,7 +465,7 @@ pub(super) fn another_shows_year(franchise: &Franchise, claims: &Claims) -> Opti
         .filter(|&own| !(on_air && year > own))?;
     Some(OtherYear {
         year,
-        titled: Some(titled),
+        told_by: ToldBy::Title(titled),
     })
 }
 

@@ -672,6 +672,7 @@ pub(super) fn parse(title: &str) -> ParsedTitle {
         is_year(v, d).then_some(v as i32)
     });
     out.year_range = year_range(&ctx);
+    out.year_span = year_span(&ctx);
     if let Some(year) = name_year(&ctx) {
         out.name_year = Some(year.first);
         out.name_year_end = year.last;
@@ -815,6 +816,24 @@ fn year_range(ctx: &Ctx) -> bool {
         let year = |at: Option<usize>| at.and_then(|k| ctx.num(k)).filter(|&(v, d, _)| is_year(v, d));
         matches!((year(ctx.prev(i)), year(ctx.next(i))), (Some((a, _, _)), Some((b, _, _))) if a < b)
     })
+}
+
+/// `ParsedTitle::year_span`. Unlike [`year_range`], which makes a title a
+/// pack, it reads a spaced dash too (`(2016 - 2017)`).
+fn year_span(ctx: &Ctx) -> Option<(i32, i32)> {
+    let year = |k: usize| {
+        ctx.num(k)
+            .filter(|&(value, digits, _)| is_year(value, digits))
+            .map(|(value, ..)| value as i32)
+    };
+    let said = || (0..ctx.toks.len()).filter(|&i| !ctx.skip[i]);
+    let first = said()
+        .filter(|&i| matches!(ctx.toks[i].kind, Kind::RangeOp | Kind::SegDash))
+        .find_map(|i| {
+            let (first, last) = (year(ctx.prev(i)?)?, year(ctx.next(i)?)?);
+            (first < last).then_some(first)
+        })?;
+    Some((first, said().filter_map(year).max()?))
 }
 
 /// The year beside a title's name, as `ParsedTitle` has it.

@@ -943,6 +943,67 @@ fn an_older_series_pack_is_not_the_show_titled_with_a_year() {
     }
 }
 
+/// The years of a pack say what it can't hold, wherever the title writes them
+/// and whatever show it is. (Titles from Nyaa.)
+#[test]
+fn a_pack_over_before_the_series_began_is_not_the_series() {
+    const MONSTER: &str = "[V2] [JAP-ENG] Monster [2004-2005] COMPLETE (Series+Manga+OSTs+Extras) DVDRip x265 AC-3 DD 2.0 Kira [SEV]";
+    const MONSTER_TOO: &str = "[Anime Time] Monster (2004 - 2005) Complete [Dual Audio] [DVD][480p][HEVC 10bit x265][AAC][Eng Sub] [Batch]";
+    // The season numbers are the group's own: TVDB's eighth is of 2018.
+    const FAIRY_TAIL: &str = "[Judas] Fairy Tail (2009-2014) (Seasons 1-8 + OVAs) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)";
+    const FAIRY_TAIL_TOO: &str = "[Deadmau- RAWS] フェアリーテイル / Fairy Tail (2009-2016) [S01-02 + 9 OVAs] [Ep 01-277 of 277] (BDRip 1080p X264 TrueHD) [International Release]";
+    const FAIRY_TAIL_ALL: &str = "[Deadmau- RAWS] フェアリーテイル / Fairy Tail (2009-2019) [S01-03 + 9 OVAs] [Ep 01-328 of 328] (BDRip 1080p X264 TrueHD) (Batch) [International Release]";
+    const CATS_EYE: &str = "【BDMV】[キャッツ♥アイ] (CAT'S EYE) CAT'S♥EYE: Season 1 + 2 (1983-1984) (Discotek Media, US)";
+    const POKEMON_FILMS: &str =
+        "[YYDM-11FANS][Pocket_Monsters_Movies][BDRIP][1998-2014][1080P][X264-10bit_AACx2][MP4]";
+    const GINTAMA: &str =
+        "[Yousei-raws] Gintama S1- S4 銀魂 (2006-2010)  [DVDrip 760x576 x264 FLAC] + Subs";
+    // Its episodes go on to 316, the last of 2016, whatever its years say.
+    const GINTAMA_ALL: &str = "[AnimeRG] Gintama EP 001-316 (2006-2013) Gin Tama [BD-RIP] [WEB-RIP] [720p] [x265] [pseudo]";
+    const LOG_HORIZON: &str = "[EMBER] Log Horizon (2013-2021) (Season 1+2+3) [BDRip] [1080p Dual Audio HEVC 10 bits DD] (Batch)";
+
+    let graph = vendored().graph;
+    let index = graph.index();
+    let judge = |id: i64, title: &str| {
+        let franchise = index.franchise(id).expect("an entry of the graph");
+        identify::identify(&franchise, title)
+    };
+    for (id, title) in [
+        // "Golden Kamuy 2nd Season OVA", which has "Monster" as a synonym.
+        (124756, MONSTER),
+        (124756, MONSTER_TOO),
+        (99749, FAIRY_TAIL),
+        (99749, FAIRY_TAIL_TOO),
+        (139095, FAIRY_TAIL_TOO),
+        (139095, FAIRY_TAIL_ALL),
+        (184718, CATS_EYE),
+        (158871, POKEMON_FILMS),
+        (97889, GINTAMA),
+        (97889, GINTAMA_ALL),
+    ] {
+        let verdict = judge(id, title);
+        assert!(verdict.is_veto(), "{id}: {title}: {verdict:?}");
+    }
+    for (id, title) in [
+        (19, MONSTER),
+        (19, MONSTER_TOO),
+        (6702, FAIRY_TAIL),
+        (20626, FAIRY_TAIL),
+        (6702, FAIRY_TAIL_ALL),
+        (99749, FAIRY_TAIL_ALL),
+        (2043, CATS_EYE),
+        (918, GINTAMA),
+        (20996, GINTAMA_ALL),
+        (17265, LOG_HORIZON),
+    ] {
+        let verdict = judge(id, title);
+        assert!(
+            matches!(verdict, Verdict::Target | Verdict::Spans),
+            "{id}: {title}: {verdict:?}"
+        );
+    }
+}
+
 /// The remakes AniList links to the original only through another telling
 /// of it: Berserk (2016) follows the films, and the 2012 JoJo series is
 /// the prequel of the Stardust Crusaders one. Titles from Nyaa, each with

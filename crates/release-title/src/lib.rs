@@ -169,6 +169,12 @@ pub struct ParsedTitle {
     /// The year the span ends in when `name_year` starts one (`Show
     /// (1998-2013)`): a pack of everything of the name in between.
     pub name_year_end: Option<i32>,
+    /// A span of years wherever the title writes it, metadata before it or
+    /// not (`[JAP-ENG] Show [2004-2005]`, `[Complete] (2011-2015)`): from its
+    /// first year to the latest one in the title (`(1989-1990) + OVA
+    /// (1992)`). A disc or a post has one year, so nothing that began after
+    /// the span is in the pack.
+    pub year_span: Option<(i32, i32)>,
     /// Vertical resolution (1080 for `1080p` or `1920x1080`).
     pub resolution: Option<u32>,
     pub seasons: Seasons,
@@ -2285,6 +2291,54 @@ mod tests {
             ),
         ] {
             assert_eq!(years(title), expected, "{title}");
+        }
+    }
+
+    /// Real titles, but for those by `[Group]`.
+    #[test]
+    fn a_span_of_years_is_read_wherever_the_title_has_it() {
+        for (title, expected) in [
+            // Metadata ahead of the name, or between it and the years.
+            (
+                "[V2] [JAP-ENG] Monster [2004-2005] COMPLETE (Series+Manga+OSTs+Extras) DVDRip x265 AC-3 DD 2.0 Kira [SEV]",
+                Some((2004, 2005)),
+            ),
+            (
+                "[Deadmau- RAWS]  Yuru Yuri / ゆるゆり [S01-03 + OVA + Specials + Movie] [Complete] (2011-2015) BDRip",
+                Some((2011, 2015)),
+            ),
+            (
+                "【BDMV】[キャッツ♥アイ] (CAT'S EYE) CAT'S♥EYE: Season 1 + 2 (1983-1984) (Discotek Media, US)",
+                Some((1983, 1984)),
+            ),
+            // Beside the name, the dash spaced or not.
+            (
+                "[Anime Time] Monster (2004 - 2005) Complete [Dual Audio] [DVD][480p][HEVC 10bit x265][AAC][Eng Sub] [Batch]",
+                Some((2004, 2005)),
+            ),
+            (
+                "Dragon Ball (TV Series 1986–1989) DVD9 RETAIL",
+                Some((1986, 1989)),
+            ),
+            // A later year the title gives is in the pack as well.
+            (
+                "[MrManager] Patlabor - The TV Series (1989-1990) + The New Files OVA (1990-1992) BDRemux (Dual Audio)",
+                Some((1989, 1992)),
+            ),
+            (
+                "[Group] Show Name (2013-2015) + Movie (2018) [1080p]",
+                Some((2013, 2018)),
+            ),
+            // One year, a date, and numbers that are no years.
+            ("[Pokefans] Pocket Monsters (2019) 01-40", None),
+            ("[Group] Show Name (2019) - 2023 [1080p]", None),
+            (
+                "[CMEN][2019.12.03][BDMV] K-ON! (けいおん!) ULTIMATE COLLECTION",
+                None,
+            ),
+            ("[Group] Show Name 1100-1104 [BD 2019]", None),
+        ] {
+            assert_eq!(super::parse(title).year_span, expected, "{title}");
         }
     }
 

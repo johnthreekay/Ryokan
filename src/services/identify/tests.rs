@@ -2587,6 +2587,42 @@ fn a_year_that_can_be_the_titled_series_own_rules_nothing_out() {
     assert!(!identify(&named, title).is_veto());
 }
 
+#[test]
+fn a_pack_over_before_the_series_began_holds_nothing_of_it() {
+    let g = graph(&[tv(1, "Blue Summer", "", 12, 2018)], &[]);
+    let Verdict::Rival(rival) = verdict(&g, 1, "[Group] Blue Summer [2004-2005] Complete [DVD]")
+    else {
+        panic!("a pack of 2004 and 2005 is not the series of 2018");
+    };
+    assert_eq!(
+        (rival.entry, rival.title.as_str(), rival.reason.as_str()),
+        (
+            None,
+            "Blue Summer (2004)",
+            "the title says 2004 to 2005, before Blue Summer began"
+        )
+    );
+    assert!(verdict(&g, 1, "[Group] Blue Summer (2004 - 2016) [BD]").is_veto());
+    for title in [
+        // The year before is a premiere in December, as elsewhere.
+        "[Group] Blue Summer (2016-2017) [BD]",
+        "[Group] Blue Summer (2004-2018) [BD]",
+        // A later year beside the span is in the pack.
+        "[Group] Blue Summer (2004-2005) + (2018) [BD]",
+        // One year is the first season's by habit.
+        "[Group] Blue Summer (2004) Complete [DVD]",
+    ] {
+        assert_eq!(verdict(&g, 1, title), Verdict::Target, "{title}");
+    }
+
+    let title = "[Group] Blue Summer [2004-2005] Complete [DVD]";
+    let named = g.build(1, &["Blue Summer (2005)".to_string()]).unwrap();
+    assert_eq!(identify(&named, title), Verdict::Target);
+    let mut undated = g;
+    undated.nodes[0].season_year = None;
+    assert_eq!(verdict(&undated, 1, title), Verdict::Target);
+}
+
 /// The three series AniList calls Pocket Monsters, all seasons of one show
 /// of 1997 on TVDB. Nothing links the 2023 one to the others, and a library
 /// that holds them brings them together. The 2019 one is on the chain of the

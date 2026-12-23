@@ -14379,3 +14379,62 @@ async fn the_batch_button_leaves_a_short_named_shows_sequel() {
         );
     }
 }
+
+/// The discs of the first Cat's Eye have the remake's name and say `Season 1`,
+/// so only their years tell the two apart. Fairy Tail's last series still gets
+/// its own pack, and its first the one whose years are its own.
+#[tokio::test]
+async fn the_batch_button_leaves_a_pack_over_before_the_series_began() {
+    const FAIRY_TAIL: [Part; 3] = [
+        part(6702, "FAIRY TAIL", "Fairy Tail", 175, 2009, (1, 0)),
+        part(
+            20626,
+            "FAIRY TAIL (2014)",
+            "Fairy Tail Series 2",
+            102,
+            2014,
+            (5, 0),
+        ),
+        part(
+            99749,
+            "FAIRY TAIL (2018)",
+            "Fairy Tail Final Season",
+            51,
+            2018,
+            (8, 0),
+        ),
+    ];
+    const CATS_EYE: [Part; 1] = [part(
+        184718,
+        "Cat's♥Eye (2025)",
+        "Cat's Eye (2025)",
+        12,
+        2025,
+        (1, 0),
+    )];
+    let _gate = ENV_LOCK.lock().await;
+    let pack = |title, seeders| Pack {
+        title,
+        seeders,
+        files: None,
+    };
+    const JUDAS: &str = "[Judas] Fairy Tail (2009-2014) (Seasons 1-8 + OVAs) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)";
+    const DISCS: &str = "【BDMV】[キャッツ♥アイ] (CAT'S EYE) CAT'S♥EYE: Season 1 + 2 (1983-1984) (Discotek Media, US)";
+    let own = "(unofficial)[HorribleSubs] Fairy Tail Final Season Batch 1080p";
+    for (chain, at, packs, grabbed) in [
+        (&FAIRY_TAIL[..], 2, vec![pack(JUDAS, 900)], vec![]),
+        (&CATS_EYE[..], 0, vec![pack(DISCS, 900)], vec![]),
+        // What is the series' own is still taken, the pack for the first one.
+        (
+            &FAIRY_TAIL[..],
+            2,
+            vec![pack(JUDAS, 900), pack(own, 3)],
+            vec![1],
+        ),
+        (&FAIRY_TAIL[..], 0, vec![pack(JUDAS, 900)], vec![0]),
+    ] {
+        let pressed = press_search_batch(chain, at, &packs).await;
+        let id = chain[at].id;
+        assert_eq!(pressed.grabbed, grabbed, "{id}: {:?}", pressed.refused);
+    }
+}
