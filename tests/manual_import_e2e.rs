@@ -3727,6 +3727,232 @@ mod imports {
         stop_franchises().await;
     }
 
+    /// MAL id, title, English title, type, episodes, year.
+    type MalEntry = (
+        i64,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<i32>,
+        i32,
+    );
+
+    /// AniList down, and MAL answering every search with `entries`. The
+    /// caller keeps the server.
+    async fn only_mal(anilist_mock: &MockServer, entries: &[MalEntry]) -> MockServer {
+        // MAL's answers are kept there too.
+        anilist::clear_search_cache_for_tests();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .with_priority(1)
+            .mount(anilist_mock)
+            .await;
+        let data: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(id, title, english, kind, episodes, year)| {
+                json!({
+                    "mal_id": id,
+                    "title": title,
+                    "title_english": english,
+                    "type": kind,
+                    "status": "Finished Airing",
+                    "episodes": episodes,
+                    "year": year,
+                })
+            })
+            .collect();
+        let mal_mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/anime"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": data })))
+            .mount(&mal_mock)
+            .await;
+        unsafe {
+            std::env::set_var("JIKAN_API_BASE", mal_mock.uri());
+        }
+        mal_mock
+    }
+
+    async fn stop_only_mal() {
+        anilist::clear_search_cache_for_tests();
+        // Not unset, as in `stop_franchises`.
+        unsafe {
+            std::env::set_var("JIKAN_API_BASE", "http://127.0.0.1:9");
+        }
+        stop_franchises().await;
+    }
+
+    const STEEL_BALL_RUN: MalEntry = (
+        61469,
+        "Steel Ball Run: JoJo no Kimyou na Bouken",
+        "Steel Ball Run: JoJo's Bizarre Adventure",
+        "ONA",
+        None,
+        2026,
+    );
+    /// What MAL answers with beside [`STEEL_BALL_RUN`], in its order.
+    const OTHER_JOJO: [MalEntry; 4] = [
+        (
+            14719,
+            "JoJo no Kimyou na Bouken (TV)",
+            "JoJo's Bizarre Adventure (2012)",
+            "TV",
+            Some(26),
+            2012,
+        ),
+        (
+            20899,
+            "JoJo no Kimyou na Bouken Part 3: Stardust Crusaders",
+            "JoJo's Bizarre Adventure: Stardust Crusaders",
+            "TV",
+            Some(24),
+            2014,
+        ),
+        (
+            666,
+            "JoJo no Kimyou na Bouken",
+            "JoJo's Bizarre Adventure",
+            "OVA",
+            Some(6),
+            1993,
+        ),
+        (
+            665,
+            "JoJo no Kimyou na Bouken: Adventure",
+            "JoJo's Bizarre Adventure",
+            "OVA",
+            Some(7),
+            2000,
+        ),
+    ];
+
+    fn put_steel_ball_run(l: &Library) {
+        for name in [
+            "02 [1080p NF WEB-DL AVC AAC][MultiSub][78128421]",
+            "03 [1080p NF WEB-DL AVC AAC][MultiSub][A4673D2C]",
+            "04 [1080p NF WEB-DL AVC AAC][MultiSub][CE60799F]",
+            "05 [1080p NF WEB-DL AVC AAC][MultiSub][9867D87D]",
+            "06 [1080p NF WEB-DL AVC AAC][MultiSub][95DE4991]",
+        ] {
+            put(&l.src.join(format!(
+                "[Erai-raws] JoJo no Kimyou na Bouken - Steel Ball Run - {name}.mkv"
+            )));
+        }
+    }
+
+    /// MAL has the show's name the other way round, and an OVA is called
+    /// what the files begin with.
+    #[tokio::test]
+    async fn a_match_from_mal_is_found_by_its_name_turned_around() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let anilist_mock = start_franchises().await;
+        let mut answer = vec![STEEL_BALL_RUN];
+        answer.extend(OTHER_JOJO);
+        let _mal_mock = only_mal(&anilist_mock, &answer).await;
+        let l = library().await;
+        put_steel_ball_run(&l);
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        assert_eq!(s.groups.len(), 1);
+        let g = &s.groups[0];
+        assert_eq!(g.picked().map(|e| e.id), Some(-61469));
+        assert!(!g.low_confidence, "its whole name is no guess");
+        assert!(g.files.iter().all(|f| f.selected));
+        assert_eq!(confirm(&l, id).await.files_written, 5);
+        assert_eq!(completed(&l, -61469).await, [2, 3, 4, 5, 6]);
+        stop_only_mal().await;
+    }
+
+    /// The same files when MAL's answer leaves the show out. The best of the
+    /// rest is another series, and an import must not make it.
+    #[tokio::test]
+    async fn a_doubtful_match_from_mal_is_left_unticked() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let anilist_mock = start_franchises().await;
+        let _mal_mock = only_mal(&anilist_mock, &OTHER_JOJO).await;
+        let l = library().await;
+        put_steel_ball_run(&l);
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let group = || {
+            let s = session::get(&l.state.import_sessions, &id).unwrap();
+            s.groups[0].clone()
+        };
+        let g = group();
+        assert_eq!(g.picked().map(|e| e.id), Some(-666));
+        assert!(g.low_confidence && !g.skipped, "one to check");
+        assert!(g.files.iter().all(|f| !f.selected));
+        // Another match has them ticked again.
+        manual_import::pick_by_id(&l.state, &id, 0, -14719)
+            .await
+            .unwrap();
+        assert!(group().files.iter().all(|f| f.selected));
+        manual_import::pick_by_id(&l.state, &id, 0, -666)
+            .await
+            .unwrap();
+        assert_eq!(confirm(&l, id).await.files_written, 0);
+        assert!(videos(&l.media).is_empty());
+        let made = series::get_by_anilist_id(&l.state.db, -666).await.unwrap();
+        assert!(made.is_none());
+        stop_only_mal().await;
+    }
+
+    /// MAL's name says no season 6, so the row is unticked. Ticking it takes
+    /// the files.
+    #[tokio::test]
+    async fn a_later_season_from_mal_is_taken_by_ticking_its_row() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let anilist_mock = start_franchises().await;
+        let _mal_mock = only_mal(&anilist_mock, &[STEEL_BALL_RUN]).await;
+        let l = library().await;
+        for n in [11, 12] {
+            put(&l.src.join(format!(
+                "[DKB] Steel Ball Run: JoJo no Kimyou na Bouken - S06E{n} [1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs][weekly].mkv"
+            )));
+        }
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        let g = &s.groups[0];
+        assert_eq!(g.picked().map(|e| e.id), Some(-61469));
+        assert!(g.low_confidence && g.skipped, "one to check");
+        session::update(&l.state.import_sessions, &id, |s| {
+            s.groups[0].skipped = false;
+        });
+        assert_eq!(confirm(&l, id).await.files_written, 2);
+        stop_only_mal().await;
+    }
+
+    /// A number past the end puts that file in doubt, not the match.
+    #[tokio::test]
+    async fn a_match_from_mal_keeps_the_files_of_its_own_season() {
+        let _gate = ENV_LOCK.lock().await;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let anilist_mock = start_franchises().await;
+        let first_season = (50265, "Spy x Family", "Spy x Family", "TV", Some(12), 2022);
+        let _mal_mock = only_mal(&anilist_mock, &[first_season]).await;
+        let l = library().await;
+        put(&l
+            .src
+            .join("[SubsPlease] Spy x Family - 07 (1080p) [AA592311].mkv"));
+        put(&l
+            .src
+            .join("[SubsPlease] Spy x Family - 32 (1080p) [DA259138].mkv"));
+
+        let id = scan(&l, ImportMode::Copy).await;
+        let s = session::get(&l.state.import_sessions, &id).unwrap();
+        let g = &s.groups[0];
+        assert_eq!(g.picked().map(|e| e.id), Some(-50265));
+        assert!(g.low_confidence);
+        let ticks: Vec<_> = g.files.iter().map(|f| (f.episode, f.selected)).collect();
+        assert_eq!(ticks, [(Some(7), true), (Some(32), false)]);
+        stop_only_mal().await;
+    }
+
     /// What an import of `files` leaves under the media root and which
     /// episodes of `id` it holds, with `have` imported first.
     async fn imported(id: i64, have: &[&str], files: &[&str]) -> (Vec<String>, Vec<i32>, usize) {

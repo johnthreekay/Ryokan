@@ -142,7 +142,8 @@ pub struct CandidateFile {
     /// Unticked in the preview means "leave this file alone".
     pub selected: bool,
     /// The entry id of the match the scan unticked the file for
-    /// ([`untick_unsure`], `mapping::untick_unplaced`), dropped once the
+    /// ([`untick_unsure`], [`untick_a_weak_mal_match`],
+    /// `mapping::untick_unplaced`), dropped once the
     /// user ticks or unticks it by hand.
     pub unticked_for: Option<i64>,
     /// The episode number as parsed, when `episode` was renumbered.
@@ -960,8 +961,9 @@ pub async fn match_groups(
             for g in &mut resolved {
                 g.low_confidence |= names_do_not_fit(g)
                     || is_named_over_a_bracket(g)
-                    || mapping::runs_past_the_end(g)
                     || g.picked().is_some_and(|e| is_unlike_its_note(g, e));
+                untick_a_weak_mal_match(g);
+                g.low_confidence |= mapping::runs_past_the_end(g);
             }
             (i, size, resolved)
         })
@@ -1196,6 +1198,22 @@ fn names_do_not_fit(g: &SeriesGroup) -> bool {
                 !f.is_special_of(entry)
                     && release_title::parse(&f.file_name).extra_number(&anchors) != ExtraNumber::No
             })
+}
+
+/// Untick the files of a flagged match from the MAL fallback. No resolver
+/// checks one, so where the names leave it in doubt nothing else vouches for
+/// it, and an import would make the wrong series.
+///
+/// Numbers past the last episode are no such doubt: only those files are
+/// unticked ([`mapping::doubt_a_mal_match`]). An unticked row imports nothing
+/// as it is, and ticking it has to be enough to take its files.
+fn untick_a_weak_mal_match(g: &mut SeriesGroup) {
+    let weak = g
+        .picked()
+        .filter(|e| e.id <= 0 && g.low_confidence && !g.skipped);
+    if let Some(entry) = weak.cloned() {
+        g.files.iter_mut().for_each(|f| f.untick_for(&entry));
+    }
 }
 
 /// Whether a group's files have no more for a name than a folder above a

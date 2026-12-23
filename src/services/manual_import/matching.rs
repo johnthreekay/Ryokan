@@ -303,6 +303,28 @@ pub fn similarity(a: &str, b: &str) -> f32 {
     if contained { lev.max(0.85) } else { lev }
 }
 
+/// True when the two are one name with the parts around a colon or a dash the
+/// other way round (`JoJo no Kimyou na Bouken - Steel Ball Run`, on MAL
+/// `Steel Ball Run: JoJo no Kimyou na Bouken`). One of them has to have the
+/// separator.
+fn is_turned_around(a: &str, b: &str) -> bool {
+    let turns_into = |name: &str, other: &str| {
+        let other = normalize_title(other);
+        [": ", " - "].iter().any(|separator| {
+            name.match_indices(separator).any(|(at, _)| {
+                let (first, second) = (&name[..at], &name[at + separator.len()..]);
+                normalize_title(&format!("{second} {first}")) == other
+            })
+        })
+    };
+    turns_into(a, b) || turns_into(b, a)
+}
+
+/// True when one of the entry's names is `title` turned around.
+fn is_called_turned_around(title: &str, entry: &AnimeEntry) -> bool {
+    title_slots(entry).any(|slot| is_turned_around(title, slot))
+}
+
 fn best_slot_similarity(title: &str, entry: &AnimeEntry) -> f32 {
     [
         &entry.title_romaji,
@@ -467,6 +489,11 @@ pub fn rank_noted(
 /// like the files is raised above the other. It is also spared the strike
 /// for a later season, since `K-ON!!` is `K-ON! Season 2` in English. A
 /// season the files state decides instead.
+///
+/// A name that is the title turned around counts as the whole title, unless
+/// a result has the title as the files write it, or nearly. Two shows can have
+/// each other's name turned around (`Koukaku Kidoutai: THE GHOST IN THE SHELL`
+/// and the film `GHOST IN THE SHELL: Koukaku Kidoutai`).
 pub fn rank_entries(input: &RankInput<'_>, entries: Vec<AnimeEntry>) -> Vec<AnimeEntry> {
     let name = normalize_title(input.title);
     let states_season = input.season.is_some_and(|n| n > 1);
@@ -475,8 +502,15 @@ pub fn rank_entries(input: &RankInput<'_>, entries: Vec<AnimeEntry>) -> Vec<Anim
         && entries.iter().any(|e| {
             !named_exactly(input.title, e) && title_slots(e).any(|s| normalize_title(s) == name)
         });
+    // A name that is only the start of the title is 0.85 like it.
+    let as_written = entries
+        .iter()
+        .flat_map(title_slots)
+        .any(|slot| normalize_title(slot).contains(&name) || similarity(input.title, slot) > 0.85);
     let raised = |e: &AnimeEntry| {
-        if !told_apart || !named_exactly(input.title, e) {
+        if !as_written && !states_season && is_called_turned_around(input.title, e) {
+            1.0 - best_slot_similarity(input.title, e)
+        } else if !told_apart || !named_exactly(input.title, e) {
             0.0
         } else if entry_season_marker(e).is_some_and(|n| n > 1) {
             0.30
@@ -580,7 +614,8 @@ pub fn put_the_show_first(input: &RankInput<'_>, numbered: bool, ranked: &mut [A
 }
 
 /// True when the top pick deserves a "check this" flag: no substantive
-/// token shared with the parsed title, or a weak best similarity.
+/// token shared with the parsed title, or a weak best similarity that is not
+/// only the order of the name's parts.
 pub fn is_low_confidence(title: &str, entry: &AnimeEntry) -> bool {
     let shares = [
         &entry.title_romaji,
@@ -589,7 +624,7 @@ pub fn is_low_confidence(title: &str, entry: &AnimeEntry) -> bool {
     ]
     .iter()
     .any(|slot| !slot.is_empty() && share_substantive_token(title, slot));
-    !shares || best_slot_similarity(title, entry) < 0.45
+    !shares || best_slot_similarity(title, entry) < 0.45 && !is_called_turned_around(title, entry)
 }
 
 pub(crate) fn title_slots(entry: &AnimeEntry) -> impl Iterator<Item = &str> {
@@ -1844,6 +1879,126 @@ mod tests {
         assert!(!names_over("K-ON", &k_on_2, &["K-ON!", "けいおん!"]));
         // The first entry may be called that too.
         assert!(!names_over("K-ON!!", &k_on_2, &["K-ON!", "K-ON!!"]));
+    }
+
+    /// MAL's answers for the two shows, with its titles and in its order.
+    #[test]
+    fn a_name_turned_around_is_the_whole_name() {
+        let jojo = |id: i64, part: &str, format: &str, year: i32| {
+            let (romaji, english) = ("JoJo no Kimyou na Bouken", "JoJo's Bizarre Adventure");
+            entry(
+                id,
+                &format!("{romaji}{part}"),
+                &format!("{english}{part}"),
+                format,
+                Some(year),
+            )
+        };
+        let steel_ball_run = entry(
+            61469,
+            "Steel Ball Run: JoJo no Kimyou na Bouken",
+            "Steel Ball Run: JoJo's Bizarre Adventure",
+            "ONA",
+            Some(2026),
+        );
+        let results = vec![
+            steel_ball_run.clone(),
+            jojo(14719, " (TV)", "TV", 2012),
+            jojo(37991, " Part 5: Ougon no Kaze", "TV", 2018),
+            jojo(20899, " Part 3: Stardust Crusaders", "TV", 2014),
+            jojo(666, "", "OVA", 1993),
+            jojo(665, ": Adventure", "OVA", 2000),
+            jojo(48661, " Part 6: Stone Ocean", "ONA", 2021),
+            jojo(3603, ": Phantom Blood", "MOVIE", 2007),
+        ];
+        let first = |title: &str, season: Option<i32>, file_count: usize, of: &[AnimeEntry]| {
+            let input = RankInput {
+                title,
+                season,
+                year: None,
+                file_count,
+            };
+            rank_entries(&input, of.to_vec())[0].id
+        };
+        // Another query has it near the end.
+        let mut late = results.clone();
+        late.rotate_left(1);
+        for title in [
+            "JoJo no Kimyou na Bouken - Steel Ball Run",
+            "JoJo no Kimyou na Bouken Steel Ball Run",
+            "JoJo's Bizarre Adventure: Steel Ball Run",
+            "Steel Ball Run - JoJo no Kimyou na Bouken",
+        ] {
+            for files in [1, 5] {
+                assert_eq!(first(title, None, files, &results), 61469, "{title}");
+                assert_eq!(first(title, None, files, &late), 61469, "{title}");
+            }
+            assert!(!is_low_confidence(title, &steel_ball_run), "{title}");
+        }
+        assert_eq!(first("JoJo no Kimyou na Bouken", None, 6, &results), 666);
+        // The entry says nothing of a second season, so its name is no proof.
+        let title = "JoJo no Kimyou na Bouken - Steel Ball Run";
+        assert_ne!(first(title, Some(2), 5, &results), 61469);
+
+        // On AniList, where the main series is called the second half.
+        let diaries = entry(
+            116741,
+            "Tensei Shitara Slime Datta Ken: Tensura Nikki",
+            "The Slime Diaries",
+            "TV",
+            Some(2021),
+        );
+        let slime = entry(
+            101280,
+            "Tensei Shitara Slime Datta Ken",
+            "That Time I Got Reincarnated as a Slime",
+            "TV",
+            Some(2018),
+        );
+        let title = "Tensura Nikki - Tensei Shitara Slime Datta Ken";
+        assert_eq!(first(title, None, 12, &[slime, diaries]), 116741);
+
+        // Two entries with each other's name: the order tells them apart,
+        // also where the files leave a word out.
+        let promos = entry(
+            35300,
+            "Magia Record: Mahou Shoujo Madoka☆Magica Gaiden PVs",
+            "Puella Magi Madoka Magica Side Story: Magia Record",
+            "PV",
+            Some(2016),
+        );
+        let series = entry(
+            38256,
+            "Magia Record: Mahou Shoujo Madoka☆Magica Gaiden",
+            "Magia Record: Puella Magi Madoka Magica Side Story",
+            "TV",
+            Some(2020),
+        );
+        let title = "Magia Record - Puella Magi Madoka Magica Side Story";
+        for results in [[&promos, &series], [&series, &promos]] {
+            let results = results.map(Clone::clone);
+            assert_eq!(first(title, None, 1, &results), 38256);
+        }
+        let series = entry(
+            177699,
+            "Koukaku Kidoutai: THE GHOST IN THE SHELL",
+            "THE GHOST IN THE SHELL",
+            "TV",
+            Some(2026),
+        );
+        let film = entry(
+            43,
+            "GHOST IN THE SHELL: Koukaku Kidoutai",
+            "Ghost in the Shell",
+            "MOVIE",
+            Some(1995),
+        );
+        let title = "Koukaku Kidoutai - Ghost in the Shell";
+        assert_eq!(first(title, None, 2, &[series, film]), 177699);
+        let part = entry(1, "Show Name: Subtitle - 1st Stage", "", "TV", None);
+        let other = entry(2, "Subtitle: Show Name", "", "TV", None);
+        let title = "Show Name - Subtitle";
+        assert_eq!(first(title, None, 5, &[part, other]), 1);
     }
 
     #[test]
