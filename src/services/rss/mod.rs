@@ -1,6 +1,7 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    ops::ControlFlow,
     sync::{Arc, LazyLock},
 };
 
@@ -1094,6 +1095,17 @@ impl SeriesMeta {
         self.franchise
             .as_ref()
             .is_some_and(|franchise| identify::tied_entry(franchise, &parsed.title).is_some())
+    }
+
+    /// Whether the title's name is one of the row's by `same`
+    /// ([`identify::is_the_name_of`], [`identify::is_the_show_of`]).
+    fn is_called_as(
+        &self,
+        title: &release_title::ParsedTitle,
+        same: fn(&str, &str) -> bool,
+    ) -> bool {
+        let mut names = title.series_title.iter().flat_map(|t| t.split(" / "));
+        names.any(|name| self.aliases.iter().any(|alias| same(name, alias)))
     }
 
     /// Whether the row's own names say it is a part after the first
@@ -4548,8 +4560,9 @@ fn is_finished_status(status: &str) -> bool {
 
 /// Tie-break between equal match scores: exact alias, the item's own
 /// season (for a pack of several, [`InPack`]), episodes within the series'
-/// known count, a series with something out, then the oldest row.
-type MatchTie = (bool, u8, bool, bool, std::cmp::Reverse<i64>);
+/// known count, then a series with something out. [`settle_tie`] has the
+/// rows this leaves equal.
+type MatchTie = (bool, u8, bool, bool);
 
 /// What a series is to a pack of several seasons, the best match last.
 /// The import places the files of the first season it holds and leaves
@@ -4635,16 +4648,28 @@ fn first_season_of_pack(title: &release_title::ParsedTitle) -> Option<i32> {
     seasons().min().filter(|_| seasons().count() > 1)
 }
 
+#[cfg(test)]
 fn best_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> Option<MatchResult> {
     best_series_match_among(item, all_meta, |_| true)
 }
 
-/// The best match among the rows `may_match` admits.
+/// The best match among the rows `may_match` admits, the oldest row of a tie.
 fn best_series_match_among(
     item: &RssItem,
     all_meta: &[SeriesMeta],
     may_match: impl Fn(&SeriesMeta) -> bool,
 ) -> Option<MatchResult> {
+    let best = best_series_matches_among(item, all_meta, may_match);
+    best.into_iter().next().map(|(_, result)| result)
+}
+
+/// The rows `may_match` admits that match best, all of them alike, the
+/// oldest first.
+fn best_series_matches_among<'a>(
+    item: &RssItem,
+    all_meta: &'a [SeriesMeta],
+    may_match: impl Fn(&SeriesMeta) -> bool,
+) -> Vec<(&'a SeriesMeta, MatchResult)> {
     let parsed = parse_release(item);
     let item_tokens = auto_search::token_set(&parsed.normalized_title);
     let item_core_tokens = auto_search::token_set(&parsed.core_title);
@@ -4658,24 +4683,30 @@ fn best_series_match_among(
         collapsed_core: &parsed.collapsed_core_title,
     };
 
-    let mut best: Option<(f32, MatchTie, MatchResult)> = None;
+    let mut best: Option<(f32, MatchTie)> = None;
+    let mut matches = Vec::new();
     for meta in all_meta.iter().filter(|meta| may_match(meta)) {
         let Some((score, tie, result)) = match_against(&parsed, &item_view, meta, all_meta) else {
             continue;
         };
-        let better = match &best {
-            None => true,
-            Some((best_score, best_tie, _)) => {
-                score > *best_score + f32::EPSILON
-                    || ((score - *best_score).abs() <= f32::EPSILON && tie > *best_tie)
+        let rank = best.map_or(Ordering::Greater, |(best_score, best_tie)| {
+            if (score - best_score).abs() > f32::EPSILON {
+                score.total_cmp(&best_score)
+            } else {
+                tie.cmp(&best_tie)
             }
-        };
-        if better {
-            best = Some((score, tie, result));
+        });
+        if rank == Ordering::Less {
+            continue;
         }
+        if rank == Ordering::Greater {
+            best = Some((score, tie));
+            matches.clear();
+        }
+        matches.push((meta, result));
     }
-
-    best.map(|(_, _, result)| result)
+    matches.sort_by_key(|(meta, _)| meta.series.id);
+    matches
 }
 
 /// One row's match for a release: its season- and episode-adjusted
@@ -4796,12 +4827,11 @@ fn match_against(
     }
     // Ties: an exact alias (an entry name is not one), then the item's
     // own season (the first of a pack of several), then episodes this
-    // series can place, then the oldest row. A season tag is taken as
-    // written, so a number past the series' known count (`S01E06` for
-    // one-episode Steel Ball Run 1st STAGE) places nothing: the row that
-    // shares the alias and holds that episode wins the tie. Before the
-    // oldest row, one with something out: an announced cour that was
-    // added first would hold back every weekly of the cour on the air.
+    // series can place. A season tag is taken as written, so a number past
+    // the series' known count (`S01E06` for one-episode Steel Ball Run 1st
+    // STAGE) places nothing: the row that shares the alias and holds that
+    // episode wins the tie. Last, one with something out: an announced cour
+    // would hold back every weekly of the cour on the air.
     // An episode 0 is no number past the count. Else `S3 - 00` is the
     // announced cour's, which has no count to be past.
     let placed = !resolved_eps.is_empty()
@@ -4817,7 +4847,6 @@ fn match_against(
         ),
         placed,
         meta.out_before_start != Some(0),
-        std::cmp::Reverse(meta.series.id),
     );
     let result = MatchResult {
         series: meta.series.clone(),
@@ -4859,6 +4888,185 @@ impl SeriesMatch {
     }
 }
 
+/// Which of the rows that match a release alike it goes to: the match to
+/// judge further, or the answer. Which one was added first says nothing.
+///
+/// - Not a row whose import can't take the pack (`joins_a_pack_late`).
+/// - The row whose own franchise says the release is its. Not by a year
+///   behind a season tag, which can be the disc's, when the other's
+///   can't tell the two apart (`Tokyo Ghoul S01E05 (2015)`).
+/// - With none, the one another of them says it is: `WORKING!!!` could be
+///   the first season's to the third, and is the third's to the first two.
+///   None of them when it has the full name of an entry that is no row
+///   here. Then the rows whose franchise names no other entry.
+/// - The row of the part the title names, the first of several, or no later
+///   part where it names none: `Show S4 - 23` is not "Show 4th Season Part
+///   3".
+/// - The series of a title that adds its specials (`Show + Specials`).
+/// - The show of the title's name that began in the year beside it
+///   (`Ranma1-2 2024 S01`). Else the one titled just that, which a season
+///   tag with no year leaves open.
+/// - A series rather than its film or OVA when the title says neither.
+/// - The first film of a pack that holds them all.
+///
+/// Rows still alike are Sonarr's ambiguous release, and neither takes it.
+fn settle_tie(mut tied: Vec<(&SeriesMeta, MatchResult)>) -> ControlFlow<SeriesMatch, MatchResult> {
+    if tied.len() < 2 {
+        return match tied.pop() {
+            Some((_, only)) => ControlFlow::Continue(only),
+            None => ControlFlow::Break(SeriesMatch::None),
+        };
+    }
+    let title = tied[0].1.parsed.title.clone();
+    let mut sides: Vec<TiedRow<'_>> = tied
+        .into_iter()
+        .map(|(row, found)| TiedRow {
+            row,
+            found,
+            verdict: row
+                .franchise
+                .as_ref()
+                .map(|f| identify::identify_parsed(f, &title)),
+        })
+        .collect();
+    let year = title.name_year.filter(|_| !title.name_year_after_film);
+    let is_of_the_year = |s: &TiedRow<'_>| year.is_some() && s.row.series.season_year == year;
+
+    prefer(&mut sides, |s| !s.row.joins_a_pack_late(&title));
+    let only_by_year: HashSet<i64> = sides
+        .iter()
+        .filter(|s| !title.seasons.numbers.is_empty() && is_of_the_year(s))
+        .filter(|s| sides.iter().any(|o| !is_of_the_year(o) && o.ties_with(s)))
+        .map(|s| s.row.series.id)
+        .collect();
+    prefer(&mut sides, |s| {
+        matches!(s.verdict, Some(identify::Verdict::Target))
+            && !only_by_year.contains(&s.row.series.id)
+    });
+    let named: Vec<usize> = (0..sides.len())
+        .filter(|&i| !sides[i].is_anothers() && sides.iter().any(|s| s.gives_to(&sides[i])))
+        .collect();
+    if let [named] = named[..] {
+        return ControlFlow::Break(SeriesMatch::Found(sides.swap_remove(named).found));
+    }
+    // The release has the full name of an entry that is none of these rows: a
+    // row that can't tell the two apart is no better for that.
+    let of_no_row =
+        |s: &TiedRow<'_>| s.is_named_as_another() && !sides.iter().any(|other| s.gives_to(other));
+    if let Some(at) = sides.iter().position(of_no_row) {
+        return ControlFlow::Continue(sides.swap_remove(at).found);
+    }
+    prefer(&mut sides, |s| !s.is_anothers());
+    // All of them another entry's: the caller looks for its row.
+    if sides[0].is_anothers() {
+        return ControlFlow::Continue(sides.swap_remove(0).found);
+    }
+    // Of a pack of several parts, the first it holds.
+    let seasons = &title.seasons;
+    let part = seasons.parts.iter().min().copied().or(seasons.part);
+    prefer(&mut sides, |s| {
+        match part.filter(|_| !seasons.part_is_volume) {
+            Some(part) if part > 1 => s.row.named_parts.contains(&part),
+            _ => !s.row.is_later_part(),
+        }
+    });
+    if title.includes_specials && !title.special {
+        prefer(&mut sides, |s| {
+            auto_search::can_be_a_season(&s.row.series.format, s.row.series.episodes)
+        });
+    }
+    let is_dated =
+        |s: &TiedRow<'_>| is_of_the_year(s) && s.row.is_called_as(&title, identify::is_the_show_of);
+    if sides.iter().any(is_dated) {
+        prefer(&mut sides, is_dated);
+    } else if year.is_some() || title.seasons.numbers.is_empty() {
+        prefer(&mut sides, |s| {
+            s.row.is_called_as(&title, identify::is_the_name_of)
+        });
+    }
+    if !title.special && !title.movie {
+        prefer(&mut sides, |s| {
+            auto_search::can_be_a_season(&s.row.series.format, s.row.series.episodes)
+        });
+    }
+    if title.is_batch() && sides.iter().all(|s| is_one_episode(&s.row.series)) {
+        let first = |s: &TiedRow<'_>| {
+            (
+                s.row.series.season_year.unwrap_or(i32::MAX),
+                s.row.series.anilist_id,
+            )
+        };
+        sides.sort_by_key(first);
+        sides.truncate(1);
+    }
+    let other = sides.get(1).map(|other| other.row.series.title.clone());
+    let winner = sides.swap_remove(0).found;
+    match other {
+        None => ControlFlow::Continue(winner),
+        Some(other) => ControlFlow::Break(SeriesMatch::Tied {
+            winner,
+            reason: format!("Fits {other} as well, also in the library"),
+        }),
+    }
+}
+
+/// One of the rows [`settle_tie`] decides between.
+struct TiedRow<'a> {
+    row: &'a SeriesMeta,
+    found: MatchResult,
+    /// What the row's own franchise makes of the release. `None` with no
+    /// cached metadata.
+    verdict: Option<identify::Verdict>,
+}
+
+impl TiedRow<'_> {
+    fn is_anothers(&self) -> bool {
+        matches!(self.verdict, Some(identify::Verdict::Rival(_)))
+    }
+
+    /// Whether the release has the full name of another entry of the row's
+    /// franchise.
+    fn is_named_as_another(&self) -> bool {
+        matches!(
+            &self.verdict,
+            Some(identify::Verdict::Rival(rival)) if rival.tier == identify::Tier::NamesFully
+        )
+    }
+
+    /// Whether entry `entry` of the row's franchise is `other`.
+    fn is_other(&self, entry: i64, other: &TiedRow<'_>) -> bool {
+        self.row
+            .franchise
+            .as_ref()
+            .is_some_and(|f| is_entry(&other.row.series, f, entry))
+    }
+
+    /// Whether the row's franchise says the release is `other`'s.
+    fn gives_to(&self, other: &TiedRow<'_>) -> bool {
+        match &self.verdict {
+            Some(identify::Verdict::Rival(rival)) => {
+                rival.entry.is_some_and(|entry| self.is_other(entry, other))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the row's franchise says the release fits `other` as well.
+    fn ties_with(&self, other: &TiedRow<'_>) -> bool {
+        match &self.verdict {
+            Some(identify::Verdict::Ambiguous { entry, .. }) => self.is_other(*entry, other),
+            _ => false,
+        }
+    }
+}
+
+/// Drops the rows `wanted` refuses, unless it refuses all of them.
+fn prefer(sides: &mut Vec<TiedRow<'_>>, wanted: impl Fn(&TiedRow<'_>) -> bool) {
+    if sides.iter().any(&wanted) {
+        sides.retain(wanted);
+    }
+}
+
 /// Whether the library row `row` is entry `entry` of `franchise`.
 fn is_entry(row: &series::Series, franchise: &identify::Franchise, entry: i64) -> bool {
     row.anilist_id == entry
@@ -4869,10 +5077,10 @@ fn is_entry(row: &series::Series, franchise: &identify::Franchise, entry: i64) -
 }
 
 /// The first part of a season in two entries, for a pack of both parts that
-/// the matcher gave the second. The season's name names both, so the row
-/// added first wins. The second part is refused the pack (`Gates::judge`),
-/// or gets nothing of it where the files have bare numbers. Grabbed for the
-/// first, the import files both parts.
+/// the matcher gave the second. The season's name names both, so the second
+/// can win. It is refused the pack (`Gates::judge`), or gets nothing of it
+/// where the files have bare numbers. Grabbed for the first, the import files
+/// both parts.
 ///
 /// Only a row of the same franchise that the pack is known to begin with. One
 /// that is merely not refused can be another show the title fits: `Lupin the
@@ -4901,7 +5109,7 @@ fn first_part_of_pack(
     })
 }
 
-/// `best_series_match`, then `identify` on the winner. When another entry
+/// The best match ([`settle_tie`]), then `identify` on it. When another entry
 /// of the winner's franchise fits the release better, that entry takes it
 /// if it is a tracked series the release also matches and its own
 /// franchise agrees; otherwise only a tracked series that the year in the
@@ -4911,8 +5119,9 @@ fn first_part_of_pack(
 /// series match. A tie with an untracked entry is the winner's, unless the
 /// title's name says more than both.
 fn identified_series_match(item: &RssItem, all_meta: &[SeriesMeta]) -> SeriesMatch {
-    let Some(winner) = best_series_match(item, all_meta) else {
-        return SeriesMatch::None;
+    let winner = match settle_tie(best_series_matches_among(item, all_meta, |_| true)) {
+        ControlFlow::Continue(winner) => winner,
+        ControlFlow::Break(answer) => return answer,
     };
     let winner = first_part_of_pack(item, all_meta, &winner).unwrap_or(winner);
     let Some(franchise) = all_meta

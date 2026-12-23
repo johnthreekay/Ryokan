@@ -276,6 +276,21 @@ pub(super) fn undated_title(text: &str) -> String {
     words.concat()
 }
 
+/// Whether a title's name is an entry's, word for word ([`clean_title`]) and
+/// past a season tag that says nothing (`Show S01`).
+pub(crate) fn is_the_name_of(title: &str, entry: &str) -> bool {
+    let entry = clean_title(entry);
+    let is_it = |name: &str| clean_title(name) == entry;
+    !entry.is_empty() && (is_it(title) || text_before_idle_tag(title).is_some_and(is_it))
+}
+
+/// Whether a title's name is an entry's but for their seasons and years
+/// ([`show_name`]): `Ranma1-2 2024 S01` and `Ranma 1/2 (2024)`.
+pub(crate) fn is_the_show_of(title: &str, entry: &str) -> bool {
+    let show = show_name(entry);
+    !show.is_empty() && show_name(title) == show
+}
+
 /// A name without its season or part marker and its year, as one word: the
 /// show, whichever of its seasons is meant (`Yuru Camp△ SEASON3` and `Yuru
 /// Camp S3`).

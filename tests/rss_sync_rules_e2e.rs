@@ -2480,16 +2480,15 @@ async fn a_monitored_film_is_taken_and_its_trailer_is_not() {
 }
 
 /// One film of a trilogy whose three films come in one pack: Part 2 alone
-/// in the library, and Part 3 beside it.
+/// in the library, and Part 3 beside it. The pack holds both, so it is the
+/// earlier one's whichever was added first.
 #[tokio::test]
 async fn a_trilogys_pack_brings_only_the_film_it_is_taken_for() {
-    for with_part_three in [false, true] {
+    const PART_2: (i64, &str) = (21399, "Kizumonogatari Part 2: Nekketsu");
+    const PART_3: (i64, &str) = (21400, "Kizumonogatari Part 3: Reiketsu");
+    for films in [vec![PART_2], vec![PART_2, PART_3], vec![PART_3, PART_2]] {
         let rig = Rig::new().await;
-        let mut films = vec![(21399, "Kizumonogatari Part 2: Nekketsu")];
-        if with_part_three {
-            films.push((21400, "Kizumonogatari Part 3: Reiketsu"));
-        }
-        for (anilist_id, title) in films {
+        for &(anilist_id, title) in &films {
             let id = rig.series(anilist_id, title, 1, "FINISHED").await;
             set_format(&rig, id, "MOVIE").await;
             sqlx::query("UPDATE series SET alternate_titles = 'Kizumonogatari' WHERE id = ?")
@@ -2532,14 +2531,14 @@ async fn a_trilogys_pack_brings_only_the_film_it_is_taken_for() {
         .fetch_one(&rig.db)
         .await
         .unwrap();
-        let film = if taken_for.contains("Part 2") { 2 } else { 3 };
-        assert_eq!(rig.client.added(), vec![hash(0x01)], "{taken_for}");
+        assert_eq!(taken_for, PART_2.1, "{films:?}");
+        assert_eq!(rig.client.added(), vec![hash(0x01)], "{films:?}");
         assert_eq!(
             *rig.client.narrowed.lock().unwrap(),
-            vec![vec![format!(
-                "Kizumonogatari/Kizumonogatari - 0{film} [BD 1080p].mkv"
-            )]],
-            "{taken_for}, with Part 3: {with_part_three}"
+            vec![vec![
+                "Kizumonogatari/Kizumonogatari - 02 [BD 1080p].mkv".to_string()
+            ]],
+            "{films:?}"
         );
     }
 }

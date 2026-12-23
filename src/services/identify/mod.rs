@@ -98,7 +98,7 @@ use crate::services::misgrab::verdict::content_tokens;
 use crate::services::release_title::{self, ClaimRule, ParsedTitle, fold};
 use graph::{Field, NameFields};
 use names::NameForm;
-pub(crate) use names::clean_title;
+pub(crate) use names::{clean_title, is_the_name_of, is_the_show_of};
 use pack_title::Pack;
 use structure::{Claims, Fit, Fits, OtherYear};
 

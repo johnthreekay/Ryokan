@@ -1154,56 +1154,81 @@ async fn the_series_a_year_names_takes_its_releases_from_both_earlier_ones() {
     assert_eq!(pending, expected, "{decisions:#?}");
 }
 
+/// Whichever of the two was added first.
 #[tokio::test]
 async fn a_series_the_title_names_keeps_its_release_from_the_one_that_began_in_its_last_year() {
     let _serial = SYNC_SERIAL.lock().await;
-    let db = in_memory_pool().await;
-    // On the air from October 2017 to April 2018, when the next one began.
-    let names = ("Cardfight!! Vanguard G: Z", "Cardfight!! Vanguard G: Z");
-    let own = seed_cached(&db, 99733, names, 24, (2017, 2018)).await;
-    let later = (101594, "Cardfight!! Vanguard (2018)", 2018);
-    relate_later(&db, 99733, "ALTERNATIVE", later).await;
-    let names = ("Cardfight!! Vanguard (2018)", "CARDFIGHT!! VANGUARD");
-    let current = seed_cached(&db, 101594, names, 52, (2018, 2019)).await;
+    for later_first in [false, true] {
+        let db = in_memory_pool().await;
+        let seed_later = async || {
+            let names = ("Cardfight!! Vanguard (2018)", "CARDFIGHT!! VANGUARD");
+            seed_cached(&db, 101594, names, 52, (2018, 2019)).await
+        };
+        let added_before = if later_first {
+            Some(seed_later().await)
+        } else {
+            None
+        };
+        // On the air from October 2017 to April 2018, when the next one began.
+        let names = ("Cardfight!! Vanguard G: Z", "Cardfight!! Vanguard G: Z");
+        let own = seed_cached(&db, 99733, names, 24, (2017, 2018)).await;
+        let later = (101594, "Cardfight!! Vanguard (2018)", 2018);
+        relate_later(&db, 99733, "ALTERNATIVE", later).await;
+        let current = match added_before {
+            Some(id) => id,
+            None => seed_later().await,
+        };
 
-    let titles = [
-        "[Group] Cardfight!! Vanguard G Z (2018) - 14 [1080p]",
-        "[Group] Cardfight!! Vanguard G Z S01 (2018) - 15 [1080p]",
-        "[Group] Cardfight!! Vanguard (2018) - 16 [1080p]",
-    ];
-    let (summary, _, decisions) = sync(&db, &titles).await;
+        let titles = [
+            "[Group] Cardfight!! Vanguard G Z (2018) - 14 [1080p]",
+            "[Group] Cardfight!! Vanguard G Z S01 (2018) - 15 [1080p]",
+            "[Group] Cardfight!! Vanguard (2018) - 16 [1080p]",
+        ];
+        let (summary, _, decisions) = sync(&db, &titles).await;
 
-    let mut pending: Vec<(i64, Vec<i32>)> = grabbed_torrents::get_all_pending(&db)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|grab| (grab.series_id, grab.episode_numbers))
-        .collect();
-    pending.sort();
-    let mut expected = vec![(own, vec![14]), (own, vec![15]), (current, vec![16])];
-    expected.sort();
-    assert_eq!(pending, expected, "{summary:?}\n{decisions:#?}");
+        let mut pending: Vec<(i64, Vec<i32>)> = grabbed_torrents::get_all_pending(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|grab| (grab.series_id, grab.episode_numbers))
+            .collect();
+        pending.sort();
+        let mut expected = vec![(own, vec![14]), (own, vec![15]), (current, vec![16])];
+        expected.sort();
+        assert_eq!(pending, expected, "{summary:?}\n{decisions:#?}");
+    }
 }
 
 #[tokio::test]
 async fn a_first_seasons_disc_of_the_next_year_is_not_grabbed_for_the_second() {
     let _serial = SYNC_SERIAL.lock().await;
-    let db = in_memory_pool().await;
-    let names = ("Tokyo Ghoul", "Tokyo Ghoul");
-    seed_cached(&db, 20605, names, 12, (2014, 2014)).await;
-    relate_later(&db, 20605, "SEQUEL", (20850, "Tokyo Ghoul √A", 2015)).await;
-    let names = ("Tokyo Ghoul √A", "Tokyo Ghoul √A");
-    seed_cached(&db, 20850, names, 12, (2015, 2015)).await;
+    for second_first in [false, true] {
+        let db = in_memory_pool().await;
+        let second = ("Tokyo Ghoul √A", "Tokyo Ghoul √A");
+        if second_first {
+            seed_cached(&db, 20850, second, 12, (2015, 2015)).await;
+        }
+        let names = ("Tokyo Ghoul", "Tokyo Ghoul");
+        seed_cached(&db, 20605, names, 12, (2014, 2014)).await;
+        relate_later(&db, 20605, "SEQUEL", (20850, "Tokyo Ghoul √A", 2015)).await;
+        if !second_first {
+            seed_cached(&db, 20850, second, 12, (2015, 2015)).await;
+        }
 
-    let title = "[Group] Tokyo Ghoul S01E05 (2015) [BDRip 1080p]";
-    let (summary, hashes, decisions) = sync(&db, &[title]).await;
+        let title = "[Group] Tokyo Ghoul S01E05 (2015) [BDRip 1080p]";
+        let (summary, hashes, decisions) = sync(&db, &[title]).await;
 
-    // Nothing here says which season the second one is, so it is a tie.
-    assert!(hashes.is_empty(), "{summary:?}\n{decisions:#?}");
-    let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
-    assert!(pending.is_empty(), "{decisions:#?}");
-    let reason = "Fits Tokyo Ghoul √A as well, also in the library";
-    assert!(decisions[0].reason.starts_with(reason), "{decisions:#?}");
+        // Nothing here says which season the second one is, so it is a tie.
+        assert!(hashes.is_empty(), "{summary:?}\n{decisions:#?}");
+        let pending = grabbed_torrents::get_all_pending(&db).await.unwrap();
+        assert!(pending.is_empty(), "{decisions:#?}");
+        let reason = &decisions[0].reason;
+        assert!(reason.starts_with("Fits Tokyo Ghoul"), "{decisions:#?}");
+        assert!(
+            reason.contains("as well, also in the library"),
+            "{decisions:#?}"
+        );
+    }
 }
 
 #[tokio::test]

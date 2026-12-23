@@ -1529,6 +1529,81 @@ async fn a_push_of_both_parts_is_grabbed_for_the_first_part() {
     assert_eq!(taken_for, [first]);
 }
 
+/// Both shows match `Ranma1-2` alike. Told apart by the year or not at all,
+/// whichever was added first.
+#[tokio::test]
+async fn a_push_two_shows_match_alike_is_not_grabbed_for_the_older_row() {
+    use crate::services::anilist::RelatedEntry;
+    const OF_1989: (i64, &str, &str, i32, i32) = (210, "Ranma 1/2", "Ranma ½", 18, 1989);
+    const OF_2024: (i64, &str, &str, i32, i32) =
+        (178533, "Ranma 1/2 (2024)", "Ranma1/2 (2024)", 12, 2024);
+    const DATED: &str = "Ranma1-2.2024.S01.1080p.NF.WEB-DL.AAC2.0.H.264-VARYG";
+    const UNDATED: &str = "Ranma1-2.S01.1080p.NF.WEB-DL.AAC2.0.H.264.MULTi-VARYG";
+    for (older, newer) in [(OF_1989, OF_2024), (OF_2024, OF_1989)] {
+        let (state, first_row, count) = pushed_app(older.1, older.2, older.3, "FINISHED").await;
+        let second_row = crate::test_support::seed_series(&state.db, newer.0, newer.1).await;
+        for (id, own, other) in [(first_row, older, newer), (second_row, newer, older)] {
+            sqlx::query(
+                "UPDATE series SET anilist_id = ?, title_english = ?, format = 'TV', \
+                 status = 'FINISHED', episodes = ?, season_year = ?, end_year = ?, \
+                 monitor_mode = 'all', monitor_mode_manual_override = 1 WHERE id = ?",
+            )
+            .bind(own.0)
+            .bind(own.2)
+            .bind(own.3)
+            .bind(own.4)
+            .bind(own.4)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+            let detail = crate::services::anilist::AnimeDetail {
+                season_year: Some(own.4),
+                end_year: Some(own.4),
+                relations: vec![RelatedEntry {
+                    id: other.0,
+                    id_mal: None,
+                    title_romaji: other.1.to_string(),
+                    title_english: other.2.to_string(),
+                    title_native: String::new(),
+                    cover_url: String::new(),
+                    format: "TV".to_string(),
+                    status: "FINISHED".to_string(),
+                    status_display: "Finished".to_string(),
+                    episodes: Some(other.3),
+                    relation_type: "ALTERNATIVE".to_string(),
+                    season_year: Some(other.4),
+                    media_type: "ANIME".to_string(),
+                }],
+                ..crate::test_support::finished_detail(own.0, own.1, own.2, own.3)
+            };
+            crate::models::metadata_cache::upsert(&state.db, id, own.0, None, &detail)
+                .await
+                .unwrap();
+        }
+
+        for (title, digit) in [(UNDATED, 'a'), (DATED, 'b')] {
+            let (status, body) =
+                post_payload(autobrr_webhook_router(state.clone()), &push(title, digit)).await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            assert_eq!(
+                body.contains("grabbed"),
+                title == DATED,
+                "{title}, {} added first: {body}",
+                older.1
+            );
+        }
+        assert_eq!(adds(&count), 1);
+        let taken_for: Vec<i64> = sqlx::query_scalar(
+            "SELECT s.anilist_id FROM grabbed_torrents g JOIN series s ON s.id = g.series_id",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(taken_for, [OF_2024.0]);
+    }
+}
+
 // ── The blocklist by title, and two pushes at once ──
 
 /// A push with no hash and a link nothing answers at, so it goes on

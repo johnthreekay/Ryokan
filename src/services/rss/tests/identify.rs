@@ -470,13 +470,20 @@ fn a_tracked_series_of_the_titles_year_takes_the_release() {
         ),
         SeriesMatch::LooksLike { .. }
     ));
-    // With no year in the title the 1997 series keeps its own.
+    // With no year in the title the 1997 series keeps its own, whichever of
+    // the two was added first.
     let own = item("[Group] Pocket Monsters - 161 [480p]");
-    assert!(
-        identified_series_match(&own, &all)
-            .found()
-            .is_some_and(|m| m.series.id == 14)
-    );
+    let mut added_later = original.clone();
+    added_later.id = 17;
+    let later = vec![meta(&added_later, &graph), meta(&horizons, &horizons_graph)];
+    for (rows, id) in [(&all, 14), (&later, 17)] {
+        assert_eq!(
+            identified_series_match(&own, rows)
+                .found()
+                .map(|m| m.series.id),
+            Some(id)
+        );
+    }
 }
 
 /// The Devil is a Part-Timer!'s 2022 and 2023 cours, one season of 24 to

@@ -1094,7 +1094,7 @@ fn a_list_of_parts_in_a_title_leaves_its_core_whole() {
     for meta in &metas {
         assert!(alias_score(title, meta) >= 1.0, "{}", meta.series.title);
     }
-    // Both rows hold it exactly; the tie goes to the older row.
+    // Both rows hold it exactly; it names no part, so it is not the third.
     assert_eq!(sweep_takes(title, &metas), Some((1, vec![23])), "{title}");
     // A release title's part number is still its own.
     assert_eq!(normalize_core_title("show part 2 05"), "show 05");
@@ -3287,9 +3287,9 @@ fn a_pack_with_an_episode_zero_is_the_seasons_not_the_next_parts() {
             (season_first, Some(0), &season),
             (part_first, Some(0), &season),
             // Once the part is out and still has no count, a pack of its
-            // first twelve would read the same: never the part's alone.
+            // first twelve would name the part.
             (season_first, None, &season),
-            (part_first, None, &None),
+            (part_first, None, &season),
         ] {
             let got = taken(title, &rows, out);
             if got != *expected {
@@ -3866,5 +3866,300 @@ fn a_part_marker_beside_the_season_is_not_the_first_part() {
     for rows in [[(1, 99147), (2, 104578)], [(1, 104578), (2, 99147)]] {
         let got = taken(&rows);
         assert!(got.is_none() || got == part_two, "{rows:?}: {got:?}");
+    }
+}
+
+/// Rows whose names match a release alike: the one the release is about
+/// takes it, or none does, and never the one that was added first.
+#[test]
+fn a_release_rows_match_alike_is_not_the_oldest_rows() {
+    let ranma = small_graph(
+        &[
+            (210, "Ranma 1/2", "Ranma ½", "TV", 18, 1989),
+            (
+                178533,
+                "Ranma 1/2 (2024)",
+                "Ranma1/2 (2024)",
+                "TV",
+                12,
+                2024,
+            ),
+        ],
+        &[(210, 178533, "ALTERNATIVE"), (178533, 210, "ALTERNATIVE")],
+    );
+    let k_on = small_graph(
+        &[
+            (5680, "K-ON!", "K-ON!", "TV", 13, 2009),
+            (9617, "K-ON! Movie", "K-ON!: The Movie", "MOVIE", 1, 2011),
+        ],
+        &[(5680, 9617, "SEQUEL"), (9617, 5680, "PREQUEL")],
+    );
+    let zombie = small_graph(
+        &[
+            (
+                8841,
+                "Kore wa Zombie desu ka?",
+                "Is this a Zombie?",
+                "TV",
+                12,
+                2011,
+            ),
+            (
+                10209,
+                "Kore wa Zombie desu ka? OVA",
+                "Is this a Zombie? OVA",
+                "OVA",
+                2,
+                2011,
+            ),
+        ],
+        &[(8841, 10209, "SEQUEL"), (10209, 8841, "PREQUEL")],
+    );
+    let working = small_graph(
+        &[
+            (6956, "WORKING!!", "Wagnaria!!", "TV", 13, 2010),
+            (10521, "WORKING'!!", "Wagnaria!!2", "TV", 13, 2011),
+            (20819, "WORKING!!!", "Wagnaria!!3", "TV", 13, 2015),
+        ],
+        &[(10521, 6956, "PREQUEL"), (20819, 10521, "PREQUEL")],
+    );
+    let lwa = little_witch_academia();
+    let mut wrong = Vec::new();
+    for (graph, title, want) in [
+        // One franchise entry says the title is its own.
+        (
+            &lwa,
+            "[Okay-Subs] Little Witch Academia S1 (BD 1080p)",
+            Some(21858),
+        ),
+        // The others say it is this one, which can't tell.
+        (
+            &working,
+            "[BlurayDesuYo] Working!!! - Vol. 1 (BD 1920x1080 10bit FLAC)",
+            Some(20819),
+        ),
+        // Nothing recognizes the name: the year, or a series before its film
+        // and its OVA.
+        (
+            &ranma,
+            "Ranma1-2.2024.S01.1080p.NF.WEB-DL.AAC2.0.H.264-VARYG",
+            Some(178533),
+        ),
+        (&k_on, "[MTBB] K-ON! S1 (BD 1080p)", Some(5680)),
+        (
+            &zombie,
+            "[Judas] Kore wa Zombie Desuka (Is this a Zombie) (Complete Series) [BD 1080p][HEVC x265 10bit][Dual-Audio][Eng-Subs] (Batch)",
+            Some(8841),
+        ),
+        // Nothing says which.
+        (
+            &ranma,
+            "Ranma1-2.S01.1080p.NF.WEB-DL.AAC2.0.H.264.MULTi-VARYG",
+            None,
+        ),
+    ] {
+        let ids: Vec<i64> = graph.nodes.iter().map(|n| n.id).collect();
+        let newest_first: Vec<i64> = ids.iter().rev().copied().collect();
+        for added in [ids, newest_first] {
+            let rows: Vec<(i64, i64)> = (1..).zip(added.iter().copied()).collect();
+            let mut metas = fixture_metas(graph, &rows);
+            for meta in &mut metas {
+                meta.series.season_year = graph_node(graph, meta.series.anilist_id).season_year;
+            }
+            let taken = identified_series_match(&item(title), &metas)
+                .found()
+                .map(|m| m.series.anilist_id);
+            if taken != want {
+                wrong.push(format!("{title} {added:?}: {taken:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Rows a release fits alike, where the one that says less about it is no
+/// better a match for that.
+#[test]
+fn a_release_rows_match_alike_is_not_the_row_that_cannot_tell() {
+    let ika = small_graph(
+        &[
+            (8557, "Shinryaku! Ika Musume", "Squid Girl", "TV", 12, 2010),
+            (
+                9888,
+                "Shinryaku! Ika Musume Specials",
+                "Squid Girl Specials",
+                "SPECIAL",
+                2,
+                2011,
+            ),
+            (
+                10378,
+                "Shinryaku!? Ika Musume",
+                "Squid Girl 2",
+                "TV",
+                12,
+                2011,
+            ),
+        ],
+        &[
+            (8557, 9888, "SIDE_STORY"),
+            (9888, 8557, "PARENT"),
+            (8557, 10378, "SEQUEL"),
+            (10378, 8557, "PREQUEL"),
+        ],
+    );
+    let kokkuri = small_graph(
+        &[
+            (
+                20656,
+                "Gugure! Kokkuri-san",
+                "Gugure! Kokkuri-san",
+                "TV",
+                12,
+                2014,
+            ),
+            (
+                20904,
+                "Gugure! Kokkuri-san Specials",
+                "Gugure! Kokkuri-san Specials",
+                "SPECIAL",
+                11,
+                2015,
+            ),
+        ],
+        &[(20656, 20904, "SIDE_STORY"), (20904, 20656, "PARENT")],
+    );
+    let titan = franchise_graph("shingeki-no-kyojin");
+    let rezero = small_graph(
+        &[
+            (
+                21355,
+                "Re:Zero kara Hajimeru Isekai Seikatsu",
+                "Re:ZERO -Starting Life in Another World-",
+                "TV",
+                25,
+                2016,
+            ),
+            (
+                21891,
+                "Re:Petit kara Hajimeru Isekai Seikatsu",
+                "",
+                "ONA",
+                14,
+                2016,
+            ),
+            (
+                108632,
+                "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season",
+                "Re:ZERO -Starting Life in Another World- Season 2",
+                "TV",
+                13,
+                2020,
+            ),
+        ],
+        &[
+            (21355, 21891, "SIDE_STORY"),
+            (21891, 21355, "PARENT"),
+            (21355, 108632, "SEQUEL"),
+            (108632, 21355, "PREQUEL"),
+        ],
+    );
+    let mut wrong = Vec::new();
+    for (graph, ids, title, want) in [
+        // An entry the second season's franchise prefers for want of a
+        // season in the title is no such name.
+        (
+            &rezero,
+            [21355, 108632],
+            "[BlurayDesuYo] ReZero kara Hajimeru Isekai Seikatsu - Vol. 1 (BD 1280x720 10bit AAC)",
+            Some(21355),
+        ),
+        // The first season's, which the library doesn't have: the specials'
+        // franchise says so, and the second season's can't tell.
+        (
+            &ika,
+            [9888, 10378],
+            "Shinryaku! Ika Musume (Complete Batch) [10bit BD 720p]",
+            None,
+        ),
+        // The series with its specials, not the entry called `Specials`.
+        (
+            &kokkuri,
+            [20656, 20904],
+            "[CyC] Gugure! Kokkuri-san + Specials (BD 1080p Hi10 x264 FLAC)",
+            Some(20656),
+        ),
+        // Both parts, so the first's.
+        (
+            &titan,
+            [99147, 104578],
+            "[Group] Shingeki no Kyojin S3 Part 1+2 (01-22) [BD 1080p] [Batch]",
+            Some(99147),
+        ),
+    ] {
+        for added in [ids, [ids[1], ids[0]]] {
+            let metas = fixture_metas(graph, &[(1, added[0]), (2, added[1])]);
+            let taken = identified_series_match(&item(title), &metas)
+                .found()
+                .map(|m| m.series.anilist_id);
+            if taken != want {
+                wrong.push(format!("{title} {added:?}: {taken:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A release with one film's place in the set is that film's, whichever is
+/// the first or was added first, and nobody's without it.
+#[test]
+fn a_numbered_film_is_not_the_first_of_two_in_the_library() {
+    const FIRST: i64 = 99938;
+    const SECOND: i64 = 107208;
+    const THIRD: i64 = 3;
+    let part = |id, romaji, english, year| (id, romaji, english, "MOVIE", 1, year);
+    let graph = small_graph(
+        &[
+            part(
+                FIRST,
+                "Girls und Panzer: Saishuushou 1",
+                "Girls und Panzer das Finale - Part 1",
+                2017,
+            ),
+            part(
+                SECOND,
+                "Girls und Panzer: Saishuushou 2",
+                "Girls und Panzer das Finale - Part 2",
+                2019,
+            ),
+            part(
+                THIRD,
+                "Girls und Panzer: Saishuushou 3",
+                "Girls und Panzer das Finale - Part 3",
+                2021,
+            ),
+        ],
+        &[
+            (FIRST, SECOND, "SEQUEL"),
+            (SECOND, FIRST, "PREQUEL"),
+            (SECOND, THIRD, "SEQUEL"),
+            (THIRD, SECOND, "PREQUEL"),
+        ],
+    );
+    let first = "[SubsPlease] Girls und Panzer das Finale - 01 (1080p) [7B9F3A3C].mkv";
+    let second = "[ak-Submarines] Girls und Panzer - das Finale 2 [BD 1080p][F0D1DC71].mkv";
+    for (ids, title, want) in [
+        ([FIRST, SECOND], first, Some(FIRST)),
+        ([FIRST, SECOND], second, Some(SECOND)),
+        ([SECOND, THIRD], first, None),
+        ([SECOND, THIRD], second, Some(SECOND)),
+    ] {
+        for added in [ids, [ids[1], ids[0]]] {
+            let metas = fixture_metas(&graph, &[(1, added[0]), (2, added[1])]);
+            let taken = identified_series_match(&item(title), &metas)
+                .found()
+                .map(|m| m.series.anilist_id);
+            assert_eq!(taken, want, "{title} {added:?}");
+        }
     }
 }
