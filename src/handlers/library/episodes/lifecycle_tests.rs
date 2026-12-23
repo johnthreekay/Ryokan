@@ -6,9 +6,10 @@ use super::*;
 use crate::services::download_client::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
 };
+use crate::services::notifications::NotificationEvent;
 use crate::services::source::{ClassificationResult, Resolution, Source};
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+    build_test_app_state, in_memory_pool, record_notifications, seed_grabbed_torrent, seed_series,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -970,6 +971,27 @@ impl Library {
             .await
             .status()
     }
+}
+
+#[tokio::test]
+async fn deleting_an_episodes_file_is_told_once() {
+    let library = library(9060).await;
+    let state = build_test_app_state(library.db.clone(), None);
+    let events = record_notifications(&state).await;
+    for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
+        let request = Path((library.anilist_id, 5));
+        let resp = delete_episode_file(State(state.clone()), HxRequest(false), request).await;
+        assert_eq!(resp.status(), expected);
+    }
+    let sent = events.wait_for(1).await;
+    assert!(
+        matches!(
+            &sent[..],
+            [NotificationEvent::Deleted { series_id, episode_number: Some(5), path, .. }]
+                if *series_id == library.series_id && *path == library.file.display().to_string()
+        ),
+        "{sent:?}"
+    );
 }
 
 fn usenet_client() -> Arc<Recorder> {

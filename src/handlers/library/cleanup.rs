@@ -126,6 +126,16 @@ impl SeriesCleanupReport {
         }
     }
 
+    /// Files of the series are gone from the library that were there
+    /// before, all of them or not.
+    fn took_files(&self) -> bool {
+        match self.folder_status {
+            "recycled" | "removed" | "recycled_partly" | "removed_partly" => true,
+            "kept" => self.own_files > 0,
+            _ => false,
+        }
+    }
+
     /// One line saying what was left behind, for when `is_clean()` is
     /// false. It travels as JSON, not in an `HX-Trigger` header, so any
     /// UTF-8 in `folder_detail` is fine.
@@ -634,6 +644,17 @@ async fn cleanup_files(
             Ok(()) => "refreshed",
             Err(_) => "error",
         };
+    }
+    if report.took_files()
+        && let Some(root) = media_root
+    {
+        crate::services::notifications::emit_deleted(
+            state,
+            series_id,
+            None,
+            &Path::new(root).join(folder_name).display().to_string(),
+        )
+        .await;
     }
 
     Ok(report)
@@ -1370,7 +1391,10 @@ mod shared_folder_tests {
     use crate::models::{episode_tags, metadata_cache};
     use crate::services::anibridge;
     use crate::services::library_root::media_root_is_there;
-    use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+    use crate::services::notifications::NotificationEvent;
+    use crate::test_support::{
+        build_test_app_state, in_memory_pool, record_notifications, seed_series,
+    };
     use axum::Json;
     use axum::extract::{Path as UrlPath, Query, State};
     use sqlx::SqlitePool;
@@ -1597,6 +1621,39 @@ mod shared_folder_tests {
         );
         assert_eq!(library.remove().await["folder"], "removed");
         assert!(!library.show().exists());
+    }
+
+    /// One event for the series, whether or not the series itself goes. A
+    /// delete that took nothing sends none.
+    #[tokio::test]
+    async fn deleting_a_series_files_is_told_once() {
+        let deleted = |event: &NotificationEvent| match event {
+            NotificationEvent::Deleted {
+                series_id,
+                series_title,
+                episode_number: None,
+                path,
+            } => (*series_id, series_title.clone(), path.clone()),
+            other => panic!("not a series delete: {other:?}"),
+        };
+        for remove_series in [true, false] {
+            let library = Library::with(&[OWN[0], OWN[1]], false).await;
+            let state = build_test_app_state(library.db.clone(), None);
+            let events = record_notifications(&state).await;
+            let request = || BulkDeleteRequest {
+                series_ids: vec![library.id],
+                delete_files: true,
+                remove_series,
+                add_exclusion: false,
+            };
+            let _ = bulk_delete(State(state.clone()), Json(request())).await;
+            assert!(!library.show().exists());
+            // The folder is gone, so there is nothing left to delete.
+            let _ = bulk_delete(State(state), Json(request())).await;
+            let sent: Vec<_> = events.wait_for(1).await.iter().map(deleted).collect();
+            let folder = library.show().display().to_string();
+            assert_eq!(sent, [(library.id, SHOW.to_string(), folder)]);
+        }
     }
 
     /// An unrelated show's episodes in the folder, one of them numbered

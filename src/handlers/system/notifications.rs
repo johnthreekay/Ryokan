@@ -224,6 +224,7 @@ fn event_label(kind: &str) -> &'static str {
         "Imported" => "Imported",
         "ImportFailed" => "Import failed",
         "Misgrabbed" => "Misgrab detected",
+        "Deleted" => "Deleted",
         "ClassifierNeedsReview" => "Needs review",
         "IndexerDown" => "Indexer down",
         "DownloadClientUnreachable" => "Download client unreachable",
@@ -241,6 +242,7 @@ fn event_label(kind: &str) -> &'static str {
 fn event_description(kind: &str) -> &'static str {
     match kind {
         "Misgrabbed" => "A download's files belonged to another series.",
+        "Deleted" => "An episode's file, or all the files of a series.",
         "ClassifierNeedsReview" => {
             "Ryokan was unsure of a file's source or resolution. Noisy while a library is being classified."
         }

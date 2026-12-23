@@ -480,6 +480,13 @@ async fn delete_file_of(
             };
             // The .plexmatch lists the folder's episode files.
             crate::services::plexmatch::sync(&state.db, &cfg, &tracked).await;
+            crate::services::notifications::emit_deleted(
+                &state,
+                tracked.id,
+                Some(file.episode_number),
+                &full_path.display().to_string(),
+            )
+            .await;
 
             // The file is gone for every episode it held.
             let held: Vec<i32> = file.episodes().collect();

@@ -520,6 +520,37 @@ pub async fn emit_import_failed(
     );
 }
 
+/// Dispatches a `Deleted` event: an episode's file, or with no
+/// `episode_number` the series' files. Called while the series still has
+/// its row, which names it.
+pub async fn emit_deleted(
+    state: &crate::AppState,
+    series_id: i64,
+    episode_number: Option<i32>,
+    path: &str,
+) {
+    let providers = state.notification_providers.read().await.clone();
+    if providers.is_empty() {
+        return;
+    }
+    let Some(series_title) = resolve_series_title(&state.db, series_id).await else {
+        tracing::debug!(
+            "notifications::emit_deleted: series #{series_id} not found, skipping dispatch"
+        );
+        return;
+    };
+    dispatch(
+        &state.notification_providers,
+        state.db.clone(),
+        NotificationEvent::Deleted {
+            series_id,
+            series_title,
+            episode_number,
+            path: path.to_string(),
+        },
+    );
+}
+
 /// Dispatches a `ClassifierNeedsReview` event. Off by default in the
 /// matrix because a reclassify sweep can raise hundreds at once.
 /// `confidence` is the classifier's, 0.0 to 1.0; the event carries it as

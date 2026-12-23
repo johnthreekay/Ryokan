@@ -62,6 +62,16 @@ pub enum NotificationEvent {
         files: Vec<String>,
         action: String,
     },
+    /// Files were deleted from the library: one episode's, or a whole
+    /// series'. `episode_number` is the first episode the file held, and
+    /// None for a series. `path` is the file, or the series folder.
+    /// Not raised for the file an upgrade replaces (that is `Imported`).
+    Deleted {
+        series_id: i64,
+        series_title: String,
+        episode_number: Option<i32>,
+        path: String,
+    },
     /// A classification was written with `needs_review = true`.
     /// `confidence` is a percent.
     ClassifierNeedsReview {
@@ -109,6 +119,7 @@ impl NotificationEvent {
             NotificationEvent::Imported { .. } => "Imported",
             NotificationEvent::ImportFailed { .. } => "ImportFailed",
             NotificationEvent::Misgrabbed { .. } => "Misgrabbed",
+            NotificationEvent::Deleted { .. } => "Deleted",
             NotificationEvent::ClassifierNeedsReview { .. } => "ClassifierNeedsReview",
             NotificationEvent::IndexerDown { .. } => "IndexerDown",
             NotificationEvent::DownloadClientUnreachable { .. } => "DownloadClientUnreachable",
@@ -127,6 +138,7 @@ pub const ALL_EVENT_KINDS: &[&str] = &[
     "Imported",
     "ImportFailed",
     "Misgrabbed",
+    "Deleted",
     "ClassifierNeedsReview",
     "IndexerDown",
     "DownloadClientUnreachable",
@@ -183,6 +195,13 @@ mod tests {
                 hash: "h".into(),
                 files: vec![],
                 action: "removed".into(),
+            }
+            .kind(),
+            NotificationEvent::Deleted {
+                series_id: 0,
+                series_title: String::new(),
+                episode_number: None,
+                path: String::new(),
             }
             .kind(),
             NotificationEvent::ImportFailed {

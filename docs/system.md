@@ -118,9 +118,11 @@ This section sets where Ryokan sends notifications.
 - **Generic webhook**: posts JSON to any URL, for ntfy, Apprise, n8n or your own receiver.
 - **Custom script**: runs a program on the machine Ryokan runs on, for jobs like re-encoding a file once it's imported. See [Custom scripts](#custom-scripts).
 
-For each one, choose which events it gets: Grabbed, Imported, Import failed, Misgrab detected, Needs review, Indexer down, Download client unreachable, Account re-link required, Health issue, Health issue resolved, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.
+For each one, choose which events it gets: Grabbed, Imported, Import failed, Misgrab detected, Deleted, Needs review, Indexer down, Download client unreachable, Account re-link required, Health issue, Health issue resolved, and Test. A new one starts with Grabbed, Imported, Import failed, Misgrab detected and Account re-link required ticked. **Send test** sends a test event.
 
 If Discord or a webhook limits how fast it takes messages, Ryokan waits as long as it asks and then sends the rest, so the messages for a season pack can take a moment to arrive.
+
+Deleted is sent when you delete an episode's file, and once for a series when you delete its files. A file that an upgrade replaces sends only Imported.
 
 Download client unreachable is not sent in the first minute and a half after Ryokan starts. A client that starts together with Ryokan needs a moment before it answers. One that is still down after that is reported.
 

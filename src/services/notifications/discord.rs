@@ -42,7 +42,7 @@ const RESPONSE_BODY_LOG_CAP: usize = 256;
 // Embed colors as Discord's decimal RGB, matching its UI palette. A
 // change here is a wire-shape change.
 const COLOR_GRABBED_OR_IMPORTED: u32 = 5_763_719; // #57F287 success green
-const COLOR_HEALTH: u32 = 5_793_266; // #5865F2 blurple, Discord's brand color
+const COLOR_HEALTH: u32 = 5_793_266; // #5865F2 blurple, Discord's brand color, for the neutral ones
 const COLOR_NEEDS_REVIEW: u32 = 16_705_372; // #FEE75C warning yellow
 const COLOR_FAILURE: u32 = 15_548_997; // #ED4245 danger red
 
@@ -160,7 +160,8 @@ async fn resolve_cover_url(event: &NotificationEvent, db: &SqlitePool) -> Option
         | NotificationEvent::Imported { series_id, .. }
         | NotificationEvent::ClassifierNeedsReview { series_id, .. } => Some(*series_id),
         NotificationEvent::ImportFailed { series_id, .. }
-        | NotificationEvent::Misgrabbed { series_id, .. } => Some(*series_id),
+        | NotificationEvent::Misgrabbed { series_id, .. }
+        | NotificationEvent::Deleted { series_id, .. } => Some(*series_id),
         _ => None,
     };
     let id = series_id?;
@@ -294,6 +295,14 @@ fn title_for(event: &NotificationEvent) -> String {
                 format!("Misgrab removed: {series_title}")
             }
         }
+        NotificationEvent::Deleted {
+            series_title,
+            episode_number,
+            ..
+        } => match episode_number {
+            Some(n) => format!("Deleted: {series_title} E{n:02}"),
+            None => format!("Deleted: {series_title}"),
+        },
         NotificationEvent::ClassifierNeedsReview {
             series_title,
             episode_number,
@@ -328,7 +337,7 @@ fn color_for(event: &NotificationEvent) -> u32 {
         NotificationEvent::HealthIssue { level, .. } if level == "warning" => COLOR_NEEDS_REVIEW,
         NotificationEvent::HealthIssue { .. } => COLOR_FAILURE,
         NotificationEvent::HealthRestored { .. } => COLOR_GRABBED_OR_IMPORTED,
-        NotificationEvent::Health { .. } => COLOR_HEALTH,
+        NotificationEvent::Deleted { .. } | NotificationEvent::Health { .. } => COLOR_HEALTH,
     }
 }
 
@@ -394,6 +403,9 @@ fn fields_for(event: &NotificationEvent) -> Vec<Value> {
             ),
             field("Action", action, true),
         ],
+        NotificationEvent::Deleted { path, .. } => {
+            vec![field("Path", &code_wrap(path), false)]
+        }
         NotificationEvent::ClassifierNeedsReview {
             confidence,
             verdict_summary,
@@ -560,6 +572,21 @@ mod tests {
                 "allowed_mentions.parse must be [] for {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_delete_names_the_episode_or_the_series_alone() {
+        let deleted = |episode_number| NotificationEvent::Deleted {
+            series_id: 1,
+            series_title: "Frieren".into(),
+            episode_number,
+            path: "/media/Frieren".into(),
+        };
+        let embed = &build_payload(&deleted(Some(5)), None)["embeds"][0];
+        assert_eq!(embed["title"], "Deleted: Frieren E05");
+        assert_eq!(embed["fields"][0]["value"], "`/media/Frieren`");
+        let embed = &build_payload(&deleted(None), None)["embeds"][0];
+        assert_eq!(embed["title"], "Deleted: Frieren");
     }
 
     #[test]
