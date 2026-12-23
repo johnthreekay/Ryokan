@@ -726,6 +726,106 @@ fn a_split_parts_own_route_reads_tags_like_its_coverage() {
     assert_eq!(slot(2), Some(8));
 }
 
+/// The parent's route has one offset for a pack of several TVDB seasons of
+/// one entry, and each season its own. A season that can't be read has none,
+/// routed or not.
+#[test]
+fn a_later_seasons_tag_is_read_by_its_season_and_not_the_route() {
+    use crate::services::numbering::{Numbering, SeasonReading};
+    let read = Numbering::relative()
+        .with_release_season(2, SeasonReading::From(-32))
+        .and_then(|n| n.with_release_season(3, SeasonReading::From(-53)))
+        .and_then(|n| n.with_release_season(4, SeasonReading::Unknown))
+        .unwrap();
+    for route in [Some(0), None] {
+        let files: Vec<(usize, i64, Option<i32>, Numbering, String)> =
+            ["S01E32", "S02E01", "S03E02", "S04E05", "- 09"]
+                .iter()
+                .enumerate()
+                .map(|(i, tag)| (i, 7, route, read, format!("[Group] Show Title {tag}.mkv")))
+                .collect();
+        let plan = validate_batch_episode_map(&files, &HashSet::new()).expect("plans");
+        let slots: Vec<_> = (0..5)
+            .map(|i| plan.slots.get(&i).map(|r| r.episode))
+            .collect();
+        assert_eq!(slots, [Some(32), Some(33), Some(55), None, Some(9)]);
+        assert_eq!(plan.skipped.keys().collect::<Vec<_>>(), [&3]);
+    }
+}
+
+/// Leaving out a season that can't be read takes nothing that its files would
+/// have failed: two seasons with an episode 1 each are refused as before,
+/// whatever route the parent has. Without a number in common the rest lands.
+#[test]
+fn a_season_left_out_does_not_let_the_rest_of_a_refused_pack_in() {
+    use crate::services::numbering::{Numbering, SeasonReading};
+    let read = Numbering::relative()
+        .with_release_season(2, SeasonReading::From(-32))
+        .and_then(|n| n.with_release_season(3, SeasonReading::Unknown))
+        .unwrap();
+    for (tags, lands) in [
+        (&["S01E01", "S02E02", "S03E01"][..], false),
+        (&["S01E01", "S02E01", "S03E05"], false),
+        (&["- 01", "S02E02", "S03E01"], false),
+        (&["S01E01", "S02E02", "S03E05"], true),
+        (&["S01E01", "S02E01"], true),
+    ] {
+        for route in [None, Some(-32), Some(0)] {
+            let files: Vec<(usize, i64, Option<i32>, Numbering, String)> = tags
+                .iter()
+                .enumerate()
+                .map(|(i, tag)| {
+                    let route = route.filter(|route| *route == 0 || tag.starts_with("S02"));
+                    (i, 7, route, read, format!("[Group] Show Title {tag}.mkv"))
+                })
+                .collect();
+            let plan = validate_batch_episode_map(&files, &HashSet::new());
+            assert_eq!(plan.is_ok(), lands, "{tags:?} {route:?}");
+        }
+    }
+}
+
+/// A season of another entry takes no slot in either reading of the pack, so
+/// its `S01E01` is no second file for the series' `S02E14`. Nor is it one that
+/// can't be read, whatever was made of its tags.
+#[test]
+fn another_entrys_season_never_refuses_a_pack() {
+    use crate::services::numbering::{Numbering, OtherSeasons, SeasonReading, TagSeason};
+    let a_later_part = Numbering::relative().with_tag_season(Some(TagSeason {
+        season: 2,
+        prior: 13,
+    }));
+    let one_entry = Numbering::relative().with_release_season(2, SeasonReading::From(-32));
+    for (read, others, tags, slots) in [
+        (
+            a_later_part,
+            1,
+            ["S01E01", "S02E14", "S03E05"],
+            [None, Some(1), None],
+        ),
+        (
+            one_entry.unwrap(),
+            3,
+            ["S01E01", "S02E01", "S03E05"],
+            [Some(1), Some(33), None],
+        ),
+    ] {
+        let mut read = read.with_release_season(3, SeasonReading::Unknown).unwrap();
+        read.other_seasons = OtherSeasons::all([others]);
+        let files: Vec<(usize, i64, Option<i32>, Numbering, String)> = tags
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| (i, 7, None, read, format!("[Group] Show Title {tag}.mkv")))
+            .collect();
+        let plan = validate_batch_episode_map(&files, &HashSet::new()).expect("plans");
+        assert_eq!(
+            [0, 1, 2].map(|i| plan.slots.get(&i).map(|r| r.episode)),
+            slots,
+            "{tags:?}"
+        );
+    }
+}
+
 /// Only the videos the loop will import are probed ahead of it: not a
 /// superseded version, a special, an unparsed extra or an unclaimed file.
 #[test]

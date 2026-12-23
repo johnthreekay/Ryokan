@@ -25,6 +25,13 @@
 //! OVAs together in it, so the file of a film grabbed for itself can be
 //! `S00E08` ([`specials_before`]).
 //!
+//! What a season's numbers count from shows in all of them, and in no other
+//! season's. So each season of a pack is read by itself, and by every file
+//! of it the client lists: the picker shows what the import files, whichever
+//! files are ticked beside it. Only what the mappings say of the others
+//! ([`stands`]) makes one more or less likely: beside a season that isn't the
+//! series', a short one is another entry's too, however well its numbers fit.
+//!
 //! A download that names several seasons numbers the show's, and there a
 //! tag is never the cour's own `S01`: [`other_seasons`] says which seasons
 //! are other entries', and [`is_another_seasons`] which files.
@@ -40,11 +47,13 @@ use crate::services::anibridge::{self, TvdbPlacement};
 use crate::services::anilist::{AnimeDetail, plausible_episode_count};
 use crate::services::identify::{self, Franchise, Specials, Verdict};
 use crate::services::media::{self, EpisodeSpan};
-use crate::services::numbering::{Numbering, NumberingSetting, OtherSeasons, SeasonSet, TagSeason};
+use crate::services::numbering::{
+    Numbering, NumberingSetting, OtherSeasons, SeasonReading, SeasonSet, TagSeason,
+};
 use crate::services::own_season::{self, SeasonRun};
 use crate::services::post_processing::{name_is_an_extra, single_entry};
-use crate::services::release_title::{self, SeriesAnchors};
-use crate::services::{auto_search, grab_commit};
+use crate::services::release_title::SeriesAnchors;
+use crate::services::{auto_search, grab_commit, release_title};
 
 /// How far past a series' last known episode a number may be and still be
 /// its own: a bundled OVA numbered on, or a count that lags what has aired.
@@ -53,15 +62,16 @@ const NEAR_THE_END: i32 = 3;
 /// A download, as it was grabbed for a series.
 pub struct Release<'a> {
     pub title: &'a str,
-    /// The names of the files it is grabbed for. One that is no video is
-    /// passed over.
+    /// The names of the files it downloads. One that is no video is passed
+    /// over.
     pub files: &'a [String],
     /// Every file the client lists, the ones left out of the download too.
-    /// Empty where that is `files`.
+    /// A file another entry has is blank or missing: its season says nothing
+    /// of this one's. Empty where that is `files`.
     pub whole_list: &'a [String],
-    /// Every file the client lists, the ones left out as well: `S01E05`
-    /// ticked alone says nothing of the `S02` files beside it. Empty where
-    /// the list may hold other downloads' files.
+    /// The same with other entries' files in it, for which seasons are there:
+    /// `S01E05` ticked alone says nothing of the `S02` files beside it. Empty
+    /// where the list may hold other downloads' files.
     pub listed: &'a [String],
     /// The episodes the grab is for. Read for a single release only.
     pub claimed: &'a [i32],
@@ -167,6 +177,41 @@ pub(crate) fn last_in_season(placements: &[TvdbPlacement], season: i32) -> Optio
         .filter_map(|p| Some((p.episode_offset.filter(|start| *start >= 0)?, p.last)))
         .map(|(start, last)| last.map_or(i32::MAX, |last| last - start))
         .max()
+}
+
+/// Whether tags of `season` from number `first` on start inside the entry by
+/// every placement of it, below the entry's own number there. A pack's that
+/// are not read as a [`later_season`] are none of the entry's first episodes
+/// either, whatever their numbers.
+///
+/// The season the entry starts with doesn't, though its offset is negative
+/// where AniList counts an episode 0: its `E01` is the first episode in every
+/// release.
+fn starts_inside(placements: &[TvdbPlacement], season: i32, first: i32) -> bool {
+    let after_another = |here: &TvdbPlacement| {
+        placements
+            .iter()
+            .any(|p| p.tvdb_id == here.tvdb_id && (1..season).contains(&p.season))
+    };
+    let mut placed = placements.iter().filter(|p| p.season == season).peekable();
+    placed.peek().is_some()
+        && placed.all(|here| {
+            after_another(here)
+                && here
+                    .episode_offset
+                    .is_some_and(|prior| prior < 0 && first < 1 - prior)
+        })
+}
+
+/// Whether `season`'s files, numbered from `first` on, are where the mappings
+/// put the entry when they are read as the series' releases are: in the
+/// season it starts with or part-way into.
+fn stands(own: Numbering, placements: &[TvdbPlacement], season: i32, first: i32) -> bool {
+    own.tag_season.is_some_and(|tag| tag.season == season)
+        || (placements
+            .iter()
+            .any(|p| p.season == season && p.episode_offset.is_some_and(|offset| offset <= 0))
+            && !starts_inside(placements, season, first))
 }
 
 /// How many of the show's specials come before an entry's own in the season 0
@@ -298,12 +343,19 @@ pub(crate) async fn franchise_for_specials(
 }
 
 /// The numbering `row`'s files in `release` are read with: the series' own,
-/// or the one where the release's season tags or markers count on from the
-/// earlier cours, or are a [`later_season`] of the entry, or season 0's that
-/// count on from the show's other specials ([`own_specials`]). `None` for a
-/// pack whose run goes past the series' last episode under a season nothing
-/// explains: its first files are an earlier entry's as likely as the series'
-/// own, so none may be filed.
+/// with each season whose tags or markers count on from the earlier cours,
+/// or are a [`later_season`] of the entry, read so. Season 0's can count on
+/// from the show's other specials ([`own_specials`]). A pack's is the same
+/// whichever of its files are ticked. Seasons that are other entries'
+/// ([`other_seasons`]) are left out, and say nothing of the rest.
+///
+/// A season of a pack that nothing explains is [`SeasonReading::Unknown`],
+/// and none of its files may be filed: one whose run goes past the series'
+/// last episode, its first files an earlier entry's as likely as the series'
+/// own, or one that starts inside the entry and either isn't TVDB's or goes by
+/// another entry's name. Nor any the mappings don't put the entry in
+/// ([`stands`]), once another season of the pack isn't numbered as the
+/// series' releases are. `None` when that is every season the release holds.
 ///
 /// `detail` is the series' cached detail when the caller has it.
 pub async fn numbering_for(
@@ -317,72 +369,147 @@ pub async fn numbering_for(
     }
     let anchors = grab_commit::series_anchors(row);
     let others = other_seasons(db, row, release.listed, &anchors).await;
-    let numbering = Numbering {
+    let own = Numbering {
         other_seasons: others,
         // The whole pack says so, whichever files of it these are.
         marks_are_tags: others.from_an_earlier_part != SeasonSet::default(),
         ..row.numbering()
     };
-    let mut files: Vec<(&String, EpisodeSpan)> = release
-        .files
-        .iter()
-        .filter(|name| auto_search::is_media_filename(name) && !media::path_names_extras(name))
-        .filter_map(|name| Some((name, media::parse_file_path_for(name, &anchors)?)))
-        .filter(|(_, span)| !span.special || anchors.specials_are_episodes())
-        .collect();
-    let spans_of = |files: &[(&String, EpisodeSpan)]| -> Vec<EpisodeSpan> {
-        files.iter().map(|(_, span)| *span).collect()
+    let placements = placements_of(row).await;
+    let starts_inside_it = |p: &TvdbPlacement| p.episode_offset.is_some_and(|offset| offset < 0);
+    if own.tag_season.is_none() && !placements.iter().any(starts_inside_it) {
+        return Some(own);
+    }
+    let names = if release.is_batch && !release.whole_list.is_empty() {
+        release.whole_list
+    } else {
+        release.files
     };
-    let mut spans = spans_of(&files);
-    // Before the other seasons' files are left out: it is one of those until
-    // the mappings place it.
-    let later = season_of_one_entry(row, &spans, release).await;
-    if later.is_none() {
-        // Another season's files say nothing of how the series' are numbered.
-        files.retain(|(name, span)| !is_another_seasons(&numbering, name, span));
-        spans = spans_of(&files);
-    }
-    let marked = marked_season(numbering, &spans);
-    if marked.is_some() && numbering.marks_are_tags {
-        return Some(numbering);
-    }
-    let earlier = marked.or_else(|| earlier_season(numbering, &spans));
-    if later.or(earlier).is_none() {
-        return Some(numbering);
-    }
-    // The season, the number and the grab all say the same episode.
-    if let Some(tags) = marked
-        && grab_counts_on(tags.prior, &spans, row, release)
-    {
-        return Some(numbering.with_marks_as_tags());
+    let seasons = seasons_of(names, &anchors);
+    // A single release says its season only when all its files do.
+    if !release.is_batch && seasons.len() > 1 {
+        return Some(own);
     }
 
     let cached = cached_detail(db, row, detail).await;
     let detail = detail.or(cached.as_ref());
-    if later.is_some() {
-        let names = files.iter().map(|(name, _)| *name);
-        if let Some(detail) = detail
-            && names_another_entry(db, row, detail, release.title, names).await
-        {
-            return Some(numbering);
+    let mut reads = Vec::with_capacity(seasons.len());
+    for (name, files) in &seasons {
+        let mut read = match read_season(db, own, row, detail, release, &placements, files).await {
+            Read::From(tags) if splits_elsewhere(&placements, &seasons, tags) => Read::Unknown,
+            read => read,
+        };
+        let mut files = files.clone();
+        // Another season's files say nothing of how the series' are numbered.
+        // Not before the mappings had their say: a later season of a show in
+        // one entry is one of the others until they have placed it.
+        if !matches!(read, Read::From(tags) if tags.prior < 0) {
+            let all = files.len();
+            files.retain(|(name, span)| !is_another_seasons(&own, name, span));
+            if files.is_empty() {
+                continue;
+            }
+            if files.len() < all {
+                read = read_season(db, own, row, detail, release, &placements, &files).await;
+            }
         }
-        return Some(numbering.with_tag_season(later));
+        reads.push((name, files, read));
     }
-    let Some(tags) = earlier else {
-        return Some(numbering);
+    let numbered_apart = reads
+        .iter()
+        .any(|(_, _, read)| !matches!(read, Read::AsTheSeries));
+    let mut numbering = own;
+    let mut all_unread = !reads.is_empty();
+    for (name, files, read) in reads {
+        let season = name.tag.or(name.marker);
+        let first = files.iter().map(|(_, span)| span.first).min();
+        let stands = |season| first.is_none_or(|first| stands(own, &placements, season, first));
+        let reading = match read {
+            Read::AsTheSeries if numbered_apart && !season.is_none_or(stands) => {
+                Some(SeasonReading::Unknown)
+            }
+            Read::AsTheSeries => None,
+            Read::MarksAsTags => {
+                numbering = numbering.with_marks_as_tags();
+                None
+            }
+            Read::From(tags) => Some(SeasonReading::From(tags.prior)),
+            Read::Unknown => Some(SeasonReading::Unknown),
+        };
+        all_unread &= reading == Some(SeasonReading::Unknown);
+        if let (Some(season), Some(reading)) = (season, reading) {
+            numbering = numbering.with_release_season(season, reading)?;
+        }
+    }
+    (!all_unread).then_some(numbering)
+}
+
+/// How the files of one season in a release are read.
+enum Read {
+    /// As in any release of the series.
+    AsTheSeries,
+    /// Their tags count on from another episode.
+    From(TagSeason),
+    /// Their markers count as tags of the series' own TVDB season.
+    MarksAsTags,
+    Unknown,
+}
+
+/// How `files`, all that `release` has of one season, are read.
+async fn read_season(
+    db: &SqlitePool,
+    numbering: Numbering,
+    row: &Series,
+    detail: Option<&AnimeDetail>,
+    release: &Release<'_>,
+    placements: &[TvdbPlacement],
+    files: &[NamedSpan<'_>],
+) -> Read {
+    let spans: Vec<EpisodeSpan> = files.iter().map(|(_, span)| *span).collect();
+    if let Some(first) = spans.iter().map(|span| span.first).min()
+        && let Some(season) = spans[0].season
+    {
+        let last = spans.iter().map(|span| span.last).max().unwrap_or(first);
+        let later = later_season(placements, season, first, last)
+            .filter(|tags| is_claimed(*tags, &spans, release));
+        if let Some(tags) = later {
+            let names = files.iter().map(|(name, _)| *name);
+            let anothers = match detail {
+                Some(detail) => names_another_entry(db, row, detail, release.title, names).await,
+                None => false,
+            };
+            if !anothers {
+                return Read::From(tags);
+            }
+        }
+        if release.is_batch && starts_inside(placements, season, first) {
+            return Read::Unknown;
+        }
+    }
+
+    let marked = marked_season(numbering, &spans);
+    if marked.is_some() && numbering.marks_are_tags {
+        return Read::MarksAsTags;
+    }
+    let Some(tags) = marked.or_else(|| earlier_season(numbering, &spans)) else {
+        return Read::AsTheSeries;
     };
+    // The season, the number and the grab all say the same episode.
+    if marked.is_some() && grab_counts_on(tags.prior, &spans, row, release) {
+        return Read::MarksAsTags;
+    }
     let Some(count) = Count::of(row, detail) else {
-        return Some(numbering);
+        return Read::AsTheSeries;
     };
     let runs_past = match marked {
         Some(_) => marks_run_past_the_end(tags.prior, &spans, count, release),
         None => {
             runs_past_the_end(tags.prior, &spans, count, release)
-                || grab_and_name_count_on(db, row, tags.prior, &files, release).await
+                || grab_and_name_count_on(db, row, tags.prior, files, release).await
         }
     };
     if !runs_past {
-        return Some(numbering);
+        return Read::AsTheSeries;
     }
 
     let own: Vec<String> = files
@@ -403,10 +530,10 @@ pub async fn numbering_for(
         .await
         .unwrap_or(false);
         if is_the_cours {
-            return Some(match marked {
-                Some(_) => numbering.with_marks_as_tags(),
-                None => numbering.with_tag_season(Some(tags)),
-            });
+            return match marked {
+                Some(_) => Read::MarksAsTags,
+                None => Read::From(tags),
+            };
         }
     }
     // A bare number past the offset already counts on by as many. One at or
@@ -414,7 +541,59 @@ pub async fn numbering_for(
     let reads_alike = marked.is_some()
         && numbering.absolute_offset() == tags.prior
         && spans.iter().all(|span| span.first > tags.prior);
-    (reads_alike || !(release.is_batch && count.is_final)).then_some(numbering)
+    if reads_alike || !(release.is_batch && count.is_final) {
+        Read::AsTheSeries
+    } else {
+        Read::Unknown
+    }
+}
+
+/// A file and the episodes its name gives it.
+type NamedSpan<'a> = (&'a String, EpisodeSpan);
+
+/// The season a file's name gives, both `None` for a bare number.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SeasonName {
+    tag: Option<i32>,
+    marker: Option<i32>,
+}
+
+type Seasons<'a> = BTreeMap<SeasonName, Vec<NamedSpan<'a>>>;
+
+/// The videos among `names` that are numbered as episodes, by season.
+fn seasons_of<'a>(names: &'a [String], anchors: &SeriesAnchors) -> Seasons<'a> {
+    let mut seasons = Seasons::new();
+    for name in names {
+        if auto_search::is_media_filename(name)
+            && !media::path_names_extras(name)
+            && let Some(span) = media::parse_file_path_for(name, anchors)
+            && (!span.special || anchors.specials_are_episodes())
+        {
+            let season = SeasonName {
+                tag: span.season,
+                marker: span.marked_season.filter(|_| span.season.is_none()),
+            };
+            seasons.entry(season).or_default().push((name, span));
+        }
+    }
+    seasons
+}
+
+/// Whether a season before the [`later_season`] `tags` ends at another
+/// episode in the pack than TVDB's does. It splits the show at other places
+/// then (Netflix has six seasons where TVDB has three), or lacks files, and
+/// nothing says where this one starts.
+fn splits_elsewhere(placements: &[TvdbPlacement], seasons: &Seasons, tags: TagSeason) -> bool {
+    tags.prior < 0
+        && seasons.iter().any(|(name, files)| {
+            let end = placements
+                .iter()
+                .filter(|p| (1..tags.season).contains(&p.season) && Some(p.season) == name.tag)
+                .filter_map(|p| p.last)
+                .max();
+            let last = files.iter().map(|(_, span)| span.last).max();
+            end.is_some() && last != end
+        })
 }
 
 /// TVDB's season the series starts part-way into, when every file has a
@@ -481,23 +660,14 @@ async fn franchise_of(db: &SqlitePool, row: &Series, detail: &AnimeDetail) -> Ar
     identify::load_franchise(db, &named, offset, &row.alternate_title_list()).await
 }
 
-/// The [`later_season`] every file is tagged with. Not for a single release
-/// whose grab is for other episodes than that makes them: a file picked for
-/// episode 5 is not filed as another.
-async fn season_of_one_entry(
-    row: &Series,
-    spans: &[EpisodeSpan],
-    release: &Release<'_>,
-) -> Option<TagSeason> {
-    let season = spans.first()?.season.filter(|season| *season > 1)?;
-    if spans.iter().any(|span| span.season != Some(season)) {
-        return None;
-    }
-    let first = spans.iter().map(|span| span.first).min()?;
-    let last = spans.iter().map(|span| span.last).max()?;
-    let tags = later_season(&placements_of(row).await, season, first, last)?;
-    let is_claimed = |span: &EpisodeSpan| release.claimed.contains(&(span.first - tags.prior));
-    (release.is_batch || release.claimed.is_empty() || spans.iter().all(is_claimed)).then_some(tags)
+/// Whether the grab can be for the episodes `tags` makes of the files. A
+/// file picked by itself for episode 5 is not filed as another.
+fn is_claimed(tags: TagSeason, files: &[EpisodeSpan], release: &Release<'_>) -> bool {
+    release.is_batch
+        || release.claimed.is_empty()
+        || files
+            .iter()
+            .all(|span| release.claimed.contains(&(span.first - tags.prior)))
 }
 
 /// Whether the release or a file of it goes by the name of another entry of
@@ -625,7 +795,7 @@ fn runs_past_the_end(
     release: &Release<'_>,
 ) -> bool {
     let far = |span: &EpisodeSpan| span.last > count.known.saturating_add(NEAR_THE_END);
-    if release.is_batch && count.is_final {
+    if release.is_batch {
         return spans.iter().any(far);
     }
     spans.iter().all(far)
@@ -729,10 +899,14 @@ pub(crate) mod fixtures {
     pub(crate) const SHIPPUDEN: i64 = 1735;
     pub(crate) const HUNTER_2011: i64 = 11061;
     pub(crate) const GINTAMA: i64 = 918;
+    pub(crate) const KIMI_NI_TODOKE_2: i64 = 9656;
+    pub(crate) const POKEMON_AG: i64 = 1564;
+    pub(crate) const HETALIA_OVA: i64 = 17273;
 
     /// Shows AniList keeps as one entry over several TVDB seasons, as the
     /// mappings hold them: some of the seasons, and AniDB's word on
-    /// Shippuden's first, which disagrees with the others.
+    /// Shippuden's first, which disagrees with the others. Then two whose
+    /// episode 0 AniList counts, and an OVA TVDB has in two places.
     pub(crate) const ONE_ENTRY_SHOWS: &str = r#"{
         "anilist:21": {
             "tvdb_show:81797:s0": {"542": "39"},
@@ -778,7 +952,20 @@ pub(crate) mod fixtures {
             "tvdb_show:79895:s3": {"100-150": "1-51"},
             "tvdb_show:79895:s4": {"151-201": "1-51"}
         },
-        "anilist:20996": {"tvdb_show:79895:s7": {"1-51": "1-51"}}
+        "anilist:20996": {"tvdb_show:79895:s7": {"1-51": "1-51"}},
+        "anilist:9656": {
+            "tvdb_show:117801:s0": {"1": "1"},
+            "tvdb_show:117801:s2": {"2-13": "1-12"}
+        },
+        "anilist:1564": {
+            "tvdb_show:76703:s0": {"1": "74"},
+            "tvdb_show:76703:s6": {"2-41": "1-40"},
+            "tvdb_show:76703:s7": {"42-93": "1-52"}
+        },
+        "anilist:17273": {
+            "tvdb_show:88161:s0": {"1-4": "13-16"},
+            "tvdb_show:88161:s3": {"1-4": "21-24"}
+        }
     }"#;
 
     /// Makes `series_id` the show `id` of [`ONE_ENTRY_SHOWS`], `episodes`
@@ -1176,7 +1363,9 @@ mod tests {
         grab: Grab<'_>,
     ) -> Option<TagSeason> {
         let numbering = numbering_in(db, series_id, title, files, grab).await;
-        numbering.expect("the files can be read").tag_season
+        let season = media::parse_file_path(&files[0]).unwrap().season.unwrap();
+        let prior = numbering.expect("the files can be read").tag_prior(season);
+        prior.map(|prior| TagSeason { season, prior })
     }
 
     #[tokio::test]
@@ -1204,9 +1393,13 @@ mod tests {
         };
         let pack: Vec<String> = season(23, 1..=10).collect();
         assert_eq!(tags(&pack, Grab::Pack).await, elbaph);
-        // Two seasons have no one start.
+        // Each of two seasons has its own start.
         let two: Vec<String> = season(22, 69..=70).chain(season(23, 1..=2)).collect();
-        assert_eq!(tags(&two, Grab::Pack).await, None);
+        let numbering = numbering_in(&db, series_id, title, &two, Grab::Pack).await;
+        assert_eq!(
+            [22, 23].map(|season| numbering.unwrap().tag_prior(season)),
+            [Some(-1085), Some(-1155)]
+        );
 
         sqlx::query("UPDATE series SET episode_numbering = 'anilist' WHERE id = ?")
             .bind(series_id)
@@ -1269,19 +1462,15 @@ mod tests {
                 None,
             ),
             ("[Group] Gintama S03 (1080p)", None),
-            (
-                "[Group] Gintama - S03E01-E51 (1080p)",
-                Some(TagSeason {
-                    season: 3,
-                    prior: -99,
-                }),
-            ),
+            ("[Group] Gintama - S03E01-E51 (1080p)", Some(-99)),
         ] {
+            let read = numbering_in(&db, series_id, title, &files, Grab::Pack).await;
             assert_eq!(
-                one_entry_tags(&db, series_id, title, &files, Grab::Pack).await,
+                read.and_then(|numbering| numbering.tag_prior(3)),
                 expected,
                 "{title}"
             );
+            assert_eq!(read.is_some(), expected.is_some(), "{title}");
         }
     }
 
@@ -1329,8 +1518,16 @@ mod tests {
         files: &[String],
         grab: Grab<'_>,
     ) -> Option<i32> {
-        let numbering = numbering_in(db, series_id, title, files, grab).await?;
-        Some(numbering.tag_season.unwrap().season)
+        numbering_in(db, series_id, title, files, grab)
+            .await
+            .map(counting_season)
+    }
+
+    /// The first season whose tags count on.
+    fn counting_season(numbering: Numbering) -> i32 {
+        (1..=17)
+            .find(|season| numbering.tag_counts_on(*season))
+            .unwrap()
     }
 
     enum Grab<'a> {
@@ -1430,6 +1627,230 @@ mod tests {
         numbers
             .map(|n| format!("[Group] {show} - S01E{n:02} (BD 1080p).mkv"))
             .collect()
+    }
+
+    /// The numbering of the `ticked` files of a pack that holds `list`.
+    async fn ticked(
+        db: &SqlitePool,
+        series_id: i64,
+        title: &str,
+        list: &[String],
+        ticked: &[String],
+    ) -> Option<Numbering> {
+        let row = series::get_by_id(db, series_id).await.unwrap().unwrap();
+        let release = Release {
+            title,
+            files: ticked,
+            whole_list: list,
+            listed: list,
+            claimed: &[],
+            is_batch: true,
+            left_over: false,
+        };
+        numbering_for(db, &row, None, &release).await
+    }
+
+    #[tokio::test]
+    async fn a_later_season_ticked_in_part_starts_where_all_of_it_does() {
+        use super::fixtures::*;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        let files = |season: i32, numbers: std::ops::RangeInclusive<i32>| -> Vec<String> {
+            numbers
+                .map(|n| format!("[Group] Show Title - S{season:02}E{n:02} (BD 1080p).mkv"))
+                .collect()
+        };
+        let title = "[Group] Show Title (BD 1080p)";
+        make_one_entry_show(&db, series_id, HUNTER_2011, "Show Title", Some(148)).await;
+        let three_seasons = [files(1, 1..=58), files(2, 1..=78), files(3, 1..=12)].concat();
+        for (list, numbers) in [
+            (files(2, 1..=78), 63..=78),
+            (files(2, 1..=78), 70..=70),
+            (files(2, 42..=65), 59..=65),
+            // The other seasons beside it say nothing of it.
+            (three_seasons, 63..=78),
+        ] {
+            let read = ticked(&db, series_id, title, &list, &files(2, numbers.clone())).await;
+            assert_eq!(read.unwrap().tag_prior(2), Some(-58), "{numbers:?}");
+        }
+        // Nothing beside them starts the season any lower.
+        let tail = files(2, 63..=78);
+        let read = ticked(&db, series_id, title, &tail, &tail).await;
+        assert_eq!(read.unwrap().tag_prior(2), None);
+
+        // 60 files in a season TVDB gives 48: no part of them is TVDB's.
+        make_one_entry_show(&db, series_id, NARUTO, "Show Title", Some(220)).await;
+        for numbers in [1..=10, 1..=48, 20..=20] {
+            let part = files(2, numbers.clone());
+            let read = ticked(&db, series_id, title, &files(2, 1..=60), &part).await;
+            assert_eq!(read, None, "{numbers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_season_ticked_in_part_counts_on_as_all_of_it_does() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let title = "[Group] BLEACH Thousand-Year Blood War (BD 1080p)";
+        for (id, list, part, expected) in [
+            // The earlier cours' files, some of each, and the cour's own.
+            (CONFLICT, 1..=40, 1..=14, Some(1)),
+            (CONFLICT, 1..=40, 5..=5, Some(1)),
+            (CONFLICT, 1..=40, 20..=30, Some(1)),
+            (CONFLICT, 1..=40, 27..=30, Some(1)),
+            (SEPARATION, 1..=40, 1..=13, Some(1)),
+            // Nothing says what this list counts from, nor any part of it.
+            (SEPARATION, 1..=20, 1..=13, None),
+            (SEPARATION, 1..=20, 17..=20, None),
+        ] {
+            let db = crate::test_support::in_memory_pool().await;
+            let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+            make_series(&db, series_id, id).await;
+            seed_franchise(&db).await;
+            let list = pack(TYBW_NAME, list);
+            let read = ticked(&db, series_id, title, &list, &pack(TYBW_NAME, part.clone())).await;
+            assert_eq!(
+                read.map(counting_season),
+                expected,
+                "{part:?} of {}",
+                list.len()
+            );
+        }
+    }
+
+    /// Each season of a pack is read by itself. One with more files than TVDB
+    /// has is not read, and neither is any after one that ends elsewhere.
+    #[tokio::test]
+    async fn each_season_of_a_pack_is_read_by_itself() {
+        use super::fixtures::*;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        make_one_entry_show(&db, series_id, HUNTER_2011, "Show Title", Some(148)).await;
+        let title = "[Group] Show Title (BD 1080p)";
+        for (lasts, expected) in [
+            ([58, 78, 12], [Some(0), Some(-58), Some(-136)]),
+            ([58, 78, 5], [Some(0), Some(-58), Some(-136)]),
+            ([58, 70, 5], [Some(0), Some(-58), None]),
+            ([26, 12, 5], [Some(0), None, None]),
+            ([58, 78, 13], [Some(0), Some(-58), None]),
+            ([58, 79, 11], [Some(0), None, None]),
+            ([59, 77, 12], [Some(0), None, None]),
+        ] {
+            let list: Vec<String> = (1..=3)
+                .zip(lasts)
+                .flat_map(|(season, last)| {
+                    (1..=last).map(move |n| format!("Show Title - S{season:02}E{n:02}.mkv"))
+                })
+                .collect();
+            for part in [&list[..], &list[..1], &list[list.len() - 1..]] {
+                let numbering = ticked(&db, series_id, title, &list, part).await.unwrap();
+                let read = [1, 2, 3].map(|season| {
+                    let span = EpisodeSpan::single(Some(season), 1);
+                    (!numbering.is_unread(&span)).then(|| numbering.tag_prior(season).unwrap_or(0))
+                });
+                assert_eq!(read, expected, "{lasts:?}");
+            }
+        }
+    }
+
+    /// AniList counts an episode 0 for both shows, so the season each starts
+    /// with is one behind it. Its `E01` is no later episode for that.
+    #[tokio::test]
+    async fn the_season_an_entry_starts_with_does_not_start_inside_it() {
+        use super::fixtures::*;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        for (id, episodes, seasons, expected) in [
+            (KIMI_NI_TODOKE_2, 13, &[(2, 12)][..], &[None][..]),
+            (POKEMON_AG, 192, &[(6, 40)], &[None]),
+            (POKEMON_AG, 192, &[(6, 40), (7, 52)], &[None, Some(-41)]),
+        ] {
+            make_one_entry_show(&db, series_id, id, "Show Title", Some(episodes)).await;
+            let list: Vec<String> = seasons
+                .iter()
+                .flat_map(|(season, last)| {
+                    (1..=*last).map(move |n| format!("Show Title - S{season:02}E{n:02}.mkv"))
+                })
+                .collect();
+            let numbering = ticked(&db, series_id, "Show Title", &list, &list)
+                .await
+                .unwrap();
+            for ((season, _), expected) in seasons.iter().zip(expected) {
+                let span = EpisodeSpan::single(Some(*season), 1);
+                assert!(!numbering.is_unread(&span), "{id} S{season:02}");
+                assert_eq!(numbering.tag_prior(*season), *expected, "{id}");
+            }
+        }
+    }
+
+    /// Bleach's eleventh season has seven episodes and The Calamity ten.
+    /// Beside a season that is known not to be the cour's, those seven are
+    /// not either. TVDB's own season for the cour still is.
+    #[tokio::test]
+    async fn a_short_season_beside_one_of_another_entry_is_not_read_as_the_series() {
+        use super::fixtures::*;
+        let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let cour = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        make_series(&db, cour, CALAMITY).await;
+        seed_franchise(&db).await;
+        let run = |season: i32, numbers: std::ops::RangeInclusive<i32>| -> Vec<String> {
+            numbers
+                .map(|n| format!("Season {season:02}/Bleach - S{season:02}E{n:02}.mkv"))
+                .collect()
+        };
+        let title = "[Group] Bleach (DVD 576p)";
+        let earlier = [run(1, 1..=20), run(11, 1..=7)].concat();
+        for part in [&earlier[..], &earlier[20..], &earlier[20..21]] {
+            assert_eq!(ticked(&db, cour, title, &earlier, part).await, None);
+        }
+        let with_its_own = [earlier, run(17, 41..=50)].concat();
+        let numbering = ticked(&db, cour, title, &with_its_own, &with_its_own)
+            .await
+            .unwrap();
+        let unread = |season| {
+            let span = EpisodeSpan::single(Some(season), 1);
+            numbering.is_unread(&span) || numbering.leaves_out(season, &span)
+        };
+        assert_eq!([1, 11, 17].map(unread), [true, true, false]);
+        assert_eq!(numbering.tag_prior(17), Some(40));
+
+        // A season the mappings don't have, beside one they do.
+        let show = crate::test_support::seed_series(&db, 2, "Show Title").await;
+        make_one_entry_show(&db, show, HUNTER_2011, "Show Title", Some(148)).await;
+        let list = [run(1, 1..=58), run(2, 1..=78), run(5, 1..=10)].concat();
+        let numbering = ticked(&db, show, title, &list, &list).await.unwrap();
+        let unread = |season| numbering.is_unread(&EpisodeSpan::single(Some(season), 1));
+        assert_eq!([1, 2, 5].map(unread), [false, false, true]);
+    }
+
+    /// An airing cour's count only says what has aired, yet a list that runs
+    /// well past it is the whole season's, whichever part of it is ticked.
+    #[tokio::test]
+    async fn an_airing_cours_list_counts_on_whichever_part_is_ticked() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let series_id = crate::test_support::seed_series(&db, 1, "Show Title").await;
+        make_series(&db, series_id, SEPARATION).await;
+        seed_franchise(&db).await;
+        sqlx::query("UPDATE series SET episodes = NULL WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let mut airing = fixtures::detail(SEPARATION);
+        (airing.episodes, airing.next_airing_episode) = (None, Some(9));
+        metadata_cache::upsert(&db, series_id, SEPARATION, None, &airing)
+            .await
+            .unwrap();
+        let title = "[Group] BLEACH Thousand-Year Blood War (1080p)";
+        let list = pack(TYBW_NAME, 1..=22);
+        for part in [&list[..], &list[..8], &list[13..]] {
+            let read = ticked(&db, series_id, title, &list, part).await;
+            assert_eq!(read.map(counting_season), Some(1), "{}", part.len());
+        }
     }
 
     fn one(title: &str) -> Vec<String> {
@@ -1745,6 +2166,40 @@ mod tests {
             marks(&db, id, "Show Title S2", 1..=25, Grab::Pack).await,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn a_marked_season_ticked_in_part_is_read_by_all_of_it() {
+        let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        let db = crate::test_support::in_memory_pool().await;
+        let id = season_2_part_2(&db).await;
+        let files = |numbers: std::ops::RangeInclusive<i32>| -> Vec<String> {
+            numbers
+                .map(|n| format!("[Group] Show Title S2 - {n:02} (1080p).mkv"))
+                .collect()
+        };
+        let whole = files(1..=25);
+        let marks = async |numbers| {
+            let read = ticked(&db, id, "Show Title S2", &whole, &files(numbers)).await;
+            read.map(|numbering| numbering.marks_are_tags)
+        };
+        // Part 1's files, and Part 2's.
+        assert_eq!(marks(1..=12).await, Some(true));
+        assert_eq!(marks(14..=15).await, Some(true));
+
+        // With the franchise unknown nothing places the season, or any part
+        // of it.
+        sqlx::query("DELETE FROM provider_relations_cache")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE series SET cumulative_prior_episodes = 13 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(marks(1..=12).await, None);
+        assert_eq!(marks(14..=25).await, None);
     }
 
     /// `identify` presumes the target, so without the entries to compare
@@ -2277,11 +2732,7 @@ mod tests {
             ),
             (&season_3[4..5], vec![vec![33]]),
             // One download has one reading, and no `S03E05` is episode 5.
-            (&listed[..], {
-                let mut own: Vec<Vec<i32>> = (1..=13).map(|n| vec![n]).collect();
-                own.resize(68, Vec::new());
-                own
-            }),
+            (&listed[..], (1..=68).map(|n| vec![n]).collect()),
         ] {
             let release = Release {
                 title: "[Group] Show S1-S3 (1080p)",

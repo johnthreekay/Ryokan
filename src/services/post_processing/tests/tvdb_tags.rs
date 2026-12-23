@@ -33,7 +33,6 @@ async fn make_later_cour(fx: &ImportFixture, episodes: i32, offset: i32, tag_sea
 
 /// Writes each source file with its own tag as its body.
 fn write_tagged_sources(fx: &ImportFixture, names: &[String]) {
-    std::fs::create_dir_all(&fx.source_dir).unwrap();
     for name in names {
         let tag = name
             .split(" - ")
@@ -42,7 +41,9 @@ fn write_tagged_sources(fx: &ImportFixture, names: &[String]) {
             .split(' ')
             .next()
             .unwrap();
-        std::fs::write(fx.source_dir.join(name), format!("tvdb {tag}")).unwrap();
+        let path = fx.source_dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, format!("tvdb {tag}")).unwrap();
     }
 }
 
@@ -211,10 +212,10 @@ async fn make_tybw_cour(fx: &ImportFixture, id: i64) {
     cour_tags::fixtures::seed_franchise(&fx.db).await;
 }
 
-/// The import with every metadata provider at a dead address: auto-expand
-/// asks for the details of the cours beside a pack's. The addresses stay
-/// dead, because a background refresh can outlive the import.
-async fn import_offline(fx: &ImportFixture) {
+/// Puts every metadata provider at a dead address: auto-expand asks for the
+/// details of the cours beside a pack's. The addresses stay dead, because a
+/// background refresh can outlive the import.
+fn close_providers() {
     for provider in [
         "RYOKAN_ANILIST_API_BASE",
         "JIKAN_API_BASE",
@@ -222,6 +223,10 @@ async fn import_offline(fx: &ImportFixture) {
     ] {
         unsafe { std::env::set_var(provider, "http://127.0.0.1:9") };
     }
+}
+
+async fn import_offline(fx: &ImportFixture) {
+    close_providers();
     post_processing::run_once(&fx.state).await;
 }
 
@@ -1105,6 +1110,573 @@ async fn a_later_seasons_tag_nothing_places_is_not_filed() {
             "{release}"
         );
         assert_eq!(landed(&fx), Vec::<String>::new(), "{release}");
+    }
+}
+
+/// What the file picker made of the files ticked in it.
+struct Picked {
+    shown: Vec<i32>,
+    recorded: Vec<i32>,
+}
+
+/// The fixture's download chosen in the file picker with `ticked` of its
+/// `names`, confirmed, downloaded and imported.
+async fn pick_and_import(
+    fx: &ImportFixture,
+    title: &str,
+    names: &[String],
+    ticked: impl IntoIterator<Item = usize>,
+) -> Picked {
+    use super::import_guards::{ScriptedClient, seeding};
+    use super::run_once::install_pool;
+    use crate::handlers::grab::{GrabConfirmForm, grab_confirm, grab_preview_status};
+    use crate::models::{grabbed_torrents, pending_grabs};
+    use crate::services::download_client::DownloadClient;
+    use axum::Json;
+    use axum::extract::{Path, State};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    // Confirm starts an auto-expand, which asks for the series' details.
+    close_providers();
+    grabbed_torrents::remove(&fx.db, fx.grab_id).await.unwrap();
+    let wanted: Vec<usize> = ticked.into_iter().collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let client = Arc::new(
+        ScriptedClient::new(vec![seeding(PICKED_HASH, &fx.source_dir)])
+            .with_files(PICKED_HASH, &files)
+            .with_only_wanted(PICKED_HASH, &wanted),
+    );
+    install_pool(
+        &fx.state,
+        vec![(1, client as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+    let metadata = json!({"title": title, "is_batch": true}).to_string();
+    pending_grabs::create(
+        &fx.db,
+        "pick",
+        PICKED_HASH,
+        "qbittorrent",
+        None,
+        Some(fx.series_id),
+        &metadata,
+        true,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let list: Vec<_> = files
+        .iter()
+        .map(|name| json!({"name": name, "size": 13}))
+        .collect();
+    pending_grabs::set_file_list(&fx.db, "pick", &json!(list).to_string())
+        .await
+        .unwrap();
+    let preview = grab_preview_status(State(fx.state.clone()), Path("pick".to_string()))
+        .await
+        .unwrap()
+        .0;
+    let shown = wanted
+        .iter()
+        .flat_map(|&i| preview.file_list[i].episodes.clone())
+        .collect();
+    let kept: Vec<String> = wanted.iter().map(|&i| names[i].clone()).collect();
+    write_tagged_sources(fx, &kept);
+    let form = GrabConfirmForm {
+        preview_id: "pick".to_string(),
+        wanted_indices: wanted,
+        unblock: false,
+    };
+    assert!(
+        grab_confirm(State(fx.state.clone()), Json(form))
+            .await
+            .is_ok()
+    );
+    let recorded: String =
+        sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE hash = ?")
+            .bind(PICKED_HASH)
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    import_offline(fx).await;
+    Picked {
+        shown,
+        recorded: serde_json::from_str(&recorded).unwrap(),
+    }
+}
+
+const PICKED_HASH: &str = "0123456789abcdef0123456789abcdef01234567";
+
+async fn picked_state(fx: &ImportFixture) -> String {
+    sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE hash = ?")
+        .bind(PICKED_HASH)
+        .fetch_one(&fx.db)
+        .await
+        .unwrap()
+}
+
+/// Sixteen of Hunter x Hunter's 78 files of TVDB's season 2, or seven of a
+/// disc of it: `S02E63` is episode 121, which the first 58 files say, and
+/// not the show's own 63.
+#[tokio::test]
+async fn a_later_season_ticked_in_part_lands_as_the_whole_of_it_would() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for (names, ticked, own) in [
+        (tagged(2, 1..=78), 62..78, 121..=136),
+        (tagged(2, 42..=65), 17..24, 117..=123),
+        (tagged(2, 1..=78), 69..70, 128..=128),
+        (tagged(2, 1..=78), 0..10, 59..=68),
+    ] {
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let title = "[Group] Show Title (BD 1080p)";
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        let id = cour_tags::fixtures::HUNTER_2011;
+        make_one_entry_show(&fx, id, "Show Title", Some(148), Some(0)).await;
+        let same_number = write_library_episode(&fx, ticked.start as i32 + 1);
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        let own: Vec<i32> = own.collect();
+        assert_eq!(picked.shown, own);
+        assert_eq!(picked.recorded, own);
+        assert_eq!(landed(&fx).len(), own.len() + 1, "{ticked:?}");
+        for (at, episode) in ticked.zip(own) {
+            let tag = names[at].split(" - ").nth(1).unwrap();
+            let tag = tag.split(' ').next().unwrap();
+            assert_eq!(episode_body(&fx, episode), format!("tvdb {tag}"));
+        }
+        assert_eq!(std::fs::read_to_string(same_number).unwrap(), OLD_BODY);
+    }
+}
+
+/// A pack of three TVDB seasons of one entry. Whatever is ticked, the picker
+/// shows the episodes the files are filed as, each by its own season, and
+/// only those are replaced: `S02E63` is episode 121 beside the library's 63.
+#[tokio::test]
+async fn a_pack_of_several_seasons_shows_what_it_files() {
+    use cour_tags::fixtures::{HUNTER_2011, SHIPPUDEN};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let hunter = [(1, 1..=58, 0), (2, 1..=78, 58), (3, 1..=12, 136)];
+    let hunters_discs = [(1, 55..=58, 0), (2, 1..=5, 58), (2, 61..=65, 58)];
+    // After Naruto's 220: no first season, whose import leaves later ones.
+    let shippuden = [(1, 28..=32, 0), (2, 1..=5, 32)];
+    for (id, episodes, before, seasons, ticked) in [
+        (HUNTER_2011, 148, 0, &hunter[..], vec![120]),
+        (HUNTER_2011, 148, 0, &hunter, vec![0, 57, 58, 120, 136]),
+        (HUNTER_2011, 148, 0, &hunters_discs, (0..14).collect()),
+        (SHIPPUDEN, 500, 220, &shippuden, vec![4, 5]),
+        (SHIPPUDEN, 500, 220, &shippuden, vec![5]),
+        (SHIPPUDEN, 500, 220, &shippuden, (0..10).collect()),
+    ] {
+        let names: Vec<String> = seasons
+            .iter()
+            .flat_map(|(season, numbers, _)| tagged(*season, numbers.clone()))
+            .collect();
+        let episodes_of: Vec<i32> = seasons
+            .iter()
+            .flat_map(|(_, numbers, prior)| numbers.clone().map(move |n| n + prior))
+            .collect();
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let title = "[Group] Show Title (BD 1080p)";
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        make_one_entry_show(&fx, id, "Show Title", Some(episodes), Some(before)).await;
+        let own: Vec<i32> = ticked.iter().map(|&at| episodes_of[at]).collect();
+        for episode in [1, 5, 63, 121] {
+            write_library_episode(&fx, episode);
+        }
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        assert_eq!(picked.shown, own);
+        assert_eq!(picked.recorded, own);
+        for (&at, &episode) in ticked.iter().zip(&own) {
+            let tag = names[at].split(" - ").nth(1).unwrap();
+            let tag = tag.split(' ').next().unwrap();
+            assert_eq!(episode_body(&fx, episode), format!("tvdb {tag}"));
+        }
+        let kept: Vec<i32> = [1, 5, 63, 121]
+            .into_iter()
+            .filter(|episode| !own.contains(episode))
+            .collect();
+        for episode in &kept {
+            assert_eq!(episode_body(&fx, *episode), OLD_BODY, "{episode}");
+        }
+        assert_eq!(library_bodies(&fx).len(), own.len() + kept.len());
+        let covered: String =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents WHERE hash = ?")
+                .bind(PICKED_HASH)
+                .fetch_one(&fx.db)
+                .await
+                .unwrap();
+        assert_eq!(serde_json::from_str::<Vec<i32>>(&covered).unwrap(), own);
+    }
+}
+
+/// Netflix has the show in six seasons and TVDB in three: that `S02E01` is
+/// episode 27, not 59, and the library's own 59 stays.
+#[tokio::test]
+async fn a_pack_split_at_other_places_than_tvdbs_files_its_first_season_only() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names: Vec<String> = [(1, 26), (2, 12), (3, 20), (4, 17), (5, 61), (6, 12)]
+        .into_iter()
+        .flat_map(|(season, last)| tagged(season, 1..=last))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] Show Title S01-S06 (WEB 1080p)";
+    let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+    let id = cour_tags::fixtures::HUNTER_2011;
+    make_one_entry_show(&fx, id, "Show Title", Some(148), Some(0)).await;
+    for episode in [59, 60] {
+        write_library_episode(&fx, episode);
+    }
+
+    let picked = pick_and_import(&fx, title, &names, 0..names.len()).await;
+
+    let own: Vec<i32> = (1..=26).collect();
+    assert_eq!(picked.shown, own);
+    assert_eq!(picked.recorded, own);
+    assert_eq!(library_bodies(&fx).len(), 28);
+    for episode in [59, 60] {
+        assert_eq!(episode_body(&fx, episode), OLD_BODY);
+    }
+}
+
+/// Where the pack gives season 2 more files than TVDB has, only the first
+/// season's are known. They are filed where nothing they are downloaded with
+/// would have failed the pack, and it is refused whole where both seasons
+/// have a file 28.
+#[tokio::test]
+async fn a_season_nothing_places_is_left_beside_one_that_is_read() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names = [tagged(1, 28..=32), tagged(2, 20..=30)].concat();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] Show Title (WEB 1080p)";
+    for (ticked, own, refused) in [
+        (0..16, 5, true),
+        (3..7, 2, false),
+        (0..5, 5, false),
+        (5..16, 0, false),
+    ] {
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        let id = cour_tags::fixtures::SHIPPUDEN;
+        make_one_entry_show(&fx, id, "Show Title", Some(500), Some(220)).await;
+        write_library_episode(&fx, 31);
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        let own: Vec<i32> = (33 - own..=32).collect();
+        assert_eq!(picked.shown, own, "{ticked:?}");
+        assert_eq!(picked.recorded, own, "{ticked:?}");
+        assert_eq!(picked_state(&fx).await == "failed", refused, "{ticked:?}");
+        if refused || own.is_empty() {
+            assert_eq!(library_bodies(&fx), [OLD_BODY], "{ticked:?}");
+            continue;
+        }
+        assert_eq!(library_bodies(&fx).len(), own.len(), "{ticked:?}");
+        for episode in own {
+            assert_eq!(episode_body(&fx, episode), format!("tvdb S01E{episode:02}"));
+        }
+    }
+}
+
+/// The same beside a first season, whose import never took a later season's
+/// tag for its own episode: such a pack was not refused, and lands but for
+/// the season that can't be read.
+#[tokio::test]
+async fn a_first_seasons_pack_lands_but_for_the_season_nothing_places() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names = [tagged(1, 55..=58), tagged(2, 1..=5), tagged(3, 5..=13)].concat();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] Show Title (BD 1080p)";
+    let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+    let id = cour_tags::fixtures::HUNTER_2011;
+    make_one_entry_show(&fx, id, "Show Title", Some(148), Some(0)).await;
+    write_library_episode(&fx, 55);
+
+    let picked = pick_and_import(&fx, title, &names, 0..names.len()).await;
+
+    let own: Vec<i32> = (55..=63).collect();
+    assert_eq!(picked.shown, own);
+    assert_eq!(picked.recorded, own);
+    assert_eq!(library_bodies(&fx).len(), 9);
+    for (episode, tag) in [
+        (55, "S01E55"),
+        (58, "S01E58"),
+        (59, "S02E01"),
+        (63, "S02E05"),
+    ] {
+        assert_eq!(episode_body(&fx, episode), format!("tvdb {tag}"));
+    }
+}
+
+/// TVDB's season 2 is all of Kimi ni Todoke 2nd Season but the episode 0
+/// AniList counts, and its `S02E01` is episode 1.
+#[tokio::test]
+async fn a_pack_of_an_entry_with_an_episode_0_lands_by_its_own_numbers() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let nekotan = (1..=12)
+        .map(|n| {
+            format!(
+                "[nekotan] Kimi ni Todoke From Me to You S02E{n:02} (BD 1080p x264 10-bit Opus).mkv"
+            )
+        })
+        .collect::<Vec<_>>();
+    let neohevc = (1..=12)
+        .map(|n| format!("Kimi ni Todoke - S02E{n:02}.mkv"))
+        .chain([
+            "Special - Kataomoi (Episode 00)/Kimi ni Todoke - S02E00 - Special Kataomoi.mkv"
+                .to_string(),
+        ])
+        .collect::<Vec<_>>();
+    for (title, names) in [
+        (
+            "[nekotan] Kimi ni Todoke From Me to You S02 (BD 1080p x264 10-bit Opus) [Dual Audio]",
+            nekotan,
+        ),
+        (
+            "[neoHEVC] Kimi ni Todoke [Season 2] [BD 1080p x265 HEVC AAC]",
+            neohevc,
+        ),
+    ] {
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        let id = cour_tags::fixtures::KIMI_NI_TODOKE_2;
+        let name = "Kimi ni Todoke 2ND SEASON";
+        make_one_entry_show(&fx, id, name, Some(13), Some(25)).await;
+        write_library_episode(&fx, 13);
+
+        let picked = pick_and_import(&fx, title, &names, 0..names.len()).await;
+
+        let own: Vec<i32> = (1..=12).collect();
+        assert_eq!(picked.shown, own, "{title}");
+        assert_eq!(picked.recorded, own, "{title}");
+        let landed = landed(&fx);
+        assert_eq!(landed.len(), 13, "{landed:?}");
+        for episode in own {
+            let file = format!("S01E{episode:02}");
+            assert!(landed.iter().any(|name| name.contains(&file)), "{file}");
+        }
+        assert_eq!(episode_body(&fx, 13), OLD_BODY);
+    }
+}
+
+/// Seasons of the 2004 series taken for its last cour of ten: none is the
+/// cour's, the one of seven episodes no more than the others, and the cour's
+/// own files stay. Nothing cached says whose the names are.
+#[tokio::test]
+async fn a_pack_of_the_seasons_before_a_cour_replaces_none_of_its_files() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names: Vec<String> = [(1, 20, 0), (2, 21, 20), (11, 7, 205)]
+        .into_iter()
+        .flat_map(|(season, last, before)| {
+            (1..=last).map(move |n| {
+                let absolute = before + n;
+                format!("Season {season:02}/Bleach - S{season:02}E{n:02} ({absolute:02}).mkv")
+            })
+        })
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] Bleach (2004) (DVD 576p)";
+    let calamity = async |claimed: &[i32]| {
+        let fx = seed_import_fixture(PICKED_HASH, title, claimed, true, &files).await;
+        make_tybw_cour(&fx, cour_tags::fixtures::CALAMITY).await;
+        sqlx::query("DELETE FROM provider_relations_cache")
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        for episode in 1..=3 {
+            write_library_episode(&fx, episode);
+        }
+        fx
+    };
+
+    for ticked in [0..48, 41..48] {
+        let fx = calamity(&[]).await;
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        assert_eq!(picked.shown, Vec::<i32>::new(), "{ticked:?}");
+        assert_eq!(picked.recorded, Vec::<i32>::new(), "{ticked:?}");
+        assert_ne!(picked_state(&fx).await, "imported", "{ticked:?}");
+        assert_eq!(library_bodies(&fx), [OLD_BODY; 3], "{ticked:?}");
+    }
+
+    // As an automatic grab lists it: every episode the cour has.
+    let claimed: Vec<i32> = (1..=10).collect();
+    let fx = calamity(&claimed).await;
+    write_tagged_sources(&fx, &names);
+
+    import_offline(&fx).await;
+
+    assert_eq!(picked_state(&fx).await, "failed");
+    assert_eq!(library_bodies(&fx), [OLD_BODY; 3]);
+}
+
+/// Another show's season 0 beside its season 1, taken for an OVA TVDB has
+/// as `S00E13` to `S00E16`: its `S00E01` is none of the OVA's four.
+#[tokio::test]
+async fn another_shows_specials_are_not_an_ovas_episodes() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let release = "[CTHP.WEB-DL 1080P AVC, AAC, D-SUB]";
+    let names: Vec<String> = [
+        "S00E01 (13) - Belgium, Luxembourg, Netherlands, and THAT Dog",
+        "S00E02 (14) - Let's Celebrate Christmas!",
+        "S00E03 (15) - Let's Celebrate the New Year",
+    ]
+    .into_iter()
+    .map(|name| format!("Specials/[Gecko] Hetalia World Stars - {name} {release}.mkv"))
+    .chain((1..=12).map(|n| format!("[Gecko] Hetalia World Stars - S01E{n:02} {release}.mkv")))
+    .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Gecko] Hetalia World Stars - S01 + ExtraS S00E01-S00E03/13-15 (ヘタリア World★Stars; Hetalia World★Stars) [CTHP.WEB-DL 1080P AVC, AAC, D-SUB][BATCH]";
+    for ticked in [0..15, 0..3] {
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        let id = cour_tags::fixtures::HETALIA_OVA;
+        let name = "Hetalia: The Beautiful World OVA";
+        make_one_entry_show(&fx, id, name, Some(4), Some(0)).await;
+        sqlx::query(
+            "UPDATE series SET format = 'OVA', cumulative_offset_season = 3, \
+             cumulative_offset_season_prior = 20 WHERE id = ?",
+        )
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        for episode in 1..=3 {
+            write_library_episode(&fx, episode);
+        }
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        assert_eq!(picked.shown, Vec::<i32>::new(), "{ticked:?}");
+        assert_eq!(picked.recorded, Vec::<i32>::new(), "{ticked:?}");
+        assert_ne!(picked_state(&fx).await, "imported", "{ticked:?}");
+        assert_eq!(library_bodies(&fx), [OLD_BODY; 3], "{ticked:?}");
+    }
+}
+
+/// The Separation with eight episodes out: a list to 22 is the season's, so
+/// its first files are the first cour's, ticked alone or not.
+#[tokio::test]
+async fn an_airing_cours_episodes_are_not_the_first_cours() {
+    use cour_tags::fixtures::{SEPARATION, detail};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names: Vec<String> = (1..=22)
+        .map(|n| format!("[Group] BLEACH Thousand-Year Blood War - S01E{n:02} (1080p).mkv"))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] BLEACH Thousand-Year Blood War S01 (1080p)";
+    for (ticked, own) in [(0..8, 0), (13..22, 9), (0..22, 9)] {
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        make_tybw_cour(&fx, SEPARATION).await;
+        sqlx::query("UPDATE series SET episodes = NULL, status = 'RELEASING' WHERE id = ?")
+            .bind(fx.series_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        let mut airing = detail(SEPARATION);
+        (airing.episodes, airing.next_airing_episode) = (None, Some(9));
+        crate::models::metadata_cache::upsert(&fx.db, fx.series_id, SEPARATION, None, &airing)
+            .await
+            .unwrap();
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        let episodes: Vec<i32> = (1..=own).collect();
+        assert_eq!(picked.shown, episodes, "{ticked:?}");
+        assert_eq!(picked.recorded, episodes, "{ticked:?}");
+        let bodies: Vec<String> = (14..14 + own).map(|n| format!("tvdb S01E{n}")).collect();
+        assert_eq!(bodies_at_import(&fx), bodies, "{ticked:?}");
+    }
+}
+
+/// The four cours in one season, with files ticked for the third: the first
+/// cour's are not its episodes 1 to 14, and its own are.
+#[tokio::test]
+async fn an_earlier_cours_files_ticked_alone_are_not_the_later_ones() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let names: Vec<String> = (1..=40)
+        .map(|n| format!("[Group] BLEACH Thousand-Year Blood War - S01E{n:02} (BD 1080p).mkv"))
+        .collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] BLEACH Thousand-Year Blood War S01 (BD 1080p)";
+    for (ticked, own) in [(0..14, 0), (24..30, 4)] {
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        make_tybw_cour(&fx, cour_tags::fixtures::CONFLICT).await;
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        let episodes: Vec<i32> = (1..=own).collect();
+        assert_eq!(picked.shown, episodes, "{ticked:?}");
+        assert_eq!(picked.recorded, episodes, "{ticked:?}");
+        let bodies: Vec<String> = (27..27 + own).map(|n| format!("tvdb S01E{n}")).collect();
+        assert_eq!(bodies_at_import(&fx), bodies, "{ticked:?}");
+    }
+}
+
+/// A season with more files than TVDB's is split some other way, which ten
+/// of them ticked alone don't show. Neither TVDB's place for them nor their
+/// own number is filed, whether or not episodes come before the show.
+#[tokio::test]
+async fn a_part_of_a_season_longer_than_tvdbs_is_not_filed() {
+    use cour_tags::fixtures::{NARUTO, SHIPPUDEN};
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    for (id, count, before, start) in [(NARUTO, 60, 0, 36), (SHIPPUDEN, 30, 220, 33)] {
+        let names = tagged(2, 1..=count);
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let title = "[Group] Show Title S02 (WEB 1080p)";
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        make_one_entry_show(&fx, id, "Show Title", Some(500), Some(before)).await;
+        write_library_episode(&fx, 1);
+        write_library_episode(&fx, start);
+
+        let picked = pick_and_import(&fx, title, &names, 0..10).await;
+
+        assert_eq!(picked.shown, Vec::<i32>::new());
+        assert_eq!(picked.recorded, Vec::<i32>::new());
+        assert_eq!(library_bodies(&fx), vec![OLD_BODY, OLD_BODY]);
+    }
+}
+
+/// Another entry's season in the same pack says nothing of this one's: the
+/// 2004 series' twenty files are under the same `S01`. The picker shows no
+/// episode for them, as none is recorded or filed.
+#[tokio::test]
+async fn another_entrys_season_beside_the_ticked_files_does_not_count() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let run = |show: &str, last: i32| -> Vec<String> {
+        (1..=last)
+            .map(|n| format!("[Group] {show} - S01E{n:02} (1080p).mkv"))
+            .collect()
+    };
+    let cour = "BLEACH Thousand-Year Blood War The Separation";
+    let names = [run("Bleach", 20), run(cour, 13)].concat();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let title = "[Group] Bleach + Thousand-Year Blood War The Separation (1080p)";
+    for (ticked, own) in [(20..33, 13), (18..22, 2), (0..20, 0)] {
+        let fx = seed_import_fixture(PICKED_HASH, title, &[], true, &files).await;
+        make_tybw_cour(&fx, cour_tags::fixtures::SEPARATION).await;
+
+        let picked = pick_and_import(&fx, title, &names, ticked.clone()).await;
+
+        let episodes: Vec<i32> = (1..=own).collect();
+        assert_eq!(picked.shown, episodes, "{ticked:?}");
+        assert_eq!(picked.recorded, episodes, "{ticked:?}");
+        let bodies: Vec<String> = (1..=own).map(|n| format!("tvdb S01E{n:02}")).collect();
+        assert_eq!(bodies_at_import(&fx), bodies, "{ticked:?}");
     }
 }
 

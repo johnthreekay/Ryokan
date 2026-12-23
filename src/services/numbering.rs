@@ -111,11 +111,57 @@ pub enum Reading {
 /// The TVDB season an entry starts part-way into, and how many of that
 /// season's episodes come before it. Negative for a season that starts
 /// part-way into the entry (`cour_tags::later_season`), which only the
-/// numbering of one release has.
+/// reading of one release has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TagSeason {
     pub season: i32,
     pub prior: i32,
+}
+
+/// What the tags of one season say in one release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeasonReading {
+    /// They count on from this many episodes ([`TagSeason::prior`]).
+    From(i32),
+    /// Which episodes they are can't be told.
+    Unknown,
+}
+
+/// The [`SeasonReading`] of each season a release numbers another way than
+/// the series' releases do as a rule. A pack holds several, and each starts
+/// somewhere else in a show AniList keeps as one entry.
+///
+/// By season from 0, as the prior or one of the two constants: small and
+/// `Copy`, as [`Numbering`] is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseSeasons([i16; 64]);
+
+impl ReleaseSeasons {
+    const NONE: Self = ReleaseSeasons([Self::AS_THE_SERIES; 64]);
+    /// No season has a prior of 0 of its own: its tags count within it.
+    const AS_THE_SERIES: i16 = 0;
+    const UNKNOWN: i16 = i16::MIN;
+
+    fn slot(season: i32) -> Option<usize> {
+        usize::try_from(season).ok()
+    }
+
+    fn get(&self, season: i32) -> Option<SeasonReading> {
+        match *self.0.get(Self::slot(season)?)? {
+            Self::AS_THE_SERIES => None,
+            Self::UNKNOWN => Some(SeasonReading::Unknown),
+            prior => Some(SeasonReading::From(prior.into())),
+        }
+    }
+}
+
+impl std::fmt::Debug for ReleaseSeasons {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let seasons = 0..self.0.len() as i32;
+        f.debug_map()
+            .entries(seasons.filter_map(|season| Some((season, self.get(season)?))))
+            .finish()
+    }
 }
 
 /// Seasons of a show, small enough to go with a [`Numbering`].
@@ -228,6 +274,9 @@ pub struct Numbering {
     /// (`cour_tags::numbering_for`), never of a series: `S2 - 05` is as
     /// often the entry's own fifth.
     pub marks_are_tags: bool,
+    /// The seasons this one release numbers in its own way, over
+    /// `tag_season` (`cour_tags::numbering_for`). Empty for a series.
+    pub release_seasons: ReleaseSeasons,
     /// The seasons whose files hold none of the series' episodes. A tag of
     /// season 1 is the series' own by itself, as Ryokan and some groups name
     /// every entry; beside `S02` files it is the show's first season. Said of
@@ -313,6 +362,7 @@ impl Numbering {
             tag_season: None,
             own_count: None,
             marks_are_tags: false,
+            release_seasons: ReleaseSeasons::NONE,
             other_seasons: OtherSeasons {
                 by_tag: SeasonSet(0),
                 by_name: SeasonSet(0),
@@ -346,6 +396,7 @@ impl Numbering {
             tag_season: None,
             own_count: None,
             marks_are_tags: false,
+            release_seasons: ReleaseSeasons::NONE,
             other_seasons: OtherSeasons::default(),
         }
     }
@@ -374,6 +425,41 @@ impl Numbering {
         }
     }
 
+    /// The same rule for a release whose tags of `season` read as `reading`
+    /// says. A season that can't be told stays so: its files can name it in
+    /// two ways, each read by itself. `None` for a season there is no room
+    /// for, which no show has.
+    pub fn with_release_season(mut self, season: i32, reading: SeasonReading) -> Option<Self> {
+        let slot = ReleaseSeasons::slot(season)?;
+        let slot = self.release_seasons.0.get_mut(slot)?;
+        *slot = match reading {
+            SeasonReading::From(prior) if *slot != ReleaseSeasons::UNKNOWN => {
+                i16::try_from(prior).unwrap_or(ReleaseSeasons::UNKNOWN)
+            }
+            _ => ReleaseSeasons::UNKNOWN,
+        };
+        Some(self)
+    }
+
+    /// The same rule without how this one release numbers its seasons: as
+    /// the series' releases are read. Whose the seasons are stays known
+    /// ([`Numbering::other_seasons`]).
+    pub fn of_the_series(mut self) -> Self {
+        self.release_seasons = ReleaseSeasons::NONE;
+        self.marks_are_tags = false;
+        self
+    }
+
+    /// Whether the season a file of this release names doesn't say which
+    /// episodes it holds ([`SeasonReading::Unknown`]). It is none of the
+    /// series' then, whatever its number.
+    pub fn is_unread(&self, span: &crate::services::media::EpisodeSpan) -> bool {
+        span.season
+            .or(span.marked_season)
+            .and_then(|season| self.release_seasons.get(season))
+            == Some(SeasonReading::Unknown)
+    }
+
     /// The season a file's number counts within: its tag's, or its
     /// marker's where this release's markers count as tags.
     pub fn season_of(&self, span: &crate::services::media::EpisodeSpan) -> Option<i32> {
@@ -393,12 +479,17 @@ impl Numbering {
     }
 
     /// How many episodes a tag of `season` counts on from
-    /// ([`Numbering::tag_season`]), `None` when it counts within its
-    /// season.
+    /// ([`Numbering::release_seasons`], [`Numbering::tag_season`]), `None`
+    /// when it counts within its season.
     pub fn tag_prior(&self, season: i32) -> Option<i32> {
-        self.tag_season
-            .filter(|tag| tag.season == season)
-            .map(|tag| tag.prior)
+        match self.release_seasons.get(season) {
+            Some(SeasonReading::From(prior)) => Some(prior),
+            Some(SeasonReading::Unknown) => None,
+            None => self
+                .tag_season
+                .filter(|tag| tag.season == season)
+                .map(|tag| tag.prior),
+        }
     }
 
     /// True when a tag of `season` counts on from the earlier entries.
@@ -1068,6 +1159,52 @@ mod tests {
             assert_eq!(release.season_of(&span(name)), season, "{name}");
             assert_eq!(series.season_of(&span(name)), season, "{name}");
         }
+    }
+
+    /// Hunter x Hunter (2011) is one entry, and TVDB's `S02E01` its episode
+    /// 59, `S03E01` its 137.
+    #[test]
+    fn each_season_of_a_release_has_its_own_reading() {
+        let span = |name: &str| crate::services::media::parse_episode_span(name).unwrap();
+        let read = |readings: &[(i32, SeasonReading)]| {
+            readings
+                .iter()
+                .try_fold(Numbering::relative(), |n, (season, reading)| {
+                    n.with_release_season(*season, *reading)
+                })
+        };
+        let n = read(&[
+            (2, SeasonReading::From(-58)),
+            (3, SeasonReading::From(-136)),
+            (4, SeasonReading::Unknown),
+        ])
+        .unwrap();
+        assert_eq!(n.file_offset(Some(1), 5), 0);
+        assert_eq!(n.file_offset(Some(2), 1), -58);
+        assert_eq!(n.file_offset(Some(3), 1), -136);
+        for (name, unread) in [
+            ("show s03e01.mkv", false),
+            ("show s04e01.mkv", true),
+            ("show s4 - 01.mkv", true),
+            ("show - 01.mkv", false),
+        ] {
+            assert_eq!(n.is_unread(&span(name)), unread, "{name}");
+        }
+        // Read as nothing under one of its names, it is nothing under both.
+        for readings in [
+            [SeasonReading::Unknown, SeasonReading::From(-58)],
+            [SeasonReading::From(-58), SeasonReading::Unknown],
+        ] {
+            let n = read(&readings.map(|reading| (2, reading))).unwrap();
+            assert!(n.is_unread(&span("show s02e01.mkv")), "{readings:?}");
+            assert_eq!(n.tag_prior(2), None);
+        }
+        // A film's or an OVA's season 0 as well.
+        let n = read(&[(0, SeasonReading::Unknown)]).unwrap();
+        assert!(n.is_unread(&span("show s00e01.mkv")));
+        assert!(!n.is_unread(&span("show s01e01.mkv")));
+        assert_eq!(read(&[(64, SeasonReading::Unknown)]), None);
+        assert_eq!(read(&[(-1, SeasonReading::Unknown)]), None);
     }
 
     #[test]

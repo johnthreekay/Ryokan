@@ -334,8 +334,8 @@ pub(crate) struct PickedFiles {
 ///
 /// Carries the absolute-numbering offset, so a second season's pack numbered
 /// `25..48` records episodes 1..24, as the Wanted page and the import number
-/// them. Season tags first (`cour_tags`), the bare numbers after, by the
-/// whole pack and not the ticked files alone.
+/// them. Season tags first (`cour_tags`), the bare numbers after, both by the
+/// whole pack and not the ticked files alone, as the picker showed them.
 pub(crate) async fn read_pick(
     db: &SqlitePool,
     series: Option<&Series>,
@@ -351,14 +351,22 @@ pub(crate) async fn read_pick(
         let episodes = episode_numbers_for_commit(release_title, kept, &series);
         return (episodes, series.numbering);
     };
+    // The ticked files but those the picker shows as another entry's.
+    let own_list = auto_expand::without_other_entries(db, row, whole_list).await;
+    let mut own_files = kept.clone();
+    for ((file, listed), own) in own_files.iter_mut().zip(whole_list).zip(&own_list) {
+        if own != listed {
+            file.clear();
+        }
+    }
     let release = cour_tags::Release {
         title: release_title,
-        files: kept,
-        whole_list,
+        files: &own_files,
+        whole_list: &own_list,
         listed: whole_list,
         claimed: &[],
         is_batch,
-        left_over: false,
+        left_over: own_files != *kept,
     };
     let numbering = cour_tags::numbering_for(db, row, None, &release).await;
     let mut series = GrabSeries::of(db, row).await;
@@ -368,7 +376,13 @@ pub(crate) async fn read_pick(
     }
     series.numbering = series.numbering_of(release_title, every_name);
     let episodes = if tags_are_read {
-        committed_episodes(db, row.id, release_title, kept, &series).await
+        // The title's episodes are the whole pack's, another entry's too.
+        let title = if own_files == *kept {
+            release_title
+        } else {
+            ""
+        };
+        committed_episodes(db, row.id, title, &own_files, &series).await
     } else {
         // The import leaves these files, so nothing is on its way.
         Vec::new()
@@ -1278,7 +1292,7 @@ pub(crate) fn grab_list_numbering(
 
 /// The library slots a file's parsed span lands in, by the import's rule
 /// (`resolve_episode`): a `SxxExx` name is already relative, and a bare number
-/// is read as the numbering says.
+/// is read as the numbering says. None for a file it can't place.
 pub(crate) fn file_slot_episodes(
     span: crate::services::media::EpisodeSpan,
     numbering: impl Into<Numbering>,
@@ -1288,7 +1302,8 @@ pub(crate) fn file_slot_episodes(
     // The import gives a span whose first episode is no slot nothing at
     // all (`resolve_episode`), a split part's `01-02` included.
     let first = span.first - offset;
-    let last = if first > 0 { span.last - offset } else { 0 };
+    let read = first > 0 && !numbering.is_unread(&span);
+    let last = if read { span.last - offset } else { 0 };
     first.max(1)..=last
 }
 

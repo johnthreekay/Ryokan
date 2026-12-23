@@ -87,7 +87,9 @@ pub struct PreviewFile {
     pub size: i64,
     /// The episodes the file name parses to (`Show - 05.mkv` is `[5]`,
     /// `05-06` is `[5, 6]`), empty for extras, specials, and non-media
-    /// files. For a film or one-episode entry in a pack with its series,
+    /// files, and for a file the import leaves: another entry's, or one
+    /// whose season can't be read (`cour_tags::numbering_for`).
+    /// For a film or one-episode entry in a pack with its series,
     /// `[1]` for the file named as the entry and empty for the series'
     /// (`post_processing::single_entry`). Filled when the list is served,
     /// so the picker can pre-select the files a caller wants: the Wanted
@@ -903,19 +905,24 @@ pub async fn grab_preview_status(
     };
     let release_title = extract_release_title(&row.release_metadata_json).unwrap_or_default();
     // Season tags first (`cour_tags`), the bare numbers by the whole pack
-    // after (`GrabSeries::numbering_of`).
+    // after (`GrabSeries::numbering_of`), and neither for another entry's
+    // files: as the commit records what is ticked, and the import files it.
+    let mut own_names: Vec<String> = file_list.iter().map(|f| f.name.clone()).collect();
     let (series, tags_are_read) = match &series_row {
         Some(series_row) => {
-            let names: Vec<String> = file_list.iter().map(|f| f.name.clone()).collect();
+            let names = own_names;
+            own_names =
+                crate::services::auto_expand::without_other_entries(&state.db, series_row, &names)
+                    .await;
             let release = crate::services::cour_tags::Release {
                 title: &release_title,
-                files: &names,
+                files: &own_names,
                 whole_list: &[],
                 listed: &names,
                 claimed: &[],
                 is_batch: extract_release_is_batch(&row.release_metadata_json)
                     .unwrap_or(names.len() > 1),
-                left_over: false,
+                left_over: own_names != names,
             };
             let numbering = if awaits_metadata {
                 None
@@ -946,14 +953,14 @@ pub async fn grab_preview_status(
         let numbering =
             series.numbering_of(&release_title, file_list.iter().map(|f| f.name.as_str()));
         let anchors = series.anchors();
-        for (idx, f) in file_list.iter_mut().enumerate() {
+        for (idx, (f, own_name)) in file_list.iter_mut().zip(&own_names).enumerate() {
             f.episodes = match &single {
                 Some(single) if single.entry == Some(idx) => vec![1],
                 Some(single) if single.others.contains(&idx) => Vec::new(),
                 // The import leaves the pack's files, or reads them once
                 // the series' metadata is in.
                 _ if !tags_are_read => Vec::new(),
-                _ => file_episodes_for(&f.name, numbering, anchors),
+                _ => file_episodes_for(own_name, numbering, anchors),
             };
             f.extra = file_extra_tags(&f.name, anchors)
                 .into_iter()

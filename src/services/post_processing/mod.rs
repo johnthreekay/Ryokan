@@ -190,6 +190,16 @@ fn resolve_episode(
     claimed: &[i32],
     episode_count: i32,
 ) -> Result<ResolvedEpisode, String> {
+    if numbering.is_unread(&span) {
+        return Err(format!(
+            "its season number doesn't say which episode {} is",
+            span.first
+        ));
+    }
+    // A pack's route has one offset, and each later season of a show in one
+    // entry its own (`cour_tags::later_season`).
+    let counts_inside = |season| numbering.tag_prior(season).is_some_and(|prior| prior < 0);
+    let route_offset = route_offset.filter(|_| !span.season.is_some_and(counts_inside));
     let episode_offset = route_offset.unwrap_or_else(|| match numbering.season_of(&span) {
         // A tag counts within its season, unless it names the TVDB season
         // the entry starts part-way into (`Numbering::tag_season`).
@@ -320,8 +330,9 @@ pub(crate) struct PackSeries {
     /// The pack's files as a film or one-episode entry's; `None` for a
     /// series with numbered episodes.
     pub(crate) single: Option<single_entry::SingleEntryFiles>,
-    /// Its season tags can't be read for this series
-    /// (`cour_tags::numbering_for`), so no tagged file is filed.
+    /// None of the pack's season tags can be read for this series
+    /// (`cour_tags::numbering_for`), so no tagged file is filed. One season
+    /// that can't be is the numbering's to say (`Numbering::is_unread`).
     pub(crate) unread_tags: bool,
 }
 
@@ -334,7 +345,8 @@ pub(crate) const OVERFLOW_ALLOWANCE: usize = 3;
 const SKIP_OTHER_SEASON: &str = "its name gives a later season, and this series is a first season";
 const SKIP_ANOTHER_ENTRYS_SEASON: &str =
     "the download holds several seasons of the show, and this file is or may be from another one";
-const SKIP_UNREAD_TAG: &str = "the pack runs past the series' last episode and its season number doesn't say whose episodes they are, so they can't be told from an earlier season's";
+const SKIP_UNREAD_TAG: &str =
+    "its season number doesn't say which of the series' episodes it is, or that it is one of them";
 const SKIP_PAST_THE_END: &str =
     "it is one of a run numbered past the series' last episode, another entry's";
 const SKIP_APART_FROM_RELEASE: &str =
@@ -435,11 +447,40 @@ pub(crate) fn validate_batch_episode_map<N: Into<Numbering> + Copy>(
 /// series' names (`anchors`), so a number the name holds is never a
 /// file's episode (`Mob Psycho 100 (BD).mkv`), and with what else is
 /// known of each series (`facts`; none for a series not listed).
+///
+/// A pack with a season that can't be read files the others only where it
+/// would be filed without that being known. With its tags as they stand,
+/// seasons that each count from 1 are refused as two files for one episode,
+/// and leaving some of them out is no reason to take what is left.
 pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>(
     files: &[(usize, i64, Option<i32>, N, String)],
     tv_series: &HashSet<i64>,
     anchors: &HashMap<i64, crate::services::release_title::SeriesAnchors>,
     facts: &HashMap<i64, PackSeries>,
+) -> Result<BatchPlan, String> {
+    let plan = plan_batch(files, tv_series, anchors, facts, SeasonTags::AsRead)?;
+    if plan.skipped.values().any(|why| *why == SKIP_UNREAD_TAG) {
+        plan_batch(files, tv_series, anchors, facts, SeasonTags::AsTheyStand)?;
+    }
+    Ok(plan)
+}
+
+/// How [`plan_batch`] takes the season tags of the grab's own files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeasonTags {
+    /// As this download was read (`cour_tags::numbering_for`).
+    AsRead,
+    /// As the series' releases are, with nothing known of how this one
+    /// numbers its seasons. Other entries' are left out all the same.
+    AsTheyStand,
+}
+
+fn plan_batch<N: Into<Numbering> + Copy>(
+    files: &[(usize, i64, Option<i32>, N, String)],
+    tv_series: &HashSet<i64>,
+    anchors: &HashMap<i64, crate::services::release_title::SeriesAnchors>,
+    facts: &HashMap<i64, PackSeries>,
+    tags: SeasonTags,
 ) -> Result<BatchPlan, String> {
     struct Entry<'a> {
         file_idx: usize,
@@ -531,11 +572,27 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             skipped.insert(*file_idx, SKIP_SIDE_SPECIAL);
             continue;
         }
+        let read: Numbering = (*numbering).into();
+        let (numbering, route_offset) = match tags {
+            SeasonTags::AsRead => (read, *route_offset),
+            // The route's offset is of this reading too.
+            SeasonTags::AsTheyStand if read != read.of_the_series() => (read.of_the_series(), None),
+            SeasonTags::AsTheyStand => (read, *route_offset),
+        };
+        // First, as only a season of the series' own can be unread and put
+        // the pack to the second reading.
+        if !the_entry && cour_tags::is_another_seasons(&numbering, name, &span) {
+            skipped.insert(*file_idx, SKIP_ANOTHER_ENTRYS_SEASON);
+            continue;
+        }
+        if numbering.is_unread(&span) {
+            skipped.insert(*file_idx, SKIP_UNREAD_TAG);
+            continue;
+        }
         // A later season's tag for a series that can only be a first
         // season (`first_season_only`): another season's episode, not
         // this series' (`S02E01` is no episode 1 here), unless this
         // download's numbering says where it falls.
-        let numbering: Numbering = (*numbering).into();
         if span
             .season
             .is_some_and(|season| season > 1 && !numbering.tag_counts_on(season))
@@ -544,12 +601,9 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
             skipped.insert(*file_idx, SKIP_OTHER_SEASON);
             continue;
         }
-        if !the_entry && cour_tags::is_another_seasons(&numbering, name, &span) {
-            skipped.insert(*file_idx, SKIP_ANOTHER_ENTRYS_SEASON);
-            continue;
-        }
         if span.season.or(span.marked_season).is_some()
             && route_offset.is_none()
+            && tags == SeasonTags::AsRead
             && facts.get(series_id).is_some_and(|f| f.unread_tags)
         {
             skipped.insert(*file_idx, SKIP_UNREAD_TAG);
@@ -558,7 +612,7 @@ pub(crate) fn validate_batch_episode_map_with_anchors<N: Into<Numbering> + Copy>
         named.push(Named {
             file_idx: *file_idx,
             series_id: *series_id,
-            route_offset: if the_entry { Some(0) } else { *route_offset },
+            route_offset: if the_entry { Some(0) } else { route_offset },
             numbering,
             span,
             path: name.as_str(),
@@ -2976,8 +3030,8 @@ async fn import_torrent(
 
     // How this download's files are numbered for the grab's own series: as
     // the series is, unless the release numbers a later cour's season its
-    // own way. `None` when a pack's tags can't be read for it. Another
-    // entry's files say nothing of that.
+    // own way. `None` when a pack's tags can't be read for it. The files left
+    // out of the download show that too, and another entry's never do.
     let own_numbering = match series::get_by_id(&state.db, grab.series_id).await {
         Ok(Some(row)) => {
             let names: Vec<String> = video_files
@@ -2985,10 +3039,16 @@ async fn import_torrent(
                 .filter(|(file_idx, _)| named_elsewhere[*file_idx].is_none())
                 .map(|(_, f)| f.name.clone())
                 .collect();
+            let own_list: Vec<String> = whole_list
+                .iter()
+                .zip(&named_elsewhere)
+                .filter(|(_, elsewhere)| elsewhere.is_none())
+                .map(|(name, _)| name.clone())
+                .collect();
             let release = cour_tags::Release {
                 title: &grab.torrent_name,
                 files: &names,
-                whole_list: &whole_list,
+                whole_list: &own_list,
                 listed,
                 claimed: &grab.episode_numbers,
                 is_batch: grab.is_batch,
