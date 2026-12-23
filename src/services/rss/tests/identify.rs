@@ -55,6 +55,7 @@ fn item(title: &str) -> RssItem {
         is_batch: fields.is_batch,
         categories: Vec::new(),
         posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     }
 }

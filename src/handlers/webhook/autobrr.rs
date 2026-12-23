@@ -343,6 +343,7 @@ pub(crate) async fn take_push(
         &payload.torrent_name,
         &info_hash_lc,
         payload.torrent_url.trim(),
+        i64::try_from(payload.size_bytes).unwrap_or(0),
         indexer_id,
     )
     .await

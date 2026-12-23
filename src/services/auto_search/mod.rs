@@ -122,6 +122,9 @@ pub struct GateDiagnostics {
     /// Packs whose episode range runs past the end of the season they name
     /// and fits no offset (`Numbering::for_release`).
     pub past_the_end: Vec<String>,
+    /// Releases without room for one episode
+    /// (`quality::too_small_for_an_episode`).
+    pub too_small: Vec<String>,
     /// `(release title, why)`: releases turned away from a film or
     /// one-episode entry because they hold more than one episode, or name
     /// none and something else can claim them as well
@@ -159,6 +162,7 @@ impl GateDiagnostics {
             && self.later_show.is_empty()
             && self.too_early.is_empty()
             && self.past_the_end.is_empty()
+            && self.too_small.is_empty()
             && self.unnumbered.is_empty()
             && self.past_the_entry.is_empty()
             && self.other_season.is_empty()
@@ -260,6 +264,12 @@ impl GateDiagnostics {
             .any(|t| t.eq_ignore_ascii_case(title))
         {
             self.past_the_end.push(title.to_string());
+        }
+    }
+
+    fn note_too_small(&mut self, title: &str) {
+        if !self.too_small.iter().any(|t| t.eq_ignore_ascii_case(title)) {
+            self.too_small.push(title.to_string());
         }
     }
 
@@ -366,6 +376,20 @@ impl GateDiagnostics {
             parts.push(format!(
                 "{} {noun}(s) had an episode range that runs past the last episode of the season, for example {}. Interactive search still lists them.",
                 self.past_the_end.len(),
+                sample
+            ));
+        }
+        if !self.too_small.is_empty() {
+            let sample = self
+                .too_small
+                .iter()
+                .take(2)
+                .map(|t| format!("\"{t}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} {noun}(s) are too small to hold an episode, for example {}. Interactive search still lists them.",
+                self.too_small.len(),
                 sample
             ));
         }
@@ -493,6 +517,11 @@ impl GateDiagnostics {
                     .map(|t| format!("{t} (runs past the end of the season)")),
             )
             .chain(
+                self.too_small
+                    .iter()
+                    .map(|t| format!("{t} (too small to hold an episode)")),
+            )
+            .chain(
                 self.unnumbered
                     .iter()
                     .map(|(t, why)| format!("{t} ({why})")),
@@ -533,6 +562,7 @@ impl GateDiagnostics {
             + self.later_show.len()
             + self.too_early.len()
             + self.past_the_end.len()
+            + self.too_small.len()
             + self.unnumbered.len()
             + self.past_the_entry.len()
             + self.other_season.len()
@@ -561,6 +591,22 @@ fn drop_refused(
                 .note_outside_group_filter(&c.title, refusal.reason(&c.group));
             false
         }
+    });
+}
+
+/// Drop every candidate without room for one episode, and note it for the
+/// report.
+fn drop_too_small(
+    candidates: &mut Vec<SearchResult>,
+    episode_minutes: Option<i32>,
+    diag: &std::sync::Mutex<GateDiagnostics>,
+) {
+    candidates.retain(|c| {
+        let too_small = quality::too_small_for_an_episode(c.size_bytes, episode_minutes);
+        if too_small {
+            diag.lock().unwrap().note_too_small(&c.title);
+        }
+        !too_small
     });
 }
 
@@ -1433,6 +1479,7 @@ pub async fn collect_scored_batches_for_target_with_diag(
     // the gate for no episode, so the pack's range is judged here.
     if list == BatchList::AutoGrab {
         drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+        drop_too_small(&mut candidates, detail.duration, &fuzzy_rejected);
         drop_unplaced_ranges(
             &mut candidates,
             anchors,
@@ -1811,6 +1858,7 @@ pub async fn find_ranked_for_target(
     // Automatic paths take only what the filter admits. A SeaDex pick gets
     // no pass: the filter is the user's explicit choice.
     drop_refused(&mut candidates, &series_ctx.group_filter, &fuzzy_rejected);
+    drop_too_small(&mut candidates, detail.duration, &fuzzy_rejected);
     drop_unplaced_ranges(
         &mut candidates,
         &score_anchors,

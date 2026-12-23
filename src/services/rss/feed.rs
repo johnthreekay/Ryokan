@@ -251,6 +251,7 @@ pub(super) fn parse_feed(xml: &str, source: RssSource) -> Vec<RssItem> {
             posted: crate::services::datetime::rfc2822_day(&decode_xml(&extract_tag(
                 block, "pubDate",
             ))),
+            size_bytes: crate::services::nyaa::parse_size(&extract_tag(block, "nyaa:size")),
             source: source.clone(),
         });
     }
@@ -269,6 +270,7 @@ static RE_EXTRACT_TAGS: LazyLock<HashMap<&'static str, Regex>> = LazyLock::new(|
         "nyaa:downloadurl",
         "nyaa:magneturi",
         "nyaa:infohash",
+        "nyaa:size",
         "pubDate",
     ] {
         let pattern = format!(r"(?is)<{tag}[^>]*>(.*?)</{tag}>", tag = tag);
@@ -521,6 +523,7 @@ mod parser_tests {
             is_batch: false,
             categories: Vec::new(),
             posted: None,
+            size_bytes: 0,
             source: RssSource::Nyaa,
         }
     }

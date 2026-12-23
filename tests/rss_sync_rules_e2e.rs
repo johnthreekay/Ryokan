@@ -506,7 +506,7 @@ async fn an_episode_of_a_name_ending_in_a_padded_number_is_no_pack() {
 
     let cfg = config::get_config(&rig.db).await.unwrap().unwrap();
     let push = async |title: &str| {
-        let taken = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", None)
+        let taken = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", 0, None)
             .await
             .expect(title);
         (taken.series.id, taken.is_batch, taken.episodes)
@@ -3566,7 +3566,7 @@ async fn a_season_numbered_through_the_show_is_taken_for_its_second_part() {
             .mount(&rig.mock)
             .await;
         let cfg = config::Config::default();
-        let pushed = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", &link, None)
+        let pushed = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", &link, 0, None)
             .await
             .map(|grab| grab.series.anilist_id);
         if taken {
@@ -3669,7 +3669,7 @@ async fn a_pack_counted_from_zero_is_taken_as_the_series_own_episodes() {
     let rig = Rig::new().await;
     let id = just_added(&rig, &GRAY).await;
     let cfg = config::get_config(&rig.db).await.unwrap().unwrap();
-    let pushed = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", None)
+    let pushed = ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", 0, None)
         .await
         .map(|grab| (grab.series.id, grab.episodes));
     assert_eq!(pushed, Ok((id, own.clone())));
@@ -3760,7 +3760,7 @@ async fn a_series_just_added_takes_nothing_until_its_metadata_is_in() {
     let rig = Rig::new().await;
     let cfg = config::get_config(&rig.db).await.unwrap().unwrap();
     let push = async |title: &str| {
-        ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", None)
+        ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", "", 0, None)
             .await
             .map(|grab| grab.series.id)
     };
@@ -4069,7 +4069,7 @@ async fn a_pushed_season_pack_is_judged_by_its_files_too() {
             .await;
     }
     let push = async |title: &str, url: &str| {
-        ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", url, None)
+        ryokan::services::rss::judge_push(&rig.state, &cfg, title, "", url, 0, None)
             .await
             .map(|grab| grab.series.anilist_id)
     };
@@ -4414,6 +4414,42 @@ async fn a_counted_on_number_is_not_an_episode_that_airs_months_later() {
         rig.client.added(),
         vec![hash(0x12)],
         "{summary:?}\n{:#?}",
+        rig.decisions().await
+    );
+}
+
+#[tokio::test]
+async fn a_release_too_small_for_an_episode_is_not_taken() {
+    let sized = |size: &str, info_hash: &str| {
+        item("[CCS-PV] One Piece 492(720p)[25B4E223]", info_hash)
+            .replace("</item>", &format!("<nyaa:size>{size}</nyaa:size></item>"))
+    };
+    let rig = Rig::new().await;
+    let id = rig.series(21, "One Piece", 1000, "RELEASING").await;
+    let detail = AnimeDetail {
+        duration: Some(24),
+        ..entry(21, "One Piece", "One Piece", "TV", 1000, (1999, 1999))
+    };
+    metadata_cache::upsert(&rig.db, id, 21, None, &detail)
+        .await
+        .unwrap();
+    rig.serve(&[sized("5.0 MiB", &hash(0xa1))]).await;
+    rig.sync().await;
+    let decisions = rig.decisions().await;
+    assert_eq!(rig.client.added(), Vec::<String>::new(), "{decisions:#?}");
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d.contains("Too small to hold an episode")),
+        "{decisions:#?}"
+    );
+
+    rig.serve(&[sized("300.0 MiB", &hash(0xa2))]).await;
+    rig.sync().await;
+    assert_eq!(
+        rig.client.added(),
+        vec![hash(0xa2)],
+        "{:#?}",
         rig.decisions().await
     );
 }

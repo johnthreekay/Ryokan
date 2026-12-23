@@ -110,19 +110,24 @@ fn search_response_promotes_enclosure_url_over_link() {
 
 #[test]
 fn search_response_falls_back_to_size_from_enclosure_when_no_size_attr() {
-    // No `size` attr: the enclosure length is the only size.
-    let xml = r#"<?xml version="1.0"?>
+    // No `size` attr: the enclosure length is the only size. A small one
+    // is that of the .torrent file, and no size at all.
+    for (length, size) in [("500000000", 500_000_000), ("24130", 0)] {
+        let xml = format!(
+            r#"<?xml version="1.0"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
 <channel><item>
   <title>Show</title>
   <guid>g1</guid>
-  <enclosure url="u" length="500000000" type="application/x-bittorrent"/>
+  <enclosure url="u" length="{length}" type="application/x-bittorrent"/>
   <torznab:attr name="seeders" value="10"/>
-</item></channel></rss>"#;
-    let result = parse_search_response(xml, KIND_TORZNAB, 1, 25, "TestIndexer")
-        .expect("parse")
-        .expect("not error");
-    assert_eq!(result[0].size_bytes, 500_000_000);
+</item></channel></rss>"#
+        );
+        let result = parse_search_response(&xml, KIND_TORZNAB, 1, 25, "TestIndexer")
+            .expect("parse")
+            .expect("not error");
+        assert_eq!(result[0].size_bytes, size);
+    }
 }
 
 #[test]
@@ -487,12 +492,12 @@ fn tag_names_must_end_where_the_tag_name_ends() {
 #[test]
 fn attribute_names_never_match_inside_another_name() {
     // `x-url` is not `url`; the pair scan reads `url` itself.
-    let xml = r#"<rss><channel><item><title>[G] Show - 03</title><enclosure x-url="https://bad/" URL="https://ix/dl/3" length="7"/><torznab:attr data-name="seeders" name="seeders" value="9"/></item></channel></rss>"#;
+    let xml = r#"<rss><channel><item><title>[G] Show - 03</title><enclosure x-url="https://bad/" URL="https://ix/dl/3" length="7000000"/><torznab:attr data-name="seeders" name="seeders" value="9"/></item></channel></rss>"#;
     let releases = parse_search_response(xml, KIND_TORZNAB, 1, 25, "ix")
         .unwrap()
         .unwrap();
     assert_eq!(releases[0].link, "https://ix/dl/3");
-    assert_eq!(releases[0].size_bytes, 7);
+    assert_eq!(releases[0].size_bytes, 7_000_000);
     assert_eq!(releases[0].seeders, Some(9));
 }
 

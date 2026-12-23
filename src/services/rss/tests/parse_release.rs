@@ -14,6 +14,7 @@ fn item(title: &str) -> RssItem {
         is_batch: crate::services::release_title::parse(title).is_batch(),
         categories: Vec::new(),
         posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     }
 }

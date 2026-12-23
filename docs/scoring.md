@@ -125,6 +125,8 @@ An OVA or special with several episodes doesn't take a season of the show it bel
 
 When automatic search finds nothing under the full titles of a film or another one-episode entry, it looks for shorter names. The release then has to carry a name that says which entry it is. For "Conan vs. Kid - Shikkoku no Sniper", a release named only "Conan vs. Kid" isn't enough, because other entries share that part. RSS and autobrr ask the same of a shorter name. A release numbered as a later episode, such as "Steel Ball Run - 05" for the one-episode "1st STAGE", isn't taken by a shorter name or an alternate title either. If a group shortens the name, add the short form under **Alternate titles**.
 
+A release far too small to hold an episode, such as a 5 MB preview, is skipped too. The toast lists it.
+
 Interactive search shows near matches too.
 
 ### Only grabbing from certain groups

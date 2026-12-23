@@ -658,6 +658,7 @@ impl Release {
                 .filter(|at| *at > 0)
                 .and_then(crate::services::datetime::from_unix)
                 .map(|at| at.date()),
+            size_bytes: i64::try_from(self.size_bytes).unwrap_or(0),
             source: crate::services::rss::RssSource::Indexer {
                 id: self.indexer_id,
                 name: indexer_name.to_string(),

@@ -50,6 +50,7 @@ fn an_items_protocol_is_read_off_its_links() {
         is_batch: false,
         categories: Vec::new(),
         posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     };
     for (item, expected) in [
@@ -149,6 +150,7 @@ async fn resolve_dispatch_for_item_finds_the_default_client() {
         is_batch: false,
         categories: Vec::new(),
         posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     };
     let pins: HashMap<i64, Option<i64>> = HashMap::new();

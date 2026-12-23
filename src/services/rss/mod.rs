@@ -167,6 +167,8 @@ pub struct RssItem {
     pub categories: Vec<i32>,
     /// The day it was posted, when the feed says.
     pub posted: Option<time::Date>,
+    /// 0 when the feed gives none.
+    pub size_bytes: i64,
     pub source: RssSource,
     /// A newznab item's post. `None` for a torrent, and for a direct feed.
     pub usenet: Option<crate::models::grabbed_torrents::UsenetPost>,
@@ -311,6 +313,8 @@ struct SeriesMeta {
     /// The cached detail lists no related anime entry, so nothing says
     /// whether a show has one of `own_titles` too.
     unrelated: bool,
+    /// How long an episode runs, by the cached detail.
+    episode_minutes: Option<i32>,
     /// The seasons the row's own names give, one it only comes beside left
     /// out (`beside_its_season`).
     own_seasons: HashSet<i32>,
@@ -820,6 +824,7 @@ impl SeriesMeta {
             own_titles,
             synonyms: Vec::new(),
             unrelated: false,
+            episode_minutes: None,
             own_seasons,
             named_after,
             season_bases,
@@ -887,6 +892,7 @@ impl SeriesMeta {
                 .filter(|rel| rel.media_type.eq_ignore_ascii_case("ANIME"))
         };
         self.unrelated = related().next().is_none();
+        self.episode_minutes = detail.duration;
         for rel in
             related().filter(|rel| !media::EntryShape::of(&rel.format, rel.episodes).is_single())
         {
@@ -3151,6 +3157,10 @@ impl<'a> Gates<'a> {
         {
             return Err(format!("Has the exact name of {other}"));
         }
+        if quality::too_small_for_an_episode(item.size_bytes, meta.and_then(|m| m.episode_minutes))
+        {
+            return Err("Too small to hold an episode".to_string());
+        }
         if let Some(episode) = self.numbered_ahead_of_air(item, found).await {
             return Err(format!(
                 "Posted long before episode {episode} airs, so the number counts on from an earlier season"
@@ -3282,8 +3292,8 @@ impl<'a> Gates<'a> {
                 .await
         };
         // The release's Custom Format total, for the upgrade gate's
-        // comparison with the file on disk. No size (a feed gives none)
-        // and no SeaDex on either side: the file on disk has no hash to
+        // comparison with the file on disk. No size (not every feed gives
+        // one) and no SeaDex on either side: the file on disk has no hash to
         // look up, so a pick on one side only would tilt every comparison.
         let incoming_cf_score = crate::services::custom_formats::total_cf_score_for_release(
             &self.cfs,
@@ -3455,6 +3465,7 @@ pub struct PushedGrab {
 /// item: the same matcher, then the same gates (`Gates::judge`), then
 /// the Custom Format minimum. `url` is the push's download link, read only
 /// when the files have to say what a pack holds (`pack_files`).
+/// `size_bytes` is 0 when the push gives none.
 /// `indexer_id` is the push's indexer row, when it matched one, for the
 /// private-tracker rule. `Err` is the reason the push is not taken.
 pub async fn judge_push(
@@ -3463,6 +3474,7 @@ pub async fn judge_push(
     title: &str,
     info_hash: &str,
     url: &str,
+    size_bytes: i64,
     indexer_id: Option<i64>,
 ) -> Result<PushedGrab, String> {
     const NO_SERIES: &str = "no tracked series matched the release title";
@@ -3480,6 +3492,7 @@ pub async fn judge_push(
     let mut item = title_item(title);
     item.info_hash = info_hash.to_string();
     item.torrent = url.to_string();
+    item.size_bytes = size_bytes;
     if let Some(id) = indexer_id {
         let indexers = state.indexers.read().await.clone();
         let kind = indexers.iter().find(|i| i.id() == id).map(|i| i.kind());
@@ -3631,6 +3644,7 @@ pub async fn match_library_title(
         is_batch,
         categories: Vec::new(),
         posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     };
     let found = identified_series_match(&pseudo, &all_meta).found()?;
@@ -3840,6 +3854,7 @@ fn title_item(title: &str) -> RssItem {
         is_batch: fields.is_batch,
         categories: Vec::new(),
         posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     }
 }
@@ -4007,8 +4022,8 @@ async fn score_candidate(
     score += scoring::audio_preference_delta(&item.title, cfg.prefer_subs).unwrap_or(0);
 
     // Custom Formats, as in the searches. The sum saturates, so a
-    // 10k-magnitude TRaSH score can't wrap. A feed gives no size, so a
-    // Size spec never matches here.
+    // 10k-magnitude TRaSH score can't wrap. Not every feed gives a size,
+    // so a Size spec never matches here.
     let cf_score = crate::services::custom_formats::total_cf_score_for_release(
         cfs,
         &classification,
@@ -4325,8 +4340,8 @@ fn episode_is_upgradeable(
         _ => (existing.filename.as_str(), String::new(), false),
     };
     let release_group = release_group.as_str();
-    // Size 0 on both sides: RssItem carries no size, so a Size spec
-    // matching only the file on disk would tilt the comparison.
+    // Size 0 on both sides: the release is scored without one, so a Size
+    // spec matching only the file on disk would tilt the comparison.
     let existing_cf_score = scorable.then(|| {
         crate::services::custom_formats::total_cf_score_for_release(
             gate.cfs,

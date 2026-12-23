@@ -2088,6 +2088,32 @@ async fn a_pushed_pack_is_split_over_the_seasons_in_it() {
     );
 }
 
+#[tokio::test]
+async fn a_push_too_small_for_an_episode_is_skipped() {
+    let (state, id, count) = pushed_app("One Piece", "One Piece", 1000, "RELEASING").await;
+    let detail = crate::test_support::finished_detail(4242, "One Piece", "One Piece", 1000);
+    crate::models::metadata_cache::upsert(&state.db, id, 4242, None, &detail)
+        .await
+        .unwrap();
+    let sized = |bytes: u64, digit| {
+        push("[CCS-PV] One Piece 492(720p)[25B4E223]", digit).replacen(
+            '{',
+            &format!(r#"{{"size_bytes": {bytes}, "#),
+            1,
+        )
+    };
+    for (bytes, digit, answer, sent) in [
+        (5 << 20, 'a', "Too small to hold an episode", 0),
+        (300 << 20, 'b', "grabbed", 1),
+    ] {
+        let (status, body) =
+            post_payload(autobrr_webhook_router(state.clone()), &sized(bytes, digit)).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(body.contains(answer), "body: {body}");
+        assert_eq!(adds(&count), sent);
+    }
+}
+
 /// Real posts of Nyaa's English-translated category. A download with no
 /// video in it would hold the film's place until its import gives up.
 #[tokio::test]

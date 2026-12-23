@@ -477,7 +477,8 @@ pub(super) fn sanitize_query_for_nyaa(query: &str) -> String {
     out
 }
 
-fn parse_size(s: &str) -> i64 {
+/// `25.8 GiB` in bytes; 0 for anything else.
+pub(crate) fn parse_size(s: &str) -> i64 {
     let s = s.trim();
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() != 2 {

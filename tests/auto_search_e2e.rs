@@ -6067,6 +6067,60 @@ async fn auto_search_leaves_a_dub_alone_when_subs_are_preferred() {
     unset_nyaa_base();
 }
 
+/// The preview is the only release of the episode: nothing is taken and
+/// the report names it. A person's list still shows it.
+#[tokio::test]
+async fn auto_search_leaves_a_release_too_small_for_an_episode() {
+    let _gate = ENV_LOCK.lock().await;
+    const PREVIEW: &str = "[CCS-PV] One Piece 492(720p)[25B4E223]";
+    let row = |size: &str| {
+        nyaa_row(
+            "a341a341a341a341a341a341a341a341a341a341",
+            203018,
+            PREVIEW,
+            size,
+            5,
+        )
+    };
+    let mut detail = detail_for(21, "One Piece");
+    detail.episodes = None;
+    let cfs: Vec<ryokan::services::custom_formats::CompiledCustomFormat> = vec![];
+    for (size, taken) in [("5.0 MiB", false), ("300.0 MiB", true)] {
+        let (_server, state) = mock_every_query(&row(size), 21, "One Piece", "").await;
+        let (best, diag) = find_best_for_target_with_diag(
+            &state.db,
+            &detail,
+            &default_config(),
+            &SearchTarget::Episode(492),
+            false,
+            false,
+            &cfs,
+            &state.indexers,
+            None,
+            Asked::Automatically,
+        )
+        .await;
+        assert_eq!(best.is_some(), taken, "{size}: {diag:?}");
+        let report = diag.describe("release").unwrap_or_default();
+        assert_eq!(
+            report.contains("too small to hold an episode"),
+            !taken,
+            "{size}: {report}"
+        );
+        let listed = find_all_for_target(
+            &state.db,
+            &detail,
+            &default_config(),
+            &SearchTarget::Episode(492),
+            &cfs,
+            &state.indexers,
+        )
+        .await;
+        assert_eq!(listed.len(), 1, "{size}: {listed:?}");
+    }
+    unset_nyaa_base();
+}
+
 /// A Nyaa page whose every query answers `rows`, plus the series row with
 /// `only_groups`.
 async fn mock_every_query(

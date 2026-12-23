@@ -678,7 +678,7 @@ async fn a_weekly_numbered_on_through_the_season_is_the_second_parts() {
         let state = build_test_app_state(db, None);
         let cfg = ryokan::models::config::Config::default();
         let title = "[SubsPlease] Mushoku Tensei S2 - 14 (1080p).mkv";
-        let pushed = ryokan::services::rss::judge_push(&state, &cfg, title, "", "", None)
+        let pushed = ryokan::services::rss::judge_push(&state, &cfg, title, "", "", 0, None)
             .await
             .map(|grab| (grab.series.id, grab.episodes));
         assert_eq!(pushed, Ok((of_second, vec![2])));
@@ -716,7 +716,7 @@ async fn a_release_with_the_first_seasons_exact_name_is_not_the_seconds() {
     let state = build_test_app_state(db, None);
     let cfg = ryokan::models::config::Config::default();
     let push = async |title: &str| {
-        ryokan::services::rss::judge_push(&state, &cfg, title, "", "", None)
+        ryokan::services::rss::judge_push(&state, &cfg, title, "", "", 0, None)
             .await
             .map(|grab| (grab.series.id, grab.episodes))
     };

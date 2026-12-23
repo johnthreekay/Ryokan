@@ -102,6 +102,7 @@ pub const NYAA_BUFFER: usize = NYAA_MAX_CONCURRENCY * 4;
 
 mod scraper;
 
+pub(crate) use scraper::parse_size;
 use scraper::{parse_listing, parse_rss_listing, parse_view_page, sanitize_query_for_nyaa};
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

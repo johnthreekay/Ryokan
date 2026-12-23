@@ -115,6 +115,7 @@ fn history_matching() {
             is_batch: fields.is_batch,
             categories: Vec::new(),
             posted: None,
+            size_bytes: 0,
             source: RssSource::Nyaa,
         };
         if let Some(found) = best_series_match(&pseudo, &metas) {

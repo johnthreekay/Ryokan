@@ -3274,7 +3274,7 @@ async fn an_episode_zero_anilist_counts_leaves_no_last_episode_to_fill() {
 
     let state = build_test_app_state(db, None);
     let cfg = config::Config::default();
-    let push = async |title: &str| rss::judge_push(&state, &cfg, title, "", "", None).await;
+    let push = async |title: &str| rss::judge_push(&state, &cfg, title, "", "", 0, None).await;
     let last = push("[SubsPlease] Mushoku Tensei S2 - 12 (1080p) [BAA0EBAD].mkv")
         .await
         .map(|grab| grab.episodes);

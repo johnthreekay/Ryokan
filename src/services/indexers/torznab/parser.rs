@@ -92,7 +92,10 @@ fn parse_item_block(
     if usenet && enclosure.is_torrent() {
         return None;
     }
-    let size_from_enclosure = enclosure.length;
+    // Under 1 MiB it is the .torrent file's own size, not the release's.
+    let size_from_enclosure = Some(enclosure.length)
+        .filter(|length| *length >= 1 << 20)
+        .unwrap_or(0);
 
     // Names lowercased: some private trackers case them differently.
     let all_attrs = torznab_attr_pairs(block);
