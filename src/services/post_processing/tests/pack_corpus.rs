@@ -15,8 +15,10 @@ use super::run_once::{ImportFixture, install_pool, seed_import_fixture, state_an
 use crate::models::pending_grabs::PendingGrab;
 use crate::models::{episode_tags, grabbed_torrents, metadata_cache, series};
 use crate::services::anilist::{self, AnimeDetail, RelatedEntry};
+use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::download_client::{DownloadClient, DownloadFile};
 use crate::services::identify::{FranchiseGraph, GraphNode};
+use crate::services::source::ClassificationResult;
 use crate::services::{anibridge, anime_relations, grab_commit, post_processing};
 
 /// Point every metadata provider at a dead address, for good: a background
@@ -309,6 +311,14 @@ async fn targets_episodes(fx: &ImportFixture) -> BTreeMap<i32, String> {
     tags.into_iter().map(|(n, tag)| (n, tag.state)).collect()
 }
 
+/// What the log says of episodes the grab named and the download lacked.
+async fn short_import_warnings(fx: &ImportFixture) -> Vec<String> {
+    sqlx::query_scalar("SELECT message FROM logs WHERE message LIKE '%the grab named'")
+        .fetch_all(&fx.db)
+        .await
+        .unwrap()
+}
+
 /// Import what `wanted` takes of the pack, all of it downloaded.
 async fn import_downloaded(
     pack: &GrabbedPack,
@@ -522,6 +532,79 @@ async fn a_next_cour_told_by_number_leaves_nothing_on_the_first() {
     }
 }
 
+/// Taken by its title, the pack is listed as `01` to `38` for each of its
+/// three entries, and the season after the two cours counts from 1 again. No
+/// page says anything of a number none of its files has, whether the files are
+/// read when the client lists them or at the import.
+#[tokio::test]
+async fn a_pack_taken_by_its_title_fails_no_number_past_an_entrys_end() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second, next_season) = (140960, 142838, 158927);
+    let starts = "[SweetSpot] Spy x Family (01-38)";
+    for (hash, target, before, files, at_grab) in [
+        ("spywhole", first, "Family - ", 1..=12, true),
+        ("spycour", second, "Family - ", 13..=25, false),
+        ("spyseason", next_season, "Family S2 - ", 1..=12, true),
+    ] {
+        let others: Vec<i64> = [first, second, next_season]
+            .into_iter()
+            .filter(|id| *id != target)
+            .collect();
+        let pack = grabbed(hash, target, &others, starts).await;
+        let fx = &pack.fx;
+        let listed = grab_commit::grab_episode_list(
+            &pack.title,
+            &grab_commit::GrabSeries::load(&fx.db, fx.series_id).await,
+            grab_commit::GrabFor::Whole,
+            true,
+        );
+        let own: Vec<i32> = (1..=files.clone().count() as i32).collect();
+        assert!(listed.len() > own.len(), "{hash}: {listed:?}");
+        grabbed_torrents::update_episode_coverage(&fx.db, fx.grab_id, &listed, true)
+            .await
+            .unwrap();
+        fx.seed_grab_tags(&pack.title, &listed).await;
+        let all = |state: &str| -> BTreeMap<i32, String> {
+            own.iter().map(|n| (*n, state.to_string())).collect()
+        };
+
+        if at_grab {
+            let detail = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .detail;
+            auto_expand::expand_from_files(
+                &fx.db,
+                &pack.files,
+                &detail,
+                fx.series_id,
+                &listed,
+                fx.grab_id,
+                &pack.title,
+                &AutoExpandGrabContext {
+                    classification: ClassificationResult::unknown(),
+                    release_group: String::new(),
+                    size_bytes: 0,
+                },
+            )
+            .await;
+            assert_eq!(targets_episodes(fx).await, all("grabbed"), "{hash}");
+        }
+        let landed = import_downloaded(&pack, |_| true).await;
+
+        let got = numbers(&landed, target, before);
+        assert_eq!(got, files.collect::<Vec<_>>(), "{hash}");
+        assert_eq!(targets_episodes(fx).await, all("completed"), "{hash}");
+        let grab = grabbed_torrents::get_by_id(&fx.db, fx.grab_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(grab.episode_numbers, own, "{hash}");
+        assert_eq!(short_import_warnings(fx).await, Vec::<String>::new());
+    }
+}
+
 /// `S02E11 OVA` is past the second season's ten, and no reason to file that
 /// season's first ten anywhere else.
 #[tokio::test]
@@ -603,12 +686,7 @@ async fn a_film_of_a_numbered_pack_misses_none_of_the_others() {
     assert_eq!(landed[&third].len(), 1, "{landed:?}");
     let episodes = targets_episodes(fx).await;
     assert_eq!(episodes, BTreeMap::from([(1, "completed".to_string())]));
-    let warnings: Vec<String> =
-        sqlx::query_scalar("SELECT message FROM logs WHERE message LIKE '%the grab named'")
-            .fetch_all(&fx.db)
-            .await
-            .unwrap();
-    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(short_import_warnings(fx).await, Vec::<String>::new());
 }
 
 /// `[Nekomoe kissaten&VCB-Studio] Kage no Jitsuryokusha ni Naritakute!`, both

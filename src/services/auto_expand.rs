@@ -1286,9 +1286,19 @@ async fn expand(
             .collect()
     };
     let (theirs, here) = (numbers_of(true), numbers_of(false));
+    // A title's range can run past the series' last episode on the other
+    // entries' files (`01-38`, the last of them counting from 1 again). A
+    // number there that none of its files has is no episode of it either.
+    // With no file read the list stays: a lone unnumbered video goes by it.
+    let last_episode = parent_row
+        .as_ref()
+        .filter(|_| !one_slot && !(here.is_empty() && claimed.is_empty()))
+        .and_then(|row| row.episodes)
+        .filter(|count| *count > 0);
+    let past_the_end = |n: &i32| last_episode.is_some_and(|last| *n > last);
     let (not_held, parent_episode_numbers): (Vec<i32>, Vec<i32>) = parent_episode_numbers
         .iter()
-        .partition(|n| theirs.contains(n) && !here.contains(n));
+        .partition(|n| !here.contains(n) && (theirs.contains(n) || past_the_end(n)));
     if !not_held.is_empty() {
         let _ = episode_tags::clear_grab_rows_for_removal(
             db,
@@ -2108,6 +2118,75 @@ mod tests {
         let tags = episode_tags::get_for_series(&db, first).await.unwrap();
         let tagged: Vec<i32> = tags.into_keys().collect();
         assert_eq!(tagged, [12]);
+    }
+
+    /// A title's numbers past the series' last episode are its own when a file
+    /// has them (a bundled OVA). One of its real episodes that no file has
+    /// stays on the list, for the import to say it was missing.
+    #[tokio::test]
+    async fn a_number_past_the_last_episode_needs_a_file() {
+        for base in [
+            "RYOKAN_ANILIST_API_BASE",
+            "JIKAN_API_BASE",
+            "RYOKAN_KITSU_API_BASE",
+        ] {
+            unsafe { std::env::set_var(base, "http://127.0.0.1:9") };
+        }
+        let numbered = |numbers: &[i32]| -> Vec<String> {
+            numbers
+                .iter()
+                .map(|n| format!("[Group] Quiet Harbor - {n:02} [1080p].mkv"))
+                .collect()
+        };
+        let most: Vec<i32> = (1..=11).chain([13]).collect();
+        let unnumbered = vec!["[Group] Quiet Harbor [1080p].mkv".to_string()];
+        for (episodes, range, files, expected) in [
+            (Some(12), 1..=26, numbered(&most), 1..=13),
+            // How many episodes there are is not known.
+            (None, 1..=26, numbered(&most), 1..=26),
+            // The import gives a lone unnumbered video the grab's episode.
+            (Some(12), 13..=13, unnumbered, 13..=13),
+        ] {
+            let case = format!("{episodes:?}, {range:?}, {} file(s)", files.len());
+            let db = crate::test_support::in_memory_pool().await;
+            let id = crate::test_support::seed_series(&db, 990_011, "Quiet Harbor").await;
+            sqlx::query("UPDATE series SET format = 'TV', episodes = ? WHERE id = ?")
+                .bind(episodes)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+            let detail = empty_anime_detail(990_011, "Quiet Harbor", episodes);
+            let title = format!(
+                "[Group] Quiet Harbor ({:02}-{:02}) [1080p]",
+                range.start(),
+                range.end()
+            );
+            let listed: Vec<i32> = range.collect();
+            let grab_id = grabbed_torrents::record_grab(&db, "harbor", &title, id, &listed, true)
+                .await
+                .unwrap()
+                .unwrap();
+            let ctx = unknown_ctx();
+            for n in &listed {
+                episode_tags::record_grab(&db, id, *n, &ctx.classification, &title, "", 0, true)
+                    .await
+                    .unwrap();
+            }
+
+            expand_from_files(&db, &files, &detail, id, &listed, grab_id, &title, &ctx).await;
+
+            let expected: Vec<i32> = expected.collect();
+            let grab = grabbed_torrents::get_by_id(&db, grab_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(grab.episode_numbers, expected, "{case}");
+            let tags = episode_tags::get_for_series(&db, id).await.unwrap();
+            let mut tagged: Vec<i32> = tags.into_keys().collect();
+            tagged.sort_unstable();
+            assert_eq!(tagged, expected, "{case}");
+        }
     }
 
     /// TVDB has the 40-episode first series in two seasons. Its `S02E01` is
