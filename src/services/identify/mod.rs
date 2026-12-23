@@ -1823,8 +1823,9 @@ fn letter_at_the_end<'a>(show: &str, run: &'a NameForm) -> Option<&'a String> {
 /// part of a season can be the first of its last chapters. With no `counted`,
 /// a target whose titles give it another number in this run has that one only.
 /// The films known to come before it and after it have theirs, and so does one
-/// whose titles write this number after the run's name. A run named after
-/// another show (`Dragon Ball Z Movie 1`) has none of it.
+/// whose titles write a number after the run's name: a film between `Movie 16`
+/// and `Movie 23` is one of 17 to 22. A run named after another show (`Dragon
+/// Ball Z Movie 1`) has none of it.
 pub fn may_be_the_targets_number(
     franchise: &Franchise,
     show: &str,
@@ -1848,11 +1849,13 @@ pub fn may_be_the_targets_number(
     if own.any(|(words, _)| is_the_run(words)) {
         return false;
     }
-    let is_counted_so = |film: &EntryCard| {
-        let mut counts = film.counted.iter().chain(&film.counted_by_synonyms);
-        counts.any(|(words, theirs)| *theirs == number && is_the_run(words))
+    let numbers = |film: &EntryCard| -> Vec<i32> {
+        let counts = film.counted.iter().chain(&film.counted_by_synonyms);
+        let of_the_run = counts.filter(|(words, _)| is_the_run(words));
+        of_the_run.map(|(_, theirs)| *theirs).collect()
     };
-    let films: Vec<&EntryCard> = other_single_entries(franchise)
+    let is_counted_so = |film: &EntryCard| numbers(film).contains(&number);
+    let mut films: Vec<&EntryCard> = other_single_entries(franchise)
         .filter(|film| film.format == target.format)
         .filter(|film| run.latin.iter().all(|word| has_word(film, word)))
         .collect();
@@ -1876,20 +1879,34 @@ pub fn may_be_the_targets_number(
             |(one, other)| one < other,
         )
     };
-    let count = |films: usize| i32::try_from(films).unwrap_or(i32::MAX);
-    let before = films
+    // Its own number is between those of the nearest films with one.
+    let below = films
         .iter()
         .filter(|film| comes_before(film, target))
-        .count();
-    let after = films
+        .filter_map(|film| Some((numbers(film).into_iter().max()?, *film)))
+        .max_by_key(|(theirs, _)| *theirs);
+    let above = films
         .iter()
         .filter(|film| comes_before(target, film))
-        .count();
+        .filter_map(|film| Some((numbers(film).into_iter().min()?, *film)))
+        .min_by_key(|(theirs, _)| *theirs);
+    films.retain(|film| {
+        let is_past = |(_, end): (i32, &EntryCard)| end.id == film.id || comes_before(end, film);
+        let is_short = |(_, end): (i32, &EntryCard)| end.id == film.id || comes_before(film, end);
+        !below.is_some_and(is_short) && !above.is_some_and(is_past)
+    });
+    let count = |films: usize| i32::try_from(films).unwrap_or(i32::MAX);
+    let place = number - below.map_or(0, |(theirs, _)| theirs);
+    let places = above.map_or(last, |(theirs, _)| theirs - 1) - (number - place);
+    let before = films.iter().filter(|film| comes_before(film, target));
+    let after = films.iter().filter(|film| comes_before(target, film));
     // Shorts and crossovers are films on AniList that no release numbers. By
     // as many as it has more than the run, the film's number can be lower.
     let all = count(films.len() + 1);
-    let spare = (all - last).max(0);
-    (count(before) + 1 - spare..=last.max(all) - count(after)).contains(&number)
+    let spare = (all - places).max(0);
+    let first = (count(before.count()) + 1 - spare).max(1);
+    let end = (places.max(all) - count(after.count())).min(places);
+    (first..=end).contains(&place)
 }
 
 /// Whether a file's name is the target's, said in full with nothing

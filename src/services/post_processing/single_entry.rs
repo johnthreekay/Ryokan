@@ -2029,6 +2029,17 @@ mod tests {
             (0..files.len()).filter(takes).collect::<Vec<_>>()
         });
         assert_eq!(taken, [[22], [2]]);
+        // The 5th is between `Movie 1` and `Movie 16`, the 19th between that
+        // one and `Movie 23`, and the 25th after it.
+        for (own, its_run) in [(4, 1..15), (18, 16..22), (24, 23..25)] {
+            for ticked in (0..doraemon.len()).filter(|ticked| !its_run.contains(ticked)) {
+                assert_eq!(
+                    read_for(&doraemon, films[own], ticked),
+                    None,
+                    "{own} {ticked}"
+                );
+            }
+        }
     }
 
     /// EMBER's files (the AnimeTosho corpus). `Part 3` is the first of the last
