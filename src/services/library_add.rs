@@ -68,20 +68,29 @@ pub struct Added {
 /// [`series::upsert`] for an entry a provider named: every add goes through
 /// here. A row held under MAL alone is promoted only when the AniList entry
 /// is all of its MAL entry ([`mal_row_for_entry`]). Otherwise the entry gets
-/// a row of its own, and the MAL series keeps its folder and files.
+/// a row of its own, and the MAL series keeps its folder and files. It has
+/// the new row's episodes under its own numbers, so that row starts on None:
+/// any other mode would have a search download them again.
 pub async fn upsert_series(
     db: &sqlx::SqlitePool,
     core: series::SeriesCore<'_>,
 ) -> Result<(i64, bool), sqlx::Error> {
-    if core.anilist_id > 0
-        && let Some(mal) = core.mal_id
+    let entry_of = core.mal_id.filter(|_| core.anilist_id > 0);
+    if let Some(mal) = entry_of
         && series::get_by_anilist_id(db, core.anilist_id)
             .await?
             .is_none()
     {
         mal_row_for_entry(db, core.anilist_id, mal).await?;
     }
-    series::upsert(db, core).await
+    let (id, created) = series::upsert(db, core).await?;
+    if created && let Some(mal) = entry_of {
+        let on_the_entry = series::get_all_by_mal_id(db, mal).await?;
+        if on_the_entry.iter().any(|row| row.anilist_id < 0) {
+            series::update_monitor_mode(db, id, MonitorMode::None.as_str()).await?;
+        }
+    }
+    Ok((id, created))
 }
 
 /// [`series::get_by_mal_id_for_entry`] for a caller about to write to the

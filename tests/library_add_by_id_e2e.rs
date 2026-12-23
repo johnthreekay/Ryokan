@@ -1029,6 +1029,8 @@ async fn adding_one_part_of_a_split_mal_entry_leaves_the_mal_series_alone() {
     assert_eq!(kept.title, "Steel Ball Run: JoJo no Kimyou na Bouken");
     assert_eq!(kept.folder_name, "Steel Ball Run: JoJo no Kimyou na Bouken");
     assert!(added.iter().all(|row| row.folder_name != kept.folder_name));
+    // Its episodes are the MAL series' too, under other numbers.
+    assert!(added.iter().all(|row| row.monitor_mode == "none"));
 
     // Told once, not once for each part.
     let told: i64 = sqlx::query_scalar(
