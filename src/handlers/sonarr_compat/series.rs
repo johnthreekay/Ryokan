@@ -153,9 +153,42 @@ async fn whole_show_entries(tvdb_id: i64) -> Vec<anibridge::AnimeIds> {
 
 /// POST /api/v3/series: add a series. Seerr's `tvdbId` is a real TVDB id,
 /// mapped to AniList / MAL through anibridge.
+///
+/// Seerr waits 10 seconds, and a request of many entries takes longer on a
+/// slow AniList. It is finished without Seerr then, and a Retry finds every
+/// series of it.
 pub async fn add_series(
     State(state): State<AppState>,
     Json(body): Json<AddSeriesBody>,
+) -> Result<Json<SonarrSeries>, (StatusCode, String)> {
+    crate::handlers::grab::outlive_request(add_requested(state, body)).await
+}
+
+/// Monitor of a series what the request names of it: each requested season,
+/// and each cour of a season TMDB keeps as one. Of a series that is several
+/// seasons only the requested ones' episodes. A series here before the
+/// request keeps its mode and episodes (`monitoring::apply_request`).
+async fn monitor_as_asked(
+    state: &AppState,
+    body: &AddSeriesBody,
+    requested_seasons: &[i32],
+    series_id: i64,
+    created: bool,
+    asked: Option<&AskedFor>,
+) {
+    let _ = if requested_seasons.is_empty() {
+        let monitored = body.monitored.unwrap_or(true);
+        monitoring_service::apply_request(&state.db, series_id, created, monitored, false).await
+    } else {
+        // Found by title: nothing says what of it the seasons are.
+        let asked = asked.map_or(&anibridge::AskedEpisodes::Unknown, |asked| &asked.episodes);
+        monitoring_service::apply_season_request(&state.db, series_id, created, asked).await
+    };
+}
+
+async fn add_requested(
+    state: AppState,
+    body: AddSeriesBody,
 ) -> Result<Json<SonarrSeries>, (StatusCode, String)> {
     let tvdb_id = body.tvdb_id.unwrap_or(0);
 
@@ -510,8 +543,13 @@ pub async fn add_series(
             if let Some(season) = season {
                 row_season.insert(s.id, season.clone());
             }
+            // With its row, not after the last one: a request cut off in
+            // between leaves this one done, and the next sees a series that
+            // was here before.
             if created {
                 created_ids.insert(s.id);
+                let asked = season.as_ref();
+                monitor_as_asked(&state, &body, &requested_seasons, s.id, true, asked).await;
             }
             processed.push(s);
             newly_added += 1;
@@ -581,6 +619,7 @@ pub async fn add_series(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         if created {
             created_ids.insert(id);
+            monitor_as_asked(&state, &body, &requested_seasons, id, true, None).await;
         } else {
             found_by_title = Some(id);
         }
@@ -628,23 +667,9 @@ pub async fn add_series(
         }
     }
 
-    // Monitoring from the request, on every series of it: each requested
-    // season, and each cour of a season TMDB keeps as one. Of a series that
-    // is several seasons only the requested ones' episodes. A series here
-    // before the request keeps its mode and episodes
-    // (`monitoring::apply_request`).
-    for s in &processed {
-        let created = created_ids.contains(&s.id);
-        let _ = if requested_seasons.is_empty() {
-            let monitored = body.monitored.unwrap_or(true);
-            monitoring_service::apply_request(&state.db, s.id, created, monitored, false).await
-        } else {
-            // Found by title: nothing says what of it the seasons are.
-            let asked = row_season
-                .get(&s.id)
-                .map_or(&anibridge::AskedEpisodes::Unknown, |asked| &asked.episodes);
-            monitoring_service::apply_season_request(&state.db, s.id, created, asked).await
-        };
+    for s in processed.iter().filter(|s| !created_ids.contains(&s.id)) {
+        let asked = row_season.get(&s.id);
+        monitor_as_asked(&state, &body, &requested_seasons, s.id, false, asked).await;
     }
 
     // What an Add New add starts (metadata, air dates, classify scan), so a

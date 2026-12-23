@@ -863,6 +863,69 @@ async fn a_request_for_several_seasons_adds_and_monitors_each() {
     anibridge::clear_cache_for_tests().await;
 }
 
+/// Seerr gives a request 10 seconds. What it asked for is added and
+/// monitored all the same, each series with its row, and a Retry changes
+/// nothing of it.
+#[tokio::test]
+async fn a_request_seerr_gave_up_on_is_finished() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    seed_show_with_specials().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let id = body["variables"]["id"].as_i64().unwrap_or(0);
+            let slow = if id == 63002 { 1500 } else { 0 };
+            ResponseTemplate::new(200)
+                .set_body_json(media_detail_response(id, &format!("Fan Show {id}")))
+                .set_delay(std::time::Duration::from_millis(slow))
+        })
+        .mount(&mock)
+        .await;
+    point_providers_at(&mock);
+
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    let app = sonarr_router(build_test_app_state(db.clone(), None));
+    let mode = async |anilist_id: i64| {
+        let row = series::get_by_anilist_id(&db, anilist_id).await.unwrap();
+        row.map(|row| row.monitor_mode)
+    };
+    let monitored = async |anilist_id: i64| {
+        for _ in 0..200 {
+            if mode(anilist_id).await.as_deref() == Some("all") {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    };
+
+    let request = || {
+        let body = seerr_request(4300, &[1, 2]);
+        post_json(app.clone(), "/api/v3/series", SONARR_KEY, body)
+    };
+    tokio::select! {
+        (status, body) = request() => panic!("answered before it was cut off: {status} {body}"),
+        first = monitored(63001) => assert!(first, "the first series' monitoring waits for the last"),
+    }
+    assert_eq!(mode(63002).await, None);
+
+    assert!(monitored(63002).await, "the rest of the request is lost");
+    let (status, body) = request().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for id in [63001, 63002] {
+        assert_eq!(mode(id).await.as_deref(), Some("all"), "{id}");
+    }
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
 #[tokio::test]
 async fn a_request_whose_season_is_not_listed_adds_nothing() {
     // Seerr's request for a season the lookup didn't list: every season is
@@ -1330,6 +1393,49 @@ async fn radarr_add_movie_creates_db_row_and_returns_payload() {
     assert_eq!(row.title_english, "Seerr Movie");
     assert_eq!(row.format, "MOVIE");
     assert_eq!(row.monitor_mode, "all");
+
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_film_request_seerr_gave_up_on_is_finished() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    anibridge::seed_tmdb_movies_for_tests(&[(6060, Some(11111), None)]).await;
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Media(id"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(media_detail_response(11111, "Seerr Movie"))
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .mount(&mock)
+        .await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_radarr_state(&db).await;
+    let app = radarr_router(build_test_app_state(db.clone(), None));
+
+    let body = json!({ "tmdbId": 6060, "title": "Seerr Movie", "monitored": true });
+    let request = post_json(app, "/radarr/api/v3/movie", RADARR_KEY, body);
+    tokio::time::timeout(std::time::Duration::from_millis(200), request)
+        .await
+        .expect_err("answered before it was cut off");
+
+    let mut mode = None;
+    for _ in 0..100 {
+        let row = series::get_by_anilist_id(&db, 11111).await.unwrap();
+        mode = row.map(|row| row.monitor_mode);
+        if mode.as_deref() == Some("all") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(mode.as_deref(), Some("all"));
 
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;

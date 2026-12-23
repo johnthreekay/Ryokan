@@ -513,18 +513,18 @@ pub async fn grab_preview(
     outlive_request(add_for_preview(state, form)).await
 }
 
-/// Run what a handler does once it asks a download client for a release,
-/// to its end, though the page that asked is closed or reloaded meanwhile.
-/// axum drops a handler with its request, and an add can take many
-/// seconds: cut there, the client keeps a download Ryokan has not recorded,
-/// narrowed or taken back.
+/// Run a handler's work to its end, though whoever asked is gone meanwhile:
+/// a page closed or reloaded, an app that waits so long and no longer. axum
+/// drops a handler with its request, and an add can take many seconds: cut
+/// there, the client keeps a download Ryokan has not recorded, narrowed or
+/// taken back, and a request of several series is half added.
 pub(crate) async fn outlive_request<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, (StatusCode, String)>> + Send + 'static,
 ) -> Result<T, (StatusCode, String)> {
     tokio::spawn(work).await.unwrap_or_else(|e| {
         Err((
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("The grab stopped before it was done: {e}"),
+            format!("Ryokan stopped before it was done: {e}"),
         ))
     })
 }

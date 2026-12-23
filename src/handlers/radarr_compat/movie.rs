@@ -153,9 +153,18 @@ pub async fn parse(
 }
 
 /// POST /radarr/api/v3/movie: add a film.
+///
+/// Finished whether or not Seerr still waits (it does for 10 seconds).
 pub async fn add_movie(
     State(state): State<AppState>,
     Json(body): Json<AddMovieBody>,
+) -> Result<Json<RadarrMovie>, (StatusCode, String)> {
+    crate::handlers::grab::outlive_request(add_requested(state, body)).await
+}
+
+async fn add_requested(
+    state: AppState,
+    body: AddMovieBody,
 ) -> Result<Json<RadarrMovie>, (StatusCode, String)> {
     let tmdb_id = body.tmdb_id.unwrap_or(0);
 
