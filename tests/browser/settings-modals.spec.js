@@ -305,6 +305,34 @@ test('a_client_test_warning_stays_and_is_whole', async ({ page }) => {
   }
 });
 
+// Toasts stand at the docked sidebar's foot, over a dialog. In a window too
+// narrow for a centered dialog to clear the sidebar, they covered its Test.
+test('a_dialog_keeps_clear_of_the_toasts', async ({ page }) => {
+  await page.goto('/settings?tab=downloads');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openDcAddModal();');
+  await page.locator('#dc-modal-body form').waitFor();
+  await exec(
+    page,
+    `for (const n of [1, 2]) {
+       window.ryokanToast({ kind: 'error', title: 'Connection failed ' + n, body: 'No answer', log: false });
+     }`,
+  );
+  const toasts = page.locator('#ryokan-toast-stack');
+  await expect(toasts.locator('.ryokan-toast')).toHaveCount(2);
+  for (const width of [901, 1000, 1100, 1280, 1600]) {
+    await page.setViewportSize({ width, height: 800 });
+    const [dialog, backdrop, stack] = await Promise.all(
+      ['#dc-modal .modal', '#dc-modal', '#ryokan-toast-stack'].map((s) => page.locator(s).boundingBox()),
+    );
+    expect(dialog.x, `${width}`).toBeGreaterThanOrEqual(stack.x + stack.width);
+    expect(dialog.x + dialog.width, `${width}`).toBeLessThan(backdrop.width - 23);
+    if (width === 1600) {
+      expect(dialog.x + dialog.width / 2, 'centered where there is room').toBeCloseTo(backdrop.width / 2, 0);
+    }
+  }
+});
+
 // The indexer form by type: the API key hint and URL placeholder follow
 // it, and torrent-only fields (seeders, seed time, private tracker) show
 // for torznab alone.
