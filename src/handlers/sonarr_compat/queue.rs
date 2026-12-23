@@ -1,5 +1,6 @@
 //! `GET /api/v3/queue`: what is downloading, in Sonarr's shape, for
-//! Seerr's download-sync job. The client join is `handlers::arr_queue`.
+//! Seerr's download-sync job and the dashboards. The client join is
+//! `handlers::arr_queue`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -11,16 +12,18 @@ use axum::{
 use serde::Serialize;
 
 use crate::AppState;
-use crate::handlers::arr_queue::{self, QueueBase, QueuePage, QueueQuery};
-use crate::models::series;
-use crate::services::anibridge::{self, TvdbPlacement};
+use crate::handlers::arr_queue::{self, QueueBase, QueueQuery};
+use crate::handlers::arr_shared::Page;
+use crate::models::config;
 use crate::services::datetime;
 
-use super::helpers::{ShimIds, shim_ids};
+use super::episode::{EpisodeTable, Failure, SonarrEpisode, db_error};
+use super::helpers::{LibraryRow, library_rows};
+use super::types::SonarrSeries;
 
 /// One episode of one download. A pack is one record per episode, all
 /// sharing a `downloadId`, which Seerr folds into "Season N".
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SonarrQueueRecord {
     pub series_id: i64,
@@ -29,115 +32,130 @@ pub struct SonarrQueueRecord {
     /// Sonarr's `includeEpisode`; absent for a grab that names no
     /// episode (a pick of specials only).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<SonarrQueueEpisode>,
+    pub episode: Option<SonarrEpisode>,
+    /// Sonarr's `includeSeries`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<SonarrSeries>,
     #[serde(flatten)]
     pub base: QueueBase,
     pub id: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SonarrQueueEpisode {
-    pub id: i64,
-    pub series_id: i64,
-    pub season_number: i32,
-    pub episode_number: i32,
-    pub absolute_episode_number: i32,
-}
-
-/// The TVDB season and episode of the entry's own episode `own`.
-///
-/// An AniList entry is not always one TVDB season: a second cour often
-/// starts at `s01e13` (offset 12), and Gintama is seasons 1 to 4 of its
-/// show (offsets 0, -49, -99, -150). Each placement turns `own` into a
-/// number in its season; the episode is in the season where that number is
-/// positive and smallest. With no usable placement, it is the row's listed
-/// season and the entry's own number.
-fn tvdb_slot(own: i32, ids: &ShimIds, placements: &[TvdbPlacement]) -> (i32, i32) {
-    placements
-        .iter()
-        .filter(|p| p.tvdb_id == ids.tvdb_id && p.season > 0)
-        .filter_map(|p| Some((p.season, own.saturating_add(p.episode_offset?))))
-        .filter(|(_, number)| *number > 0)
-        .min_by_key(|(_, number)| *number)
-        .unwrap_or((ids.tvdb_season, own))
 }
 
 /// GET /api/v3/queue
 pub async fn queue(
     State(state): State<AppState>,
     Query(query): Query<QueueQuery>,
-) -> Result<Json<QueuePage<SonarrQueueRecord>>, (StatusCode, String)> {
-    let entries = arr_queue::load_entries(&state)
+) -> Result<Json<Page<SonarrQueueRecord>>, Failure> {
+    let (records, own) = records(&state, &query, query.every_row()).await?;
+    Ok(Json(query.page(records, own)))
+}
+
+/// GET /api/v3/queue/details: the queue as a plain list, for Homepage.
+pub async fn queue_details(
+    State(state): State<AppState>,
+    Query(query): Query<QueueQuery>,
+) -> Result<Json<Vec<SonarrQueueRecord>>, Failure> {
+    Ok(Json(records(&state, &query, false).await?.0))
+}
+
+/// The queue's records and how many of them are under their own row.
+/// `every_row` lists a download under the other rows of its show too.
+async fn records(
+    state: &AppState,
+    query: &QueueQuery,
+    every_row: bool,
+) -> Result<(Vec<SonarrQueueRecord>, usize), Failure> {
+    let entries = arr_queue::load_entries(state)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if entries.is_empty() {
-        return Ok(Json(query.page(Vec::new())));
+        return Ok((Vec::new(), 0));
     }
 
     // Every row's ids exactly as `list_series` reports them, so a record's
-    // `seriesId` is one Seerr has seen. Without the mappings, a row with no
-    // stored TVDB id shares with nothing and is listed under its own id.
-    anibridge::ensure_loaded().await;
-    let tracked = series::get_all(&state.db)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let stored = series::all_tvdb_ids(&state.db).await.unwrap_or_default();
-    let mut rows = HashMap::new();
-    let mut show_by_row = BTreeMap::new();
-    for s in &tracked {
-        let ids = shim_ids(stored.get(&s.id).copied(), s.anilist_id, s.mal_id).await;
-        show_by_row.insert(s.id, ids.tvdb_id);
-        rows.insert(s.id, (s, ids));
-    }
+    // `seriesId` is one Seerr has seen. A row with no TVDB id shares with
+    // nothing and is listed under its own id.
+    let rows = library_rows(&state.db).await.map_err(db_error)?;
+    let rows: BTreeMap<i64, LibraryRow> =
+        rows.into_iter().map(|row| (row.series.id, row)).collect();
+    let show_by_row = rows
+        .iter()
+        .map(|(id, row)| (*id, row.ids.tvdb_id))
+        .collect();
 
     let now = datetime::now();
-    let with_episode = query.include_episode();
+    let mut own_records = 0;
     let mut records = Vec::new();
     for entry in &entries {
-        let Some((series, ids)) = rows.get(&entry.grab.series_id) else {
+        let own_row = entry.grab.series_id;
+        let Some(row) = rows.get(&own_row) else {
             continue;
         };
         let base = entry.base(now);
-        let placements = anibridge::tvdb_placements(series.anilist_id).await;
+        let table = EpisodeTable::load(&state.db, row).await.map_err(db_error)?;
         // Listed under every row of the show: Seerr keeps one row per
         // show, and the season and episode say what is downloading.
-        for row in arr_queue::rows_sharing_show(series.id, &show_by_row) {
+        let mut listed_under = arr_queue::rows_sharing_show(own_row, &show_by_row);
+        if !every_row {
+            listed_under.truncate(1);
+        }
+        for series_id in listed_under {
+            let mine = series_id == own_row;
             if entry.grab.episode_numbers.is_empty() {
+                own_records += usize::from(mine);
                 records.push(SonarrQueueRecord {
-                    series_id: row,
+                    series_id,
                     episode_id: 0,
-                    season_number: ids.tvdb_season,
+                    season_number: row.ids.tvdb_season,
                     episode: None,
-                    id: arr_queue::record_id(&base.download_id, row, 0),
+                    series: None,
+                    id: arr_queue::record_id(&base.download_id, series_id, 0),
                     base: base.clone(),
                 });
             }
             for &own in &entry.grab.episode_numbers {
-                let (season, number) = tvdb_slot(own, ids, &placements);
-                let episode_id = arr_queue::record_id(&format!("episode-s{season}"), row, number);
+                let mut episode = table.episode(own);
+                let (season, number) = (episode.season_number, episode.episode_number);
+                if !mine {
+                    episode.id =
+                        arr_queue::record_id(&format!("episode-s{season}"), series_id, number);
+                    episode.series_id = series_id;
+                }
+                own_records += usize::from(mine);
                 records.push(SonarrQueueRecord {
-                    series_id: row,
-                    episode_id,
+                    series_id,
+                    episode_id: episode.id,
                     season_number: season,
-                    episode: with_episode.then_some(SonarrQueueEpisode {
-                        id: episode_id,
-                        series_id: row,
-                        season_number: season,
-                        episode_number: number,
-                        absolute_episode_number: own
-                            .saturating_add(series.cumulative_prior_episodes.max(0)),
-                    }),
                     id: arr_queue::record_id(
                         &base.download_id,
-                        row,
+                        series_id,
                         season.saturating_mul(10_000).saturating_add(number),
                     ),
+                    episode: query.include_episode().then_some(episode),
+                    series: None,
                     base: base.clone(),
                 });
             }
         }
     }
-
-    Ok(Json(query.page(records)))
+    if let Some(only) = query.series_id() {
+        records.retain(|record| record.series_id == only);
+        own_records = records.len();
+    }
+    if query.include_series() {
+        let cfg = config::get_config(&state.db)
+            .await
+            .map_err(db_error)?
+            .unwrap_or_default();
+        let mut resources = HashMap::new();
+        for record in &mut records {
+            if !resources.contains_key(&record.series_id)
+                && let Some(row) = rows.get(&record.series_id)
+            {
+                resources.insert(record.series_id, row.resource(&state.db, &cfg).await);
+            }
+            record.series = resources.get(&record.series_id).cloned();
+        }
+    }
+    Ok((records, own_records))
 }

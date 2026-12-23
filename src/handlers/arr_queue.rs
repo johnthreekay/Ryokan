@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use time::UtcDateTime;
 
 use crate::AppState;
+use crate::handlers::arr_shared::{DEFAULT_PAGE_SIZE, Page, PageQuery, id_list, is_true};
 use crate::models::grabbed_torrents::{self, GrabbedTorrent};
 use crate::models::{download_clients, indexers};
 use crate::services::datetime;
@@ -25,16 +26,11 @@ use crate::services::download_client::{DownloadClient, DownloadItem, DownloadIte
 /// the same way (`downloads::format_eta`).
 const ETA_UNKNOWN_SECS: i64 = 8_640_000;
 
-/// Sonarr's default page size. Reported only: an unpaged request gets
-/// every record, since Seerr never pages and reads only `records`.
-const DEFAULT_PAGE_SIZE: usize = 10;
-
 /// How long one client gets to list its queue. Seerr gives the whole
 /// request 10 seconds and keeps the previous list when it fails, while
 /// the clients' own timeouts run 10 to 30 seconds: without this one hung
 /// client would freeze every download's progress.
 const CLIENT_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const MAX_PAGE_SIZE: usize = 1000;
 
 /// One download as the shims see it.
 pub(crate) struct QueueEntry {
@@ -205,6 +201,11 @@ impl QueueEntry {
             protocol: self.protocol,
             download_client: self.client_name.clone(),
             indexer: self.indexer.clone(),
+            output_path: self
+                .item
+                .as_ref()
+                .map(|item| item.content_path.clone())
+                .filter(|path| !path.is_empty()),
         }
     }
 }
@@ -239,6 +240,10 @@ pub struct QueueBase {
     pub protocol: &'static str,
     pub download_client: String,
     pub indexer: String,
+    /// Where the client has it, as the client names the path. Unpackerr
+    /// looks for archives there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
 }
 
 /// Sonarr's three status fields for one download.
@@ -328,7 +333,7 @@ fn timespan(secs: i64) -> String {
 
 /// The grab's hash as Sonarr writes a `downloadId`: a torrent info hash
 /// in upper case, anything else (a SABnzbd `nzo_id`) as it is.
-fn download_id(hash: &str) -> String {
+pub(crate) fn download_id(hash: &str) -> String {
     if matches!(hash.len(), 32 | 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         hash.to_ascii_uppercase()
     } else {
@@ -371,69 +376,56 @@ pub(crate) fn rows_sharing_show(series_id: i64, show_by_row: &BTreeMap<i64, i64>
     rows
 }
 
-/// `GET /queue` query. Every field is read as text and parsed
-/// leniently: a value this shim does not understand falls back to the
-/// default rather than a 400, which Seerr would log as a failed sync.
+/// `GET /queue` and `/queue/details` query.
 #[derive(Debug, Default, Deserialize)]
 pub struct QueueQuery {
-    page: Option<String>,
-    #[serde(rename = "pageSize")]
-    page_size: Option<String>,
+    #[serde(flatten)]
+    page: PageQuery,
     #[serde(rename = "includeEpisode")]
     include_episode: Option<String>,
+    #[serde(rename = "includeSeries")]
+    include_series: Option<String>,
+    #[serde(rename = "seriesId")]
+    series_id: Option<String>,
 }
 
 impl QueueQuery {
     /// Sonarr attaches the episode only when asked (Seerr asks).
     pub(crate) fn include_episode(&self) -> bool {
-        self.include_episode
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        is_true(&self.include_episode)
     }
 
-    /// One page of `records`: all of them when the caller named no
-    /// `pageSize`, else that page.
-    pub(crate) fn page<T: Serialize>(&self, records: Vec<T>) -> QueuePage<T> {
-        let total = records.len();
-        let positive = |text: &Option<String>| {
-            text.as_deref()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .filter(|n| *n > 0)
+    pub(crate) fn include_series(&self) -> bool {
+        is_true(&self.include_series)
+    }
+
+    pub(crate) fn series_id(&self) -> Option<i64> {
+        id_list(&self.series_id).first().copied()
+    }
+
+    /// Whether a download is listed again under the other rows of its show
+    /// ([`rows_sharing_show`]). Seerr needs that and never pages. A tool
+    /// that pages lists what it gets, and would show the download twice.
+    pub(crate) fn every_row(&self) -> bool {
+        !self.page.is_paged()
+    }
+
+    /// One page of `records`, or all of them for a caller that named no
+    /// page size (Seerr). `total` is how many downloads they are, for the
+    /// tools that show the count alone.
+    pub(crate) fn page<T: Serialize>(&self, records: Vec<T>, total: usize) -> Page<T> {
+        let size = records.len().max(DEFAULT_PAGE_SIZE);
+        let sort = ("timeleft", "ascending");
+        let page = if self.page.is_paged() {
+            self.page.cut(records, size, sort)
+        } else {
+            PageQuery::default().cut(records, size, sort)
         };
-        let (page, page_size, records) = match positive(&self.page_size) {
-            Some(size) => {
-                let size = size.min(MAX_PAGE_SIZE);
-                let page = positive(&self.page).unwrap_or(1);
-                let records = records
-                    .into_iter()
-                    .skip((page - 1).saturating_mul(size))
-                    .take(size)
-                    .collect();
-                (page, size, records)
-            }
-            None => (1, total.max(DEFAULT_PAGE_SIZE), records),
-        };
-        QueuePage {
-            page,
-            page_size,
-            sort_key: "timeleft",
-            sort_direction: "ascending",
+        Page {
             total_records: total,
-            records,
+            ..page
         }
     }
-}
-
-/// Sonarr's paging envelope. Seerr reads `records` only.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueuePage<T: Serialize> {
-    pub page: usize,
-    pub page_size: usize,
-    pub sort_key: &'static str,
-    pub sort_direction: &'static str,
-    pub total_records: usize,
-    pub records: Vec<T>,
 }
 
 /// A download client for the shim queue tests: lists what it is given,
@@ -888,11 +880,11 @@ mod tests {
     #[test]
     fn an_unpaged_request_gets_every_record() {
         let records: Vec<i32> = (1..=25).collect();
-        let page = QueueQuery::default().page(records);
+        let page = QueueQuery::default().page(records, 25);
         assert_eq!((page.page, page.page_size, page.total_records), (1, 25, 25));
         assert_eq!(page.records.len(), 25);
 
-        let empty = QueueQuery::default().page(Vec::<i32>::new());
+        let empty = QueueQuery::default().page(Vec::<i32>::new(), 0);
         assert_eq!(
             (empty.page, empty.page_size, empty.total_records),
             (1, DEFAULT_PAGE_SIZE, 0)
@@ -902,26 +894,31 @@ mod tests {
     #[test]
     fn a_page_size_pages_and_a_bad_value_is_ignored() {
         let query = |page: &str, size: &str| QueueQuery {
-            page: Some(page.into()),
-            page_size: Some(size.into()),
-            include_episode: None,
+            page: PageQuery {
+                page: Some(page.into()),
+                page_size: Some(size.into()),
+            },
+            ..Default::default()
         };
         let records: Vec<i32> = (1..=25).collect();
 
-        let second = query("2", "10").page(records.clone());
+        let second = query("2", "10").page(records.clone(), 25);
         assert_eq!(second.records, (11..=20).collect::<Vec<_>>());
         assert_eq!(
             (second.page, second.page_size, second.total_records),
             (2, 10, 25)
         );
 
-        let past = query("9", "10").page(records.clone());
+        let past = query("9", "10").page(records.clone(), 25);
         assert!(past.records.is_empty());
         assert_eq!(past.total_records, 25);
 
         // Not a number, zero: read as no page size at all.
-        assert_eq!(query("1", "lots").page(records.clone()).records.len(), 25);
-        assert_eq!(query("1", "0").page(records).records.len(), 25);
+        assert_eq!(
+            query("1", "lots").page(records.clone(), 25).records.len(),
+            25
+        );
+        assert_eq!(query("1", "0").page(records, 25).records.len(), 25);
     }
 
     #[test]

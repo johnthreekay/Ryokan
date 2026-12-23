@@ -50,6 +50,19 @@ pub async fn upsert_for_series(
     tx.commit().await
 }
 
+/// When each episode the schedule lists for a series airs, in Unix seconds.
+pub async fn slots_of(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<std::collections::HashMap<i32, i64>, sqlx::Error> {
+    let rows: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT episode, airing_at FROM episode_airings WHERE series_id = ?")
+            .bind(series_id)
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// The highest episode the schedule lists for a series, aired or not.
 /// For a series with no episode count this is how far ahead its
 /// episodes are known.

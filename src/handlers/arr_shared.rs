@@ -6,6 +6,8 @@ use axum::{Json, Router, http::HeaderValue, response::Response, routing::MethodR
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+use crate::models::series::Series;
+use crate::services::anilist::AnimeDetail;
 
 /// The Sonarr and Radarr versions the shims go by. Seerr doesn't gate on
 /// them, Prowlarr wants a Sonarr of 3.0.5 or later, and Bazarr reads an
@@ -37,6 +39,128 @@ pub fn aliased(paths: &[&str], handler: MethodRouter<AppState>) -> Router<AppSta
 /// `GET /api`: which API versions there are. Homarr's connection test.
 pub async fn api_info() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "current": "v3", "deprecated": [] }))
+}
+
+/// A yes/no query value. The other apps are lenient: `true` or `True`,
+/// anything else (or nothing) is no.
+pub(crate) fn is_true(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+/// A comma-separated list of ids in a query.
+pub(crate) fn id_list(value: &Option<String>) -> Vec<i64> {
+    let list = value.as_deref().unwrap_or("").split(',');
+    list.filter_map(|id| id.trim().parse().ok()).collect()
+}
+
+/// Sonarr's default page size.
+pub(crate) const DEFAULT_PAGE_SIZE: usize = 10;
+const MAX_PAGE_SIZE: usize = 1000;
+
+/// `page` and `pageSize`, read as text and parsed leniently: a value the
+/// shims do not understand falls back to the default rather than a 400,
+/// which Seerr would log as a failed sync.
+#[derive(Debug, Default, Deserialize)]
+pub struct PageQuery {
+    pub(crate) page: Option<String>,
+    #[serde(rename = "pageSize")]
+    pub(crate) page_size: Option<String>,
+}
+
+fn positive(text: &Option<String>) -> Option<usize> {
+    text.as_deref()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+impl PageQuery {
+    /// The caller named a page size.
+    pub(crate) fn is_paged(&self) -> bool {
+        positive(&self.page_size).is_some()
+    }
+
+    /// The page asked for, with `size` for a caller that named none.
+    pub(crate) fn cut<T: Serialize>(
+        &self,
+        records: Vec<T>,
+        size: usize,
+        sort: (&'static str, &'static str),
+    ) -> Page<T> {
+        let page_size = positive(&self.page_size)
+            .map(|size| size.min(MAX_PAGE_SIZE))
+            .unwrap_or(size)
+            .max(1);
+        let page = positive(&self.page).unwrap_or(1);
+        Page {
+            page,
+            page_size,
+            sort_key: sort.0,
+            sort_direction: sort.1,
+            total_records: records.len(),
+            records: records
+                .into_iter()
+                .skip((page - 1).saturating_mul(page_size))
+                .take(page_size)
+                .collect(),
+        }
+    }
+}
+
+/// The paging envelope of both apps.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page<T: Serialize> {
+    pub page: usize,
+    pub page_size: usize,
+    pub sort_key: &'static str,
+    pub sort_direction: &'static str,
+    pub total_records: usize,
+    pub records: Vec<T>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AlternateTitle {
+    pub title: String,
+    /// Sonarr's "any season".
+    pub season_number: i32,
+}
+
+/// Every other name of a library row, for the tools that look for it by
+/// title.
+pub(crate) fn alternate_titles(
+    title: &str,
+    row: &Series,
+    detail: Option<&AnimeDetail>,
+) -> Vec<AlternateTitle> {
+    let synonyms = detail.map(|d| d.synonyms.as_slice()).unwrap_or_default();
+    let mut names: Vec<&str> = Vec::new();
+    for name in [&row.title_english, &row.title_romaji, &row.title_native]
+        .into_iter()
+        .chain(synonyms)
+    {
+        if !name.is_empty() && name != title && !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    let of = |name: &str| AlternateTitle {
+        title: name.to_string(),
+        season_number: -1,
+    };
+    names.into_iter().map(of).collect()
+}
+
+/// The poster of a library row: the provider's own address, and the shims'
+/// for a tool that asks through them (`arr_system::media_cover`).
+pub(crate) fn poster(row_id: i64, cover_url: &str) -> Option<(String, String)> {
+    cover_url.starts_with("http").then(|| {
+        (
+            format!("/MediaCover/{row_id}/poster.jpg"),
+            cover_url.to_string(),
+        )
+    })
 }
 
 #[derive(Serialize)]

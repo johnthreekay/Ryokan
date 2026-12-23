@@ -157,7 +157,8 @@ async fn get_series_returns_payload_for_tracked_id() {
     // Shape Seerr's validator depends on:
     assert!(body["seasons"].is_array());
     assert_eq!(body["seriesType"], "anime");
-    assert!(body["titleSlug"].as_str().unwrap().starts_with("ryokan-"));
+    // Linked as `/series/<titleSlug>`, which is Ryokan's page for it.
+    assert_eq!(body["titleSlug"], series_id.to_string());
 }
 
 #[tokio::test]

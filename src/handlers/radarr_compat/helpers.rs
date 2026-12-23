@@ -3,6 +3,8 @@
 use axum::{Json, http::StatusCode};
 
 use crate::AppState;
+use crate::handlers::arr_files::{self, App, ArrFile, series_path};
+use crate::handlers::arr_shared::{alternate_titles, poster};
 use crate::models::{config, metadata_cache, series};
 use crate::services::{anibridge, anilist, media};
 
@@ -164,11 +166,7 @@ pub(super) async fn build_radarr_movie_from_search(
         false
     };
 
-    let path = if cfg.media_root.is_empty() {
-        format!("/media/{}", folder_name)
-    } else {
-        format!("{}/{}", cfg.media_root, folder_name)
-    };
+    let path = series_path(cfg, &folder_name);
 
     let monitored = db_series
         .map(|s| s.monitor_mode_enum().monitors_own_episodes())
@@ -177,6 +175,7 @@ pub(super) async fn build_radarr_movie_from_search(
     RadarrMovie {
         id: internal_id,
         title: title.to_string(),
+        alternate_titles: Vec::new(),
         sort_title: title.to_lowercase(),
         status: map_status(&r.status),
         overview: String::new(),
@@ -225,11 +224,7 @@ pub(super) async fn build_radarr_movie_from_tracked(
     let has_file = !disk_files.is_empty();
     let monitored = s.monitor_mode_enum().monitors_own_episodes();
 
-    let path = if cfg.media_root.is_empty() {
-        format!("/media/{}", s.folder_name)
-    } else {
-        format!("{}/{}", cfg.media_root, s.folder_name)
-    };
+    let path = series_path(cfg, &s.folder_name);
 
     let title = if !s.title.is_empty() {
         &s.title
@@ -240,14 +235,18 @@ pub(super) async fn build_radarr_movie_from_tracked(
     RadarrMovie {
         id: s.id,
         title: title.to_string(),
+        alternate_titles: alternate_titles(title, s, detail),
         sort_title: title.to_lowercase(),
         status: map_status(&s.status),
         overview: String::new(),
-        images: vec![RadarrImage {
-            cover_type: "poster".to_string(),
-            url: s.cover_url.clone(),
-            remote_url: s.cover_url.clone(),
-        }],
+        images: poster(s.id, &s.cover_url)
+            .map(|(url, remote_url)| RadarrImage {
+                cover_type: "poster".to_string(),
+                url,
+                remote_url,
+            })
+            .into_iter()
+            .collect(),
         remote_poster: s.cover_url.clone(),
         year: s.season_year.unwrap_or(0),
         path,
@@ -274,6 +273,22 @@ pub(super) async fn build_radarr_movie_from_tracked(
     }
 }
 
+/// The file of a row that is a film to Bazarr (`arr_files::is_film`).
+pub(super) async fn film_file(
+    db: &sqlx::SqlitePool,
+    cfg: &config::Config,
+    row: &series::Series,
+) -> Option<ArrFile> {
+    if !arr_files::is_film(db, row).await {
+        return None;
+    }
+    let files = arr_files::files_by_episode(db, cfg, row, 1, App::Radarr).await;
+    files
+        .into_iter()
+        .min_by_key(|(episode, _)| *episode)
+        .map(|(_, file)| file)
+}
+
 pub(super) fn map_status(anilist_status: &str) -> String {
     // A film that has not started, in any provider's words.
     if crate::models::local_metadata::not_started(anilist_status) {
@@ -287,15 +302,12 @@ pub(super) fn map_status(anilist_status: &str) -> String {
 }
 
 pub(super) fn build_stub_movie(tmdb_id: i64, cfg: &config::Config) -> RadarrMovie {
-    let path = if cfg.media_root.is_empty() {
-        "/media/Unknown".to_string()
-    } else {
-        format!("{}/Unknown", cfg.media_root)
-    };
+    let path = series_path(cfg, "Unknown");
 
     RadarrMovie {
         id: 0,
         title: format!("TMDB:{}", tmdb_id),
+        alternate_titles: Vec::new(),
         sort_title: format!("tmdb:{}", tmdb_id),
         status: "released".to_string(),
         overview: String::new(),

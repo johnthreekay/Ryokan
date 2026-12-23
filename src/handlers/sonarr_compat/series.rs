@@ -9,6 +9,7 @@ use serde_json;
 
 use crate::AppState;
 use crate::handlers::arr_shared::LookupQuery;
+use crate::handlers::arr_system;
 use crate::handlers::arr_title_match::{self, Found, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
@@ -16,7 +17,7 @@ use crate::services::{anibridge, anilist, logger, monitoring as monitoring_servi
 
 use super::helpers::{
     build_sonarr_series_from_search, build_sonarr_series_from_tracked, cached_detail_for,
-    lookup_by_external_id, shim_ids,
+    library_row, library_rows, lookup_by_external_id, shim_ids,
 };
 use super::types::{AddSeriesBody, CommandBody, SonarrSeries, UpdateSeriesBody};
 
@@ -88,26 +89,18 @@ pub async fn list_series(
     State(state): State<AppState>,
     Query(query): Query<SeriesListQuery>,
 ) -> Result<Json<Vec<SonarrSeries>>, (StatusCode, String)> {
-    anibridge::ensure_loaded().await;
     let cfg = config::get_config(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
-
-    let tracked = series::get_all(&state.db)
+    let rows = library_rows(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let stored = series::all_tvdb_ids(&state.db).await.unwrap_or_default();
     let mut results = Vec::new();
-    for s in &tracked {
-        let ids = shim_ids(stored.get(&s.id).copied(), s.anilist_id, s.mal_id).await;
-        if query.tvdb_id.is_some_and(|want| want != ids.tvdb_id) {
-            continue;
+    for row in &rows {
+        if query.tvdb_id.is_none_or(|want| want == row.ids.tvdb_id) {
+            results.push(row.resource(&state.db, &cfg).await);
         }
-        let detail = cached_detail_for(&state.db, s.id).await;
-        results
-            .push(build_sonarr_series_from_tracked(&state.db, s, detail.as_ref(), ids, &cfg).await);
     }
 
     Ok(Json(results))
@@ -118,23 +111,15 @@ pub async fn get_series(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<SonarrSeries>, (StatusCode, String)> {
-    anibridge::ensure_loaded().await;
     let cfg = config::get_config(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
-
-    let s = series::get_by_id(&state.db, id)
+    let row = library_row(&state.db, id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "Series not found".to_string()))?;
-
-    let stored = series::tvdb_ids(&state.db, s.id).await.ok().flatten();
-    let ids = shim_ids(stored, s.anilist_id, s.mal_id).await;
-    let detail = cached_detail_for(&state.db, s.id).await;
-    Ok(Json(
-        build_sonarr_series_from_tracked(&state.db, &s, detail.as_ref(), ids, &cfg).await,
-    ))
+    Ok(Json(row.resource(&state.db, &cfg).await))
 }
 
 /// What a request's seasons ask for of one entry.
@@ -794,29 +779,28 @@ pub async fn update_series(
     ))
 }
 
-/// POST /api/v3/command. Seerr sends SeriesSearch.
+/// POST /api/v3/command. Seerr sends `SeriesSearch`, and Bazarr
+/// `RescanSeries` when it has saved a subtitle.
 pub async fn execute_command(
     State(state): State<AppState>,
     Json(body): Json<CommandBody>,
 ) -> Json<serde_json::Value> {
     let name = body.name.unwrap_or_default();
 
-    if name == "SeriesSearch"
-        && let Some(series_id) = body.series_id
-    {
-        super::super::library::search::queue_shim_search(
-            state.clone(),
-            series_id,
-            std::time::Duration::ZERO,
-        )
-        .await;
+    if let Some(series_id) = body.series_id {
+        match name.as_str() {
+            "SeriesSearch" => {
+                super::super::library::search::queue_shim_search(
+                    state.clone(),
+                    series_id,
+                    std::time::Duration::ZERO,
+                )
+                .await;
+            }
+            "RescanSeries" => arr_system::rescan(&state, series_id),
+            _ => {}
+        }
     }
 
-    Json(serde_json::json!({
-        "id": 1,
-        "name": name,
-        "commandName": name,
-        "status": "queued",
-        "queued": crate::services::datetime::rfc3339(crate::services::datetime::now()),
-    }))
+    Json(arr_system::queued_command(&name))
 }

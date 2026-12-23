@@ -7,18 +7,21 @@ use axum::{
     http::Request,
     middleware::{self, Next},
     response::Response,
-    routing::{get, post},
+    routing::get,
 };
 
 use crate::AppState;
 use crate::handlers::arr_shared::{self, RADARR_VERSION, aliased};
+use crate::handlers::arr_system;
 
 mod helpers;
+mod history;
 mod movie;
 mod queue;
 mod system;
 mod types;
 
+use history::history;
 pub use movie::{add_movie, execute_command, get_movie, list_movies, movie_lookup, update_movie};
 pub use queue::queue;
 pub use system::{
@@ -55,7 +58,23 @@ pub fn routes(state: AppState) -> Router<AppState> {
         )
         .route("/radarr/api/v3/movie/{id}", get(get_movie))
         .route("/radarr/api/v3/movie/lookup", get(movie_lookup))
-        .route("/radarr/api/v3/command", post(execute_command))
+        .route("/radarr/api/v3/history", get(history))
+        .route("/radarr/api/v3/filesystem", get(arr_system::filesystem))
+        .merge(aliased(
+            &[
+                "/radarr/api/v3/MediaCover/{id}/{file}",
+                "/radarr/api/v3/mediacover/{id}/{file}",
+            ],
+            get(arr_system::media_cover),
+        ))
+        .merge(aliased(
+            &["/radarr/api/v3/diskspace", "/radarr/api/v3/diskSpace"],
+            get(arr_system::disk_space),
+        ))
+        .route(
+            "/radarr/api/v3/command",
+            get(arr_system::list_commands).post(execute_command),
+        )
         .route("/radarr/api/v3/queue", get(queue))
         .layer(middleware::from_fn_with_state(state, require_api_key))
 }

@@ -336,6 +336,15 @@ async fn rows_for(
     }
 }
 
+/// The whole Missing tab, for the Sonarr shim.
+pub(crate) async fn missing(
+    state: &AppState,
+    cfg: &config::Config,
+) -> Result<Vec<WantedRow>, sqlx::Error> {
+    let library = series::get_all(&state.db).await?;
+    Ok(rows_for(state, cfg, &library, "missing").await)
+}
+
 /// `rows_for` for one series, from per-series queries: the search menu
 /// opens per modal and must not scan the whole library each time.
 async fn rows_for_series(

@@ -11,19 +11,27 @@ use axum::{
 
 use crate::AppState;
 use crate::handlers::arr_shared::{self, SONARR_VERSION, aliased};
+use crate::handlers::arr_system;
 
+mod episode;
 mod helpers;
+mod history;
 mod indexer;
 mod queue;
+mod schedule;
 mod series;
 mod system;
 mod types;
 
+use episode::{get_episode, list_episode_files, list_episodes};
+use history::history;
 use indexer::{
     add_indexer, delete_indexer, get_indexer, indexer_schema, list_indexers, test_indexer,
     update_indexer,
 };
 pub use queue::queue;
+use queue::queue_details;
+use schedule::{calendar, wanted_missing};
 pub use series::{
     add_series, execute_command, get_series, list_series, series_lookup, update_series,
 };
@@ -69,9 +77,35 @@ pub fn routes(state: AppState) -> Router<AppState> {
         ))
         .route("/api/v3/series/{id}", get(get_series))
         .route("/api/v3/series/lookup", get(series_lookup))
-        .route("/api/v3/command", post(execute_command))
+        .route("/api/v3/episode", get(list_episodes))
+        .route("/api/v3/episode/{id}", get(get_episode))
+        .merge(aliased(
+            &["/api/v3/episodefile", "/api/v3/episodeFile"],
+            get(list_episode_files),
+        ))
+        .route("/api/v3/history", get(history))
+        .route("/api/v3/filesystem", get(arr_system::filesystem))
+        .merge(aliased(
+            &[
+                "/api/v3/MediaCover/{id}/{file}",
+                "/api/v3/mediacover/{id}/{file}",
+            ],
+            get(arr_system::media_cover),
+        ))
+        .route(
+            "/api/v3/command",
+            get(arr_system::list_commands).post(execute_command),
+        )
         // Seerr's download-sync job reads this every minute.
         .route("/api/v3/queue", get(queue))
+        // The dashboards.
+        .route("/api/v3/queue/details", get(queue_details))
+        .route("/api/v3/wanted/missing", get(wanted_missing))
+        .route("/api/v3/calendar", get(calendar))
+        .merge(aliased(
+            &["/api/v3/diskspace", "/api/v3/diskSpace"],
+            get(arr_system::disk_space),
+        ))
         .layer(middleware::from_fn_with_state(state, require_api_key))
 }
 

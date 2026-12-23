@@ -8,13 +8,14 @@ use axum::{
 
 use crate::AppState;
 use crate::handlers::arr_shared::LookupQuery;
+use crate::handlers::arr_system;
 use crate::handlers::arr_title_match::{self, Found, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
 use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
 
 use super::helpers::{
-    build_radarr_movie_from_search, build_radarr_movie_from_tracked, cached_detail_for,
+    build_radarr_movie_from_search, build_radarr_movie_from_tracked, cached_detail_for, film_file,
     lookup_by_tmdb_id,
 };
 use super::types::{AddMovieBody, RadarrCommandBody, RadarrMovie, UpdateMovieBody};
@@ -80,10 +81,19 @@ pub async fn list_movies(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let mut results = Vec::new();
+    // Bazarr keeps one film per TMDB id.
+    let mut with_file = std::collections::HashSet::new();
     for s in &tracked {
         let tmdb_id = anibridge::resolve_tmdb_movie_id(s.anilist_id, s.mal_id).await;
         let detail = cached_detail_for(&state.db, s.id).await;
-        results.push(build_radarr_movie_from_tracked(s, detail.as_ref(), tmdb_id, &cfg).await);
+        let mut movie = build_radarr_movie_from_tracked(s, detail.as_ref(), tmdb_id, &cfg).await;
+        if !with_file.contains(&tmdb_id) {
+            movie.movie_file = film_file(&state.db, &cfg, s).await;
+        }
+        if movie.movie_file.is_some() {
+            with_file.insert(tmdb_id);
+        }
+        results.push(movie);
     }
 
     Ok(Json(results))
@@ -107,9 +117,9 @@ pub async fn get_movie(
 
     let tmdb_id = anibridge::resolve_tmdb_movie_id(s.anilist_id, s.mal_id).await;
     let detail = cached_detail_for(&state.db, s.id).await;
-    Ok(Json(
-        build_radarr_movie_from_tracked(&s, detail.as_ref(), tmdb_id, &cfg).await,
-    ))
+    let mut movie = build_radarr_movie_from_tracked(&s, detail.as_ref(), tmdb_id, &cfg).await;
+    movie.movie_file = film_file(&state.db, &cfg, &s).await;
+    Ok(Json(movie))
 }
 
 /// POST /radarr/api/v3/movie: add a film.
@@ -344,7 +354,8 @@ pub async fn update_movie(
     ))
 }
 
-/// POST /radarr/api/v3/command. Seerr sends `MoviesSearch` with `movieIds`.
+/// POST /radarr/api/v3/command. Seerr sends `MoviesSearch` with `movieIds`
+/// and Bazarr `RescanMovie` with `movieId`.
 pub async fn execute_command(
     State(state): State<AppState>,
     Json(body): Json<RadarrCommandBody>,
@@ -362,13 +373,11 @@ pub async fn execute_command(
             )
             .await;
         }
+    } else if name == "RescanMovie"
+        && let Some(movie_id) = body.movie_id
+    {
+        arr_system::rescan(&state, movie_id);
     }
 
-    Json(serde_json::json!({
-        "id": 1,
-        "name": name,
-        "commandName": name,
-        "status": "queued",
-        "queued": crate::services::datetime::rfc3339(crate::services::datetime::now()),
-    }))
+    Json(arr_system::queued_command(&name))
 }

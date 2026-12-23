@@ -268,11 +268,16 @@ pub fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<String>, String> {
     Ok(removed)
 }
 
-/// Free bytes on the filesystem holding `path` (the nearest existing
-/// ancestor). `None` when the platform or the path can't answer, which
-/// some network and FUSE mounts do with a size of zero.
-#[cfg(unix)]
+/// Free bytes on the filesystem holding `path` ([`disk_space`]).
 pub fn free_bytes(path: &Path) -> Option<u64> {
+    disk_space(path).map(|(free, _)| free)
+}
+
+/// Free and total bytes of the filesystem holding `path` (the nearest
+/// existing ancestor). `None` when the platform or the path can't answer,
+/// which some network and FUSE mounts do with a size of zero.
+#[cfg(unix)]
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     let mut probe = path;
     while !probe.exists() {
         probe = probe.parent()?;
@@ -281,11 +286,15 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     if st.blocks() == 0 {
         return None;
     }
-    Some(st.blocks_available() as u64 * st.fragment_size() as u64)
+    let size = st.fragment_size() as u64;
+    Some((
+        st.blocks_available() as u64 * size,
+        st.blocks() as u64 * size,
+    ))
 }
 
 #[cfg(not(unix))]
-pub fn free_bytes(_path: &Path) -> Option<u64> {
+pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 

@@ -2562,6 +2562,26 @@ pub async fn get_all_with_series(
         .collect())
 }
 
+/// Every grab, newest first: of the series in `only`, or of all of them
+/// when it is `None`.
+pub async fn history(
+    db: &SqlitePool,
+    only: Option<&[i64]>,
+) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
+    // JSON, since the list is as long as the caller's.
+    let only = only.map(|ids| serde_json::to_string(ids).unwrap_or_default());
+    let sql = format!(
+        "SELECT {GRAB_COLS} FROM grabbed_torrents \
+         WHERE ?1 IS NULL OR series_id IN (SELECT value FROM json_each(?1)) \
+         ORDER BY grabbed_at DESC, id DESC"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(only)
+        .fetch_all(db)
+        .await?;
+    Ok(rows.iter().map(row_to_grab).collect())
+}
+
 /// Get all failed/blocked torrents.
 pub async fn get_blocked(
     db: &SqlitePool,

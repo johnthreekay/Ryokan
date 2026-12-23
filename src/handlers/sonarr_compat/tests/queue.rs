@@ -138,7 +138,8 @@ async fn a_download_is_reported_under_every_row_of_its_tvdb_show() {
         .collect();
     assert_eq!(listed, vec![(second, 1, 15), (first, 1, 15)]);
     assert!(listed.iter().all(|(id, _, _)| *id != other));
-    assert_eq!(body["totalRecords"], 2);
+    // What a dashboard shows as the number of downloads.
+    assert_eq!(body["totalRecords"], 1);
     // One download, so one `downloadId`, and a record id apiece.
     assert_eq!(records[0]["downloadId"], records[1]["downloadId"]);
     assert_ne!(records[0]["id"], records[1]["id"]);

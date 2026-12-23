@@ -7,8 +7,10 @@ use axum::http::{Request, StatusCode};
 use serde_json::json;
 use tower::ServiceExt;
 
+use crate::services::anibridge;
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, radarr_router, seed_radarr_enabled, seed_series,
+    build_test_app_state, in_memory_pool, radarr_router, seed_grabbed_torrent, seed_radarr_enabled,
+    seed_series,
 };
 
 const KEY: &str = "test-radarr-key-01234567";
@@ -288,4 +290,79 @@ async fn command_with_no_name_returns_envelope_with_empty_name() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["name"], "");
     assert_eq!(body["status"], "queued");
+}
+
+// ─── What Bazarr and cross-seed read ────────────────────────────────
+
+/// A film in the library with a file, and the id it has.
+async fn seed_film(db: &sqlx::SqlitePool, root: &std::path::Path, anilist_id: i64) -> i64 {
+    sqlx::query("UPDATE config SET media_root = ?")
+        .bind(root.to_string_lossy())
+        .execute(db)
+        .await
+        .unwrap();
+    let title = format!("Film {anilist_id}");
+    let id = seed_series(db, anilist_id, &title).await;
+    sqlx::query("UPDATE series SET episodes = 1, format = 'MOVIE' WHERE id = ?")
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    let folder = root.join(&title);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join(format!("{title} [Bluray-1080p][Group].mkv")),
+        "film",
+    )
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_film_says_which_file_it_is_and_what_was_grabbed() {
+    let _gate = anibridge::TEST_CACHE_LOCK.lock().await;
+    let db = in_memory_pool().await;
+    seed_radarr_enabled(&db, KEY).await;
+    let root = tempfile::tempdir().unwrap();
+    let film = seed_film(&db, root.path(), 100).await;
+    // The same film under a second AniList entry.
+    let twin = seed_film(&db, root.path(), 200).await;
+    let unmapped = seed_film(&db, root.path(), 300).await;
+    anibridge::seed_tvdb_placements_for_tests(&[]).await;
+    anibridge::seed_tmdb_movies_for_tests(&[(777, Some(100), None), (777, Some(200), None)]).await;
+    let grab = seed_grabbed_torrent(&db, film, "aa", "[Group] Film 100 [BD]", &[1]).await;
+    let app = radarr_router(build_test_app_state(db, None));
+
+    let listed = get_json(app.clone(), "/radarr/api/v3/movie").await;
+    let of = |id: i64| {
+        let list = listed.as_array().unwrap();
+        list.iter().find(|m| m["id"] == id).unwrap().clone()
+    };
+    let file = &of(film)["movieFile"];
+    let path = root
+        .path()
+        .join("Film 100/Film 100 [Bluray-1080p][Group].mkv");
+    assert_eq!(file["path"], json!(path.to_string_lossy()));
+    assert_eq!(file["quality"]["quality"]["name"], "Bluray-1080p");
+    // Bazarr keeps one film for each TMDB id, and reads any `movieFile` there.
+    assert!(of(twin).get("movieFile").is_none(), "{}", of(twin));
+    assert!(of(unmapped).get("movieFile").is_none());
+    let alone = get_json(app.clone(), &format!("/radarr/api/v3/movie/{film}")).await;
+    assert_eq!(&alone["movieFile"], file);
+
+    let uri = format!("/radarr/api/v3/history?eventType=1&movieIds={film}");
+    let history = get_json(app.clone(), &uri).await;
+    assert_eq!(history["totalRecords"], 1);
+    assert_eq!(history["records"][0]["id"], grab);
+    assert_eq!(history["records"][0]["movieId"], film);
+    assert_eq!(
+        history["records"][0]["sourceTitle"],
+        "[Group] Film 100 [BD]"
+    );
+
+    let body = json!({"name": "RescanMovie", "movieId": film});
+    let (status, answer) = post_json(app, "/radarr/api/v3/command", body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["name"], "RescanMovie");
+    anibridge::clear_cache_for_tests().await;
 }

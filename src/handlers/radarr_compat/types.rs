@@ -5,6 +5,9 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::handlers::arr_files::ArrFile;
+use crate::handlers::arr_shared::AlternateTitle;
+
 // ── Radarr-compatible types ───────────────────────────────────────────────
 
 #[derive(Serialize, Clone)]
@@ -12,6 +15,7 @@ use serde::{Deserialize, Serialize};
 pub struct RadarrMovie {
     pub id: i64,
     pub title: String,
+    pub alternate_titles: Vec<AlternateTitle>,
     pub sort_title: String,
     pub status: String,
     pub overview: String,
@@ -36,7 +40,10 @@ pub struct RadarrMovie {
     pub folder_name: String,
     pub clean_title: String,
     pub root_folder_path: String,
-    pub movie_file: Option<RadarrMovieFile>,
+    /// Left out when there is none, as Radarr does: Bazarr reads into it
+    /// whenever the field is there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub movie_file: Option<ArrFile>,
 }
 
 #[derive(Serialize, Clone)]
@@ -61,15 +68,6 @@ pub struct RadarrRatingValue {
     pub value: f64,
     #[serde(rename = "type")]
     pub rating_type: String,
-}
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct RadarrMovieFile {
-    pub id: i64,
-    pub relative_path: String,
-    pub size: i64,
-    pub quality: serde_json::Value,
 }
 
 #[derive(Serialize)]
@@ -122,5 +120,6 @@ pub struct UpdateMovieBody {
 #[serde(rename_all = "camelCase")]
 pub struct RadarrCommandBody {
     pub name: Option<String>,
+    pub movie_id: Option<i64>,
     pub movie_ids: Option<Vec<i64>>,
 }

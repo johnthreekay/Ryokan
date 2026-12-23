@@ -86,6 +86,16 @@ pub use interactive::{
 /// Series with a shim-started search queued or running.
 static SHIM_SEARCHES_QUEUED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<i64>>> =
     std::sync::LazyLock::new(Default::default);
+/// The series in [`SHIM_SEARCHES_QUEUED`].
+pub(crate) fn shim_searches() -> Vec<i64> {
+    SHIM_SEARCHES_QUEUED
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect()
+}
+
 /// How many shim-started searches run at once.
 static SHIM_SEARCH_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// Most shim searches queued or running; past it a request is dropped.
