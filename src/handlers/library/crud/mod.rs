@@ -1368,6 +1368,9 @@ pub async fn set_manual_override(
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if source_str.is_empty() {
+        read_the_unpinned_file(&state, form.series_id, form.episode_number).await;
+    }
 
     let action = if source_str.is_empty() {
         "cleared".to_string()
@@ -1406,6 +1409,14 @@ pub async fn set_manual_override(
         "is_remux": form.is_remux,
     }))
     .into_response())
+}
+
+/// Taking the pin off leaves what the release's title says, and many name
+/// no source (`[SubsPlease] Rilakkuma - 37 (1080p)`). No automatic upgrade
+/// replaces a file of an unknown source, so the file is read at once. With no
+/// file to read, the title's answer stands.
+async fn read_the_unpinned_file(state: &AppState, series_id: i64, episode_number: i32) {
+    let _ = reclassify_on_disk_episode(state, series_id, episode_number).await;
 }
 
 /// 409 unless the episode has a tag row or an untagged file on disk.
@@ -1530,7 +1541,12 @@ pub async fn bulk_manual_override(
         .await;
 
         match write_result {
-            Ok(_) => applied += 1,
+            Ok(_) => {
+                applied += 1;
+                if source_str.is_empty() {
+                    read_the_unpinned_file(&state, item.series_id, item.episode_number).await;
+                }
+            }
             Err(e) => failed.push(serde_json::json!({
                 "series_id": item.series_id,
                 "episode_number": item.episode_number,

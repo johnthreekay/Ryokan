@@ -964,6 +964,65 @@ mod crud_ci {
         assert_eq!(err.0, StatusCode::CONFLICT);
     }
 
+    /// The release's title names no source. Its group does, and the group is
+    /// read with the file.
+    #[tokio::test]
+    async fn an_unpinned_file_has_its_source_back() {
+        const RELEASE: &str = "[SubsPlease] Rilakkuma - 37 (1080p)";
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 183231, "RILAKKUMA").await;
+        let season = tmp.path().join("RILAKKUMA").join("Season 01");
+        std::fs::create_dir_all(&season).expect("season folder");
+        let name = "RILAKKUMA - S01E37.mkv";
+        std::fs::write(season.join(name), b"x").expect("episode file");
+        let cfg = crate::models::config::Config {
+            media_root: tmp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        crate::models::config::save_config(&db, &cfg)
+            .await
+            .expect("save config");
+        let web = crate::services::source::classify_release_sync(
+            "[SubsPlease] Rilakkuma - 37 (1080p WEB)",
+            None,
+        );
+        crate::models::episode_tags::record_file_on_disk(
+            &db, series_id, 37, &web, RELEASE, name, 1, false,
+        )
+        .await
+        .expect("the import's row");
+        let state = build_test_app_state(db.clone(), None);
+        let source = async || {
+            crate::models::episode_tags::get_for_series(&db, series_id)
+                .await
+                .expect("tags")[&37]
+                .source
+                .clone()
+        };
+
+        for (pin, in_bulk) in [("BluRay", false), ("", false), ("BluRay", true), ("", true)] {
+            let form = super::super::SetManualOverrideForm {
+                source: pin.to_string(),
+                ..override_form(series_id, 37)
+            };
+            if in_bulk {
+                let form = super::super::BulkManualOverrideForm { items: vec![form] };
+                let AxumJson(answer) = bulk_manual_override(State(state.clone()), AxumJson(form))
+                    .await
+                    .expect("pinned, then not");
+                assert_eq!(answer["applied"], 1);
+            } else {
+                let hx = axum_htmx::HxRequest(false);
+                set_manual_override(State(state.clone()), hx, axum::Form(form))
+                    .await
+                    .expect("pinned, then not");
+            }
+            let expected = if pin.is_empty() { "Web" } else { "BluRay" };
+            assert_eq!(source().await, expected, "in bulk: {in_bulk}");
+        }
+    }
+
     /// A download under way has a row, and can be pinned before it lands.
     #[tokio::test]
     async fn set_manual_override_pins_a_row_that_exists_and_keeps_its_state() {
