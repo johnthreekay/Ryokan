@@ -1,7 +1,8 @@
 {# The probed status pill (`GET /api/download-clients/{id}/status`), replacing
    the card's placeholder by outerHTML. Always 200 so htmx swaps it even on
-   error. A warning is a client that answers but whose own settings keep
-   downloads from being imported. The Test button says it in full. #}
+   error. A warning is a client that answers but whose settings, its own or
+   the ones saved here, keep downloads from being imported. The Test button
+   says it in full. #}
 {% if let Some(version) = version %}
 {% let (version, warning) = crate::services::download_client::split_test_warnings(version) %}
 {% if let Some(warning) = warning %}

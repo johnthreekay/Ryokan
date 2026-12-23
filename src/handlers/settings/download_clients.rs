@@ -13,7 +13,8 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::models::download_clients::{
-    DownloadClientForm, DownloadClientRow, delete, get_by_id, insert, list_all, set_default, update,
+    DownloadClientForm, DownloadClientRow, delete, get_by_id, insert, list_all, list_enabled,
+    set_default, update,
 };
 use crate::models::log::LogCategory;
 use crate::services::download_client::{
@@ -290,7 +291,10 @@ async fn render_section(state: &AppState) -> Response {
 /// listening yet within the first second; the second answer replaces the
 /// first in the cache, so the pill doesn't say "Unreachable" for the
 /// whole TTL.
+///
+/// A refused category is logged here too, whether or not its client answers.
 pub async fn prewarm_dc_status_cache(state: &AppState) {
+    log_refused_labels(state).await;
     let pool = state.download_clients.read().await.clone();
     let all: Vec<i64> = pool.clients.keys().copied().collect();
     drop(pool);
@@ -785,20 +789,31 @@ pub async fn settings_download_clients_set_default(
     }
 }
 
-/// qBittorrent answers an add with a category name it does not allow as a
-/// success and adds the torrent with no category, where Ryokan never finds
-/// it again. The rule is qBittorrent's own (`isValidCategoryName`).
+/// Refuse a qBittorrent category that qBittorrent would drop.
 fn check_label(kind: &str, label: &str) -> Result<(), &'static str> {
-    let refused = label.starts_with('/')
-        || label.ends_with('/')
-        || label.contains("//")
-        || label.contains('\\');
-    if kind == KIND_QBITTORRENT && refused {
-        return Err(
-            "qBittorrent doesn't allow this category: it can't start or end with \"/\", or contain \"//\" or \"\\\"",
-        );
+    match qbittorrent::category_error(label) {
+        Some(e) if kind == KIND_QBITTORRENT => Err(e),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// Log each enabled client saved with a category its form would refuse now.
+/// The category is the user's to change.
+async fn log_refused_labels(state: &AppState) {
+    for row in list_enabled(&state.db).await.unwrap_or_default() {
+        if let Err(e) = check_label(&row.kind, &row.label) {
+            logger::warn(
+                &state.db,
+                LogCategory::DownloadClient,
+                &format!("Download client '{}': {e}", row.name),
+                &format!(
+                    "category={}. Ryokan sends it no grabs until the category is changed.",
+                    row.label
+                ),
+            )
+            .await;
+        }
+    }
 }
 
 /// The add/edit form's Test connection button; touches no row. Every
@@ -1677,6 +1692,93 @@ mod tests {
             let location = extract_location(resp);
             assert!(location.contains("msg="), "{kind} {label}: {location}");
         }
+    }
+
+    /// A client saved with such a category before the form refused it: its
+    /// card and the log at the start say what the form says, and the
+    /// category stays as saved.
+    #[tokio::test]
+    async fn a_saved_category_qbittorrent_drops_is_on_the_pill_and_in_the_log() {
+        use axum::extract::Path;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        async fn body(resp: Response) -> String {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+        let qbit = MockServer::start().await;
+        Mock::given(path("/api/v2/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .mount(&qbit)
+            .await;
+        Mock::given(path("/api/v2/app/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.3.0"))
+            .mount(&qbit)
+            .await;
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let url = qbit.uri();
+        let mut ids = Vec::new();
+        for (name, url, label, enabled) in [
+            ("saved", url.as_str(), "Anime/", true),
+            ("nested", url.as_str(), "tv/anime", true),
+            // Nothing listens on port 1.
+            ("down", "http://127.0.0.1:1", "/anime", true),
+            ("off", url.as_str(), "a//b", false),
+        ] {
+            let form = DownloadClientForm {
+                name,
+                kind: "qbittorrent",
+                url,
+                username: "u",
+                password: "p",
+                label,
+                download_path: "",
+                enabled,
+                is_default: false,
+            };
+            ids.push(insert(&db, form).await.unwrap());
+        }
+        crate::services::download_client::rebuild_clients_cache(&state.download_clients, &db).await;
+
+        prewarm_dc_status_cache(&state).await;
+
+        let warned = "can&#39;t start or end with";
+        let section = body(render_section(&state).await).await;
+        assert_eq!(section.matches("dc-status-pill-warn").count(), 1);
+        assert_eq!(section.matches(warned).count(), 1, "{section}");
+        assert_eq!(section.matches("dc-status-pill-ok").count(), 1);
+        assert_eq!(section.matches("dc-status-pill-err").count(), 1);
+
+        // The card's own probe, once the cached answer is gone.
+        state.dc_status_cache.lock().unwrap().clear();
+        let mut pills = Vec::new();
+        for id in &ids[..2] {
+            let resp = settings_download_clients_status(State(state.clone()), Path(*id)).await;
+            pills.push(body(resp).await);
+        }
+        assert!(
+            pills[0].contains("qBittorrent v5.3.0: warning"),
+            "{pills:?}"
+        );
+        assert!(pills[0].contains(warned), "{pills:?}");
+        assert!(pills[1].contains("dc-status-pill-ok"), "{pills:?}");
+
+        let logged: Vec<String> = sqlx::query_scalar(
+            "SELECT message FROM logs WHERE message LIKE '%allow this category%' ORDER BY id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(logged[0].starts_with("Download client 'saved': qBittorrent doesn't allow"));
+        assert!(logged[1].starts_with("Download client 'down': "));
+        assert_eq!(
+            get_by_id(&db, ids[0]).await.unwrap().unwrap().label,
+            "Anime/"
+        );
     }
 
     #[tokio::test]

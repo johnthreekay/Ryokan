@@ -19,6 +19,32 @@ async fn test_returns_the_version_body() {
     assert_eq!(version, "v5.1.4");
 }
 
+/// A category qBittorrent drops is a warning beside the version. The
+/// client can be reached, so it is no error.
+#[tokio::test]
+async fn test_warns_of_a_category_qbittorrent_drops() {
+    use crate::services::download_client::split_test_warnings;
+    for (category, warns) in [
+        ("Anime/", true),
+        ("/anime", true),
+        ("a//b", true),
+        ("an\\ime", true),
+        ("tv/anime", false),
+        ("", false),
+    ] {
+        let (server, client) = super::fixture::new_with_category(category).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.3.0"))
+            .mount(&server)
+            .await;
+        let answer = client.test().await.expect("reachable");
+        let (version, warning) = split_test_warnings(&answer);
+        assert_eq!(version, "v5.3.0", "{category}");
+        assert_eq!(warning.is_some(), warns, "{category}: {answer}");
+    }
+}
+
 /// A server whose login and version endpoints answer as given.
 async fn server_answering(
     login: ResponseTemplate,

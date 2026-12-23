@@ -240,6 +240,20 @@ fn default_file_priority() -> i32 {
     1
 }
 
+/// Why qBittorrent would drop this category, or `None`. It answers an add
+/// with a category name it does not allow as a success and adds the torrent
+/// with no category, where Ryokan never finds it again. The rule is
+/// qBittorrent's own (`isValidCategoryName`).
+pub(crate) fn category_error(category: &str) -> Option<&'static str> {
+    let refused = category.starts_with('/')
+        || category.ends_with('/')
+        || category.contains("//")
+        || category.contains('\\');
+    refused.then_some(
+        "qBittorrent doesn't allow this category: it can't start or end with \"/\", or contain \"//\" or \"\\\"",
+    )
+}
+
 impl QbitClient {
     pub fn new(base_url: &str, user: &str, pass: &str, category: &str) -> Self {
         let http = Client::builder()
@@ -598,6 +612,11 @@ impl QbitClient {
         options: &[AddOption],
     ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
+        // qBittorrent would add it with no category, where Ryokan never
+        // finds it again.
+        if let Some(e) = category_error(&self.category) {
+            return Err(e.to_string());
+        }
         let url = url.trim();
         if !info_hash.is_empty() {
             super::check_info_hash(info_hash)?;
@@ -927,7 +946,13 @@ impl DownloadClient for QbitClient {
                 "the server answered, but not like qBittorrent's Web API; check the URL".into(),
             );
         }
-        Ok(version.to_string())
+        // A warning and not an error, which reads as "Unreachable" on the
+        // pill.
+        let warning = category_error(&self.category).map(str::to_string);
+        Ok(super::with_test_warnings(
+            version.to_string(),
+            warning.as_slice(),
+        ))
     }
 
     /// Not an error of [`test`](Self::test): the upgrade sweep and Wanted

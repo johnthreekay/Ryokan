@@ -776,7 +776,7 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
 /// What comes before the warnings in a client's `test` answer.
 const TEST_WARNING: &str = " (warning: ";
 
-/// A `test` answer with what the user has to change in the client itself.
+/// A `test` answer with what the user has to change.
 /// The client can be reached, so the answer is no error.
 pub(crate) fn with_test_warnings(answer: String, warnings: &[String]) -> String {
     if warnings.is_empty() {
