@@ -333,6 +333,17 @@ impl EntryCard {
         }
     }
 
+    /// Whether a name, as `names::clean_title` and `names::marked_title` read
+    /// it, is one of the entry's titles, to the last mark it writes.
+    pub(super) fn is_titled(&self, clean: &str, marked: &str) -> bool {
+        let (titles, name) = if clean == marked {
+            (&self.exact_names, clean)
+        } else {
+            (&self.marked_names, marked)
+        };
+        titles.iter().any(|title| title == name)
+    }
+
     /// One release is the whole entry (`media::EntryShape`).
     pub(super) fn is_single_entry(&self) -> bool {
         crate::services::media::EntryShape::of(&self.format, self.episodes).is_single()
@@ -385,6 +396,15 @@ impl Franchise {
 
     pub fn entry(&self, id: i64) -> Option<&EntryCard> {
         self.entries.iter().find(|e| e.id == id)
+    }
+
+    /// Whether `title` is a title of another entry than the target.
+    pub fn titles_another(&self, title: &str) -> bool {
+        let clean = super::names::clean_title(title);
+        let marked = super::names::marked_title(title);
+        let mut entries = self.entries.iter().enumerate();
+        !clean.is_empty()
+            && entries.any(|(i, entry)| i != self.target && entry.is_titled(&clean, &marked))
     }
 
     /// Every entry reached from `entry` through `SEQUEL` edges.

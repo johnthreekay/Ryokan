@@ -439,7 +439,7 @@ async fn a_season_goes_to_the_shows_own_and_not_to_an_ova_of_that_number() {
 #[tokio::test]
 async fn an_ova_numbered_past_its_season_stays_in_the_download() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    let (first, second, ova, spin_off) = (21202, 21699, 97996, 150075);
+    let (first, second, ova, spin_off) = (21202, 21699, 97996, 151803);
     let (landed, state) = import(
         "konosubapack",
         second,
@@ -1227,4 +1227,32 @@ async fn a_season_pack_that_does_not_fit_gives_its_second_part_nothing(#[case] l
     assert_eq!(landed, BTreeMap::from([(second, Vec::new())]));
     let (state, ..) = state_and_reason(&pack.fx.db, pack.fx.grab_id).await;
     assert_eq!(state, "pending");
+}
+
+/// Taken for the second part by the name of the first, an alternate title of
+/// it here: `(01-25)` holds the first part's 13 episodes and its own 12.
+#[rstest::rstest]
+#[case::no_alternate_title("")]
+#[case::the_first_parts_name("TIGER & BUNNY 2")]
+#[case::the_shows_name("TIGER & BUNNY")]
+#[tokio::test]
+async fn an_alternate_title_leaves_the_first_part_its_files(#[case] alternate: &str) {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (first, second) = (117197, 151803);
+    let title = "[Group] TIGER & BUNNY 2 (01-25) (1080p) [Batch]".to_string();
+    let files = (1..=25)
+        .map(|n| format!("{title}/[Group] TIGER & BUNNY 2 - {n:02} (1080p).mkv"))
+        .collect();
+    let hash = format!("alternate{}", alternate.len()).leak();
+    let pack = grabbed_as(hash, second, &[], (title, files), &[]).await;
+    sqlx::query("UPDATE series SET alternate_titles = ? WHERE id = ?")
+        .bind(alternate)
+        .bind(pack.fx.series_id)
+        .execute(&pack.fx.db)
+        .await
+        .unwrap();
+    let landed = import_downloaded(&pack, |_| true).await;
+    let of = |id| numbers(&landed, id, "TIGER & BUNNY 2 - ");
+    assert_eq!(of(first), (1..=13).collect::<Vec<_>>());
+    assert_eq!(of(second), (14..=25).collect::<Vec<_>>());
 }

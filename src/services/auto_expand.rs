@@ -271,9 +271,16 @@ pub async fn files_of_other_entries(
     if videos.count() < 3 {
         return PackOwners::none(names.len());
     }
-    let alternates = row.map(|r| r.alternate_title_list()).unwrap_or_default();
+    let mut alternates = row.map(|r| r.alternate_title_list()).unwrap_or_default();
     let offset = row.map_or(0, |r| r.cumulative_prior_episodes);
-    let franchise = identify::load_listed_franchise(db, detail, offset, &alternates).await;
+    let mut franchise = identify::load_listed_franchise(db, detail, offset, &alternates).await;
+    // An alternate title is often the show's plain name, which is the first
+    // season's own: as the series' it would claim that season's files.
+    let given = alternates.len();
+    alternates.retain(|title| !franchise.titles_another(title));
+    if alternates.len() < given {
+        franchise = identify::load_listed_franchise(db, detail, offset, &alternates).await;
+    }
     // Settled by the person who picked how the numbers count, and by an offset
     // that is their only reading.
     let counts_on = row.and_then(|row| {
@@ -3149,6 +3156,91 @@ mod tests {
                 .all(|o| matches!(o, Some(FileOwner::Entry(e)) if e.id == 9103)),
             "{owners:?}"
         );
+    }
+
+    /// `[HorribleSubs] My Hero Academia (01-63)`, taken for the third season
+    /// while the first one's name is an alternate title of it.
+    #[tokio::test]
+    async fn the_shows_name_as_an_alternate_title_leaves_each_season_its_files() {
+        let db = crate::test_support::in_memory_pool().await;
+        let show = [
+            (21459, "Boku no Hero Academia", "My Hero Academia", 13, 2016),
+            (
+                21856,
+                "Boku no Hero Academia 2",
+                "My Hero Academia Season 2",
+                25,
+                2017,
+            ),
+            (
+                100166,
+                "Boku no Hero Academia 3",
+                "My Hero Academia Season 3",
+                25,
+                2018,
+            ),
+        ];
+        let details = show.map(|(id, romaji, english, episodes, year)| {
+            let mut detail = empty_anime_detail(id, english, Some(episodes));
+            detail.title_romaji = romaji.to_string();
+            detail.season_year = Some(year);
+            detail.end_year = Some(year);
+            detail
+        });
+        for (n, detail) in details.iter().enumerate() {
+            let mut detail = detail.clone();
+            for (other, relation) in [(n.checked_sub(1), "PREQUEL"), (Some(n + 1), "SEQUEL")] {
+                let Some(other) = other.and_then(|n| details.get(n)) else {
+                    continue;
+                };
+                let mut entry = related_entry(other.id, &other.title_english, other.episodes);
+                entry.title_romaji = other.title_romaji.clone();
+                entry.relation_type = relation.to_string();
+                entry.season_year = other.season_year;
+                detail.relations.push(entry);
+            }
+            crate::models::local_metadata::replace_relations_for_provider(&db, detail.id, &detail)
+                .await
+                .unwrap();
+            metadata_cache::upsert_provider(&db, detail.id, None, &detail)
+                .await
+                .unwrap();
+        }
+        let id = crate::test_support::seed_series(&db, 100166, "Boku no Hero Academia 3").await;
+        let release = "[HorribleSubs] My Hero Academia (01-63) [1080p] (Batch)";
+        let files: Vec<String> = (1..=63)
+            .map(|n| format!("[HorribleSubs] My Hero Academia - {n:02} [1080p].mkv"))
+            .collect();
+        let detail = metadata_cache::get_by_provider_id(&db, 100166).await;
+        let detail = detail.unwrap().unwrap().detail;
+        for alternate in ["", "My Hero Academia", "Boku no Hero Academia\nHeroaca 3"] {
+            sqlx::query(
+                "UPDATE series SET alternate_titles = ?, episodes = 25,
+                    cumulative_prior_episodes = 38, cumulative_offset_source = 'walk'
+                 WHERE id = ?",
+            )
+            .bind(alternate)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+            let row = series::get_by_id(&db, id).await.unwrap();
+            let owners = files_of_other_entries(&db, row.as_ref(), &detail, &files, release).await;
+            let owners: Vec<Option<i64>> = owners
+                .files
+                .into_iter()
+                .map(|owner| match owner? {
+                    FileOwner::Entry(entry) => Some(entry.id),
+                    FileOwner::Unclear => Some(0),
+                })
+                .collect();
+            let season = |id, episodes| std::iter::repeat_n(id, episodes);
+            let want: Vec<Option<i64>> = season(Some(21459), 13)
+                .chain(season(Some(21856), 25))
+                .chain(season(None, 25))
+                .collect();
+            assert_eq!(owners, want, "{alternate:?}");
+        }
     }
 
     /// A pack of three films numbered 1 to 3, narrowed for Part 2 to its

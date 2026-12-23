@@ -125,7 +125,9 @@
 //! - **The franchise is the cached one with what the detail lists beside it**
 //!   (`load_listed_franchise`): the caches can lack a sequel found through a
 //!   neighbor's relations, and a franchise of the detail's relations alone
-//!   has no TVDB seasons to read a tag by.
+//!   has no TVDB seasons to read a tag by. An alternate title that is another
+//!   entry's own is left out of it (`Franchise::titles_another`): as the
+//!   target's it would claim that entry's files.
 //! - `tests/identify_corpora.rs::PACKS` holds real packs with the entries
 //!   their files go to.
 
@@ -1132,15 +1134,10 @@ impl Written {
         self.0.iter().filter(|(clean, marked)| marked != clean)
     }
 
-    /// Whether a name is one of `entry`'s titles, to the last mark it writes.
+    /// Whether a name is one of `entry`'s titles.
     fn is_titled(&self, entry: &EntryCard) -> bool {
-        self.0.iter().any(|(clean, marked)| {
-            if clean == marked {
-                entry.exact_names.contains(clean)
-            } else {
-                entry.marked_names.contains(marked)
-            }
-        })
+        let mut names = self.0.iter();
+        names.any(|(clean, marked)| entry.is_titled(clean, marked))
     }
 }
 
