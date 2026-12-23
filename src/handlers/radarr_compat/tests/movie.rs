@@ -362,6 +362,11 @@ async fn a_film_says_which_file_it_is_and_what_was_grabbed() {
 
     let parsed = get_json(app.clone(), "/radarr/api/v3/parse?title=Film%20100").await;
     assert_eq!(parsed["movie"]["tmdbId"], 777, "{parsed}");
+    let subtitled =
+        "/radarr/api/v3/parse?title=%5BGroup%5D%20Film%20100%20-%20The%20Return%20(BD%201080p)";
+    let parsed = get_json(app.clone(), subtitled).await;
+    let of_the_title = &parsed["parsedMovieInfo"];
+    assert_eq!(of_the_title["movieTitle"], "Film 100 - The Return");
     let none = get_json(app.clone(), "/radarr/api/v3/parse?title=Film%20300").await;
     assert!(none.get("movie").is_none(), "{none}");
 

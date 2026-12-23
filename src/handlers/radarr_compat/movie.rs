@@ -135,7 +135,7 @@ pub async fn parse(
     let mut answer = json!({
         "title": title,
         "parsedMovieInfo": {
-            "movieTitle": read.title,
+            "movieTitle": read.series_title,
             "releaseGroup": read.group,
         },
     });
