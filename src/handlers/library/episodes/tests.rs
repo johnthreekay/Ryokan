@@ -1017,12 +1017,11 @@ mod episodes_ci {
                     .unwrap();
             }
             assert_eq!(grab_state(&db, grab).await, "removed");
-            let detail: String = sqlx::query_scalar(
-                "SELECT detail FROM logs WHERE message LIKE 'Item removed%'",
-            )
-            .fetch_one(&db)
-            .await
-            .unwrap();
+            let detail: String =
+                sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Item removed%'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
             assert_eq!(detail.contains("at a limit"), named, "{seen:?}: {detail}");
         }
     }

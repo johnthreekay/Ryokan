@@ -98,8 +98,16 @@ fn is_rate_limited(status: reqwest::StatusCode, body: &str) -> bool {
         || body.to_ascii_lowercase().contains("rate limit")
 }
 
+/// The pause before a rate-limited request's second try; each later one is
+/// twice the last.
+const FIRST_BACKOFF: Duration = if cfg!(any(test, feature = "test-support")) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_millis(700)
+};
+
 async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let mut backoff = Duration::from_millis(700);
+    let mut backoff = FIRST_BACKOFF;
     let mut last_err = String::new();
 
     for attempt in 0..4 {
@@ -136,7 +144,7 @@ async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<Stri
         }
 
         // Retries spent on a rate limit: arm the cooldown so every later
-        // call skips the round trip and the ~9 s of retry sleep.
+        // call skips the round trip and the ~5 s of retry sleep.
         if is_rate_limited(status, &text) {
             set_jikan_cooldown(retry_after_secs);
         }

@@ -16,7 +16,7 @@ use super::rate_limit::anilist_cooldown_left;
 const TRIES: usize = 3;
 
 /// The pause before each further try.
-const PAUSES: [Duration; TRIES - 1] = if cfg!(test) {
+const PAUSES: [Duration; TRIES - 1] = if cfg!(any(test, feature = "test-support")) {
     [Duration::from_millis(200), Duration::from_millis(500)]
 } else {
     [Duration::from_secs(2), Duration::from_secs(5)]
