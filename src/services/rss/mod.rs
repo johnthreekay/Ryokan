@@ -430,6 +430,10 @@ struct OwnTitle {
     says_which: bool,
     /// [`behind_the_first`] of the title.
     behind_the_first: Option<String>,
+    /// The title's part before its `subtitles`, when a related entry's title
+    /// starts with it too: `black butler`, the show's, for "Black Butler: Book
+    /// of the Atlantic".
+    shows_part: Option<String>,
 }
 
 fn is_movie_word(word: &str) -> bool {
@@ -546,6 +550,7 @@ impl OwnTitle {
                 .collect(),
             says_which: false,
             behind_the_first: behind_the_first(title),
+            shows_part: None,
         };
         if !own.qualifier.is_empty() {
             own.compare_with_show(&own.normalized.clone());
@@ -577,6 +582,21 @@ impl OwnTitle {
         if says_no_more && self.qualifier.iter().all(|word| generic(word)) {
             self.only_names = Some(collapse_alias(show));
         }
+    }
+
+    /// Fills in `shows_part` from the related entries' titles, normalized.
+    fn find_shows_part(&mut self, related: &[String]) {
+        let subtitle = self.subtitles.first();
+        self.shows_part = subtitle
+            .and_then(|subtitle| Some(self.normalized.split_once(subtitle.as_str())?.0.trim()))
+            .filter(|part| {
+                let begins = |title: &String| {
+                    let rest = title.strip_prefix(part);
+                    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+                };
+                !part.is_empty() && related.iter().any(begins)
+            })
+            .map(str::to_string);
     }
 
     /// Fills in `says_which` from the related entries' titles, normalized.
@@ -915,6 +935,9 @@ impl SeriesMeta {
             .map(|title| auto_search::normalize_title(title))
             .filter(|title| !title.is_empty())
             .collect();
+        for own in &mut self.own_titles {
+            own.find_shows_part(&related_titles);
+        }
         // A number from 2 on is never the place of the show's first film.
         if self.own_titles.iter().all(|t| t.behind_the_first.is_none()) {
             for own in &mut self.own_titles {
@@ -1592,6 +1615,34 @@ impl SeriesMeta {
             && seasons.all(|s| !self.own_seasons.contains(s) && !counted.contains(s))
     }
 
+    /// Whether the release is named by the show's part of the entry's titles
+    /// and nothing more, which an alternate title can be: `Black Butler [BD
+    /// 1080p]` for "Black Butler: Book of the Atlantic". The show need not be
+    /// among the related entries. The movie word or the entry's year says that
+    /// it is the entry all the same.
+    fn says_only_the_show(&self, parsed: &ParsedRelease) -> bool {
+        let shows_parts = || {
+            self.own_titles
+                .iter()
+                .filter_map(|own| own.shows_part.as_deref())
+        };
+        let says = |word: &str| parsed.normalized_words.iter().any(|said| said == word);
+        let is_the_shows = |word: &String| {
+            shows_parts().any(|part| part.split_whitespace().any(|w| w == word))
+                || auto_search::is_generic_title_token(word)
+        };
+        !parsed.title.movie
+            && (parsed.title.year.is_none() || parsed.title.year != self.series.season_year)
+            && shows_parts().any(|part| holds_whole_words(&parsed.series_title_normalized, part))
+            && parsed.series_title_words.iter().all(is_the_shows)
+            && !self.own_titles.iter().any(|own| {
+                own.shows_part.is_none() && own.is_in(parsed)
+                    || (own.subtitles.iter())
+                        .flat_map(|subtitle| auto_search::distinctive_words(subtitle))
+                        .any(says)
+            })
+    }
+
     /// What keeps a release from being this one-episode entry's one
     /// release, if anything. It is another film (`later_film`, or by its
     /// place in a run of films, `identify::is_another_film_of_the_run`), it
@@ -1654,6 +1705,9 @@ impl SeriesMeta {
         }
         if parsed.title.includes_specials {
             return Some(WholeEntryRefusal::WithSpecials);
+        }
+        if self.says_only_the_show(parsed) {
+            return Some(WholeEntryRefusal::MoreThanOne);
         }
         if let Some(tie) = self
             .franchise

@@ -1790,6 +1790,50 @@ fn a_series_disc_release_is_not_its_one_episode_namesake() {
     }
 }
 
+/// AniList relates the film to the OVA and the season beside it and not to
+/// the first season, whose name an alternate title gives it.
+#[test]
+fn a_release_that_only_names_the_show_is_no_film_of_it() {
+    let black_butler = small_graph(
+        &[
+            (
+                21425,
+                "Kuroshitsuji: Book of the Atlantic",
+                "Black Butler: Book of the Atlantic",
+                "MOVIE",
+                1,
+                2017,
+            ),
+            (
+                20670,
+                "Kuroshitsuji: Book of Murder",
+                "Black Butler: Book of Murder",
+                "OVA",
+                2,
+                2014,
+            ),
+        ],
+        &[(21425, 20670, "PREQUEL")],
+    );
+    let mut film = fixture_metas(&black_butler, &[(1, 21425)]).remove(0).series;
+    film.season_year = Some(2017);
+    film.alternate_titles = "Black Butler".to_string();
+    let alternate = [film.alternate_titles.clone()];
+    let metas = [SeriesMeta::from_series(&film)
+        .with_detail(Some(&cached_detail(&black_butler, 21425)))
+        .with_franchise(black_butler.build(21425, &alternate).map(Arc::new))];
+    let first_season = "[Holomux] Black Butler [BD 1080p x264 10bit FLAC Dual] | Kuroshitsuji";
+    assert_eq!(episodes_taken(first_season, &metas), Vec::<i32>::new());
+    for title in [
+        "[Group] Black Butler - Book of the Atlantic [BD 1080p]",
+        "[Group] Black Butler [BD 1080p] | Kuroshitsuji Book of the Atlantic",
+        "[Group] Black Butler Movie [BD 1080p]",
+        "[Group] Black Butler (2017) [BD 1080p]",
+    ] {
+        assert_eq!(episodes_taken(title, &metas), vec![1], "{title}");
+    }
+}
+
 /// Prowlarr's Nyaa and AnimeBytes write `S01` after a sequel's name too:
 /// the pack is not the first season's, whether or not the sequel is in the
 /// library.
