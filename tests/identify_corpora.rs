@@ -484,7 +484,7 @@ fn identify_over_the_corpus_holds_its_numbers() {
 /// the reason in the commit. The snapshot lists every missed, wrong and
 /// tied title, so a moved number shows which titles moved.
 fn the_corpus_holds_its_numbers(judged: &[Judged]) {
-    const RECOGNIZED_MIN: usize = 16_100;
+    const RECOGNIZED_MIN: usize = 16_099;
     const MISSED_MAX: usize = 1_260;
     const BLOCKED_MIN: usize = 6_626;
     const WRONG_TARGET_MAX: usize = 1_170;

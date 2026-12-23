@@ -16,6 +16,9 @@
 //!   AniList's counts can be off, and Stone Ocean's later parts are ONAs
 //!   nothing counts on to. With no layout at all, an entry the range reaches
 //!   keeps `Spans`.
+//! - Several seasons (`Season 1 + Season 2`) are another show's of the
+//!   target's name when only that show has them all: the 1983 "Cat's Eye",
+//!   for the one season of the remake.
 //! - Specials (`S00E07-E12`) and an OVA under a pack that brings specials
 //!   (`01-24 + OVA`) keep it too: their numbers are not laid out this way.
 
@@ -24,7 +27,7 @@ use std::cmp::Reverse;
 use super::graph::{EntryCard, Franchise};
 use super::shared::Shared;
 use super::structure::{self, Fit};
-use super::{Evidence, TitleView};
+use super::{Evidence, TitleView, names_as_well};
 
 /// Whose episodes a pack across entries holds.
 #[derive(Debug, Clone, Copy)]
@@ -47,7 +50,11 @@ pub(super) fn of<'a>(
     all: &[Evidence],
 ) -> Option<Pack<'a>> {
     if view.claims.multi_season {
-        return (t.fits.season != Some(Fit::No)).then_some(Pack::Spans);
+        if t.fits.season == Some(Fit::No) {
+            return None;
+        }
+        let whose = whose_seasons(franchise, view, t, all);
+        return Some(whose.map_or(Pack::Spans, Pack::Others));
     }
     let (first, last) = view.claims.episodes.filter(|(f, l)| l > f)?;
     if all.iter().any(|e| e.fits.episode == Some(Fit::Yes)) {
@@ -124,6 +131,30 @@ pub(super) fn of<'a>(
     }
     let reached = (0..entries.len()).filter(|&i| overlaps(&entries[i]));
     best(&reached.map(|i| vec![i]).collect::<Vec<_>>(), &|_| true)
+}
+
+/// The first of the entries a pack of several seasons is of, when the
+/// target's show lacks one of the seasons and another show, one the title
+/// names as well as the target, has them all.
+fn whose_seasons<'a>(
+    franchise: &'a Franchise,
+    view: &TitleView,
+    t: &Evidence,
+    all: &[Evidence],
+) -> Option<&'a EntryCard> {
+    let has = |e: &EntryCard, season: &i32| e.seasons_in_a_pack().contains(season);
+    let (own, others): (Vec<_>, Vec<_>) = (franchise.entries().iter().zip(all))
+        .partition(|(e, _)| e.on_chain || e.id == franchise.target().id);
+    let seasons = &view.claims.seasons;
+    if (seasons.iter()).all(|season| own.iter().any(|(e, _)| has(e, season))) {
+        return None;
+    }
+    let named = |e: &Evidence| !e.said.is_empty() && e.said.is_superset(&t.said);
+    let holders: Option<Vec<_>> = (seasons.iter())
+        .map(|season| (others.iter()).find(|(e, said)| has(e, season) && named(said)))
+        .collect();
+    let holders = holders.filter(|held| held.iter().any(|(_, said)| names_as_well(t, said)))?;
+    holders.first().map(|(e, _)| *e)
 }
 
 /// Every way to lay the range out over entries that follow each other in

@@ -3914,6 +3914,49 @@ fn a_pack_of_earlier_seasons_does_not_span_a_later_one() {
     }
 }
 
+/// AniList has the remake as an ALTERNATIVE of the first series.
+#[test]
+fn a_pack_of_seasons_a_remake_does_not_have_is_the_first_shows() {
+    let mut g = graph(
+        &[
+            tv(2043, "Cat's♥Eye", "Cat's Eye", 36, 1983),
+            tv(
+                146310,
+                "Cat's♥Eye 2nd Season",
+                "Cat's Eye Season 2",
+                37,
+                1984,
+            ),
+            tv(184718, "Cat's♥Eye (2025)", "Cat's Eye (2025)", 12, 2025),
+        ],
+        &[(146310, 2043)],
+    );
+    g.edges.push(GraphEdge {
+        from: 2043,
+        to: 184718,
+        relation: "ALTERNATIVE".to_string(),
+    });
+    let both = "[LoreLoli] Cat's Eye Season 1 + Season 2 (BD 1080p x264 Hi10P FLAC) | Cat's♥Eye";
+    assert_rival(verdict(&g, 184718, both), 2043, Tier::Structure);
+    for first_show in [2043, 146310] {
+        assert_eq!(verdict(&g, first_show, both), Verdict::Spans);
+    }
+    // With a second season of its own it can be the remake's.
+    g.nodes.push(GraphNode {
+        id: 4,
+        title_romaji: "Cat's♥Eye (2025) 2nd Season".to_string(),
+        format: "TV".to_string(),
+        season_year: Some(2026),
+        ..GraphNode::default()
+    });
+    g.edges.push(GraphEdge {
+        from: 4,
+        to: 184718,
+        relation: "PREQUEL".to_string(),
+    });
+    assert_eq!(verdict(&g, 184718, both), Verdict::Spans);
+}
+
 /// A pack counts seasons. A film beside them has none, and an entry whose
 /// season the caches don't give may be one of them: neither is refused.
 #[test]
