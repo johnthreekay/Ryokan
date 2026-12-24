@@ -460,12 +460,20 @@ function bindNotifModalForm(form) {
             });
             return !!only;
         };
+        // The browser checks a hidden field too, and then refuses the save
+        // without a word: it has nowhere to say why. A disabled one it skips.
+        var showFields = function () {
+            form.querySelectorAll('[data-notif-field-group]').forEach(function (g) {
+                var picked = g.dataset.notifFieldGroup === kindSelect.value;
+                g.style.display = picked ? '' : 'none';
+                g.querySelectorAll('input, textarea, select').forEach(function (field) { field.disabled = !picked; });
+            });
+        };
+        showFields();
         offerEvents();
         kindSelect.addEventListener('change', function () {
             var k = kindSelect.value;
-            form.querySelectorAll('[data-notif-field-group]').forEach(function (g) {
-                g.style.display = (g.dataset.notifFieldGroup === k) ? '' : 'none';
-            });
+            showFields();
             var fewEvents = offerEvents();
             // Add form only (no hidden id): a new custom script starts
             // with only Imported checked, since a script that processes

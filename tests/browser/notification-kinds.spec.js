@@ -46,3 +46,28 @@ test('a_kodi_is_offered_the_events_it_can_use', async ({ app, page }) => {
   await page.getByRole('button', { name: 'Clear password' }).click();
   await expect(password).toHaveValue('__CLEAR__');
 });
+
+// The browser refused the save over a field of the kind picked before, which
+// it could not point at: Add did nothing and said nothing.
+test('a_field_of_another_kind_does_not_block_the_save', async ({ app, page }) => {
+  await page.goto('/system?tab=notifications');
+  await assertHtmxLoaded(page);
+  await page.locator('.notif-card-add').click();
+  const kind = page.locator('#notif-add-kind');
+  await kind.selectOption('kodi');
+  await page.locator('input[name="kodi_port"]').fill('99999');
+  await kind.selectOption('webhook');
+  await page.locator('#notif-add-name').fill('My receiver');
+  await page.locator('#notif-add-webhook-url').fill('https://example.com/hook');
+  await page.locator('#notif-modal button[type="submit"]').click();
+  const card = page.locator('.notif-card', { hasText: 'My receiver' });
+  await expect(card).toBeVisible();
+
+  // And in the edit form, before the kind is touched and after.
+  await card.locator('.notif-card-body').click();
+  const port = page.locator('input[name="kodi_port"]');
+  await expect(port).toBeDisabled();
+  await page.locator('#notif-modal select[name="kind"]').selectOption('kodi');
+  await expect(port).toBeEnabled();
+  await expect(page.locator('input[name="webhook_url"]')).toBeDisabled();
+});
