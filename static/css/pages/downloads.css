@@ -1,4 +1,4 @@
-/* Activity pages (Queue, History, Blocklist): a `.results-table`
+/* Activity pages (Queue, History, Blocklist, Misgrabs, RSS): a `.results-table`
    (pages/search.css) set on the page, heading row pinned under the
    toolbar. Layout follows the page column, not the window (the docked
    sidebar takes 240px), so the rules below query this container. */
@@ -67,6 +67,72 @@
 
 .queue-table .act-col-actions {
     width: 116px;
+}
+
+/* RSS: why a release was taken or left. */
+.activity-table .act-col-reason {
+    width: 24%;
+    overflow-wrap: anywhere;
+}
+
+.rss-decisions .act-col-series {
+    width: 18%;
+}
+
+.rss-decision-grabbed {
+    --tag-color: var(--green);
+}
+
+.rss-decision-rejected,
+.rss-decision-error {
+    --tag-color: var(--red);
+}
+
+.rss-decision-skipped {
+    --tag-color: var(--blue);
+}
+
+/* Misgrabs: a file list opens in its column. */
+.misgrab-table .misgrab-files-cell {
+    width: 18%;
+}
+
+.misgrab-table .act-col-series {
+    width: 18%;
+}
+
+.misgrab-table .act-col-actions {
+    width: 184px;
+}
+
+.misgrab-files summary {
+    cursor: pointer;
+    color: var(--accent);
+    user-select: none;
+}
+.misgrab-files summary:hover {
+    color: var(--accent-hover);
+}
+.misgrab-files ul {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    color: var(--text-dim);
+    font-size: 12px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+.misgrab-files li + li {
+    margin-top: 4px;
+}
+/* Buttons wrap when the column is narrow. `contents` on the
+   confirm-bridge forms makes the buttons the flex items. */
+.misgrab-actions-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.misgrab-actions .inline-form {
+    display: contents;
 }
 
 /* Series link: accent color, underlined on hover. */
@@ -180,8 +246,13 @@
         color: var(--text-dim);
     }
 
-    .activity-table .act-col-when::before {
+    .history-table .act-col-when::before,
+    .blocklist-table .act-col-when::before {
         content: 'Grabbed ';
+    }
+
+    .misgrab-table .act-col-when::before {
+        content: 'Detected ';
     }
 
     /* No label before the episodes: `E05` says what it is. */
@@ -199,6 +270,22 @@
     .blocklist-table .act-col-actions { order: 3; justify-self: end; }
     .blocklist-table .act-col-eps { order: 4; }
     .blocklist-table .act-col-when { order: 5; justify-self: end; }
+
+    /* RSS: the release, its series and what became of it, why, when. */
+    .rss-decisions .act-col-release { order: 1; }
+    .rss-decisions .act-col-series { order: 2; }
+    .rss-decisions .act-col-status { order: 3; justify-self: end; }
+    .rss-decisions .act-col-reason { order: 4; }
+    .rss-decisions .act-col-when { order: 5; justify-self: end; }
+
+    /* Misgrabs: the release, its series and status, its files, and the
+       buttons at the foot. */
+    .misgrab-table .act-col-release { order: 1; }
+    .misgrab-table .act-col-series { order: 2; }
+    .misgrab-table .act-col-status { order: 3; justify-self: end; }
+    .misgrab-table .misgrab-files-cell { order: 4; grid-column: 1 / -1; }
+    .misgrab-table .act-col-when { order: 5; }
+    .misgrab-table .act-col-actions { order: 6; justify-self: end; }
 
     /* Queue: the name, its bar, then size, speed and time left on one
        line, then the state with the buttons beside it. */

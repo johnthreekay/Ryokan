@@ -6,10 +6,10 @@
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Indexers">{{ err }}</div>
     {% endif %}
 
-    {# General's RSS switch covers every feed on this page; say so while it is
+    {# Grabbing's RSS switch covers every feed on this page; say so while it is
        off. #}
     {% if !config.rss_master_enabled %}
-    <div class="alert alert-warn" role="status">RSS sync is off, so no feed on this page is polled. <a href="/settings?tab=general#rss_master_enabled">Turn it on in General.</a></div>
+    <div class="alert alert-warn" role="status">RSS sync is off, so no feed on this page is polled. <a href="/settings?tab=grabbing#rss_master_enabled">Turn it on under Grabbing.</a></div>
     {% endif %}
 
     {# The indexer section is its own partial so a save or delete re-renders it,
@@ -112,7 +112,7 @@
        spacing. #}
     <div class="cf-section settings-form">
         <h3>autobrr push webhook</h3>
-        <p class="cf-section-desc">Takes announces from <a href="https://autobrr.com/" target="_blank" rel="noopener noreferrer">autobrr</a>'s Webhook action. Name an indexer here as autobrr does (its identifier, such as <code>animebytes</code>) to use that indexer's download client and seed rules. A Usenet push needs one.</p>
+        <p class="cf-section-desc">Takes announces from <a href="https://autobrr.com/" target="_blank" rel="noopener noreferrer">autobrr</a>'s Webhook action. Name an indexer as autobrr does (<code>animebytes</code>) to use its client and seed rules.</p>
         {% call ui::field("API key", field_hint = "No key means the webhook is off.") %}
             <div class="field-with-actions">
                 <input type="password" id="autobrr_api_key_display"
@@ -131,7 +131,7 @@
                 </button>
             </div>
         {% endcall %}
-        {% call ui::field("Webhook URL", field_hint = "Goes in the action's <em>Endpoint</em> field, with the address autobrr reaches Ryokan at in front, such as <code>http://ryokan:8978</code>. The API key is part of it, because autobrr's Webhook action can't send one as a header.") %}
+        {% call ui::field("Webhook URL", field_hint = "Goes in autobrr's <em>Endpoint</em> field, after Ryokan's address, such as <code>http://ryokan:8978</code>.") %}
             <div class="field-with-actions">
                 {# Path only: the host is whatever autobrr reaches Ryokan by,
                    and the browser's origin is often wrong for it (autobrr in

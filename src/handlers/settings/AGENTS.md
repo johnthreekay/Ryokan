@@ -4,6 +4,19 @@ Rules for the Settings handlers that the wider handler notes have no room for. L
 
 Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code session with a 200K context window is given only its start. `tests/agents_md_audit.rs` enforces it.
 
+## Where a setting goes
+
+The arrangement is the owner's (2026-12-23): a setting sits with what it acts on, and System holds no settings except those of its own tools.
+
+- **General**: how Ryokan looks (theme, title language) and About. Not a place for whatever fits nowhere else, which is what it used to be.
+- **Media Library**: the files. The folder, post-processing, naming, the recycle bin.
+- **Grabbing**: when Ryokan searches and what happens around a grab. RSS sync, automatic searches, the Search page's order, the picker, misgrabs.
+- **Quality**: which release wins, and upgrades. **Release Groups** has the group lists over its source map, with a form of their own.
+- **Connections**: the media server, linked accounts, the Sonarr and Radarr APIs. **Notifications** is a list, as Download Clients and Indexers are.
+- **System → Backup** has its schedule beside its buttons. What Ryokan did with downloads and releases (misgrabs, RSS decisions) is under Activity, and Needs Review is under Library. The old `/system?tab=` addresses redirect (`system::moved_section`).
+
+A hint is one short line, the owner's rule: a value, a limit or a consequence. The reasons go in the docs.
+
 ## The media server connection
 
 - **The live client (`AppState.jellyfin`) is the saved connection, whether or not it answered the save's test** (`connect_media_server`, then `install_saved_media_server`), as at boot, which installs it untested. It used to be "the tested one or none": any Connections save while the server was restarting dropped the client, and every library refresh after an import was skipped until the next save or a restart, under a warning that read as a passing problem. Only a cleared address or key disconnects. The failed test is still the save's warning.
@@ -13,7 +26,7 @@ Keep this file under 40,000 characters (`wc -m`): past that, a Claude Code sessi
 
 ## The media root notice
 
-- **`media_root_notice.html` is swapped alone** (`settings_media_root_accept`, "This folder is right"): an answer with the whole General form would drop what is typed in it. Its hidden fields are the folder that was shown, and `library_root::accept` refuses any other. The rule behind the question is in `src/handlers/library/AGENTS.md`.
+- **`media_root_notice.html` is swapped alone** (`library::accept_media_root`, "This folder is right"): an answer with the whole Media Library form would drop what is typed in it. Its hidden fields are the folder that was shown, and `library_root::accept` refuses any other. The rule behind the question is in `src/handlers/library/AGENTS.md`.
 
 ## Lists
 

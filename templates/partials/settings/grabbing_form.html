@@ -1,0 +1,17 @@
+{# Settings, Grabbing: the same shape as general_form.html, posting only its
+   own fields to `/settings/grabbing`. #}
+<div id="settings-grabbing-region">
+    {% if let Some(msg) = message %}
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Grabbing" hidden>{{ msg }}</div>
+    {% endif %}
+    {% if let Some(err) = error %}
+    <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ err }}</div>
+    {% endif %}
+
+    <form id="settings-grabbing-form" method="post" action="/settings/grabbing" class="settings-form"
+          hx-post="/settings/grabbing"
+          hx-target="#settings-grabbing-region"
+          hx-swap="outerHTML">
+{%~ include "partials/settings/grabbing.html" ~%}
+    </form>
+</div>

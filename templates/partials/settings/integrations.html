@@ -47,53 +47,6 @@
             </div>
         </div>
 
-        {% call ui::card("Sonarr API") %}
-            <p class="form-hint" style="margin-bottom: 12px;">For Seerr, Prowlarr, Bazarr and other tools. Add a Sonarr server there with this address and the key below.</p>
-            <div class="setting-rows">
-                {% call ui::setting_row("Enable Sonarr API") %}
-                    <input type="checkbox" name="sonarr_enabled" id="sonarr_enabled" {% if config.sonarr_enabled %}checked{% endif %}>
-                {% endcall %}
-            </div>
-            {% call ui::field("API key", for_id = "sonarr_api_key") %}
-                <div class="field-with-actions">
-                    <input type="password" name="sonarr_api_key" id="sonarr_api_key" value="{{ config.sonarr_api_key }}" placeholder="Paste this key into Seerr's Sonarr server config">
-                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('sonarr_api_key', this)">Show</button>
-                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('sonarr_api_key', this)">Copy</button>
-                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('sonarr_api_key')">Generate</button>
-                </div>
-                {% if crate::handlers::settings::shim_key_is_short(config.sonarr_api_key) %}
-                <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Sonarr server.</div>
-                {% endif %}
-            {% endcall %}
-            {% call ui::field("Season numbers", for_id = "sonarr_season_numbers", field_hint = "Where Seerr gets its series metadata: TMDB, unless you changed the metadata provider in Seerr. The two number seasons differently, so with the wrong one a request can add another season.") %}
-                <select name="sonarr_season_numbers" id="sonarr_season_numbers">
-                    {% for n in crate::services::anibridge::SeasonNumbers::ALL %}
-                    <option value="{{ n.as_str() }}"{% if sonarr_season_numbers == n %} selected{% endif %}>{{ n.label() }}</option>
-                    {% endfor %}
-                </select>
-            {% endcall %}
-        {% endcall %}
-
-        {% call ui::card("Radarr API") %}
-            <p class="form-hint" style="margin-bottom: 12px;">The same for movies. Add a Radarr server with this address, URL base <code>/radarr</code>, and the key below.</p>
-            <div class="setting-rows">
-                {% call ui::setting_row("Enable Radarr API") %}
-                    <input type="checkbox" name="radarr_enabled" id="radarr_enabled" {% if config.radarr_enabled %}checked{% endif %}>
-                {% endcall %}
-            </div>
-            {% call ui::field("API key", for_id = "radarr_api_key") %}
-                <div class="field-with-actions">
-                    <input type="password" name="radarr_api_key" id="radarr_api_key" value="{{ config.radarr_api_key }}" placeholder="Paste this key into Seerr's Radarr server config">
-                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('radarr_api_key', this)">Show</button>
-                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('radarr_api_key', this)">Copy</button>
-                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('radarr_api_key')">Generate</button>
-                </div>
-                {% if crate::handlers::settings::shim_key_is_short(config.radarr_api_key) %}
-                <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Radarr server.</div>
-                {% endif %}
-            {% endcall %}
-        {% endcall %}
-
         <div class="cf-section" id="external-accounts">
             {# Health badge, server-rendered (the other sections probe live from
                script): green when linked and healthy, red when a re-link is
@@ -221,3 +174,49 @@
             {% include "partials/settings/sync_exclusions.html" %}
         </div>
 
+        {% call ui::card("Sonarr API") %}
+            <p class="form-hint" style="margin-bottom: 12px;">For Seerr, Prowlarr, Bazarr and other tools. Add a Sonarr server there with this address and the key below.</p>
+            <div class="setting-rows">
+                {% call ui::setting_row("Enable Sonarr API") %}
+                    <input type="checkbox" name="sonarr_enabled" id="sonarr_enabled" {% if config.sonarr_enabled %}checked{% endif %}>
+                {% endcall %}
+            </div>
+            {% call ui::field("API key", for_id = "sonarr_api_key") %}
+                <div class="field-with-actions">
+                    <input type="password" name="sonarr_api_key" id="sonarr_api_key" value="{{ config.sonarr_api_key }}" placeholder="Paste this key into Seerr's Sonarr server config">
+                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('sonarr_api_key', this)">Show</button>
+                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('sonarr_api_key', this)">Copy</button>
+                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('sonarr_api_key')">Generate</button>
+                </div>
+                {% if crate::handlers::settings::shim_key_is_short(config.sonarr_api_key) %}
+                <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Sonarr server.</div>
+                {% endif %}
+            {% endcall %}
+            {% call ui::field("Season numbers", for_id = "sonarr_season_numbers", field_hint = "Match Seerr's metadata provider, TMDB by default.") %}
+                <select name="sonarr_season_numbers" id="sonarr_season_numbers">
+                    {% for n in crate::services::anibridge::SeasonNumbers::ALL %}
+                    <option value="{{ n.as_str() }}"{% if sonarr_season_numbers == n %} selected{% endif %}>{{ n.label() }}</option>
+                    {% endfor %}
+                </select>
+            {% endcall %}
+        {% endcall %}
+
+        {% call ui::card("Radarr API") %}
+            <p class="form-hint" style="margin-bottom: 12px;">The same for movies. Add a Radarr server with this address, URL base <code>/radarr</code>, and the key below.</p>
+            <div class="setting-rows">
+                {% call ui::setting_row("Enable Radarr API") %}
+                    <input type="checkbox" name="radarr_enabled" id="radarr_enabled" {% if config.radarr_enabled %}checked{% endif %}>
+                {% endcall %}
+            </div>
+            {% call ui::field("API key", for_id = "radarr_api_key") %}
+                <div class="field-with-actions">
+                    <input type="password" name="radarr_api_key" id="radarr_api_key" value="{{ config.radarr_api_key }}" placeholder="Paste this key into Seerr's Radarr server config">
+                    <button type="button" class="btn btn-secondary" onclick="toggleApiKeyVisibility('radarr_api_key', this)">Show</button>
+                    <button type="button" class="btn btn-secondary" onclick="copyApiKey('radarr_api_key', this)">Copy</button>
+                    <button type="button" class="btn btn-secondary" onclick="generateApiKey('radarr_api_key')">Generate</button>
+                </div>
+                {% if crate::handlers::settings::shim_key_is_short(config.radarr_api_key) %}
+                <div class="alert alert-warn" role="status" style="margin: 8px 0 0">This key is shorter than {{ crate::handlers::settings::MIN_SHIM_KEY_CHARS }} characters, so it is easy to guess. Press Generate, Save, then paste the new key into Seerr's Radarr server.</div>
+                {% endif %}
+            {% endcall %}
+        {% endcall %}

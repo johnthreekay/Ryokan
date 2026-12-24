@@ -332,10 +332,10 @@ pub(crate) async fn warn_not_there(db: &SqlitePool, cfg: &config::Config) {
 }
 
 /// What the log and an answer to the user say about a media root that is
-/// not there. Settings → General asks about the folder ([`doubted`]).
+/// not there. Settings → Media Library asks about the folder ([`doubted`]).
 pub(crate) fn describe_not_there(cfg: &config::Config) -> String {
     format!(
-        "{} can't be read, is empty, or holds far fewer folders than it did, while Ryokan has files in it on record. Check that the library is mounted. If this folder is right, confirm it under Settings → General.",
+        "{} can't be read, is empty, or holds far fewer folders than it did, while Ryokan has files in it on record. Check that the library is mounted. If this folder is right, confirm it under Settings → Media Library.",
         cfg.media_root
     )
 }

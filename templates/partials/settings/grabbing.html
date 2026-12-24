@@ -1,0 +1,59 @@
+{% import "ui.html" as ui %}
+        {% call ui::card("RSS sync") %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Enable automatic RSS sync", "For every feed. Each source also has its own switch under <a href=\"/settings?tab=indexers\">Indexers</a>.") %}
+                    <input type="checkbox" name="rss_master_enabled" id="rss_master_enabled" {% if config.rss_master_enabled %}checked{% endif %}>
+                {% endcall %}
+            </div>
+            {% call ui::field("RSS sync interval (minutes)", for_id = "rss_interval_minutes") %}
+                <input type="number" min="1" max="60" required name="rss_interval_minutes" id="rss_interval_minutes" value="{{ config.rss_interval_minutes }}">
+            {% endcall %}
+        {% endcall %}
+
+        {% call ui::card("Automatic searches") %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Search for monitored episodes when a series is added") %}
+                    <input type="checkbox" name="auto_grab_on_add" id="auto_grab_on_add" {% if config.auto_grab_on_add %}checked{% endif %}>
+                {% endcall %}
+                {% call ui::setting_row("Search when monitoring is widened") %}
+                    <input type="checkbox" name="search_on_monitoring_change" id="search_on_monitoring_change" {% if config.search_on_monitoring_change %}checked{% endif %}>
+                {% endcall %}
+                {% call ui::setting_row("Search again after a failed download", "Blocklists the release and looks for another, up to three times a day for a series.") %}
+                    <input type="checkbox" name="auto_redownload_failed" id="auto_redownload_failed" {% if config.auto_redownload_failed %}checked{% endif %}>
+                {% endcall %}
+            </div>
+            {# A series' own tokens win. They reach every indexer (Nyaa, torznab,
+               newznab). #}
+            {% call ui::field("Default custom query tokens", for_id = "default_custom_query_tokens", field_hint = "Added to every search. A series can set its own.") %}
+                <input type="text" name="default_custom_query_tokens" id="default_custom_query_tokens" value="{{ config.default_custom_query_tokens }}" placeholder="bd 1080p">
+            {% endcall %}
+        {% endcall %}
+
+        {% call ui::card("Search page") %}
+            {% call ui::field("Search page order", for_id = "search_default_sort") %}
+                <select name="search_default_sort" id="search_default_sort">
+                    {% for c in search_sorts %}
+                    <option value="{{ c.slug }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
+                    {% endfor %}
+                </select>
+            {% endcall %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Add the series to the library when grabbing from Search", "Off sends the release to the download client without tracking the series.") %}
+                    <input type="checkbox" name="manual_search_auto_add" id="manual_search_auto_add" {% if config.manual_search_auto_add %}checked{% endif %}>
+                {% endcall %}
+            </div>
+        {% endcall %}
+
+        {% call ui::card("Grabs") %}
+            {% call ui::field("Interactive file picker", for_id = "grab_preview_mode", field_hint = "Lets you choose a batch's files before it is grabbed.") %}
+                <select name="grab_preview_mode" id="grab_preview_mode">
+                    <option value="batches_only" {% if config.grab_preview_mode != "never" %}selected{% endif %}>Batches only (default)</option>
+                    <option value="never" {% if config.grab_preview_mode == "never" %}selected{% endif %}>Never</option>
+                </select>
+            {% endcall %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Remove and blocklist detected misgrabs", "A download whose files belong to another series. Off lists it under <a href=\"/downloads?tab=misgrabs\">Misgrabs</a> instead.") %}
+                    <input type="checkbox" name="misgrab_auto_remove" id="misgrab_auto_remove" {% if config.misgrab_auto_remove %}checked{% endif %}>
+                {% endcall %}
+            </div>
+        {% endcall %}

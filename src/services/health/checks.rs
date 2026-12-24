@@ -21,8 +21,8 @@ use crate::{AppState, DcStatusEntry};
 
 const CLIENTS: &str = "/settings?tab=downloads";
 const INDEXERS: &str = "/settings?tab=indexers";
-const MEDIA_ROOT: &str = "/settings?tab=general#media_root";
-const RECYCLE_BIN: &str = "/settings?tab=general#recycle_bin_path";
+const MEDIA_ROOT: &str = "/settings?tab=library#media_root";
+const RECYCLE_BIN: &str = "/settings?tab=library#recycle_bin_path";
 
 fn client_card(id: i64) -> String {
     format!("{CLIENTS}#dc-card-{id}")
@@ -64,7 +64,7 @@ async fn importing(db: &SqlitePool, cfg: &Config, clients: &[DownloadClientRow])
         issues.push(
             Issue::new("importing-off", Level::Notice, "Post-processing is off.").at(
                 "Post-processing",
-                "/settings?tab=general#post_processing_enabled",
+                "/settings?tab=library#post_processing_enabled",
             ),
         );
         return issues;
@@ -285,7 +285,7 @@ async fn sources(state: &AppState, cfg: &Config, clients: &[DownloadClientRow]) 
     if !rss::scheduled_sync_enabled(cfg) {
         issues.push(
             Issue::new("rss-off", Level::Notice, "RSS sync is off.")
-                .at("RSS sync", "/settings?tab=general#rss_master_enabled"),
+                .at("RSS sync", "/settings?tab=grabbing#rss_master_enabled"),
         );
     } else if !sources.iter().any(|s| s.rss) && cfg.autobrr_api_key.is_empty() {
         issues.push(
@@ -462,7 +462,7 @@ async fn notification_providers(db: &SqlitePool) -> Vec<Issue> {
                     ended(&failing.error)
                 )
             };
-            let href = format!("/system?tab=notifications#notif-card-{}", row.id);
+            let href = format!("/settings?tab=notifications#notif-card-{}", row.id);
             Some(
                 Issue::new("notification-failing", Level::Warning, message)
                     .about(row.id)
@@ -519,7 +519,7 @@ async fn backups(db: &SqlitePool, cfg: &Config) -> Option<Issue> {
             Level::Warning,
             format!("The last backup failed: {}", ended(&last.last_detail)),
         )
-        .at("Backups", "/settings?tab=general#backup_directory")
+        .at("Backups", "/system?tab=backup#backup_directory")
     })
 }
 

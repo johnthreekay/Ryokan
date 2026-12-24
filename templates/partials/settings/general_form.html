@@ -19,7 +19,6 @@
     {% if let Some(warn) = warning %}
     <div class="alert alert-warn" data-ryokan-toast="warn" data-ryokan-toast-title="Saved, with a problem" role="status">{{ warn }}</div>
     {% endif %}
-{%~ include "partials/settings/media_root_notice.html" ~%}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ err }}</div>
     {% endif %}

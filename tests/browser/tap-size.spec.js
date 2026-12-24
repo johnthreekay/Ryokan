@@ -166,6 +166,7 @@ const PAGES = [
   '/',
   '/library/add',
   '/library/import',
+  '/library/needs-review',
   '/search',
   '/calendar',
   '/calendar?view=month',
@@ -173,7 +174,12 @@ const PAGES = [
   '/downloads',
   '/downloads?tab=history',
   '/downloads?tab=blocklist',
+  '/downloads?tab=misgrabs',
+  '/downloads?tab=rss',
   '/settings',
+  '/settings?tab=library',
+  '/settings?tab=grabbing',
+  '/settings?tab=notifications',
   '/settings?tab=quality',
   '/settings?tab=integrations',
   '/settings?tab=downloads',
@@ -183,12 +189,8 @@ const PAGES = [
   '/settings?tab=api_keys',
   '/system',
   '/system?tab=tasks',
-  '/system?tab=rss',
-  '/system?tab=review',
-  '/system?tab=misgrabs',
   '/system?tab=backup',
   '/system?tab=debug',
-  '/system?tab=notifications',
 ];
 
 test('every_control_on_a_phone_is_the_tap_size', async ({ page, app }) => {
@@ -200,11 +202,11 @@ test('every_control_on_a_phone_is_the_tap_size', async ({ page, app }) => {
     await expectTapSized(page, url);
   }
   // The seeded rows are there: a table with no rows fits any screen.
-  await page.goto('/system?tab=rss');
-  await expect(page.locator('#rss-decision-table tbody tr')).toHaveCount(1);
-  await page.goto('/system?tab=misgrabs');
+  await page.goto('/downloads?tab=rss');
+  await expect(page.locator('#rss-table tbody tr')).toHaveCount(1);
+  await page.goto('/downloads?tab=misgrabs');
   await expect(page.locator('.misgrab-table tbody tr')).toHaveCount(1);
-  await page.goto('/system?tab=review');
+  await page.goto('/library/needs-review');
   await expect(page.locator('.review-table tbody tr')).toHaveCount(1);
   // A row is a block: its last cell starts under its first.
   const stacked = await page.evaluate(() => {
@@ -323,7 +325,7 @@ test('a_mouse_keeps_the_recipes_own_sizes', async ({ page, app }) => {
   await expect(edit).toBeVisible();
   expect(await height(edit), 'a table row icon button').toBe(28);
 
-  await page.goto('/settings');
+  await page.goto('/settings?tab=library');
   expect(await height(page.locator('#media_root')), 'a form field').toBe(41);
 });
 

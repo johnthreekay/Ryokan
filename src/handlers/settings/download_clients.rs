@@ -1,5 +1,4 @@
-//! Settings → Connections → Downloads handlers: upsert, delete and
-//! set-default, plus a JSON Test endpoint that saves nothing.
+//! Settings → Download Clients handlers: upsert, delete and set-default, plus a JSON Test endpoint that saves nothing.
 
 use askama::Template;
 use axum::{

@@ -1,0 +1,55 @@
+{# Activity, RSS: what the feeds brought and what became of it. Its filter is
+   in place (`filterRss`) and covers the page shown. #}
+{% if let Some(rss) = rss %}
+{% if !rss.enabled %}
+<div class="alert alert-warn" role="status">RSS sync is off. <a href="/settings?tab=grabbing#rss_master_enabled">Turn it on under Grabbing.</a></div>
+{% endif %}
+<div class="search-bar activity-search" role="search">
+    <input type="text" id="rss-filter" placeholder="Search decisions..." aria-label="Search decisions" autocomplete="off" oninput="filterRss()">
+    <select id="rss-state-filter" aria-label="Decision" onchange="filterRss()">
+        <option value="all">All decisions</option>
+        <option value="grabbed">Grabbed</option>
+        <option value="rejected">Rejected</option>
+        <option value="skipped">Skipped</option>
+        <option value="error">Error</option>
+    </select>
+</div>
+<div class="results-bar">
+    <p class="results-count" id="rss-count">{{ rss.recent.len() }} decision{% if rss.recent.len() != 1 %}s{% endif %}</p>
+    <p class="results-count">{% if let Some(run) = rss.last_run.as_ref() %}Last sync <span data-ts="{{ run.started_at }}" data-ts-rendered="1" title="{{ run.started_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(run.started_at) }}</span>{% if run.status == "error" %} <span class="log-badge log-badge-error">failed</span>{% endif %}{% if !run.detail.is_empty() %}: {{ run.detail }}{% endif %}{% else %}No sync yet{% endif %}</p>
+</div>
+{% if rss.recent.is_empty() %}
+<div class="empty-state"><p>No RSS decisions yet.</p></div>
+{% else %}
+<table class="results-table activity-table rss-decisions" id="rss-table">
+    <thead>
+        <tr>
+            <th class="act-col-when">Seen</th>
+            <th class="act-col-series">Series</th>
+            <th class="act-col-release">Release</th>
+            <th class="act-col-status">Decision</th>
+            <th class="act-col-reason">Reason</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for entry in rss.recent %}
+        <tr data-state="{{ entry.decision }}" data-text="{{ entry.series_title }} {{ entry.title }} {{ entry.group_name }} {{ entry.reason }}">
+            <td class="act-col-when"><span data-ts="{{ entry.created_at }}" data-ts-rendered="1" title="{{ entry.created_at }} UTC">{{ crate::services::relative_time::humanize_sqlite_short_now(entry.created_at) }}</span></td>
+            <td class="act-col-series" title="{{ entry.series_title }}">{{ entry.series_title }}</td>
+            <td class="act-col-release"><div class="dl-torrent-name" title="{{ entry.title }}">{{ entry.title }}</div></td>
+            <td class="act-col-status"><span class="log-badge rss-decision-{{ entry.decision }}">{{ entry.decision }}</span></td>
+            <td class="act-col-reason">{{ entry.reason }}</td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+<div class="empty-state" id="rss-none" hidden><p>No decisions match.</p></div>
+{% endif %}
+{# Cursor pagination, shown when either direction is reachable. #}
+{% if rss.older_id.is_some() || rss.before_id.is_some() %}
+<nav class="pager" aria-label="Pages of decisions">
+    {% if rss.before_id.is_some() %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/downloads?tab=rss" aria-label="Newest decisions" title="Newest decisions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
+    {% if let Some(older) = rss.older_id %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/downloads?tab=rss&before_id={{ older }}" rel="next" aria-label="Older decisions" title="Older decisions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></span>{% endif %}
+</nav>
+{% endif %}
+{% endif %}

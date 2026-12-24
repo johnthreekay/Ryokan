@@ -580,30 +580,6 @@ fn should_persist_detail_cache_real_anilist_id_requires_match() {
 }
 
 #[test]
-fn normalize_system_tab_known_tabs_pass_through() {
-    for tab in ["debug", "rss", "tasks", "review"] {
-        assert_eq!(
-            crate::handlers::system::normalize_system_tab_for_test(Some(tab.into())),
-            tab
-        );
-    }
-}
-
-#[test]
-fn normalize_system_tab_retired_help_and_scoring_fall_back_to_the_default() {
-    // The scoring reference and the help page moved to the docs site;
-    // an old bookmark lands on the default tab instead of a blank one.
-    let default = crate::handlers::system::normalize_system_tab_for_test(None);
-    for old in ["help", "scoring"] {
-        assert_eq!(
-            crate::handlers::system::normalize_system_tab_for_test(Some(old.into())),
-            default,
-            "{old}"
-        );
-    }
-}
-
-#[test]
 fn series_template_title_cell_is_always_clickable() {
     // Every title-less row renders inside the clickable `ep-title-btn`,
     // never as a standalone `ep-missing-text` span (rows past the real
@@ -626,30 +602,6 @@ fn series_template_title_cell_is_always_clickable() {
     assert_eq!(
         occurrences, 1,
         "series.html must contain exactly one `<span class=\"ep-missing-text\">Episode N</span>` (inside the title-cell button); a second occurrence would be the unclickable standalone branch the title-cell collapse removed"
-    );
-}
-
-#[test]
-fn normalize_system_tab_unknown_or_missing_defaults_to_health() {
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(None),
-        "health"
-    );
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(Some("garbage".into())),
-        "health"
-    );
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(Some("".into())),
-        "health"
-    );
-}
-
-#[test]
-fn misgrabs_tab_is_recognized() {
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(Some("misgrabs".into())),
-        "misgrabs"
     );
 }
 

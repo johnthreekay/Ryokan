@@ -685,8 +685,8 @@ pub struct ReclassifyEpisodeForm {
     pub episode_number: i32,
 }
 
-/// Manual overrides for a selection of rows on `/library/review`, applied
-/// in one transaction.
+/// Manual overrides for a selection of rows on `/library/needs-review`,
+/// applied in one transaction.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct BulkManualOverrideForm {
     pub items: Vec<SetManualOverrideForm>,

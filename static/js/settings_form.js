@@ -1,7 +1,7 @@
 // A settings section that is one form (`#settings-<section>-form`) with
-// its Save in the page toolbar: Settings' General, Quality & Releases and
-// Connections, and System > Debug. A file of its own so the System page
-// can load it without settings.js. One refresh keeps four things current.
+// its Save in the page toolbar: Settings' (`section_has_form`), and
+// System's Backup and Debug. A file of its own so the System page can load
+// it without settings.js. One refresh keeps four things current.
 //
 // Unsaved changes. Save is the filled button while what the form would
 // post differs from what it arrived with, and leaving asks first (an

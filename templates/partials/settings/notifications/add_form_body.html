@@ -1,12 +1,12 @@
 {% import "ui.html" as ui %}
-{# The Add provider dialog's body (`GET /system/notifications/add-form`, also
+{# The Add provider dialog's body (`GET /settings/notifications/add-form`, also
    rendered with the section so the first open needs no fetch). It opens on
    webhook; system.js shows the picked kind's field group and the events it
    can use (`data-events`, all of them without one). Custom script is offered only while
    `RYOKAN_CUSTOM_SCRIPTS` allows scripts. #}
-<form method="post" action="/system/notifications/upsert"
+<form method="post" action="/settings/notifications/upsert"
       class="notif-modal-form"
-      hx-post="/system/notifications/upsert"
+      hx-post="/settings/notifications/upsert"
       hx-target="#notif-section"
       hx-swap="outerHTML"
       hx-disable="find button[type=submit]">
@@ -54,7 +54,7 @@
             {% let kodi = crate::services::notifications::kodi::KodiConfig::default() %}
             {% let kodi_has_password = false %}
             {% let kodi_prefix = "notif-add-kodi" %}
-{%~ include "partials/system/notifications/kodi_fields.html" ~%}
+{%~ include "partials/settings/notifications/kodi_fields.html" ~%}
         </div>
 
         {# The script path is not a secret, so it is a plain field. #}

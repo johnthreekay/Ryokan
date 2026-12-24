@@ -26,8 +26,12 @@ pub mod autobrr_key;
 pub mod custom_formats;
 pub mod direct_rss_feeds;
 pub mod download_clients;
+pub mod grabbing;
 pub mod indexers;
+pub mod library;
 pub mod naming;
+pub mod notifications;
+pub mod release_groups;
 pub mod setup_library;
 use custom_formats::ImportReviewView;
 
@@ -141,7 +145,7 @@ struct SettingsTemplate {
     page: String,
     tab: String,
     config: config::Config,
-    /// Settings → General → File naming.
+    /// Settings → Media Library → File naming.
     naming: NamingPanel,
     /// Settings → General → Display → Theme.
     theme_picker: theme::Picker,
@@ -152,19 +156,18 @@ struct SettingsTemplate {
     /// The minimum-score input's value: empty for the `i32::MIN` "no
     /// minimum" sentinel.
     custom_format_min_score_display: String,
-    /// The Search page order's rows (Quality & Releases), the saved
-    /// one marked.
+    /// The Search page order's rows (Grabbing), the saved one marked.
     search_sorts: Vec<crate::handlers::search::SortChoice>,
     /// Whose season numbers Seerr sends (Connections).
     sonarr_season_numbers: SeasonNumbers,
     /// A problem beside a save that went through (a media root Ryokan
     /// can't reach, a media server that didn't answer). Save confirmations
     /// are toasts, so this is the only on-page trace and stays until the
-    /// next save. Set by General and Connections after
+    /// next save. Set by the sections' saves after
     /// `build_settings_template`.
     warning: Option<String>,
-    /// General only.
-    media_root_notice: MediaRootNotice,
+    /// Media Library only.
+    media_root_notice: library::MediaRootNotice,
     /// Set when a custom format import hit name collisions: the tab shows
     /// an overwrite / rename / skip choice for each.
     custom_format_import_review: Option<ImportReviewView>,
@@ -203,6 +206,11 @@ struct SettingsTemplate {
     /// Scoped API keys, newest first. Later changes go through the JSON
     /// endpoints under `/api/api-keys/*`.
     api_keys: Vec<crate::models::api_key::ApiKey>,
+    /// Notification providers, already projected out of `config_json`.
+    /// Loaded only on that tab.
+    notification_providers: Vec<notifications::ProviderView>,
+    /// The per-event toggles of a new provider's form, defaults on.
+    notification_event_toggles: Vec<notifications::EventToggleView>,
 }
 
 /// The Settings card's view of an `ExternalAccount`, without the tokens.
@@ -292,15 +300,6 @@ fn min_score_display(score: i32) -> String {
     } else {
         score.to_string()
     }
-}
-
-/// The Search page order's rows, the saved one marked. The column
-/// (`config.search_default_sort`) is outside `Config`, so it is read here.
-async fn search_sort_choices(db: &sqlx::SqlitePool) -> Vec<crate::handlers::search::SortChoice> {
-    use crate::handlers::search::SearchSort;
-    let saved = SearchSort::from_slug(&config::get_search_default_sort(db).await)
-        .unwrap_or(SearchSort::Score);
-    SearchSort::choices(saved)
 }
 
 #[derive(Deserialize)]
@@ -400,14 +399,9 @@ struct TypedIntegrations {
     season_numbers: Option<SeasonNumbers>,
 }
 
-/// The Quality & Releases tab's form.
+/// The Quality tab's form.
 #[derive(Deserialize)]
 pub struct QualityForm {
-    preferred_groups: String,
-    blocked_groups: String,
-    /// "Only grab from preferred groups".
-    #[serde(default)]
-    strict_preferred_groups: Option<String>,
     preferred_source: String,
     preferred_resolution: String,
     cutoff_source: String,
@@ -434,12 +428,6 @@ pub struct QualityForm {
     upgrade_search_enabled: Option<String>,
     #[serde(default)]
     seadex_enabled: Option<String>,
-    #[serde(default)]
-    default_custom_query_tokens: Option<String>,
-    /// The Search page's order when its address names none, as a
-    /// `SearchSort` slug. Absent or unknown keeps the saved one.
-    #[serde(default)]
-    search_default_sort: Option<String>,
 }
 
 #[derive(Template)]
@@ -447,7 +435,6 @@ pub struct QualityForm {
 pub struct QualityFormPartial {
     pub config: config::Config,
     pub custom_format_min_score_display: String,
-    pub search_sorts: Vec<crate::handlers::search::SortChoice>,
     pub message: Option<String>,
     pub error: Option<String>,
 }
@@ -456,71 +443,12 @@ pub struct QualityFormPartial {
 /// request gets the form region back, others the full page.
 #[derive(Deserialize)]
 pub struct GeneralForm {
-    media_root: String,
+    #[serde(default)]
     title_language: String,
-    /// The RSS master switch (Nyaa, indexers and direct feeds). The Nyaa
-    /// feed's own toggle is on the Nyaa card (`/settings/indexers/nyaa`).
-    #[serde(default)]
-    rss_master_enabled: Option<String>,
-    rss_interval_minutes: i32,
-    #[serde(default)]
-    post_processing_enabled: Option<String>,
-    post_processing_mode: String,
-    /// Opt-in: auto-search when a series' monitoring mode changes.
-    #[serde(default)]
-    search_on_monitoring_change: Option<String>,
-    /// Opt-out for the manual Search page's auto-add. Off, a grab of a
-    /// release not in the library adds nothing.
-    #[serde(default)]
-    manual_search_auto_add: Option<String>,
-    #[serde(default)]
-    misgrab_auto_remove: Option<String>,
-    #[serde(default)]
-    auto_redownload_failed: Option<String>,
-    #[serde(default)]
-    import_extra_files: Option<String>,
-    #[serde(default)]
-    extra_file_extensions: String,
-    /// The Grabbing section.
-    #[serde(default)]
-    grab_preview_mode: Option<String>,
-    #[serde(default)]
-    auto_grab_on_add: Option<String>,
-    /// Recycle bin. Empty disables it.
-    #[serde(default)]
-    recycle_bin_path: String,
-    /// Purge horizon in days; 0 = never auto-purge.
-    #[serde(default = "default_recycle_bin_age_days")]
-    recycle_bin_age_days: i64,
-    /// Hours a finished download may sit with nothing importable before
-    /// it is marked failed; 0 = never.
-    #[serde(default = "default_import_stall_hours")]
-    import_stall_hours: i64,
-    /// Naming templates. Empty falls back to the default, so a blank is
-    /// never stored.
-    #[serde(default)]
-    series_folder_format: String,
-    #[serde(default)]
-    season_folder_format: String,
-    #[serde(default)]
-    episode_file_format: String,
-    /// Scheduled backups.
-    #[serde(default)]
-    backup_schedule: String,
-    #[serde(default)]
-    backup_directory: String,
-    #[serde(default = "default_backup_retention_count")]
-    backup_retention_count: i64,
-    #[serde(default)]
-    backup_include_artwork: Option<String>,
     /// The theme's id (`services::theme`). Not a field of `Config`:
     /// absent keeps the one in force.
     #[serde(default)]
     theme: Option<String>,
-}
-
-fn default_backup_retention_count() -> i64 {
-    7
 }
 
 /// Empty or whitespace → the kind's default template; otherwise trimmed.
@@ -533,43 +461,14 @@ fn naming_or_default(raw: &str, kind: TemplateKind) -> String {
     }
 }
 
-fn default_recycle_bin_age_days() -> i64 {
-    14
-}
-
-fn default_import_stall_hours() -> i64 {
-    24
-}
-
-/// The question about a media root that looks like an unmounted share's
-/// folder (`library_root::doubted`).
-#[derive(Default)]
-pub struct MediaRootNotice {
-    pub doubted: Option<config::LibraryRoot>,
-    /// Shown beside a save that went through, so it is a toast too.
-    pub saved: bool,
-    /// The answer to its button.
-    pub message: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Template)]
-#[template(path = "partials/settings/media_root_notice.html")]
-struct MediaRootNoticePartial {
-    media_root_notice: MediaRootNotice,
-}
-
 #[derive(Template)]
 #[template(path = "partials/settings/general_form.html")]
 pub struct GeneralFormPartial {
-    pub config: config::Config,
-    /// Settings → General → File naming.
-    pub naming: NamingPanel,
     /// Settings → General → Display → Theme.
     pub theme_picker: theme::Picker,
+    pub config: config::Config,
     pub message: Option<String>,
     pub warning: Option<String>,
-    pub media_root_notice: MediaRootNotice,
     pub error: Option<String>,
     pub version: &'static str,
 }
@@ -587,14 +486,6 @@ impl ConnectionTestResultPartial {
     /// message unseen.
     pub fn into_html_ok(self) -> Response {
         Html(self.render().unwrap_or_default()).into_response()
-    }
-}
-
-/// The `grab_preview_mode` to save. Unknown values become `batches_only`.
-fn grab_preview_mode_or_default(posted: Option<&str>) -> String {
-    match posted {
-        Some("never") => "never".to_string(),
-        _ => "batches_only".to_string(),
     }
 }
 
@@ -628,36 +519,45 @@ fn resolve_external_sync_interval_minutes(posted: Option<i32>, stored: i32) -> i
     }
 }
 
+/// Settings' sections as the sidebar lists them: the `?tab=` value and the
+/// name.
+pub const SECTIONS: [(&str, &str); 11] = [
+    ("general", "General"),
+    ("library", "Media Library"),
+    ("downloads", "Download Clients"),
+    ("indexers", "Indexers"),
+    ("grabbing", "Grabbing"),
+    ("quality", "Quality"),
+    ("custom_formats", "Custom Formats"),
+    ("groups", "Release Groups"),
+    ("integrations", "Connections"),
+    ("notifications", "Notifications"),
+    ("api_keys", "API Keys"),
+];
+
 /// The section a Settings address shows: General when none is named or
-/// the name is unknown, since the media root, post-processing and file
-/// naming are what a new install needs first.
+/// the name is unknown.
 fn normalize_settings_tab(tab: Option<String>) -> String {
-    match tab.as_deref() {
-        Some("integrations") => "integrations".to_string(),
-        Some("quality") => "quality".to_string(),
-        Some("custom_formats") => "custom_formats".to_string(),
-        Some("groups") => "groups".to_string(),
-        Some("general") => "general".to_string(),
-        Some("indexers") => "indexers".to_string(),
-        Some("downloads") => "downloads".to_string(),
-        Some("api_keys") => "api_keys".to_string(),
-        _ => "general".to_string(),
-    }
+    tab.filter(|asked| SECTIONS.iter().any(|(id, _)| id == asked))
+        .unwrap_or_else(|| "general".to_string())
 }
 
-/// A section's name as the sidebar lists it, for the page toolbar and
-/// the browser tab's title. `tab` is a normalized section.
+/// A section's name, for the page toolbar and the browser tab's title.
+/// `tab` is a normalized section.
 pub fn section_name(tab: &str) -> &'static str {
-    match tab {
-        "integrations" => "Connections",
-        "downloads" => "Download Clients",
-        "indexers" => "Indexers",
-        "quality" => "Quality & Releases",
-        "custom_formats" => "Custom Formats",
-        "groups" => "Release Groups",
-        "api_keys" => "API Keys",
-        _ => "General",
-    }
+    SECTIONS
+        .iter()
+        .find(|(id, _)| *id == tab)
+        .map_or("General", |(_, name)| name)
+}
+
+/// Whether the section has a form (`#settings-<tab>-form`) for the
+/// toolbar's Save. The others save by row or dialog.
+pub fn section_has_form(tab: &str) -> bool {
+    matches!(
+        tab,
+        "general" | "library" | "grabbing" | "quality" | "groups" | "integrations"
+    )
 }
 
 /// Every custom format row with its spec count, or its compile error so
@@ -705,17 +605,6 @@ fn validate_source(value: &str, default: &str) -> String {
     } else {
         // Lowercase so later `Source::from_str` reads always succeed.
         parsed.as_str().to_ascii_lowercase()
-    }
-}
-
-/// The stored form of the subtitle extension list: lowercase, no
-/// dots, deduplicated; blank falls back to the default list.
-fn normalize_extra_file_extensions(value: &str) -> String {
-    let list = crate::services::post_processing::extras::parse_extensions(value);
-    if list.is_empty() {
-        crate::services::post_processing::extras::DEFAULT_EXTRA_FILE_EXTENSIONS.to_string()
-    } else {
-        list.join(",")
     }
 }
 
@@ -834,7 +723,15 @@ async fn build_settings_template(
     let api_keys = api_keys_res.unwrap_or_default();
     let cached_status = download_clients::snapshot_fresh_dc_status(&state.dc_status_cache);
     let tab = normalize_settings_tab(tab);
-    let doubted = if tab == "general" {
+    let (notification_providers, notification_event_toggles) = if tab == "notifications" {
+        (
+            notifications::load_provider_views(&state.db).await,
+            notifications::matrix_view(&state.db, None).await,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let doubted = if tab == "library" {
         library_root::doubted(&state.db, &cfg).await
     } else {
         None
@@ -850,10 +747,10 @@ async fn build_settings_template(
         custom_formats,
         custom_format_edit,
         custom_format_min_score_display,
-        search_sorts: search_sort_choices(&state.db).await,
+        search_sorts: grabbing::search_sort_choices(&state.db).await,
         sonarr_season_numbers: config::get_sonarr_season_numbers(&state.db).await,
         warning: None,
-        media_root_notice: MediaRootNotice {
+        media_root_notice: library::MediaRootNotice {
             doubted,
             saved: msg.is_some(),
             ..Default::default()
@@ -875,6 +772,8 @@ async fn build_settings_template(
         direct_rss_feeds,
         cached_status,
         api_keys,
+        notification_providers,
+        notification_event_toggles,
     }
 }
 
@@ -938,6 +837,94 @@ pub(crate) fn shim_key_is_short(key: &str) -> bool {
     !key.is_empty() && key.chars().count() < MIN_SHIM_KEY_CHARS
 }
 
+/// What a section's save is answered with: the settings to show, which
+/// after a refusal are the typed ones, and what to say about them.
+#[derive(Default)]
+struct Answer {
+    /// The stored settings when `None`.
+    cfg: Option<config::Config>,
+    message: Option<String>,
+    warning: Option<String>,
+    error: Option<String>,
+}
+
+impl Answer {
+    fn saved(cfg: config::Config, message: String) -> Self {
+        Self {
+            cfg: Some(cfg),
+            message: Some(message),
+            ..Self::default()
+        }
+    }
+
+    fn refused(cfg: Option<config::Config>, error: String) -> Self {
+        Self {
+            cfg,
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+
+    /// No config row yet, so there is nothing to save into.
+    fn no_config_row() -> Self {
+        Self::refused(None, "No config row found. Run /setup first.".to_string())
+    }
+
+    async fn take_cfg(&mut self, state: &AppState) -> config::Config {
+        match self.cfg.take() {
+            Some(cfg) => cfg,
+            None => config::get_config(&state.db)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The whole Settings page, for a request without htmx.
+    async fn page(self, state: &AppState, tab: &str) -> Response {
+        let mut template = build_settings_template(
+            state,
+            Some(tab.to_string()),
+            None,
+            self.message,
+            self.error,
+            None,
+            self.cfg,
+        )
+        .await;
+        template.warning = self.warning;
+        Html(template.render().unwrap_or_default()).into_response()
+    }
+}
+
+/// Saves `cfg` and logs it under the section's name. The error is worded
+/// for the page.
+pub(crate) async fn save_section(
+    state: &AppState,
+    section: &str,
+    cfg: &config::Config,
+) -> Result<(), String> {
+    if let Err(e) = config::save_config(&state.db, cfg).await {
+        logger::error(
+            &state.db,
+            LogCategory::System,
+            &format!("Failed to save {section} settings"),
+            &e.to_string(),
+        )
+        .await;
+        return Err(format!("Failed to save: {e}"));
+    }
+    logger::info(
+        &state.db,
+        LogCategory::System,
+        &format!("Settings saved ({section})"),
+        "",
+    )
+    .await;
+    Ok(())
+}
+
 /// `POST /settings/general`: saves only the General fields, keeping every
 /// other tab's from the stored row, and returns the form partial (HTMX) or
 /// the full page.
@@ -946,126 +933,30 @@ pub async fn settings_general_submit(
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<GeneralForm>,
 ) -> Response {
+    let answer = save_general(&state, form).await;
+    general_response(&state, answer, is_htmx).await
+}
+
+async fn save_general(state: &AppState, form: GeneralForm) -> Answer {
     // Held from `get_config` to `save_config` so another save can't land
     // in between and be overwritten.
     let _guard = CONFIG_WRITE_LOCK.lock().await;
-    let existing_cfg = match config::get_config(&state.db).await {
-        Ok(Some(cfg)) => cfg,
-        // No config row yet: send the user to /setup rather than save
-        // into nothing.
-        _ => {
-            let err = "No config row found — run /setup first.".to_string();
-            return general_response(&state, None, None, Some(err), is_htmx).await;
-        }
+    let Ok(Some(existing)) = config::get_config(&state.db).await else {
+        return Answer::no_config_row();
     };
-
-    let form_recycle_bin_path_raw = form.recycle_bin_path.clone();
     let cfg = config::Config {
-        media_root: form.media_root.trim().trim_end_matches('/').to_string(),
         title_language: match form.title_language.as_str() {
             "romaji" | "english" | "native" => form.title_language,
             _ => "english".to_string(),
         },
-        rss_master_enabled: form.rss_master_enabled.is_some(),
-        rss_interval_minutes: form.rss_interval_minutes.clamp(1, 60),
-        post_processing_enabled: form.post_processing_enabled.is_some(),
-        post_processing_mode: match form.post_processing_mode.as_str() {
-            "move" | "copy" | "hardlink" => form.post_processing_mode,
-            _ => "hardlink".to_string(),
-        },
-        search_on_monitoring_change: form.search_on_monitoring_change.is_some(),
-        manual_search_auto_add: form.manual_search_auto_add.is_some(),
-        misgrab_auto_remove: form.misgrab_auto_remove.is_some(),
-        auto_redownload_failed: form.auto_redownload_failed.is_some(),
-        import_extra_files: form.import_extra_files.is_some(),
-        extra_file_extensions: normalize_extra_file_extensions(&form.extra_file_extensions),
-        grab_preview_mode: grab_preview_mode_or_default(form.grab_preview_mode.as_deref()),
-        auto_grab_on_add: form.auto_grab_on_add.is_some(),
-        recycle_bin_path: form
-            .recycle_bin_path
-            .trim()
-            .trim_end_matches('/')
-            .to_string(),
-        recycle_bin_age_days: form.recycle_bin_age_days.clamp(0, 3650),
-        import_stall_hours: form.import_stall_hours.clamp(0, 720),
-        series_folder_format: naming_or_default(
-            &form.series_folder_format,
-            TemplateKind::SeriesFolder,
-        ),
-        season_folder_format: naming_or_default(
-            &form.season_folder_format,
-            TemplateKind::SeasonFolder,
-        ),
-        episode_file_format: naming_or_default(
-            &form.episode_file_format,
-            TemplateKind::EpisodeFile,
-        ),
-        backup_schedule: match form.backup_schedule.as_str() {
-            "daily" | "weekly" => form.backup_schedule.clone(),
-            _ => "disabled".to_string(),
-        },
-        backup_directory: form
-            .backup_directory
-            .trim()
-            .trim_end_matches('/')
-            .to_string(),
-        backup_retention_count: form.backup_retention_count.clamp(1, 365),
-        backup_include_artwork: form.backup_include_artwork.is_some(),
-        ..existing_cfg
+        ..existing
     };
-
-    // The server check is the one that counts; the live preview calls the
-    // same function. A rejected template re-renders the input and saves
-    // nothing.
-    let naming_error = [
-        (
-            TemplateKind::SeriesFolder,
-            cfg.series_folder_format.as_str(),
-        ),
-        (
-            TemplateKind::SeasonFolder,
-            cfg.season_folder_format.as_str(),
-        ),
-        (TemplateKind::EpisodeFile, cfg.episode_file_format.as_str()),
-    ]
-    .into_iter()
-    .find_map(|(kind, template)| naming_service::validate(kind, template).err());
-    if let Some(e) = naming_error {
-        drop(_guard);
-        return general_response(&state, Some(cfg), None, Some(e), is_htmx).await;
-    }
-
-    if let Err(e) = config::save_config(&state.db, &cfg).await {
-        logger::error(
-            &state.db,
-            LogCategory::System,
-            "Failed to save General settings",
-            &e.to_string(),
-        )
-        .await;
-        return general_response(
-            &state,
-            Some(cfg),
-            None,
-            Some(format!("Failed to save: {}", e)),
-            is_htmx,
-        )
-        .await;
+    if let Err(e) = save_section(state, "General", &cfg).await {
+        return Answer::refused(Some(cfg), e);
     }
     drop(_guard);
 
-    logger::info(
-        &state.db,
-        LogCategory::System,
-        "Settings saved (General)",
-        "",
-    )
-    .await;
-
-    // `notices` is the toast; `warnings` are problems beside the save and
-    // stay on the page.
-    let mut notices = vec!["Settings saved.".to_string()];
-    let mut warnings: Vec<String> = Vec::new();
+    let mut answer = Answer::saved(cfg, "Settings saved.".to_string());
     // A theme name that no longer exists (its file was removed after the
     // page loaded) is reported and the current theme stays.
     if let Some(id) = form.theme.as_deref().map(str::trim)
@@ -1073,90 +964,32 @@ pub async fn settings_general_submit(
         && id != theme::current().id
         && let Err(e) = theme::choose(&state.db, id).await
     {
-        warnings.push(e);
+        answer.warning = Some(e);
     }
-    // One that is there and looks unmounted has its own notice.
-    if !cfg.media_root.is_empty()
-        && !library_root::media_root_is_there(&state.db, &cfg).await
-        && library_root::doubted(&state.db, &cfg).await.is_none()
-    {
-        warnings.push(format!(
-            "The media root '{}' is not accessible.",
-            cfg.media_root
-        ));
-    }
-    let raw_recycle_path = form_recycle_bin_path_raw.trim();
-    if !raw_recycle_path.is_empty() && cfg.recycle_bin_path.is_empty() {
-        warnings.push(format!(
-            "The recycle bin path '{}' is not allowed. The recycle bin is left off.",
-            raw_recycle_path
-        ));
-    }
-    if !cfg.recycle_bin_path.is_empty() {
-        crate::services::recycle::invalidate_probe_cache();
-        match crate::services::recycle::probe_writable(&cfg.recycle_bin_path, &cfg.media_root).await
-        {
-            Ok(()) => {
-                let bin = std::path::Path::new(&cfg.recycle_bin_path);
-                let root = std::path::Path::new(&cfg.media_root);
-                match crate::services::recycle::same_filesystem(bin, root) {
-                    Some(true) => notices.push(
-                        "Recycle bin is on the same filesystem as the media root (instant move)."
-                            .to_string(),
-                    ),
-                    Some(false) => notices.push(
-                        "Recycle bin is on a different filesystem or Docker mount than the media root. Moves copy then delete, and use extra disk space while in progress."
-                            .to_string(),
-                    ),
-                    None => {}
-                }
-            }
-            Err(e) => warnings.push(format!(
-                "The recycle bin '{}' is not writable. Deletes will be refused until this is fixed ({}).",
-                cfg.recycle_bin_path, e
-            )),
-        }
-        // Keep the banner flag in step with the fresh probe.
-        crate::services::recycle::check_unwritable(&cfg.recycle_bin_path, &cfg.media_root).await;
-    }
-    if cfg.backup_schedule != "disabled" {
-        let dir =
-            crate::services::backup::BackupPaths::from_env().backup_dir(&cfg.backup_directory);
-        let probe = dir.clone();
-        let media_root = cfg.media_root.clone();
-        let writable = tokio::task::spawn_blocking(move || -> Result<(), String> {
-            crate::services::backup::make_backup_dir(&probe, &media_root)?;
-            let marker = probe.join(".ryokan-write-probe");
-            std::fs::write(&marker, b"").map_err(|e| e.to_string())?;
-            let _ = std::fs::remove_file(&marker);
-            Ok(())
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-        match writable {
-            Ok(()) => notices.push(format!(
-                "Scheduled backups will be written to {}.",
-                dir.display()
-            )),
-            Err(e) => warnings.push(format!(
-                "The backup folder '{}' is not writable ({}). Scheduled backups will fail until this is fixed.",
-                dir.display(),
-                e
-            )),
-        }
-    }
-
-    general_saved_response(
-        &state,
-        cfg,
-        notices.join(" "),
-        (!warnings.is_empty()).then(|| warnings.join(" ")),
-        is_htmx,
-    )
-    .await
+    answer
 }
 
-/// Settings → General → File naming: the three templates with their sample
+/// The form partial for HTMX, the full page otherwise.
+async fn general_response(state: &AppState, mut answer: Answer, is_htmx: bool) -> Response {
+    if !is_htmx {
+        return answer.page(state, "general").await;
+    }
+    Html(
+        GeneralFormPartial {
+            theme_picker: theme::picker().await,
+            config: answer.take_cfg(state).await,
+            message: answer.message,
+            warning: answer.warning,
+            error: answer.error,
+            version: env!("CARGO_PKG_VERSION"),
+        }
+        .render()
+        .unwrap_or_default(),
+    )
+    .into_response()
+}
+
+/// Settings → Media Library → File naming: the three templates with their sample
 /// previews, the combined sample path and the token reference.
 pub struct NamingPanel {
     pub fields: Vec<NamingField>,
@@ -1278,146 +1111,23 @@ pub(crate) fn naming_path_preview(
     (rel, (!warnings.is_empty()).then(|| warnings.join(" ")))
 }
 
-/// The General save's response: the form partial for HTMX, the full page
-/// otherwise.
-async fn general_response(
-    state: &AppState,
-    cfg: Option<config::Config>,
-    message: Option<String>,
-    error: Option<String>,
-    is_htmx: bool,
-) -> Response {
-    general_render(state, cfg, message, None, error, is_htmx).await
-}
-
-/// The answer to a save that went through: its confirmation, and what
-/// went wrong beside it, if anything.
-async fn general_saved_response(
-    state: &AppState,
-    cfg: config::Config,
-    message: String,
-    warning: Option<String>,
-    is_htmx: bool,
-) -> Response {
-    general_render(state, Some(cfg), Some(message), warning, None, is_htmx).await
-}
-
-async fn general_render(
-    state: &AppState,
-    cfg: Option<config::Config>,
-    message: Option<String>,
-    warning: Option<String>,
-    error: Option<String>,
-    is_htmx: bool,
-) -> Response {
-    let cfg = match cfg {
-        Some(c) => c,
-        None => match config::get_config(&state.db).await {
-            Ok(Some(c)) => c,
-            _ => config::Config::default(),
-        },
-    };
-
-    if is_htmx {
-        let doubted = library_root::doubted(&state.db, &cfg).await;
-        return Html(
-            GeneralFormPartial {
-                media_root_notice: MediaRootNotice {
-                    doubted,
-                    saved: message.is_some(),
-                    ..Default::default()
-                },
-                naming: naming_panel(&cfg),
-                config: cfg,
-                theme_picker: theme::picker().await,
-                message,
-                warning,
-                error,
-                version: env!("CARGO_PKG_VERSION"),
-            }
-            .render()
-            .unwrap_or_default(),
-        )
-        .into_response();
-    }
-
-    // Non-HTMX: the full page, from the saved `cfg` (`cfg_override`) so it
-    // shows the user's input rather than a fresh read.
-    let mut template = build_settings_template(
-        state,
-        Some("general".to_string()),
-        None,
-        message,
-        error,
-        None,
-        Some(cfg),
-    )
-    .await;
-    template.warning = warning;
-    Html(template.render().unwrap_or_default()).into_response()
-}
-
-/// The folder the notice showed.
-#[derive(Deserialize)]
-pub struct MediaRootAcceptForm {
-    path: String,
-    inode: i64,
-    entries: i64,
-}
-
-/// `POST /settings/general/media-root/accept`: the button of the notice
-/// about a media root that looks unmounted. The htmx answer is the notice
-/// alone, so what is typed in the form below it stays.
-pub async fn settings_media_root_accept(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<MediaRootAcceptForm>,
-) -> Response {
-    let shown = config::LibraryRoot {
-        path: form.path,
-        inode: form.inode,
-        entries: form.entries,
-    };
-    let guard = CONFIG_WRITE_LOCK.lock().await;
-    let cfg = config::get_config(&state.db).await;
-    let cfg = cfg.ok().flatten().unwrap_or_default();
-    let answer = library_root::accept(&state.db, &cfg, &shown).await;
-    drop(guard);
-    let (message, error) = match answer {
-        Ok(()) => (Some("This folder is the library now.".to_string()), None),
-        Err(e) => (None, Some(e)),
-    };
-    if !is_htmx {
-        return general_response(&state, Some(cfg), message, error, false).await;
-    }
-    let partial = MediaRootNoticePartial {
-        media_root_notice: MediaRootNotice {
-            doubted: library_root::doubted(&state.db, &cfg).await,
-            message,
-            error,
-            ..Default::default()
-        },
-    };
-    Html(partial.render().unwrap_or_default()).into_response()
-}
-
-/// `POST /settings/quality`: saves only the Quality & Releases fields, as
+/// `POST /settings/quality`: saves only the Quality fields, as
 /// `settings_general_submit` does for General.
 pub async fn settings_quality_submit(
     State(state): State<AppState>,
     HxRequest(is_htmx): HxRequest,
     Form(form): Form<QualityForm>,
 ) -> Response {
+    let answer = save_quality(&state, form).await;
+    quality_response(&state, answer, is_htmx).await
+}
+
+async fn save_quality(state: &AppState, form: QualityForm) -> Answer {
     // See `CONFIG_WRITE_LOCK`.
     let _guard = CONFIG_WRITE_LOCK.lock().await;
-    let existing_cfg = match config::get_config(&state.db).await {
-        Ok(Some(cfg)) => cfg,
-        _ => {
-            let err = "No config row found — run /setup first.".to_string();
-            return quality_response(&state, None, None, Some(err), is_htmx).await;
-        }
+    let Ok(Some(existing_cfg)) = config::get_config(&state.db).await else {
+        return Answer::no_config_row();
     };
-
     // Each number is read on its own. A bad one refuses the save and hands
     // back everything else that was typed, not the stored settings.
     let mut refused: Vec<&'static str> = Vec::new();
@@ -1463,9 +1173,6 @@ pub async fn settings_quality_submit(
         },
     };
     let cfg = config::Config {
-        preferred_groups: form.preferred_groups.trim().to_string(),
-        blocked_groups: form.blocked_groups.trim().to_string(),
-        strict_preferred_groups: form.strict_preferred_groups.is_some(),
         preferred_source: validate_source(&form.preferred_source, "web"),
         preferred_resolution: validate_resolution(&form.preferred_resolution, "1080"),
         cutoff_source: validate_cutoff_source(&form.cutoff_source, "bluray"),
@@ -1487,145 +1194,34 @@ pub async fn settings_quality_submit(
         prefer_subs: form.prefer_subs == "1",
         upgrade_search_enabled: form.upgrade_search_enabled.is_some(),
         seadex_enabled: form.seadex_enabled.is_some(),
-        default_custom_query_tokens: form
-            .default_custom_query_tokens
-            .unwrap_or_default()
-            .trim()
-            .to_string(),
         ..existing_cfg
     };
-    // The posted order, for a refused save: the rows are otherwise marked
-    // from the stored column, which would silently drop the pick.
-    let typed_sort = form
-        .search_default_sort
-        .as_deref()
-        .and_then(crate::handlers::search::SearchSort::from_slug);
     if let Some(first) = refused.first() {
-        return quality_answer(
-            &state,
-            Some(cfg),
-            None,
-            Some(first.to_string()),
-            is_htmx,
-            typed_sort,
-        )
-        .await;
+        return Answer::refused(Some(cfg), first.to_string());
     }
-
-    let mut saved = config::save_config(&state.db, &cfg)
-        .await
-        .map(|_| ())
-        .map_err(|e| e.to_string());
-    // The Search page order has its own column and writer
-    // (`config::set_search_default_sort`). Only a slug the page knows is
-    // stored.
-    if saved.is_ok()
-        && let Some(sort) = form
-            .search_default_sort
-            .as_deref()
-            .and_then(crate::handlers::search::SearchSort::from_slug)
-    {
-        saved = config::set_search_default_sort(&state.db, sort.slug())
-            .await
-            .map_err(|e| e.to_string());
+    match save_section(state, "Quality", &cfg).await {
+        Ok(()) => Answer::saved(cfg, "Settings saved.".to_string()),
+        Err(e) => Answer::refused(Some(cfg), e),
     }
-    if let Err(e) = saved {
-        logger::error(
-            &state.db,
-            LogCategory::System,
-            "Failed to save Quality settings",
-            &e,
-        )
-        .await;
-        return quality_answer(
-            &state,
-            Some(cfg),
-            None,
-            Some(format!("Failed to save: {}", e)),
-            is_htmx,
-            typed_sort,
-        )
-        .await;
-    }
-    drop(_guard);
-
-    logger::info(
-        &state.db,
-        LogCategory::System,
-        "Settings saved (Quality)",
-        "",
-    )
-    .await;
-
-    quality_response(
-        &state,
-        Some(cfg),
-        Some("Settings saved.".to_string()),
-        None,
-        is_htmx,
-    )
-    .await
 }
 
-/// The Quality save's response, as `general_response`.
-async fn quality_response(
-    state: &AppState,
-    cfg: Option<config::Config>,
-    message: Option<String>,
-    error: Option<String>,
-    is_htmx: bool,
-) -> Response {
-    quality_answer(state, cfg, message, error, is_htmx, None).await
-}
-
-/// `quality_response` showing what was typed rather than what is stored.
-/// `typed_sort` is the posted Search page order, which isn't in `Config`.
-async fn quality_answer(
-    state: &AppState,
-    cfg: Option<config::Config>,
-    message: Option<String>,
-    error: Option<String>,
-    is_htmx: bool,
-    typed_sort: Option<crate::handlers::search::SearchSort>,
-) -> Response {
-    let cfg = match cfg {
-        Some(c) => c,
-        None => match config::get_config(&state.db).await {
-            Ok(Some(c)) => c,
-            _ => config::Config::default(),
-        },
-    };
-
-    if is_htmx {
-        return Html(
-            QualityFormPartial {
-                custom_format_min_score_display: min_score_display(cfg.custom_format_minimum_score),
-                search_sorts: match typed_sort {
-                    Some(sort) => crate::handlers::search::SearchSort::choices(sort),
-                    None => search_sort_choices(&state.db).await,
-                },
-                config: cfg,
-                message,
-                error,
-            }
-            .render()
-            .unwrap_or_default(),
-        )
-        .into_response();
+/// The form partial for HTMX, the full page otherwise.
+async fn quality_response(state: &AppState, mut answer: Answer, is_htmx: bool) -> Response {
+    if !is_htmx {
+        return answer.page(state, "quality").await;
     }
-
-    // Non-HTMX: the full page, as in `general_response`.
-    let template = build_settings_template(
-        state,
-        Some("quality".to_string()),
-        None,
-        message,
-        error,
-        None,
-        Some(cfg),
+    let config = answer.take_cfg(state).await;
+    Html(
+        QualityFormPartial {
+            custom_format_min_score_display: min_score_display(config.custom_format_minimum_score),
+            config,
+            message: answer.message,
+            error: answer.error,
+        }
+        .render()
+        .unwrap_or_default(),
     )
-    .await;
-    Html(template.render().unwrap_or_default()).into_response()
+    .into_response()
 }
 
 /// `POST /settings/integrations` (Connections): the media server and the
@@ -1641,7 +1237,7 @@ pub async fn settings_integrations_submit(
     let existing_cfg = match config::get_config(&state.db).await {
         Ok(Some(cfg)) => cfg,
         _ => {
-            let err = "No config row found — run /setup first.".to_string();
+            let err = "No config row found. Run /setup first.".to_string();
             return integrations_response(&state, None, None, Some(err), is_htmx).await;
         }
     };
@@ -2214,7 +1810,7 @@ pub async fn jellyfin_refresh(State(state): State<AppState>) -> Response {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// `POST /settings/sync-exclusions/{id}/delete`: let the watch-list
 /// sync add a removed series again.

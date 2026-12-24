@@ -84,8 +84,8 @@
             {# Stop propagation so a click on the × doesn't also open the edit
                modal. #}
             <div class="notif-card-actions" onclick="event.stopPropagation()">
-                <form method="post" action="/system/notifications/delete"
-                      hx-post="/system/notifications/delete"
+                <form method="post" action="/settings/notifications/delete"
+                      hx-post="/settings/notifications/delete"
                       hx-target="#notif-section"
                       hx-swap="outerHTML"
                       data-ryokan-confirm-title="Delete provider?"
@@ -116,7 +116,7 @@
        Add. #}
     {% call ui::modal("notif-modal", "Add notification provider", box_class = "modal-lg") %}
             <div id="notif-modal-body">
-{%~ include "partials/system/notifications/add_form_body.html" ~%}
+{%~ include "partials/settings/notifications/add_form_body.html" ~%}
             </div>
     {% endcall %}
 </div>

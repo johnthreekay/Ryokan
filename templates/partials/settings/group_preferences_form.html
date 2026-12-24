@@ -1,0 +1,17 @@
+{# Settings, Release Groups: the preferred and blocked groups, posted to
+   `/settings/groups/preferences`. The source map below it saves by row. #}
+<div id="settings-groups-region">
+    {% if !preferences_saved.is_empty() %}
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Release Groups" hidden>{{ preferences_saved }}</div>
+    {% endif %}
+    {% if !preferences_refused.is_empty() %}
+    <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ preferences_refused }}</div>
+    {% endif %}
+
+    <form id="settings-groups-form" method="post" action="/settings/groups/preferences" class="settings-form"
+          hx-post="/settings/groups/preferences"
+          hx-target="#settings-groups-region"
+          hx-swap="outerHTML">
+{%~ include "partials/settings/group_preferences.html" ~%}
+    </form>
+</div>

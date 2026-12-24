@@ -12,7 +12,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::models::grabbed_torrents;
+use crate::models::{config, grabbed_torrents, rss};
 use crate::services::download_client::{DownloadClient, DownloadItemState};
 use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
 use crate::services::post_processing::library_refuses;
@@ -149,12 +149,56 @@ struct DownloadsTemplate {
     queue_nothing_loaded: bool,
     history: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     blocklist: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
+    /// Misgrabs awaiting Restore or Dismiss. Loaded only on that tab.
+    misgrab_entries: Vec<grabbed_torrents::MisgrabEntry>,
+    /// The RSS tab. `None` on the others.
+    rss: Option<RssView>,
     title_language: String,
+}
+
+/// The RSS tab: the last sync, and a page of what the feeds brought.
+struct RssView {
+    enabled: bool,
+    last_run: Option<rss::RssRun>,
+    recent: Vec<rss::RssDecision>,
+    /// The cursor this page was asked for (drives the "Newest" link).
+    before_id: Option<i64>,
+    /// The next page's cursor, when there is older history.
+    older_id: Option<i64>,
+}
+
+/// Decisions on a page of the RSS tab.
+const RSS_PAGE_SIZE: usize = 200;
+
+async fn rss_view(state: &AppState, before_id: Option<i64>) -> RssView {
+    let cfg = config::get_config(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    // One extra row tells whether there is an older page.
+    let mut recent =
+        rss::recent_decisions_paginated(&state.db, RSS_PAGE_SIZE as i64 + 1, before_id)
+            .await
+            .unwrap_or_default();
+    let older_id = (recent.len() > RSS_PAGE_SIZE).then(|| {
+        recent.truncate(RSS_PAGE_SIZE);
+        recent[RSS_PAGE_SIZE - 1].id
+    });
+    RssView {
+        enabled: cfg.rss_master_enabled,
+        last_run: rss::latest_run(&state.db).await.unwrap_or(None),
+        recent,
+        before_id,
+        older_id,
+    }
 }
 
 #[derive(Deserialize)]
 pub struct DownloadsQuery {
     tab: Option<String>,
+    /// RSS tab, the older page's cursor: entries with `id < before_id`.
+    before_id: Option<i64>,
 }
 
 /// User-facing label for a `download_clients.kind`, as the Settings form
@@ -170,10 +214,23 @@ fn client_kind_display(kind: &str) -> &'static str {
     }
 }
 
+/// A tab's name as the sidebar lists it. `tab` is a normalized one.
+pub fn section_name(tab: &str) -> &'static str {
+    match tab {
+        "history" => "History",
+        "blocklist" => "Blocklist",
+        "misgrabs" => "Misgrabs",
+        "rss" => "RSS",
+        _ => "Queue",
+    }
+}
+
 fn normalize_tab(tab: Option<String>) -> String {
     match tab.as_deref() {
         Some("history") => "history".to_string(),
         Some("blocklist") => "blocklist".to_string(),
+        Some("misgrabs") => "misgrabs".to_string(),
+        Some("rss") => "rss".to_string(),
         _ => "queue".to_string(),
     }
 }
@@ -469,9 +526,25 @@ pub async fn downloads_page(
         Vec::new()
     };
 
+    let misgrab_entries = if tab == "misgrabs" {
+        grabbed_torrents::list_misgrabs(&state.db, &title_language)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let rss = if tab == "rss" {
+        Some(rss_view(&state, params.before_id).await)
+    } else {
+        None
+    };
+
     let template = DownloadsTemplate {
         page: "downloads".to_string(),
         tab,
+        misgrab_entries,
+        rss,
         queue,
         queue_error,
         queue_pointer,
@@ -721,9 +794,15 @@ mod tests {
     }
 
     async fn queue_page(state: &AppState) -> String {
-        downloads_page(State(state.clone()), Query(DownloadsQuery { tab: None }))
-            .await
-            .0
+        downloads_page(
+            State(state.clone()),
+            Query(DownloadsQuery {
+                tab: None,
+                before_id: None,
+            }),
+        )
+        .await
+        .0
     }
 
     // Rows and the notice together when one client fails, and never
@@ -1340,5 +1419,67 @@ mod tests {
             "2",
             "client two's row carries client one's id, so its Remove deletes client one's copy"
         );
+    }
+
+    async fn activity_page(state: &AppState, address: &str) -> String {
+        let query = Query::try_from_uri(&address.parse().unwrap()).unwrap();
+        downloads_page(State(state.clone()), query).await.0
+    }
+
+    /// The RSS tab shows a page of decisions, newest first, and a way to
+    /// the older ones only when there are any.
+    #[tokio::test]
+    async fn the_rss_tab_goes_through_the_decisions_a_page_at_a_time() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let add = async |n: usize| {
+            let decision = rss::DecisionRecord {
+                item_key: &format!("item-{n}"),
+                title: &format!("Release {n}."),
+                link: "",
+                series_id: None,
+                series_title: "",
+                group_name: "",
+                is_batch: false,
+                decision: "skipped",
+                reason: "",
+                source: "",
+                source_id: None,
+            };
+            rss::record_decision(&state.db, decision).await.unwrap();
+        };
+        for n in 1..=RSS_PAGE_SIZE {
+            add(n).await;
+        }
+        let page = activity_page(&state, "/downloads?tab=rss").await;
+        assert_eq!(page.matches("data-state=").count(), RSS_PAGE_SIZE);
+        assert!(!page.contains("before_id="), "a full page and no more");
+
+        add(RSS_PAGE_SIZE + 1).await;
+        let page = activity_page(&state, "/downloads?tab=rss").await;
+        assert_eq!(page.matches("data-state=").count(), RSS_PAGE_SIZE);
+        assert!(
+            !page.contains(">Release 1.<"),
+            "the oldest is over the page"
+        );
+        let (_, cursor) = page.split_once("/downloads?tab=rss&before_id=").unwrap();
+        let (cursor, _) = cursor.split_once('"').unwrap();
+        let older = format!("/downloads?tab=rss&before_id={cursor}");
+        let page = activity_page(&state, &older).await;
+        assert_eq!(page.matches("data-state=").count(), 1);
+        assert!(page.contains(">Release 1.<"));
+    }
+
+    #[tokio::test]
+    async fn the_rss_tab_says_when_the_sync_is_off() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        for on in [true, false] {
+            let cfg = config::Config {
+                rss_master_enabled: on,
+                ..Default::default()
+            };
+            config::save_config(&state.db, &cfg).await.unwrap();
+            let page = activity_page(&state, "/downloads?tab=rss").await;
+            assert_eq!(page.contains("RSS sync is off."), !on);
+        }
     }
 }

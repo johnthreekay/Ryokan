@@ -79,20 +79,35 @@ async fn qbit(removes: bool) -> MockServer {
     server
 }
 
-/// What was found, each with a link to a place that exists.
+/// What was found, each with a link to a place the page it opens has.
 fn found(issues: &[Issue]) -> Vec<(&'static str, Level)> {
+    macro_rules! page {
+        ($address:literal, $($template:literal),+) => {
+            ($address, concat!($(include_str!(concat!("../../../templates/partials/", $template))),+))
+        };
+    }
     let pages = [
-        include_str!("../../../templates/system.html"),
-        include_str!("../../../templates/partials/system/notifications/list.html"),
-        include_str!("../../../templates/partials/settings/general.html"),
-        include_str!("../../../templates/partials/settings/integrations.html"),
-        include_str!("../../../templates/partials/settings/indexers.html"),
-        include_str!("../../../templates/partials/settings/indexers/list.html"),
-        include_str!("../../../templates/partials/settings/download_clients/list.html"),
+        page!("/settings?tab=library", "settings/library.html"),
+        page!(
+            "/settings?tab=downloads",
+            "settings/download_clients/list.html"
+        ),
+        page!(
+            "/settings?tab=indexers",
+            "settings/indexers.html",
+            "settings/indexers/list.html"
+        ),
+        page!("/settings?tab=grabbing", "settings/grabbing.html"),
+        page!("/settings?tab=integrations", "settings/integrations.html"),
+        page!(
+            "/settings?tab=notifications",
+            "settings/notifications/list.html"
+        ),
+        page!("/system?tab=backup", "system/backup_settings.html"),
     ];
     for issue in issues {
         let href = &issue.link.as_ref().unwrap().href;
-        let Some((_, id)) = href.split_once('#') else {
+        let Some((address, id)) = href.split_once('#') else {
             continue;
         };
         let itself = format!("id=\"{id}\"");
@@ -100,9 +115,8 @@ fn found(issues: &[Issue]) -> Vec<(&'static str, Level)> {
             .rsplit_once('-')
             .map_or(itself.clone(), |(row, _)| format!("id=\"{row}-{{{{"));
         assert!(
-            pages
-                .iter()
-                .any(|page| page.contains(&itself) || page.contains(&of_a_row)),
+            pages.iter().any(|(page, template)| *page == address
+                && (template.contains(&itself) || template.contains(&of_a_row))),
             "{href}"
         );
     }
@@ -497,7 +511,7 @@ async fn a_look_publishes_the_worst_first() {
     assert!(badly);
 
     let page = crate::handlers::system::health_page_for_test(&state).await;
-    let link = "<a href=\"/settings?tab=general#media_root\"";
+    let link = "<a href=\"/settings?tab=library#media_root\"";
     assert!(page.contains(link), "{page}");
     assert!(
         page.contains("side-count-error"),

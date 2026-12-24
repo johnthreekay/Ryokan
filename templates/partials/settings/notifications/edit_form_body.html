@@ -1,12 +1,12 @@
 {% import "ui.html" as ui %}
-{# The Edit provider dialog's body (`GET /system/notifications/{id}/edit-form`):
+{# The Edit provider dialog's body (`GET /settings/notifications/{id}/edit-form`):
    add_form_body.html pre-filled, with a hidden `id`. The field group for
    `row.kind` is server-rendered; system.js handles later kind changes. Secrets
    are write-only: blank keeps the stored value, and Clear posts the `__CLEAR__`
    sentinel. Keep in step with add_form_body.html. #}
-<form method="post" action="/system/notifications/upsert"
+<form method="post" action="/settings/notifications/upsert"
       class="notif-modal-form"
-      hx-post="/system/notifications/upsert"
+      hx-post="/settings/notifications/upsert"
       hx-target="#notif-section"
       hx-swap="outerHTML">
     <input type="hidden" name="id" value="{{ row.id }}">
@@ -88,7 +88,7 @@
             {% let kodi = &row.kodi %}
             {% let kodi_has_password = row.kodi_has_password %}
             {%- let kodi_prefix %}notif-edit-kodi-{{ row.id }}{% endlet -%}
-{%~ include "partials/system/notifications/kodi_fields.html" ~%}
+{%~ include "partials/settings/notifications/kodi_fields.html" ~%}
         </div>
 
         <div data-notif-field-group="script"{% if row.kind != "script" %} style="display:none"{% endif %}>

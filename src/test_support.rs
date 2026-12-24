@@ -1272,6 +1272,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/library/recycle",
                 get(crate::handlers::library::recycle::page),
             )
+            .route(
+                "/library/needs-review",
+                get(crate::handlers::library::pages::needs_review_page),
+            )
             // Library Import's start form and its folder picker
             // (`tests/browser/import-browse.spec.js`).
             .route(
@@ -1327,21 +1331,25 @@ window.addEventListener('DOMContentLoaded', function () {
                     .post(crate::handlers::system::debug_settings_submit),
             )
             .route(
+                "/system/backup/settings",
+                post(crate::handlers::system::backup::settings_submit),
+            )
+            .route(
                 "/system/health/check",
                 post(crate::handlers::system::health_check_form),
             )
             // The notification dialogs (`notification-kinds.spec.js`).
             .route(
-                "/system/notifications/upsert",
-                post(crate::handlers::system::notifications::notifications_upsert),
+                "/settings/notifications/upsert",
+                post(crate::handlers::settings::notifications::notifications_upsert),
             )
             .route(
-                "/system/notifications/{id}/edit-form",
-                get(crate::handlers::system::notifications::notifications_edit_form),
+                "/settings/notifications/{id}/edit-form",
+                get(crate::handlers::settings::notifications::notifications_edit_form),
             )
             .route(
-                "/system/notifications/add-form",
-                get(crate::handlers::system::notifications::notifications_add_form),
+                "/settings/notifications/add-form",
+                get(crate::handlers::settings::notifications::notifications_add_form),
             )
             // Inside the protected layer, as in `main.rs`: the auth
             // middleware reads the cookie before logout clears it.
@@ -1352,8 +1360,20 @@ window.addEventListener('DOMContentLoaded', function () {
                 post(crate::handlers::settings::settings_general_submit),
             )
             .route(
-                "/settings/general/media-root/accept",
-                post(crate::handlers::settings::settings_media_root_accept),
+                "/settings/library",
+                post(crate::handlers::settings::library::submit),
+            )
+            .route(
+                "/settings/library/media-root/accept",
+                post(crate::handlers::settings::library::accept_media_root),
+            )
+            .route(
+                "/settings/grabbing",
+                post(crate::handlers::settings::grabbing::submit),
+            )
+            .route(
+                "/settings/groups/preferences",
+                post(crate::handlers::settings::release_groups::submit),
             )
             .route(
                 "/settings/quality",

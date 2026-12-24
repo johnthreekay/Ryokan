@@ -16,7 +16,7 @@ BD is the canonical reference and WEB sits a notch below, matching community pre
 
 ## Classifier confidence loop
 
-`episode_quality_tags` carries `classification_confidence`, `needs_review`, and `manual_override` columns alongside the verdict. When the layers don't agree strongly enough, the row is written with `needs_review = 1` and shows up on `/library/review`.
+`episode_quality_tags` carries `classification_confidence`, `needs_review`, and `manual_override` columns alongside the verdict. When the layers don't agree strongly enough, the row is written with `needs_review = 1` and shows up on `/library/needs-review`.
 
 Setting a manual override via `/api/library/manual-override` writes `manual_override = 1` and clears `needs_review`. **The upgrade sweep skips rows with `manual_override = 1`** — a pinned classification is never silently re-graded by a later reclassification pass.
 

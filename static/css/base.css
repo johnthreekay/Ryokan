@@ -373,11 +373,6 @@ textarea {
     .content {
         padding: 24px 14px 80px;
     }
-    .rss-table-controls input,
-    .rss-table-controls select {
-        flex: 1 1 0;
-        min-width: 0;
-    }
 }
 
 .content {
@@ -796,7 +791,8 @@ input[type="file"]::file-selector-button:hover {
 }
 
 /* The panel's gap parts its cards; a card margin on top doubles it. */
-.rss-panel > .cf-section {
+.rss-panel > .cf-section,
+.rss-panel > .settings-form > .cf-section:last-child {
     margin-bottom: 0;
 }
 
@@ -956,48 +952,6 @@ input[type="file"]::file-selector-button:hover {
     }
     .stack-caption {
         display: inline;
-    }
-}
-
-.rss-table-controls {
-    display: flex;
-    gap: 12px;
-    align-items: center;
-    margin: 0 0 12px;
-}
-
-/* Same look as `.settings-input` and `.folder-select`. */
-.rss-table-controls input,
-.rss-table-controls select {
-    background-color: var(--bg);
-    border: 1px solid var(--border);
-    color: var(--text);
-    border-radius: var(--radius);
-    padding: 10px 30px 10px 12px; /* right: chevron room */
-    font-size: 14px;
-    font-family: var(--font-body);
-    transition: border-color 0.15s;
-}
-
-.rss-table-controls input:focus,
-.rss-table-controls select:focus {
-    outline: none;
-    border-color: var(--accent);
-}
-
-.rss-table-controls input {
-    flex: 1 1 320px;
-}
-
-/* On a phone the box and the list each take a line, or the list is
-   squeezed to its arrow. */
-@media (max-width: 640px) {
-    .rss-table-controls {
-        flex-wrap: wrap;
-    }
-    .rss-table-controls input,
-    .rss-table-controls select {
-        flex: 1 1 100%;
     }
 }
 

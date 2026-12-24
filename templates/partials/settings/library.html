@@ -1,0 +1,74 @@
+{% import "ui.html" as ui %}
+        {% call ui::card("Folder") %}
+            {% call ui::field("Media root path", for_id = "media_root", field_hint = "In Docker, a path inside the container.") %}
+                <input type="text" name="media_root" id="media_root" value="{{ config.media_root }}" placeholder="/srv/media/anime">
+            {% endcall %}
+        {% endcall %}
+
+        {% call ui::card("Post-Processing") %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Enable post-processing", "Imports finished downloads into the media library.") %}
+                    <input type="checkbox" name="post_processing_enabled" id="post_processing_enabled" {% if config.post_processing_enabled %}checked{% endif %}>
+                {% endcall %}
+            </div>
+            {% call ui::field("File operation mode", for_id = "post_processing_mode", field_hint = "Hardlink keeps seeding and uses no extra space, but needs the downloads and the library on one filesystem. Move stops seeding.") %}
+                <select name="post_processing_mode" id="post_processing_mode">
+                    <option value="hardlink" {% if config.post_processing_mode == "hardlink" %}selected{% endif %}>Hardlink (recommended)</option>
+                    <option value="copy" {% if config.post_processing_mode == "copy" %}selected{% endif %}>Copy</option>
+                    <option value="move" {% if config.post_processing_mode == "move" %}selected{% endif %}>Move</option>
+                </select>
+            {% endcall %}
+            {% call ui::field("Give up on stuck imports after (hours)", for_id = "import_stall_hours", field_hint = "The download is then marked failed and <a href=\"/downloads?tab=blocklist\">blocklisted</a>. Set to 0 to keep trying.") %}
+                <input type="number" min="0" max="720" required name="import_stall_hours" id="import_stall_hours" value="{{ config.import_stall_hours }}">
+            {% endcall %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Import subtitle files") %}
+                    <input type="checkbox" name="import_extra_files" id="import_extra_files" {% if config.import_extra_files %}checked{% endif %}>
+                {% endcall %}
+            </div>
+            {% call ui::field("Subtitle file extensions", for_id = "extra_file_extensions") %}
+                <input type="text" name="extra_file_extensions" id="extra_file_extensions" value="{{ config.extra_file_extensions }}" placeholder="srt,ass">
+            {% endcall %}
+        {% endcall %}
+
+        <div class="cf-section" id="naming-settings">
+            <h3>File naming</h3>
+            {% for f in naming.fields %}
+            <div class="form-group naming-field">
+                <label for="{{ f.input_name }}">{{ f.label }}</label>
+                <div class="naming-input-row">
+                    <input type="text" name="{{ f.input_name }}" id="{{ f.input_name }}" value="{{ f.value }}" data-naming-default="{{ f.default }}" spellcheck="false" autocomplete="off">
+                    <button type="button" class="btn btn-secondary naming-reset" data-naming-reset="{{ f.input_name }}">Reset</button>
+                </div>
+                <div class="naming-preview{% if f.error.is_some() %} naming-preview-error{% endif %}" data-naming-preview="{{ f.input_name }}">{% if let Some(e) = f.error %}{{ e }}{% else %}{{ f.preview }}{% endif %}</div>
+                <span class="form-hint">{{ f.hint }}</span>
+            </div>
+            {% endfor %}
+            {% call ui::field("Sample") %}
+                <div class="naming-path" data-naming-path>{{ naming.path_preview }}</div>
+                {% if let Some(w) = naming.path_warning %}
+                <span class="form-hint naming-warning" data-naming-warning>{{ w }}</span>
+                {% else %}
+                <span class="form-hint naming-warning" data-naming-warning hidden></span>
+                {% endif %}
+            {% endcall %}
+            <details class="naming-tokens">
+                <summary>Tokens</summary>
+                <table class="naming-token-table">
+                    <tbody>
+                    {% for t in naming.tokens %}
+                        <tr><td><code>{{ t.token }}</code></td><td>{{ t.what }}</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </details>
+        </div>
+
+        {% call ui::card("Recycle Bin") %}
+            {% call ui::field("Recycle bin path", for_id = "recycle_bin_path", field_hint = "Best on the same filesystem as the media library. Empty turns the <a href=\"/library/recycle\">Recycle Bin</a> off.") %}
+                <input type="text" name="recycle_bin_path" id="recycle_bin_path" value="{{ config.recycle_bin_path }}" placeholder="/media/anime/.recycle">
+            {% endcall %}
+            {% call ui::field("Purge after (days)", for_id = "recycle_bin_age_days", field_hint = "0 keeps files until you empty the bin.") %}
+                <input type="number" min="0" max="3650" required name="recycle_bin_age_days" id="recycle_bin_age_days" value="{{ config.recycle_bin_age_days }}">
+            {% endcall %}
+        {% endcall %}

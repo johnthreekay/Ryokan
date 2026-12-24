@@ -77,3 +77,31 @@ for (const where of ['/settings?tab=general', '/']) {
     }
   });
 }
+
+test('a_sidebar_too_long_for_the_window_keeps_its_place', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 500 });
+  const nav = page.locator('#app-sidebar');
+  const open = nav.locator('.side-link.active');
+  const scrolled = () => nav.evaluate((el) => el.scrollTop);
+  // Not Playwright's click, which scrolls the sidebar itself.
+  const press = (href) => nav.locator(`a[href="${href}"]`).evaluate((el) => el.click());
+
+  // A page load shows the open entry.
+  await page.goto('/settings?tab=api_keys');
+  await assertHtmxLoaded(page);
+  await expect(open).toHaveText('API Keys');
+  await expect(open).toBeInViewport({ ratio: 1 });
+
+  // A navigation leaves the sidebar where it was.
+  await nav.evaluate((el) => el.scrollTo(0, el.scrollHeight));
+  const from = await scrolled();
+  expect(from).toBeGreaterThan(100);
+  await press('/settings?tab=notifications');
+  await expect(open).toHaveText('Notifications');
+  await expect.poll(scrolled).toBe(from);
+
+  // An open entry above the part in view is scrolled to.
+  await press('/');
+  await expect(open).toHaveText('Library');
+  await expect(open).toBeInViewport({ ratio: 1 });
+});

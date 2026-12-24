@@ -1,4 +1,4 @@
-//! System > Misgrabs actions.
+//! Activity > Misgrabs actions.
 //!
 //! Restore ("that was right"): whitelist the hash so verification never
 //! flags it again and, if the sweep removed the download, re-add it from
@@ -57,7 +57,10 @@ fn respond(is_htmx: bool, ok: bool, id: i64, action: &str, message: &str) -> Res
     } else {
         htmx_aware_redirect(
             false,
-            &format!("/system?tab=misgrabs&msg={}", urlencoding::encode(message)),
+            &format!(
+                "/downloads?tab=misgrabs&msg={}",
+                urlencoding::encode(message)
+            ),
         )
     }
 }
@@ -900,6 +903,6 @@ mod tests {
         let resp = restore_misgrab(State(state), HxRequest(false), Path(12345)).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         let loc = resp.headers().get("Location").unwrap().to_str().unwrap();
-        assert!(loc.starts_with("/system?tab=misgrabs&msg="), "{loc}");
+        assert!(loc.starts_with("/downloads?tab=misgrabs&msg="), "{loc}");
     }
 }

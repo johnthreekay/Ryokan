@@ -3563,7 +3563,7 @@ pub async fn count_recent_misgrabs(db: &SqlitePool, series_id: i64, hours: i64) 
     .unwrap_or(0)
 }
 
-/// A row on the System > Misgrabs tab.
+/// A row on Activity > Misgrabs.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MisgrabEntry {
     pub id: i64,

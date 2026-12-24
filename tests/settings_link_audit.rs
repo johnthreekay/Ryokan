@@ -28,6 +28,12 @@ fn files_under(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
 fn section_templates(tab: &str) -> Option<&'static [&'static str]> {
     Some(match tab {
         "general" => &["general.html", "general_form.html"],
+        "library" => &[
+            "library.html",
+            "library_form.html",
+            "media_root_notice.html",
+        ],
+        "grabbing" => &["grabbing.html", "grabbing_form.html"],
         "integrations" => &[
             "integrations.html",
             "integrations_form.html",
@@ -39,7 +45,12 @@ fn section_templates(tab: &str) -> Option<&'static [&'static str]> {
         "downloads" => &["download_clients.html", "download_clients/"],
         "indexers" => &["indexers.html", "indexers/"],
         "custom_formats" => &["custom_formats.html"],
-        "groups" => &["groups.html"],
+        "groups" => &[
+            "groups.html",
+            "group_preferences.html",
+            "group_preferences_form.html",
+        ],
+        "notifications" => &["notifications.html", "notifications/"],
         "api_keys" => &["api_keys.html", "api_keys_cards.html"],
         _ => return None,
     })
@@ -134,16 +145,16 @@ fn every_link_to_one_setting_names_an_id_its_section_has() {
 
 #[test]
 fn the_scan_reads_the_link_shape() {
-    let text = r##"<a href="/settings?tab=general#media_root">x</a> <a href="/settings?tab=indexers">y</a>
+    let text = r##"<a href="/settings?tab=library#media_root">x</a> <a href="/settings?tab=indexers">y</a>
         '<a href=\"/settings?tab=integrations#sync-exclusions\">z</a>'"##;
     assert_eq!(
         setting_links(text),
         vec![
-            ("general".to_string(), "media_root".to_string()),
+            ("library".to_string(), "media_root".to_string()),
             ("integrations".to_string(), "sync-exclusions".to_string()),
         ]
     );
-    assert_eq!(section_has_id("general", "media_root"), Ok(true));
-    assert_eq!(section_has_id("general", "no_such_setting"), Ok(false));
+    assert_eq!(section_has_id("library", "media_root"), Ok(true));
+    assert_eq!(section_has_id("general", "media_root"), Ok(false));
     assert!(section_has_id("nowhere", "media_root").is_err());
 }

@@ -1190,6 +1190,19 @@ function bindModalKeys(kind, handler) {
         }
     };
 
+    // Reports a run a button started and reloads to show its results. A
+    // run can take minutes and outlive a boosted navigation, so the reload
+    // is only for a button whose page is still showing: elsewhere it would
+    // drop whatever was typed there.
+    window.ryokanReportAndReload = function (btn, toast) {
+        if (!btn.isConnected) {
+            window.ryokanToast(toast);
+            return;
+        }
+        window.ryokanQueueToast(toast);
+        window.location.reload();
+    };
+
     try {
         const raw = sessionStorage.getItem(KEY);
         if (raw) {
@@ -2196,6 +2209,33 @@ window.ryokanCopy = function (text, btn) {
         setOpen(false);
         evt.preventDefault();
     });
+
+    // A navigation brings a new sidebar, scrolled to its top. On a window
+    // too short for its entries it stays where it was, with the open entry
+    // in view. A `scroll` doesn't bubble, so it is caught on the way down.
+    let place = 0;
+    let placed = null;
+    document.addEventListener('scroll', function (evt) {
+        if (evt.target === sidebarEl()) place = evt.target.scrollTop;
+    }, { capture: true, passive: true });
+    function keepPlace() {
+        const bar = sidebarEl();
+        if (!bar || bar === placed) return;
+        placed = bar;
+        // Toasts take their room off the sidebar's height.
+        if (window.__ryokanSizeToasts) window.__ryokanSizeToasts();
+        bar.scrollTop = place;
+        const open = bar.querySelector('.side-link.active');
+        if (!open) return;
+        const box = bar.getBoundingClientRect();
+        const row = open.getBoundingClientRect();
+        const room = row.height;
+        if (row.bottom + room > box.bottom) bar.scrollTop += row.bottom + room - box.bottom;
+        else if (row.top - room < box.top) bar.scrollTop -= box.top + room - row.top;
+    }
+    document.addEventListener('htmx:after:swap', keepPlace);
+    if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', keepPlace);
+    else keepPlace();
 
     // "/" focuses the top bar search (as on GitHub and the *arr apps),
     // except while typing in a field.

@@ -1,4 +1,4 @@
-//! System → Notifications: provider cards with Add / Edit modals, saved
+//! Settings → Notifications: provider cards with Add / Edit modals, saved
 //! by form POST. An htmx save answers with the re-rendered section, a
 //! plain POST with a redirect back to the tab. "Send test" is JSON and
 //! lives in `handlers::notifications`.
@@ -97,7 +97,7 @@ impl ProviderView {
     }
 }
 
-/// Form payload for `POST /system/notifications/upsert`. `id` is None for
+/// Form payload for `POST /settings/notifications/upsert`. `id` is None for
 /// a create. Per-kind fields default, so each kind posts only its own.
 #[derive(Debug, Deserialize)]
 pub struct UpsertForm {
@@ -322,7 +322,7 @@ pub fn parse_webhook_headers(text: &str) -> Result<Vec<(String, String)>, String
     Ok(out)
 }
 
-/// `POST /system/notifications/upsert`: create or update a provider and
+/// `POST /settings/notifications/upsert`: create or update a provider and
 /// its event rows, then rebuild the provider cache.
 pub async fn notifications_upsert(
     State(state): State<AppState>,
@@ -438,10 +438,10 @@ pub async fn notifications_upsert(
         }
         .into_html_ok();
     }
-    htmx_aware_redirect(is_htmx, "/system?tab=notifications&message=Provider+saved").into_response()
+    htmx_aware_redirect(is_htmx, "/settings?tab=notifications&msg=Provider+saved").into_response()
 }
 
-/// `POST /system/notifications/delete`. Its `notification_settings` rows
+/// `POST /settings/notifications/delete`. Its `notification_settings` rows
 /// go by FK cascade.
 pub async fn notifications_delete(
     State(state): State<AppState>,
@@ -473,11 +473,7 @@ pub async fn notifications_delete(
         }
         .into_html_ok();
     }
-    htmx_aware_redirect(
-        is_htmx,
-        "/system?tab=notifications&message=Provider+deleted",
-    )
-    .into_response()
+    htmx_aware_redirect(is_htmx, "/settings?tab=notifications&msg=Provider+deleted").into_response()
 }
 
 /// The webhook `config_json`: applies the blank-keeps and `__CLEAR__`
@@ -699,7 +695,7 @@ async fn persist_matrix(
 /// The notifications section (cards and modals), returned by htmx
 /// upsert / delete.
 #[derive(Template)]
-#[template(path = "partials/system/notifications/list.html")]
+#[template(path = "partials/settings/notifications/list.html")]
 struct NotificationSectionPartial {
     notification_providers: Vec<ProviderView>,
     notification_event_toggles: Vec<EventToggleView>,
@@ -714,7 +710,7 @@ impl NotificationSectionPartial {
 /// The Add modal's body: an empty form with `DEFAULT_ON_EVENT_KINDS`
 /// checked.
 #[derive(Template)]
-#[template(path = "partials/system/notifications/add_form_body.html")]
+#[template(path = "partials/settings/notifications/add_form_body.html")]
 struct NotificationAddFormPartial {
     notification_event_toggles: Vec<EventToggleView>,
 }
@@ -728,7 +724,7 @@ impl NotificationAddFormPartial {
 /// The Edit modal's body, filled from the row. Write-only fields render
 /// blank (see the module docs).
 #[derive(Template)]
-#[template(path = "partials/system/notifications/edit_form_body.html")]
+#[template(path = "partials/settings/notifications/edit_form_body.html")]
 struct NotificationEditFormPartial {
     row: ProviderView,
     notification_event_toggles: Vec<EventToggleView>,
@@ -740,7 +736,7 @@ impl NotificationEditFormPartial {
     }
 }
 
-/// `GET /system/notifications/add-form`: a fresh Add modal body, fetched
+/// `GET /settings/notifications/add-form`: a fresh Add modal body, fetched
 /// when the modal opens.
 pub async fn notifications_add_form(State(state): State<AppState>) -> Response {
     NotificationAddFormPartial {
@@ -749,7 +745,7 @@ pub async fn notifications_add_form(State(state): State<AppState>) -> Response {
     .into_html_ok()
 }
 
-/// `GET /system/notifications/{id}/edit-form`: the Edit modal body, 404
+/// `GET /settings/notifications/{id}/edit-form`: the Edit modal body, 404
 /// when the provider is gone (a stale tab).
 pub async fn notifications_edit_form(
     State(state): State<AppState>,
@@ -779,7 +775,7 @@ fn redirect_with_err(is_htmx: bool, err: &str) -> Response {
     let encoded = urlencoding_encode(err);
     htmx_aware_redirect(
         is_htmx,
-        &format!("/system?tab=notifications&error={encoded}"),
+        &format!("/settings?tab=notifications&err={encoded}"),
     )
     .into_response()
 }
@@ -982,7 +978,7 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        assert!(location.contains("error="), "{location}");
+        assert!(location.contains("err="), "{location}");
         let stored: String =
             sqlx::query_scalar("SELECT CAST(config_json AS TEXT) FROM notification_providers")
                 .fetch_one(&db)
@@ -1213,7 +1209,7 @@ mod tests {
     /// Posts `body` as the page does, and answers the error shown, if any.
     async fn post(state: &AppState, body: &str) -> Option<String> {
         use axum::extract::FromRequest;
-        let request = axum::http::Request::post("/system/notifications/upsert")
+        let request = axum::http::Request::post("/settings/notifications/upsert")
             .header("content-type", "application/x-www-form-urlencoded")
             .body(axum::body::Body::from(body.to_string()))
             .unwrap();
@@ -1224,7 +1220,7 @@ mod tests {
             .to_str()
             .unwrap();
         location
-            .split_once("error=")
+            .split_once("err=")
             .map(|(_, error)| error.to_string())
     }
 

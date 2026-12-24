@@ -3,7 +3,8 @@
 //! `/setup` sends the new user here to set the media root and,
 //! optionally, a media server. Saving turns post-processing on, which is
 //! off by default, so a user who follows setup gets imports. The step can
-//! be skipped, and Settings → General holds the same options later.
+//! be skipped, and Settings → Media Library and Connections hold the same
+//! options later.
 
 use askama::Template;
 use axum::Form;
@@ -77,8 +78,8 @@ pub async fn setup_library_page(State(state): State<AppState>) -> Response {
     render(&cfg, None, false)
 }
 
-/// The media root must be a folder Ryokan can write to. Settings → General
-/// only warns, but here a path that exists only on the host (the usual
+/// The media root must be a folder Ryokan can write to. Settings only
+/// warns, but here a path that exists only on the host (the usual
 /// Docker mistake) would turn on post-processing that fails every import.
 async fn check_media_root(path: &str) -> Result<(), String> {
     if path.is_empty() {

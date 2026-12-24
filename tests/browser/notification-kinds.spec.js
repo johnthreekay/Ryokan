@@ -1,4 +1,4 @@
-// System → Notifications: what the Kind menu does to the form is
+// Settings → Notifications: what the Kind menu does to the form is
 // `bindNotifModalForm` alone (system.js), so handler tests can't see it.
 
 import { test, expect, assertHtmxLoaded } from './harness.js';
@@ -9,7 +9,7 @@ const names = (boxes) => boxes.evaluateAll((all) => all.map((box) => box.name));
 
 test('a_kodi_is_offered_the_events_it_can_use', async ({ app, page }) => {
   await page.setViewportSize({ width: 1280, height: 1000 });
-  await page.goto('/system?tab=notifications');
+  await page.goto('/settings?tab=notifications');
   await assertHtmxLoaded(page);
   await page.locator('.notif-card-add').click();
   const kind = page.locator('#notif-add-kind');
@@ -50,7 +50,7 @@ test('a_kodi_is_offered_the_events_it_can_use', async ({ app, page }) => {
 // The browser refused the save over a field of the kind picked before, which
 // it could not point at: Add did nothing and said nothing.
 test('a_field_of_another_kind_does_not_block_the_save', async ({ app, page }) => {
-  await page.goto('/system?tab=notifications');
+  await page.goto('/settings?tab=notifications');
   await assertHtmxLoaded(page);
   await page.locator('.notif-card-add').click();
   const kind = page.locator('#notif-add-kind');

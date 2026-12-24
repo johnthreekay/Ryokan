@@ -1,5 +1,5 @@
-// Settings around a save. General, Connections and Quality & Releases are
-// each one form saved by the toolbar's Save; `static/js/settings.js` ("A
+// Settings around a save. A section that is one form is saved by the
+// toolbar's Save; `static/js/settings.js` ("A
 // section that is one form") marks unsaved changes, asks before leaving,
 // dims settings another switches off, and toasts the save. Release Groups
 // rows are edited in a dialog. All of it is page script, so only a browser
@@ -82,27 +82,27 @@ test('settings_opens_on_general', async ({ page }) => {
 
 test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app, page }) => {
   await app.seed('config_distinct');
-  await page.goto('/settings?tab=general');
+  await page.goto('/settings?tab=library');
   await assertHtmxLoaded(page);
 
   expect(await page.evaluate(cleanShown), 'nothing is unsaved on arrival').toBe(true);
 
   const before = (await getConfig(app)).import_stall_hours;
-  await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 7));
+  await setField(page, 'settings-library-form', 'import_stall_hours', String(before + 7));
   await waitForJsTruthy(page, unsavedShown);
 
   // Typed back to what is saved, there is nothing to save.
-  await setField(page, 'settings-general-form', 'import_stall_hours', String(before));
+  await setField(page, 'settings-library-form', 'import_stall_hours', String(before));
   await waitForJsTruthy(page, cleanShown);
 
   // Saved from the bottom, where the form's banner is out of sight.
-  await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 7));
+  await setField(page, 'settings-library-form', 'import_stall_hours', String(before + 7));
   await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
   await pressSave(page);
   await waitUntilSubstring(page, '#ryokan-toast-stack', 'Settings saved', 5000);
   await waitForJsTruthy(page, cleanShown);
 
-  await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=general`);
+  await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=library`);
   expect((await getConfig(app)).import_stall_hours).toBe(before + 7);
 });
 
@@ -111,39 +111,39 @@ test('unsaved_mark_follows_the_form_and_a_save_says_so_in_a_toast', async ({ app
 // saved". Leaving the page fixes nothing, so then it stays.
 test('a_refused_saves_error_goes_with_its_banner', async ({ app, page }) => {
   await app.seed('config_distinct');
-  await page.goto('/settings?tab=general');
+  await page.goto('/settings?tab=library');
   await assertHtmxLoaded(page);
   const errors = page.locator('#ryokan-toast-stack .ryokan-toast-error');
   const before = (await getConfig(app)).series_folder_format;
 
-  await setField(page, 'settings-general-form', 'series_folder_format', 'Show/Name');
+  await setField(page, 'settings-library-form', 'series_folder_format', 'Show/Name');
   await pressSave(page);
-  await expect(page.locator('#settings-general-region .alert-error')).toBeVisible();
+  await expect(page.locator('#settings-library-region .alert-error')).toBeVisible();
   await expect(errors).toHaveCount(1);
 
-  await setField(page, 'settings-general-form', 'series_folder_format', before);
+  await setField(page, 'settings-library-form', 'series_folder_format', before);
   await pressSave(page);
   await waitUntilSubstring(page, '#ryokan-toast-stack', 'Settings saved', 5000);
   await expect(errors).toHaveCount(0);
 
-  await setField(page, 'settings-general-form', 'series_folder_format', 'Show/Name');
+  await setField(page, 'settings-library-form', 'series_folder_format', 'Show/Name');
   await pressSave(page);
   await expect(errors).toHaveCount(1);
   await page.locator('#app-sidebar a[href="/settings?tab=quality"]').first().click();
   await waitForConfirmModal(page);
   await page.locator('#ryokan-confirm-yes').click();
-  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality & Releases');
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality');
   await expect(errors).toHaveCount(1);
   expect((await getConfig(app)).series_folder_format).toBe(before);
 });
 
 test('leaving_with_unsaved_changes_asks_first', async ({ app, page }) => {
   await app.seed('config_distinct');
-  await page.goto('/settings?tab=general');
+  await page.goto('/settings?tab=library');
   await assertHtmxLoaded(page);
 
   const before = (await getConfig(app)).import_stall_hours;
-  await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 3));
+  await setField(page, 'settings-library-form', 'import_stall_hours', String(before + 3));
   await waitForJsTruthy(page, unsavedShown);
 
   const toQuality = page.locator('#app-sidebar a[href="/settings?tab=quality"]').first();
@@ -155,14 +155,14 @@ test('leaving_with_unsaved_changes_asks_first', async ({ app, page }) => {
 
   // Stay: the page, and what was typed, are still there.
   await page.locator('#ryokan-confirm-no').click();
-  expect(page.url()).toBe(`${app.baseURL}/settings?tab=general`);
+  expect(page.url()).toBe(`${app.baseURL}/settings?tab=library`);
   expect(await page.evaluate(unsavedShown), 'still unsaved after Stay').toBe(true);
 
   // Leave: the link goes through, and nothing was saved.
   await toQuality.click();
   await waitForConfirmModal(page);
   await page.locator('#ryokan-confirm-yes').click();
-  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality & Releases');
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality');
   expect(await page.evaluate(cleanShown), 'the next section starts clean').toBe(true);
   expect((await getConfig(app)).import_stall_hours).toBe(before);
 });
@@ -173,12 +173,12 @@ test('back_and_a_top_bar_search_ask_first_too', async ({ app, page }) => {
   await app.seed('config_distinct');
   await page.goto('/settings?tab=quality');
   await assertHtmxLoaded(page);
-  await page.locator('#app-sidebar a[href="/settings?tab=general"]').first().click();
-  await expect(page.locator('.settings-toolbar h2')).toHaveText('General');
-  const general = `${app.baseURL}/settings?tab=general`;
+  await page.locator('#app-sidebar a[href="/settings?tab=library"]').first().click();
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Media Library');
+  const library = `${app.baseURL}/settings?tab=library`;
 
   const before = (await getConfig(app)).import_stall_hours;
-  await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 3));
+  await setField(page, 'settings-library-form', 'import_stall_hours', String(before + 3));
   await waitForJsTruthy(page, unsavedShown);
 
   // Back, then Stay: the page, its address and what was typed.
@@ -186,8 +186,8 @@ test('back_and_a_top_bar_search_ask_first_too', async ({ app, page }) => {
   await waitForConfirmModal(page);
   await assertModalText(page, 'title', 'Leave without saving?');
   await page.locator('#ryokan-confirm-no').click();
-  await expect(page.locator('.settings-toolbar h2')).toHaveText('General');
-  expect(page.url()).toBe(general);
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Media Library');
+  expect(page.url()).toBe(library);
   expect(await page.evaluate(unsavedShown), 'still unsaved after Stay').toBe(true);
 
   // A search from the top bar, then Stay.
@@ -196,14 +196,14 @@ test('back_and_a_top_bar_search_ask_first_too', async ({ app, page }) => {
   await search.press('Enter');
   await waitForConfirmModal(page);
   await page.locator('#ryokan-confirm-no').click();
-  expect(page.url()).toBe(general);
+  expect(page.url()).toBe(library);
   expect(await page.evaluate(unsavedShown), 'still unsaved after Stay').toBe(true);
 
   // Back, then Leave: the section before, and nothing saved.
   await page.evaluate(() => history.back());
   await waitForConfirmModal(page);
   await page.locator('#ryokan-confirm-yes').click();
-  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality & Releases');
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Quality');
   expect(page.url()).toBe(`${app.baseURL}/settings?tab=quality`);
   expect((await getConfig(app)).import_stall_hours).toBe(before);
 });
@@ -230,11 +230,11 @@ test('system_debug_marks_unsaved_changes_and_asks_before_leaving', async ({ app,
 
 test('a_setting_another_switches_off_is_dimmed_not_disabled', async ({ app, page }) => {
   await app.seed('config_distinct');
-  await page.goto('/settings?tab=general');
+  await page.goto('/settings?tab=library');
 
   const state = () =>
     page.evaluate(() => {
-      const form = document.getElementById('settings-general-form');
+      const form = document.getElementById('settings-library-form');
       const mode = form.elements.post_processing_mode;
       const row = mode.closest('.form-group, .setting-row');
       return {
@@ -264,23 +264,20 @@ test('a_setting_another_switches_off_is_dimmed_not_disabled', async ({ app, page
   expect(s.disabled).toBe(false);
 });
 
-test('minimum_score_and_search_order_save_with_the_quality_form', async ({ app, page }) => {
+test('a_blank_minimum_score_is_saved_as_none', async ({ app, page }) => {
   await app.seed('config_distinct');
   await page.goto('/settings?tab=quality');
   await assertHtmxLoaded(page);
 
   await setField(page, 'settings-quality-form', 'custom_format_minimum_score', '25');
-  await setField(page, 'settings-quality-form', 'search_default_sort', 'date');
   await pressSave(page);
   await waitUntilSubstring(page, '#settings-quality-region [data-ryokan-toast="success"]', 'Settings saved', 5000);
   await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=quality`);
 
   let cfg = await getConfig(app);
   expect(cfg.custom_format_minimum_score).toBe(25);
-  expect(cfg.search_default_sort).toBe('date');
   // The answer shows what was saved.
   await expect(page.locator('#custom_format_minimum_score')).toHaveValue('25');
-  await expect(page.locator('#search_default_sort')).toHaveValue('date');
 
   // Blank is no minimum.
   await setField(page, 'settings-quality-form', 'custom_format_minimum_score', '');
@@ -289,6 +286,18 @@ test('minimum_score_and_search_order_save_with_the_quality_form', async ({ app, 
   await waitForJsTruthy(page, cleanShown);
   cfg = await getConfig(app);
   expect(cfg.custom_format_minimum_score).toBe(-2147483648);
+});
+
+test('the_search_page_order_saves_with_the_grabbing_form', async ({ app, page }) => {
+  await app.seed('config_distinct');
+  await page.goto('/settings?tab=grabbing');
+  await assertHtmxLoaded(page);
+  await setField(page, 'settings-grabbing-form', 'search_default_sort', 'date');
+  await pressSave(page);
+  await waitForJsTruthy(page, cleanShown);
+  await assertHtmxHandledInPlace(page, `${app.baseURL}/settings?tab=grabbing`);
+  expect((await getConfig(app)).search_default_sort).toBe('date');
+  await expect(page.locator('#search_default_sort')).toHaveValue('date');
 });
 
 test('release_group_row_is_edited_from_the_row', async ({ app, page }) => {
@@ -332,8 +341,8 @@ test('release_group_row_is_edited_from_the_row', async ({ app, page }) => {
   );
   expect(neighbor[0].notes, 'the neighbor is untouched').toBe('test seed');
 
-  // The toolbar's Add Group opens the same dialog empty, the name free.
-  await page.locator('.settings-toolbar [data-modal-open="group-edit-modal"]').click();
+  // Add Group opens the same dialog empty, the name free.
+  await page.getByRole('button', { name: 'Add Group' }).click();
   await expect(dialog).toBeVisible();
   await expect(dialog.locator('.modal-header h3')).toHaveText('Add group');
   await expect(name).toHaveValue('');
@@ -418,24 +427,26 @@ test('a_link_to_one_setting_jumps_to_it', async ({ app, page }) => {
   // By a link in the app: a boosted navigation, which loads no page.
   await page.goto('/settings?tab=indexers');
   await assertHtmxLoaded(page);
-  await page.locator('a[href="/settings?tab=general#rss_master_enabled"]').click();
-  await expect(page.locator('.settings-toolbar h2')).toHaveText('General');
-  expect(page.url()).toBe(`${app.baseURL}/settings?tab=general#rss_master_enabled`);
+  await page.locator('a[href="/settings?tab=grabbing#rss_master_enabled"]').click();
+  await expect(page.locator('.settings-toolbar h2')).toHaveText('Grabbing');
+  expect(page.url()).toBe(`${app.baseURL}/settings?tab=grabbing#rss_master_enabled`);
   await expectJumpedTo(page, 'rss_master_enabled');
 
   // A save while the address still names a setting doesn't scroll back.
+  await page.goto('/settings?tab=library#recycle_bin_age_days');
+  await expectJumpedTo(page, 'recycle_bin_age_days');
   await page.evaluate(() => window.scrollTo(0, 0));
   const before = (await getConfig(app)).import_stall_hours;
-  await setField(page, 'settings-general-form', 'import_stall_hours', String(before + 1));
+  await setField(page, 'settings-library-form', 'import_stall_hours', String(before + 1));
   await pressSave(page);
   await waitUntilSubstring(
     page,
-    '#settings-general-region [data-ryokan-toast="success"]',
+    '#settings-library-region [data-ryokan-toast="success"]',
     'Settings saved',
     5000,
   );
   // Wait past the deferred scroll. A warning banner arriving above may
-  // move the page by its own height, no more (the RSS row is >1000px down).
+  // move the page by its own height, no more (the row is >800px down).
   await page.waitForTimeout(150);
   expect(
     await page.evaluate(() => window.scrollY),
@@ -449,7 +460,7 @@ test('a_link_to_one_setting_jumps_to_it', async ({ app, page }) => {
 // and measures instead of reading the computed `position`.
 test('settings_toolbar_stays_under_the_top_bar_on_a_phone', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 700 });
-  await page.goto('/settings?tab=general');
+  await page.goto('/settings?tab=library');
   await assertHtmxLoaded(page);
 
   const bars = () =>
@@ -483,7 +494,7 @@ test('settings_toolbar_stays_under_the_top_bar_on_a_phone', async ({ page }) => 
   expect(down.wider, 'the page is no wider than the screen').toBeLessThanOrEqual(0);
 
   // And a change made down here shows on the Save without scrolling up.
-  await setField(page, 'settings-general-form', 'import_stall_hours', '31');
+  await setField(page, 'settings-library-form', 'import_stall_hours', '31');
   await waitForJsTruthy(page, unsavedShown);
   expect((await bars()).saveInReach).toBe(true);
 });
@@ -496,7 +507,7 @@ for (const [where, size] of [
 ]) {
   test(`save_fills_in_without_moving_${where}`, async ({ page }) => {
     await page.setViewportSize(size);
-    await page.goto('/settings?tab=general');
+    await page.goto('/settings?tab=library');
     await assertHtmxLoaded(page);
 
     const boxes = () =>
@@ -516,7 +527,7 @@ for (const [where, size] of [
 
     expect(await page.evaluate(cleanShown)).toBe(true);
     const flat = await boxes();
-    await setField(page, 'settings-general-form', 'import_stall_hours', '31');
+    await setField(page, 'settings-library-form', 'import_stall_hours', '31');
     await waitForJsTruthy(page, unsavedShown);
     expect(await boxes(), 'filled in, everything is where it was').toEqual(flat);
   });

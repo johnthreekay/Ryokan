@@ -988,8 +988,8 @@ pub async fn setup_submit(
             if let Err(e) = seeded {
                 tracing::warn!(
                     "setup_submit: failed to seed default config row: {e} \
-                     (subform saves will fail until a row exists; \
-                     re-save from Settings → General to recover)"
+                     (settings can't be saved until a row exists; \
+                     saving /setup/library makes one)"
                 );
             }
             let token = session::create_session(&state.db, user_id)

@@ -170,7 +170,7 @@ settings! {
         /// Misgrab guardrails: when the files inside a grab clearly name a
         /// different series, remove the download from the client, blocklist
         /// the release, notify, and search again. Off keeps the download in
-        /// the client and only flags it on System > Misgrabs.
+        /// the client and only flags it on Activity > Misgrabs.
         misgrab_auto_remove: bool = true;
         /// Hours a grab may sit complete in the client with no importable
         /// video before it is marked failed, counted from

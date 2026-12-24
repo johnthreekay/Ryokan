@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::{
     extract::{Path, Query, State},
-    response::{Html, IntoResponse},
+    response::Html,
 };
 use sqlx::SqlitePool;
 
@@ -444,25 +444,39 @@ pub async fn index(
     Html(template.render().unwrap_or_default())
 }
 
-/// `/library/review` is now a System tab (`/system?tab=review`); this
-/// keeps old links working. HTMX callers get `HX-Redirect`, because a
-/// boosted click follows a 3xx inside `fetch` and would leave the old URL
-/// in the address bar over the new page. Other callers get a 308.
-pub async fn needs_review_page(
-    req: axum::http::Request<axum::body::Body>,
-) -> axum::response::Response {
-    let is_htmx = req
-        .headers()
-        .get("HX-Request")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if is_htmx {
-        crate::handlers::responses::htmx_aware_redirect(true, "/system?tab=review")
-    } else {
-        // A 308, not the helper's 303, so caches treat it as permanent.
-        axum::response::Redirect::permanent("/system?tab=review").into_response()
-    }
+#[derive(Template)]
+#[template(path = "needs_review.html")]
+struct NeedsReviewTemplate {
+    page: String,
+    review_entries: Vec<crate::models::episode_tags::NeedsReviewEntry>,
+    title_language: String,
+}
+
+/// `GET /library/needs-review`: the episodes whose source or resolution
+/// Ryokan is unsure of. Not `/library/review`: older versions answered
+/// that with a permanent redirect to System, which browsers remember.
+pub async fn needs_review_page(State(state): State<AppState>) -> Html<String> {
+    let mut review_entries = crate::models::episode_tags::get_needs_review(&state.db)
+        .await
+        .unwrap_or_default();
+    super::reconcile::populate_series_cover_urls(
+        &state.db,
+        &mut review_entries,
+        |e| e.series_id,
+        |entry, url| entry.cover_url = url,
+    )
+    .await;
+    let title_language = crate::models::config::get_config(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| "english".to_string(), |c| c.title_language);
+    let template = NeedsReviewTemplate {
+        page: "library_review".to_string(),
+        review_entries,
+        title_language,
+    };
+    Html(template.render().unwrap_or_default())
 }
 
 pub async fn series_detail(

@@ -720,7 +720,7 @@ async fn async_main() {
     let protected_routes = Router::new()
         .route("/", get(handlers::library::pages::index))
         .route(
-            "/library/review",
+            "/library/needs-review",
             get(handlers::library::pages::needs_review_page),
         )
         .route("/library/recycle", get(handlers::library::recycle::page))
@@ -998,14 +998,25 @@ async fn async_main() {
                 .post(handlers::settings::setup_library::setup_library_submit),
         )
         // Each Settings tab posts only its own fields to its own route.
-        // The `/settings` POST above is the old all-fields endpoint.
         .route(
             "/settings/general",
             post(handlers::settings::settings_general_submit),
         )
         .route(
-            "/settings/general/media-root/accept",
-            post(handlers::settings::settings_media_root_accept),
+            "/settings/library",
+            post(handlers::settings::library::submit),
+        )
+        .route(
+            "/settings/library/media-root/accept",
+            post(handlers::settings::library::accept_media_root),
+        )
+        .route(
+            "/settings/grabbing",
+            post(handlers::settings::grabbing::submit),
+        )
+        .route(
+            "/settings/groups/preferences",
+            post(handlers::settings::release_groups::submit),
         )
         // Naming template preview. Saves nothing.
         .route(
@@ -1023,6 +1034,10 @@ async fn async_main() {
         .route(
             "/api/tasks/backup",
             post(handlers::system::backup::api_backup_run),
+        )
+        .route(
+            "/system/backup/settings",
+            post(handlers::system::backup::settings_submit),
         )
         .route(
             "/system/backup/run",
@@ -1148,20 +1163,20 @@ async fn async_main() {
         // Notification providers. Upsert and delete rebuild the provider
         // cache themselves.
         .route(
-            "/system/notifications/upsert",
-            post(handlers::system::notifications::notifications_upsert),
+            "/settings/notifications/upsert",
+            post(handlers::settings::notifications::notifications_upsert),
         )
         .route(
-            "/system/notifications/delete",
-            post(handlers::system::notifications::notifications_delete),
+            "/settings/notifications/delete",
+            post(handlers::settings::notifications::notifications_delete),
         )
         .route(
-            "/system/notifications/{id}/edit-form",
-            get(handlers::system::notifications::notifications_edit_form),
+            "/settings/notifications/{id}/edit-form",
+            get(handlers::settings::notifications::notifications_edit_form),
         )
         .route(
-            "/system/notifications/add-form",
-            get(handlers::system::notifications::notifications_add_form),
+            "/settings/notifications/add-form",
+            get(handlers::settings::notifications::notifications_add_form),
         )
         .route(
             "/settings/download-clients/{id}/edit-form",

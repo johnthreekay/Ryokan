@@ -1,4 +1,4 @@
-//! Live preview for Settings → General → File naming. Rendered by the
+//! Live preview for Settings → Media Library → File naming. Rendered by the
 //! same `services::naming` functions the save validates with, so there is
 //! no JS copy of the rules to drift.
 

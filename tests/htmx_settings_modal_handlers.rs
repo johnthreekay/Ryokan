@@ -17,7 +17,7 @@ use ryokan::handlers::settings::indexers::{
     AddFormQuery, IndexerStatelessTestForm, settings_indexers_add_form,
     settings_indexers_edit_form, settings_indexers_test_stateless,
 };
-use ryokan::handlers::system::notifications::notifications_add_form;
+use ryokan::handlers::settings::notifications::notifications_add_form;
 use ryokan::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use ryokan::test_support::{build_test_app_state, in_memory_pool};
 
@@ -208,7 +208,7 @@ async fn an_add_dialogs_button_is_off_while_its_save_is_out() {
     let state = build_test_app_state(in_memory_pool().await, None);
     let forms = [
         (
-            "/system/notifications/upsert",
+            "/settings/notifications/upsert",
             notifications_add_form(State(state.clone())).await,
         ),
         (

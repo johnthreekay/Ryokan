@@ -660,13 +660,13 @@ test('a_link_answered_after_its_page_was_left_reloads_nothing', async ({ page })
   await expect(dialog.locator('[data-ext-paste-submit]')).toHaveText(/Linking/);
   await page.keyboard.press('Escape');
   await clickSidebarLink(page, '/settings', '/settings');
-  const field = page.locator('[name="rss_interval_minutes"]');
-  await field.fill('77');
+  const field = page.locator('#title_language');
+  await field.selectOption('native');
 
   held.open();
   await expect(page.locator('#ryokan-toast-stack')).toContainText('AniList account linked');
   await settle(page);
-  await expect(field, 'the page was not loaded again').toHaveValue('77');
+  await expect(field, 'the page was not loaded again').toHaveValue('native');
 });
 
 test('a_link_refused_after_its_dialog_was_opened_again_is_a_toast', async ({ page }) => {

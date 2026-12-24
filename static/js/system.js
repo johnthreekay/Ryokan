@@ -195,64 +195,6 @@ window.ryokanRegisterPageInit('system-logs-poll', {
     },
 });
 
-// ── RSS tab ─────────────────────────────────────────────────────────────
-
-function filterRssRows() {
-    const search = (document.getElementById('rss-filter-search')?.value || '').toLowerCase().trim();
-    const decision = document.getElementById('rss-filter-decision')?.value || 'all';
-    const rows = document.querySelectorAll('#rss-decision-table tbody tr');
-    rows.forEach(row => {
-        const text = (row.dataset.rssText || '').toLowerCase();
-        const rowDecision = row.dataset.rssDecision || '';
-        const matchesDecision = decision === 'all' || rowDecision === decision;
-        const matchesSearch = !search || text.includes(search);
-        row.style.display = (matchesDecision && matchesSearch) ? '' : 'none';
-    });
-}
-
-// Report a button-started run and reload to show its results. A run can
-// take minutes and outlive a boosted navigation, so only reload if the
-// button's page is still showing (the queued toast survives the reload).
-// Elsewhere, just toast: a reload would drop whatever was typed there.
-function reportAndReload(btn, toast) {
-    if (!btn.isConnected) {
-        window.ryokanToast(toast);
-        return;
-    }
-    window.ryokanQueueToast(toast);
-    window.location.reload();
-}
-
-function runRssSync(btn) {
-    btn.disabled = true;
-    window.ryokanToast({kind: 'info', title: 'RSS sync running', body: 'Checking the feed for new episodes.'});
-    // Leaving the page ends this request silently (base.js); the sync
-    // runs on detached on the server.
-    fetch('/api/rss/sync', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-    })
-        .then(async r => {
-            const data = await r.json();
-            if (!r.ok) throw new Error(data.message || 'RSS sync failed');
-            setTimeout(() => reportAndReload(btn, {
-                kind: 'success',
-                title: 'RSS sync complete',
-                body: data.message || 'Feed checked.',
-            }), 600);
-        })
-        .catch(err => {
-            window.ryokanToast({
-                kind: 'error',
-                title: 'RSS sync failed',
-                body: err && err.message ? err.message : 'Unknown error',
-            });
-        })
-        .finally(() => {
-            btn.disabled = false;
-        });
-}
-
 // ── Scheduled tasks tab ─────────────────────────────────────────────────
 
 function forceRunTask(btn, taskKey) {
@@ -290,19 +232,19 @@ function forceRunTask(btn, taskKey) {
             // or partly failed) reads as a warning, not a success.
             const good = ok && !(data && data.ok === false);
             if (data && data.message) {
-                reportAndReload(btn, {
+                window.ryokanReportAndReload(btn, {
                     kind: good ? 'success' : (ok ? 'warn' : 'error'),
                     title: good ? 'Task complete' : (ok ? 'Task not completed' : 'Task failed'),
                     body: data.message,
                 });
             } else if (!ok) {
-                reportAndReload(btn, {
+                window.ryokanReportAndReload(btn, {
                     kind: 'error',
                     title: 'Task failed',
                     body: 'The task did not report a reason.',
                 });
             } else {
-                reportAndReload(btn, {
+                window.ryokanReportAndReload(btn, {
                     kind: 'success',
                     title: 'Task complete',
                     body: taskKey + ' finished.',
@@ -427,150 +369,6 @@ async function clearRssHistory(btn) {
         failureTitle: 'Clear failed',
     });
 }
-
-// ── Notifications tab ───────────────────────────────────────────────
-function openNotificationEditModal(id, name) {
-    window.ryokanModal.load(
-        'notif-modal',
-        '/system/notifications/' + encodeURIComponent(id) + '/edit-form',
-        'Editing ' + (name || 'notification provider')
-    );
-}
-function openNotificationAddModal() {
-    window.ryokanModal.load(
-        'notif-modal',
-        '/system/notifications/add-form',
-        'Add notification provider'
-    );
-}
-// Kind switch, clear-secret and Send test, bound on each form loaded
-// into `#notif-modal-body`.
-function bindNotifModalForm(form) {
-    if (!form || form.dataset.ryokanNotifFormBound === '1') return;
-    form.dataset.ryokanNotifFormBound = '1';
-
-    var kindSelect = form.querySelector('[data-notif-kind-select]');
-    if (kindSelect) {
-        // The rows of events the picked kind does nothing with are hidden.
-        var offerEvents = function () {
-            var only = kindSelect.selectedOptions[0].dataset.events;
-            form.querySelectorAll('input[type="checkbox"][name^="event_"]').forEach(function (cb) {
-                var offered = !only || only.split(' ').indexOf(cb.name.slice('event_'.length)) !== -1;
-                cb.closest('.setting-row').style.display = offered ? '' : 'none';
-            });
-            return !!only;
-        };
-        // The browser checks a hidden field too, and then refuses the save
-        // without a word: it has nowhere to say why. A disabled one it skips.
-        var showFields = function () {
-            form.querySelectorAll('[data-notif-field-group]').forEach(function (g) {
-                var picked = g.dataset.notifFieldGroup === kindSelect.value;
-                g.style.display = picked ? '' : 'none';
-                g.querySelectorAll('input, textarea, select').forEach(function (field) { field.disabled = !picked; });
-            });
-        };
-        showFields();
-        offerEvents();
-        kindSelect.addEventListener('change', function () {
-            var k = kindSelect.value;
-            showFields();
-            var fewEvents = offerEvents();
-            // Add form only (no hidden id): a new custom script starts
-            // with only Imported checked, since a script that processes
-            // a file has nothing to do on a grab or failure. A kind with
-            // few events (Kodi) starts with all of them, and its own
-            // switches decide. Other kinds get the form's defaults back.
-            if (!form.querySelector('input[name="id"]')) {
-                form.querySelectorAll('input[type="checkbox"][name^="event_"]').forEach(function (cb) {
-                    if (k === 'script') cb.checked = cb.name === 'event_Imported';
-                    else if (fewEvents) cb.checked = cb.closest('.setting-row').style.display !== 'none';
-                    else cb.checked = cb.defaultChecked;
-                });
-            }
-        });
-    }
-
-    form.querySelectorAll('[data-notif-clear-secret]').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-            var id = btn.getAttribute('data-notif-clear-secret');
-            var input = document.getElementById(id);
-            if (!input) return;
-            input.value = '__CLEAR__';
-            input.placeholder = '[will be cleared on save]';
-            input.type = 'text';   // unmask so the user sees the sentinel
-        });
-    });
-
-    form.querySelectorAll('[data-test-provider]').forEach(function (btn) {
-        btn.addEventListener('click', notifTestClickHandler);
-    });
-}
-// The modal's Send test. Not an arrow function: it reads the button
-// from `this`.
-async function notifTestClickHandler() {
-    var btn = this;
-    var id = btn.getAttribute('data-test-provider');
-    var out = document.getElementById('notif-modal-test-result-' + id);
-    if (out) {
-        out.textContent = 'Sending...';
-        out.className = 'notif-modal-test-result';
-    }
-    try {
-        var r = await fetch('/api/notifications/' + id + '/test', { method: 'POST' });
-        var data = await r.json();
-        if (out) {
-            // A 200 only means the receiver was reached; its own answer
-            // is `status`, and a dead webhook URL gives 401 / 404 / 500.
-            var receiver = Number(data.status || 200);
-            if (r.ok && typeof data.exit_code === 'number') {
-                // A custom script reports its exit code and output. Show
-                // the output's end: that's where a failing script says why.
-                var wrote = data.output ? ': ' + String(data.output).slice(-200) : '';
-                if (data.exit_code === 0) {
-                    out.textContent = 'OK (exit 0)' + wrote;
-                    out.className += ' ok';
-                } else {
-                    out.textContent = 'The script exited with code ' + data.exit_code + wrote;
-                    out.className += ' err';
-                }
-            } else if (r.ok && receiver >= 200 && receiver < 300) {
-                out.textContent = 'OK (' + receiver + ')';
-                out.className += ' ok';
-            } else if (r.ok) {
-                var said = data.body ? ': ' + String(data.body).slice(0, 200) : '';
-                out.textContent = 'The receiver answered ' + receiver + said;
-                out.className += ' err';
-            } else {
-                out.textContent = 'Error: ' + (data.error || data.body || r.statusText);
-                out.className += ' err';
-            }
-        }
-    } catch (e) {
-        if (out) {
-            out.textContent = 'Network error: ' + e.message;
-            out.className += ' err';
-        }
-    }
-}
-// Bound once across re-runs.
-if (!window.__ryokanSystemNotifModule) {
-    window.__ryokanSystemNotifModule = true;
-    document.body.addEventListener('htmx:after:settle', function(ev) {
-        if (ev.target && ev.target.id === 'notif-modal-body') {
-            var form = ev.target.querySelector('form');
-            if (form) bindNotifModalForm(form);
-            var firstInput = ev.target.querySelector('input[type="text"], input[type="url"]');
-            if (firstInput) firstInput.focus();
-        }
-    });
-}
-// A form already in the page (first paint, boosted re-entry) gets no
-// settle event, so bind it here.
-function applyNotifInitialBindings() {
-    document.querySelectorAll('#notif-modal-body form').forEach(bindNotifModalForm);
-}
-window.addEventListener('DOMContentLoaded', applyNotifInitialBindings);
-applyNotifInitialBindings();
 
 // ── Backup tab ──────────────────────────────────────────────────────
 //

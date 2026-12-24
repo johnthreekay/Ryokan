@@ -460,42 +460,6 @@ async fn api_logs_export_today_range_excludes_old_entries() {
     );
 }
 
-// ── truncate_to_page ────────────────────────────────────────────
-//
-// The handler fetches one row past the page to know whether an older page
-// exists. A flipped comparison would offer an Older link to an empty page.
-
-#[derive(Clone)]
-struct Row {
-    id: i64,
-}
-
-#[test]
-fn truncate_to_page_returns_none_at_exact_page_size() {
-    // Exactly `page_size` rows: no older page, no cursor.
-    let entries: Vec<Row> = (1..=200).map(|id| Row { id }).collect();
-    let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
-    assert_eq!(kept.len(), 200);
-    assert_eq!(
-        older, None,
-        "200 rows on a page-size of 200 → no older page (no `+1` extra fetched)"
-    );
-}
-
-#[test]
-fn truncate_to_page_returns_some_when_extra_row_present() {
-    // `page_size + 1` rows: truncate, and the last kept row's id is the
-    // cursor.
-    let entries: Vec<Row> = (1..=201).map(|id| Row { id }).collect();
-    let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
-    assert_eq!(kept.len(), 200);
-    assert_eq!(
-        older,
-        Some(200),
-        "201 rows on a page-size of 200 → cursor is the 200th row's id (the new boundary for `id < cursor`)"
-    );
-}
-
 #[tokio::test]
 async fn api_force_external_sync_no_account_returns_friendly_message() {
     // With no account linked the sync would succeed with nothing done and
@@ -510,18 +474,6 @@ async fn api_force_external_sync_no_account_returns_friendly_message() {
         body.contains("No external account is linked"),
         "no-account message must surface the precise remediation; got: {body}"
     );
-}
-
-#[test]
-fn truncate_to_page_returns_none_for_short_page() {
-    let (kept, older) = truncate_to_page::<Row, _>(vec![], 200, |r| r.id);
-    assert_eq!(kept.len(), 0);
-    assert_eq!(older, None);
-
-    let entries: Vec<Row> = (1..=42).map(|id| Row { id }).collect();
-    let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
-    assert_eq!(kept.len(), 42);
-    assert_eq!(older, None);
 }
 
 // `mark_finished` is an UPDATE, so the task row must exist first, as
@@ -907,6 +859,16 @@ async fn an_unknown_section_goes_on_to_the_one_shown() {
     let boosted = ask("/system?tab=scoring", true).await;
     assert_eq!(boosted.status(), StatusCode::OK);
     assert_eq!(boosted.headers()["hx-redirect"], "/system?tab=health");
+
+    // Sections of 2.5 that are on other pages now.
+    for (old, now) in [
+        ("/system?tab=notifications", "/settings?tab=notifications"),
+        ("/system?tab=misgrabs", "/downloads?tab=misgrabs"),
+        ("/system?tab=rss", "/downloads?tab=rss"),
+        ("/system?tab=review", "/library/needs-review"),
+    ] {
+        assert_eq!(ask(old, false).await.headers()["location"], now);
+    }
 
     for shown in ["/system?tab=tasks", "/system"] {
         let page = ask(shown, false).await;

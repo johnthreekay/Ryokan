@@ -1,21 +1,5 @@
 {% import "ui.html" as ui %}
-        {% call ui::card("Group preferences") %}
-            <div class="form-row">
-                {% call ui::field("Preferred groups", for_id = "preferred_groups", field_hint = "Comma separated. The first scores highest.") %}
-                    <input type="text" name="preferred_groups" id="preferred_groups" value="{{ config.preferred_groups }}" placeholder="SubsPlease, Erai-raws, Judas">
-                {% endcall %}
-                {% call ui::field("Blocked groups", for_id = "blocked_groups", field_hint = "Comma separated. Never grabbed automatically, still listed in interactive search.") %}
-                    <input type="text" name="blocked_groups" id="blocked_groups" value="{{ config.blocked_groups }}" placeholder="EMBER, ASW, randomgroup">
-                {% endcall %}
-            </div>
-            <div class="setting-rows">
-                {% call ui::setting_row("Only grab from preferred groups", "For every automatic grab. Interactive search still lists the other groups.") %}
-                    <input type="checkbox" name="strict_preferred_groups" id="strict_preferred_groups" value="1" {% if config.strict_preferred_groups %}checked{% endif %}>
-                {% endcall %}
-            </div>
-        {% endcall %}
-
-        {% call ui::card("Quality targets") %}
+        {% call ui::card("Preferred releases") %}
             <div class="form-row">
                 {% call ui::field("Preferred source", for_id = "preferred_source", field_hint = "Other sources still match, with a lower score.") %}
                     <select name="preferred_source" id="preferred_source">
@@ -31,6 +15,35 @@
                         <option value="720" {% if config.preferred_resolution == "720" %}selected{% endif %}>720p</option>
                         <option value="480" {% if config.preferred_resolution == "480" %}selected{% endif %}>480p</option>
                     </select>
+                {% endcall %}
+            </div>
+            {% call ui::field("Audio preference", for_id = "prefer_subs") %}
+                <select name="prefer_subs" id="prefer_subs">
+                    <option value="1" {% if config.prefer_subs %}selected{% endif %}>Prefer Subs (skip dubs, penalize dual audio)</option>
+                    <option value="0" {% if !config.prefer_subs %}selected{% endif %}>Prefer Dubs (boost dual audio/dub)</option>
+                </select>
+            {% endcall %}
+            {% call ui::field("Finished series", for_id = "finished_series_quality", field_hint = "What to take once a series has finished airing.") %}
+                <select name="finished_series_quality" id="finished_series_quality">
+                    <option value="same" {% if config.finished_series_quality == "same" %}selected{% endif %}>Same as airing</option>
+                    <option value="prefer_bd" {% if config.finished_series_quality == "prefer_bd" %}selected{% endif %}>Prefer BD (fall back to WEB)</option>
+                    <option value="bd_only" {% if config.finished_series_quality == "bd_only" %}selected{% endif %}>BD only (skip WEB)</option>
+                </select>
+            {% endcall %}
+            {% call ui::field("Minimum Custom Format score", for_id = "custom_format_minimum_score", field_hint = "Automatic search skips releases that score below this.") %}
+                <input type="number" name="custom_format_minimum_score" id="custom_format_minimum_score" value="{{ custom_format_min_score_display }}" step="1" placeholder="No minimum">
+            {% endcall %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Enable SeaDex release boost", "Boost releases <a href=\"https://releases.moe\" target=\"_blank\" rel=\"noopener noreferrer\">releases.moe</a> lists as best. Ignored when a SeaDex Custom Format exists.") %}
+                    <input type="checkbox" name="seadex_enabled" id="seadex_enabled" value="1" {% if config.seadex_enabled %}checked{% endif %}>
+                {% endcall %}
+            </div>
+        {% endcall %}
+
+        {% call ui::card("Upgrades") %}
+            <div class="setting-rows">
+                {% call ui::setting_row("Automatic upgrade search", "Looks for better releases of downloaded episodes once a day.") %}
+                    <input type="checkbox" name="upgrade_search_enabled" id="upgrade_search_enabled" value="1" {% if config.upgrade_search_enabled %}checked{% endif %}>
                 {% endcall %}
             </div>
             <div class="form-row">
@@ -52,17 +65,6 @@
                     </select>
                 {% endcall %}
             </div>
-            {% call ui::field("Propers and repacks", for_id = "proper_policy", field_hint = "A v2, PROPER or REPACK from the same group replaces the file.") %}
-                <select name="proper_policy" id="proper_policy">
-                    <option value="prefer_and_upgrade" {% if config.proper_policy == "prefer_and_upgrade" %}selected{% endif %}>Prefer and upgrade</option>
-                    <option value="do_not_upgrade" {% if config.proper_policy == "do_not_upgrade" %}selected{% endif %}>Prefer, do not upgrade</option>
-                    <option value="do_not_prefer" {% if config.proper_policy == "do_not_prefer" %}selected{% endif %}>Do not prefer</option>
-                </select>
-            {% endcall %}
-            {# The floor automatic search applies. #}
-            {% call ui::field("Minimum Custom Format score", for_id = "custom_format_minimum_score", field_hint = "Automatic search skips releases that score below this.") %}
-                <input type="number" name="custom_format_minimum_score" id="custom_format_minimum_score" value="{{ custom_format_min_score_display }}" step="1" placeholder="No minimum">
-            {% endcall %}
             <div class="form-row">
                 {% call ui::field("Upgrade until Custom Format score", for_id = "custom_format_cutoff_score", field_hint = "A file at the quality cutoff is still upgraded for a higher score until it scores this.") %}
                     <input type="number" name="custom_format_cutoff_score" id="custom_format_cutoff_score" value="{{ config.custom_format_cutoff_score }}" step="1">
@@ -71,45 +73,11 @@
                     <input type="number" name="custom_format_upgrade_increment" id="custom_format_upgrade_increment" value="{{ config.custom_format_upgrade_increment }}" min="1" step="1">
                 {% endcall %}
             </div>
-            {% call ui::field("Finished series", for_id = "finished_series_quality", field_hint = "What to take once a series has finished airing.") %}
-                <select name="finished_series_quality" id="finished_series_quality">
-                    <option value="same" {% if config.finished_series_quality == "same" %}selected{% endif %}>Same as airing</option>
-                    <option value="prefer_bd" {% if config.finished_series_quality == "prefer_bd" %}selected{% endif %}>Prefer BD (fall back to WEB)</option>
-                    <option value="bd_only" {% if config.finished_series_quality == "bd_only" %}selected{% endif %}>BD only (skip WEB)</option>
+            {% call ui::field("Propers and repacks", for_id = "proper_policy", field_hint = "A v2, PROPER or REPACK from the same group replaces the file.") %}
+                <select name="proper_policy" id="proper_policy">
+                    <option value="prefer_and_upgrade" {% if config.proper_policy == "prefer_and_upgrade" %}selected{% endif %}>Prefer and upgrade</option>
+                    <option value="do_not_upgrade" {% if config.proper_policy == "do_not_upgrade" %}selected{% endif %}>Prefer, do not upgrade</option>
+                    <option value="do_not_prefer" {% if config.proper_policy == "do_not_prefer" %}selected{% endif %}>Do not prefer</option>
                 </select>
             {% endcall %}
         {% endcall %}
-
-        {% call ui::card("Scoring &amp; boosts") %}
-            {% call ui::field("Audio preference", for_id = "prefer_subs") %}
-                <select name="prefer_subs" id="prefer_subs">
-                    <option value="1" {% if config.prefer_subs %}selected{% endif %}>Prefer Subs (skip dubs, penalize dual audio)</option>
-                    <option value="0" {% if !config.prefer_subs %}selected{% endif %}>Prefer Dubs (boost dual audio/dub)</option>
-                </select>
-            {% endcall %}
-            <div class="setting-rows">
-                {% call ui::setting_row("Automatic upgrade search", "Looks for better releases of downloaded episodes once a day.") %}
-                    <input type="checkbox" name="upgrade_search_enabled" id="upgrade_search_enabled" value="1" {% if config.upgrade_search_enabled %}checked{% endif %}>
-                {% endcall %}
-                {% call ui::setting_row("Enable SeaDex release boost", "Boost releases <a href=\"https://releases.moe\" target=\"_blank\" rel=\"noopener noreferrer\">releases.moe</a> lists as best. Ignored when a SeaDex Custom Format exists.") %}
-                    <input type="checkbox" name="seadex_enabled" id="seadex_enabled" value="1" {% if config.seadex_enabled %}checked{% endif %}>
-                {% endcall %}
-            </div>
-        {% endcall %}
-
-        {% call ui::card("Search defaults") %}
-            {# Global search defaults; a series' own overrides win. The tokens
-               reach every indexer (Nyaa, torznab, newznab). The Nyaa-only
-               uploader restriction is on the Nyaa card (Indexers tab). #}
-            {% call ui::field("Default custom query tokens", for_id = "default_custom_query_tokens", field_hint = "Added to every search. A series can set its own.") %}
-                <input type="text" name="default_custom_query_tokens" id="default_custom_query_tokens" value="{{ config.default_custom_query_tokens }}" placeholder="bd 1080p">
-            {% endcall %}
-            {% call ui::field("Search page order", for_id = "search_default_sort") %}
-                <select name="search_default_sort" id="search_default_sort">
-                    {% for c in search_sorts %}
-                    <option value="{{ c.slug }}"{% if c.selected %} selected{% endif %}>{{ c.label }}</option>
-                    {% endfor %}
-                </select>
-            {% endcall %}
-        {% endcall %}
-

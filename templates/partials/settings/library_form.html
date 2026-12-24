@@ -1,0 +1,23 @@
+{# Settings, Media Library: the same shape as general_form.html, posting only
+   its own fields to `/settings/library`. #}
+<div id="settings-library-region">
+    {% if let Some(msg) = message %}
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Media Library" hidden>{{ msg }}</div>
+    {% endif %}
+    {# A warning beside a save that went through. It stays until the next save;
+       the confirmation is the toast alone. #}
+    {% if let Some(warn) = warning %}
+    <div class="alert alert-warn" data-ryokan-toast="warn" data-ryokan-toast-title="Saved, with a problem" role="status">{{ warn }}</div>
+    {% endif %}
+{%~ include "partials/settings/media_root_notice.html" ~%}
+    {% if let Some(err) = error %}
+    <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ err }}</div>
+    {% endif %}
+
+    <form id="settings-library-form" method="post" action="/settings/library" class="settings-form"
+          hx-post="/settings/library"
+          hx-target="#settings-library-region"
+          hx-swap="outerHTML">
+{%~ include "partials/settings/library.html" ~%}
+    </form>
+</div>

@@ -12,9 +12,8 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::AppState;
-use crate::handlers::library::reconcile::populate_series_cover_urls;
 use crate::models::{
-    config, episode_tags,
+    config,
     log::{self, LogCategory, LogLevel},
     rss, scheduled_tasks,
 };
@@ -84,29 +83,9 @@ struct SystemTemplate {
     log_next_page: Option<i64>,
     log_page_links: Vec<LogPageLink>,
     log_filter_qs: String,
-    /// The RSS tab's current cursor (drives the "← Newest" link).
-    rss_before_id: Option<i64>,
-    /// The RSS tab's next-page cursor, when there is older history.
-    rss_older_id: Option<i64>,
     categories: Vec<(&'static str, &'static str)>,
-    rss_enabled: bool,
-    rss_interval_minutes: i32,
-    rss_last_run: Option<rss::RssRun>,
-    rss_recent: Vec<rss::RssDecision>,
     scheduled_tasks: Vec<scheduled_tasks::ScheduledTaskStatus>,
-    /// Episodes flagged `needs_review`. Loaded only on the review tab.
-    review_entries: Vec<episode_tags::NeedsReviewEntry>,
-    /// Misgrabs awaiting Restore or Dismiss. Loaded only on that tab.
-    misgrab_entries: Vec<crate::models::grabbed_torrents::MisgrabEntry>,
     title_language: String,
-    /// Notification providers, already projected out of `config_json`.
-    /// Loaded only on the notifications tab.
-    notification_providers: Vec<notifications::ProviderView>,
-    /// The per-event toggles of a new provider's form, defaults on.
-    notification_event_toggles: Vec<notifications::EventToggleView>,
-    /// The recycle bin refused a delete because it isn't writable
-    /// (`recycle::RECYCLE_UNWRITABLE`). A flag, not a probe: this page
-    /// shouldn't wake a spun-down disk.
     /// Loaded only on the backup tab.
     backup: Option<backup::BackupTabView>,
 }
@@ -124,9 +103,6 @@ pub struct SystemQuery {
     to: Option<String>,
     message: Option<String>,
     error: Option<String>,
-    /// RSS tab "Older →" cursor: entries with `id < before_id`. Absent on
-    /// the first page.
-    before_id: Option<i64>,
     /// 1-based page of the Logs tab (numbered pages over the active
     /// filter). Missing or below 1 is the first page; past the last
     /// page lands on the last page.
@@ -203,23 +179,30 @@ pub struct DebugSettingsForm {
     force_kitsu_fallback: Option<String>,
 }
 
+/// System's sections as the sidebar lists them: the `?tab=` value and the
+/// name.
+pub const SECTIONS: [(&str, &str); 5] = [
+    ("health", "Health"),
+    ("tasks", "Scheduled Tasks"),
+    ("backup", "Backup"),
+    ("logs", "Logs"),
+    ("debug", "Debug"),
+];
+
 fn normalize_system_tab(tab: Option<String>) -> String {
-    match tab.as_deref() {
-        Some("logs") => "logs".to_string(),
-        Some("debug") => "debug".to_string(),
-        Some("rss") => "rss".to_string(),
-        Some("tasks") => "tasks".to_string(),
-        Some("review") => "review".to_string(),
-        Some("misgrabs") => "misgrabs".to_string(),
-        Some("notifications") => "notifications".to_string(),
-        Some("backup") => "backup".to_string(),
-        _ => "health".to_string(),
-    }
+    tab.filter(|asked| SECTIONS.iter().any(|(id, _)| id == asked))
+        .unwrap_or_else(|| "health".to_string())
 }
 
-#[cfg(test)]
-pub(crate) fn normalize_system_tab_for_test(tab: Option<String>) -> String {
-    normalize_system_tab(tab)
+/// Where a section that used to be under System is now, for old bookmarks.
+fn moved_section(tab: &str) -> Option<&'static str> {
+    match tab {
+        "notifications" => Some("/settings?tab=notifications"),
+        "misgrabs" => Some("/downloads?tab=misgrabs"),
+        "rss" => Some("/downloads?tab=rss"),
+        "review" => Some("/library/needs-review"),
+        _ => None,
+    }
 }
 
 /// `/system` as it is opened from the sidebar.
@@ -237,40 +220,13 @@ pub(crate) async fn health_page_for_test(state: &AppState) -> String {
     String::from_utf8(body.unwrap().to_vec()).unwrap()
 }
 
-/// A section's name as the sidebar lists it, for the page toolbar and
-/// the browser tab's title. `tab` is a normalized section.
+/// A section's name, for the page toolbar and the browser tab's title.
+/// `tab` is a normalized section.
 pub fn section_name(tab: &str) -> &'static str {
-    match tab {
-        "rss" => "RSS",
-        "tasks" => "Scheduled Tasks",
-        "backup" => "Backup",
-        "review" => "Needs Review",
-        "misgrabs" => "Misgrabs",
-        "notifications" => "Notifications",
-        "debug" => "Debug",
-        "logs" => "Logs",
-        _ => "Health",
-    }
-}
-
-/// Cursor pagination over a `page_size + 1` fetch: drop the extra row and
-/// return the last kept entry's id as the next cursor, `None` when there
-/// is no older page.
-///
-/// The check is strict `> page_size`: `>=` would offer an "Older" link on
-/// the last page that leads to an empty one.
-fn truncate_to_page<T, F: Fn(&T) -> i64>(
-    mut entries: Vec<T>,
-    page_size: usize,
-    id_of: F,
-) -> (Vec<T>, Option<i64>) {
-    let older_id = if entries.len() > page_size {
-        entries.truncate(page_size);
-        entries.last().map(&id_of)
-    } else {
-        None
-    };
-    (entries, older_id)
+    SECTIONS
+        .iter()
+        .find(|(id, _)| *id == tab)
+        .map_or("Health", |(_, name)| name)
 }
 
 #[derive(Template)]
@@ -298,10 +254,11 @@ pub async fn system_page(
     let tab = normalize_system_tab(params.tab.clone());
     // An unknown or retired `?tab=` redirects to the section it would
     // show, as on Settings.
-    if params.tab.as_deref().is_some_and(|asked| asked != tab) {
+    if let Some(asked) = params.tab.as_deref().filter(|asked| *asked != tab) {
+        let shown = format!("/system?tab={tab}");
         return crate::handlers::responses::htmx_aware_redirect(
             is_htmx,
-            &format!("/system?tab={tab}"),
+            moved_section(asked).unwrap_or(&shown),
         );
     }
     // Only Ryokan's own redirects may put text in the banner.
@@ -360,18 +317,6 @@ pub async fn system_page(
             log::count(&state.db).await.unwrap_or(0)
         }
     };
-    let rss_before_id = params.before_id;
-    let rss_recent_fut = async {
-        if tab == "rss" {
-            // One extra row tells whether "Older →" renders
-            // (`truncate_to_page` below).
-            rss::recent_decisions_paginated(&state.db, 201, rss_before_id)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    };
     let scheduled_tasks_fut = async {
         if tab == "tasks" {
             scheduled_tasks::list(&state.db).await.unwrap_or_default()
@@ -379,74 +324,13 @@ pub async fn system_page(
             Vec::new()
         }
     };
-    let misgrab_entries_fut = async {
-        if tab == "misgrabs" {
-            let title_language = crate::models::config::get_config(&state.db)
-                .await
-                .ok()
-                .flatten()
-                .map(|c| c.title_language)
-                .unwrap_or_else(|| "romaji".to_string());
-            crate::models::grabbed_torrents::list_misgrabs(&state.db, &title_language)
-                .await
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    };
-    let review_entries_fut = async {
-        if tab == "review" {
-            let mut entries = episode_tags::get_needs_review(&state.db)
-                .await
-                .unwrap_or_default();
-            populate_series_cover_urls(
-                &state.db,
-                &mut entries,
-                |e| e.series_id,
-                |entry, url| entry.cover_url = url,
-            )
-            .await;
-            entries
-        } else {
-            Vec::new()
-        }
-    };
-    // Notifications tab only: the provider list and the default toggles of
-    // a new provider's form. Editing loads through
-    // `GET /system/notifications/{id}/edit-form`.
-    let notification_payload_fut = async {
-        if tab == "notifications" {
-            let providers = notifications::load_provider_views(&state.db).await;
-            let toggles = notifications::matrix_view(&state.db, None).await;
-            (providers, toggles)
-        } else {
-            (Vec::new(), Vec::new())
-        }
-    };
-
-    let (
-        logs,
-        cfg_res,
-        rss_last_run_res,
-        rss_recent,
-        scheduled_tasks,
-        log_count_res,
-        review_entries,
-        misgrab_entries,
-        (notification_providers, notification_event_toggles),
-    ) = tokio::join!(
+    let (logs, cfg_res, scheduled_tasks, log_count_res) = tokio::join!(
         logs_fut,
         config::get_config(&state.db),
-        rss::latest_run(&state.db),
-        rss_recent_fut,
         scheduled_tasks_fut,
         log_count_fut,
-        review_entries_fut,
-        misgrab_entries_fut,
-        notification_payload_fut,
     );
     let cfg = cfg_res.ok().flatten();
-    let rss_last_run = rss_last_run_res.unwrap_or(None);
     let log_count = log_count_res;
 
     let force_mal_fallback = cfg
@@ -457,15 +341,6 @@ pub async fn system_page(
         .as_ref()
         .map(|cfg| cfg.force_kitsu_fallback)
         .unwrap_or(false);
-    let rss_enabled = cfg
-        .as_ref()
-        .map(|cfg| cfg.rss_master_enabled)
-        .unwrap_or(false);
-    let rss_interval_minutes = cfg
-        .as_ref()
-        .map(|cfg| cfg.rss_interval_minutes)
-        .unwrap_or(5);
-
     let categories = vec![
         ("search", LogCategory::Search.label()),
         ("grab", LogCategory::Grab.label()),
@@ -521,7 +396,6 @@ pub async fn system_page(
         &filter_from,
         &filter_to,
     );
-    let (rss_recent, rss_older_id) = truncate_to_page(rss_recent, 200, |e| e.id);
     let backup_view = if tab == "backup" {
         Some(backup::backup_tab_view(&state).await)
     } else {
@@ -548,19 +422,9 @@ pub async fn system_page(
         log_next_page,
         log_page_links,
         log_filter_qs,
-        rss_before_id,
-        rss_older_id,
         categories,
-        rss_enabled,
-        rss_interval_minutes,
-        rss_last_run,
-        rss_recent,
         scheduled_tasks,
-        review_entries,
-        misgrab_entries,
         title_language,
-        notification_providers,
-        notification_event_toggles,
     };
     Html(template.render().unwrap_or_default()).into_response()
 }
@@ -662,8 +526,6 @@ pub async fn debug_settings_submit(
         log_next_page: None,
         log_page_links: Vec::new(),
         log_filter_qs: String::new(),
-        rss_before_id: None,
-        rss_older_id: None,
         categories: vec![
             ("search", LogCategory::Search.label()),
             ("grab", LogCategory::Grab.label()),
@@ -684,16 +546,8 @@ pub async fn debug_settings_submit(
             ("external_sync", LogCategory::ExternalSync.label()),
             ("notifications", LogCategory::Notifications.label()),
         ],
-        rss_enabled: cfg.rss_master_enabled,
-        rss_interval_minutes: cfg.rss_interval_minutes,
-        rss_last_run: rss::latest_run(&state.db).await.unwrap_or(None),
-        rss_recent: Vec::new(),
         scheduled_tasks: scheduled_tasks::list(&state.db).await.unwrap_or_default(),
-        review_entries: Vec::new(),
-        misgrab_entries: Vec::new(),
         title_language: cfg.title_language.clone(),
-        notification_providers: Vec::new(),
-        notification_event_toggles: Vec::new(),
     };
     Html(template.render().unwrap_or_default())
 }
@@ -1609,7 +1463,6 @@ pub async fn api_force_upgrade_search(
 
 pub mod backup;
 pub mod manual_import;
-pub mod notifications;
 
 #[cfg(test)]
 mod endpoint_tests;
