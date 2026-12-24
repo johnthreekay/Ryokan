@@ -5,6 +5,9 @@
 //! present), add each to the library, and write `grabbed_torrent_series`
 //! route rows so post-processing moves each file to the right series.
 //!
+//! Only a pack that a person picked adds series. One that Ryokan chose brings
+//! what is missing in the ones there are (`pack_needs`).
+//!
 //! Runs at grab time once the client has the file list, and again at import
 //! time as the fallback when the grab-time pass never ran (a metadata wait
 //! that timed out), and for a sequel that only the files' numbers tell: how
@@ -26,6 +29,7 @@ use crate::services::grab_commit::GrabSeries;
 use crate::services::grab_narrowing;
 use crate::services::identify::{self, FileOwner, OwnerEntry, PackOwners};
 use crate::services::numbering::{Numbering, NumberingSetting, OtherSeasons, Reading};
+use crate::services::pack_needs;
 use crate::services::post_processing::other_files::{NamedFile, later_season_files};
 use crate::services::post_processing::single_entry::{self, PackFile};
 use crate::services::post_processing::{self, first_season_only};
@@ -39,6 +43,18 @@ pub struct AutoExpandGrabContext {
     pub classification: ClassificationResult,
     pub release_group: String,
     pub size_bytes: i64,
+}
+
+impl AutoExpandGrabContext {
+    /// For a caller with the grab's row alone. The import classifies what
+    /// lands.
+    pub fn unread() -> Self {
+        Self {
+            classification: ClassificationResult::unknown(),
+            release_group: String::new(),
+            size_bytes: 0,
+        }
+    }
 }
 
 /// Give the files of a pack just grabbed to the series they belong to, so
@@ -85,8 +101,9 @@ pub fn split_pack_when_listed(
     });
 }
 
-/// Wait for the client's file list, then [`expand_from_files`]. A failure
-/// costs nothing but time: post-processing runs the same expansion at import.
+/// Wait for the client's file list, then [`expand_from_files`] and have the
+/// client skip what nothing needs. With no list by then the post-processing
+/// pass goes on asking (`grab_narrowing::settle_owed`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn expand_when_listed(
     db: &SqlitePool,
@@ -102,7 +119,7 @@ pub(crate) async fn expand_when_listed(
     // A usenet job is routed at import only: SAB's list for a queued job
     // is what was posted (par2 first), and a route's file numbers would not
     // be those of the unpacked folder.
-    if parent_detail.id <= 0 || info_hash.is_empty() || client.protocol() == "usenet" {
+    if info_hash.is_empty() || client.protocol() == "usenet" {
         return 0;
     }
     let wait = std::time::Duration::from_secs(180);
@@ -113,7 +130,7 @@ pub(crate) async fn expand_when_listed(
                 db,
                 LogCategory::Library,
                 &format!(
-                    "auto-expand: grab-time metadata wait failed for '{torrent_title}', post-processing will retry at import time"
+                    "auto-expand: grab-time metadata wait failed for '{torrent_title}', post-processing tries again"
                 ),
                 &e,
             )
@@ -121,8 +138,12 @@ pub(crate) async fn expand_when_listed(
             return 0;
         }
     };
-    let filenames: Vec<String> = files.into_iter().map(|f| f.name).collect();
-    expand_from_files(
+    // The pass can have been first.
+    let Some(_settling) = grab_narrowing::Settling::begin(db, grab_id).await else {
+        return 0;
+    };
+    let filenames: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+    let added = expand_from_files(
         db,
         &filenames,
         parent_detail,
@@ -132,7 +153,9 @@ pub(crate) async fn expand_when_listed(
         torrent_title,
         grab_ctx,
     )
-    .await
+    .await;
+    grab_narrowing::settle_split(db, &*client, grab_id, info_hash, torrent_title, &files).await;
+    added
 }
 
 /// Returns the number of siblings newly added to the library. Route rows are
@@ -1122,14 +1145,59 @@ async fn not_its_length(
     })
 }
 
-async fn log_unwritten_routes(db: &SqlitePool, torrent_title: &str, error: &sqlx::Error) {
-    logger::warn(
-        db,
-        LogCategory::Library,
-        &format!("auto-expand: failed to write route rows for '{torrent_title}'"),
-        &error.to_string(),
-    )
-    .await;
+async fn is_in_library(db: &SqlitePool, anilist_id: i64, mal_id: Option<i64>) -> bool {
+    let row = library_add::find_by_ids(db, Some(anilist_id), mal_id).await;
+    matches!(row, Ok(Some(_)))
+}
+
+/// Write the pack's routes, then `grabbed` rows for the siblings' episodes, so
+/// their pages show the download. In that order: with the rows alone, the
+/// episodes would read as on their way when the pack is split again. `false`
+/// when the routes were not saved.
+async fn write_routes(
+    db: &SqlitePool,
+    routes: &[grabbed_torrents::GrabSeriesRoute],
+    parent_series_id: i64,
+    torrent_title: &str,
+    grab_ctx: &AutoExpandGrabContext,
+) -> bool {
+    if let Err(e) = grabbed_torrents::record_grab_series_routes(db, routes).await {
+        logger::warn(
+            db,
+            LogCategory::Library,
+            &format!("auto-expand: failed to write route rows for '{torrent_title}'"),
+            &e.to_string(),
+        )
+        .await;
+        return false;
+    }
+    for route in routes.iter().filter(|r| r.series_id != parent_series_id) {
+        for &episode in &route.episode_numbers {
+            let tagged = episode_tags::record_grab(
+                db,
+                route.series_id,
+                episode,
+                &grab_ctx.classification,
+                torrent_title,
+                &grab_ctx.release_group,
+                grab_ctx.size_bytes,
+                true,
+            );
+            if let Err(e) = tagged.await {
+                logger::warn(
+                    db,
+                    LogCategory::Library,
+                    &format!(
+                        "Auto-expand: failed to backfill grab history for sibling {} ep {episode}",
+                        route.series_id,
+                    ),
+                    &format!("{torrent_title}: {e}"),
+                )
+                .await;
+            }
+        }
+    }
+    true
 }
 
 /// Keep `files`, which no route takes, out of the import: it gives a file
@@ -1371,6 +1439,13 @@ async fn expand(
         .await;
     }
 
+    // A person's pick brings every entry in the pack.
+    let only_fills = !grabbed_torrents::is_picked_by_person(db, grab_id).await;
+    let grabbed = matches!(when, When::Grabbed);
+    // The files of siblings that are not in the library, or miss none of
+    // their episodes.
+    let mut unneeded: HashSet<usize> = HashSet::new();
+
     let siblings_considered = siblings.len();
     let mut added = 0_usize;
     let mut new_rows = Vec::new();
@@ -1395,7 +1470,7 @@ async fn expand(
         .map(|sibling| sibling.episode_offset)
         .min();
 
-    for sibling in siblings {
+    for mut sibling in siblings {
         show_specials.extend(&sibling.specials);
         // Named by specials alone, it gets nothing from the pack, so it is
         // not added either.
@@ -1413,6 +1488,44 @@ async fn expand(
         } else {
             sibling.title_romaji.clone()
         };
+
+        if only_fills {
+            let needed = if grabbed {
+                pack_needs::of_sibling(db, &sibling, filenames, &sibling_anchors(&sibling)).await
+            } else if is_in_library(db, sibling.anilist_id, sibling.mal_id).await {
+                sibling.file_indices.clone()
+            } else {
+                Vec::new()
+            };
+            let all = std::mem::replace(&mut sibling.file_indices, needed);
+            let spare = all
+                .into_iter()
+                .filter(|i| !sibling.file_indices.contains(i));
+            let spare: Vec<usize> = spare.collect();
+            if !spare.is_empty() {
+                logger::info(
+                    db,
+                    LogCategory::Library,
+                    &format!(
+                        "Auto-expand: {} file(s) in batch '{torrent_title}' are '{primary_title}' and are not needed",
+                        spare.len(),
+                    ),
+                    &format!(
+                        "it is not in the library or has their episodes; anilist_id={}",
+                        sibling.anilist_id
+                    ),
+                )
+                .await;
+            }
+            claimed.extend(&spare);
+            if single_entry::one_slot(&sibling.format, sibling.episodes) {
+                claimed_by_films.extend(&spare);
+            }
+            unneeded.extend(spare);
+            if sibling.file_indices.is_empty() {
+                continue;
+            }
+        }
 
         if sibling.by_number {
             let why_not = match when {
@@ -1535,34 +1648,6 @@ async fn expand(
             claimed_by_films.extend(&sibling.file_indices);
         }
 
-        // Grabbed rows so the sibling's page shows the download. Always a
-        // batch.
-        for &local_ep in &ep_nums {
-            if let Err(e) = episode_tags::record_grab(
-                db,
-                sibling_id,
-                local_ep,
-                &grab_ctx.classification,
-                torrent_title,
-                &grab_ctx.release_group,
-                grab_ctx.size_bytes,
-                true,
-            )
-            .await
-            {
-                logger::warn(
-                    db,
-                    LogCategory::Library,
-                    &format!(
-                        "Auto-expand: failed to backfill grab history for sibling {} ep {}",
-                        sibling_id, local_ep,
-                    ),
-                    &format!("{}: {}", torrent_title, e),
-                )
-                .await;
-            }
-        }
-
         routes.push(grabbed_torrents::GrabSeriesRoute {
             grab_id,
             series_id: sibling_id,
@@ -1574,6 +1659,12 @@ async fn expand(
     }
 
     library_add::hydrate_beside_grab(db, &new_rows);
+    // What a file is when its name leaves it open, for a pack that Ryokan
+    // chose: no episode the import would take.
+    let mut left_open: HashSet<usize> = HashSet::new();
+    if !grabbed {
+        not_placed.extend(&unneeded);
+    }
 
     if !left_to_the_import.is_empty() {
         keep_for_the_import(db, &walked.neighbors, &left_to_the_import).await;
@@ -1593,17 +1684,15 @@ async fn expand(
         };
         let left_over: Vec<usize> = (0..filenames.len()).filter(left_over).collect();
         claimed.extend(&left_over);
-        if matches!(when, When::Importing { .. }) {
+        if grabbed {
+            left_open.extend(left_over);
+        } else {
             not_placed.extend(left_over);
         }
     }
     // The rest was settled with the routes there are.
     if routed.is_some() {
-        if !routes.is_empty()
-            && let Err(e) = grabbed_torrents::record_grab_series_routes(db, &routes).await
-        {
-            log_unwritten_routes(db, torrent_title, &e).await;
-        }
+        write_routes(db, &routes, parent_series_id, torrent_title, grab_ctx).await;
         if !not_placed.is_empty() {
             leave_unrouted_files(db, grab_id, torrent_title, &not_placed).await;
         }
@@ -1612,10 +1701,20 @@ async fn expand(
 
     // A file whose name gives it to an entry nothing above could take it
     // for is no episode of the parent. The import leaves it in the download.
-    let left_out: Vec<&str> = (0..filenames.len())
+    let others: Vec<usize> = (0..filenames.len())
         .filter(|i| named_elsewhere(*i) && !claimed.contains(i) && !filenames[*i].is_empty())
-        .map(|i| filenames[i].as_str())
         .collect();
+    for &index in &others {
+        // The import can find a place for one of a series that is there.
+        let in_library = match &owners[index] {
+            Some(FileOwner::Entry(entry)) => is_in_library(db, entry.id, None).await,
+            _ => false,
+        };
+        if !in_library {
+            left_open.insert(index);
+        }
+    }
+    let left_out: Vec<&str> = others.iter().map(|&i| filenames[i].as_str()).collect();
     if !left_out.is_empty() {
         logger::warn(
             db,
@@ -1644,7 +1743,7 @@ async fn expand(
     // another season's, which the import leaves as well.
     let another_seasons = files_of_other_seasons(filenames, parent_numbering, &parent_anchors);
     let elsewhere = |i: usize| named_elsewhere(i) || another_seasons.contains(&i);
-    let parent_file_indices: Vec<usize> = (0..filenames.len())
+    let mut parent_file_indices: Vec<usize> = (0..filenames.len())
         .filter(|i| {
             filenames
                 .get(*i)
@@ -1769,6 +1868,7 @@ async fn expand(
         let (its_own, mut others): (Vec<_>, Vec<_>) = parent_files.into_iter().partition(counts_on);
         let later = later_season_files(&others);
         others.retain(|f| !later.contains(&f.idx));
+        left_open.extend(later);
         parent_files = its_own;
         parent_files.append(&mut others);
     }
@@ -1780,6 +1880,9 @@ async fn expand(
                 crate::services::grab_commit::file_slot_episodes(span, parent_numbering).collect()
             }
         };
+        if slots.iter().all(|&slot| slot <= 0) {
+            left_open.insert(idx);
+        }
         for raw_ep in slots {
             if raw_ep <= 0 {
                 continue;
@@ -1835,9 +1938,54 @@ async fn expand(
         .await;
     }
 
+    if only_fills && grabbed {
+        let unread = (0..filenames.len()).filter(|&i| filenames[i] != whole_list[i]);
+        left_open.extend(unread);
+        left_open.extend(another_seasons.difference(&claimed));
+        left_open.extend(&left_specials);
+        if single.entry.is_some() {
+            left_open.extend(&single.others);
+        }
+        let holds_some = match one_slot {
+            true => single.entry.is_some(),
+            false => !here.is_empty(),
+        };
+        let holds_all = one_slot || parent_episode_numbers.iter().all(|n| here.contains(n));
+        if holds_some && holds_all {
+            unneeded.extend(left_open);
+        }
+        let is_episode = |i: &usize| {
+            claimed.contains(i)
+                || single.entry == Some(*i)
+                || media::parse_file_path_for(&whole_list[*i], &parent_anchors)
+                    .is_some_and(|span| !span.special)
+        };
+        let episodes = (0..whole_list.len()).filter(is_episode).collect();
+        let extras =
+            pack_needs::extras_beside(whole_list, &parent_file_indices, &episodes, &unneeded);
+        unneeded.extend(extras);
+        parent_file_indices.retain(|i| !unneeded.contains(i));
+        let brings_some = holds_some || !routes.is_empty() || !left_to_the_import.is_empty();
+        if !unneeded.is_empty() {
+            let needed = (0..whole_list.len()).filter(|i| !unneeded.contains(i));
+            let needed: Vec<usize> = needed.collect();
+            // Before the routes: a pass that finds these splits no more.
+            let skipped = brings_some
+                && grabbed_torrents::set_own_files(db, grab_id, Some(&needed))
+                    .await
+                    .is_ok();
+            // Downloaded all the same, they are no episodes of the parent.
+            if !skipped {
+                not_placed.extend(&unneeded);
+            }
+        }
+    }
+
+    let nothing_is_the_parents = parent_file_indices.is_empty();
     // The import reads the parent's files by the series' numbering unless a
     // route says otherwise.
     if (!routes.is_empty()
+        || !unneeded.is_empty()
         || pinned_offset.is_some()
         || split_at.is_some()
         || !left_specials.is_empty()
@@ -1882,17 +2030,13 @@ async fn expand(
         });
     }
 
-    let mut written = true;
-    if !routes.is_empty()
-        && let Err(e) = grabbed_torrents::record_grab_series_routes(db, &routes).await
-    {
-        written = false;
-        log_unwritten_routes(db, torrent_title, &e).await;
-    }
+    let written = write_routes(db, &routes, parent_series_id, torrent_title, grab_ctx).await;
 
-    // With no routes written the mark would import nothing at all. The import
-    // runs this again when it finds none.
-    if written && !not_placed.is_empty() && !routes.is_empty() {
+    // With no routes written the mark would import nothing at all, and the
+    // import runs this again when it finds none. That is right for a pack
+    // whose files are all of series that are not in the library.
+    let of_absent_series = only_fills && nothing_is_the_parents;
+    if written && !not_placed.is_empty() && (!routes.is_empty() || of_absent_series) {
         leave_unrouted_files(db, grab_id, torrent_title, &not_placed).await;
     }
     if written && !left_specials.is_empty() {

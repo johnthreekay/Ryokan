@@ -21,21 +21,27 @@
 //! A grab from an indexer whose torrents come whole
 //! (`indexers.whole_torrents`) skips no file in the client. Which files are
 //! its own is recorded the same way.
+//!
+//! A pack of several series is not told apart by the series' name alone. It
+//! is added whole and split among them (`auto_expand`), after which
+//! [`settle_split`] skips what the split left out. The import waits for that
+//! as for a narrowing (`grabbed_torrents::owe_split`).
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use sqlx::SqlitePool;
 
 use crate::AppState;
-use crate::models::grabbed_torrents::{self, AheadGrab};
+use crate::models::grabbed_torrents::{self, AheadGrab, GrabbedTorrent};
 use crate::models::log::LogCategory;
 use crate::models::{indexers, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::{
     self, AddOutcome, DownloadClient, DownloadFile, SelectiveOutcome,
 };
-use crate::services::{auto_search, logger, post_processing};
+use crate::services::{auto_expand, auto_search, library_add, logger, post_processing, seadex};
 
 /// How long the task started at the grab waits for the file list.
 const LIST_WAIT: Duration = Duration::from_secs(180);
@@ -211,6 +217,13 @@ fn is_video(file: &DownloadFile) -> bool {
     auto_search::is_media_filename(&file.name)
 }
 
+/// Whether an import can want the file. The rest qBittorrent may have been
+/// set to exclude.
+fn is_imported(file: &DownloadFile) -> bool {
+    !post_processing::is_sample_file(&file.name)
+        && (is_video(file) || seadex::is_subtitle_file(&file.name))
+}
+
 /// A skipped video means the download was narrowed before (by an earlier
 /// grab, or by hand in the client). Other files and samples don't, since
 /// qBittorrent skips the names it is set to exclude by itself.
@@ -319,8 +332,8 @@ impl Added {
     }
 }
 
-/// Narrow the pending grabs that still owe it and whose client has their
-/// file list by now. Every post-processing pass starts with it.
+/// Narrow or split the pending grabs that still owe it and whose client has
+/// their file list by now. Every post-processing pass starts with it.
 pub async fn settle_owed(state: &AppState) {
     let Ok(owed) = grabbed_torrents::list_narrowing_owed(&state.db).await else {
         return;
@@ -338,6 +351,13 @@ pub async fn settle_owed(state: &AppState) {
         if files.is_empty() {
             continue;
         }
+        if grabbed_torrents::owes_split(&state.db, grab.id).await {
+            // Which of the files are the series' takes its metadata.
+            if !library_add::awaits_metadata(&state.db, grab.series_id) {
+                split(&state.db, &*client, &grab, &files).await;
+            }
+            continue;
+        }
         let detail = cached_detail(&state.db, grab.series_id).await;
         let listed = Listed {
             grab_id: Some(grab.id),
@@ -348,6 +368,120 @@ pub async fn settle_owed(state: &AppState) {
             comes_whole: indexers::sends_whole_torrents(&state.db, grab.indexer_id).await,
         };
         finish(&state.db, &*client, listed).await;
+    }
+}
+
+/// The grabs being split. The task started at the grab and the pass can both
+/// come to one, and to the second the first one's episodes are on their way
+/// and needed no more.
+static SETTLING: LazyLock<Mutex<HashSet<(usize, i64)>>> = LazyLock::new(Default::default);
+
+/// Held while a grab that owes it is split among its series.
+pub(crate) struct Settling((usize, i64));
+
+impl Settling {
+    /// `None` when another has it, or it is done.
+    pub(crate) async fn begin(db: &SqlitePool, grab_id: i64) -> Option<Self> {
+        let key = grabbed_torrents::gate_key(db, grab_id);
+        if !SETTLING.lock().unwrap().insert(key) {
+            return None;
+        }
+        let claim = Self(key);
+        grabbed_torrents::owes_split(db, grab_id)
+            .await
+            .then_some(claim)
+    }
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        SETTLING.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Split a listed pack whose own task did not get to it. With no metadata to
+/// read it by it stays whole, and the import tries again.
+async fn split(
+    db: &SqlitePool,
+    client: &dyn DownloadClient,
+    grab: &GrabbedTorrent,
+    files: &[DownloadFile],
+) {
+    let Some(_settling) = Settling::begin(db, grab.id).await else {
+        return;
+    };
+    let routes = grabbed_torrents::get_series_routes(db, grab.id).await;
+    let is_split = routes.is_ok_and(|routes| !routes.is_empty())
+        || grabbed_torrents::own_files(db, grab.id).await.is_some();
+    if !is_split && let Some(detail) = cached_detail(db, grab.series_id).await {
+        let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+        auto_expand::expand_from_files(
+            db,
+            &names,
+            &detail,
+            grab.series_id,
+            &grab.episode_numbers,
+            grab.id,
+            &grab.torrent_name,
+            &auto_expand::AutoExpandGrabContext::unread(),
+        )
+        .await;
+    }
+    settle_split(db, client, grab.id, &grab.hash, &grab.torrent_name, files).await;
+}
+
+/// Have the client skip the files a split left out, and clear the row. In a
+/// torrent that an earlier grab narrowed, have it take this one's instead. On
+/// an error the row keeps owing it.
+pub(crate) async fn settle_split(
+    db: &SqlitePool,
+    client: &dyn DownloadClient,
+    grab_id: i64,
+    hash: &str,
+    title: &str,
+    files: &[DownloadFile],
+) {
+    // The split can have judged it a misgrab, whose files are nobody's.
+    if !grabbed_torrents::owes_split(db, grab_id).await {
+        return;
+    }
+    let row = grabbed_torrents::get_by_id(db, grab_id)
+        .await
+        .ok()
+        .flatten();
+    let indexer = row.and_then(|row| row.indexer_id);
+    let comes_whole = indexers::sends_whole_torrents(db, indexer).await;
+    let own = grabbed_torrents::own_files(db, grab_id).await;
+    let is_own = |i: usize| own.as_ref().is_none_or(|own| own.contains(&i));
+    let adds = narrowed_before(files);
+    let to_change: Vec<usize> = (0..files.len())
+        .filter(|&i| {
+            let file = &files[i];
+            if adds {
+                is_own(i) && !file.wanted && is_imported(file)
+            } else {
+                // What is there already costs nothing to keep.
+                !is_own(i) && !comes_whole && file.wanted && file.progress < 1.0
+            }
+        })
+        .collect();
+    let mut told = Ok(());
+    if !to_change.is_empty() {
+        told = client.set_file_wanted(hash, &to_change, adds).await;
+        if told.is_ok() && adds {
+            told = client.resume(hash).await;
+        }
+    }
+    if let Err(e) = told {
+        warn_not_narrowed(db, hash, title, &e).await;
+        return;
+    }
+    let _ = match own {
+        Some(_) if !comes_whole => grabbed_torrents::set_narrowed(db, grab_id).await,
+        _ => grabbed_torrents::set_narrowing_owed(db, grab_id, false).await,
+    };
+    if let Some(own) = own {
+        say_narrowed(db, title, files, &own, comes_whole).await;
     }
 }
 
@@ -387,7 +521,16 @@ async fn finish(db: &SqlitePool, client: &dyn DownloadClient, listed: Listed<'_>
     {
         return;
     }
-    let narrowed = match own_files_of(&listed) {
+    // Those of a download whose client lost them.
+    let recorded = match grab_id {
+        Some(id) => grabbed_torrents::own_files(db, id).await,
+        None => None,
+    };
+    let own = match recorded {
+        Some(own) => Ok(Some(own)),
+        None => own_files_of(&listed),
+    };
+    let narrowed = match own {
         Ok(kept) => narrow_and_start(client, &listed, kept.as_deref())
             .await
             .map(|()| kept),
@@ -409,30 +552,50 @@ async fn finish(db: &SqlitePool, client: &dyn DownloadClient, listed: Listed<'_>
                 } else {
                     grabbed_torrents::set_narrowing_owed(db, id, false).await
                 };
+                // All of a pack is downloaded, for the series in it.
+                if kept.is_none()
+                    && let Ok(Some(grab)) = grabbed_torrents::get_by_id(db, id).await
+                    && grab.is_batch
+                    && grabbed_torrents::owe_split(db, id).await.is_ok()
+                {
+                    split(db, client, &grab, files).await;
+                }
             }
             if let Some(kept) = kept {
-                let names: Vec<&str> = kept.iter().map(|&i| files[i].name.as_str()).collect();
-                let (kept, all) = (kept.len(), files.len());
-                let what = if comes_whole {
-                    format!("{kept} of the {all} files of '{title}' will be imported")
-                } else {
-                    format!("Narrowed '{title}' to {kept} of its {all} files")
-                };
-                logger::info(db, LogCategory::Grab, &what, &names.join(", ")).await;
+                say_narrowed(db, title, files, &kept, comes_whole).await;
             }
         }
-        Err(e) => {
-            if logger::first_in_window(&format!("narrowing-owed:{hash}"), Duration::from_secs(3600))
-            {
-                logger::warn(
-                    db,
-                    LogCategory::Grab,
-                    &format!("Could not narrow '{title}' to the series' files yet"),
-                    &format!("{e}. Tried again every minute."),
-                )
-                .await;
-            }
-        }
+        Err(e) => warn_not_narrowed(db, hash, title, &e).await,
+    }
+}
+
+async fn say_narrowed(
+    db: &SqlitePool,
+    title: &str,
+    files: &[DownloadFile],
+    kept: &[usize],
+    comes_whole: bool,
+) {
+    let names = kept.iter().filter_map(|&i| files.get(i));
+    let names: Vec<&str> = names.map(|f| f.name.as_str()).collect();
+    let (kept, all) = (kept.len(), files.len());
+    let what = if comes_whole {
+        format!("{kept} of the {all} files of '{title}' will be imported")
+    } else {
+        format!("Narrowed '{title}' to {kept} of its {all} files")
+    };
+    logger::info(db, LogCategory::Grab, &what, &names.join(", ")).await;
+}
+
+async fn warn_not_narrowed(db: &SqlitePool, hash: &str, title: &str, error: &str) {
+    if logger::first_in_window(&format!("narrowing-owed:{hash}"), Duration::from_secs(3600)) {
+        logger::warn(
+            db,
+            LogCategory::Grab,
+            &format!("Could not narrow '{title}' to the series' files yet"),
+            &format!("{error}. Tried again every minute."),
+        )
+        .await;
     }
 }
 

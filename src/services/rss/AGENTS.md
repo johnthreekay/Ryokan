@@ -46,7 +46,7 @@ Each logical item's candidates are tried best first (`compare_candidates`), item
 - **`<enclosure>`** is the download when the feed has no `nyaa:downloadurl` or magnet of its own (`feed::enclosure_download`): type torrent or NZB, no type, or a URL ending `.torrent` / `.nzb`. A picture is not.
 - **A subtitle file or an archive is passed over before anything is matched** (`auto_search::names_a_non_video_file`, logged as `skipped`), for a push too.
 - **A release too small for an episode is not taken** (`quality::too_small_for_an_episode`, in `Gates::judge` and the automatic searches): under 512 KiB for each minute an episode runs by the cached detail, which the sound alone needs. A preview (`[CCS-PV] One Piece 492`, 5 MB) or a script names the episode in full. A feed that gives no size, or an entry with no length, is no answer. The Custom Format scores still see no size.
-- **A pack, and one film's grab from a pack of several, brings only that series' files** (`grab_narrowing::detail_to_narrow_by`; `src/services/download_client/AGENTS.md`, "Selective downloads").
+- **A pack, and one film's grab from a pack of several, brings only that series' files** and what other series of the library are missing (`grab_narrowing`, `pack_needs`; `src/services/download_client/AGENTS.md`, "Selective downloads").
 
 ## The matcher (`match_against`)
 

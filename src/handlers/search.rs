@@ -1131,6 +1131,10 @@ async fn send_release(
                 if (is_batch || episode_numbers.is_empty())
                     && !being_added
                     && let Some(grab_id) = grab_id
+                    && client.protocol() == "torrent"
+                    && crate::models::grabbed_torrents::owe_split(&state.db, grab_id)
+                        .await
+                        .is_ok()
                 {
                     crate::services::auto_expand::split_pack_when_listed(
                         &state.db,

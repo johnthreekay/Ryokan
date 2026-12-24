@@ -14,7 +14,6 @@ use crate::services::download_client::DownloadFile;
 use crate::services::grab_commit::{self, GrabSeries};
 use crate::services::identify::FileOwner;
 use crate::services::numbering::{Numbering, Reading as Numbers};
-use crate::services::source::ClassificationResult;
 use crate::services::{cour_tags, logger};
 
 use super::super::files_into;
@@ -279,11 +278,7 @@ async fn expand(
                 .collect();
             // The tag rows this writes are reclassified after the
             // download lands, so an unknown classification is fine.
-            let ctx = auto_expand::AutoExpandGrabContext {
-                classification: ClassificationResult::unknown(),
-                release_group: String::new(),
-                size_bytes: 0,
-            };
+            let ctx = auto_expand::AutoExpandGrabContext::unread();
             // The grab's own list, never the series' whole range:
             // this is written back as what the grab covers.
             let _ = auto_expand::expand_from_files_at_import(

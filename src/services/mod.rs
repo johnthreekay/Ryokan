@@ -111,6 +111,8 @@ pub mod grab_send;
 pub mod grab_sweep;
 // Checks that a download holds the series it was grabbed for.
 pub mod misgrab;
+// Which files of a pack Ryokan chose are needed.
+pub(crate) mod pack_needs;
 // Imports finished downloads and cleans up after them.
 pub mod post_processing;
 // Fetches what a release's link holds and reads its hash.

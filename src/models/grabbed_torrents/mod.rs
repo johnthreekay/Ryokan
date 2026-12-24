@@ -800,6 +800,7 @@ pub async fn record_grab_series_routes(
     db: &SqlitePool,
     routes: &[GrabSeriesRoute],
 ) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
     for route in routes {
         let file_idx_i64: Vec<i64> = route.file_indices.iter().map(|i| *i as i64).collect();
         let file_indices_json =
@@ -817,10 +818,10 @@ pub async fn record_grab_series_routes(
         .bind(&eps_json)
         .bind(&route.matched_subtitle)
         .bind(route.episode_offset)
-        .execute(db)
+        .execute(&mut *tx)
         .await?;
     }
-    Ok(())
+    tx.commit().await
 }
 
 /// A grab's routes; empty means every file goes to `grab.series_id`.
@@ -1403,7 +1404,8 @@ async fn stored_automatic(db: &SqlitePool, grab_id: i64) -> i64 {
 
 /// Record whether the grab's download is still to be narrowed to its
 /// series' files (`services::grab_narrowing`): `narrowing_owed` is 1 for
-/// one that is, 2 for one that was ([`set_narrowed`]), else 0.
+/// one that is, 2 for one that was ([`set_narrowed`]), 3 for a whole pack
+/// still to be split among the series in it ([`owe_split`]), else 0.
 pub async fn set_narrowing_owed(
     db: &SqlitePool,
     grab_id: i64,
@@ -1415,6 +1417,26 @@ pub async fn set_narrowing_owed(
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Record that the pack's files are still to be given to their series
+/// (`services::auto_expand`). The import waits for it.
+pub async fn owe_split(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET narrowing_owed = 3 WHERE id = ?")
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether [`owe_split`] still stands. False on a failed read.
+pub async fn owes_split(db: &SqlitePool, grab_id: i64) -> bool {
+    is_narrowing_owed(db, grab_id).await
+        && sqlx::query_scalar("SELECT narrowing_owed = 3 FROM grabbed_torrents WHERE id = ?")
+            .bind(grab_id)
+            .fetch_one(db)
+            .await
+            .unwrap_or(false)
 }
 
 /// Record that the grab's download was narrowed to its series' files, so
@@ -1453,7 +1475,7 @@ pub async fn mark_files_picked(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE grabbed_torrents SET files_picked = 1 \
-         WHERE id = ?1 AND (?2 = 0 OR narrowing_owed != 0)",
+         WHERE id = ?1 AND (?2 = 0 OR narrowing_owed IN (1, 2))",
     )
     .bind(grab_id)
     .bind(i64::from(joined))
@@ -1554,13 +1576,13 @@ pub async fn pick_of(db: &SqlitePool, grab_id: i64) -> Result<Option<Pick>, sqlx
         }))
 }
 
-/// A pending grab still to be narrowed. A misgrab held for the person to
-/// look at is not: narrowing ends with starting the download.
-const OWES_NARROWING: &str = "narrowing_owed = 1 AND state = 'pending' \
+/// A pending grab still to be narrowed or split. A misgrab held for the
+/// person to look at is not: narrowing ends with starting the download.
+const OWES_NARROWING: &str = "narrowing_owed IN (1, 3) AND state = 'pending' \
      AND COALESCE(verification, '') != 'misgrab'";
 
-/// Whether the grab's download is still to be narrowed. False on a
-/// failed read.
+/// Whether the grab's download is still to be narrowed or split. False on
+/// a failed read.
 pub async fn is_narrowing_owed(db: &SqlitePool, grab_id: i64) -> bool {
     sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
         "SELECT 1 FROM grabbed_torrents WHERE id = ? AND {OWES_NARROWING}"
@@ -1573,7 +1595,8 @@ pub async fn is_narrowing_owed(db: &SqlitePool, grab_id: i64) -> bool {
     .is_some()
 }
 
-/// The grabs still to be narrowed whose client can be asked for them.
+/// The grabs still to be narrowed or split whose client can be asked for
+/// them.
 pub async fn list_narrowing_owed(db: &SqlitePool) -> Result<Vec<GrabbedTorrent>, sqlx::Error> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {GRAB_COLS} FROM grabbed_torrents \
@@ -1675,8 +1698,8 @@ pub async fn import_only_routed_files(db: &SqlitePool, grab_id: i64) -> Result<(
 }
 
 /// Record the only files of the download that are this grab's (the
-/// client's indices), for a torrent an earlier grab took other files of.
-/// `None`: every wanted file is.
+/// client's indices), for a torrent an earlier grab took other files of or
+/// a pack not all of which is needed. `None`: every wanted file is.
 pub async fn set_own_files(
     db: &SqlitePool,
     grab_id: i64,
@@ -1748,6 +1771,40 @@ pub async fn set_download_client(
         .execute(db)
         .await?;
     Ok(())
+}
+
+/// Stamp the indexer the grab came from, on a row that can be an earlier
+/// grab's. [`set_indexer_attribution`] adds what its rules are.
+pub async fn set_indexer(
+    db: &SqlitePool,
+    grab_id: i64,
+    indexer_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET indexer_id = ? WHERE id = ?")
+        .bind(indexer_id)
+        .bind(grab_id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The running grab is for all of its pack from now on: the choice of its
+/// files goes, and they are to be split again.
+pub async fn take_whole_pack(db: &SqlitePool, grab_id: i64) -> Result<(), sqlx::Error> {
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM grabbed_torrent_series WHERE grab_id = ?")
+        .bind(grab_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE grabbed_torrents SET own_files = NULL, routed_files_only = 0, \
+             narrowing_owed = 3 \
+         WHERE id = ?",
+    )
+    .bind(grab_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Whether the grab's client entry was deleted within the last hour. The

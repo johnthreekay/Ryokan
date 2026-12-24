@@ -2009,8 +2009,8 @@ async fn a_pushed_trilogy_pack_brings_only_the_film_it_is_for() {
     );
 }
 
-/// A pushed pack is split over the seasons it holds as soon as the client
-/// lists its files, like one a search or the RSS sync grabbed.
+/// A pushed pack is split over the library's seasons in it as soon as the
+/// client lists its files, like one a search or the RSS sync grabbed.
 #[tokio::test]
 async fn a_pushed_pack_is_split_over_the_seasons_in_it() {
     let (state, id, count) = pushed_app(
@@ -2046,6 +2046,7 @@ async fn a_pushed_pack_is_split_over_the_seasons_in_it() {
     crate::models::metadata_cache::upsert(&state.db, id, 4242, None, &detail)
         .await
         .unwrap();
+    crate::test_support::seed_series(&state.db, 802, "Stardust Crusaders").await;
     let file =
         |name: &str| format!("Pack/[Group] JoJo no Kimyou na Bouken - {name} [BD 1080p].mkv");
     let client = AcceptingClient {

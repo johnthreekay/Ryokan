@@ -143,6 +143,7 @@ impl<'a> Begun<'a> {
         db: &SqlitePool,
         narrow_to: Option<&'a AnimeDetail>,
     ) -> Result<Sent<'a>, String> {
+        let takes_all = narrow_to.is_none();
         let narrow_to = match narrow_to.filter(|_| !self.joins_own) {
             Some(detail) => Some(NarrowTo {
                 detail,
@@ -168,6 +169,7 @@ impl<'a> Begun<'a> {
                 ahead: self.ahead,
                 added,
                 narrow_to,
+                takes_all,
             }),
             Err(e) => {
                 self.ahead.refused().await;
@@ -184,6 +186,9 @@ pub struct Sent<'a> {
     ahead: AheadGrab,
     pub added: Added,
     narrow_to: Option<NarrowTo<'a>>,
+    /// The grab is for every file of the release, whatever a running grab of
+    /// it chose.
+    takes_all: bool,
 }
 
 impl<'a> Sent<'a> {
@@ -194,7 +199,9 @@ impl<'a> Sent<'a> {
             ahead,
             added,
             narrow_to,
+            takes_all,
         } = self;
+        let mut widened = None;
         let outcome = match grab.series_id {
             Some(series_id) => {
                 let recorded = ahead
@@ -202,11 +209,27 @@ impl<'a> Sent<'a> {
                     .await;
                 match recorded {
                     Ok(Some(id)) => Outcome::Grabbed(id),
-                    Ok(None) => {
-                        join_running(db, &grab, series_id, &added.hash, episodes, None).await
-                    }
-                    Err(e) => {
-                        join_running(db, &grab, series_id, &added.hash, episodes, Some(e)).await
+                    not_new => {
+                        let (outcome, running) = join_running(
+                            db,
+                            &grab,
+                            series_id,
+                            &added.hash,
+                            episodes,
+                            not_new.err(),
+                        )
+                        .await;
+                        // A person picked the pack Ryokan is taking a part of.
+                        if let Some(id) = running
+                            && takes_all
+                            && grab.is_batch
+                            && grab.chosen_by == ChosenBy::Person
+                            && grabbed_torrents::own_files(db, id).await.is_some()
+                            && grabbed_torrents::take_whole_pack(db, id).await.is_ok()
+                        {
+                            widened = Some(id);
+                        }
+                        outcome
                     }
                 }
             }
@@ -233,9 +256,22 @@ impl<'a> Sent<'a> {
             // and the import and a delete go to the client that took it.
             let _ = grabbed_torrents::set_source_url(db, id, grab.url).await;
             let _ = grabbed_torrents::set_download_client(db, id, Some(grab.client_id)).await;
+            let _ = grabbed_torrents::set_indexer(db, id, grab.indexer_id).await;
+        }
+        // Not for a pack narrowed now or later: the other series' files are
+        // skipped, and would leave library rows with nothing to come.
+        let to_split = widened.or(grab_id.filter(|_| {
+            grab.is_batch
+                && added.is_whole()
+                && !added.hash.is_empty()
+                && grab.client.protocol() == "torrent"
+        }));
+        if let Some(id) = to_split {
+            let _ = grabbed_torrents::owe_split(db, id).await;
         }
         Recorded {
             grab,
+            to_split,
             added,
             episodes: episodes.to_vec(),
             outcome,
@@ -243,8 +279,8 @@ impl<'a> Sent<'a> {
     }
 }
 
-/// The release got no row of its own: the series' running grab of it takes
-/// the episodes on.
+/// The release got no row of its own: the series' running grab of it, whose
+/// id this gives, takes the episodes on.
 async fn join_running(
     db: &SqlitePool,
     grab: &Grab<'_>,
@@ -252,13 +288,13 @@ async fn join_running(
     hash: &str,
     episodes: &[i32],
     not_saved: Option<sqlx::Error>,
-) -> Outcome {
+) -> (Outcome, Option<i64>) {
     let joined =
         grabbed_torrents::join_pending_grab(db, hash, series_id, episodes, grab.chosen_by).await;
     match (joined, not_saved) {
-        (Ok(Some(_)), _) => Outcome::Joined,
-        (Ok(None), None) => Outcome::AnotherSeriesDownload,
-        (Err(e), _) | (Ok(None), Some(e)) => Outcome::NotSaved(e),
+        (Ok(Some(id)), _) => (Outcome::Joined, Some(id)),
+        (Ok(None), None) => (Outcome::AnotherSeriesDownload, None),
+        (Err(e), _) | (Ok(None), Some(e)) => (Outcome::NotSaved(e), None),
     }
 }
 
@@ -311,6 +347,8 @@ pub struct About<'a> {
 /// A grab after its row was written, or was not.
 pub struct Recorded<'a> {
     grab: Grab<'a>,
+    /// The grab whose pack is still to be split among its series.
+    to_split: Option<i64>,
     pub added: Added,
     episodes: Vec<i32>,
     pub outcome: Outcome,
@@ -361,12 +399,7 @@ impl Recorded<'_> {
             )
             .await;
         }
-        // Not for a pack narrowed now or later: the other series' files are
-        // skipped, and would leave library rows with nothing to come.
-        if let Some(grab_id) = self.outcome.grab_id()
-            && self.grab.is_batch
-            && self.added.is_whole()
-        {
+        if let Some(grab_id) = self.to_split {
             auto_expand::split_pack_when_listed(
                 db,
                 self.grab.client,

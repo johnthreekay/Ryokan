@@ -97,6 +97,10 @@ To stop a series' files from being replaced, open its series page, click **Edit*
 
 **Grab the best batch**, the magnifier on a season's header, looks for the episodes you're missing. A file you already have is only replaced if the batch has an upgrade for it, by the rules above. If the best batch has neither, Ryokan doesn't download it and says so. To take a batch anyway, use **Pick a batch release** next to it.
 
+A batch often holds more than the season you're looking for, sometimes the whole show. When Ryokan chooses the batch, it only downloads the season you asked for, plus any episodes you're missing from other seasons in your library. Seasons that aren't in your library are skipped. When you pick a batch yourself, the other seasons in it are added to your library.
+
+Some private trackers don't allow partial downloads. For those, turn on **Download whole torrents** on the indexer. Ryokan then downloads everything and only imports the episodes you need.
+
 When Ryokan passes on a release, you'll find the reason in the RSS log and the automatic search log.
 
 ## What automatic search will and will not grab
