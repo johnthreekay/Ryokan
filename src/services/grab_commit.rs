@@ -12,6 +12,7 @@ use sqlx::SqlitePool;
 
 use crate::AppState;
 use crate::models::grabbed_torrents;
+use crate::models::indexers;
 use crate::models::log::LogCategory;
 use crate::models::pending_grabs::PendingGrab;
 use crate::models::series::Series;
@@ -229,7 +230,11 @@ pub async fn commit_grab_and_expand(
     let ticked: Vec<usize> = (0..picked.kept.len())
         .filter(|&id| !picked.kept[id].is_empty())
         .collect();
-    let _ = grabbed_torrents::set_picked_files(&state.db, grab_id, &ticked, joined).await;
+    let (downloaded, _) = files_to_download(&state.db, row, &ticked, picked.kept.len()).await;
+    let _ = grabbed_torrents::set_picked_files(&state.db, grab_id, &downloaded, joined).await;
+    if !joined && downloaded.len() > ticked.len() {
+        let _ = grabbed_torrents::set_own_files(&state.db, grab_id, Some(&ticked)).await;
+    }
 
     // The grab's own episodes read as downloading from here on, so the Wanted
     // page stops listing them. Auto-expand only fills what the grab didn't
@@ -310,6 +315,22 @@ pub async fn commit_grab_and_expand(
     }
 
     Ok(Some(grab_id))
+}
+
+/// Which of a torrent's `total` files the client downloads for a pick, and
+/// which it skips. From an indexer whose torrents come whole it skips none,
+/// and the ticked ones are what the import reads.
+pub(crate) async fn files_to_download(
+    db: &SqlitePool,
+    row: &PendingGrab,
+    ticked: &[usize],
+    total: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    if indexers::sends_whole_torrents(db, row.indexer_id).await {
+        return ((0..total).collect(), Vec::new());
+    }
+    let skipped = (0..total).filter(|i| !ticked.contains(i)).collect();
+    (ticked.to_vec(), skipped)
 }
 
 /// Whether a refused write may go through when it is sent again: the

@@ -171,10 +171,11 @@ There is one **Default client** for torrents and one for Usenet. Grabs from Nyaa
 
 An indexer is a place Ryokan searches. Nyaa is built in. Add torznab and newznab indexers (usually through Prowlarr or Jackett) and direct RSS feeds, such as SubsPlease, here. [Prowlarr](other-tools.md#prowlarr) can add its indexers for you.
 
-Each indexer has two optional fields:
+Each indexer has some optional fields:
 
 - **Categories**: leave blank and Ryokan asks for Anime (5070), plus Movies (2000) for a film and XXX (6000) for an adult title. If the indexer offers none of those, Ryokan asks for its movie, TV or adult categories, and leaves an indexer alone when it only has music, books or games. If you fill it in, Ryokan sends these comma-separated category ids on every search and RSS poll. Click a category in the edit form's list to add or remove it. Automatic grabs skip music, books, games and software whatever the title says, and take a release filed only as adult for an adult title alone. Interactive search still lists them, so you can pick one yourself.
 - **Download client**: sends this indexer's grabs to a specific client, for example one with its own seeding rules.
+- **Download whole torrents**: for trackers that don't allow partial downloads. Everything in a torrent is downloaded and seeded, and only the episodes you need are imported. It's on for AnimeBytes, BakaBT and U2 when you add them from the list, and for the indexers you had marked as a private tracker when you updated to 2.6.0.
 
 ### Nyaa
 

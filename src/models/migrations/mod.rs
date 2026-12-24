@@ -2149,6 +2149,20 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // Never skip a torrent's files. On for the private trackers there are when
+    // the column is added: their packs were downloaded whole until then.
+    if let Ok(mut tx) = db.begin().await
+        && sqlx::query("ALTER TABLE indexers ADD COLUMN whole_torrents INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        && sqlx::query("UPDATE indexers SET whole_torrents = is_private_tracker")
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+    {
+        tx.commit().await?;
+    }
 
     // RENAME keeps every column, the download_client_id FK included.
     sqlx::query("ALTER TABLE rss_feeds RENAME TO direct_rss_feeds")

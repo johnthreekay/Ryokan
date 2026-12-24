@@ -358,11 +358,14 @@ test('indexer_form_copy_follows_its_kind', async ({ page }) => {
   await expect(torrentOnly).toHaveCount(4);
   await expect(seeders).toBeVisible();
   await expect(form.locator('input[name="is_private_tracker"]')).toBeVisible();
+  await expect(form.locator('input[name="whole_torrents"]')).toBeVisible();
 
   await kind.selectOption('newznab');
   await expect(hint).toContainText('its address');
   await expect(url).toHaveAttribute('placeholder', 'https://nzb.indexer.example/api');
-  for (const name of ['min_seeders', 'seed_ratio', 'seed_time_minutes', 'is_private_tracker']) {
+  for (const name of [
+    'min_seeders', 'seed_ratio', 'seed_time_minutes', 'is_private_tracker', 'whole_torrents',
+  ]) {
     await expect(form.locator(`input[name="${name}"]`), `${name} is a torrent's`).toBeHidden();
   }
   // What stays is what a usenet indexer has too.

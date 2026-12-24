@@ -165,6 +165,13 @@ fn part_two() -> AnimeDetail {
     }
 }
 
+fn to(detail: &AnimeDetail) -> Option<NarrowTo<'_>> {
+    Some(NarrowTo {
+        detail,
+        comes_whole: false,
+    })
+}
+
 /// Part 2 in the library, with or without its details cached.
 async fn library(client: &Arc<PackClient>, cached: bool) -> (AppState, i64) {
     let db = in_memory_pool().await;
@@ -221,7 +228,7 @@ async fn add_pack(
         "https://nyaa.example/download/1.torrent",
         HASH,
         PACK,
-        Some(&detail),
+        to(&detail),
     )
     .await
 }
@@ -308,7 +315,7 @@ async fn a_grab_waiting_for_the_list_is_narrowed_by_its_own_task() {
     let shared: Arc<dyn DownloadClient> = client.clone();
 
     added
-        .recorded(&state.db, &shared, id, PACK, Some(&part_two()))
+        .recorded(&state.db, &shared, id, PACK, to(&part_two()))
         .await;
     assert!(grabbed_torrents::is_narrowing_owed(&state.db, id.unwrap()).await);
     *client.files.lock().unwrap() = films();
@@ -320,6 +327,65 @@ async fn a_grab_waiting_for_the_list_is_narrowed_by_its_own_task() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(client.calls(), ["narrowing add", "skip [0, 2]", "start"]);
+}
+
+/// From an indexer whose torrents come whole nothing is skipped, and the row
+/// says which file the import reads. Once by the grab's own path, and once by
+/// the pass after a restart.
+#[tokio::test]
+async fn a_torrent_that_comes_whole_is_never_narrowed() {
+    for restarted in [false, true] {
+        let client = PackClient::new(Add::Narrows, films());
+        let (state, series_id) = library(&client, true).await;
+        let indexer = crate::test_support::seed_indexer(&state.db, true).await;
+        let shared: Arc<dyn DownloadClient> = client.clone();
+        let detail = part_two();
+        let grab = crate::services::grab_send::Grab {
+            client: &shared,
+            client_id: 1,
+            series_id: Some(series_id),
+            title: PACK,
+            info_hash: HASH,
+            url: "https://tracker.example/download/1.torrent",
+            is_batch: true,
+            indexer_id: Some(indexer),
+            usenet_post: None,
+            chosen_by: ChosenBy::BatchSearch,
+            chosen_under: None,
+        };
+        let begun = grab.begin(&state.db).await.unwrap();
+        let sent = begun.send(&state.db, Some(&detail)).await.unwrap();
+        assert!(
+            !sent.added.is_whole(),
+            "which files are its own is not known"
+        );
+        let id = if restarted {
+            drop(sent);
+            sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+                .fetch_one(&state.db)
+                .await
+                .unwrap()
+        } else {
+            let recorded = sent.record(&state.db, &[1]).await;
+            recorded.outcome.grab_id().unwrap()
+        };
+        if restarted {
+            settle_owed(&state).await;
+        }
+        for _ in 0..100 {
+            if !grabbed_torrents::is_narrowing_owed(&state.db, id).await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(!grabbed_torrents::is_narrowing_owed(&state.db, id).await);
+        assert_eq!(client.calls(), ["add", "start"], "{restarted}");
+        assert_eq!(
+            grabbed_torrents::own_files(&state.db, id).await,
+            Some(vec![1])
+        );
+    }
 }
 
 /// The narrowing failed on the way: the release is added all the same,
@@ -432,7 +498,7 @@ async fn a_link_that_never_answers_is_waited_for_once() {
         &format!("{}/1/download", server.uri()),
         HASH,
         PACK,
-        Some(&part_two()),
+        to(&part_two()),
     )
     .await
     .unwrap_err();
@@ -578,16 +644,15 @@ async fn a_download_held_as_a_misgrab_is_not_started() {
 
     verify("misgrab").await;
     settle_owed(&state).await;
-    finish(
-        &state.db,
-        &*client,
-        Some(id),
-        HASH,
-        PACK,
-        &films(),
-        Some(&part_two()),
-    )
-    .await;
+    let listed = Listed {
+        grab_id: Some(id),
+        hash: HASH,
+        title: PACK,
+        files: &films(),
+        detail: Some(&part_two()),
+        comes_whole: false,
+    };
+    finish(&state.db, &*client, listed).await;
     assert_eq!(client.calls(), Vec::<String>::new());
 
     verify("whitelisted").await;
@@ -674,7 +739,7 @@ async fn the_third_film_knows_its_file(first: FirstGrab, answers: Add) {
         "https://nyaa.example/download/1.torrent",
         HASH,
         PACK,
-        Some(&detail),
+        to(&detail),
     )
     .await
     .unwrap();
@@ -683,7 +748,7 @@ async fn the_third_film_knows_its_file(first: FirstGrab, answers: Add) {
         .await
         .unwrap();
     added
-        .recorded(&state.db, &shared, grab, PACK, Some(&detail))
+        .recorded(&state.db, &shared, grab, PACK, to(&detail))
         .await;
     settle_owed(&state).await;
 
@@ -734,7 +799,7 @@ async fn the_first_film_of_a_pack_records_no_file() {
         .unwrap();
     let shared: Arc<dyn DownloadClient> = client.clone();
     added
-        .recorded(&state.db, &shared, grab, PACK, Some(&part_two()))
+        .recorded(&state.db, &shared, grab, PACK, to(&part_two()))
         .await;
     assert_eq!(
         grabbed_torrents::own_files(&state.db, grab.unwrap()).await,

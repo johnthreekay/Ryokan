@@ -178,6 +178,7 @@ pub(super) async fn tracker(fx: &ImportFixture) -> i64 {
             priority: 25,
             enabled: true,
             is_private_tracker: true,
+            whole_torrents: false,
             seed_ratio: Some(2.0),
             seed_time_minutes: Some(4320),
             min_seeders: 0,

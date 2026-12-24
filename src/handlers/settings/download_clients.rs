@@ -1897,6 +1897,7 @@ mod tests {
                 priority: 25,
                 enabled: true,
                 is_private_tracker: true,
+                whole_torrents: false,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: 0,

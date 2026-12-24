@@ -1172,8 +1172,8 @@ pub async fn grab_confirm(
             "No files selected. Tick at least one file to grab.".to_string(),
         ));
     }
-    let wanted_set: std::collections::HashSet<usize> = wanted.iter().copied().collect();
-    let unwanted: Vec<usize> = (0..total).filter(|i| !wanted_set.contains(i)).collect();
+    let (downloaded, skipped) =
+        grab_commit::files_to_download(&state.db, &row, &wanted, total).await;
     // Sibling auto-expand sees only the selected files, so a sibling
     // whose episodes were all unticked gets no library row.
     let selected_filenames =
@@ -1244,9 +1244,9 @@ pub async fn grab_confirm(
 
     let mut file_priority_errors: Vec<String> = Vec::new();
     if !joins
-        && !unwanted.is_empty()
+        && !skipped.is_empty()
         && let Err(e) = client
-            .set_file_wanted(&row.info_hash, &unwanted, false)
+            .set_file_wanted(&row.info_hash, &skipped, false)
             .await
     {
         file_priority_errors.push(format!("mark unwanted: {}", e));
@@ -1255,7 +1255,10 @@ pub async fn grab_confirm(
     // paused add skips every file; the others stay paused). When either
     // fails nothing is recorded and the preview stays, so Confirm can be
     // sent again. The walkaway sweep refuses the same two cases.
-    if let Err(e) = client.set_file_wanted(&row.info_hash, &wanted, true).await {
+    if let Err(e) = client
+        .set_file_wanted(&row.info_hash, &downloaded, true)
+        .await
+    {
         return Err((
             StatusCode::BAD_GATEWAY,
             format!(
@@ -3256,6 +3259,59 @@ mod tests {
         assert!(message.contains("nothing was grabbed"), "{message}");
         assert!(client.calls.lock().unwrap().is_empty());
         assert_eq!(commit_footprint(&db, "pid-locked").await, (0, 0, true));
+    }
+
+    /// From an indexer whose torrents come whole, unticking a file keeps it
+    /// out of the import and not out of the download, by Confirm and by the
+    /// sweep that commits an abandoned picker.
+    #[tokio::test]
+    async fn an_unticked_file_of_a_torrent_that_comes_whole_is_downloaded() {
+        for (whole, abandoned) in [(false, false), (true, false), (true, true)] {
+            let db = in_memory_pool().await;
+            seed_pack_preview(&db, "pid-whole").await;
+            let indexer = crate::test_support::seed_indexer(&db, whole).await;
+            sqlx::query("UPDATE pending_grabs SET indexer_id = ?, heartbeat_at = 0")
+                .bind(indexer)
+                .execute(&db)
+                .await
+                .unwrap();
+            let client = std::sync::Arc::new(FlakyClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+            if abandoned {
+                pending_grabs::set_wanted_indices(&db, "pid-whole", "[1]")
+                    .await
+                    .unwrap();
+                let swept = crate::services::grab_sweep::sweep_once(&state).await;
+                assert_eq!(swept.unwrap(), 1);
+            } else {
+                let form = GrabConfirmForm {
+                    preview_id: "pid-whole".into(),
+                    wanted_indices: vec![1],
+                    unblock: false,
+                };
+                let _ = grab_confirm(State(state), Json(form)).await.unwrap();
+            }
+
+            let told = client.calls.lock().unwrap().clone();
+            let told: Vec<&str> = told
+                .iter()
+                .filter(|call| call.contains('['))
+                .map(String::as_str)
+                .collect();
+            let grab: i64 = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            let read = crate::models::grabbed_torrents::own_files(&db, grab).await;
+            if whole {
+                assert_eq!(told, ["wanted=true [0, 1, 2]"], "{abandoned}");
+                assert_eq!(read, Some(vec![1]), "{abandoned}");
+            } else {
+                assert_eq!(told, ["wanted=false [0, 2]", "wanted=true [1]"]);
+                assert_eq!(read, None);
+            }
+        }
     }
 
     #[tokio::test]

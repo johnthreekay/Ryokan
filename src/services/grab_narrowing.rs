@@ -17,6 +17,10 @@
 //! film wanted when the second is grabbed, so the second grab records which
 //! files are its own (`grabbed_torrents.own_files`), and its import leaves
 //! the others alone.
+//!
+//! A grab from an indexer whose torrents come whole
+//! (`indexers.whole_torrents`) skips no file in the client. Which files are
+//! its own is recorded the same way.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +30,7 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::grabbed_torrents::{self, AheadGrab};
 use crate::models::log::LogCategory;
-use crate::models::{metadata_cache, series};
+use crate::models::{indexers, metadata_cache, series};
 use crate::services::anilist::AnimeDetail;
 use crate::services::download_client::{
     self, AddOutcome, DownloadClient, DownloadFile, SelectiveOutcome,
@@ -94,6 +98,14 @@ pub async fn detail_to_narrow_by(
         .then_some(detail)
 }
 
+/// The series whose files alone a grab is for.
+#[derive(Clone, Copy)]
+pub struct NarrowTo<'a> {
+    pub detail: &'a AnimeDetail,
+    /// Every file is downloaded and the import reads the series' own.
+    pub comes_whole: bool,
+}
+
 /// Send a release to its client, narrowed to the files of `narrow_to`
 /// when the grab asks for that ([`narrows_to_series`]). `Err` is the
 /// client's refusal.
@@ -106,13 +118,20 @@ pub async fn add(
     url: &str,
     info_hash: &str,
     title: &str,
-    narrow_to: Option<&AnimeDetail>,
+    narrow_to: Option<NarrowTo<'_>>,
 ) -> Result<Added, String> {
-    if let Some(detail) = narrow_to {
+    if let Some(NarrowTo {
+        detail,
+        comes_whole,
+    }) = narrow_to
+    {
         // On the row before the client is asked: a request cut off or a
         // process stopped during the wait still owes it.
         if let Some(id) = ahead.id() {
             let _ = grabbed_torrents::set_narrowing_owed(db, id, true).await;
+        }
+        if comes_whole {
+            return add_and_owe(db, client, url, info_hash).await;
         }
         // What an earlier grab left wanted, read before this one's files
         // join it. Asked of the client alone: a torrent outlives its grab's
@@ -138,24 +157,7 @@ pub async fn add(
                 .await;
                 // The client may have taken it before the error. Adding
                 // again says so, and is the grab's second try if not.
-                let (outcome, hash) = client.add_torrent_returning_id(url, info_hash).await?;
-                // Under its real hash it can be a grab's download already,
-                // whose files are not this one's to choose.
-                let taken = !hash.eq_ignore_ascii_case(info_hash)
-                    && grabbed_torrents::pending_series_for_hash(db, &hash)
-                        .await
-                        .is_some();
-                let narrowing = if taken {
-                    Narrowing::NotAsked
-                } else {
-                    Narrowing::Owed
-                };
-                return Ok(Added {
-                    hash,
-                    narrowing,
-                    outcome,
-                    own_files: None,
-                });
+                return add_and_owe(db, client, url, info_hash).await;
             }
         };
         let own_files = match &narrowing {
@@ -173,6 +175,33 @@ pub async fn add(
     Ok(Added {
         hash,
         narrowing: Narrowing::NotAsked,
+        outcome,
+        own_files: None,
+    })
+}
+
+/// Add a release as it is. Which of its files are the series' own is settled
+/// once they are listed.
+async fn add_and_owe(
+    db: &SqlitePool,
+    client: &dyn DownloadClient,
+    url: &str,
+    info_hash: &str,
+) -> Result<Added, String> {
+    let (outcome, hash) = client.add_torrent_returning_id(url, info_hash).await?;
+    // Under its real hash it can be a grab's download already, whose files
+    // are not this one's to choose.
+    let taken = !hash.eq_ignore_ascii_case(info_hash)
+        && grabbed_torrents::pending_series_for_hash(db, &hash)
+            .await
+            .is_some();
+    Ok(Added {
+        hash,
+        narrowing: if taken {
+            Narrowing::NotAsked
+        } else {
+            Narrowing::Owed
+        },
         outcome,
         own_files: None,
     })
@@ -237,7 +266,7 @@ impl Added {
         client: &Arc<dyn DownloadClient>,
         grab_id: Option<i64>,
         title: &str,
-        narrow_to: Option<&AnimeDetail>,
+        narrow_to: Option<NarrowTo<'_>>,
     ) {
         let owed = self.narrowing == Narrowing::Owed;
         if let Some(id) = grab_id {
@@ -250,18 +279,27 @@ impl Added {
                 grabbed_torrents::set_narrowing_owed(db, id, owed).await
             };
         }
-        let (true, Some(detail)) = (owed, narrow_to) else {
+        let (true, Some(narrow_to)) = (owed, narrow_to) else {
             return;
         };
+        let comes_whole = narrow_to.comes_whole;
         let db = db.clone();
         let client = client.clone();
         let hash = self.hash.clone();
         let title = title.to_string();
-        let detail = detail.clone();
+        let detail = narrow_to.detail.clone();
         tokio::spawn(async move {
             match download_client::wait_for_files(&*client, &hash, LIST_WAIT).await {
                 Ok(files) => {
-                    finish(&db, &*client, grab_id, &hash, &title, &files, Some(&detail)).await;
+                    let listed = Listed {
+                        grab_id,
+                        hash: &hash,
+                        title: &title,
+                        files: &files,
+                        detail: Some(&detail),
+                        comes_whole,
+                    };
+                    finish(&db, &*client, listed).await;
                 }
                 Err(e) if grab_id.is_none() => {
                     logger::warn(
@@ -301,16 +339,15 @@ pub async fn settle_owed(state: &AppState) {
             continue;
         }
         let detail = cached_detail(&state.db, grab.series_id).await;
-        finish(
-            &state.db,
-            &*client,
-            Some(grab.id),
-            &grab.hash,
-            &grab.torrent_name,
-            &files,
-            detail.as_ref(),
-        )
-        .await;
+        let listed = Listed {
+            grab_id: Some(grab.id),
+            hash: &grab.hash,
+            title: &grab.torrent_name,
+            files: &files,
+            detail: detail.as_ref(),
+            comes_whole: indexers::sends_whole_torrents(&state.db, grab.indexer_id).await,
+        };
+        finish(&state.db, &*client, listed).await;
     }
 }
 
@@ -323,31 +360,51 @@ pub(crate) async fn cached_detail(db: &SqlitePool, series_id: i64) -> Option<Ani
     cached.ok().flatten().map(|cached| cached.detail)
 }
 
+/// A download still to be narrowed, once its client lists it.
+struct Listed<'a> {
+    grab_id: Option<i64>,
+    hash: &'a str,
+    title: &'a str,
+    files: &'a [DownloadFile],
+    detail: Option<&'a AnimeDetail>,
+    comes_whole: bool,
+}
+
 /// Narrow a listed download, start it and clear its row. On an error the
 /// row keeps owing it.
-async fn finish(
-    db: &SqlitePool,
-    client: &dyn DownloadClient,
-    grab_id: Option<i64>,
-    hash: &str,
-    title: &str,
-    files: &[DownloadFile],
-    detail: Option<&AnimeDetail>,
-) {
+async fn finish(db: &SqlitePool, client: &dyn DownloadClient, listed: Listed<'_>) {
+    let Listed {
+        grab_id,
+        hash,
+        title,
+        files,
+        comes_whole,
+        ..
+    } = listed;
     // The task and the pass can both get here.
     if let Some(id) = grab_id
         && !grabbed_torrents::is_narrowing_owed(db, id).await
     {
         return;
     }
-    match narrow_and_start(client, hash, files, detail).await {
+    let narrowed = match own_files_of(&listed) {
+        Ok(kept) => narrow_and_start(client, &listed, kept.as_deref())
+            .await
+            .map(|()| kept),
+        Err(e) => Err(e),
+    };
+    match narrowed {
         Ok(kept) => {
             if let Some(id) = grab_id {
-                let own = kept.as_deref().and_then(|k| own_among_others(files, k));
+                let own = match kept.as_deref() {
+                    Some(kept) if comes_whole => Some(kept.to_vec()),
+                    Some(kept) => own_among_others(files, kept),
+                    None => None,
+                };
                 if own.is_some() {
                     let _ = grabbed_torrents::set_own_files(db, id, own.as_deref()).await;
                 }
-                let _ = if kept.is_some() {
+                let _ = if kept.is_some() && !comes_whole {
                     grabbed_torrents::set_narrowed(db, id).await
                 } else {
                     grabbed_torrents::set_narrowing_owed(db, id, false).await
@@ -355,17 +412,13 @@ async fn finish(
             }
             if let Some(kept) = kept {
                 let names: Vec<&str> = kept.iter().map(|&i| files[i].name.as_str()).collect();
-                logger::info(
-                    db,
-                    LogCategory::Grab,
-                    &format!(
-                        "Narrowed '{title}' to {} of its {} files",
-                        kept.len(),
-                        files.len()
-                    ),
-                    &names.join(", "),
-                )
-                .await;
+                let (kept, all) = (kept.len(), files.len());
+                let what = if comes_whole {
+                    format!("{kept} of the {all} files of '{title}' will be imported")
+                } else {
+                    format!("Narrowed '{title}' to {kept} of its {all} files")
+                };
+                logger::info(db, LogCategory::Grab, &what, &names.join(", ")).await;
             }
         }
         Err(e) => {
@@ -383,38 +436,42 @@ async fn finish(
     }
 }
 
-/// Skip every file but the series' own, then start the download. The
-/// files kept, or `None` when all of them are.
-async fn narrow_and_start(
-    client: &dyn DownloadClient,
-    hash: &str,
-    files: &[DownloadFile],
-    detail: Option<&AnimeDetail>,
-) -> Result<Option<Vec<usize>>, String> {
-    let kept = match detail {
+/// The series' own files, `None` when all of them are.
+fn own_files_of(listed: &Listed<'_>) -> Result<Option<Vec<usize>>, String> {
+    let files = listed.files;
+    match listed.detail {
         Some(detail) => {
             let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
-            auto_search::pick_wanted_file_indices(&names, detail)
-                .filter(|ids| ids.len() < files.len())
+            Ok(auto_search::pick_wanted_file_indices(&names, detail)
+                .filter(|ids| ids.len() < files.len()))
         }
         // One video is the series' own whatever the series is called.
-        None if files.iter().filter(|f| is_video(f)).count() <= 1 => None,
-        None => return Err("the series' metadata is not cached".to_string()),
-    };
-    if let Some(kept) = &kept {
-        // Only add to a download that was narrowed before.
-        let narrowed_before = narrowed_before(files);
-        let ids: Vec<usize> = if narrowed_before {
+        None if files.iter().filter(|f| is_video(f)).count() <= 1 => Ok(None),
+        None => Err("the series' metadata is not cached".to_string()),
+    }
+}
+
+/// Skip every file but the ones kept, then start the download.
+async fn narrow_and_start(
+    client: &dyn DownloadClient,
+    listed: &Listed<'_>,
+    kept: Option<&[usize]>,
+) -> Result<(), String> {
+    let (hash, files) = (listed.hash, listed.files);
+    if let Some(kept) = kept {
+        // Only add to a download that was narrowed before, or that its
+        // tracker wants whole.
+        let adds = listed.comes_whole || narrowed_before(files);
+        let ids: Vec<usize> = if adds {
             kept.iter().copied().filter(|&i| !files[i].wanted).collect()
         } else {
             (0..files.len()).filter(|i| !kept.contains(i)).collect()
         };
         if !ids.is_empty() {
-            client.set_file_wanted(hash, &ids, narrowed_before).await?;
+            client.set_file_wanted(hash, &ids, adds).await?;
         }
     }
-    client.resume(hash).await?;
-    Ok(kept)
+    client.resume(hash).await
 }
 
 #[cfg(test)]

@@ -1346,6 +1346,35 @@ async fn episode_grab_history_gains_match_provenance_columns() {
         .expect("second migrate is idempotent");
 }
 
+/// An indexer marked as a private tracker goes on getting whole torrents
+/// after an update, and a second run keeps the user's choice.
+#[tokio::test]
+async fn whole_torrents_is_on_for_the_private_trackers_of_an_existing_install() {
+    let db = fresh_migrated_pool().await;
+    let private = crate::test_support::seed_indexer(&db, false).await;
+    let public = crate::test_support::seed_indexer(&db, false).await;
+    sqlx::query("UPDATE indexers SET is_private_tracker = 1 WHERE id = ?")
+        .bind(private)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE indexers DROP COLUMN whole_torrents")
+        .execute(&db)
+        .await
+        .expect("back to the table of an older version");
+
+    crate::models::migrations::migrate(&db).await.unwrap();
+    let whole = |id| crate::models::indexers::sends_whole_torrents(&db, Some(id));
+    assert_eq!((whole(private).await, whole(public).await), (true, false));
+
+    sqlx::query("UPDATE indexers SET whole_torrents = 1 - whole_torrents")
+        .execute(&db)
+        .await
+        .unwrap();
+    crate::models::migrations::migrate(&db).await.unwrap();
+    assert_eq!((whole(private).await, whole(public).await), (false, true));
+}
+
 /// `write_nfo_files` is on for an existing settings row, and a second run
 /// keeps the user's choice.
 #[tokio::test]

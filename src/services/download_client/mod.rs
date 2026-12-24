@@ -999,6 +999,7 @@ mod tests {
                         priority: 25,
                         enabled: true,
                         is_private_tracker: false,
+                        whole_torrents: false,
                         seed_ratio: ratio,
                         seed_time_minutes: ratio.map(|_| 90),
                         min_seeders: 0,

@@ -40,7 +40,7 @@ Prowlarr can add its indexers to Ryokan for you, and it updates them when you ch
 The indexers show up under **Settings → Indexers** in Ryokan, with their priority and seed settings. Ones you already added from the same Prowlarr are updated, not added twice.
 
 - An indexer has a single on/off switch in Ryokan. It follows **Enable Automatic Search** in Prowlarr's sync profile.
-- Prowlarr doesn't tell Ryokan which trackers are private. Turn on **Private tracker** for those in Ryokan.
+- Prowlarr doesn't tell Ryokan which trackers are private. Turn on **Private tracker** for those in Ryokan, and **Download whole torrents** if the tracker doesn't allow partial downloads.
 - Ryokan picks the categories to search. The ones you choose in Prowlarr's app settings only decide which indexers it adds.
 - To delete an indexer or change its name, do it in Prowlarr. It undoes those changes when you make them in Ryokan.
 

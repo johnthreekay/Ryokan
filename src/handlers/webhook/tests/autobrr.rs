@@ -38,6 +38,7 @@ async fn seed_indexer(db: &SqlitePool, name: &str) -> i64 {
             priority: 25,
             enabled: true,
             is_private_tracker: true,
+            whole_torrents: false,
             seed_ratio: Some(2.0),
             seed_time_minutes: None,
             min_seeders: 0,

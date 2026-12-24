@@ -375,6 +375,8 @@ pub struct IndexerUpsertForm {
     /// A checkbox: present means true.
     pub enabled: Option<String>,
     pub is_private_tracker: Option<String>,
+    /// Never skip a torrent's files. A checkbox.
+    pub whole_torrents: Option<String>,
     /// Empty means the default seed rules.
     pub seed_ratio: Option<String>,
     pub seed_time_minutes: Option<String>,
@@ -504,6 +506,7 @@ pub async fn settings_indexers_upsert(
         priority,
         enabled: form.enabled.is_some(),
         is_private_tracker: form.is_private_tracker.is_some(),
+        whole_torrents: form.whole_torrents.is_some(),
         seed_ratio: parse_optional_f64(&form.seed_ratio),
         seed_time_minutes: parse_optional_i64(&form.seed_time_minutes),
         min_seeders,
@@ -876,6 +879,7 @@ pub(crate) fn build_transient_indexer(
         priority: 25,
         enabled: true,
         is_private_tracker: false,
+        whole_torrents: false,
         seed_ratio: None,
         seed_time_minutes: None,
         min_seeders: 0,
@@ -1053,6 +1057,7 @@ mod tests {
                 priority: Some("25".into()),
                 enabled: Some("on".into()),
                 is_private_tracker: None,
+                whole_torrents: None,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: Some("1".into()),
@@ -1295,6 +1300,7 @@ mod tests {
                 priority: Some("25".to_string()),
                 enabled: Some("on".to_string()),
                 is_private_tracker: None,
+                whole_torrents: None,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: Some("1".to_string()),
@@ -1303,6 +1309,24 @@ mod tests {
                 rss_enabled: None,
                 categories: None,
             }
+        }
+
+        /// The "Download whole torrents" box, ticked on an add and unticked
+        /// on an edit.
+        #[tokio::test]
+        async fn the_whole_torrents_box_is_saved() {
+            let db = in_memory_pool().await;
+            let state = build_test_app_state(db.clone(), None);
+            let mut form = upsert_form(None, "Tracker");
+            form.whole_torrents = Some("on".to_string());
+            settings_indexers_upsert(State(state.clone()), HxRequest(false), Form(form)).await;
+            let added = crate::models::indexers::list_all(&db).await.unwrap();
+            assert!(added[0].whole_torrents);
+
+            let form = upsert_form(Some(added[0].id), "Tracker");
+            settings_indexers_upsert(State(state), HxRequest(false), Form(form)).await;
+            let edited = crate::models::indexers::list_all(&db).await.unwrap();
+            assert!(!edited[0].whole_torrents);
         }
 
         #[tokio::test]
@@ -1355,6 +1379,7 @@ mod tests {
                     priority: 25,
                     enabled: true,
                     is_private_tracker: false,
+                    whole_torrents: false,
                     seed_ratio: None,
                     seed_time_minutes: None,
                     min_seeders: 1,
@@ -1394,6 +1419,7 @@ mod tests {
                     priority: 25,
                     enabled: true,
                     is_private_tracker: false,
+                    whole_torrents: false,
                     seed_ratio: None,
                     seed_time_minutes: None,
                     min_seeders: 1,
@@ -1686,6 +1712,7 @@ mod write_only_secret_tests {
                 priority: 25,
                 enabled: true,
                 is_private_tracker: false,
+                whole_torrents: false,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: 1,
@@ -1710,6 +1737,7 @@ mod write_only_secret_tests {
             priority: Some("25".into()),
             enabled: Some("on".into()),
             is_private_tracker: None,
+            whole_torrents: None,
             seed_ratio: None,
             seed_time_minutes: None,
             min_seeders: Some("1".into()),

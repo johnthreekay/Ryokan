@@ -365,8 +365,8 @@ pub async fn indexer_schema() -> Json<Vec<Value>> {
 }
 
 /// Write what was sent to `stored`'s row, or to a new one. What only
-/// Ryokan has (its categories, the private tracker mark, the timeout, the
-/// download client) stays as it is.
+/// Ryokan has (its categories, the private tracker mark, whether torrents
+/// come whole, the timeout, the download client) stays as it is.
 async fn write(
     state: &AppState,
     body: &IndexerBody,
@@ -406,6 +406,7 @@ async fn write(
         priority: body.priority.unwrap_or(25).clamp(1, 50),
         enabled: settings.enabled,
         is_private_tracker: stored.is_some_and(|row| row.is_private_tracker),
+        whole_torrents: stored.is_some_and(|row| row.whole_torrents),
         seed_ratio: settings.seed_ratio,
         seed_time_minutes: settings.seed_time_minutes,
         min_seeders: settings.min_seeders,

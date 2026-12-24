@@ -20,6 +20,8 @@ pub struct Indexer {
     pub priority: i32,
     pub enabled: bool,
     pub is_private_tracker: bool,
+    /// No file of its torrents is ever skipped ([`sends_whole_torrents`]).
+    pub whole_torrents: bool,
     pub seed_ratio: Option<f64>,
     pub seed_time_minutes: Option<i64>,
     pub min_seeders: i32,
@@ -58,6 +60,7 @@ pub struct IndexerForm<'a> {
     pub priority: i32,
     pub enabled: bool,
     pub is_private_tracker: bool,
+    pub whole_torrents: bool,
     pub seed_ratio: Option<f64>,
     pub seed_time_minutes: Option<i64>,
     pub min_seeders: i32,
@@ -68,8 +71,8 @@ pub struct IndexerForm<'a> {
 }
 
 const SELECT_COLUMNS: &str = "id, name, kind, url, api_key, priority, enabled, \
-    is_private_tracker, seed_ratio, seed_time_minutes, min_seeders, request_timeout_secs, \
-    download_client_id, rss_enabled, categories, rss_last_polled_at, rss_last_poll_error, \
+    is_private_tracker, whole_torrents, seed_ratio, seed_time_minutes, min_seeders, \
+    request_timeout_secs, download_client_id, rss_enabled, categories, rss_last_polled_at, rss_last_poll_error, \
     rss_last_item_count, caps_json, caps_refreshed_at, created_at, updated_at";
 
 fn row_to_indexer(row: &sqlx::sqlite::SqliteRow) -> Indexer {
@@ -84,6 +87,7 @@ fn row_to_indexer(row: &sqlx::sqlite::SqliteRow) -> Indexer {
         priority: row.try_get("priority").unwrap_or(25),
         enabled: row.try_get::<i64, _>("enabled").unwrap_or(0) != 0,
         is_private_tracker: row.try_get::<i64, _>("is_private_tracker").unwrap_or(0) != 0,
+        whole_torrents: row.try_get::<i64, _>("whole_torrents").unwrap_or(0) != 0,
         seed_ratio: row.try_get::<Option<f64>, _>("seed_ratio").unwrap_or(None),
         seed_time_minutes: row
             .try_get::<Option<i64>, _>("seed_time_minutes")
@@ -159,8 +163,8 @@ pub async fn insert(db: &SqlitePool, form: IndexerForm<'_>) -> Result<i64, sqlx:
         "INSERT INTO indexers \
          (name, kind, url, api_key, priority, enabled, is_private_tracker, \
           seed_ratio, seed_time_minutes, min_seeders, request_timeout_secs, \
-          download_client_id, rss_enabled, categories) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          download_client_id, rss_enabled, categories, whole_torrents) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(form.name)
     .bind(form.kind)
@@ -176,6 +180,7 @@ pub async fn insert(db: &SqlitePool, form: IndexerForm<'_>) -> Result<i64, sqlx:
     .bind(form.download_client_id)
     .bind(form.rss_enabled as i64)
     .bind(normalize_category_list(form.categories))
+    .bind(form.whole_torrents as i64)
     .execute(db)
     .await?;
     Ok(result.last_insert_rowid())
@@ -187,7 +192,7 @@ pub async fn update(db: &SqlitePool, id: i64, form: IndexerForm<'_>) -> Result<(
          name = ?, kind = ?, url = ?, api_key = ?, priority = ?, enabled = ?, \
          is_private_tracker = ?, seed_ratio = ?, seed_time_minutes = ?, min_seeders = ?, \
          request_timeout_secs = ?, download_client_id = ?, rss_enabled = ?, \
-         categories = ?, updated_at = strftime('%s','now') \
+         categories = ?, whole_torrents = ?, updated_at = strftime('%s','now') \
          WHERE id = ?",
     )
     .bind(form.name)
@@ -204,10 +209,26 @@ pub async fn update(db: &SqlitePool, id: i64, form: IndexerForm<'_>) -> Result<(
     .bind(form.download_client_id)
     .bind(form.rss_enabled as i64)
     .bind(normalize_category_list(form.categories))
+    .bind(form.whole_torrents as i64)
     .bind(id)
     .execute(db)
     .await?;
     Ok(())
+}
+
+/// Whether a torrent of this indexer's is downloaded whole
+/// ([`Indexer::whole_torrents`]). `None` (Nyaa, a direct feed) and a deleted
+/// indexer say no. A failed read says yes: a skipped file can count against
+/// the account, one too many can't.
+pub async fn sends_whole_torrents(db: &SqlitePool, indexer_id: Option<i64>) -> bool {
+    let Some(id) = indexer_id else {
+        return false;
+    };
+    sqlx::query_scalar::<_, i64>("SELECT whole_torrents FROM indexers WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_or(true, |whole| whole.is_some_and(|whole| whole != 0))
 }
 
 /// Record an RSS poll's outcome. `error` is empty on success; on failure
@@ -332,6 +353,7 @@ mod tests {
             priority: 25,
             enabled: true,
             is_private_tracker: false,
+            whole_torrents: false,
             seed_ratio: None,
             seed_time_minutes: None,
             min_seeders: 1,

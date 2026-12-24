@@ -357,6 +357,19 @@ pub async fn record_notifications(state: &AppState) -> RecordedEvents {
     RecordedEvents(seen)
 }
 
+/// A torznab indexer, with or without its torrents always whole.
+pub async fn seed_indexer(db: &SqlitePool, whole_torrents: bool) -> i64 {
+    sqlx::query("INSERT INTO indexers (name, kind, url, whole_torrents) VALUES (?, ?, ?, ?)")
+        .bind("Tracker")
+        .bind(crate::models::indexers::KIND_TORZNAB)
+        .bind("http://prowlarr.test/1/api")
+        .bind(whole_torrents)
+        .execute(db)
+        .await
+        .expect("seed indexer")
+        .last_insert_rowid()
+}
+
 /// Seed one `series` row with the minimum columns and return its id.
 pub async fn seed_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
     sqlx::query(

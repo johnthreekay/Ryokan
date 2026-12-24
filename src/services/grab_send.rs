@@ -23,12 +23,13 @@ use sqlx::SqlitePool;
 use crate::AppState;
 use crate::models::episode_tags;
 use crate::models::grabbed_torrents::{self, AheadGrab, ChosenBy, GrabAhead, UsenetPost};
+use crate::models::indexers;
 use crate::models::log::LogCategory;
 use crate::services::anilist::AnimeDetail;
 use crate::services::auto_expand::{self, AutoExpandGrabContext};
 use crate::services::auto_search::MatchProvenance;
 use crate::services::download_client::{self, DownloadClient};
-use crate::services::grab_narrowing::{self, Added};
+use crate::services::grab_narrowing::{self, Added, NarrowTo};
 use crate::services::source::ClassificationResult;
 use crate::services::{grab_end, logger, notifications};
 
@@ -142,7 +143,15 @@ impl<'a> Begun<'a> {
         db: &SqlitePool,
         narrow_to: Option<&'a AnimeDetail>,
     ) -> Result<Sent<'a>, String> {
-        let narrow_to = narrow_to.filter(|_| !self.joins_own);
+        let narrow_to = match narrow_to.filter(|_| !self.joins_own) {
+            Some(detail) => Some(NarrowTo {
+                detail,
+                comes_whole: indexers::sends_whole_torrents(db, self.grab.indexer_id).await,
+            }),
+            None => None,
+        };
+        // Whose files the import reads is on the grab's row.
+        let narrow_to = narrow_to.filter(|to| !to.comes_whole || self.grab.series_id.is_some());
         let added = grab_narrowing::add(
             db,
             &**self.grab.client,
@@ -174,7 +183,7 @@ pub struct Sent<'a> {
     grab: Grab<'a>,
     ahead: AheadGrab,
     pub added: Added,
-    narrow_to: Option<&'a AnimeDetail>,
+    narrow_to: Option<NarrowTo<'a>>,
 }
 
 impl<'a> Sent<'a> {

@@ -178,24 +178,28 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) -> 
     // alone: the torrent may have been paused in it since, or other files
     // chosen.
     let started = pending_grabs::was_started(&row.preview_id, &wanted);
-    if let Some(sel) = selection.as_ref().filter(|_| !joins && !started) {
-        let chosen: std::collections::HashSet<usize> = sel.iter().copied().collect();
-        let unwanted: Vec<usize> = (0..file_count).filter(|i| !chosen.contains(i)).collect();
-        if !unwanted.is_empty()
-            && let Err(e) = client
-                .set_file_wanted(&row.info_hash, &unwanted, false)
-                .await
-        {
-            tracing::warn!(
-                target: "ryokan::services::grab_sweep",
-                preview_id = %row.preview_id,
-                info_hash = %row.info_hash,
-                error = %e,
-                "auto-commit set_file_wanted(selection, false) failed; the unticked files may download too"
-            );
-        }
+    let (downloaded, skipped) =
+        crate::services::grab_commit::files_to_download(&state.db, row, &wanted, file_count).await;
+    if !joins
+        && !started
+        && !skipped.is_empty()
+        && let Err(e) = client
+            .set_file_wanted(&row.info_hash, &skipped, false)
+            .await
+    {
+        tracing::warn!(
+            target: "ryokan::services::grab_sweep",
+            preview_id = %row.preview_id,
+            info_hash = %row.info_hash,
+            error = %e,
+            "auto-commit set_file_wanted(selection, false) failed; the unticked files may download too"
+        );
     }
-    if !started && let Err(e) = client.set_file_wanted(&row.info_hash, &wanted, true).await {
+    if !started
+        && let Err(e) = client
+            .set_file_wanted(&row.info_hash, &downloaded, true)
+            .await
+    {
         // No resume. qBit's paused add leaves every file at priority 0, so
         // resuming after this failure would run a torrent that downloads nothing,
         // and the row is about to go, so nothing would retry. (Deluge, Transmission

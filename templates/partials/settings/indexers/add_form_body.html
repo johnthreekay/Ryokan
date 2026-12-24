@@ -89,6 +89,9 @@
             {% call ui::setting_row("Private tracker", "An automatic upgrade comes from it only for a series that allows private trackers.") %}
                 <input type="checkbox" name="is_private_tracker" {% if let Some(seed) = seed %}{% if seed.is_private_tracker %}checked{% endif %}{% endif %}>
             {% endcall %}
+            {% call ui::setting_row("Download whole torrents", "For trackers that don't allow partial downloads. Only the episodes you need are imported.") %}
+                <input type="checkbox" name="whole_torrents" {% if let Some(seed) = seed %}{% if seed.is_private_tracker %}checked{% endif %}{% endif %}>
+            {% endcall %}
         </div>
         <div class="form-group">
             <label for="indexer-add-timeout">Request timeout (seconds)</label>

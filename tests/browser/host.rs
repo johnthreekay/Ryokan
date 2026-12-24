@@ -304,6 +304,7 @@ async fn seed(
                     priority: 25,
                     enabled: true,
                     is_private_tracker: false,
+                    whole_torrents: false,
                     seed_ratio: None,
                     seed_time_minutes: None,
                     min_seeders: 1,

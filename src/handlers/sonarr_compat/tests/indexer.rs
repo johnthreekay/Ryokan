@@ -181,7 +181,8 @@ async fn an_update_leaves_what_only_ryokan_has() {
     ask_shim(&app, KEY, "POST", "/api/v3/indexer", Some(pushed(4, "Old"))).await;
     let id = only_row(&db).await.id;
     sqlx::query(
-        "UPDATE indexers SET is_private_tracker = 1, request_timeout_secs = 90, \
+        "UPDATE indexers SET is_private_tracker = 1, whole_torrents = 1, \
+         request_timeout_secs = 90, \
          categories = '5070' WHERE id = ?",
     )
     .bind(id)
@@ -196,7 +197,7 @@ async fn an_update_leaves_what_only_ryokan_has() {
     assert_eq!(status, StatusCode::ACCEPTED);
     let row = only_row(&db).await;
     assert_eq!(row.name, "New (Prowlarr)");
-    assert!(row.is_private_tracker);
+    assert!(row.is_private_tracker && row.whole_torrents);
     assert_eq!(row.request_timeout_secs, Some(90));
     assert_eq!(row.categories, "5070");
     assert_eq!(row.api_key, PROWLARR_KEY, "the mask keeps the stored key");
@@ -245,6 +246,7 @@ async fn by_hand(db: &SqlitePool, url: &str, api_key: &str) -> i64 {
         priority: 25,
         enabled: true,
         is_private_tracker: true,
+        whole_torrents: false,
         seed_ratio: None,
         seed_time_minutes: None,
         min_seeders: 1,

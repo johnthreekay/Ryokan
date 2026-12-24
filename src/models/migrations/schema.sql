@@ -516,7 +516,7 @@ CREATE TABLE indexers (
             caps_refreshed_at INTEGER,
             created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),
             updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
-        , download_client_id INTEGER, rss_enabled INTEGER NOT NULL DEFAULT 0, rss_last_polled_at INTEGER, rss_last_poll_error TEXT NOT NULL DEFAULT '', rss_last_item_count INTEGER NOT NULL DEFAULT 0, categories TEXT NOT NULL DEFAULT '', synced_settings TEXT NOT NULL DEFAULT '');
+        , download_client_id INTEGER, rss_enabled INTEGER NOT NULL DEFAULT 0, rss_last_polled_at INTEGER, rss_last_poll_error TEXT NOT NULL DEFAULT '', rss_last_item_count INTEGER NOT NULL DEFAULT 0, categories TEXT NOT NULL DEFAULT '', synced_settings TEXT NOT NULL DEFAULT '', whole_torrents INTEGER NOT NULL DEFAULT 0);
 
 CREATE TABLE download_clients (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
