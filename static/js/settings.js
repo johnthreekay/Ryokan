@@ -151,16 +151,19 @@ if (!window.__ryokanSettingsTriggerListeners) {
     // Test results arrive as HX-Trigger events with an empty body (so the
     // modal footer doesn't grow to fit the message) and show as a toast.
     // A warning or an error stays until closed, so each answer takes the
-    // place of the same form's last one.
-    const testAnswers = new WeakMap();
+    // place of the last one about the same client or indexer. Kept by its id,
+    // since the dialog brings a new form each time it opens.
+    const testAnswers = new Map();
     const showTestAnswer = function (ev, toast) {
         const form = ev.target.closest('form');
+        const id = form && form.querySelector('input[name="id"]');
+        const about = ev.type + ' ' + (id ? id.value : 'new');
         const said = JSON.stringify(toast);
-        const last = form && testAnswers.get(form);
+        const last = testAnswers.get(about);
         // The same answer again is counted on its own toast.
         if (last && last.said !== said) last.toast.dismiss();
         const shown = window.ryokanToast(toast);
-        if (form) testAnswers.set(form, { said: said, toast: shown });
+        testAnswers.set(about, { said: said, toast: shown });
     };
     document.body.addEventListener('ryokan-dc-test-result', function (ev) {
         const detail = ev.detail || {};

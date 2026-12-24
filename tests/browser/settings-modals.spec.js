@@ -306,6 +306,43 @@ test('a_client_test_warning_stays_and_is_whole', async ({ page }) => {
   }
 });
 
+// The dialog brings a new form each time it opens, and an error stays until it
+// is closed: an indexer's old answer stood beside its new one.
+test('an_indexer_tested_again_after_reopening_shows_one_answer', async ({ app, page }) => {
+  const alpha = await app.seed('indexer', { name: 'Alpha', api_key: 'k' });
+  const beta = await app.seed('indexer', { name: 'Beta', api_key: 'k' });
+  let answer;
+  await page.route('**/api/indexers/test', (route) =>
+    route.fulfill({
+      status: 200,
+      headers: { 'HX-Trigger': JSON.stringify({ 'ryokan-indexer-test-result': answer }) },
+      body: '',
+    }),
+  );
+  await page.goto('/settings?tab=indexers');
+  await assertHtmxLoaded(page);
+  const testIt = async (id, ok, message) => {
+    answer = { ok, message };
+    await page.locator(`[data-indexer-id="${id}"]`).first().click();
+    const dialog = page.locator('#indexer-modal');
+    await expect(dialog.locator('input[name="id"]')).toHaveValue(String(id));
+    await dialog.getByRole('button', { name: 'Test', exact: true }).click();
+    await expect(page.locator('#ryokan-toast-stack')).toContainText(message);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+  };
+  const toasts = page.locator('#ryokan-toast-stack .ryokan-toast');
+  await testIt(alpha, false, 'Alpha refused the key.');
+  await testIt(alpha, false, 'Alpha did not answer.');
+  await expect(toasts).toHaveCount(1);
+  // Another indexer's answer is its own.
+  await testIt(beta, false, 'Beta did not answer.');
+  await expect(page.locator('#ryokan-toast-stack')).toContainText('Alpha did not answer.');
+  await testIt(alpha, true, 'Alpha answered.');
+  await expect(page.locator('#ryokan-toast-stack')).not.toContainText('Alpha did not answer.');
+  await expect(page.locator('#ryokan-toast-stack')).toContainText('Beta did not answer.');
+});
+
 // Toasts stand at the docked sidebar's foot, over a dialog. In a window too
 // narrow for a centered dialog to clear the sidebar, they covered its Test.
 test('a_dialog_keeps_clear_of_the_toasts', async ({ page }) => {
