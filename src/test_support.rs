@@ -1266,6 +1266,12 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/library/add",
                 get(crate::handlers::library::shell::add_page),
             )
+            // The recycle bin page, over a bin the test fills itself
+            // (`tests/browser/recycle.spec.js`).
+            .route(
+                "/library/recycle",
+                get(crate::handlers::library::recycle::page),
+            )
             // Library Import's start form and its folder picker
             // (`tests/browser/import-browse.spec.js`).
             .route(

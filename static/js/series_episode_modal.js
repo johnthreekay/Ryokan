@@ -421,6 +421,8 @@ if (!window.__ryokanSeriesListeners) {
                                     body: res.message || 'The file is back where it was.',
                                 });
                                 if (epNum) refreshEpisodeRows({ force: true });
+                                // The recycle bin can be the page on screen by now.
+                                document.dispatchEvent(new CustomEvent('ryokan-recycle-restored'));
                             } else {
                                 answered({ kind: 'error', title: 'Restore failed', body: (res && res.message) || 'Unknown error' });
                             }

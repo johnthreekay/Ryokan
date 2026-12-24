@@ -122,6 +122,24 @@ function recycleRefreshSummary() {
     }
 }
 
+// Undo on a delete's toast, which stays while another page opens, restores
+// an item without this page's buttons. Drawn again, since the item can be one
+// the filter hides, which the totals count all the same.
+if (!window.__ryokanRecycleRestoredBound) {
+    window.__ryokanRecycleRestoredBound = true;
+    document.addEventListener('ryokan-recycle-restored', function () {
+        var list = document.getElementById('recycle-page');
+        if (!window.htmx || !list) return;
+        window.htmx.ajax('GET', window.location.pathname + window.location.search, {
+            source: list,
+            target: list,
+            select: '#recycle-page',
+            selectOOB: '#recycle-empty-btn',
+            swap: 'outerHTML'
+        });
+    });
+}
+
 function recycleRestore(id) {
     if (recycleInFlight) return;
     recycleInFlight = true;
