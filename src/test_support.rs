@@ -1648,12 +1648,14 @@ pub use e2e::episode_series as e2e_episode_series;
 #[cfg(feature = "browser-e2e")]
 pub use e2e::import_review_session as e2e_import_review_session;
 
-/// Save a default config with the Sonarr shim on and `api_key` as its key.
+/// Turn the Sonarr shim on, with `api_key` as its key. The rest of the
+/// saved config stays.
 pub async fn seed_sonarr_enabled(db: &SqlitePool, api_key: &str) {
+    let saved = crate::models::config::get_config(db).await.unwrap();
     let cfg = crate::models::config::Config {
         sonarr_enabled: true,
         sonarr_api_key: api_key.to_string(),
-        ..crate::models::config::Config::default()
+        ..saved.unwrap_or_default()
     };
     crate::models::config::save_config(db, &cfg)
         .await
@@ -1662,10 +1664,11 @@ pub async fn seed_sonarr_enabled(db: &SqlitePool, api_key: &str) {
 
 /// [`seed_sonarr_enabled`] for the Radarr shim.
 pub async fn seed_radarr_enabled(db: &SqlitePool, api_key: &str) {
+    let saved = crate::models::config::get_config(db).await.unwrap();
     let cfg = crate::models::config::Config {
         radarr_enabled: true,
         radarr_api_key: api_key.to_string(),
-        ..crate::models::config::Config::default()
+        ..saved.unwrap_or_default()
     };
     crate::models::config::save_config(db, &cfg)
         .await
