@@ -123,11 +123,11 @@
                             <span class="import-select-all">
                                 <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form">
                                     <input type="hidden" name="action" value="select_all">
-                                    <button type="submit" class="btn btn-ghost btn-sm" title="Include every file">All</button>
+                                    <button type="submit" id="import-files-all-{{ g.idx }}" class="btn btn-ghost btn-sm" title="Include every file">All</button>
                                 </form>
                                 <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form">
                                     <input type="hidden" name="action" value="select_none">
-                                    <button type="submit" class="btn btn-ghost btn-sm" title="Exclude every file">None</button>
+                                    <button type="submit" id="import-files-none-{{ g.idx }}" class="btn btn-ghost btn-sm" title="Exclude every file">None</button>
                                 </form>
                             </span>
                         </th>
@@ -146,7 +146,7 @@
                             <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form">
                                 <input type="hidden" name="action" value="toggle_file">
                                 <input type="hidden" name="file" value="{{ f.idx }}">
-                                <input type="checkbox" name="on" value="1"{% if f.selected %} checked{% endif %} onchange="this.form.requestSubmit()" aria-label="Include {{ f.file_name }}">
+                                <input type="checkbox" id="import-file-{{ g.idx }}-{{ f.idx }}" name="on" value="1"{% if f.selected %} checked{% endif %} onchange="this.form.requestSubmit()" aria-label="Include {{ f.file_name }}">
                                 {# No-JS fallback: the checkbox alone can't submit. #}
                                 <button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">Apply</button>
                             </form>

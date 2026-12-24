@@ -87,8 +87,7 @@ if (!window.__ryokanImportBrowseBound) {
 
 // ── The review's rows ───────────────────────────────────────────────
 // Each row control posts and gets the row (or, from the bar, the whole
-// list) back, so which rows had their files open is put back after each
-// swap.
+// list) back, so which rows had their files open is put back in each swap.
 
 // Rows whose file list is open, by row index, for the preview in the
 // address.
@@ -161,12 +160,16 @@ if (!window.__ryokanImportReviewBound) {
         }
     }, true);
 
-    // A swapped row comes back with its files closed: reopen them.
-    document.addEventListener('htmx:after:swap', function () {
+    // A row comes back with its files closed. Opened before it is drawn, as
+    // htmx gives the focus back during the swap and a closed list takes none.
+    document.addEventListener('htmx:before:swap', function (ev) {
         var rows = importOpenFiles();
         if (!rows.size) return;
-        document.querySelectorAll('details[data-import-files]').forEach(function (panel) {
-            if (rows.has(panel.getAttribute('data-import-files'))) panel.open = true;
+        ((ev.detail && ev.detail.tasks) || []).forEach(function (task) {
+            if (!task.fragment) return;
+            task.fragment.querySelectorAll('details[data-import-files]').forEach(function (panel) {
+                if (rows.has(panel.getAttribute('data-import-files'))) panel.open = true;
+            });
         });
     });
 

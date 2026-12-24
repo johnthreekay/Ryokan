@@ -466,3 +466,17 @@ test('a_change_that_failed_is_taken_back', async ({ page, app }) => {
   await page.locator('#import-pick-1').click();
   await expect(importButton(page)).toContainText('Import 2 files');
 });
+
+test('a_ticked_file_keeps_the_focus', async ({ page, app }) => {
+  await openReview(page, app);
+  await files(page, 0).locator('summary').click();
+  const tick = files(page, 0).locator('tbody input[type="checkbox"]').first();
+  await tick.focus();
+  await page.keyboard.press('Space');
+  await expect(importButton(page)).toContainText('Import 2 files');
+  await expect(tick).not.toBeChecked();
+  await expect(tick).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(importButton(page)).toContainText('Import 3 files');
+  await expect(tick).toBeFocused();
+});
