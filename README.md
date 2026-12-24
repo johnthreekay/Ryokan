@@ -29,7 +29,7 @@ Ryokan is a one-person vibecoded project. You can expect some occasional bugs. S
 
 ## Contributing
 
-Bug reports, feature requests, and PRs are welcome. PRs target the `dev` branch. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to send one, and [ARCHITECTURE.md](ARCHITECTURE.md) how the code fits together.
+If you run into a bug, have an idea, or want to send a change, check [CONTRIBUTING.md](CONTRIBUTING.md) for what to include in an issue and how to build, test, and open a PR against `dev`.
 
 ## Security
 
