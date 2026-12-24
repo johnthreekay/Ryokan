@@ -277,7 +277,6 @@ pub(super) async fn lookup_by_external_id(
         clean_title: show_title
             .to_lowercase()
             .replace(|c: char| !c.is_alphanumeric(), ""),
-        imdb_id: String::new(),
         title_slug: format!("ryokan-tvdb-{}", tvdb_id),
         certification: String::new(),
         genres: vec!["Anime".to_string()],
@@ -403,7 +402,6 @@ pub(super) async fn build_sonarr_series_from_search(
         clean_title: title
             .to_lowercase()
             .replace(|c: char| !c.is_alphanumeric(), ""),
-        imdb_id: String::new(),
         title_slug: match db_series {
             Some(s) => title_slug(s.id),
             None => format!("ryokan-{}", r.id),
@@ -510,7 +508,6 @@ pub(super) async fn build_sonarr_series_from_tracked(
         clean_title: title
             .to_lowercase()
             .replace(|c: char| !c.is_alphanumeric(), ""),
-        imdb_id: String::new(),
         title_slug: title_slug(s.id),
         certification: String::new(),
         genres: vec!["Anime".to_string()],
@@ -589,7 +586,6 @@ pub(super) fn build_stub_series(tvdb_id: i64, cfg: &config::Config) -> SonarrSer
         first_aired: String::new(),
         series_type: "anime".to_string(),
         clean_title: String::new(),
-        imdb_id: String::new(),
         title_slug: format!("tvdb-{}", tvdb_id),
         certification: String::new(),
         genres: vec!["Anime".to_string()],

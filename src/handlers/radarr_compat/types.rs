@@ -28,7 +28,6 @@ pub struct RadarrMovie {
     pub minimum_availability: String,
     pub runtime: i32,
     pub tmdb_id: i64,
-    pub imdb_id: String,
     pub title_slug: String,
     pub certification: String,
     pub genres: Vec<String>,

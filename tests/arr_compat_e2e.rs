@@ -2598,6 +2598,10 @@ async fn quis_title_lookups_stop_at_the_library() {
     assert_eq!(found[0]["title"], "Another Show", "{found}");
     assert_eq!(searches().await, 1);
 
+    // cross-seed hands a blank IMDb id on to the trackers.
+    for shown in [&show[0], &film[0], &found[0]] {
+        assert!(shown.get("imdbId").is_none(), "{shown}");
+    }
     anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }

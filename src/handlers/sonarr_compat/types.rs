@@ -41,7 +41,6 @@ pub struct SonarrSeries {
     pub first_aired: String,
     pub series_type: String,
     pub clean_title: String,
-    pub imdb_id: String,
     pub title_slug: String,
     pub certification: String,
     pub genres: Vec<String>,

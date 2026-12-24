@@ -8,6 +8,7 @@ Checked against the real program: Seerr, Prowlarr 2 (indexer sync), Bazarr 1.6, 
 
 - **Every answer names the version** (`arr_shared::with_version`: `X-Application-Version`, the refusals too). Prowlarr reads it from the header and refuses a Sonarr below 3 or 4 by it, Bazarr picks its API by it. The numbers are `SONARR_VERSION` / `RADARR_VERSION`.
 - **A title `/lookup` from qui is answered from the library alone** (`LookupQuery::library_title`, by its `User-Agent`). It looks up every torrent in its client in the background, two a second, and each one `/parse` had no show for was an AniList search: past AniList's limit, with Ryokan's own requests waiting behind them. Everyone else's title lookup (Seerr's) searches AniList.
+- **No `imdbId`.** Ryokan has none, and cross-seed hands a blank one on to the trackers.
 - **No SignalR.** Bazarr logs a 404 for it at start and syncs by its hourly task.
 - Left out: the queue's `DELETE` (Decluttarr, Cleanuparr, Swaparr), `/health`, `/wanted/cutoff` and `/tag/detail` (Exportarr), and everything that writes profiles or Custom Formats (Recyclarr, Configarr, Profilarr).
 
