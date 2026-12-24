@@ -16,7 +16,7 @@ services:
       #
       # One folder that holds your downloads and your library, mounted at
       # the same path here and in your download client, so Ryokan can
-      # hardlink. Set "Media root path" (Settings → General) to
+      # hardlink. Set "Media root path" (Settings → Media Library) to
       # /srv/media/anime and have the client save into /srv/media/downloads.
       # Two separate mounts also work, but then every import is a copy.
       # - /srv/media:/srv/media

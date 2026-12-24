@@ -46,7 +46,7 @@ The grab stamps `download_client_id` (routing back to the same client later), `s
 | `grab_sweep::SWEEP_INTERVAL` | 60s | `src/services/grab_sweep.rs` (worst-case auto-commit ~2 min) |
 | `misgrab::SWEEP_INTERVAL` / `MIN_AGE_SECS` / `METADATA_GRACE` | 60s / 20s / 15 min | `src/services/misgrab/mod.rs` |
 | `RESEARCH_LOOP_BREAKER` | 3 per series per 24h | `src/services/misgrab/mod.rs` |
-| `config.import_stall_hours` / `IMPORT_STALL_BOOT_GRACE_SECS` | 24h / 15 min | Settings → General; `src/services/post_processing/mod.rs` |
+| `config.import_stall_hours` / `IMPORT_STALL_BOOT_GRACE_SECS` | 24h / 15 min | Settings → Media Library; `src/services/post_processing/mod.rs` |
 | `ORPHAN_MIN_AGE` | 2h | `src/services/post_processing/temp_sweep.rs` |
 | Seed sweep throttle | 5 min | `src/services/post_processing/client_cleanup.rs` |
 | qBit metadata wait (picker / auto-expand) | 10s / 180s | `download_client::wait_for_files`; `handlers::library::search` |
@@ -57,7 +57,7 @@ Start at the most likely cause and grep down. The `logs` table (System → Logs)
 
 **"I hit Grab and nothing showed up in the client."** (1) `DownloadClient` log rows: the impl logs every `add_torrent*` outcome. (2) qBit returns `200 Ok.` before it fetches the `.torrent` URL; a server-side fetch failure only shows in qBit's own log. (3) SAB answers `nzo_ids: []` on duplicates and on real failures alike; the impl matches the queue by URL, so an encoding difference makes it report an error. (4) The indexer's client pin points at a deleted client and the protocol default is missing → `"Download client not configured"`. (5) Container networking: `localhost` inside a container is the container.
 
-**"The download was removed and the release is in the Blocklist."** Misgrab remediation. Check the row: `verification = 'misgrab'`, `misgrab_action` (`removed` / `removed_no_delete` / `flagged`), `failure_reason = 'misgrab'`; the `VerificationDetail` JSON says which file names failed the alias match. System → Misgrabs has Restore (whitelists the hash across rows, re-adds) and Dismiss. A false verdict is a bug in `misgrab/verdict.rs`; the rules (own and sibling aliases, 60% distinctive tokens, "title signal" needs two Latin-lettered content tokens) are in AGENTS.md. Don't recommend loosening them; a false misgrab deletes a correct download.
+**"The download was removed and the release is in the Blocklist."** Misgrab remediation. Check the row: `verification = 'misgrab'`, `misgrab_action` (`removed` / `removed_no_delete` / `flagged`), `failure_reason = 'misgrab'`; the `VerificationDetail` JSON says which file names failed the alias match. Activity → Misgrabs has Restore (whitelists the hash across rows, re-adds) and Dismiss. A false verdict is a bug in `misgrab/verdict.rs`; the rules (own and sibling aliases, 60% distinctive tokens, "title signal" needs two Latin-lettered content tokens) are in AGENTS.md. Don't recommend loosening them; a false misgrab deletes a correct download.
 
 **"The series page says Importing forever" / "grab failed with import_stalled".** The import is `NotReady` every tick: `PostProcess` debug rows "Wanted video files are not ready" name the reason. Usual causes: the download path is not mounted on Ryokan's host view (the client row's Download path, `post_processing::client_paths`), SAB's complete dir is not translated, or the release is all extras (NCOP / PV) that parse to no episode. After `import_stall_hours` the grab fails with `import_stalled` and an `ImportFailed` notification.
 

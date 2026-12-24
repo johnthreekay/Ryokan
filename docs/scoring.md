@@ -55,15 +55,15 @@ Automatic search adds these. They measure how well the release matches the serie
 
 When you prefer BluRay, a BDMV adds 7 and a remux adds 5. A release where neither resolution nor source can be read gets -5.
 
-The preferred resolution and source, the cutoffs, and the finished-series rule are set under **Settings → Quality & Releases** ([Configuration](configuration.md#quality-releases)).
+The preferred resolution and source, the cutoffs, and the finished-series rule are set under **Settings → Quality** ([Configuration](configuration.md#quality)).
 
 ## Custom Formats and SeaDex
 
 Custom Format scores are added on top. Every format that matches a release adds its score. See [Custom Formats](configuration.md#custom-formats).
 
-**Minimum Custom Format score** under **Settings → Quality & Releases** removes releases below that score from automatic searches. Interactive search still shows them.
+**Minimum Custom Format score** under **Settings → Quality** removes releases below that score from automatic searches. Interactive search still shows them.
 
-A release that [SeaDex](https://releases.moe) lists as best gets +10,000, which beats everything else combined. Turn it on with the SeaDex switch under Quality & Releases or with the SeaDex Best Custom Format. If both are on, the bonus is counted once.
+A release that [SeaDex](https://releases.moe) lists as best gets +10,000, which beats everything else combined. Turn it on with the SeaDex switch under Settings → Quality or with the SeaDex Best Custom Format. If both are on, the bonus is counted once.
 
 Releases on the blocklist (**Activity → Blocklist**) are never scored.
 
@@ -91,7 +91,7 @@ A pack isn't grabbed as an upgrade while one of its episodes is downloading from
 
 The daily upgrade search only looks at files below the quality cutoff. Revision and score upgrades for files that already meet it come through RSS.
 
-**Propers and repacks** under Quality & Releases controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.
+**Propers and repacks** under Settings → Quality controls how revisions are treated: **Prefer and upgrade** (the default), **Prefer, do not upgrade**, or **Do not prefer**.
 
 To stop a series' files from being replaced, open its series page, click **Edit** in the toolbar, untick **Automatic upgrades**, and click **Save**. Ryokan then only grabs episodes you don't have. Searching a single episode yourself, or picking a release in interactive search, still replaces the file.
 
@@ -101,7 +101,15 @@ A batch often holds more than the season you're looking for, sometimes the whole
 
 Some private trackers don't allow partial downloads. For those, turn on **Download whole torrents** on the indexer. Ryokan then downloads everything and only imports the episodes you need.
 
-When Ryokan passes on a release, you'll find the reason in the RSS log and the automatic search log.
+When Ryokan passes on a release, **Activity → RSS** gives the reason for an RSS release, and **System → Logs** the ones from an automatic search.
+
+### Needs Review
+
+**Library → Needs Review** lists episodes where Ryokan wasn't sure of a file's source (BluRay or WEB) or resolution. Every episode starts ticked. Untick any you don't want to change, pick the right source and resolution, and click **Apply to selected**.
+
+Ryokan compares new releases against the quality it thinks you have, so keep these correct.
+
+Notifications for these are off by default, since one run can produce hundreds.
 
 ## What automatic search will and will not grab
 
@@ -137,7 +145,7 @@ Interactive search shows near matches too.
 
 To grab a series only from the groups you choose:
 
-- For every series, list the groups under **Preferred groups** in **Settings → Quality & Releases** and turn on **Only grab from preferred groups**.
+- For every series, list the groups under **Preferred groups** in **Settings → Release Groups** and turn on **Only grab from preferred groups**.
 - For one series, open its page, click **Edit** in the toolbar, list the groups under **Only grab from groups**, and click **Save**. This list replaces the global one, and it lets a group through even when it's on the **Blocked groups** list.
 
 This applies to everything Ryokan grabs automatically, SeaDex picks included. While a list is set, releases with no group in their name are skipped.
@@ -150,7 +158,7 @@ With **Audio preference** set to **Prefer Subs**, which is the default, nothing 
 
 Only a release whose name says it's a dub and doesn't mention the original audio counts, such as one marked "English Dub". Dual-audio and multi-audio releases are still grabbed, and so is a release that doesn't say what audio it has.
 
-Interactive search lists dubs at the bottom, marked "dub only", and you can still grab one from there. If you'd rather have dubs, pick **Prefer Dubs** under **Settings → Quality & Releases**.
+Interactive search lists dubs at the bottom, marked "dub only", and you can still grab one from there. If you'd rather have dubs, pick **Prefer Dubs** under **Settings → Quality**.
 
 ### Sequels numbered as one long series
 

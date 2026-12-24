@@ -13,11 +13,7 @@ Most questions can be answered in one of four places:
 
 ## Downloads
 
-**Activity** in the sidebar has three pages:
-
-- **Queue** shows what's downloading.
-- **History** lists past grabs.
-- **Blocklist** lists releases Ryokan won't grab again.
+[**Activity**](activity.md) in the sidebar shows what's downloading, past grabs, the releases Ryokan won't grab again, misgrabs, and what RSS brought in.
 
 ### SABnzbd downloads disappear from Ryokan but still download in SABnzbd
 
@@ -32,18 +28,18 @@ If the test reports `SAB rejected category creation: HTTP 403`, you gave Ryokan 
 
 The download finished but the file hasn't been placed in your library yet.
 
-- **Post-processing is off.** Turn it on under Settings → General. If it's off on purpose and the row still says "Importing…", reload the page.
+- **Post-processing is off.** Turn it on under Settings → Media Library. If it's off on purpose and the row still says "Importing…", reload the page.
 - **The import is failing.** Check System → Logs, category `Post-Process`. The usual causes:
     - Ryokan can't write to the media root
     - the disk is full
     - Ryokan can't see the download folder at the path the client reports. See [Per-client download paths](download-clients.md#per-client-download-paths).
     - SABnzbd puts downloads into a folder they share. See the SABnzbd notes under [Download clients](download-clients.md). **Test** on the client tells you if this is the cause.
 
-If it still can't find or read the files after 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with **Give up on stuck imports after (hours)** under Settings → General. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
+If it still can't find or read the files after 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with **Give up on stuck imports after (hours)** under Settings → Media Library. To try again, fix the cause, remove the release from **Activity → Blocklist**, and search again. The download itself stays in the client, so delete it there if you no longer want it.
 
 If the problem is your library, Ryokan waits as long as it takes and imports once it is fixed. That covers a media root that is missing, like a network share that isn't mounted, a full disk, and a folder Ryokan can't write to. For a full disk or a folder it can't write to, **Activity → Queue** says so on the download. If the disk fills up in the middle of a pack, the episodes that fit stay in your library and Ryokan adds the missing ones once there is room. See [The library's disk or share isn't mounted](#the-librarys-disk-or-share-isnt-mounted).
 
-Ryokan also waits when another video in the series folder already has the name the new file would get, and it isn't sure that it's the same episode. This can happen if your **Episode file** template leaves out the series name and the series is a second part: if your files are numbered through from the first part, `S01E12` can be its first episode. **System → Logs** names the file. If it's another episode, rename it to that episode's own number. If it's the same one, delete it. You can also add `{series.title}` to the template under Settings → General. Ryokan then imports the download.
+Ryokan also waits when another video in the series folder already has the name the new file would get, and it isn't sure that it's the same episode. This can happen if your **Episode file** template leaves out the series name and the series is a second part: if your files are numbered through from the first part, `S01E12` can be its first episode. **System → Logs** names the file. If it's another episode, rename it to that episode's own number. If it's the same one, delete it. You can also add `{series.title}` to the template under Settings → Media Library. Ryokan then imports the download.
 
 ### The library's disk or share isn't mounted
 
@@ -55,7 +51,7 @@ A share that isn't mounted often leaves an empty folder in its place. If your me
 
 Mount the library again, and restart the container if you use Docker. Nothing else is needed.
 
-If the folder is right as it is, for example because you started over on a new disk, open Settings → General and press **This folder is right** in the notice at the top. If the folder doesn't exist yet, create it first. Episodes that aren't in it count as missing from then on, and Ryokan can download them again.
+If the folder is right as it is, for example because you started over on a new disk, open Settings → Media Library and press **This folder is right** in the notice at the top. If the folder doesn't exist yet, create it first. Episodes that aren't in it count as missing from then on, and Ryokan can download them again.
 
 **Files under the mount point.** Older versions of Ryokan could import into that empty folder. Those episodes are on the local disk, and you can't see them while the share is mounted. To find them, stop Ryokan, unmount the share, and look in the folder it's mounted on. In Docker, that's the folder on the host. Move what you find somewhere else, mount the share, and then move it into the library or delete it.
 
@@ -78,13 +74,13 @@ Ryokan removes a download once it has been imported and has finished seeding. If
 
 ### Ryokan removed a download it decided was the wrong series
 
-When the file names in a download clearly belong to another show, Ryokan removes the download, blocklists the release and searches again. **System → Misgrabs** shows what was caught.
+When the file names in a download clearly belong to another show, Ryokan removes the download, blocklists the release and searches again. **Activity → Misgrabs** shows what was caught.
 
 If the release was right, click **Restore**. Ryokan adds it back and won't flag it again.
 
 If one series keeps getting misgrabs, release groups probably call it something different from AniList. Open the series page, click **Edit** in the toolbar, add the name they use under **Alternate titles**, and click **Save**. Ryokan stops searching again automatically after three misgrabs for a series in a day.
 
-To decide each case yourself, turn off **Remove and blocklist detected misgrabs** under Settings → General.
+To decide each case yourself, turn off **Remove and blocklist detected misgrabs** under Settings → Grabbing.
 
 ### A download is on the blocklist as "Unusable file"
 
@@ -104,8 +100,8 @@ A `.ryokan-new` file is a complete episode that was about to replace an older on
 
 Check System → Logs, categories `Search` and `Auto Search`. Common causes:
 
-- **Your quality settings exclude everything on offer.** Loosen them under Settings → Quality & Releases, or use **Interactive search** on the episode to see everything.
-- **Minimum Custom Format score** under Settings → Quality & Releases is filtering releases out of automatic searches. Interactive search still shows them.
+- **Your quality settings exclude everything on offer.** Loosen them under Settings → Quality, or use **Interactive search** on the episode to see everything.
+- **Minimum Custom Format score** under Settings → Quality is filtering releases out of automatic searches. Interactive search still shows them.
 - **An indexer is down.** Open each indexer under Settings → Indexers and click **Test**.
 
 ### Auto search saw releases but grabbed none
@@ -114,9 +110,9 @@ Automatic search only picks a release whose name contains one of the series' tit
 
 If one is right, open the series page, click **Edit** in the toolbar, add that name under **Alternate titles**, and click **Save**. Then search again. See [What automatic search will and will not grab](scoring.md#what-automatic-search-will-and-will-not-grab).
 
-When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred groups** and **Only grab from preferred groups** under Settings → Quality & Releases. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check **Only grab from groups** on the series page (click **Edit** in the toolbar), or **Preferred groups** and **Only grab from preferred groups** under Settings → Release Groups. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
 
-When it says releases "are dubs without the original audio", **Audio preference** is set to **Prefer Subs**, so Ryokan leaves dubs to you. Grab one from interactive search, or switch to **Prefer Dubs** under Settings → Quality & Releases. See [Dubs](scoring.md#dubs).
+When it says releases "are dubs without the original audio", **Audio preference** is set to **Prefer Subs**, so Ryokan leaves dubs to you. Grab one from interactive search, or switch to **Prefer Dubs** under Settings → Quality. See [Dubs](scoring.md#dubs).
 
 ### Nyaa is limiting Ryokan
 
@@ -165,7 +161,7 @@ Linking the account again doesn't help, because linking counts against the same 
 
 ### Episode or series deleted by accident
 
-If you have a recycle bin set under Settings → General, click **Library** in the sidebar, then **Recycle Bin** under it. Each deleted episode or series folder has a **Restore** button. A season deleted from a folder it shares with other seasons is listed as separate episodes, with what was left in its season folder beside them.
+If you have a recycle bin set under Settings → Media Library, click **Library** in the sidebar, then **Recycle Bin** under it. Each deleted episode or series folder has a **Restore** button. A season deleted from a folder it shares with other seasons is listed as separate episodes, with what was left in its season folder beside them.
 
 Restoring a series folder brings back the files but not the library entry. Add the series again and Ryokan finds the files.
 
@@ -211,4 +207,4 @@ If it prints anything other than `ok`, the database is corrupt. Restore a backup
 
 ---
 
-*Page last edited: 2026-12-22.*
+*Page last edited: 2026-12-23.*

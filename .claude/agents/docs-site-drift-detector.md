@@ -30,8 +30,9 @@ Flag a page that breaks it, since the main session will be asked to fix that too
 
 | Claim shape | How to verify |
 |---|---|
-| Settings path ("Settings → General → Post-Processing") | `templates/settings.html` holds the sidebar; the displayed tabs are **Connections, Download Clients, Indexers, Quality & Releases, Custom Formats, Release Groups, API Keys, General** (URL slugs differ: `integrations`, `downloads`, `indexers`, `quality`, `custom_formats`, `groups`, `api_keys`, `general`). Section and field labels live in `templates/partials/settings/*.html`; always confirm the displayed text, not the slug |
-| System page path ("System → Backup", "System → Misgrabs", "System → Import Library") | `templates/system.html` and `templates/partials/system/`; confirm the entry exists and its label |
+| Settings path ("Settings → Media Library → Post-Processing") | `templates/settings.html` holds the sidebar; the names and their URL slugs are `SECTIONS` in `src/handlers/settings/mod.rs` (they differ: Connections is `integrations`). Section and field labels live in `templates/partials/settings/*.html`; always confirm the displayed text, not the slug |
+| System page path ("System → Backup", "System → Logs") | `templates/partials/system/sidebar.html`; confirm the entry exists and its label |
+| Activity page path ("Activity → Misgrabs", "Activity → RSS") | `templates/downloads.html` |
 | Library / series page controls (Recycle Bin, Reclassify, Delete, monitoring, Advanced search overrides) | `templates/library.html`, `templates/series.html`, `templates/partials/` |
 | Default value ("backups run daily", "recycle bin keeps files 14 days", "import stall 24 hours") | `Config::default()` in `src/models/config.rs` and the matching migration default in `src/models/migrations/`; both must agree |
 | Env var (`RYOKAN_TRUSTED_PROXY`, `PUID`) | `grep -rn "RYOKAN_FOO" src/`, `docker-entrypoint.sh`, `docker-compose.yml` |
@@ -44,10 +45,10 @@ Flag a page that breaks it, since the main session will be asked to fix that too
 
 ## Gotchas this site has tripped on
 
-- **Tab lists.** Old drafts invented a "Media" tab and used the URL slug "Integrations" as a name. Media root and post-processing settings are on the **General** tab.
+- **Tab lists.** Old drafts invented a "Media" tab and used the URL slug "Integrations" as a name. Media root and post-processing settings are under **Media Library**.
 - **`/setup` wording.** It redirects to `/login` once a user exists; it is not "locked behind auth". There is no MFA.
 - **Sonarr anime mode.** Sonarr's anime search uses absolute numbering (its own FAQ); its weakness is per-episode fan-out and multi-indexer timeouts, not "it searches SxxExx". Anibridge exists to *look like* Sonarr to Seerr, not to differ from it. Multi-client routing is not a differentiator; Sonarr has it.
-- **Feature claims that moved.** Help / scoring explanations moved from the app to `docs/scoring.md`; the Nyaa card lives on Settings → Indexers; backups are System → Backup with the schedule in Settings → General; the recycle bin is under Library.
+- **Feature claims that moved.** Help / scoring explanations moved from the app to `docs/scoring.md`; the Nyaa card lives on Settings → Indexers; backups and their schedule are System → Backup; the recycle bin and Needs Review are under Library; misgrabs and RSS decisions are under Activity; notifications are under Settings.
 - **Adult titles.** Ryokan does not search sukebei; the docs say a torznab / newznab indexer is the route, and the series page shows a warning when none is configured.
 
 ## Sonarr-comparison verification

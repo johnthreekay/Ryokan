@@ -10,7 +10,7 @@ Most installs only set `PUID` and `PGID`.
 |---|---|---|
 | `PUID` / `PGID` | `1000` / `1000` | The user and group Ryokan runs as. See [PUID and PGID](install.md#puid-and-pgid). |
 | `UMASK` | `022` | The permissions kept off the folders and files Ryokan creates. `002` leaves them writable by the group. See [UMASK](#umask). |
-| `TZ` | UTC | Ryokan itself doesn't use it. The calendar follows your browser's timezone, and other times in the interface and the container log are in UTC. A [custom script](system.md#custom-scripts) sees it. |
+| `TZ` | UTC | Ryokan itself doesn't use it. The calendar follows your browser's timezone, and other times in the interface and the container log are in UTC. A [custom script](notifications.md#custom-scripts) sees it. |
 | `LISTEN_ADDR` | `0.0.0.0:8978` | Address and port Ryokan listens on. |
 | `RUST_LOG` | `ryokan=info` | What is printed to the container log. `ryokan=debug` prints more. |
 | `RYOKAN_DB_LOG_LEVEL` | `info` | The log level for System → Logs: `trace`, `debug`, `info`, `warn` or `error`, from most to least verbose. |
@@ -20,7 +20,7 @@ Most installs only set `PUID` and `PGID`.
 | `RYOKAN_FRAME_ANCESTORS` | any site | Which pages may show Ryokan inside a frame: `self`, `none`, or one or more origins like `https://dash.example.com`, separated by spaces or commas. Leave it unset, or list your dashboard, if you embed Ryokan in Organizr or Homarr. |
 | `RYOKAN_HOST_CHECK` | off | Set to `1` to turn on the [host check](#host-check). |
 | `RYOKAN_ALLOWED_HOSTS` | unset | The names you open Ryokan by, for the host check, separated by spaces or commas: `nas ryokan.lan *.example.com`. Leave out `http://` and the port. Setting this turns the host check on, even without `RYOKAN_HOST_CHECK`. |
-| `RYOKAN_CUSTOM_SCRIPTS` | on | Set to `0` to turn off [custom scripts](system.md#custom-scripts). Saved ones are kept but not run, and none can be added. |
+| `RYOKAN_CUSTOM_SCRIPTS` | on | Set to `0` to turn off [custom scripts](notifications.md#custom-scripts). Saved ones are kept but not run, and none can be added. |
 | `RYOKAN_RESET_AUTH` | unset | Used to reset a forgotten password. See [Reset auth](#reset-auth). |
 | `RYOKAN_ENCRYPTION_KEY` | unset | A base64-encoded 32-byte key used to encrypt linked account tokens. When unset, Ryokan generates one and stores it in the data folder. Changing the key means linking your accounts again. |
 
@@ -60,7 +60,7 @@ volumes:
   - /srv/media/anime:/media/anime
 ```
 
-Ryokan cannot hardlink between two mounts, even on the same disk. It copies each file instead, so an episode takes twice the space while the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → General.
+Ryokan cannot hardlink between two mounts, even on the same disk. It copies each file instead, so an episode takes twice the space while the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → Media Library.
 
 ### Moving Ryokan's data folder
 
@@ -72,7 +72,7 @@ To move an existing install:
 2. Copy everything from the old data volume to the new one, including the hidden `.ryokan-key` file. Without it you have to link your AniList and MAL accounts again.
 3. If your compose file sets `DATABASE_URL`, `RYOKAN_KEY_FILE_PATH`, `RYOKAN_MEDIA_CACHE_DIR` or `RYOKAN_ANIBRIDGE_CACHE_DIR`, remove them. They would keep pointing at the old location.
 4. Set `RYOKAN_DATA_DIR`, change the volume line, and start Ryokan.
-5. If Settings → General → Backup folder points into the old data folder, such as `/data/backups`, clear it.
+5. If **Backup folder** under System → Backup points into the old data folder, such as `/data/backups`, clear it.
 
 ### UMASK
 
@@ -237,4 +237,4 @@ The [Quick start](quick-start.md#2-choose-your-stack) can add a proxy to your st
 
 ---
 
-*Page last edited: 2026-12-11.*
+*Page last edited: 2026-12-23.*

@@ -21,14 +21,16 @@ Guides:
 1. **[Quick start](quick-start.md)**: from installing Docker to a first episode.
 2. **[Docker installation](install.md)**: setting up a basic install of Ryokan.
 3. **[Configuration](configuration.md)**: what each Settings section does.
-4. **[System](system.md)**: health, logs, scheduled tasks, backups and notifications.
-5. **[How releases are scored](scoring.md)**: how Ryokan picks one release over another.
-6. **[Calendar](calendar.md)**: when episodes air.
-7. **[Wanted](wanted.md)**: monitoring modes and the episodes Ryokan is still looking for.
-8. **[Importing an existing library](manual-import.md)**: bringing in files you already have.
-9. **[Download clients](download-clients.md)**: setup notes for each client.
-10. **[Other tools](other-tools.md)**: Prowlarr, Bazarr, dashboards and autobrr.
-11. **[External accounts](external-accounts.md)**: linking AniList/MAL.
+4. **[Notifications](notifications.md)**: messages to Discord, Kodi and other programs, and scripts of your own.
+5. **[System](system.md)**: health, scheduled tasks, backups and logs.
+6. **[How releases are scored](scoring.md)**: how Ryokan picks one release over another.
+7. **[Calendar](calendar.md)**: when episodes air.
+8. **[Wanted](wanted.md)**: monitoring modes and the episodes Ryokan is still looking for.
+9. **[Activity](activity.md)**: downloads, past grabs, misgrabs and what RSS brought in.
+10. **[Importing an existing library](manual-import.md)**: bringing in files you already have.
+11. **[Download clients](download-clients.md)**: setup notes for each client.
+12. **[Other tools](other-tools.md)**: Prowlarr, Bazarr, dashboards and autobrr.
+13. **[External accounts](external-accounts.md)**: linking AniList/MAL.
 
 ## Having issues?
 

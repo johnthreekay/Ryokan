@@ -2,13 +2,24 @@
 
 This page describes Ryokan's settings. It follows the sections under **Settings**, in sidebar order.
 
-General, Connections and Quality & Releases each have a **Save** button at the top of the page, and Ryokan asks before you leave with unsaved changes. In the other sections, Ryokan saves each add, edit or delete as you make it. Nothing needs a restart.
+A section with settings to fill in has a **Save** button at the top of the page, and Ryokan asks before you leave with unsaved changes. Where a section lists things, such as indexers or API keys, Ryokan saves each add, edit or delete as you make it. Nothing needs a restart.
 
 A dimmed setting doesn't do anything because a setting it depends on is off. Hover over it to see which one.
 
 ## General
 
-### Media Library
+### Display
+
+- **Theme**: the colors Ryokan is drawn in. See [Themes](themes.md).
+- **Preferred title language**: `romaji`, `english` or `native`. This sets the title the UI shows and `{series.title}` uses. Searches match all three. If the [Nyaa card](#nyaa)'s **Skip Japanese, Chinese and Korean titles in automatic searches** is on, automatic searches don't look for the native title in Nyaa's English-translated category. Ryokan asks your other indexers for a title in Japanese, Chinese, Korean or another non-Latin script only when the Nyaa card is set to all anime, or when a custom query token, release group or alternate title of yours is in such a script.
+
+### About
+
+This shows the Ryokan version and the licenses of what it includes.
+
+## Media Library
+
+### Folder
 
 - **Media root path**: where imported episodes go, as a path inside Ryokan's container. In the quick start it is `/srv/media/anime`, the same path as on the host.
 
@@ -69,40 +80,6 @@ Ryokan renders names by these rules:
 - On Windows, a warning appears when the sample path is longer than 260 characters.
 - Quality and group come from the grabbed release, or from a manual quality override on the episode.
 
-### Grabbing
-
-- **Interactive file picker**: **Batches only** (default) opens the file picker when you grab a multi-file torrent. **Never** grabs everything with one click. Usenet releases always download whole.
-- **Search for monitored episodes when a series is added**: on by default.
-- **Search when monitoring is widened**: search for episodes that become monitored when you change a series' monitoring. Off by default.
-- **Add the series to the library when grabbing from Search**: on by default. When it's off, Ryokan sends the grab but doesn't track the series.
-- **Remove and blocklist detected misgrabs**: on by default. When the files in a download clearly belong to a different series, Ryokan removes the download, blocklists the release and searches again. When it's off, the download stays in the client and isn't imported, and System → Misgrabs lists it.
-- **Search again after a failed download**: on by default. When the download client reports a download as failed, Ryokan blocklists the release, removes the download and searches for another. An episode that already has a file only gets an upgrade of it. It stops after three failures for one series in a day. Downloads that fail together, as when your news server is down, count as one failure.
-
-Ryokan leaves a download alone when the client only flags it with a warning, such as qBittorrent's "missing files", or when SABnzbd fails a job but doesn't blame the release, such as on a full disk. It stays in **Activity → Queue**.
-
-When SABnzbd couldn't get a release's NZB file, for example because you reached the indexer's daily limit, Ryokan searches for another release but doesn't blocklist this one.
-
-For the first 15 minutes after a restart, Ryokan doesn't mark anything failed or give up on it.
-
-Ryokan doesn't retry a failed *import*. Check the logs for what went wrong.
-
-A SABnzbd client has a **Remove failed downloads** box (on by default) that also removes a failed download from it, and a **Remove wrong downloads** box (on by default) that does the same for a misgrab.
-
-### RSS
-
-- **Enable automatic RSS sync**: check RSS feeds on a schedule and grab matching releases. Each indexer also has its own RSS switch under **Settings → Indexers**. While this one is off, Ryokan doesn't check any of them.
-- **RSS sync interval (minutes)**: default 15, minimum 1, maximum 60.
-
-### Display
-
-- **Preferred title language**: `romaji`, `english` or `native`. This sets the title the UI shows and `{series.title}` uses. Searches match all three. If the [Nyaa card](#nyaa)'s **Skip Japanese, Chinese and Korean titles in automatic searches** is on, automatic searches don't look for the native title in Nyaa's English-translated category. Ryokan asks your other indexers for a title in Japanese, Chinese, Korean or another non-Latin script only when the Nyaa card is set to all anime, or when a custom query token, release group or alternate title of yours is in such a script.
-
-### Backups
-
-- **Scheduled backups**: off by default. Daily or weekly, Ryokan saves its database, encryption key and, if you tick it, cached artwork to the backup folder. Manual backups and restores are under [System → Backup](system.md#backup).
-- **Backup folder**: a path inside Ryokan's container. Empty means a `backups` folder next to the database (`/data/backups` in Docker). A folder on another disk is safer.
-- **Backups to keep**: older scheduled backups are deleted after each new one. Default 7. Ryokan never deletes the backups it takes automatically before a restore.
-
 ### Recycle Bin
 
 - **Recycle bin path**: empty by default, which makes deletes permanent. Set a folder (a path inside the container) and Ryokan moves deleted episodes, removed series, and files replaced by an upgrade there instead. Restore them or delete them permanently from **Library → Recycle Bin**.
@@ -116,50 +93,6 @@ How the recycle bin behaves:
 - If part of a series folder can't be deleted, such as a folder your media server made as another user, everything else still goes to the bin and Ryokan tells you what stayed. Delete the files that stayed before you restore the series folder.
 - An item that can't be deleted from the bin doesn't stop the others from being purged. The **Cleanup** task on the System page names it.
 - Restoring puts the files back. It doesn't re-add a torrent that was removed from the download client.
-
-### About
-
-This shows the Ryokan version and the licenses of what it includes.
-
-## Connections
-
-- **External Accounts**: link an AniList or MAL account to add the shows on your watch list to the library. See [External accounts](external-accounts.md).
-- **Sync interval (minutes)**: how often the watch list is checked. Default 30, minimum 15, maximum 10080 (7 days).
-- **Media Server**: your Jellyfin, Emby or Plex server, which Ryokan asks to refresh its library after each import. Pick the **Type**, then enter its URL and API key. For Jellyfin in the same compose file, the URL is `http://jellyfin:8096`. Otherwise use the address you open the server with in a browser. Emby keys are under **API Keys** in its server settings. For Plex, paste your X-Plex-Token in the API key field. Ryokan connects to one media server at a time.
-- **Sonarr API** and **Radarr API**: let Seerr request anime from Ryokan as if it were Sonarr or Radarr. Prowlarr, Bazarr and [other tools](other-tools.md) use the same keys. The APIs are at `/api/v3/` and `/radarr/api/v3/`, and each has its own key. Turn on **Enable Scan** in Seerr to see download progress there.
-    - **Season numbers** (Sonarr API): the site Seerr takes its series metadata from. Leave it on **TMDB** unless you changed the metadata provider in Seerr to TheTVDB. The two sites number seasons differently: season 2 of Bleach is Thousand-Year Blood War on TMDB and part of the first series on TheTVDB. With the wrong one, a request can add another season than the one you asked for.
-    - A request for one season of a show that is a single entry on AniList, like One Piece, monitors that season's episodes only.
-    - Ryokan refuses a request that isn't for an anime, and Seerr shows it as failed. A new anime can be refused too, until the ID lists Ryokan uses have it: Ryokan then adds it only when AniList has exactly the same title (and the same year, for a film). Add it from **Add New** instead. Leave **Anime Series Type** on **Anime** in Seerr's Sonarr server, since Ryokan can't tell a new anime from other shows without it.
-
-### Media server files
-
-Ryokan keeps every season as its own show, numbered from episode 1. Media servers look shows up on TMDB or TVDB, where a second season is usually season 2 of the first one's show. Left alone, they show a sequel under its first season's episodes or don't recognize it at all. So Ryokan writes small files into the library that tell the server what each folder is.
-
-The switch for them is on the **Media Server** card, and it's on by default. Turn it off and Ryokan stops writing them. The ones already in the library stay, and artwork is still written.
-
-- **Write NFO files**, for Jellyfin and Emby: a `tvshow.nfo` and a `season.nfo` in each series folder and an `.nfo` next to each episode.
-- **Write Plex match files**, for Plex, which doesn't read NFO files: a `.plexmatch` in each series folder. It tells Plex which show on TMDB the folder belongs to, and the season and episode of each file there, so a sequel shows up as a later season of its show. For a film, or a series Ryokan can't place on TMDB, the file only gives the year and Plex goes by the folder name.
-
-Ryokan writes these files after every import. For a show that's already in the library, press **Refresh and scan** on its page, or select shows in the library and press **Refresh selected**.
-
-A `tvshow.nfo`, `season.nfo` or `.plexmatch` that you or another program wrote is left alone, and so are pictures such as `poster.jpg`. Ryokan only replaces its own. To get Ryokan's version, delete the file. The next import writes it.
-
-!!! note "Shows numbered differently on TMDB"
-    A show whose episodes have other numbers on TMDB, which is most sequels, has no episode descriptions in Jellyfin and Emby. Ryokan tells the server not to look them up, because it would fetch the first season's.
-
-If your media server shows a sequel's episodes wrong, see [Media server](troubleshooting.md#media-server).
-
-### Saved passwords and keys
-
-Ryokan never shows a saved password or key again. The field shows **[set; leave blank to keep]**.
-
-- Leave it blank to keep the saved value.
-- Type a new value to replace it.
-- Press **Clear** to remove it.
-
-If you change a service's address (host, port, or http to https), type the password or key again. Ryokan won't send a saved secret to a new address.
-
-For a webhook, a saved header shows `********` for its value, and a saved URL shows only its host.
 
 ## Download Clients
 
@@ -203,31 +136,68 @@ Name the indexer in Ryokan the same as autobrr's identifier for it, such as `ani
 
 A push is checked like an RSS release. Ryokan takes it only when its title names a series in your library, and the episode is monitored, isn't already downloading, and is missing or better than your file. A release you marked as failed is skipped, whatever hash it comes with.
 
-A torrent push from an unknown indexer goes to the default torrent client without seed rules. Ryokan skips a push that isn't a torrent.
+A torrent push from an unknown indexer goes to the default torrent client without seed rules. A Usenet push from an unknown indexer is skipped, so name that indexer in Ryokan first.
 
-## Quality & Releases
+## Grabbing
+
+These settings decide when Ryokan searches and what happens around a grab.
+
+### RSS sync
+
+- **Enable automatic RSS sync**: check RSS feeds on a schedule and grab matching releases. Each indexer also has its own RSS switch under **Settings → Indexers**. While this one is off, Ryokan doesn't check any of them.
+- **RSS sync interval (minutes)**: default 15, minimum 1, maximum 60.
+
+### Automatic searches
+
+- **Search for monitored episodes when a series is added**: on by default.
+- **Search when monitoring is widened**: search for episodes that become monitored when you change a series' monitoring. Off by default.
+- **Search again after a failed download**: on by default. When the download client reports a download as failed, Ryokan blocklists the release, removes the download and searches for another. An episode that already has a file only gets an upgrade of it. It stops after three failures for one series in a day. Downloads that fail together, as when your news server is down, count as one failure.
+- **Default custom query tokens**: words added to every search, such as `bd 1080p`. A series can set its own under **Custom query tokens** in its **Edit** dialog.
+
+Ryokan leaves a download alone when the client only flags it with a warning, such as qBittorrent's "missing files", or when SABnzbd fails a job but doesn't blame the release, such as on a full disk. It stays in **Activity → Queue**.
+
+When SABnzbd couldn't get a release's NZB file, for example because you reached the indexer's daily limit, Ryokan searches for another release but doesn't blocklist this one.
+
+For the first 15 minutes after a restart, Ryokan doesn't mark anything failed or give up on it.
+
+Ryokan doesn't retry a failed *import*. Check the logs for what went wrong.
+
+A SABnzbd client has a **Remove failed downloads** box (on by default) that also removes a failed download from it, and a **Remove wrong downloads** box (on by default) that does the same for a misgrab.
+
+### Search page
+
+- **Search page order**: the Search page's starting order. **Best score** ranks each page of Nyaa's newest results by Ryokan's score. **Upload date** is Nyaa's own order, newest first. The menu also has seeders, leechers, downloads and size.
+- **Add the series to the library when grabbing from Search**: on by default. When it's off, Ryokan sends the grab but doesn't track the series.
+
+### Grabs
+
+- **Interactive file picker**: **Batches only** (default) opens the file picker when you grab a multi-file torrent. **Never** grabs everything with one click. Usenet releases always download whole.
+- **Remove and blocklist detected misgrabs**: on by default. When the files in a download clearly belong to a different series, Ryokan removes the download, blocklists the release and searches again. When it's off, the download stays in the client and isn't imported, and [Activity → Misgrabs](activity.md#misgrabs) lists it.
+
+## Quality
 
 These settings decide which release Ryokan picks when several match an episode. [How releases are scored](scoring.md) explains how they combine.
 
-- **Preferred / blocked groups**: releases from preferred groups score higher, the first group on the list the most. Ryokan never grabs releases from blocked groups automatically. They still show in manual search, and last in interactive search on a series page.
-- **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr only pick up releases from preferred groups. Interactive search lists the others last. A series can have its own list instead, under **Only grab from groups** in its **Edit** dialog. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+### Preferred releases
+
 - **Preferred resolution / source**: releases at the preferred resolution and source score highest. Others still match, with a lower score. Resolution outweighs source.
-- **Cutoff source / resolution**: once a file reaches the cutoff, Ryokan stops looking for a better one. Upgrades don't go above the cutoff resolution, or the preferred resolution if that's higher.
+- **Audio preference**: whether you want subs or dubs.
+    - *Prefer Subs* (default): Ryokan never grabs a dub on its own, even when it's the only release of an episode. Dual-audio releases are fine, with a slightly lower score. See [Dubs](scoring.md#dubs).
+    - *Prefer Dubs*: dubs and dual-audio releases score higher. Nothing is left out.
 - **Finished series**: a second cutoff for series AniList marks as finished. A common setup is WEB while a show airs and BluRay afterwards.
+- **Minimum Custom Format score**: automatic searches ignore releases that score below this. They still appear in interactive search. Blank means no minimum.
+- **Enable SeaDex release boost**: gives a large score bonus to the releases [SeaDex](https://releases.moe) recommends. A Custom Format that uses `SeaDexBest` overrides this switch.
+
+### Upgrades
+
+- **Automatic upgrade search**: once a day, Ryokan looks for better releases of the episodes you have.
+- **Cutoff source / resolution**: once a file reaches the cutoff, Ryokan stops looking for a better one. Upgrades don't go above the cutoff resolution, or the preferred resolution if that's higher.
+- **Upgrade until Custom Format score**: even at the quality cutoff, Ryokan replaces a file with a same-quality release that has a higher Custom Format score, until the file's score reaches this number. The default, 0, turns this off for any file scoring 0 or more.
+- **Minimum Custom Format score increment**: how much higher the new release has to score for that kind of upgrade. Default 1.
 - **Propers and repacks**: what to do with a v2, PROPER or REPACK of a release you already have. See [Replacing a file you already have](scoring.md#replacing-a-file-you-already-have).
     - *Prefer and upgrade* (default): scores it higher, and replaces your file when it comes from the same group.
     - *Prefer, do not upgrade*: scores it higher only.
     - *Do not prefer*: ignores revisions.
-- **Minimum Custom Format score**: automatic searches ignore releases that score below this. They still appear in interactive search. Blank means no minimum.
-- **Upgrade until Custom Format score**: even at the quality cutoff, Ryokan replaces a file with a same-quality release that has a higher Custom Format score, until the file's score reaches this number. The default, 0, turns this off for any file scoring 0 or more.
-- **Minimum Custom Format score increment**: how much higher the new release has to score for that kind of upgrade. Default 1.
-- **Audio preference**: whether you want subs or dubs.
-    - *Prefer Subs* (default): Ryokan never grabs a dub on its own, even when it's the only release of an episode. Dual-audio releases are fine, with a slightly lower score. See [Dubs](scoring.md#dubs).
-    - *Prefer Dubs*: dubs and dual-audio releases score higher. Nothing is left out.
-- **Automatic upgrade search**: once a day, Ryokan looks for better releases of the episodes you have.
-- **Enable SeaDex release boost**: gives a large score bonus to the releases [SeaDex](https://releases.moe) recommends. A Custom Format that uses `SeaDexBest` overrides this switch.
-- **Default custom query tokens**: words added to every search, such as `bd 1080p`. A series can set its own under **Custom query tokens** in its **Edit** dialog.
-- **Search page order**: the Search page's starting order. **Best score** ranks each page of Nyaa's newest results by Ryokan's score. **Upload date** is Nyaa's own order, newest first. The menu also has seeders, leechers, downloads and size.
 
 ## Custom Formats
 
@@ -238,9 +208,60 @@ Custom Formats are [Sonarr-style](https://wiki.servarr.com/sonarr/settings#custo
 
 ## Release Groups
 
-This page lists what each release group usually releases, for example BluRay encodes for VCB-Studio. Ryokan uses it when a file name doesn't say whether the release is BluRay or WEB.
+### Group preferences
+
+- **Preferred / blocked groups**: releases from preferred groups score higher, the first group on the list the most. Ryokan never grabs releases from blocked groups automatically. They still show in manual search, and last in interactive search on a series page.
+- **Only grab from preferred groups**: RSS, automatic search, upgrades, batches and autobrr only pick up releases from preferred groups. Interactive search lists the others last. A series can have its own list instead, under **Only grab from groups** in its **Edit** dialog. See [Only grabbing from certain groups](scoring.md#only-grabbing-from-certain-groups).
+
+### Release Group Source Map
+
+The map lists what each release group usually releases, for example BluRay encodes for VCB-Studio. Ryokan uses it when a file name doesn't say whether the release is BluRay or WEB.
 
 **Add Group** adds a row, and the pencil on a row changes it. You can also accept **Suggested mappings**. Rows you add or change override the built-in ones.
+
+## Connections
+
+- **Media Server**: your Jellyfin, Emby or Plex server, which Ryokan asks to refresh its library after each import. Pick the **Type**, then enter its URL and API key. For Jellyfin in the same compose file, the URL is `http://jellyfin:8096`. Otherwise use the address you open the server with in a browser. Emby keys are under **API Keys** in its server settings. For Plex, paste your X-Plex-Token in the API key field. Ryokan connects to one media server at a time.
+- **External Accounts**: link an AniList or MAL account to add the shows on your watch list to the library. See [External accounts](external-accounts.md).
+- **Sync interval (minutes)**: how often the watch list is checked. Default 30, minimum 15, maximum 10080 (7 days).
+- **Sonarr API** and **Radarr API**: let Seerr request anime from Ryokan as if it were Sonarr or Radarr. Prowlarr, Bazarr and [other tools](other-tools.md) use the same keys. The APIs are at `/api/v3/` and `/radarr/api/v3/`, and each has its own key. Turn on **Enable Scan** in Seerr to see download progress there.
+    - **Season numbers** (Sonarr API): the site Seerr takes its series metadata from. Leave it on **TMDB** unless you changed the metadata provider in Seerr to TheTVDB. The two sites number seasons differently: season 2 of Bleach is Thousand-Year Blood War on TMDB and part of the first series on TheTVDB. With the wrong one, a request can add another season than the one you asked for.
+    - A request for one season of a show that is a single entry on AniList, like One Piece, monitors that season's episodes only.
+    - Ryokan refuses a request that isn't for an anime, and Seerr shows it as failed. A new anime can be refused too, until the ID lists Ryokan uses have it: Ryokan then adds it only when AniList has exactly the same title (and the same year, for a film). Add it from **Add New** instead. Leave **Anime Series Type** on **Anime** in Seerr's Sonarr server, since Ryokan can't tell a new anime from other shows without it.
+
+### Media server files
+
+Ryokan keeps every season as its own show, numbered from episode 1. Media servers look shows up on TMDB or TVDB, where a second season is usually season 2 of the first one's show. Left alone, they show a sequel under its first season's episodes or don't recognize it at all. So Ryokan writes small files into the library that tell the server what each folder is.
+
+The switch for them is on the **Media Server** card, and it's on by default. Turn it off and Ryokan stops writing them. The ones already in the library stay, and artwork is still written.
+
+- **Write NFO files**, for Jellyfin and Emby: a `tvshow.nfo` and a `season.nfo` in each series folder and an `.nfo` next to each episode.
+- **Write Plex match files**, for Plex, which doesn't read NFO files: a `.plexmatch` in each series folder. It tells Plex which show on TMDB the folder belongs to, and the season and episode of each file there, so a sequel shows up as a later season of its show. For a film, or a series Ryokan can't place on TMDB, the file only gives the year and Plex goes by the folder name.
+
+Ryokan writes these files after every import. For a show that's already in the library, press **Refresh and scan** on its page, or select shows in the library and press **Refresh selected**.
+
+A `tvshow.nfo`, `season.nfo` or `.plexmatch` that you or another program wrote is left alone, and so are pictures such as `poster.jpg`. Ryokan only replaces its own. To get Ryokan's version, delete the file. The next import writes it.
+
+!!! note "Shows numbered differently on TMDB"
+    A show whose episodes have other numbers on TMDB, which is most sequels, has no episode descriptions in Jellyfin and Emby. Ryokan tells the server not to look them up, because it would fetch the first season's.
+
+If your media server shows a sequel's episodes wrong, see [Media server](troubleshooting.md#media-server).
+
+### Saved passwords and keys
+
+Ryokan never shows a saved password or key again. The field shows **[set; leave blank to keep]**.
+
+- Leave it blank to keep the saved value.
+- Type a new value to replace it.
+- Press **Clear** to remove it.
+
+If you change a service's address (host, port, or http to https), type the password or key again. Ryokan won't send a saved secret to a new address.
+
+For a webhook, a saved header shows `********` for its value, and a saved URL shows only its host.
+
+## Notifications
+
+Notifications go to Discord, a webhook, a Kodi box or a script of yours. See [Notifications](notifications.md).
 
 ## API Keys
 

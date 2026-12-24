@@ -423,7 +423,7 @@ The media server fields are optional. Fill them in so new episodes show up in Pl
 
 Click **Save and continue**.
 
-You can change any of this later in **Settings → General** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads. To start importing later, fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
+You can change any of this later in **Settings → Media Library** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads. To start importing later, fill in the **Media root path** under **Settings → Media Library** and turn on **Enable post-processing** there.
 
 ## 7. Add your download client to Ryokan
 

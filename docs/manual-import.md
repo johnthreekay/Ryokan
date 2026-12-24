@@ -4,7 +4,7 @@ If you already have anime on disk, Ryokan can take it over without downloading a
 
 ## Before you start
 
-- Set a media root under **Settings → General**.
+- Set a media root under **Settings → Media Library**.
 - Choose a folder **outside** the media root.
 - In Docker, mount the folder into the container and type the path as the container sees it, such as `/library`.
 
