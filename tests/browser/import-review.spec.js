@@ -375,3 +375,71 @@ test('the_pick_lists_are_the_apps_own_dropdown', async ({ page, app }) => {
   const rowTrigger = await rowList.locator('summary').boundingBox();
   expect(rowMenu.y).toBeGreaterThanOrEqual(rowTrigger.y + rowTrigger.height);
 });
+
+const importButton = (page) => page.locator('#import-confirm .import-bar-go button');
+
+// Holds the first change's answer, which the server has already made, until
+// `open` is called. `sent` counts the changes that left the page.
+async function holdFirstAnswer(page) {
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  const held = { sent: 0, open };
+  await page.route(/\/library\/import\/[^/]+\/(group\/\d+|bulk)$/, async (route) => {
+    held.sent += 1;
+    const first = held.sent === 1;
+    const response = await route.fetch();
+    if (first) await opened;
+    await route.fulfill({ response });
+  });
+  return held;
+}
+
+// Every answer carries the whole bar. Drawn out of order, an older one left
+// the count from before the last change, in the question before the import too.
+test('quick_changes_end_on_the_right_count', async ({ page, app }) => {
+  await openReview(page, app);
+  await expect(importButton(page)).toContainText('Import 3 files');
+  const held = await holdFirstAnswer(page);
+  await page.locator('#import-pick-1').click();
+  await page.locator('#import-pick-0').click();
+  await expect.poll(() => held.sent).toBe(1);
+  held.open();
+  await expect(importButton(page)).toContainText('Import 0 files');
+  await expect(row(page, 0)).toHaveClass(/import-group-skipped/);
+  await expect(row(page, 1)).toHaveClass(/import-group-skipped/);
+  expect(held.sent).toBe(2);
+});
+
+// The second change's form is gone when its turn comes: the first answer
+// replaced the row it is in.
+test('two_quick_changes_to_one_row_both_count', async ({ page, app }) => {
+  await openReview(page, app);
+  await files(page, 0).locator('summary').click();
+  const held = await holdFirstAnswer(page);
+  const ticks = files(page, 0).locator('tbody input[type="checkbox"]');
+  await ticks.nth(0).click();
+  await ticks.nth(1).click();
+  await expect.poll(() => held.sent).toBe(1);
+  held.open();
+  await expect(importButton(page)).toContainText('Import 1 file ');
+  await expect(files(page, 0).locator('input[type="checkbox"]:checked')).toHaveCount(0);
+
+  // A box pressed twice is as it was.
+  await page.locator('#import-pick-1').click();
+  await page.locator('#import-pick-1').click();
+  await expect.poll(() => held.sent).toBe(4);
+  await expect(importButton(page)).toContainText('Import 1 file ');
+  await expect(page.locator('#import-pick-1')).toBeChecked();
+});
+
+test('import_asks_once_the_changes_are_in', async ({ page, app }) => {
+  await openReview(page, app);
+  const held = await holdFirstAnswer(page);
+  await page.locator('#import-pick-1').click();
+  await importButton(page).click();
+  const question = page.locator('#ryokan-confirm-body');
+  await page.waitForTimeout(300);
+  await expect(question).toBeHidden();
+  held.open();
+  await expect(question).toContainText('2 files will be hardlinked');
+});

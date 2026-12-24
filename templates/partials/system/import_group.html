@@ -8,14 +8,18 @@
    source, and the monitor choice for a new series. The files are behind the
    line under it (`details.import-files-panel`; import.js keeps it open across
    its own swaps). With no match, the search is open in place and the box can't
-   be ticked. #}
+   be ticked.
+
+   The forms that change the preview, here and in the bar, share one queue
+   (`hx-sync`, on each form since a queued one can outlive its row): every
+   answer carries the whole bar, so an older one drawn last left old counts. #}
 <section class="import-group import-group-{{ g.kind }}" id="import-group-{{ g.idx }}"{% if g.oob %} hx-swap-oob="true"{% endif %}>
     <div class="import-row">
         {# Include this series or leave it out; the button is for a browser
            without script. #}
-        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-row-check">
+        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form import-row-check">
             <input type="hidden" name="action" value="{% if g.skipped %}unskip{% else %}skip{% endif %}">
-            <input type="checkbox" id="import-pick-{{ g.idx }}"{% if g.selectable && !g.skipped %} checked{% endif %}{% if !g.selectable %} disabled title="Find a match for this series first"{% endif %} onchange="this.form.requestSubmit()" aria-label="Import {{ g.parsed_title }}">
+            <input type="checkbox" id="import-pick-{{ g.idx }}"{% if g.selectable && !g.skipped %} checked{% endif %}{% if !g.selectable %} disabled title="Find a match for this series first"{% endif %} onchange="this.form.elements.action.value = this.checked ? 'unskip' : 'skip'; this.form.requestSubmit()" aria-label="Import {{ g.parsed_title }}">
             {% if g.selectable %}<button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">{% if g.skipped %}Include{% else %}Skip{% endif %}</button>{% endif %}
         </form>
 
@@ -76,7 +80,7 @@
            import.js closes it on a click outside or Escape and opens it upward
            when there is no room below. `data-value` is the choice in force. #}
         {% if g.kind == "new" %}
-        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-row-monitor">
+        <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form import-row-monitor">
             <input type="hidden" name="action" value="set_monitor">
             <details class="dropdown import-pick" id="import-monitor-{{ g.idx }}" data-value="{{ g.monitor }}">
                 <summary class="dropdown-trigger" title="Which episodes Ryokan looks for once this series is in the library"><span class="visually-hidden">Monitor {{ g.parsed_title }}: </span><span class="dropdown-label">{% for c in monitor_choices %}{% if g.monitor == c.value %}{{ c.label }}{% endif %}{% endfor %}</span></summary>
@@ -117,11 +121,11 @@
                     <tr>
                         <th class="import-col-check">
                             <span class="import-select-all">
-                                <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                                <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form">
                                     <input type="hidden" name="action" value="select_all">
                                     <button type="submit" class="btn btn-ghost btn-sm" title="Include every file">All</button>
                                 </form>
-                                <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                                <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form">
                                     <input type="hidden" name="action" value="select_none">
                                     <button type="submit" class="btn btn-ghost btn-sm" title="Exclude every file">None</button>
                                 </form>
@@ -139,7 +143,7 @@
                     {% for f in g.files %}
                     <tr class="import-file import-file-{{ f.status_class }}">
                         <td class="import-col-check">
-                            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form">
+                            <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form">
                                 <input type="hidden" name="action" value="toggle_file">
                                 <input type="hidden" name="file" value="{{ f.idx }}">
                                 <input type="checkbox" name="on" value="1"{% if f.selected %} checked{% endif %} onchange="this.form.requestSubmit()" aria-label="Include {{ f.file_name }}">

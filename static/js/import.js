@@ -170,6 +170,39 @@ if (!window.__ryokanImportReviewBound) {
         });
     });
 
+    // The changes on their way are counted on the review they were made in,
+    // and asked after through `ctx`: by the time one is answered its form can
+    // be gone from the page, and htmx raises its events on `document`.
+    document.addEventListener('htmx:config:request', function (ev) {
+        var review = document.getElementById('import-review');
+        if (!review) return;
+        var ctx = ev.detail.ctx;
+        var form = ctx.sourceElement;
+        if (form.matches('.import-bar-go')) {
+            // The question names the bar's count, so it waits for them.
+            review.importWanted = !!review.changesOut;
+            if (review.importWanted) ev.preventDefault();
+        } else if (form.matches('form[hx-sync^="#import-review"]')) {
+            ctx.importReview = review;
+            review.changesOut = (review.changesOut || 0) + 1;
+        }
+    });
+    // A queued change was aimed at a row that has been replaced since.
+    document.addEventListener('htmx:before:request', function (ev) {
+        var ctx = ev.detail.ctx;
+        if (ctx.importReview && !ctx.target.isConnected) {
+            ctx.target = document.getElementById(ctx.target.id) || ctx.target;
+        }
+    });
+    document.addEventListener('htmx:finally:request', function (ev) {
+        var review = ev.detail.ctx.importReview;
+        if (!review) return;
+        review.changesOut -= 1;
+        if (review.changesOut || !review.importWanted) return;
+        review.importWanted = false;
+        var go = review.isConnected && document.querySelector('.import-bar-go');
+        if (go && !go.querySelector('button').disabled) go.requestSubmit();
+    });
     // The match search and the pick lists close on a click outside and
     // on Escape, like a menu. Opening another one is a click outside this
     // one (a key press on a <summary> arrives as a click), which keeps it
