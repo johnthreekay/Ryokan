@@ -68,51 +68,8 @@ async fn the_live_poll_s_rows_are_the_logs_tab_s_own_rows() {
     assert_eq!(none.trim(), "", "{none}");
 }
 
-// ── api_logs_poll ────────────────────────────────────────────────
-
 #[tokio::test]
-async fn api_logs_poll_returns_only_entries_strictly_after_cursor() {
-    let db = in_memory_pool().await;
-    log::insert(
-        &db,
-        log::LogLevel::Info,
-        log::LogCategory::System,
-        "first",
-        "",
-    )
-    .await
-    .unwrap();
-    let cursor = log::latest_id(&db).await.unwrap();
-    log::insert(
-        &db,
-        log::LogLevel::Info,
-        log::LogCategory::System,
-        "second",
-        "",
-    )
-    .await
-    .unwrap();
-
-    let state = build_test_app_state(db, None);
-    let resp = api_logs_poll(
-        axum::extract::State(state),
-        axum::extract::Query(LogPollQuery {
-            after: Some(cursor),
-            level: None,
-            category: None,
-            search: None,
-            from: None,
-            to: None,
-        }),
-    )
-    .await;
-    let entries = resp.0;
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].message, "second");
-}
-
-#[tokio::test]
-async fn api_logs_poll_filters_by_level_and_category_at_sql_layer() {
+async fn the_live_poll_filters_by_level_and_category() {
     let db = in_memory_pool().await;
     log::insert(
         &db,
@@ -143,7 +100,7 @@ async fn api_logs_poll_filters_by_level_and_category_at_sql_layer() {
     .unwrap();
 
     let state = build_test_app_state(db, None);
-    let resp = api_logs_poll(
+    let Html(rows) = logs_rows(
         axum::extract::State(state),
         axum::extract::Query(LogPollQuery {
             after: Some(0),
@@ -155,15 +112,14 @@ async fn api_logs_poll_filters_by_level_and_category_at_sql_layer() {
         }),
     )
     .await;
-    // level=warn → warn+error pass; category=grab keeps both.
-    let entries = resp.0;
-    assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|e| e.category == "grab"));
-    assert!(
-        entries
-            .iter()
-            .all(|e| matches!(e.level.as_str(), "warn" | "error"))
-    );
+    // `warn` is a floor.
+    for (message, shown) in [
+        ("info-search", false),
+        ("warn-grab", true),
+        ("error-grab", true),
+    ] {
+        assert_eq!(rows.contains(message), shown, "{message}: {rows}");
+    }
 }
 
 // ── api_logs_clear ───────────────────────────────────────────────
@@ -504,42 +460,6 @@ async fn api_logs_export_today_range_excludes_old_entries() {
     );
 }
 
-// ── truncate_to_page ────────────────────────────────────────────
-//
-// The handler fetches one row past the page to know whether an older page
-// exists. A flipped comparison would offer an Older link to an empty page.
-
-#[derive(Clone)]
-struct Row {
-    id: i64,
-}
-
-#[test]
-fn truncate_to_page_returns_none_at_exact_page_size() {
-    // Exactly `page_size` rows: no older page, no cursor.
-    let entries: Vec<Row> = (1..=200).map(|id| Row { id }).collect();
-    let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
-    assert_eq!(kept.len(), 200);
-    assert_eq!(
-        older, None,
-        "200 rows on a page-size of 200 → no older page (no `+1` extra fetched)"
-    );
-}
-
-#[test]
-fn truncate_to_page_returns_some_when_extra_row_present() {
-    // `page_size + 1` rows: truncate, and the last kept row's id is the
-    // cursor.
-    let entries: Vec<Row> = (1..=201).map(|id| Row { id }).collect();
-    let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
-    assert_eq!(kept.len(), 200);
-    assert_eq!(
-        older,
-        Some(200),
-        "201 rows on a page-size of 200 → cursor is the 200th row's id (the new boundary for `id < cursor`)"
-    );
-}
-
 #[tokio::test]
 async fn api_force_external_sync_no_account_returns_friendly_message() {
     // With no account linked the sync would succeed with nothing done and
@@ -554,18 +474,6 @@ async fn api_force_external_sync_no_account_returns_friendly_message() {
         body.contains("No external account is linked"),
         "no-account message must surface the precise remediation; got: {body}"
     );
-}
-
-#[test]
-fn truncate_to_page_returns_none_for_short_page() {
-    let (kept, older) = truncate_to_page::<Row, _>(vec![], 200, |r| r.id);
-    assert_eq!(kept.len(), 0);
-    assert_eq!(older, None);
-
-    let entries: Vec<Row> = (1..=42).map(|id| Row { id }).collect();
-    let (kept, older) = truncate_to_page(entries, 200, |r| r.id);
-    assert_eq!(kept.len(), 42);
-    assert_eq!(older, None);
 }
 
 // `mark_finished` is an UPDATE, so the task row must exist first, as
@@ -903,6 +811,24 @@ async fn a_link_from_another_site_never_puts_text_in_the_banner() {
     );
 }
 
+/// A page number past every row, the largest one an address can hold
+/// included, shows the last page.
+#[tokio::test]
+async fn a_log_page_past_the_end_is_the_last_one() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    for page in [2, i64::MAX] {
+        let uri: axum::http::Uri = format!("/system?tab=logs&page={page}").parse().unwrap();
+        let resp = system_page(
+            axum::extract::State(state.clone()),
+            axum_htmx::HxRequest(false),
+            axum::http::HeaderMap::new(),
+            axum::extract::Query::<SystemQuery>::try_from_uri(&uri).unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "page {page}");
+    }
+}
+
 // ── an address naming a section that does not exist ──────────────
 
 /// An unknown section redirects to the address of the section shown: a
@@ -928,15 +854,52 @@ async fn an_unknown_section_goes_on_to_the_one_shown() {
 
     let plain = ask("/system?tab=general", false).await;
     assert_eq!(plain.status(), StatusCode::SEE_OTHER);
-    assert_eq!(plain.headers()["location"], "/system?tab=logs");
+    assert_eq!(plain.headers()["location"], "/system?tab=health");
 
     let boosted = ask("/system?tab=scoring", true).await;
     assert_eq!(boosted.status(), StatusCode::OK);
-    assert_eq!(boosted.headers()["hx-redirect"], "/system?tab=logs");
+    assert_eq!(boosted.headers()["hx-redirect"], "/system?tab=health");
+
+    // Sections of 2.5 that are on other pages now.
+    for (old, now) in [
+        ("/system?tab=notifications", "/settings?tab=notifications"),
+        ("/system?tab=misgrabs", "/downloads?tab=misgrabs"),
+        ("/system?tab=rss", "/downloads?tab=rss"),
+        ("/system?tab=review", "/library/needs-review"),
+    ] {
+        assert_eq!(ask(old, false).await.headers()["location"], now);
+    }
 
     for shown in ["/system?tab=tasks", "/system"] {
         let page = ask(shown, false).await;
         assert_eq!(page.status(), StatusCode::OK, "{shown}");
         assert!(page.headers().get("location").is_none(), "{shown}");
     }
+}
+
+/// Check Now changes the list and its number in place. A redirect
+/// would load the whole page again, which flashes white.
+#[tokio::test]
+async fn check_now_answers_with_the_list_and_its_number() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let press = |is_htmx: bool| {
+        super::health_check_form(
+            axum::extract::State(state.clone()),
+            axum_htmx::HxRequest(is_htmx),
+        )
+    };
+    let answer = press(true).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert!(answer.headers().get("hx-redirect").is_none());
+    let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+    let body = String::from_utf8(body.unwrap().to_vec()).unwrap();
+    for part in ["health-list", "health-count"] {
+        assert!(body.contains(&format!("id=\"{part}\"")), "{part}: {body}");
+    }
+    assert_eq!(body.matches("hx-swap-oob=\"true\"").count(), 1, "{body}");
+    assert!(!body.contains("<html"), "{body}");
+
+    let plain = press(false).await;
+    assert_eq!(plain.status(), StatusCode::SEE_OTHER);
+    assert_eq!(plain.headers()["location"], "/system?tab=health");
 }

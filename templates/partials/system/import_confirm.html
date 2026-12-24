@@ -10,17 +10,19 @@
     <div class="import-bar">
         {# Ticked when every series is, empty when none is, a dash when some are
            (`data-partial`, drawn by forms.css; import.js sets `indeterminate`
-           for screen readers). A click on the dash ticks them all. #}
-        <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" class="import-inline-form import-bar-select">
-            <input type="hidden" name="action" value="{% if sel.all_selected %}select_none{% else %}select_all{% endif %}">
+           for screen readers). A series with no file ticked counts as unticked. A
+           click on the dash ticks them all, or unticks them when every row's
+           own box is ticked. #}
+        <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" hx-sync="#import-review:queue all" class="import-inline-form import-bar-select">
+            <input type="hidden" name="action" value="{% if sel.every_row_ticked %}select_none{% else %}select_all{% endif %}">
             <label class="checkbox-row">
                 <input type="checkbox" id="import-select-all"{% if sel.all_selected %} checked{% endif %}{% if sel.partial %} data-partial{% endif %}{% if sel.selectable == 0 %} disabled{% endif %} onchange="this.form.requestSubmit()">
                 <span><strong>{{ sel.selected }}</strong> of {{ sel.selectable }} selected</span>
             </label>
-            <button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">{% if sel.all_selected %}Select none{% else %}Select all{% endif %}</button>
+            <button type="submit" class="btn btn-ghost btn-sm import-nojs-apply">{% if sel.every_row_ticked %}Select none{% else %}Select all{% endif %}</button>
         </form>
         <div class="import-bar-defaults">
-            <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" class="import-inline-form import-bar-field">
+            <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" hx-sync="#import-review:queue all" class="import-inline-form import-bar-field">
                 <input type="hidden" name="action" value="set_monitor">
                 <span class="import-bar-label" aria-hidden="true">Monitor</span>
                 <details class="dropdown import-pick" id="import-bar-monitor" data-value="{{ monitor_default }}">
@@ -32,7 +34,7 @@
                     </div>
                 </details>
             </form>
-            <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" class="import-inline-form import-bar-field">
+            <form method="post" action="/library/import/{{ session_id }}/bulk" hx-post="/library/import/{{ session_id }}/bulk" hx-target="#import-review" hx-swap="innerHTML" hx-sync="#import-review:queue all" class="import-inline-form import-bar-field">
                 <input type="hidden" name="action" value="set_mode">
                 <span class="import-bar-label" aria-hidden="true">Files</span>
                 <details class="dropdown import-pick" id="import-bar-mode" data-value="{{ mode }}">

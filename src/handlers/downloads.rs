@@ -12,8 +12,10 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::AppState;
-use crate::models::grabbed_torrents;
+use crate::models::{config, grabbed_torrents, rss};
 use crate::services::download_client::{DownloadClient, DownloadItemState};
+use crate::services::post_processing::client_cleanup::{FilesLeft, delete_with_files};
+use crate::services::post_processing::library_refuses;
 
 /// The client a queue action (pause, resume, delete) goes to. `listed_by`,
 /// the client whose queue listed the item (the row's `data-client`),
@@ -26,14 +28,14 @@ async fn resolve_client_for_hash(
     state: &AppState,
     hash: &str,
     listed_by: Option<i64>,
-) -> Option<Arc<dyn DownloadClient>> {
+) -> Option<(i64, Arc<dyn DownloadClient>)> {
     if let Some(id) = listed_by
         && let Some(client) = state.client_by_id(id).await
     {
-        return Some(client);
+        return Some((id, client));
     }
     let dc_id = grabbed_torrents::client_id_for_hash(&state.db, hash).await;
-    state.resolve_grab_client(dc_id, hash).await
+    state.resolve_grab_client_with_id(dc_id, hash).await
 }
 
 struct QueueTorrentView {
@@ -48,6 +50,8 @@ struct QueueTorrentView {
     state_label: String,
     state_badge_class: String,
     is_paused: bool,
+    /// Why its import waits for the library, empty when it doesn't.
+    import_waits: String,
 }
 
 /// A size in 1024s, named that way (`GiB`, `MiB`), as elsewhere in the app.
@@ -92,7 +96,7 @@ fn state_label(kind: DownloadItemState) -> &'static str {
         DownloadItemState::CheckingSeed => "Checking",
         DownloadItemState::Paused | DownloadItemState::PausedComplete => "Paused",
         DownloadItemState::Warning => "Warning",
-        DownloadItemState::Errored => "Error",
+        DownloadItemState::NotFetched | DownloadItemState::Errored => "Error",
     }
 }
 
@@ -107,7 +111,7 @@ fn state_badge_class(kind: DownloadItemState) -> &'static str {
         DownloadItemState::Seeding
         | DownloadItemState::SeedingStalled
         | DownloadItemState::PausedComplete => "log-badge-info",
-        DownloadItemState::Errored => "log-badge-error",
+        DownloadItemState::NotFetched | DownloadItemState::Errored => "log-badge-error",
         DownloadItemState::CheckingDownload | DownloadItemState::CheckingSeed => "",
     }
 }
@@ -130,6 +134,7 @@ fn torrent_to_view(
             t.state_kind,
             DownloadItemState::Paused | DownloadItemState::PausedComplete
         ),
+        import_waits: String::new(),
     }
 }
 
@@ -144,12 +149,56 @@ struct DownloadsTemplate {
     queue_nothing_loaded: bool,
     history: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
     blocklist: Vec<grabbed_torrents::GrabbedTorrentWithSeries>,
+    /// Misgrabs awaiting Restore or Dismiss. Loaded only on that tab.
+    misgrab_entries: Vec<grabbed_torrents::MisgrabEntry>,
+    /// The RSS tab. `None` on the others.
+    rss: Option<RssView>,
     title_language: String,
+}
+
+/// The RSS tab: the last sync, and a page of what the feeds brought.
+struct RssView {
+    enabled: bool,
+    last_run: Option<rss::RssRun>,
+    recent: Vec<rss::RssDecision>,
+    /// The cursor this page was asked for (drives the "Newest" link).
+    before_id: Option<i64>,
+    /// The next page's cursor, when there is older history.
+    older_id: Option<i64>,
+}
+
+/// Decisions on a page of the RSS tab.
+const RSS_PAGE_SIZE: usize = 200;
+
+async fn rss_view(state: &AppState, before_id: Option<i64>) -> RssView {
+    let cfg = config::get_config(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    // One extra row tells whether there is an older page.
+    let mut recent =
+        rss::recent_decisions_paginated(&state.db, RSS_PAGE_SIZE as i64 + 1, before_id)
+            .await
+            .unwrap_or_default();
+    let older_id = (recent.len() > RSS_PAGE_SIZE).then(|| {
+        recent.truncate(RSS_PAGE_SIZE);
+        recent[RSS_PAGE_SIZE - 1].id
+    });
+    RssView {
+        enabled: cfg.rss_master_enabled,
+        last_run: rss::latest_run(&state.db).await.unwrap_or(None),
+        recent,
+        before_id,
+        older_id,
+    }
 }
 
 #[derive(Deserialize)]
 pub struct DownloadsQuery {
     tab: Option<String>,
+    /// RSS tab, the older page's cursor: entries with `id < before_id`.
+    before_id: Option<i64>,
 }
 
 /// User-facing label for a `download_clients.kind`, as the Settings form
@@ -165,10 +214,23 @@ fn client_kind_display(kind: &str) -> &'static str {
     }
 }
 
+/// A tab's name as the sidebar lists it. `tab` is a normalized one.
+pub fn section_name(tab: &str) -> &'static str {
+    match tab {
+        "history" => "History",
+        "blocklist" => "Blocklist",
+        "misgrabs" => "Misgrabs",
+        "rss" => "RSS",
+        _ => "Queue",
+    }
+}
+
 fn normalize_tab(tab: Option<String>) -> String {
     match tab.as_deref() {
         Some("history") => "history".to_string(),
         Some("blocklist") => "blocklist".to_string(),
+        Some("misgrabs") => "misgrabs".to_string(),
+        Some("rss") => "rss".to_string(),
         _ => "queue".to_string(),
     }
 }
@@ -179,11 +241,7 @@ pub(crate) struct QueueLoad {
     /// Downloading first, then by progress; whatever answered.
     pub items: Vec<crate::services::download_client::DownloadItem>,
     /// The notice, empty when every client answered (and one is
-    /// configured). Plain text for the JSON queue; the page shows
-    /// `lead` and words the pointer itself, as links.
-    pub error: String,
-    /// `error` without the sentences that say where to go (all of it
-    /// when there is no `pointer`).
+    /// configured). The page adds where to go, as links (`pointer`).
     pub lead: String,
     /// The pointer the page adds after `lead`: `"add"` (no client
     /// configured), `"check"` (one failed or was unreachable), or none
@@ -192,13 +250,15 @@ pub(crate) struct QueueLoad {
     /// No client answered (or none is configured): `items` is empty
     /// because nothing could be read, not because nothing is queued.
     pub nothing_loaded: bool,
-    /// Which client's queue listed each item, by hash.
-    pub client_of: std::collections::HashMap<String, i64>,
+    /// The client whose queue listed each item, in `items`' order. Not
+    /// by hash: one torrent can sit in two clients, and each row's
+    /// actions go to its own.
+    pub client_of: Vec<i64>,
 }
 
 /// Every enabled client's queue. One failing client doesn't blank the
-/// queue: the others still list, and `error` names it. The one loader
-/// for the Downloads page, its poll and `/api/torrents`, so they agree.
+/// queue: the others still list, and `lead` names it. The one loader
+/// for the Downloads page and its poll, so they agree.
 pub(crate) async fn load_queue(state: &AppState) -> QueueLoad {
     load_queue_within(state, QUEUE_LIST_TIMEOUT).await
 }
@@ -226,15 +286,13 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     if pool.clients.is_empty() {
         return QueueLoad {
             items: Vec::new(),
-            error: "No download client is configured. Add one under Settings → Download Clients to see its queue here.".to_string(),
             lead: "No download client is configured.".to_string(),
             pointer: "add",
             nothing_loaded: true,
-            client_of: Default::default(),
+            client_of: Vec::new(),
         };
     }
-    let mut torrents: Vec<crate::services::download_client::DownloadItem> = Vec::new();
-    let mut client_of: std::collections::HashMap<String, i64> = Default::default();
+    let mut listed: Vec<(i64, crate::services::download_client::DownloadItem)> = Vec::new();
     // Clients that answered with an error (or could not be reached),
     // and clients that had not answered when `client_limit` ran out.
     let mut errors: Vec<(i64, String)> = Vec::new();
@@ -252,12 +310,7 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     lists.sort_by_key(|(id, _)| *id);
     for (id, list) in lists {
         match list {
-            Ok(Ok(mut items)) => {
-                for item in &items {
-                    client_of.entry(item.hash.clone()).or_insert(id);
-                }
-                torrents.append(&mut items);
-            }
+            Ok(Ok(items)) => listed.extend(items.into_iter().map(|item| (id, item))),
             Ok(Err(e)) => errors.push((id, e)),
             Err(_) => slow.push(id),
         }
@@ -271,7 +324,7 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
                 | DownloadItemState::CheckingDownload
         )
     };
-    torrents.sort_by(|a, b| {
+    listed.sort_by(|(_, a), (_, b)| {
         let a_down = if is_downloading(a.state_kind) { 0 } else { 1 };
         let b_down = if is_downloading(b.state_kind) { 0 } else { 1 };
         a_down.cmp(&b_down).then(
@@ -280,10 +333,10 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
                 .unwrap_or(std::cmp::Ordering::Equal),
         )
     });
+    let (client_of, torrents): (Vec<i64>, Vec<_>) = listed.into_iter().unzip();
     if errors.is_empty() && slow.is_empty() {
         return QueueLoad {
             items: torrents,
-            error: String::new(),
             lead: String::new(),
             pointer: "",
             nothing_loaded: false,
@@ -363,22 +416,10 @@ async fn load_queue_within(state: &AppState, client_limit: std::time::Duration) 
     if !nothing_loaded {
         sentences.push("Queues from the other clients are still shown.".to_string());
     }
-    let lead = sentences.join(" ");
-    let (error, pointer) = if errors.is_empty() {
-        (lead.clone(), "")
-    } else {
-        (
-            format!(
-                "{lead} Check the connection details under Settings → Download Clients. The full error is in System → Logs."
-            ),
-            "check",
-        )
-    };
     QueueLoad {
         items: torrents,
-        error,
-        lead,
-        pointer,
+        lead: sentences.join(" "),
+        pointer: if errors.is_empty() { "" } else { "check" },
         nothing_loaded,
         client_of,
     }
@@ -390,7 +431,8 @@ fn views_of(loaded: &QueueLoad) -> Vec<QueueTorrentView> {
     loaded
         .items
         .iter()
-        .map(|t| torrent_to_view(t, loaded.client_of.get(&t.hash).copied().unwrap_or(0)))
+        .zip(&loaded.client_of)
+        .map(|(t, client_id)| torrent_to_view(t, *client_id))
         .collect()
 }
 
@@ -399,8 +441,17 @@ fn views_of(loaded: &QueueLoad) -> Vec<QueueTorrentView> {
 /// client answered at all.
 async fn queue_views(state: &AppState) -> (Vec<QueueTorrentView>, String, &'static str, bool) {
     let loaded = load_queue(state).await;
+    let mut rows = views_of(&loaded);
+    for waiting in library_refuses::waiting(&state.db).await {
+        for row in rows.iter_mut().filter(|row| {
+            row.hash.eq_ignore_ascii_case(&waiting.hash)
+                && waiting.client_id.is_none_or(|id| id == row.client_id)
+        }) {
+            row.import_waits = waiting.why.clone();
+        }
+    }
     (
-        views_of(&loaded),
+        rows,
         loaded.lead.clone(),
         loaded.pointer,
         loaded.nothing_loaded,
@@ -475,9 +526,25 @@ pub async fn downloads_page(
         Vec::new()
     };
 
+    let misgrab_entries = if tab == "misgrabs" {
+        grabbed_torrents::list_misgrabs(&state.db, &title_language)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let rss = if tab == "rss" {
+        Some(rss_view(&state, params.before_id).await)
+    } else {
+        None
+    };
+
     let template = DownloadsTemplate {
         page: "downloads".to_string(),
         tab,
+        misgrab_entries,
+        rss,
         queue,
         queue_error,
         queue_pointer,
@@ -529,7 +596,7 @@ pub async fn api_pause_torrent(
     State(state): State<AppState>,
     Json(form): Json<TorrentActionForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let client = resolve_client_for_hash(&state, &form.hash, form.client_id)
+    let (_, client) = resolve_client_for_hash(&state, &form.hash, form.client_id)
         .await
         .ok_or((
             axum::http::StatusCode::BAD_REQUEST,
@@ -558,7 +625,7 @@ pub async fn api_resume_torrent(
     State(state): State<AppState>,
     Json(form): Json<TorrentActionForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let client = resolve_client_for_hash(&state, &form.hash, form.client_id)
+    let (_, client) = resolve_client_for_hash(&state, &form.hash, form.client_id)
         .await
         .ok_or((
             axum::http::StatusCode::BAD_REQUEST,
@@ -576,7 +643,7 @@ pub async fn api_resume_torrent(
     path = "/api/downloads/delete",
     tag = "Downloads",
     summary = "Delete a torrent",
-    description = "Remove a torrent from the configured download client. Optionally delete downloaded files.",
+    description = "Remove a torrent from the configured download client. Optionally delete downloaded files. `files_left` in the answer is the path of files that were not deleted, `files_not_found` the path where they were looked for in vain.",
     request_body = TorrentDeleteForm,
     responses(
         (status = 200, description = "Torrent deleted", body = serde_json::Value),
@@ -587,17 +654,47 @@ pub async fn api_delete_torrent(
     State(state): State<AppState>,
     Json(form): Json<TorrentDeleteForm>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let client = resolve_client_for_hash(&state, &form.hash, form.client_id)
+    let (client_id, client) = resolve_client_for_hash(&state, &form.hash, form.client_id)
         .await
         .ok_or((
             axum::http::StatusCode::BAD_REQUEST,
             "Download client not configured".to_string(),
         ))?;
-    client
-        .delete(&form.hash, form.delete_files)
-        .await
-        .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(serde_json::json!({"ok": true})))
+    let left = if form.delete_files {
+        delete_with_files(&state, client_id, &client, &form.hash).await
+    } else {
+        client.delete(&form.hash, false).await.map(|()| None)
+    }
+    .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    end_grab_removed_from(&state, client_id, &form.hash).await;
+    let mut body = serde_json::json!({"ok": true});
+    match left {
+        Some(FilesLeft::At(path)) => {
+            body["files_left"] = serde_json::json!(path.display().to_string());
+        }
+        Some(FilesLeft::NotFoundAt(path)) => {
+            body["files_not_found"] = serde_json::json!(path.display().to_string());
+        }
+        None => {}
+    }
+    Ok(Json(body))
+}
+
+/// End the grab whose download was just removed from `client_id`, without
+/// waiting for the reconcile. Until its row ends, the same release picked
+/// again goes to that client, and not to the one chosen since.
+///
+/// The same release in another client is another download, so its grab
+/// stays. A held misgrab is the misgrab sweep's to end.
+async fn end_grab_removed_from(state: &AppState, client_id: i64, hash: &str) {
+    let Ok(Some(grab)) = grabbed_torrents::get_pending_by_hash(&state.db, hash).await else {
+        return;
+    };
+    if grab.download_client_id == Some(client_id) && grab.verification.as_deref() != Some("misgrab")
+    {
+        crate::services::grab_end::end_lost(&state.db, &grab, "removed on the Downloads page")
+            .await;
+    }
 }
 
 #[utoipa::path(
@@ -636,9 +733,7 @@ pub async fn api_blocklist_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-    };
+    use crate::services::download_client::{DownloadClient, DownloadItem};
     use crate::test_support::{build_test_app_state, in_memory_pool};
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -651,21 +746,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for QueueClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for QueueClient {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             if self.hang {
                 tokio::time::sleep(std::time::Duration::from_secs(60)).await;
@@ -690,29 +771,6 @@ mod tests {
                 }]),
             }
         }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
-        }
     }
 
     /// App state whose pool holds one client per entry: `Some(name)`
@@ -736,33 +794,22 @@ mod tests {
     }
 
     async fn queue_page(state: &AppState) -> String {
-        downloads_page(State(state.clone()), Query(DownloadsQuery { tab: None }))
-            .await
-            .0
-    }
-
-    async fn poll(state: &AppState) -> (axum::http::StatusCode, Option<String>, String) {
-        let response = crate::handlers::search::get_torrents(State(state.clone())).await;
-        let status = response.status();
-        let warning = response
-            .headers()
-            .get(crate::handlers::search::QUEUE_WARNING_HEADER)
-            .map(|v| {
-                urlencoding::decode(v.to_str().unwrap())
-                    .unwrap()
-                    .into_owned()
-            });
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        (status, warning, String::from_utf8_lossy(&body).into_owned())
+        downloads_page(
+            State(state.clone()),
+            Query(DownloadsQuery {
+                tab: None,
+                before_id: None,
+            }),
+        )
+        .await
+        .0
     }
 
     // Rows and the notice together when one client fails, and never
     // "No active downloads" when all do.
 
     #[tokio::test]
-    async fn one_failing_client_leaves_the_other_queue_on_the_page_and_in_the_poll() {
+    async fn one_failing_client_leaves_the_other_queue_on_the_page() {
         let state = state_with_clients(&[Some("[G] Show - 01.mkv"), None]).await;
 
         let html = queue_page(&state).await;
@@ -775,15 +822,6 @@ mod tests {
         assert!(
             html.contains("[G] Show - 01.mkv"),
             "the client that answered is listed, as the notice says"
-        );
-
-        let (status, warning, body) = poll(&state).await;
-        assert_eq!(status, axum::http::StatusCode::OK);
-        assert!(body.contains("[G] Show - 01.mkv"), "{body}");
-        let warning = warning.expect("the poll carries the notice");
-        assert!(
-            warning.contains("Queues from the other clients are still shown."),
-            "{warning}"
         );
     }
 
@@ -807,6 +845,7 @@ mod tests {
     struct ActingClient {
         hash: Option<&'static str>,
         asked: std::sync::Mutex<Vec<String>>,
+        delete_fails: bool,
     }
 
     impl ActingClient {
@@ -814,6 +853,7 @@ mod tests {
             Arc::new(Self {
                 hash,
                 asked: std::sync::Mutex::new(Vec::new()),
+                delete_fails: false,
             })
         }
         fn asked(&self) -> Vec<String> {
@@ -825,21 +865,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl DownloadClient for ActingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for ActingClient {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
             Ok(self
                 .hash
@@ -860,9 +886,6 @@ mod tests {
                 .into_iter()
                 .collect())
         }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
         async fn pause(&self, hash: &str) -> Result<(), String> {
             self.note("pause", hash);
             Ok(())
@@ -871,20 +894,13 @@ mod tests {
             self.note("resume", hash);
             Ok(())
         }
-        async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
-            self.note("delete", hash);
+        async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+            let what = ["delete, files stay:", "delete, files too:"][usize::from(delete_files)];
+            self.note(what, hash);
+            if self.delete_fails {
+                return Err("connection refused".into());
+            }
             Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -924,22 +940,25 @@ mod tests {
         let _ = api_resume_torrent(State(state.clone()), Json(action(Some(2))))
             .await
             .expect("resume");
-        let _ = api_delete_torrent(
-            State(state.clone()),
-            Json(TorrentDeleteForm {
-                hash: HASH.to_string(),
-                delete_files: false,
-                client_id: Some(2),
-            }),
-        )
-        .await
-        .expect("remove");
+        for delete_files in [false, true] {
+            let _ = api_delete_torrent(
+                State(state.clone()),
+                Json(TorrentDeleteForm {
+                    hash: HASH.to_string(),
+                    delete_files,
+                    client_id: Some(2),
+                }),
+            )
+            .await
+            .expect("remove");
+        }
         assert_eq!(
             other.asked(),
             vec![
                 format!("pause {HASH}"),
                 format!("resume {HASH}"),
-                format!("delete {HASH}")
+                format!("delete, files stay: {HASH}"),
+                format!("delete, files too: {HASH}"),
             ]
         );
         assert!(
@@ -953,6 +972,61 @@ mod tests {
             .await
             .expect("pause");
         assert_eq!(default_client.asked(), vec![format!("pause {HASH}")]);
+    }
+
+    /// Remove ends the grab of the download it took out of the client, and
+    /// no other: not when the client refused, not one of the same release in
+    /// another client, and not a misgrab held for the user to judge.
+    #[tokio::test]
+    async fn remove_ends_only_the_grab_whose_download_it_removed() {
+        const HASH: &str = "1234567890abcdef1234567890abcdef12345678";
+        for (case, stamped, held, delete_fails, state_after) in [
+            ("removed", 1, false, false, "removed"),
+            ("the client refused", 1, false, true, "pending"),
+            ("in another client", 2, false, false, "pending"),
+            ("held misgrab", 1, true, false, "pending"),
+        ] {
+            let db = in_memory_pool().await;
+            let series = crate::test_support::seed_series(&db, 1, "Show").await;
+            let grab =
+                grabbed_torrents::record_grab(&db, HASH, "[G] Show - 01", series, &[1], false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            grabbed_torrents::set_download_client(&db, grab, Some(stamped))
+                .await
+                .unwrap();
+            if held {
+                sqlx::query("UPDATE grabbed_torrents SET verification = 'misgrab'")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            let client = Arc::new(ActingClient {
+                hash: Some(HASH),
+                asked: Default::default(),
+                delete_fails,
+            });
+            let state = build_test_app_state(db.clone(), Some(client));
+
+            // Clients differ in the case they list a hash in.
+            let answer = api_delete_torrent(
+                State(state),
+                Json(TorrentDeleteForm {
+                    hash: HASH.to_uppercase(),
+                    delete_files: false,
+                    client_id: Some(1),
+                }),
+            )
+            .await;
+
+            assert_eq!(answer.is_err(), delete_fails, "{case}");
+            let after: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(after, state_after, "{case}");
+        }
     }
 
     /// App state whose pool holds one client per entry, keyed 1, 2, ...
@@ -1016,8 +1090,7 @@ mod tests {
              Queues from the other clients are still shown."
         );
         assert_eq!(loaded.pointer, "", "no pointer to the connection settings");
-        assert!(!loaded.error.contains("Can't reach"), "{}", loaded.error);
-        assert!(!loaded.error.contains("connection"), "{}", loaded.error);
+        assert!(!loaded.lead.contains("Can't reach"), "{}", loaded.lead);
 
         let html = rendered_notice(&loaded);
         assert!(html.contains("did not answer within 1 second."), "{html}");
@@ -1067,13 +1140,6 @@ mod tests {
         );
         // The client that returned an error still gets the pointer.
         assert_eq!(loaded.pointer, "check");
-        assert!(
-            loaded
-                .error
-                .contains("Check the connection details under Settings → Download Clients."),
-            "{}",
-            loaded.error
-        );
         let html = rendered_notice(&loaded);
         assert!(html.contains("Check the connection details"), "{html}");
         assert!(html.contains("[G] Show - 03.mkv"), "{html}");
@@ -1103,7 +1169,6 @@ mod tests {
              download client #1, download client #2."
         );
         assert_eq!(loaded.pointer, "");
-        assert_eq!(loaded.error, loaded.lead);
         let html = rendered_notice(&loaded);
         assert!(!html.contains("No active downloads."), "{html}");
     }
@@ -1115,26 +1180,6 @@ mod tests {
         let html = queue_page(&state).await;
         assert!(html.contains("download clients"), "{html}");
         assert!(!html.contains("No active downloads."), "{html}");
-
-        let (status, warning, body) = poll(&state).await;
-        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
-        assert_eq!(warning, None);
-        assert!(body.starts_with("Can't reach 2 download clients"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn a_healthy_empty_queue_still_says_so_without_a_notice() {
-        let state = state_with_clients(&[Some("x")]).await;
-        let (status, warning, _) = poll(&state).await;
-        assert_eq!((status, warning), (axum::http::StatusCode::OK, None));
-
-        let none = build_test_app_state(in_memory_pool().await, None);
-        let (status, _, body) = poll(&none).await;
-        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
-        assert!(
-            body.starts_with("No download client is configured"),
-            "{body}"
-        );
     }
 
     /// What sits inside the page's `#queue-panel`.
@@ -1194,7 +1239,7 @@ mod tests {
                 Downloading | DownloadingStalled | DownloadingQueued | CheckingDownload => {}
                 Seeding | SeedingStalled | SeedingQueued | CheckingSeed => {}
                 Paused | PausedComplete => {}
-                Warning | Errored => {}
+                Warning | NotFetched | Errored => {}
             }
         }
         vec![
@@ -1209,6 +1254,7 @@ mod tests {
             (Paused, "Paused", "log-badge-warn", true),
             (PausedComplete, "Paused", "log-badge-info", true),
             (Warning, "Warning", "log-badge-warn", false),
+            (NotFetched, "Error", "log-badge-error", false),
             (Errored, "Error", "log-badge-error", false),
         ]
     }
@@ -1344,6 +1390,96 @@ mod tests {
             };
             let view = torrent_to_view(&item, 0);
             assert_eq!(view.is_paused, expected_paused, "is_paused for {v:?}");
+        }
+    }
+
+    /// The same torrent in two clients (`QueueClient` lists one hash
+    /// whatever its name). Each queue row names the client that listed
+    /// it, since that is where the page sends Pause, Resume and Remove
+    /// with "Also delete downloaded files".
+    #[tokio::test]
+    async fn one_hash_in_two_clients_each_row_names_its_own_client() {
+        let state = state_with_clients(&[
+            Some("[G] Show - 01 (in client one).mkv"),
+            Some("[G] Show - 01 (in client two).mkv"),
+        ])
+        .await;
+        let html = queue_page(&state).await;
+        let client_of_row = |name: &str| -> String {
+            let row = html
+                .split("<tr ")
+                .find(|row| row.contains(name))
+                .unwrap_or_else(|| panic!("no row for {name}: {html}"));
+            let at = row.find("data-client=\"").expect("the row names a client") + 13;
+            row[at..].split('"').next().unwrap().to_string()
+        };
+        assert_eq!(client_of_row("(in client one)"), "1");
+        assert_eq!(
+            client_of_row("(in client two)"),
+            "2",
+            "client two's row carries client one's id, so its Remove deletes client one's copy"
+        );
+    }
+
+    async fn activity_page(state: &AppState, address: &str) -> String {
+        let query = Query::try_from_uri(&address.parse().unwrap()).unwrap();
+        downloads_page(State(state.clone()), query).await.0
+    }
+
+    /// The RSS tab shows a page of decisions, newest first, and a way to
+    /// the older ones only when there are any.
+    #[tokio::test]
+    async fn the_rss_tab_goes_through_the_decisions_a_page_at_a_time() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let add = async |n: usize| {
+            let decision = rss::DecisionRecord {
+                item_key: &format!("item-{n}"),
+                title: &format!("Release {n}."),
+                link: "",
+                series_id: None,
+                series_title: "",
+                group_name: "",
+                is_batch: false,
+                decision: "skipped",
+                reason: "",
+                source: "",
+                source_id: None,
+            };
+            rss::record_decision(&state.db, decision).await.unwrap();
+        };
+        for n in 1..=RSS_PAGE_SIZE {
+            add(n).await;
+        }
+        let page = activity_page(&state, "/downloads?tab=rss").await;
+        assert_eq!(page.matches("data-state=").count(), RSS_PAGE_SIZE);
+        assert!(!page.contains("before_id="), "a full page and no more");
+
+        add(RSS_PAGE_SIZE + 1).await;
+        let page = activity_page(&state, "/downloads?tab=rss").await;
+        assert_eq!(page.matches("data-state=").count(), RSS_PAGE_SIZE);
+        assert!(
+            !page.contains(">Release 1.<"),
+            "the oldest is over the page"
+        );
+        let (_, cursor) = page.split_once("/downloads?tab=rss&before_id=").unwrap();
+        let (cursor, _) = cursor.split_once('"').unwrap();
+        let older = format!("/downloads?tab=rss&before_id={cursor}");
+        let page = activity_page(&state, &older).await;
+        assert_eq!(page.matches("data-state=").count(), 1);
+        assert!(page.contains(">Release 1.<"));
+    }
+
+    #[tokio::test]
+    async fn the_rss_tab_says_when_the_sync_is_off() {
+        let state = build_test_app_state(in_memory_pool().await, None);
+        for on in [true, false] {
+            let cfg = config::Config {
+                rss_master_enabled: on,
+                ..Default::default()
+            };
+            config::save_config(&state.db, &cfg).await.unwrap();
+            let page = activity_page(&state, "/downloads?tab=rss").await;
+            assert_eq!(page.contains("RSS sync is off."), !on);
         }
     }
 }

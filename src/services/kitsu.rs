@@ -8,7 +8,7 @@ use crate::services::anilist::AnimeDetail;
 use crate::services::html::sanitize_rich_description;
 use crate::services::http_body::CappedBody;
 
-const KITSU_API_DEFAULT: &str = "https://kitsu.io/api/edge";
+const KITSU_API_DEFAULT: &str = crate::services::provider_address("https://kitsu.io/api/edge");
 
 /// Kitsu API base, or `RYOKAN_KITSU_API_BASE`. Re-read on every call so
 /// a wiremock fixture can set it per test.
@@ -622,8 +622,17 @@ pub async fn fetch_episode_titles_fallback(
     db: &SqlitePool,
     mal_id: Option<i64>,
 ) -> HashMap<i32, EpisodeInfo> {
+    fetch_episode_list_fallback(db, mal_id).await.0
+}
+
+/// [`fetch_episode_titles_fallback`], and whether Kitsu answered for the
+/// whole list. "No mapping" is an answer, a failed request is not.
+pub async fn fetch_episode_list_fallback(
+    db: &SqlitePool,
+    mal_id: Option<i64>,
+) -> (HashMap<i32, EpisodeInfo>, bool) {
     let Some(mid) = mal_id.filter(|id| *id > 0) else {
-        return HashMap::new();
+        return (HashMap::new(), true);
     };
     let looked_up = match cached_kitsu_id(mid) {
         Some(known) => Ok(known),
@@ -641,7 +650,7 @@ pub async fn fetch_episode_titles_fallback(
                 mal_id = mid,
                 "Kitsu has no mapping for this MAL id; not guessing episode titles by title"
             );
-            return HashMap::new();
+            return (HashMap::new(), true);
         }
         Err(err) => {
             tracing::warn!(
@@ -650,12 +659,12 @@ pub async fn fetch_episode_titles_fallback(
                 error = %err,
                 "Kitsu mapping lookup failed; skipping the episode-title fallback"
             );
-            return HashMap::new();
+            return (HashMap::new(), false);
         }
     };
 
     if let Ok(Some(cached)) = get_cached_kitsu_episodes(db, kitsu_id).await {
-        return cached;
+        return (cached, true);
     }
 
     let mut out = HashMap::new();
@@ -727,7 +736,7 @@ pub async fn fetch_episode_titles_fallback(
     if !failed {
         let _ = cache_kitsu_episodes(db, kitsu_id, &out).await;
     }
-    out
+    (out, !failed)
 }
 
 #[cfg(test)]

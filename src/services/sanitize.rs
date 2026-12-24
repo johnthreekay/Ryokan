@@ -137,6 +137,13 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
             + redact_url_column(&pool, "rss_seen", "link", false, redact_url).await?
             + redact_item_keys(&pool).await?;
 
+    // SABnzbd can name a job after its link, key included. The post holds
+    // the indexer's guid, often a link too.
+    sqlx::query("UPDATE grabbed_torrents SET client_name = '', usenet_post = ''")
+        .execute(&pool)
+        .await
+        .map_err(|e| format!("scrub grabbed_torrents: {e}"))?;
+
     // Addresses the admin typed can hold a credential too (an indexer URL
     // with `?apikey=` pasted in, `http://user:password@host`). An indexer URL
     // gets the scheme-and-host cut. A client or Jellyfin address keeps its
@@ -155,11 +162,12 @@ pub async fn run_sanitize(live_db: &Path, output: &Path) -> Result<SanitizeSumma
     }
 
     // Notification providers: a Discord URL carries its token, a webhook its
-    // URL, HMAC secret and headers. Restored, they simply can't send.
+    // URL, HMAC secret and headers, a Kodi its sign-in. Restored, they simply can't send.
     let notification_rows = sqlx::query(
         "UPDATE notification_providers SET config_json = json_replace( \
              config_json, '$.url', '[REDACTED]', '$.webhook_url', '[REDACTED]', \
-             '$.secret', '[REDACTED]', '$.headers', json('[]')) \
+             '$.secret', '[REDACTED]', '$.headers', json('[]'), \
+             '$.username', '[REDACTED]', '$.password', '[REDACTED]') \
           WHERE json_valid(config_json)",
     )
     .execute(&pool)
@@ -909,7 +917,7 @@ mod tests {
     async fn seed_live_db(path: &Path) {
         let url = format!("sqlite://{}?mode=rwc", path.display());
         let pool = SqlitePool::connect(&url).await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        crate::test_support::load_schema(&pool).await;
 
         sqlx::query(
             "INSERT INTO config (id, qbit_pass, jellyfin_api_key)
@@ -960,12 +968,17 @@ mod tests {
             &[1],
         )
         .await;
-        sqlx::query("UPDATE grabbed_torrents SET source_url = ? WHERE id = ?")
-            .bind("http://prowlarr:9696/1/download?apikey=indexer-key-123&link=abc&file=x.torrent")
-            .bind(gid)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE grabbed_torrents SET source_url = ?, client_name = ?, usenet_post = ? \
+             WHERE id = ?",
+        )
+        .bind("http://prowlarr:9696/1/download?apikey=indexer-key-123&link=abc&file=x.torrent")
+        .bind("download?apikey=indexer-key-123&link=abc")
+        .bind(r#"{"guid":"http://indexer.example/details/1?apikey=indexer-key-123"}"#)
+        .bind(gid)
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO direct_rss_feeds (name, url, enabled) \
              VALUES ('Private', 'https://tracker.example/rss?passkey=feed-pass-000&cat=1', 1)",
@@ -1036,6 +1049,10 @@ mod tests {
                     "webhook",
                     r#"{"url":"https://hooks.example/in?token=hook-sekrit","secret":"hmac-sekrit","headers":[["Authorization","Bearer header-sekrit"]]}"#,
                 ),
+                (
+                    "kodi",
+                    r#"{"host":"kodi.lan","username":"kodi-name-sekrit","password":"kodi-pass-sekrit"}"#,
+                ),
             ] {
                 sqlx::query(
                     "INSERT INTO notification_providers (name, kind, config_json) VALUES (?, ?, ?)",
@@ -1063,7 +1080,7 @@ mod tests {
         }
         let out = dir.join("sanitized.db");
         let summary = run_sanitize(&live, &out).await.unwrap();
-        assert_eq!(summary.notification_configs, 2);
+        assert_eq!(summary.notification_configs, 3);
         assert!(summary.log_rows >= 1);
 
         // Nothing secret is left anywhere in the file, free pages
@@ -1075,6 +1092,8 @@ mod tests {
             "hook-sekrit",
             "hmac-sekrit",
             "header-sekrit",
+            "kodi-name-sekrit",
+            "kodi-pass-sekrit",
             "path-passkey-sekrit",
             "sab-sekrit",
             "poll-sekrit",
@@ -1147,6 +1166,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(source_url, "http://prowlarr:9696/[redacted]");
+        let named: (String, String) =
+            sqlx::query_as("SELECT client_name, usenet_post FROM grabbed_torrents")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(named, (String::new(), String::new()));
         let feed_url: String = sqlx::query_scalar("SELECT url FROM direct_rss_feeds")
             .fetch_one(&pool)
             .await
@@ -1198,7 +1223,7 @@ mod tests {
         let live = dir.join("live.db");
         let url = format!("sqlite://{}?mode=rwc", live.display());
         let pool = SqlitePool::connect(&url).await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        crate::test_support::load_schema(&pool).await;
         sqlx::query("INSERT INTO config (id) VALUES (1) ON CONFLICT(id) DO NOTHING")
             .execute(&pool)
             .await

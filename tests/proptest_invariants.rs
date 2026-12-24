@@ -23,6 +23,7 @@ use std::collections::HashSet;
 /// Minimal `SearchResult`; other fields take their `Default` values.
 fn search_result(seeders: i32, title: &str) -> SearchResult {
     SearchResult {
+        usenet: None,
         match_provenance: None,
         title: title.to_string(),
         link: String::new(),

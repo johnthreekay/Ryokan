@@ -1,0 +1,213 @@
+{
+  "name": "one-punch-man",
+  "roots": [
+    21087
+  ],
+  "nodes": [
+    {
+      "id": 21087,
+      "mal_id": 30276,
+      "title_romaji": "One Punch Man",
+      "title_english": "One-Punch Man",
+      "title_native": "ワンパンマン",
+      "synonyms": [
+        "OPM",
+        "Wanpanman",
+        "איש האגרוף הבודד",
+        "一拳超人",
+        "วันพันช์แมน",
+        "Jagoan Sekali Pukul S1",
+        "رجل اللكمة الواحدة",
+        "ون بنش مان",
+        "Ванпанчмен",
+        "Nhất Quyền Nhân"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 21386,
+      "mal_id": 31704,
+      "title_romaji": "One Punch Man: Road to Hero",
+      "title_english": "One-Punch Man: Road to Hero",
+      "title_native": "ワンパンマン「ロード・トゥ・ヒーロー」",
+      "synonyms": [
+        "One Punch Man OVA 1 "
+      ],
+      "format": "OVA",
+      "episodes": 1,
+      "season_year": 2015,
+      "end_year": 2015
+    },
+    {
+      "id": 21416,
+      "mal_id": 31772,
+      "title_romaji": "One Punch Man OVA",
+      "title_english": "One-Punch Man OVA",
+      "title_native": "ワンパンマン OVA",
+      "synonyms": [],
+      "format": "OVA",
+      "episodes": 6,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 97668,
+      "mal_id": 34134,
+      "title_romaji": "One Punch Man 2",
+      "title_english": "One-Punch Man Season 2",
+      "title_native": "ワンパンマン 2",
+      "synonyms": [
+        "OPM2",
+        "Wanpanman 2",
+        "مرد تک مشتی",
+        "วันพันช์แมน ภาคที่ 2",
+        "One-Punch Man Phần 2",
+        "一拳超人 第二季",
+        "Jagoan Sekali Pukul S2",
+        "ون بنش مان 2",
+        "رجل اللكمة الواحدة 2"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2019,
+      "end_year": 2019
+    },
+    {
+      "id": 108945,
+      "mal_id": 39705,
+      "title_romaji": "One Punch Man 2 OVA",
+      "title_english": "One-Punch Man Season 2 OVA",
+      "title_native": "ワンパンマン 2 OVA",
+      "synonyms": [
+        "One Punch Man 2nd Season OVA"
+      ],
+      "format": "OVA",
+      "episodes": 6,
+      "season_year": 2019,
+      "end_year": 2020
+    },
+    {
+      "id": 153800,
+      "mal_id": 52807,
+      "title_romaji": "One Punch Man 3",
+      "title_english": "One-Punch Man Season 3",
+      "title_native": "ワンパンマン３",
+      "synonyms": [
+        "OPM3",
+        "ون بنش مان 3",
+        "رجل اللكمة الواحدة 3",
+        "วันพันช์แมน ซีซั่น 3"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2025,
+      "end_year": 2025
+    },
+    {
+      "id": 204747,
+      "mal_id": 63193,
+      "title_romaji": "One Punch Man 3 Part 2",
+      "title_english": "One Punch Man Season 3 Part 2",
+      "title_native": "ワンパンマン 第3期第2クール",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": null,
+      "season_year": 2027,
+      "end_year": null
+    }
+  ],
+  "edges": [
+    {
+      "from": 21087,
+      "to": 21386,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 21087,
+      "to": 21416,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 21087,
+      "to": 97668,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 21386,
+      "to": 21087,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 97668,
+      "to": 21087,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 97668,
+      "to": 108945,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 97668,
+      "to": 153800,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 153800,
+      "to": 97668,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 153800,
+      "to": 204747,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 204747,
+      "to": 153800,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 21087,
+      "tvdb_id": 293088,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 21386,
+      "tvdb_id": 293088,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 21416,
+      "tvdb_id": 293088,
+      "season": 0,
+      "episode_offset": 1
+    },
+    {
+      "id": 97668,
+      "tvdb_id": 293088,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 108945,
+      "tvdb_id": 293088,
+      "season": 0,
+      "episode_offset": 8
+    },
+    {
+      "id": 153800,
+      "tvdb_id": 293088,
+      "season": 3,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": []
+}

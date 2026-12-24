@@ -22,8 +22,16 @@
 //!   has no dates): the rows are written provisional. Missing Episodes
 //!   takes every episode not on disk, Future Episodes the ones past what
 //!   is on disk, and the first pass that knows better decides them again
-//!   ([`settle`]). A row set by hand is never provisional.
+//!   ([`settle`]). A row set by hand is never provisional. Until then
+//!   nothing automatic downloads for a provisional row of Future Episodes
+//!   (`monitoring::get_grabbable_episode_numbers`): it may be the backlog
+//!   the mode leaves out.
 //! - Through episode n: the split both modes are named for.
+//!
+//! A row is provisional too when the only file that holds its episode
+//! carries a later season's tag and it is not known yet whose season that
+//! is (`own_season`, the first minutes after an add). It counts as on disk
+//! until then, and the first pass that knows decides it again.
 //!
 //! Future Episodes is "not aired yet" at the moment the mode is applied.
 //! That moment's count is kept on the series (`monitoring::future_after`),
@@ -40,10 +48,12 @@ use crate::{
         config, episode_airings,
         local_metadata::{self, Aired},
         metadata_cache,
-        monitoring::{self, EpisodeMonitorState, MonitorMode},
+        monitoring::{
+            self, AIRED_UNKNOWN, EpisodeMonitorState, MonitorMode, SEASON_UNKNOWN, Settled,
+        },
         series,
     },
-    services::{anilist, media, own_season},
+    services::{anibridge::AskedEpisodes, anilist, media, own_season},
 };
 
 /// Held across "write the mode, then the rows computed from it", and
@@ -138,6 +148,92 @@ pub async fn apply_request(
     set_mode(db, series_id, mode, Some(true)).await.map(|_| ())
 }
 
+/// [`apply_request`] for an add that names seasons, where `asked` is the
+/// episodes of the series they hold.
+///
+/// - A part of a series is monitored alone: rows for its episodes, and the
+///   others off. The mode says what happens to an episode that becomes
+///   known later: All Episodes when the part takes those, Existing Episodes
+///   (off) when it ends before them.
+/// - A second request for another part adds to the first. The rows are
+///   the requests' until somebody picks a mode
+///   (`series::is_monitored_by_part`), and then they are left alone like
+///   any other series that was here already.
+/// - A part grows to the whole series only when every episode was asked
+///   for. A request that can't say which ones it means (a title guess)
+///   leaves it.
+pub async fn apply_season_request(
+    db: &SqlitePool,
+    series_id: i64,
+    created: bool,
+    asked: &AskedEpisodes,
+) -> Result<(), String> {
+    let guard = MONITOR_LOCK.lock().await;
+    let Some(row) = series::get_by_id(db, series_id)
+        .await
+        .map_err(|e| e.to_string())?
+    else {
+        return Err("Series not found".to_string());
+    };
+    let mode = row.monitor_mode_enum();
+    let adds_to_part = !created
+        && mode.monitors_own_episodes()
+        && series::is_monitored_by_part(db, series_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    let part = match asked {
+        AskedEpisodes::Part(part) => part,
+        AskedEpisodes::All if adds_to_part => {
+            drop(guard);
+            let all = set_mode(db, series_id, MonitorMode::All, Some(true)).await;
+            return all.map(|_| ());
+        }
+        AskedEpisodes::All | AskedEpisodes::Unknown => {
+            drop(guard);
+            return apply_request(db, series_id, created, true, false).await;
+        }
+    };
+    if !created && mode.monitors_own_episodes() && !adds_to_part {
+        return Ok(());
+    }
+
+    let takes_later = part.takes_later() || (adds_to_part && mode == MonitorMode::All);
+    let mode = if takes_later {
+        MonitorMode::All
+    } else {
+        MonitorMode::Existing
+    };
+    series::update_monitor_mode_with_override(db, series_id, mode.as_str(), true)
+        .await
+        .map_err(|e| e.to_string())?;
+    monitoring::set_future_after(db, series_id, None)
+        .await
+        .map_err(|e| e.to_string())?;
+    // Through the part's own end too: a series just created may have no
+    // count yet, and its later rows are the mode's.
+    let cached = cached_detail(db, series_id).await;
+    let known = known_episodes(db, &row, cached.as_ref()).await.total;
+    let states: Vec<EpisodeMonitorState> = (1..=known.max(part.last_bound()))
+        .map(|episode_number| EpisodeMonitorState {
+            episode_number,
+            monitored: part.contains(episode_number),
+        })
+        .collect();
+    let written = if adds_to_part {
+        let (on, off): (Vec<_>, Vec<_>) = states.into_iter().partition(|s| s.monitored);
+        match monitoring::put_states_as(db, series_id, &on, |_| 0).await {
+            Ok(()) => monitoring::add_states(db, series_id, &off).await,
+            failed => failed,
+        }
+    } else {
+        monitoring::replace_series_states(db, series_id, &states).await
+    };
+    written.map_err(|e| e.to_string())?;
+    series::set_monitored_by_part(db, series_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Apply the series' mode afresh, every row rebuilt, for a mode just
 /// chosen. A changed count or new metadata goes through
 /// [`ensure_series_monitoring_rows`] instead.
@@ -207,7 +303,7 @@ async fn recompute_locked(
         })
         .collect();
 
-    monitoring::replace_series_states_as(db, row.id, &states, facts.provisional())
+    monitoring::replace_series_states_as(db, row.id, &states, |ep| facts.provisional(ep))
         .await
         .map_err(|e| e.to_string())?;
 
@@ -229,8 +325,8 @@ pub async fn ensure_series_monitoring_rows(
 /// series' cached detail.
 ///
 /// Gives every episode with no row the one its mode says, and touches no
-/// existing row, except a provisional one once it is known how far the
-/// series has aired ([`settle`]).
+/// existing row, except a provisional one once what it waits for is known
+/// ([`settle`]).
 pub async fn ensure_series_monitoring_rows_with_detail(
     db: &SqlitePool,
     tracked: &series::Series,
@@ -242,9 +338,11 @@ pub async fn ensure_series_monitoring_rows_with_detail(
     let (have, monitored, provisional) = monitoring::rows_within(db, tracked.id, due)
         .await
         .map_err(|e| e.to_string())?;
-    // A provisional row is no reason to walk the folder while nothing says
-    // how far the series has aired.
-    let to_settle = provisional > 0 && aired_through(db, tracked, &known).await != Aired::Unknown;
+    // A provisional row is no reason to walk the folder while what it
+    // waits for is still not known.
+    let to_settle = (provisional & AIRED_UNKNOWN != 0
+        && aired_through(db, tracked, &known).await != Aired::Unknown)
+        || (provisional & SEASON_UNKNOWN != 0 && own_season::is_settled(db, tracked).await);
     if have >= i64::from(due) && !to_settle {
         return Ok(MonitoringSummary {
             mode,
@@ -318,7 +416,7 @@ pub async fn ensure_series_monitoring_rows_with_detail(
             })
         })
         .collect();
-    monitoring::add_states_as(db, row.id, &new, facts.provisional())
+    monitoring::add_states_as(db, row.id, &new, |ep| facts.provisional(ep))
         .await
         .map_err(|e| e.to_string())?;
     settle(db, row.id, &facts).await?;
@@ -333,113 +431,57 @@ pub async fn ensure_series_monitoring_rows_with_detail(
     })
 }
 
-/// Decide a series' provisional rows again once something says how far it
-/// has aired.
+/// Decide a series' provisional rows again once what they wait for is
+/// known. How far it has aired:
 ///
 /// - Missing Episodes: unaired episodes lose their row until they air.
 /// - Future Episodes: episodes that have aired by now were the backlog and
-///   are turned off.
-/// - A series that has ended keeps its rows: MyAnimeList calls a series
-///   finished the day its last episode airs, before any release exists.
+///   are turned off. In a series that has ended that is all of them.
+/// - Missing Episodes of a series that has ended keeps its rows:
+///   MyAnimeList calls a series finished the day its last episode airs,
+///   before any release exists.
+///
+/// Whose season a file is of: the row is what the mode says now that the
+/// episode is known to be on disk or not, for an ended series as well.
 async fn settle(db: &SqlitePool, series_id: i64, facts: &Facts) -> Result<(), String> {
-    let Aired::Through(aired) = facts.aired else {
-        return Ok(());
-    };
-    let provisional = monitoring::provisional_episodes(db, series_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if provisional.is_empty() {
-        return Ok(());
-    }
-    let mut decided = Vec::new();
-    let mut dropped = Vec::new();
-    match facts.mode {
-        MonitorMode::Missing if !facts.ended => {
-            dropped.extend(provisional.iter().filter(|ep| i64::from(**ep) > aired));
-        }
-        MonitorMode::Future if !facts.ended => {
-            decided.extend(provisional.iter().map(|ep| EpisodeMonitorState {
-                episode_number: *ep,
-                monitored: facts.decide(*ep, false) == Some(true),
-            }));
-        }
-        _ => {}
-    }
-    monitoring::settle_provisional(db, series_id, &decided, &dropped)
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// The episodes in a series' folder as its mode reads them, for a caller
-/// about to point the series at another folder ([`folder_changed`]).
-/// Empty for a mode that does not look at the folder.
-pub async fn episodes_on_disk(db: &SqlitePool, row: &series::Series) -> HashSet<i32> {
-    if reads_disk(row.monitor_mode_enum()) {
-        OnDisk::read(db, row).await.episodes
-    } else {
-        HashSet::new()
-    }
-}
-
-/// A series was pointed at another folder. The rows stand, except for
-/// episodes in one folder and not the other, which are decided again as
-/// the mode reads the new folder. Applying the mode afresh would undo
-/// hand-set episodes. `before` is [`episodes_on_disk`] for the old folder.
-pub async fn folder_changed(
-    db: &SqlitePool,
-    series_id: i64,
-    before: &HashSet<i32>,
-) -> Result<MonitoringSummary, String> {
-    let Some(tracked) = series::get_by_id(db, series_id)
-        .await
-        .map_err(|e| e.to_string())?
-    else {
-        return Err("Series not found".to_string());
-    };
-    if reads_disk(tracked.monitor_mode_enum()) {
-        let scan = OnDisk::read(db, &tracked).await;
-        let _guard = MONITOR_LOCK.lock().await;
-        let Some(row) = series::get_by_id(db, series_id)
+    if let Aired::Through(aired) = facts.aired {
+        let rows = monitoring::provisional_episodes(db, series_id, AIRED_UNKNOWN)
             .await
             .map_err(|e| e.to_string())?
-        else {
-            return Err("Series not found".to_string());
-        };
-        let mode = row.monitor_mode_enum();
-        let cached = cached_detail(db, row.id).await;
-        let known = known_episodes(db, &row, cached.as_ref()).await;
-        let future_after = match mode {
-            MonitorMode::Future => monitoring::future_after(db, row.id)
-                .await
-                .map_err(|e| e.to_string())?,
-            _ => None,
-        };
-        let facts = Facts {
-            mode,
-            ended: has_ended(&row.status),
-            aired: aired_through(db, &row, &known).await,
-            on_disk: OnDisk::current(Some(scan), db, &row, mode).await,
-            future_after,
-        };
-        let decided: Vec<EpisodeMonitorState> = before
-            .symmetric_difference(&facts.on_disk)
-            .copied()
-            .filter(|ep| (1..=known.total).contains(ep))
-            .filter_map(|ep| {
-                facts
-                    .decide(ep, false)
-                    .map(|monitored| EpisodeMonitorState {
-                        episode_number: ep,
-                        monitored,
-                    })
+            .into_iter()
+            .map(|ep| {
+                let settled = match facts.mode {
+                    MonitorMode::Missing if !facts.ended && i64::from(ep) > aired => {
+                        Settled::Dropped
+                    }
+                    MonitorMode::Future => {
+                        Settled::Monitored(facts.decide(ep, false) == Some(true))
+                    }
+                    _ => Settled::Stands,
+                };
+                (ep, settled)
             })
-            .collect();
-        monitoring::put_states_as(db, row.id, &decided, facts.provisional())
+            .collect::<Vec<_>>();
+        monitoring::settle_provisional(db, series_id, AIRED_UNKNOWN, &rows)
             .await
             .map_err(|e| e.to_string())?;
     }
-    // And the rows an episode count the new folder goes with may lack.
-    ensure_series_monitoring_rows(db, &tracked).await
+    let rows = monitoring::provisional_episodes(db, series_id, SEASON_UNKNOWN)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|ep| !facts.on_disk.undecided.contains(ep))
+        .map(|ep| {
+            let settled = match facts.decide(ep, false) {
+                Some(monitored) => Settled::Monitored(monitored),
+                None => Settled::Dropped,
+            };
+            (ep, settled)
+        })
+        .collect::<Vec<_>>();
+    monitoring::settle_provisional(db, series_id, SEASON_UNKNOWN, &rows)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Give every episode that has aired since its series' rows were last
@@ -467,7 +509,9 @@ pub async fn ensure_rows_for_aired(
         let total = i64::from(s.episodes.unwrap_or(0));
         let state = local_metadata::aired_state(&s.status, total, aired.get(&s.id).copied());
         let (count, last, provisional) = rows.get(&s.id).copied().unwrap_or((0, 0, 0));
-        if provisional == 0 || state == Aired::Unknown {
+        let to_settle = (provisional & AIRED_UNKNOWN != 0 && state != Aired::Unknown)
+            || (provisional & SEASON_UNKNOWN != 0 && own_season::is_settled(db, s).await);
+        if !to_settle {
             let bound = state.or_total(total);
             let due = if total > 0 { bound.min(total) } else { bound };
             if count >= due && count == last {
@@ -649,11 +693,15 @@ fn reads_disk(mode: MonitorMode) -> bool {
 /// The episodes in a series' folder, read before [`MONITOR_LOCK`] is
 /// taken: the lock is process-wide, and a slow share walked under it
 /// would hold up every other writer.
+#[derive(Default)]
 struct OnDisk {
     /// The folder that was read. A writer that finds another one on the
     /// row once it holds the lock reads again.
     folder: String,
     episodes: HashSet<i32>,
+    /// The ones among them that may yet turn out to be another season's
+    /// (`own_season::SeriesFiles::undecided_episodes`).
+    undecided: HashSet<i32>,
 }
 
 impl OnDisk {
@@ -664,13 +712,13 @@ impl OnDisk {
             .flatten()
             .unwrap_or_default();
         let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
-        let episodes =
+        let files =
             own_season::read_files(db, row.id, i64::from(row.episodes.unwrap_or(0)), disk_files)
-                .await
-                .present_episodes();
+                .await;
         Self {
             folder: row.folder_name.clone(),
-            episodes,
+            episodes: files.present_episodes(),
+            undecided: files.undecided_episodes(),
         }
     }
 
@@ -687,21 +735,20 @@ impl OnDisk {
         }
     }
 
-    /// The episodes on disk for `row` as it stands under the lock: the
-    /// scan made before it, unless the mode or the folder changed in
-    /// between.
+    /// What is on disk for `row` as it stands under the lock: the scan made
+    /// before it, unless the mode or the folder changed in between.
     async fn current(
         scan: Option<Self>,
         db: &SqlitePool,
         row: &series::Series,
         mode: MonitorMode,
-    ) -> HashSet<i32> {
+    ) -> Self {
         if !reads_disk(mode) {
-            return HashSet::new();
+            return Self::default();
         }
         match scan {
-            Some(scan) if scan.folder == row.folder_name => scan.episodes,
-            _ => Self::read(db, row).await.episodes,
+            Some(scan) if scan.folder == row.folder_name => scan,
+            _ => Self::read(db, row).await,
         }
     }
 }
@@ -711,20 +758,28 @@ struct Facts {
     mode: MonitorMode,
     ended: bool,
     aired: Aired,
-    on_disk: HashSet<i32>,
+    on_disk: OnDisk,
     /// Under Future Episodes: how many episodes had aired when the mode
     /// was applied (`monitoring::future_after`).
     future_after: Option<i64>,
 }
 
 impl Facts {
-    /// True when the rows these facts decide are a guess: the mode asks
-    /// what has aired, and nothing says. They are written provisional
-    /// and decided again by [`settle`].
-    fn provisional(&self) -> bool {
-        !self.ended
+    /// What the row these facts decide for an episode is a guess about, as
+    /// bits: the mode asks what has aired, or what is on disk, and nothing
+    /// says. Such a row is decided again by [`settle`].
+    fn provisional(&self, episode: i32) -> i64 {
+        let mut why = 0;
+        if !self.ended
             && self.aired == Aired::Unknown
             && matches!(self.mode, MonitorMode::Missing | MonitorMode::Future)
+        {
+            why |= AIRED_UNKNOWN;
+        }
+        if self.on_disk.undecided.contains(&episode) {
+            why |= SEASON_UNKNOWN;
+        }
+        why
     }
 
     fn decide(&self, episode: i32, late: bool) -> Option<bool> {
@@ -740,11 +795,11 @@ impl Facts {
         };
         monitored_by_mode(
             self.mode,
-            self.on_disk.contains(&episode),
+            self.on_disk.episodes.contains(&episode),
             aired,
             self.ended,
             late || was_ahead,
-            self.on_disk.iter().all(|have| episode > *have),
+            self.on_disk.episodes.iter().all(|have| episode > *have),
         )
     }
 }
@@ -1066,6 +1121,7 @@ mod ensure_tests {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+    use crate::services::anibridge::EpisodePart;
     use crate::test_support::{in_memory_pool, seed_series};
 
     fn detail(id: i64, next_airing_episode: Option<i32>) -> anilist::AnimeDetail {
@@ -1112,6 +1168,18 @@ mod row_tests {
         id
     }
 
+    /// The episodes something automatic may take, by both queries.
+    async fn grabbable(db: &SqlitePool, id: i64) -> Vec<i32> {
+        let one = monitoring::get_grabbable_episode_numbers(db, id)
+            .await
+            .unwrap();
+        let all = monitoring::get_grabbable_all_series(db).await.unwrap();
+        let mut from_all: Vec<i32> = all.get(&id).into_iter().flatten().copied().collect();
+        from_all.sort_unstable();
+        assert_eq!(from_all, one);
+        one
+    }
+
     /// The airing slot of an episode, `offset` seconds from now.
     async fn slot(db: &SqlitePool, id: i64, episode: i32, offset: i64) {
         sqlx::query(
@@ -1148,6 +1216,10 @@ mod row_tests {
     async fn ensure(db: &SqlitePool, id: i64) -> MonitoringSummary {
         let row = series::get_by_id(db, id).await.unwrap().unwrap();
         ensure_series_monitoring_rows(db, &row).await.unwrap()
+    }
+
+    async fn row(db: &SqlitePool, id: i64) -> series::Series {
+        series::get_by_id(db, id).await.unwrap().unwrap()
     }
 
     async fn monitored(db: &SqlitePool, id: i64) -> Vec<i32> {
@@ -1370,6 +1442,174 @@ mod row_tests {
         }
     }
 
+    /// Whose season `S02E03` is of is not known until the series' relations
+    /// are in. Its episode counts as on disk until then, and is decided
+    /// again when they are.
+    #[tokio::test]
+    async fn an_episode_of_an_unknown_season_is_decided_when_the_season_is_known() {
+        let _guard = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+        crate::services::anibridge::seed_tvdb_placements_for_tests(&[]).await;
+        let db = in_memory_pool().await;
+        let root = tempfile::tempdir().unwrap();
+        config::save_config(
+            &db,
+            &config::Config {
+                media_root: root.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut next = 60;
+        // (mode, status, the guess, a first season, a later one). Episode 6
+        // is turned off by hand in between.
+        for (mode, status, guess, first, later) in [
+            (
+                MonitorMode::Missing,
+                "FINISHED",
+                vec![1, 2, 4, 7, 8],
+                vec![1, 2, 3, 4, 7, 8],
+                vec![1, 2, 4, 7, 8],
+            ),
+            (
+                MonitorMode::Existing,
+                "FINISHED",
+                vec![3, 5, 6],
+                vec![5],
+                vec![3, 5],
+            ),
+            // Two have aired.
+            (
+                MonitorMode::Missing,
+                "RELEASING",
+                vec![1, 2],
+                vec![1, 2],
+                vec![1, 2],
+            ),
+            (
+                MonitorMode::Future,
+                "RELEASING",
+                vec![4, 7, 8],
+                vec![3, 4, 7, 8],
+                vec![4, 7, 8],
+            ),
+        ] {
+            for (offset, expected) in [(0, &first), (12, &later)] {
+                next += 1;
+                let id = airing_series(&db, next, Some(8)).await;
+                set_status(&db, id, status).await;
+                for ep in 1..=8 {
+                    slot(&db, id, ep, i64::from(ep - 3) * 7 * DAY + 3600).await;
+                }
+                let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+                let folder = root.path().join(row.folder_name);
+                std::fs::create_dir_all(&folder).unwrap();
+                for tag in ["S01E05", "S02E03", "S02E06"] {
+                    std::fs::write(folder.join(format!("Show - {tag}.mkv")), b"x").unwrap();
+                }
+
+                choose(&db, id, mode).await;
+                let what = format!("{mode:?} {status} offset {offset}");
+                assert_eq!(monitored(&db, id).await, guess, "{what}");
+                monitoring::set_episode_monitored(&db, id, 6, false)
+                    .await
+                    .unwrap();
+                ensure(&db, id).await;
+                assert_eq!(look_at_library(&db).await, 0, "{what}: nothing new");
+
+                sqlx::query(
+                    "UPDATE series SET cumulative_offset_known = 1, \
+                     cumulative_prior_episodes = ? WHERE id = ?",
+                )
+                .bind(offset)
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+                look_at_library(&db).await;
+                assert_eq!(monitored(&db, id).await, *expected, "{what}");
+                assert!(provisional(&db, id).await.is_empty(), "{what}");
+                assert_eq!(look_at_library(&db).await, 0, "{what}: settled");
+            }
+        }
+        crate::services::anibridge::clear_cache_for_tests().await;
+    }
+
+    async fn request(db: &SqlitePool, id: i64, created: bool, asked: AskedEpisodes) {
+        apply_season_request(db, id, created, &asked).await.unwrap();
+    }
+
+    fn part(first: i32, last: Option<i32>) -> AskedEpisodes {
+        AskedEpisodes::Part(EpisodePart::new(vec![(first, last)]))
+    }
+
+    /// One Piece is one entry and 23 seasons: a request for one of them
+    /// monitors its episodes, and the next request adds its own.
+    #[tokio::test]
+    async fn a_season_request_monitors_its_part_of_a_long_series() {
+        let db = in_memory_pool().await;
+        // Just added, with no count yet.
+        let id = airing_series(&db, 21, None).await;
+        request(&db, id, true, part(3, Some(5))).await;
+        assert_eq!(monitored(&db, id).await, [3, 4, 5]);
+        // The count arrives, and episodes go on airing.
+        for (count, ep) in [(9, 9), (10, 10)] {
+            slot(&db, id, ep, -DAY).await;
+            assert_eq!(ensure(&db, id).await.total_count, count);
+            assert_eq!(monitored(&db, id).await, [3, 4, 5]);
+        }
+
+        request(&db, id, false, part(1, Some(1))).await;
+        assert_eq!(monitored(&db, id).await, [1, 3, 4, 5]);
+        // The season still airing takes what comes.
+        request(&db, id, false, part(9, None)).await;
+        slot(&db, id, 11, DAY).await;
+        ensure(&db, id).await;
+        assert_eq!(monitored(&db, id).await, [1, 3, 4, 5, 9, 10, 11]);
+        // And goes on doing so when an older season is added.
+        request(&db, id, false, part(6, Some(7))).await;
+        slot(&db, id, 12, 2 * DAY).await;
+        ensure(&db, id).await;
+        let parts = [1, 3, 4, 5, 6, 7, 9, 10, 11, 12];
+        assert_eq!(monitored(&db, id).await, parts);
+
+        // A request that can't say which episodes it means adds none.
+        request(&db, id, false, AskedEpisodes::Unknown).await;
+        assert_eq!(monitored(&db, id).await, parts);
+        // Every season: the whole series.
+        request(&db, id, false, AskedEpisodes::All).await;
+        assert_eq!(monitored(&db, id).await, (1..=12).collect::<Vec<_>>());
+        assert_eq!(row(&db, id).await.monitor_mode_enum(), MonitorMode::All);
+    }
+
+    /// A series whose mode somebody picked keeps it and its rows, one that
+    /// monitors nothing takes the request.
+    #[tokio::test]
+    async fn a_season_request_leaves_a_chosen_mode_alone() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 21, Some(12)).await;
+        request(&db, id, true, part(3, Some(5))).await;
+        // The same mode the request had written, now picked.
+        choose(&db, id, MonitorMode::Existing).await;
+        for asked in [part(6, Some(7)), AskedEpisodes::All] {
+            request(&db, id, false, asked).await;
+            assert!(monitored(&db, id).await.is_empty());
+        }
+        choose(&db, id, MonitorMode::Future).await;
+        monitoring::set_episode_monitored(&db, id, 1, true)
+            .await
+            .unwrap();
+        let before = monitored(&db, id).await;
+        request(&db, id, false, part(6, Some(7))).await;
+        assert_eq!(monitored(&db, id).await, before);
+
+        for mode in [MonitorMode::None, MonitorMode::FutureSeasons] {
+            choose(&db, id, mode).await;
+            request(&db, id, false, part(6, Some(7))).await;
+            assert_eq!(monitored(&db, id).await, [6, 7]);
+        }
+    }
+
     /// An episode that has aired since its series' rows were written
     /// gets its row from one look at the library, and only its series is
     /// opened for it.
@@ -1449,7 +1689,7 @@ mod row_tests {
             .connect_with(options)
             .await
             .unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        crate::test_support::load_schema(&db).await;
         let id = airing_series(&db, 27, Some(12)).await;
         for round in 0..40 {
             let tasks: Vec<_> = [
@@ -1492,7 +1732,9 @@ mod row_tests {
     }
 
     async fn provisional(db: &SqlitePool, id: i64) -> Vec<i32> {
-        monitoring::provisional_episodes(db, id).await.unwrap()
+        monitoring::provisional_episodes(db, id, AIRED_UNKNOWN | SEASON_UNKNOWN)
+            .await
+            .unwrap()
     }
 
     /// The pages that list the whole library look at every series' rows.
@@ -1578,10 +1820,12 @@ mod row_tests {
     }
 
     /// Nothing says how far a MAL series has aired (no schedule, no dates
-    /// while the season runs). Future Episodes takes what is past the
-    /// folder, new episodes join, and the rows wait to be decided.
+    /// while the season runs). Future Episodes marks what is past the
+    /// folder, new episodes join, and the rows wait to be decided: until
+    /// then nothing is grabbed for them, since what a release exists for has
+    /// aired. Missing Episodes grabs for its own.
     #[tokio::test]
-    async fn with_nothing_to_say_what_has_aired_new_episodes_are_still_taken() {
+    async fn with_nothing_to_say_what_has_aired_future_rows_wait_to_be_decided() {
         let db = in_memory_pool().await;
         let root = tempfile::tempdir().unwrap();
         config::save_config(
@@ -1608,6 +1852,7 @@ mod row_tests {
         choose(&db, id, MonitorMode::Future).await;
         assert_eq!(monitored(&db, id).await, (4..=12).collect::<Vec<_>>());
         assert_eq!(provisional(&db, id).await.len(), 12);
+        assert!(grabbable(&db, id).await.is_empty());
         // A thirteenth episode is announced.
         sqlx::query("UPDATE series SET episodes = 13 WHERE id = ?")
             .bind(id)
@@ -1624,15 +1869,59 @@ mod row_tests {
             monitored(&db, id).await,
             [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
+        assert_eq!(grabbable(&db, id).await, monitored(&db, id).await);
 
         // MyAnimeList calls a series finished on the day its last
-        // episode airs. What was taken stands: which of it was still
-        // ahead is not something an ending tells.
-        choose(&db, id, MonitorMode::Future).await;
+        // episode airs. Missing Episodes keeps what it took.
         set_status(&db, id, "FINISHED_AIRING").await;
         ensure(&db, id).await;
-        assert_eq!(monitored(&db, id).await, (4..=13).collect::<Vec<_>>());
+        assert_eq!(
+            monitored(&db, id).await,
+            [2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        );
         assert!(provisional(&db, id).await.is_empty());
+
+        // Future Episodes guessed at what was still ahead, and an ended
+        // series has nothing ahead. A row set by hand stays.
+        set_status(&db, id, "CURRENTLY_AIRING").await;
+        choose(&db, id, MonitorMode::Future).await;
+        monitoring::set_episode_monitored(&db, id, 13, true)
+            .await
+            .unwrap();
+        set_status(&db, id, "FINISHED_AIRING").await;
+        ensure(&db, id).await;
+        assert_eq!(monitored(&db, id).await, [13]);
+        assert_eq!(grabbable(&db, id).await, [13]);
+        assert!(provisional(&db, id).await.is_empty());
+    }
+
+    /// The air dates of a series added under Future Episodes arrive after
+    /// the add: only then is there something to grab, and it is what is
+    /// still ahead.
+    #[tokio::test]
+    async fn future_episodes_grabs_nothing_until_it_is_known_what_has_aired() {
+        let db = in_memory_pool().await;
+        let id = airing_series(&db, 203_473, Some(12)).await;
+        set_mode(&db, id, MonitorMode::Future, Some(true))
+            .await
+            .unwrap();
+        assert_eq!(monitored(&db, id).await, (1..=12).collect::<Vec<_>>());
+        assert!(grabbable(&db, id).await.is_empty());
+        monitoring::set_episode_monitored(&db, id, 4, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            grabbable(&db, id).await,
+            [4],
+            "a row set by hand is no guess"
+        );
+
+        for ep in 1..=12 {
+            slot(&db, id, ep, i64::from(ep - 11) * 7 * DAY - DAY).await;
+        }
+        ensure(&db, id).await;
+        assert_eq!(monitored(&db, id).await, [4, 12]);
+        assert_eq!(grabbable(&db, id).await, [4, 12]);
     }
 
     /// An add while AniList is down or throttled writes provisional rows

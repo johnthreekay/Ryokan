@@ -423,7 +423,7 @@ The media server fields are optional. Fill them in so new episodes show up in Pl
 
 Click **Save and continue**.
 
-You can change any of this later in **Settings → General** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads. To start importing later, fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
+You can change any of this later in **Settings → Media Library** and **Settings → Connections**. If you click **Skip for now** instead, Ryokan does not import finished downloads. To start importing later, fill in the **Media root path** under **Settings → Media Library** and turn on **Enable post-processing** there.
 
 ## 7. Add your download client to Ryokan
 
@@ -524,7 +524,7 @@ Click the show's poster to open its page. At the right of each episode row, the 
 
 Seerr talks to Ryokan the way it would talk to Sonarr and Radarr. Ryokan plays both parts.
 
-**In Ryokan**, go to **Settings → Connections**. Under both Seerr sections, turn on **Enable Sonarr API** and **Enable Radarr API**, click **Generate** beside each API Key, and save.
+**In Ryokan**, go to **Settings → Connections**. Turn on **Enable Sonarr API** and **Enable Radarr API**, click **Generate** beside each API Key, and save.
 
 **In Seerr**, open <http://localhost:5055> and go through its setup. <span data-when="server:jellyfin">When it asks for your media server, the hostname is `jellyfin` and the port is `8096`.</span><span data-when="server:emby">When it asks for your media server, the hostname is `emby` and the port is `8096`.</span> When it asks for services, add both of these:
 
@@ -541,6 +541,8 @@ Seerr talks to Ryokan the way it would talk to Sonarr and Radarr. Ryokan plays b
 Click **Test** on each before saving. The profile and folder lists fill in once the test passes.
 
 Turn on **Enable Scan** for both if you want Seerr to show what is already in your library and the progress of a download.
+
+Ryokan only does anime. A request for any other show or film fails in Seerr, and nothing is downloaded.
 
 </div>
 
@@ -655,6 +657,8 @@ The `1` in the URL is the indexer's number in Prowlarr. To find it, click the in
 
 Click **Test**, then **Add**.
 
+With a lot of indexers, you can have [Prowlarr add them for you](other-tools.md#prowlarr) instead.
+
 </div>
 
 <div markdown data-when="indexer:jackett">
@@ -700,4 +704,4 @@ To have Ryokan add shows when you mark them as watching on AniList or MAL, see *
 
 ---
 
-*Page last edited: 2026-12-17.*
+*Page last edited: 2026-12-23.*

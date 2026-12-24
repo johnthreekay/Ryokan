@@ -11,10 +11,14 @@
 use crate::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use crate::models::grabbed_torrents;
 use crate::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+    DownloadClient, DownloadFile, DownloadItem, DownloadItemState,
 };
+use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
-use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+use crate::test_support::{
+    NARUTO_SHIPPUDEN, STONE_OCEAN_2, Sequel, TITAN_3_PART_2, build_test_app_state, in_memory_pool,
+    record_notifications, seed_sequel, seed_series,
+};
 use async_trait::async_trait;
 
 use super::POST_PROC_TEST_SERIALIZER;
@@ -22,7 +26,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 /// Captures `list_scoped` calls and returns canned torrents per client.
-struct RecordingClient {
+pub(super) struct RecordingClient {
     list_calls: Mutex<u32>,
     list_fails: bool,
     /// Every `delete(hash, _)` issued.
@@ -32,7 +36,7 @@ struct RecordingClient {
 }
 
 impl RecordingClient {
-    fn new(canned: Vec<DownloadItem>) -> Self {
+    pub(super) fn new(canned: Vec<DownloadItem>) -> Self {
         Self {
             list_calls: Mutex::new(0),
             list_fails: false,
@@ -41,7 +45,7 @@ impl RecordingClient {
         }
     }
 
-    fn failing() -> Self {
+    pub(super) fn failing() -> Self {
         Self {
             list_calls: Mutex::new(0),
             list_fails: true,
@@ -60,21 +64,7 @@ impl RecordingClient {
 }
 
 #[async_trait]
-impl DownloadClient for RecordingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl crate::test_support::FakeClient for RecordingClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         *self.list_calls.lock().unwrap() += 1;
         if self.list_fails {
@@ -83,33 +73,16 @@ impl DownloadClient for RecordingClient {
             Ok(self.canned.clone())
         }
     }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        crate::test_support::FakeClient::list_scoped(self).await
     }
     async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
         self.delete_calls.lock().unwrap().push(hash.to_string());
         Ok(())
     }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
-    }
 }
 
-fn fake_torrent(hash: &str, state_kind: DownloadItemState) -> DownloadItem {
+pub(super) fn fake_torrent(hash: &str, state_kind: DownloadItemState) -> DownloadItem {
     DownloadItem {
         hash: hash.to_string(),
         name: format!("torrent-{hash}"),
@@ -597,6 +570,65 @@ async fn a_run_now_during_a_pass_says_one_is_running_and_leaves_its_row() {
     );
 }
 
+/// A pass that starts while another holds the lock does nothing: no client
+/// is listed and the download is left alone. Once the lock is free, the
+/// same pass fails and removes it, so the setup is one it would act on.
+#[tokio::test]
+async fn run_once_does_nothing_while_another_pass_holds_the_lock() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Show").await;
+    let g = grabbed_torrents::record_grab(&db, "busyhash", "rel", series_id, &[1], false)
+        .await
+        .unwrap()
+        .unwrap();
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "default",
+            kind: "qbittorrent",
+            url: "http://q",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let client = Arc::new(RecordingClient::new(vec![fake_torrent(
+        "busyhash",
+        DownloadItemState::Errored,
+    )]));
+    install_pool(
+        &state,
+        vec![(1, client.clone() as Arc<dyn DownloadClient>, true)],
+    )
+    .await;
+    async fn grab_state(db: &sqlx::SqlitePool, id: i64) -> String {
+        sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+            .bind(id)
+            .fetch_one(db)
+            .await
+            .unwrap()
+    }
+
+    let running = post_processing::POST_PROC_LOCK.lock().await;
+    post_processing::run_once(&state).await;
+    assert_eq!(client.list_call_count(), 0, "no client is listed");
+    assert!(client.deleted().is_empty(), "nothing is removed");
+    assert_eq!(grab_state(&db, g).await, "pending");
+
+    drop(running);
+    post_processing::run_once(&state).await;
+    assert_eq!(grab_state(&db, g).await, "failed");
+    assert_eq!(client.deleted(), vec!["busyhash".to_string()]);
+}
+
 #[tokio::test]
 async fn run_once_isolates_failures_per_client() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -690,11 +722,10 @@ async fn run_once_isolates_failures_per_client() {
     );
 }
 
-// ─── Disabled / empty-media-root early-return paths ──────────────
+// ─── Post-processing off, or no media root ───────────────────────
 //
-// With post-processing off or no media root, `run_once` goes to
-// `advance_state_without_import`, which still lists the clients (so the
-// "Importing" spinner can clear) but moves no files.
+// `run_once` still follows the downloads (so the "Importing" spinner can
+// clear), but moves no files (`complete_without_import`).
 
 #[tokio::test]
 async fn run_once_with_post_processing_disabled_leaves_pending_grab_unchanged() {
@@ -836,6 +867,186 @@ async fn run_once_marks_grab_removed_when_client_loses_torrent_and_grab_is_stale
     );
 }
 
+/// A qBittorrent set to remove torrents at a seeding limit, holding
+/// `listed`. The client keeps a list for two seconds, so each pass of a
+/// test gets one of its own.
+async fn qbittorrent_that_removes(
+    listed: serde_json::Value,
+) -> (wiremock::MockServer, Arc<dyn DownloadClient>) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let qbit = MockServer::start().await;
+    for (verb, at, answer) in [
+        ("POST", "/api/v2/auth/login", "Ok.".to_string()),
+        ("GET", "/api/v2/torrents/info", listed.to_string()),
+        (
+            "GET",
+            "/api/v2/app/preferences",
+            r#"{"max_ratio_enabled":true,"max_ratio":0,"max_ratio_act":3}"#.to_string(),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(answer))
+            .mount(&qbit)
+            .await;
+    }
+    let client = crate::services::download_client::qbittorrent::QbitClient::new(
+        &qbit.uri(),
+        "admin",
+        "adminadmin",
+        "ryokan",
+    );
+    (qbit, Arc::new(client))
+}
+
+/// qBittorrent set to remove a torrent at a seeding limit takes a finished
+/// download before the import sees it. The row ends as for any download
+/// that is gone, and the log says what may have taken it, unless the
+/// download cannot have been finished: then a person deleted it.
+#[tokio::test]
+async fn a_download_gone_from_a_qbittorrent_that_removes_torrents_says_why() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let hash = "376e5df8406871656eff027a17d3ada6500fe6c8";
+    let release = "[SubsPlease] Sousou no Frieren S2 - 03 (480p) [4ECA7CBD].mkv";
+    // What the last pass saw, a minute before the download was gone: size,
+    // progress, speed, eta. An episode that took half a minute may have
+    // been in none.
+    let (gib, mib) = (1_i64 << 30, 1_i64 << 20);
+    for (seen, look, named) in [
+        ("never listed", None, true),
+        (
+            "an episode at 81 %",
+            Some((20 * mib, 0.812, 800_000, 5)),
+            true,
+        ),
+        ("a finished one", Some((20 * mib, 1.0, 0, 8_640_000)), true),
+        (
+            "a pack at 0 %",
+            Some((35 * gib, 0.0, 5 * mib, 7_168)),
+            false,
+        ),
+        ("a stalled pack", Some((35 * gib, 0.0, 0, 8_640_000)), false),
+    ] {
+        for importing in [true, false] {
+            let db = in_memory_pool().await;
+            seed_config(&db).await;
+            sqlx::query("UPDATE config SET post_processing_enabled = ?")
+                .bind(importing)
+                .execute(&db)
+                .await
+                .unwrap();
+            let series_id = seed_series(&db, 1, "Sousou no Frieren 2nd Season").await;
+            let g = grabbed_torrents::record_grab(&db, hash, release, series_id, &[3], false)
+                .await
+                .unwrap()
+                .unwrap();
+            grabbed_torrents::set_download_client(&db, g, Some(1))
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes') WHERE id = ?",
+            )
+            .bind(g)
+            .execute(&db)
+            .await
+            .unwrap();
+            let state = build_test_app_state(db.clone(), None);
+            // Not a state that imports, for the finished one too: its
+            // files are still being moved.
+            let last_look = look.map(|(size, progress, speed, eta)| {
+                serde_json::json!([{
+                    "hash": hash, "name": release, "size": size, "progress": progress,
+                    "dlspeed": speed, "eta": eta, "category": "ryokan",
+                    "state": if progress < 1.0 { "downloading" } else { "moving" },
+                }])
+            });
+            for listed in last_look.into_iter().chain([serde_json::json!([])]) {
+                let (_qbit, client) = qbittorrent_that_removes(listed).await;
+                install_pool(&state, vec![(1, client, true)]).await;
+                post_processing::run_once(&state).await;
+                sqlx::query("UPDATE grabbed_torrents SET whole_by = whole_by - 60")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+
+            let ended: String =
+                sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+                    .bind(g)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(ended, "removed", "{seen}");
+            let detail: String =
+                sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Item removed%'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                detail.contains("Seeding Limits"),
+                named,
+                "{seen}, importing {importing}: {detail}"
+            );
+        }
+    }
+}
+
+/// The release's link takes over a minute, and the client is asked all that
+/// time. The grab is no download that was removed: when the link fails, its
+/// row goes and leaves no trace.
+#[tokio::test]
+async fn a_grab_whose_client_has_not_answered_yet_is_not_taken_for_a_removed_one() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for refused in [true, false] {
+        let db = in_memory_pool().await;
+        seed_config(&db).await;
+        let series_id = seed_series(&db, 1, "Show").await;
+        let ahead = grabbed_torrents::AheadGrab::write(
+            &db,
+            grabbed_torrents::GrabAhead {
+                usenet_post: None,
+                hash: "376e5df8406871656eff027a17d3ada6500fe6c8",
+                torrent_name: "Show - 03",
+                series_id,
+                is_batch: false,
+                download_client_id: Some(1),
+                source_url: "http://indexer.example/1/download",
+                chosen_by: grabbed_torrents::ChosenBy::Person,
+                indexer_id: None,
+            },
+        )
+        .await;
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-90 seconds')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(RecordingClient::new(Vec::new()));
+        install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+        let states = || async {
+            sqlx::query_scalar::<_, String>("SELECT state FROM grabbed_torrents")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        };
+
+        post_processing::run_once(&state).await;
+        assert_eq!(states().await, ["pending"]);
+
+        if refused {
+            ahead.refused().await;
+            assert_eq!(states().await, Vec::<String>::new());
+        } else {
+            // The grab was cut off: nobody is waiting for the answer now, and
+            // the next pass decides.
+            drop(ahead);
+            post_processing::run_once(&state).await;
+            assert_eq!(states().await, ["removed"]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn run_once_does_not_mark_fresh_grab_removed_when_client_has_not_seen_it_yet() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -966,67 +1177,138 @@ async fn run_once_marks_grab_failed_when_client_reports_torrent_in_error_state()
     );
 }
 
+/// A news server that is down fails a whole season's downloads at once.
+/// Counted one by one, the third stopped the search for all but two of them.
 #[tokio::test]
-async fn run_once_keeps_a_failed_download_when_the_client_switch_is_off() {
+async fn downloads_that_fail_in_one_pass_are_one_failure_of_the_daily_limit() {
+    use crate::services::redownload::may_search_again;
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
-    // The client's "Remove Failed Downloads" off: the grab still fails and
-    // blocklists, the item stays in the client.
     let db = in_memory_pool().await;
     seed_config(&db).await;
     let series_id = seed_series(&db, 1, "Show").await;
-    let g = grabbed_torrents::record_grab(&db, "keephash", "rel", series_id, &[1], false)
-        .await
-        .unwrap()
-        .unwrap();
-    let dc_id = insert_dc(
-        &db,
-        DownloadClientForm {
-            name: "default",
-            kind: "qbittorrent",
-            url: "http://q",
-            username: "",
-            password: "",
-            label: "",
-            download_path: "",
-            enabled: true,
-            is_default: true,
-        },
-    )
-    .await
-    .unwrap();
-    crate::models::download_clients::set_remove_failed(&db, dc_id, false)
-        .await
-        .unwrap();
-    grabbed_torrents::set_download_client(&db, g, Some(dc_id))
-        .await
-        .unwrap();
-    let state = build_test_app_state(db.clone(), None);
-    let default_client = Arc::new(RecordingClient::new(vec![fake_torrent(
-        "keephash",
-        DownloadItemState::Errored,
-    )]));
-    install_pool(
-        &state,
-        vec![(
-            dc_id,
-            default_client.clone() as Arc<dyn DownloadClient>,
-            true,
-        )],
-    )
-    .await;
+    // One pass of a Ryokan started afresh finds the downloads of `episodes`
+    // failed. Which of them may be searched for again?
+    let pass = async |post_processing_on: bool, episodes: std::ops::RangeInclusive<i32>| {
+        let mut ids = Vec::new();
+        let mut listed = Vec::new();
+        for episode in episodes {
+            let hash = format!("err{episode}");
+            let title = format!("rel-{episode}");
+            ids.push(
+                grabbed_torrents::record_grab(&db, &hash, &title, series_id, &[episode], false)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            listed.push(fake_torrent(&hash, DownloadItemState::Errored));
+        }
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(RecordingClient::new(listed)) as Arc<dyn DownloadClient>;
+        install_pool(&state, vec![(1, client, true)]).await;
+        // The search itself would go out to Nyaa.
+        for (on, search_again) in [(post_processing_on, 0), (true, 1)] {
+            sqlx::query(
+                "UPDATE config SET post_processing_enabled = ?, auto_redownload_failed = ?",
+            )
+            .bind(on)
+            .bind(search_again)
+            .execute(&db)
+            .await
+            .unwrap();
+            if search_again == 0 {
+                post_processing::run_once(&state).await;
+            }
+        }
+        let mut allowed = 0;
+        for id in &ids {
+            let grab = grabbed_torrents::get_by_id(&db, *id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(grab.state, "failed");
+            allowed += usize::from(may_search_again(&state, &grab, "a failed download").await);
+        }
+        allowed
+    };
 
-    post_processing::run_once(&state).await;
+    assert_eq!(pass(true, 1..=12).await, 12);
+    // With post-processing off as well.
+    assert_eq!(pass(false, 13..=24).await, 12);
+    // One release after another that fails still ends the search.
+    assert_eq!(pass(true, 25..=25).await, 0);
+}
 
-    let final_state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+#[tokio::test]
+async fn run_once_keeps_a_failed_download_it_is_not_to_remove() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // The client's "Remove Failed Downloads" off, or a private tracker's
+    // seed rules on the grab: it still fails and blocklists, the item
+    // stays in the client.
+    for (remove_failed, seed_rules) in [(false, false), (true, true)] {
+        let db = in_memory_pool().await;
+        seed_config(&db).await;
+        let series_id = seed_series(&db, 1, "Show").await;
+        let g = grabbed_torrents::record_grab(&db, "keephash", "rel", series_id, &[1], false)
+            .await
+            .unwrap()
+            .unwrap();
+        let dc_id = insert_dc(
+            &db,
+            DownloadClientForm {
+                name: "default",
+                kind: "qbittorrent",
+                url: "http://q",
+                username: "",
+                password: "",
+                label: "",
+                download_path: "",
+                enabled: true,
+                is_default: true,
+            },
+        )
+        .await
+        .unwrap();
+        crate::models::download_clients::set_remove_failed(&db, dc_id, remove_failed)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE grabbed_torrents SET download_client_id = ?, respect_seed_rules = ? WHERE id = ?",
+        )
+        .bind(dc_id)
+        .bind(seed_rules)
         .bind(g)
-        .fetch_one(&db)
+        .execute(&db)
         .await
         .unwrap();
-    assert_eq!(final_state, "failed");
-    assert!(
-        default_client.deleted().is_empty(),
-        "the item stays in the client when its remove-failed switch is off"
-    );
+        let state = build_test_app_state(db.clone(), None);
+        let default_client = Arc::new(RecordingClient::new(vec![fake_torrent(
+            "keephash",
+            DownloadItemState::Errored,
+        )]));
+        install_pool(
+            &state,
+            vec![(
+                dc_id,
+                default_client.clone() as Arc<dyn DownloadClient>,
+                true,
+            )],
+        )
+        .await;
+
+        post_processing::run_once(&state).await;
+
+        let final_state: String =
+            sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+                .bind(g)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(final_state, "failed");
+        assert!(
+            default_client.deleted().is_empty(),
+            "the item stays: remove_failed={remove_failed} seed_rules={seed_rules}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1092,46 +1374,12 @@ pub(super) struct ImportingClient {
 }
 
 #[async_trait]
-impl DownloadClient for ImportingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl crate::test_support::FakeClient for ImportingClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(vec![self.torrent.clone()])
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(self.files.clone())
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 
@@ -1588,34 +1836,15 @@ pub(super) async fn seed_import_fixture(
     .await
     .unwrap();
 
-    let source = source_dir.to_string_lossy().to_string();
-    let client = Arc::new(ImportingClient {
-        torrent: DownloadItem {
-            hash: hash.into(),
-            name: title.into(),
-            size: 13,
-            progress: 1.0,
-            dlspeed: 0,
-            state: "seeding".into(),
-            category: "anime".into(),
-            eta: 0,
-            save_path: source.clone(),
-            content_path: source,
-            state_kind: DownloadItemState::Seeding,
-            seeding_done: false,
-        },
-        files: files
-            .iter()
-            .map(|name| DownloadFile {
-                name: (*name).to_string(),
-                size: 13,
-                progress: 1.0,
-                wanted: true,
-            })
-            .collect(),
-    });
-    let state = build_test_app_state(db.clone(), None);
-    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+    let state = state_listing(
+        &db,
+        hash,
+        &source_dir,
+        files,
+        DownloadItemState::Seeding,
+        1.0,
+    )
+    .await;
     ImportFixture {
         db,
         state,
@@ -1624,6 +1853,62 @@ pub(super) async fn seed_import_fixture(
         source_dir,
         media_root,
         _parent: parent,
+    }
+}
+
+/// A Ryokan just started, whose client lists one download at `source`.
+async fn state_listing(
+    db: &sqlx::SqlitePool,
+    hash: &str,
+    source: &std::path::Path,
+    files: &[&str],
+    state_kind: DownloadItemState,
+    progress: f64,
+) -> crate::AppState {
+    let source = source.to_string_lossy().to_string();
+    let client = Arc::new(ImportingClient {
+        torrent: DownloadItem {
+            hash: hash.into(),
+            name: "download".into(),
+            size: 13,
+            progress,
+            dlspeed: 0,
+            state: String::new(),
+            category: "anime".into(),
+            eta: 0,
+            save_path: source.clone(),
+            content_path: source,
+            state_kind,
+            seeding_done: false,
+        },
+        files: files
+            .iter()
+            .map(|name| DownloadFile {
+                name: (*name).to_string(),
+                size: 13,
+                progress,
+                wanted: true,
+            })
+            .collect(),
+    });
+    let state = build_test_app_state(db.clone(), None);
+    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+    state
+}
+
+impl ImportFixture {
+    /// Ryokan and its client start again, and the client checks the download:
+    /// a move took files out of it, so it is damaged now.
+    pub(super) async fn restart_with_a_damaged_download(&mut self, hash: &str, files: &[&str]) {
+        self.state = state_listing(
+            &self.db,
+            hash,
+            &self.source_dir,
+            files,
+            DownloadItemState::Errored,
+            0.0,
+        )
+        .await;
     }
 }
 
@@ -1741,13 +2026,15 @@ async fn a_grab_that_died_before_the_client_answered_is_imported_when_the_downlo
     let ahead = grabbed_torrents::AheadGrab::write(
         &fx.db,
         grabbed_torrents::GrabAhead {
+            usenet_post: None,
             hash: "diedmidgrab",
             torrent_name: "Show Title - 01",
             series_id: fx.series_id,
             is_batch: false,
             download_client_id: Some(1),
             source_url: "magnet:?xt=urn:btih:diedmidgrab",
-            automatic: false,
+            chosen_by: grabbed_torrents::ChosenBy::Person,
+            indexer_id: None,
         },
     )
     .await;
@@ -1997,14 +2284,16 @@ async fn run_once_fails_the_tag_of_an_episode_the_pack_did_not_hold() {
 }
 
 /// A stand-in ffprobe that logs each file it is run on to `runs.log`
-/// beside it and describes the file as holding no streams.
+/// beside it and describes the file as holding one video.
 fn counting_ffprobe(dir: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("fake-ffprobe");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfor last; do :; done\necho \"$last\" >> '{}'\necho '{{\"streams\": []}}'\n",
+            "#!/bin/sh\nfor last; do :; done\necho \"$last\" >> '{}'\n\
+             echo '{{\"streams\": [{{\"codec_type\": \"video\", \"codec_name\": \"h264\", \
+             \"width\": 1920, \"height\": 1080, \"pix_fmt\": \"yuv420p\"}}]}}'\n",
             dir.join("runs.log").display()
         ),
     )
@@ -2095,7 +2384,8 @@ async fn run_once_keeps_both_episodes_of_a_landed_multi_episode_file_completed()
 async fn run_once_never_fails_the_tag_of_an_episode_a_file_on_disk_holds() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     // Episodes 3 and 4 are on disk in one file numbered 3. The pack held only 1
-    // and 2. Episode 4's row stays although no file is numbered 4.
+    // and 2. The grab's rows for the other two are undone, episode 4's too
+    // although no file is numbered 4, and the library scan reads the file.
     let title = "[Group] Show Title - 01-04 (1080p)";
     let files = ["Show Title - 01.mkv", "Show Title - 02.mkv"];
     let fx = seed_import_fixture("ondisktags", title, &[1, 2, 3, 4], true, &files).await;
@@ -2110,12 +2400,11 @@ async fn run_once_never_fails_the_tag_of_an_episode_a_file_on_disk_holds() {
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     assert_eq!(
         fx.tag_states().await,
-        vec![
-            (1, "completed".to_string()),
-            (2, "completed".to_string()),
-            (3, "grabbed".to_string()),
-            (4, "grabbed".to_string())
-        ]
+        vec![(1, "completed".to_string()), (2, "completed".to_string()),]
+    );
+    assert_eq!(
+        fx.history_states().await,
+        ["completed", "completed", "removed", "removed"]
     );
 }
 
@@ -2500,6 +2789,34 @@ async fn run_once_imports_a_multi_episode_file_over_two_singles_in_every_mode() 
     }
 }
 
+/// Another release of the episode was grabbed since and is on its way. The
+/// episode's tag is that one's, and refusing this one says nothing of it.
+#[tokio::test]
+async fn a_refused_release_leaves_the_tag_of_the_one_grabbed_after_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[Group] Show Title - 03 (1080p)";
+    let since = "[Other] Show Title - 03-04 (1080p)";
+    let files = ["[Group] Show Title - 03 (1080p).mkv"];
+    let fx = seed_import_fixture("refusedbeside", title, &[3], false, &files).await;
+    fx.seed_grab_tags(title, &[3]).await;
+    fx.seed_grab_tags(since, &[3, 4]).await;
+    write_sources(&fx, &files);
+    let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
+    std::fs::create_dir_all(&season_dir).unwrap();
+    std::fs::write(season_dir.join("Show Title - S01E03-E04.mkv"), b"held").unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "failed");
+    let tag: (String, String) = sqlx::query_as(
+        "SELECT release_title, state FROM episode_quality_tags WHERE episode_number = 3",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert_eq!(tag, (since.to_string(), "grabbed".to_string()));
+}
+
 /// A batch that refuses some files doesn't fail the rows of the files that
 /// land, and a pinned episode in the wider file keeps its row: singles `01`
 /// to `03` beside an `S01E02-E03` file with episode 2 pinned. 1 imports and
@@ -2708,6 +3025,411 @@ async fn run_once_batch_refusal_fails_only_the_refused_episodes_and_keeps_pins()
     );
 }
 
+/// A pack picked by hand for a sequel that has episodes in the library
+/// already ([`import_a_picked_pack`]).
+struct PickedPack<'a> {
+    sequel: &'a Sequel,
+    /// The episodes in the library, from an imported grab of `held_title`.
+    held: &'a [i32],
+    held_title: &'a str,
+    title: &'a str,
+    /// Every file the client lists, and the ones ticked in the picker.
+    files: Vec<String>,
+    picked: Vec<usize>,
+}
+
+/// What [`import_a_picked_pack`] leaves.
+struct PickedPackResult {
+    /// Each library file by its episode tag, with what it holds: `the real
+    /// 31`, or the incoming file's own name.
+    library: Vec<(String, String)>,
+    /// The state and the episode list of the two grabs, the older first.
+    grabs: Vec<(String, String)>,
+    completed: Vec<i32>,
+    /// The offset of every route the pack's files got.
+    offsets: Vec<i32>,
+}
+
+/// Commits the picker's choice and runs the import over it.
+async fn import_a_picked_pack(pack: PickedPack<'_>) -> PickedPackResult {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+
+    let media_root = tempfile::TempDir::new().expect("media_root tempdir");
+    let source_dir = tempfile::TempDir::new().expect("source tempdir");
+    let source_path = source_dir.path().to_string_lossy().to_string();
+    let db = in_memory_pool().await;
+    sqlx::query(
+        "INSERT INTO config (id, post_processing_enabled, media_root, post_processing_mode) \
+         VALUES (1, 1, ?, 'hardlink')",
+    )
+    .bind(media_root.path().to_string_lossy().to_string())
+    .execute(&db)
+    .await
+    .expect("seed config row");
+    let series_id = seed_sequel(&db, pack.sequel).await;
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "default",
+            kind: "qbittorrent",
+            url: "http://q",
+            username: "",
+            password: "",
+            label: "",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // The older grab, imported.
+    let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
+        .bind(series_id)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let season_dir = media_root.path().join(folder).join("Season 01");
+    std::fs::create_dir_all(&season_dir).expect("season dir");
+    let held_grab =
+        grabbed_torrents::record_grab(&db, "heldgrab", pack.held_title, series_id, pack.held, true)
+            .await
+            .unwrap()
+            .unwrap();
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'imported', download_client_id = 1 WHERE id = ?",
+    )
+    .bind(held_grab)
+    .execute(&db)
+    .await
+    .unwrap();
+    let class = crate::services::source::classify_release_sync(pack.held_title, None);
+    for ep in pack.held {
+        std::fs::write(
+            season_dir.join(format!("S01E{ep:02}.mkv")),
+            format!("the real {ep}"),
+        )
+        .expect("write existing");
+        crate::models::episode_tags::record_grab(
+            &db,
+            series_id,
+            *ep,
+            &class,
+            pack.held_title,
+            "",
+            11,
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    crate::models::episode_tags::mark_completed(&db, series_id, pack.held)
+        .await
+        .unwrap();
+
+    // The pack, downloaded as far as it was ticked.
+    let base_name = |name: &str| name.rsplit('/').next().unwrap().to_string();
+    let files: Vec<DownloadFile> = pack
+        .files
+        .iter()
+        .enumerate()
+        .map(|(index, name)| DownloadFile {
+            name: name.clone(),
+            size: 8,
+            progress: if pack.picked.contains(&index) {
+                1.0
+            } else {
+                0.0
+            },
+            wanted: pack.picked.contains(&index),
+        })
+        .collect();
+    for index in &pack.picked {
+        let path = source_dir.path().join(&files[*index].name);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("pack folder");
+        std::fs::write(path, base_name(&files[*index].name)).expect("write incoming");
+    }
+    let listed: Vec<serde_json::Value> = files
+        .iter()
+        .map(|f| serde_json::json!({ "name": f.name, "size": f.size }))
+        .collect();
+    let pending = crate::models::pending_grabs::PendingGrab {
+        preview_id: "pv-1".to_string(),
+        wanted_indices_json: String::new(),
+        info_hash: "pickedpack".to_string(),
+        client_kind: "qbittorrent".to_string(),
+        indexer_id: None,
+        series_id: Some(series_id),
+        created_at: 0,
+        heartbeat_at: 0,
+        file_list_json: serde_json::to_string(&listed).unwrap(),
+        release_metadata_json: String::new(),
+        error_message: String::new(),
+        we_added_torrent: true,
+        download_client_id: Some(1),
+    };
+    let state = build_test_app_state(db.clone(), None);
+    let names = crate::services::grab_commit::selected_file_names(
+        files.iter().map(|f| f.name.as_str()),
+        &pack.picked,
+    );
+    let picked_grab = crate::services::grab_commit::commit_grab_and_expand(
+        &state, &pending, names, pack.title, true,
+    )
+    .await
+    .unwrap()
+    .expect("a grab row");
+    let torrent = DownloadItem {
+        hash: "pickedpack".into(),
+        name: pack.title.into(),
+        size: 100,
+        progress: 1.0,
+        dlspeed: 0,
+        state: "seeding".into(),
+        category: "anime".into(),
+        eta: 0,
+        save_path: source_path.clone(),
+        content_path: source_path,
+        state_kind: DownloadItemState::Seeding,
+        seeding_done: false,
+    };
+    let client = Arc::new(ImportingClient { torrent, files });
+    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+
+    post_processing::run_once(&state).await;
+
+    let mut library: Vec<(String, String)> = std::fs::read_dir(&season_dir)
+        .expect("read season dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "mkv"))
+        .map(|p| {
+            let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+            let tag = name[name.find("S01E").expect("an episode tag")..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .to_string();
+            (tag, std::fs::read_to_string(&p).unwrap())
+        })
+        .collect();
+    library.sort();
+    PickedPackResult {
+        library,
+        grabs: sqlx::query_as("SELECT state, episode_numbers FROM grabbed_torrents ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap(),
+        completed: sqlx::query_scalar(
+            "SELECT episode_number FROM episode_quality_tags \
+             WHERE series_id = ? AND state = 'completed' ORDER BY episode_number",
+        )
+        .bind(series_id)
+        .fetch_all(&db)
+        .await
+        .unwrap(),
+        offsets: grabbed_torrents::get_series_routes(&db, picked_grab)
+            .await
+            .unwrap()
+            .iter()
+            .map(|route| route.episode_offset)
+            .collect(),
+    }
+}
+
+/// Naruto: Shippuden, 220 episodes after its prequel and 500 long. The
+/// library holds 31 and 32 from the pack's first half, and three files of
+/// the second half are picked: `251`, `252` and `254` are those episodes,
+/// not 31, 32 and 34, whose files and grab stay as they were.
+#[tokio::test]
+async fn run_once_files_a_long_sequels_own_numbers_past_the_offset() {
+    let incoming = |n: i32| format!("Naruto Shippuden {n} [1080p BD AV1 Dual Audio].mkv");
+    let landed = import_a_picked_pack(PickedPack {
+        sequel: &NARUTO_SHIPPUDEN,
+        held: &[31, 32],
+        held_title: "Naruto Shippuden 001-250 1080p AV1 BD+WEB Dual Audio",
+        title: "Naruto Shippuden 251-500 1080p AV1 BD+WEB Dual Audio",
+        files: (251..=500).map(incoming).collect(),
+        picked: vec![0, 1, 3],
+    })
+    .await;
+    assert_eq!(
+        landed.library,
+        vec![
+            ("S01E251".to_string(), incoming(251)),
+            ("S01E252".to_string(), incoming(252)),
+            ("S01E254".to_string(), incoming(254)),
+            ("S01E31".to_string(), "the real 31".to_string()),
+            ("S01E32".to_string(), "the real 32".to_string()),
+        ]
+    );
+    assert_eq!(
+        landed.grabs,
+        vec![
+            ("imported".to_string(), "[31,32]".to_string()),
+            ("imported".to_string(), "[251,252,254]".to_string()),
+        ]
+    );
+    assert_eq!(landed.completed, vec![31, 32, 251, 252, 254]);
+    assert!(
+        landed.offsets.iter().all(|offset| *offset == 0),
+        "{:?}",
+        landed.offsets
+    );
+}
+
+/// Stone Ocean Part 2, whose packs are called Part 2 and numbered on from
+/// the first part: `13` to `24` are its episodes 1 to 12, though it has an
+/// episode 24 of its own. The good 13 and 14 in the library stay.
+async fn stone_ocean_part_2_counts_on(title: &str, files: Vec<String>) {
+    let base_name = |name: &String| name.rsplit('/').next().unwrap().to_string();
+    let mut expected: Vec<(String, String)> = (1..=12)
+        .zip(&files)
+        .map(|(ep, name)| (format!("S01E{ep:02}"), base_name(name)))
+        .collect();
+    expected.push(("S01E13".to_string(), "the real 13".to_string()));
+    expected.push(("S01E14".to_string(), "the real 14".to_string()));
+    let landed = import_a_picked_pack(PickedPack {
+        sequel: &STONE_OCEAN_2,
+        held: &[13, 14],
+        held_title: "[Group] JoJo no Kimyou na Bouken - Stone Ocean Part 3 [720p][Batch]",
+        title,
+        picked: (0..files.len()).collect(),
+        files,
+    })
+    .await;
+    assert_eq!(landed.library, expected, "{title}");
+    assert_eq!(
+        landed.grabs,
+        vec![
+            ("imported".to_string(), "[13,14]".to_string()),
+            (
+                "imported".to_string(),
+                "[1,2,3,4,5,6,7,8,9,10,11,12]".to_string()
+            ),
+        ],
+        "{title}"
+    );
+    assert_eq!(landed.completed, (1..=14).collect::<Vec<i32>>(), "{title}");
+}
+
+#[tokio::test]
+async fn run_once_counts_a_second_part_on_from_the_first() {
+    let folder = "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 2) \
+                  [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub]";
+    stone_ocean_part_2_counts_on(
+        &format!("{folder} [Batch]"),
+        (13..=24)
+            .map(|n| format!("{folder}/JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n}.mkv"))
+            .collect(),
+    )
+    .await;
+}
+
+/// The whole show in one run, grabbed for its second part: `01` to `12` are
+/// the first part's and stay where they are, and the good 13 and 14 in the
+/// library make way for the second part's own. With no group in the title the
+/// history has none for the files that landed, and they are the pack's all the
+/// same.
+#[tokio::test]
+async fn run_once_leaves_the_first_part_of_a_pack_of_every_part() {
+    use crate::services::release_title::release_fields;
+    let files: Vec<String> = (1..=38)
+        .map(|n| format!("Stone Ocean/JoJo's Bizarre Adventure Part 6 - Stone Ocean - {n:02}.mkv"))
+        .collect();
+    let expected: Vec<(String, String)> = (1..=26)
+        .map(|ep| {
+            (
+                format!("S01E{ep:02}"),
+                format!(
+                    "JoJo's Bizarre Adventure Part 6 - Stone Ocean - {}.mkv",
+                    ep + 12
+                ),
+            )
+        })
+        .collect();
+    for (title, group) in [
+        (
+            "[Anime Time] JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) \
+             [NF][Dual Audio] [1080p][HEVC 10bit x265][Multi Sub] [Batch]",
+            "Anime Time",
+        ),
+        (
+            "JoJo's Bizarre Adventure Part 6 - Stone Ocean (Part 1+2+3) (BD 1080p) [Batch]",
+            "",
+        ),
+    ] {
+        assert_eq!(release_fields(title).group, group);
+        let landed = import_a_picked_pack(PickedPack {
+            sequel: &STONE_OCEAN_2,
+            held: &[13, 14],
+            held_title: "[Group] JoJo no Kimyou na Bouken - Stone Ocean Part 3 [720p][Batch]",
+            title,
+            picked: (0..files.len()).collect(),
+            files: files.clone(),
+        })
+        .await;
+        assert_eq!(landed.library, expected, "{title}");
+        assert_eq!(landed.completed, (1..=26).collect::<Vec<i32>>(), "{title}");
+    }
+}
+
+/// A pack numbered from the first part through the second, for the second:
+/// the first part's files stay in the download, and none is an extra past
+/// the second's end. Two of them are as few as a season's extras.
+#[tokio::test]
+async fn run_once_leaves_the_first_part_of_a_season_numbered_through() {
+    let file = |n: i32| format!("[MiniMTBB] Shingeki no Kyojin - {n} (BD 1080p).mkv");
+    let own: Vec<i32> = (1..=10).collect();
+    for first in [38, 48] {
+        let files: Vec<String> = (first..=59)
+            .map(|n| format!("[MiniMTBB] Shingeki no Kyojin S3 (BD 1080p)/{}", file(n)))
+            .collect();
+        let landed = import_a_picked_pack(PickedPack {
+            sequel: &TITAN_3_PART_2,
+            held: &[],
+            held_title: "[Group] Shingeki no Kyojin Season 3 Part 2 [720p][Batch]",
+            title: "[MiniMTBB] Shingeki no Kyojin S3 (BD 1080p) | Attack on Titan S3",
+            picked: (0..files.len()).collect(),
+            files,
+        })
+        .await;
+        let expected: Vec<(String, String)> = own
+            .iter()
+            .map(|ep| (format!("S01E{ep:02}"), file(ep + 49)))
+            .collect();
+        assert_eq!(landed.library, expected, "from {first}");
+        assert_eq!(landed.completed, own, "from {first}");
+        let list = serde_json::to_string(&own).unwrap();
+        assert_eq!(landed.grabs[1], ("imported".to_string(), list));
+    }
+}
+
+/// The part in a bracket of its own, and extras numbered `12` to `14`.
+#[tokio::test]
+async fn run_once_counts_a_bracketed_second_part_on_past_its_extras() {
+    let folder = "[DBD-Raws][JOJO的奇妙冒险 石之海][Part.2][13-24TV][1080P][BDRip]\
+                  [HEVC-10bit][FLAC][MKV]";
+    let file = |sub: &str, what: &str| {
+        format!(
+            "{folder}/{sub}[DBD-Raws][JOJO的奇妙冒险 石之海]{what}[1080P][BDRip]\
+             [HEVC-10bit][FLAC].mkv"
+        )
+    };
+    let mut files: Vec<String> = (13..=24).map(|n| file("", &format!("[{n}]"))).collect();
+    files.extend((12..=14).map(|n| file("PV/", &format!("[PV][{n}]"))));
+    files.push(file("NCOP/", "[NCOP3]"));
+    files.push(file("menu/", "[menu][B2][D1]"));
+    stone_ocean_part_2_counts_on(
+        "[DBD-Raws][JOJO的奇妙冒险 石之海/JoJo's Bizarre Adventure Stone Ocean/\
+         ジョジョの奇妙な冒険 ストーンオーシャン][Part.2/第2クール][13-24TV][1080P][BDRip]\
+         [HEVC-10bit][FLAC][MKV]",
+        files,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn run_once_files_a_tv_series_special_under_specials_instead_of_failing_the_pack() {
     // A pack with `01` and `OVA 01` for a TV entry: the OVA lands in
@@ -2794,6 +3516,7 @@ async fn run_once_files_a_tv_series_special_under_specials_instead_of_failing_th
         },
     ];
     let state = build_test_app_state(db.clone(), None);
+    let events = record_notifications(&state).await;
     let client = Arc::new(ImportingClient { torrent, files });
     install_pool(
         &state,
@@ -2833,6 +3556,43 @@ async fn run_once_files_a_tv_series_special_under_specials_instead_of_failing_th
             .await
             .unwrap();
     assert_eq!(rows, vec![1], "the special gets no episode row");
+
+    // Each file is announced, the special as one: it shares its number with
+    // the episode, whose quality is not its own.
+    let mut imported: Vec<(bool, i32, String, bool)> = events
+        .wait_for(2)
+        .await
+        .iter()
+        .map(|event| match event {
+            NotificationEvent::Imported {
+                episode_number,
+                special,
+                dest_path,
+                quality_tag,
+                ..
+            } => (
+                *special,
+                *episode_number,
+                dest_path.clone(),
+                quality_tag.is_empty(),
+            ),
+            other => panic!("not an import: {other:?}"),
+        })
+        .collect();
+    imported.sort();
+    let at = |folder: &str, name: &str| series_dir.join(folder).join(name).display().to_string();
+    assert_eq!(
+        imported,
+        vec![
+            (false, 1, at("Season 01", &season[0]), false),
+            (
+                true,
+                1,
+                at(post_processing::SPECIALS_FOLDER, &specials[0]),
+                true
+            ),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -3527,6 +4287,8 @@ struct SecondSpecial {
     state: String,
     download_kept: bool,
     client_removed_at: Option<i64>,
+    /// What the second grab's import told the notification providers.
+    events: Vec<NotificationEvent>,
 }
 
 /// Imports `[Group] Show Title - OVA 01` (body `ova`), then
@@ -3664,6 +4426,7 @@ async fn import_second_special_over_first(second_body: &[u8]) -> SecondSpecial {
         vec![(1, second_client as Arc<dyn DownloadClient>, true)],
     )
     .await;
+    let events = record_notifications(&state).await;
     post_processing::run_once(&state).await;
 
     assert_eq!(state_of(g1).await, "imported");
@@ -3684,6 +4447,8 @@ async fn import_second_special_over_first(second_body: &[u8]) -> SecondSpecial {
         state: state_of(g2).await,
         download_kept: second_dir.path().join(second_video).exists(),
         client_removed_at,
+        // One is expected at most, and `wait_for` gives a second one time.
+        events: events.wait_for(usize::from(second_body != b"ova")).await,
     }
 }
 
@@ -3702,6 +4467,19 @@ async fn run_once_fails_a_special_the_folder_already_holds_as_a_different_file()
         second.client_removed_at, None,
         "client cleanup never ran for the failed grab"
     );
+    let [
+        NotificationEvent::ImportFailed {
+            episode_number: None,
+            source_path,
+            reason,
+            ..
+        },
+    ] = &second.events[..]
+    else {
+        panic!("one failed import: {:?}", second.events);
+    };
+    assert!(source_path.contains("[Other] Show Title - OVA 01"));
+    assert!(reason.contains("S00E01"), "names the file there: {reason}");
 }
 
 #[tokio::test]
@@ -3726,6 +4504,7 @@ async fn run_once_counts_a_byte_identical_special_as_already_there() {
     // grab is done.
     let second = import_second_special_over_first(b"ova").await;
     assert_eq!(second.state, "imported");
+    assert_eq!(second.events.len(), 0, "{:?}", second.events);
 }
 
 /// One `- {raw}` release of "Long Sequel" (TV, `cumulative` prior
@@ -3975,6 +4754,35 @@ async fn run_once_files_an_ambiguous_sequel_number_where_the_grab_put_it() {
         Some(&b"the real e01"[..]),
         "E01 is untouched"
     );
+}
+
+/// New-raws' `S2 - 12~24` is Oshi no Ko's second season from its first
+/// episode. Its `S2 - 13`, the one file kept, is episode 2, whether the grab
+/// recorded the season's numbers or, before it was read that way, the title's.
+#[tokio::test]
+async fn run_once_files_one_kept_file_of_a_range_past_the_seasons_end() {
+    let season: Vec<i32> = (1..=13).collect();
+    let titles_own: Vec<i32> = (12..=24).collect();
+    for claimed in [season, titles_own] {
+        let shape = SequelShape {
+            name: "Oshi no Ko 2nd Season",
+            format: "TV",
+            title_prefix: "",
+            offset_source: "walk",
+            video: Some("[New-raws] Oshi No Ko S2 - 13 [1080p] [AMZN].mkv"),
+            title: Some("[New-raws] Oshi No Ko S2 - 12~24 [1080p] [AMZN].mkv"),
+            stray: None,
+        };
+        let (state, names, e01) =
+            import_numbered_file(shape, 11, Some(13), 13, &claimed, true).await;
+        assert_eq!(state, "imported", "{claimed:?}");
+        assert!(
+            names.iter().any(|n| n.contains("S01E02")),
+            "filed as E02: {names:?}"
+        );
+        assert!(!names.iter().any(|n| n.contains("S01E13")), "{names:?}");
+        assert_eq!(e01.as_deref(), Some(&b"the real e01"[..]));
+    }
 }
 
 /// Steel Ball Run 2nd - 3rd STAGE, offset 1 from its split, ONA.
@@ -4311,4 +5119,134 @@ async fn a_regenerated_series_folder_is_never_another_series_folder() {
         .await
         .unwrap();
     assert_eq!(stored, "Show Title (2)", "persisted");
+}
+
+/// Deluge's daemon restarted alone, and accepts calls before it has loaded
+/// its torrents: a list in that moment is empty and not an error.
+#[tokio::test]
+async fn a_deluge_daemon_still_loading_its_torrents_ends_no_grab() {
+    use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const HASH: &str = "aabbccddeeff00112233445566778899aabbccdd";
+    struct Web {
+        connected: bool,
+        /// Its torrents are in 400 ms later.
+        daemon_started: Instant,
+    }
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let web = Arc::new(Mutex::new(Web {
+        connected: true,
+        daemon_started: Instant::now() - Duration::from_secs(3600),
+    }));
+    let server = MockServer::start().await;
+    let fake = web.clone();
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .respond_with(move |req: &Request| {
+            let body: Value = req.body_json().unwrap();
+            let mut web = fake.lock().unwrap();
+            let loaded = web.daemon_started.elapsed() >= Duration::from_millis(400);
+            let ok = |v: Value| {
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"result": v, "error": null, "id": 1}))
+            };
+            match body["method"].as_str().unwrap() {
+                "auth.login" => ok(json!(true)),
+                "web.connected" => ok(json!(web.connected)),
+                "web.get_hosts" => ok(json!([["host", "127.0.0.1", 58846, "localclient"]])),
+                "web.connect" => {
+                    // Over a live connection the daemon is not a new one.
+                    if !std::mem::replace(&mut web.connected, true) {
+                        web.daemon_started = Instant::now();
+                    }
+                    ok(json!([]))
+                }
+                _ if !web.connected => ok(Value::Null).set_delay(Duration::from_secs(60)),
+                "core.get_enabled_plugins" => ok(json!(["Label"])),
+                "label.add" => ResponseTemplate::new(200).set_body_json(
+                    json!({"result": null, "error": {"message": "Label already exists"}, "id": 1}),
+                ),
+                "core.get_session_status" => {
+                    let ticks = web.daemon_started.elapsed().as_millis() / 500;
+                    ok(json!({"net.on_tick_counter": ticks as i64}))
+                }
+                "core.get_torrents_status" if loaded => {
+                    ok(json!({HASH: {"name": "rel", "state": "Downloading", "progress": 40.0}}))
+                }
+                "core.get_torrents_status" => ok(json!({})),
+                "core.get_session_state" if loaded => ok(json!([HASH])),
+                "core.get_session_state" => ok(json!([])),
+                _ => ok(Value::Null),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let db = in_memory_pool().await;
+    seed_config(&db).await;
+    let series_id = seed_series(&db, 1, "Show").await;
+    let g = grabbed_torrents::record_grab(&db, HASH, "rel", series_id, &[3], false)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query(
+        "UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-5 minutes') WHERE id = ?",
+    )
+    .bind(g)
+    .execute(&db)
+    .await
+    .unwrap();
+    insert_dc(
+        &db,
+        DownloadClientForm {
+            name: "default",
+            kind: "deluge",
+            url: &server.uri(),
+            username: "",
+            password: "x",
+            label: "ryokan",
+            download_path: "",
+            enabled: true,
+            is_default: true,
+        },
+    )
+    .await
+    .unwrap();
+    let state = build_test_app_state(db.clone(), None);
+    let client = Arc::new(crate::services::download_client::deluge::DelugeClient::new(
+        &server.uri(),
+        "x",
+        "ryokan",
+    ));
+    install_pool(&state, vec![(1, client as Arc<dyn DownloadClient>, true)]).await;
+
+    post_processing::run_once(&state).await;
+    // Restarted alone: the web process has no daemon until `web.connect`.
+    web.lock().unwrap().connected = false;
+    // Past the five seconds one answer vouches for the connection.
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    post_processing::run_once(&state).await;
+
+    let final_state: String = sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
+        .bind(g)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(
+        final_state, "pending",
+        "the torrent is in Deluge a moment later"
+    );
+    let logged: Vec<String> =
+        sqlx::query_scalar("SELECT message FROM logs WHERE category = 'post_process'")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(
+        logged,
+        ["Waiting for download client id=1 to finish starting"],
+        "a client that answers is not reported as failed"
+    );
 }

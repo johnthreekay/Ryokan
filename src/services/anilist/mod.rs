@@ -1,3 +1,4 @@
+use crate::process_wide::ProcessWide;
 use crate::services::html::sanitize_rich_description;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -5,11 +6,14 @@ use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-use crate::services::jikan;
+use crate::services::{anibridge, jikan};
 
 pub mod airing_schedules;
+mod patience;
 mod rate_limit;
 use crate::services::http_body::CappedBody;
+use patience::Tries;
+pub use patience::patiently;
 #[cfg(any(test, feature = "test-support"))]
 pub use rate_limit::reset_state_for_tests;
 use rate_limit::{
@@ -18,15 +22,40 @@ use rate_limit::{
     set_cooldown_until_now_plus, throttle_before_anilist_request,
 };
 pub use rate_limit::{
-    anilist_cooldown_active, is_rate_limit_error, note_external_anilist_response,
-    recent_al_request_count_60s,
+    anilist_cooldown_active, anilist_cooldown_left, is_rate_limit_error,
+    note_external_anilist_response, recent_al_request_count_60s,
 };
 
-const ANILIST_API_DEFAULT: &str = "https://graphql.anilist.co";
+const ANILIST_API_DEFAULT: &str = crate::services::provider_address("https://graphql.anilist.co");
+
+#[cfg(test)]
+thread_local! {
+    static API_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// AniList at `base` for this unit test until the result is dropped. A test
+/// runs on a thread of its own, the tasks it spawns included, so the tests
+/// beside it don't see this as they would the environment.
+#[cfg(test)]
+pub(crate) fn api_for_test(base: String) -> impl Drop {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            API_FOR_TEST.set(None);
+        }
+    }
+    API_FOR_TEST.set(Some(base));
+    Reset
+}
 
 /// The GraphQL endpoint, overridable by `RYOKAN_ANILIST_API_BASE`. Re-read
 /// on every call so tests can flip it per fixture.
 fn anilist_api_base() -> String {
+    #[cfg(test)]
+    if let Some(base) = API_FOR_TEST.with_borrow(Clone::clone) {
+        return base;
+    }
     std::env::var("RYOKAN_ANILIST_API_BASE")
         .ok()
         .filter(|s| !s.is_empty())
@@ -62,8 +91,8 @@ struct CacheEntry {
     fetched_at: Instant,
 }
 
-static DETAIL_CACHE: LazyLock<RwLock<HashMap<i64, CacheEntry>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static DETAIL_CACHE: ProcessWide<RwLock<HashMap<i64, CacheEntry>>> =
+    ProcessWide::new(|| RwLock::new(HashMap::new()));
 
 /// Put fetched details into the detail cache, keyed by their own id, and
 /// trim it.
@@ -117,8 +146,8 @@ type SearchCacheEntry = (Instant, Vec<AnimeEntry>);
 /// Search result cache, keyed on mode ("al", or "mal" for
 /// `force_mal_fallback`) and normalized query. The modes stay apart because
 /// their entries carry a different `source`, which the UI shows.
-static SEARCH_CACHE: LazyLock<StdMutex<HashMap<String, SearchCacheEntry>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static SEARCH_CACHE: ProcessWide<StdMutex<HashMap<String, SearchCacheEntry>>> =
+    ProcessWide::new(|| StdMutex::new(HashMap::new()));
 
 fn normalize_search_key(force_fallback: bool, query: &str) -> String {
     let folded: String = query
@@ -198,6 +227,8 @@ pub struct AniListMediaListEntry {
     pub notes: String,
     /// Custom lists the entry is on (the `true` keys of `customLists`).
     pub custom_lists: Vec<String>,
+    /// The user ticked "Hide from status lists": only custom lists hold it.
+    pub hidden: bool,
 }
 
 /// The watch list plus the user's current `scoreFormat`, read on every
@@ -238,7 +269,7 @@ static MEDIA_LIST_COLLECTION_QUERY: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Fetch a user's whole `MediaListCollection` (one request, no paging).
-/// An entry in custom-list buckets appears once, with its memberships.
+/// An entry on several lists appears once, with its memberships.
 /// Errors carry the usual `AniList rate-limited` / `AniList unavailable`
 /// prefixes.
 pub async fn fetch_media_list_collection(
@@ -327,15 +358,6 @@ pub async fn fetch_media_list_collection(
     let lists = extract_media_list_buckets(&json)?;
     let out = parse_media_list_collection_lists(&lists);
 
-    // Buckets but every one a custom list would sync nothing forever
-    // after a schema change. Warn, but don't fail: an empty list is valid.
-    if out.is_empty() && all_buckets_are_custom_lists(&lists) {
-        tracing::warn!(
-            "AniList MediaListCollection returned {} buckets, all isCustomList=true; sync will see zero entries until the schema is investigated",
-            lists.len()
-        );
-    }
-
     // Empty when omitted: the sync then keeps the stored format.
     let score_format = json
         .pointer("/data/MediaListCollection/user/mediaListOptions/scoreFormat")
@@ -363,18 +385,23 @@ fn extract_media_list_buckets(json: &serde_json::Value) -> Result<Vec<serde_json
         .unwrap_or_default())
 }
 
-/// The entries of the status buckets only: an entry also appears in each
-/// custom-list bucket it is on, and its own `customLists` names those.
+/// Every entry once, with its own `status` and `customLists` whichever
+/// bucket it is found in. The status buckets come first: an entry only a
+/// custom-list bucket holds is one the user hides from them.
 fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniListMediaListEntry> {
-    let mut out: Vec<AniListMediaListEntry> = Vec::new();
-    for list in lists {
-        if list
-            .get("isCustomList")
+    let is_custom = |list: &serde_json::Value| {
+        list.get("isCustomList")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-        {
-            continue;
-        }
+    };
+    let (custom, by_status): (Vec<_>, Vec<_>) = lists.iter().partition(|l| is_custom(l));
+    let buckets = by_status
+        .into_iter()
+        .map(|l| (l, false))
+        .chain(custom.into_iter().map(|l| (l, true)));
+    let mut out: Vec<AniListMediaListEntry> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+    for (list, hidden) in buckets {
         let entries = match list.get("entries").and_then(|v| v.as_array()) {
             Some(e) => e,
             None => continue,
@@ -384,6 +411,9 @@ fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniList
                 Some(id) => id,
                 None => continue,
             };
+            if !seen.insert(media_id) {
+                continue;
+            }
             let status = entry
                 .get("status")
                 .and_then(|v| v.as_str())
@@ -421,23 +451,11 @@ fn parse_media_list_collection_lists(lists: &[serde_json::Value]) -> Vec<AniList
                 updated_at,
                 notes,
                 custom_lists,
+                hidden,
             });
         }
     }
     out
-}
-
-/// True when every bucket is a custom list. False for no buckets (a new
-/// account), which isn't the schema-drift signal.
-fn all_buckets_are_custom_lists(lists: &[serde_json::Value]) -> bool {
-    if lists.is_empty() {
-        return false;
-    }
-    lists.iter().all(|l| {
-        l.get("isCustomList")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    })
 }
 
 /// Search AniList by title, falling back to Jikan when AniList fails.
@@ -499,22 +517,48 @@ pub async fn search_anime_with_options(
         return Ok(results);
     }
 
+    let mut tries = Tries::new();
+    let mut failure = None;
     // During an AniList cooldown go straight to Jikan, so a search doesn't
     // earn another 429 and spend Jikan's budget as well.
-    if anilist_cooldown_active() {
-        tracing::debug!(
-            "anilist search skipping AniList for {:?} (still in cooldown)",
-            query
-        );
-        let results = fallback_jikan(
-            query,
-            Some("AniList rate-limited (skipped during cooldown)".to_string()),
-        )
-        .await?;
-        search_cache_put(cache_key, results.clone());
-        return Ok(results);
+    while tries.ready().await {
+        match ask_for_search(query, &cache_key).await {
+            Ok(entries) => return Ok(entries),
+            Err(f) => failure = Some(f),
+        }
+        if !tries.again().await {
+            break;
+        }
     }
+    let reason = match failure {
+        Some(SearchFailure::Unreadable(message)) => return Err(message),
+        Some(SearchFailure::Down(reason)) => {
+            set_anilist_cooldown(None, ANILIST_COOLDOWN_DEFAULT);
+            reason
+        }
+        Some(SearchFailure::NoAnswer(reason)) => reason,
+        None => "AniList rate-limited (skipped during cooldown)".to_string(),
+    };
+    tracing::debug!("anilist search asks Jikan/MAL for {query:?}: {reason}");
+    let results = fallback_jikan(query, Some(reason)).await?;
+    search_cache_put(cache_key, results.clone());
+    Ok(results)
+}
 
+/// Why an AniList search request found nothing out.
+enum SearchFailure {
+    /// Unreachable, or throttled with a cooldown started.
+    NoAnswer(String),
+    /// A 5xx that names no time to come back. The caller starts the cooldown
+    /// once it gives up: before that it would only stop its own next try.
+    Down(String),
+    /// An answer that is an error or not AniList's JSON. The caller shows it,
+    /// and MAL isn't asked.
+    Unreadable(String),
+}
+
+/// One AniList search request. What it finds goes into the cache.
+async fn ask_for_search(query: &str, cache_key: &str) -> Result<Vec<AnimeEntry>, SearchFailure> {
     let gql = serde_json::json!({
         "query": &*SEARCH_QUERY,
         "variables": { "search": query }
@@ -526,15 +570,11 @@ pub async fn search_anime_with_options(
     let resp = match anilist_post(client).json(&gql).send().await {
         Ok(r) => r,
         Err(e) => {
-            tracing::warn!(
-                "AniList request failed for query {:?}: {}; falling back to Jikan/MAL",
-                query,
+            tracing::warn!("AniList request failed for query {:?}: {}", query, e);
+            return Err(SearchFailure::NoAnswer(format!(
+                "AniList unreachable: {}",
                 e
-            );
-            let results =
-                fallback_jikan(query, Some(format!("AniList unreachable: {}", e))).await?;
-            search_cache_put(cache_key, results.clone());
-            return Ok(results);
+            )));
         }
     };
 
@@ -552,7 +592,7 @@ pub async fn search_anime_with_options(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
         tracing::warn!(
-            "AniList search HTTP {} for query {:?} (retry-after={:?}); falling back to Jikan/MAL",
+            "AniList search HTTP {} for query {:?} (retry-after={:?})",
             status,
             query,
             retry_after_secs
@@ -564,7 +604,10 @@ pub async fn search_anime_with_options(
         } else {
             ANILIST_COOLDOWN_DEFAULT
         };
-        set_anilist_cooldown(retry_after_secs, default_cooldown);
+        let down = status.is_server_error() && retry_after_secs.is_none();
+        if !down {
+            set_anilist_cooldown(retry_after_secs, default_cooldown);
+        }
         let reason = match status.as_u16() {
             429 => format!(
                 "AniList rate-limited{}",
@@ -575,39 +618,52 @@ pub async fn search_anime_with_options(
             403 => "AniList blocked our request (Cloudflare challenge)".to_string(),
             code => format!("AniList upstream error (HTTP {})", code),
         };
-        let results = fallback_jikan(query, Some(reason)).await?;
-        search_cache_put(cache_key, results.clone());
-        return Ok(results);
+        return Err(if down {
+            SearchFailure::Down(reason)
+        } else {
+            SearchFailure::NoAnswer(reason)
+        });
     }
 
     // As text first, so a non-JSON error body makes a useful error.
-    let body_text = resp
-        .text_capped()
-        .await
-        .map_err(|e| format!("AniList response read failed (HTTP {}): {}", status, e))?;
+    let body_text = resp.text_capped().await.map_err(|e| {
+        SearchFailure::Unreadable(format!(
+            "AniList response read failed (HTTP {}): {}",
+            status, e
+        ))
+    })?;
 
     let body: serde_json::Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
         Err(parse_err) => {
             if !status.is_success() {
                 let snippet: String = body_text.chars().take(200).collect();
-                return Err(format!(
+                return Err(SearchFailure::Unreadable(format!(
                     "AniList search failed (HTTP {}): {}",
                     status,
                     snippet.trim()
-                ));
+                )));
             }
-            return Err(format!("Failed to parse AniList response: {}", parse_err));
+            return Err(SearchFailure::Unreadable(format!(
+                "Failed to parse AniList response: {}",
+                parse_err
+            )));
         }
     };
 
     if !status.is_success() {
         let msg = extract_graphql_error(&body).unwrap_or_else(|| body.to_string());
-        return Err(format!("AniList search failed (HTTP {}): {}", status, msg));
+        return Err(SearchFailure::Unreadable(format!(
+            "AniList search failed (HTTP {}): {}",
+            status, msg
+        )));
     }
 
     if let Some(msg) = extract_graphql_error(&body) {
-        return Err(format!("AniList search failed: {}", msg));
+        return Err(SearchFailure::Unreadable(format!(
+            "AniList search failed: {}",
+            msg
+        )));
     }
 
     let media = match body["data"]["Page"]["media"].as_array() {
@@ -623,7 +679,7 @@ pub async fn search_anime_with_options(
         }
     };
 
-    let entries: Vec<AnimeEntry> = media
+    let mut entries: Vec<AnimeEntry> = media
         .iter()
         .filter_map(|m| {
             // Drop an entry with no usable id rather than keep it as 0.
@@ -648,8 +704,12 @@ pub async fn search_anime_with_options(
             })
         })
         .collect();
+    let with_zero = anibridge::counted_with_zero().await;
+    for entry in &mut entries {
+        leave_out_episode_zero(entry.id, &mut entry.episodes, &with_zero);
+    }
 
-    search_cache_put(cache_key, entries.clone());
+    search_cache_put(cache_key.to_string(), entries.clone());
     Ok(entries)
 }
 
@@ -731,6 +791,29 @@ pub fn plausible_episode_count(n: i64) -> Option<i32> {
     (1..=i64::from(MAX_PLAUSIBLE_EPISODES))
         .contains(&n)
         .then_some(n as i32)
+}
+
+/// Take the episode 0 out of a count AniList includes it in
+/// (`anibridge::counted_with_zero`). Any other count, a corrected one
+/// too, stays.
+pub fn leave_out_episode_zero(id: i64, episodes: &mut Option<i32>, with_zero: &HashMap<i64, i32>) {
+    if let Some(n) = with_zero.get(&id).filter(|n| *episodes == Some(**n)) {
+        *episodes = Some(n - 1);
+    }
+}
+
+/// [`leave_out_episode_zero`] for details as AniList sent them, their
+/// relations' counts included (the numbering offsets are summed from
+/// those).
+async fn own_counts(mut details: Vec<AnimeDetail>) -> Vec<AnimeDetail> {
+    let with_zero = anibridge::counted_with_zero().await;
+    for detail in &mut details {
+        leave_out_episode_zero(detail.id, &mut detail.episodes, &with_zero);
+        for related in &mut detail.relations {
+            leave_out_episode_zero(related.id, &mut related.episodes, &with_zero);
+        }
+    }
+    details
 }
 
 /// [`plausible_episode_count`] for a cached detail blob, so a count
@@ -841,6 +924,31 @@ pub async fn cached_anime_detail(id: i64) -> Option<AnimeDetail> {
     })
 }
 
+/// Test-only: forget every memoized detail, so a test can take AniList
+/// down after a fetch.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn clear_detail_cache_for_tests() {
+    DETAIL_CACHE.write().await.clear();
+}
+
+/// Test-only: forget every search's hits, so a test can answer a title it
+/// has searched before with another entry.
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_search_cache_for_tests() {
+    if let Ok(mut cache) = SEARCH_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+/// Test-only: seed the detail cache, fresh for its 15-minute TTL.
+#[cfg(test)]
+pub async fn seed_detail_cache_for_tests(id: i64, detail: AnimeDetail) {
+    remember_details(
+        &mut *DETAIL_CACHE.write().await,
+        [AnimeDetail { id, ..detail }],
+    );
+}
+
 pub async fn get_anime_detail_with_options(
     id: i64,
     mal_id_hint: Option<i64>,
@@ -889,11 +997,26 @@ enum MediaSelector {
 }
 
 async fn fetch_anime_detail(id: i64) -> Result<AnimeDetail, String> {
-    fetch_media_detail(MediaSelector::Id(id))
-        .await?
-        .into_iter()
-        .next()
-        .ok_or_else(|| "Anime not found".to_string())
+    let mut tries = Tries::new();
+    loop {
+        // In a cooldown the fetch itself says so.
+        let asked = tries.ready().await;
+        match fetch_media_detail(MediaSelector::Id(id)).await {
+            Ok(found) => {
+                return found
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "Anime not found".to_string());
+            }
+            // An id AniList doesn't have is an answer.
+            Err(e) if !asked || e.starts_with("AniList not found") => return Err(e),
+            Err(e) => {
+                if !tries.again().await {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 /// The detail query's `variables`. The unused selector must be omitted,
@@ -1066,7 +1189,7 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
         return Err(msg);
     }
 
-    Ok(match selector {
+    let details = match selector {
         MediaSelector::Id(_) => parse_media_node(&body["data"]["Media"])
             .into_iter()
             .collect(),
@@ -1074,7 +1197,8 @@ async fn fetch_media_detail(selector: MediaSelector) -> Result<Vec<AnimeDetail>,
             .as_array()
             .map(|nodes| nodes.iter().filter_map(parse_media_node).collect())
             .unwrap_or_default(),
-    })
+    };
+    Ok(own_counts(details).await)
 }
 
 /// One `Media` node as an `AnimeDetail`, or `None` without a positive id.
@@ -1296,7 +1420,7 @@ pub async fn get_anime_details_batch(ids: &[i64]) -> Result<HashMap<i64, AnimeDe
 
         let media_arr = body["data"]["Page"]["media"].as_array();
         if let Some(media) = media_arr {
-            let details: Vec<AnimeDetail> = media.iter().filter_map(parse_media_node).collect();
+            let details = own_counts(media.iter().filter_map(parse_media_node).collect()).await;
             remember_details(&mut *DETAIL_CACHE.write().await, details.iter().cloned());
             out.extend(details.into_iter().map(|d| (d.id, d)));
         }
@@ -1577,7 +1701,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_media_list_collection_drops_custom_buckets_keeps_status_buckets() {
+    fn parse_media_list_collection_counts_an_entry_on_several_lists_once() {
         let lists = serde_json::json!([
             {
                 "isCustomList": false,
@@ -1622,6 +1746,42 @@ mod tests {
         assert!(out[1].custom_lists.is_empty());
     }
 
+    /// An entry hidden from the status lists comes in its custom lists'
+    /// buckets alone. One in a status bucket is not hidden, whichever
+    /// bucket AniList lists first.
+    #[test]
+    fn parse_media_list_collection_marks_entries_only_custom_lists_hold() {
+        let entry = |id: i64, status: &str| {
+            serde_json::json!({
+                "mediaId": id,
+                "status": status,
+                "customLists": {"Airing": true, "Favorites": true},
+            })
+        };
+        let lists = serde_json::json!([
+            {
+                "isCustomList": true,
+                "entries": [entry(300, "CURRENT"), entry(400, "PLANNING"), entry(500, "CURRENT")]
+            },
+            {"isCustomList": false, "entries": [entry(500, "CURRENT")]},
+            {"isCustomList": true, "entries": [entry(300, "CURRENT")]}
+        ]);
+        let out = parse_media_list_collection_lists(lists.as_array().unwrap());
+        let read: Vec<(i64, &str, bool)> = out
+            .iter()
+            .map(|e| (e.media_id, e.status.as_str(), e.hidden))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (500, "CURRENT", false),
+                (300, "CURRENT", true),
+                (400, "PLANNING", true)
+            ]
+        );
+        assert_eq!(out[1].custom_lists.len(), 2);
+    }
+
     #[test]
     fn parse_media_list_collection_handles_missing_optional_fields() {
         let lists = serde_json::json!([{
@@ -1648,21 +1808,6 @@ mod tests {
         let out = parse_media_list_collection_lists(lists.as_array().unwrap());
         assert_eq!(out.len(), 1, "entry without mediaId must be dropped");
         assert_eq!(out[0].media_id, 99);
-    }
-
-    #[test]
-    fn all_buckets_are_custom_lists_returns_false_on_empty() {
-        assert!(!all_buckets_are_custom_lists(&[]));
-    }
-
-    #[test]
-    fn all_buckets_are_custom_lists_true_when_every_bucket_is_custom() {
-        let lists = serde_json::json!([
-            {"isCustomList": true, "entries": []},
-            {"isCustomList": true, "entries": []}
-        ]);
-        let arr = lists.as_array().unwrap();
-        assert!(all_buckets_are_custom_lists(arr));
     }
 
     #[test]
@@ -1713,16 +1858,6 @@ mod tests {
         let json = serde_json::json!({});
         let err = extract_media_list_buckets(&json).unwrap_err();
         assert!(err.contains("missing data"), "got: {err}");
-    }
-
-    #[test]
-    fn all_buckets_are_custom_lists_false_when_any_bucket_is_status() {
-        let lists = serde_json::json!([
-            {"isCustomList": false, "entries": []},
-            {"isCustomList": true, "entries": []}
-        ]);
-        let arr = lists.as_array().unwrap();
-        assert!(!all_buckets_are_custom_lists(arr));
     }
 
     #[test]

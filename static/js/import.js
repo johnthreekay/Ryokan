@@ -87,8 +87,7 @@ if (!window.__ryokanImportBrowseBound) {
 
 // ── The review's rows ───────────────────────────────────────────────
 // Each row control posts and gets the row (or, from the bar, the whole
-// list) back, so which rows had their files open is put back after each
-// swap.
+// list) back, so which rows had their files open is put back in each swap.
 
 // Rows whose file list is open, by row index, for the preview in the
 // address.
@@ -120,6 +119,17 @@ function importPlaceMenu(pick) {
     if (box.bottom > floor - 4 && room > 60) menu.classList.add('dropdown-menu-up');
 }
 
+// The match search opens under its magnifier, moved left when it would run
+// past the row's right edge.
+function importPlacePicker(pop) {
+    var body = pop.querySelector('.import-picker-body');
+    var row = pop.closest('.import-row');
+    if (!body || !row) return;
+    body.style.left = '';
+    var past = body.getBoundingClientRect().right - row.getBoundingClientRect().right;
+    if (past > 0) body.style.left = -past + 'px';
+}
+
 // The server marks a part-ticked box with `data-partial`. Only script can
 // set `indeterminate` (what a screen reader hears), so it is set on load
 // and after each swap.
@@ -145,17 +155,68 @@ if (!window.__ryokanImportReviewBound) {
             if (panel.open) rows.add(idx); else rows.delete(idx);
         } else if (panel.matches('details.import-pick') && panel.open) {
             importPlaceMenu(panel);
+        } else if (panel.matches('details.import-picker-pop') && panel.open) {
+            importPlacePicker(panel);
         }
     }, true);
 
-    // A swapped row comes back with its files closed: reopen them.
-    document.addEventListener('htmx:after:swap', function () {
+    // A row comes back with its files closed. Opened before it is drawn, as
+    // htmx gives the focus back during the swap and a closed list takes none.
+    document.addEventListener('htmx:before:swap', function (ev) {
         var rows = importOpenFiles();
         if (!rows.size) return;
-        document.querySelectorAll('details[data-import-files]').forEach(function (panel) {
-            if (rows.has(panel.getAttribute('data-import-files'))) panel.open = true;
+        ((ev.detail && ev.detail.tasks) || []).forEach(function (task) {
+            if (!task.fragment) return;
+            task.fragment.querySelectorAll('details[data-import-files]').forEach(function (panel) {
+                if (rows.has(panel.getAttribute('data-import-files'))) panel.open = true;
+            });
         });
     });
+
+    // The changes on their way are counted on the review they were made in,
+    // and asked after through `ctx`: by the time one is answered its form can
+    // be gone from the page, and htmx raises its events on `document`.
+    document.addEventListener('htmx:config:request', function (ev) {
+        var review = document.getElementById('import-review');
+        if (!review) return;
+        var ctx = ev.detail.ctx;
+        var form = ctx.sourceElement;
+        if (form.matches('.import-bar-go')) {
+            // The question names the bar's count, so it waits for them.
+            review.importWanted = !!review.changesOut;
+            if (review.importWanted) ev.preventDefault();
+        } else if (form.matches('form[hx-sync^="#import-review"]')) {
+            ctx.importReview = review;
+            review.changesOut = (review.changesOut || 0) + 1;
+        }
+    });
+    // A queued change was aimed at a row that has been replaced since.
+    document.addEventListener('htmx:before:request', function (ev) {
+        var ctx = ev.detail.ctx;
+        if (ctx.importReview && !ctx.target.isConnected) {
+            ctx.target = document.getElementById(ctx.target.id) || ctx.target;
+        }
+    });
+    document.addEventListener('htmx:finally:request', function (ev) {
+        var review = ev.detail.ctx.importReview;
+        if (!review) return;
+        review.changesOut -= 1;
+        if (review.changesOut || !review.importWanted) return;
+        review.importWanted = false;
+        var go = review.isConnected && document.querySelector('.import-bar-go');
+        if (go && !go.querySelector('button').disabled) go.requestSubmit();
+    });
+    // A change that failed is not in the preview: the box goes back to what
+    // the server last said, and Import is not asked about by itself.
+    var importChangeFailed = function (ev) {
+        var ctx = (ev.detail && ev.detail.ctx) || {};
+        if (!ctx.importReview) return;
+        ctx.importReview.importWanted = false;
+        ctx.sourceElement.reset();
+        importMarkPartial();
+    };
+    document.addEventListener('htmx:response:error', importChangeFailed);
+    document.addEventListener('htmx:error', importChangeFailed);
 
     // The match search and the pick lists close on a click outside and
     // on Escape, like a menu. Opening another one is a click outside this

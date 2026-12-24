@@ -395,6 +395,95 @@
       },
       "verified": "hand",
       "note": "A tag naming a real season beats a title ending in Special"
+    },
+    {
+      "title": "[Mushin] Arifureta Shokugyou de Sekai Saikyou OVA Episode 02 Hot Love Springs Eternal (Web720p x264 AAC).mkv",
+      "url": "https://nyaa.si/view/1224818",
+      "category": "1_2",
+      "expect": {
+        "group": "Mushin",
+        "episodes": [
+          2
+        ],
+        "special": true,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Arifureta Shokugyou de Sekai Saikyou"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a marker right before the episode word numbers the special, never the TV series' episode"
+    },
+    {
+      "title": "Attack on Titan OAD Episode 8 (Lost Girls Episode 3) English Dub 1080p",
+      "url": "https://nyaa.si/view/1546657",
+      "category": "1_2",
+      "expect": {
+        "episodes": [
+          8
+        ],
+        "special": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Attack on Titan",
+          "Shingeki no Kyojin"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "OAD before Episode: the eighth OAD, not the TV series' episode 8"
+    },
+    {
+      "title": "[DarkLegends] Fullmetal Alchemist Brotherhood OVA 01 - 04 [720p]",
+      "url": "https://nyaa.si/view/359077",
+      "expect": {
+        "group": "DarkLegends",
+        "episodes": {
+          "first": 1,
+          "last": 4
+        },
+        "special": true,
+        "resolution": 720,
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "Fullmetal Alchemist: Brotherhood",
+          "Fullmetal Alchemist Brotherhood"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a marker right before a range across a spaced dash numbers the specials, not the TV series' first four episodes"
+    },
+    {
+      "title": "[Anime-Koi] Kami-sama Hajimemashita OVA 01 - 02 [h264-480p][0F53BE83].mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Anime-Koi",
+        "episodes": {
+          "first": 1,
+          "last": 2
+        },
+        "special": true,
+        "resolution": 480,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Kami-sama Hajimemashita"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "two OVAs in one file"
     }
   ]
 }

@@ -12,7 +12,8 @@ use axum::{
 use serde::Serialize;
 
 use crate::AppState;
-use crate::handlers::arr_queue::{self, QueueBase, QueuePage, QueueQuery};
+use crate::handlers::arr_queue::{self, QueueBase, QueueQuery};
+use crate::handlers::arr_shared::Page;
 use crate::models::series;
 use crate::services::{anibridge, datetime};
 
@@ -31,12 +32,12 @@ pub struct RadarrQueueRecord {
 pub async fn queue(
     State(state): State<AppState>,
     Query(query): Query<QueueQuery>,
-) -> Result<Json<QueuePage<RadarrQueueRecord>>, (StatusCode, String)> {
+) -> Result<Json<Page<RadarrQueueRecord>>, (StatusCode, String)> {
     let entries = arr_queue::load_entries(&state)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if entries.is_empty() {
-        return Ok(Json(query.page(Vec::new())));
+        return Ok(Json(query.page(Vec::new(), 0)));
     }
 
     // Rows of one TMDB movie share a download (Seerr matches one row per
@@ -53,12 +54,18 @@ pub async fn queue(
 
     let now = datetime::now();
     let mut records = Vec::new();
+    let mut downloads = 0;
     for entry in &entries {
         if !movie_by_row.contains_key(&entry.grab.series_id) {
             continue;
         }
         let base = entry.base(now);
-        for row in arr_queue::rows_sharing_show(entry.grab.series_id, &movie_by_row) {
+        downloads += 1;
+        let mut rows = arr_queue::rows_sharing_show(entry.grab.series_id, &movie_by_row);
+        if !query.every_row() {
+            rows.truncate(1);
+        }
+        for row in rows {
             records.push(RadarrQueueRecord {
                 movie_id: row,
                 id: arr_queue::record_id(&base.download_id, row, 0),
@@ -67,5 +74,5 @@ pub async fn queue(
         }
     }
 
-    Ok(Json(query.page(records)))
+    Ok(Json(query.page(records, downloads)))
 }

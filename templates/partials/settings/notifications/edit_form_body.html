@@ -1,0 +1,133 @@
+{% import "ui.html" as ui %}
+{# The Edit provider dialog's body (`GET /settings/notifications/{id}/edit-form`):
+   add_form_body.html pre-filled, with a hidden `id`. The field group for
+   `row.kind` is server-rendered; system.js handles later kind changes. Secrets
+   are write-only: blank keeps the stored value, and Clear posts the `__CLEAR__`
+   sentinel. Keep in step with add_form_body.html. #}
+<form method="post" action="/settings/notifications/upsert"
+      class="notif-modal-form"
+      hx-post="/settings/notifications/upsert"
+      hx-target="#notif-section"
+      hx-swap="outerHTML">
+    <input type="hidden" name="id" value="{{ row.id }}">
+    <div class="modal-body dialog-rows">
+        <div class="form-row">
+            <div class="form-group">
+                <label for="notif-edit-name-{{ row.id }}">Name</label>
+                <input id="notif-edit-name-{{ row.id }}" type="text" name="name" required maxlength="100" value="{{ row.name }}">
+            </div>
+            <div class="form-group">
+                <label for="notif-edit-kind-{{ row.id }}">Kind</label>
+                <select id="notif-edit-kind-{{ row.id }}" name="kind" data-notif-kind-select>
+                    <option value="webhook" {% if row.kind == "webhook" %}selected{% endif %}>Generic webhook</option>
+                    <option value="discord" {% if row.kind == "discord" %}selected{% endif %}>Discord</option>
+                    <option value="kodi" data-events="{{ crate::services::notifications::kodi::EVENTS }}" {% if row.kind == "kodi" %}selected{% endif %}>Kodi</option>
+                    {# Offered while scripts are allowed, and always for a
+                       row that already is one, so its kind still shows. #}
+                    {% if row.kind == "script" || crate::services::notifications::script::enabled() %}
+                    <option value="script" {% if row.kind == "script" %}selected{% endif %}>Custom script</option>
+                    {% endif %}
+                </select>
+            </div>
+        </div>
+        <div class="setting-rows">
+            {% call ui::setting_row("Enabled") %}
+                <input type="checkbox" name="enabled" {% if row.enabled %}checked{% endif %}>
+            {% endcall %}
+        </div>
+
+        <div data-notif-field-group="webhook"{% if row.kind != "webhook" %} style="display:none"{% endif %}>
+            <div class="form-group">
+                <label for="notif-edit-webhook-url-{{ row.id }}">URL</label>
+                {# Write-only, like the Discord URL: its path or query
+                   often carries the token. Blank keeps the saved one. #}
+                <input id="notif-edit-webhook-url-{{ row.id }}" type="password" name="webhook_url"
+                       autocomplete="new-password"
+                       placeholder="{% if row.webhook_has_url %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% else %}https://example.com/hook{% endif %}">
+                {% if row.webhook_has_url %}
+                <span class="form-hint">{% if let Some(origin) = row.webhook_origin.as_ref() %}Saved for {{ origin }}. {% endif %}Leave blank to keep it.</span>
+                {% endif %}
+            </div>
+            <div class="form-group">
+                <label for="notif-edit-webhook-secret-{{ row.id }}">HMAC secret <span class="form-hint">(optional)</span></label>
+                <input id="notif-edit-webhook-secret-{{ row.id }}" type="password" name="webhook_secret"
+                       autocomplete="new-password"
+                       placeholder="{% if row.webhook_has_secret %}[set; leave blank to keep]{% endif %}">
+                {% if row.webhook_has_secret %}
+                <button type="button" class="btn btn-danger"
+                        data-notif-clear-secret="notif-edit-webhook-secret-{{ row.id }}">Clear secret</button>
+                {% endif %}
+                {% if row.webhook_has_secret %}
+                <span class="form-hint">Leave blank to keep the saved secret. If you change the URL's host, type it again. Use Clear to remove it.</span>
+                {% else %}
+                <span class="form-hint">Signs each delivery in <code>X-Ryokan-Signature</code> and <code>X-Ryokan-Signature-V2</code>.</span>
+                {% endif %}
+            </div>
+            <div class="form-group">
+                <label for="notif-edit-webhook-headers-{{ row.id }}">Custom headers <span class="form-hint">(optional)</span></label>
+                <textarea id="notif-edit-webhook-headers-{{ row.id }}" name="webhook_headers" rows="3"
+                          placeholder="X-Title: Ryokan grab&#10;X-Priority: high">{{ row.webhook_headers_text }}</textarea>
+                <span class="form-hint">One per line, <code>Header-Name: value</code>. A saved value shows as <code>********</code>. Leave it as is to keep it.</span>
+            </div>
+        </div>
+
+        <div data-notif-field-group="discord"{% if row.kind != "discord" %} style="display:none"{% endif %}>
+            <div class="form-group">
+                <label for="notif-edit-discord-webhook-url-{{ row.id }}">Discord webhook URL</label>
+                {# Write-only: the URL is the token. Blank keeps the saved one. #}
+                <input id="notif-edit-discord-webhook-url-{{ row.id }}" type="password" name="discord_webhook_url"
+                       autocomplete="new-password"
+                       placeholder="{% if row.discord_has_url %}{{ crate::handlers::secret_field::KEEP_PLACEHOLDER }}{% else %}https://discord.com/api/webhooks/...{% endif %}">
+                {% if row.discord_has_url %}
+                <span class="form-hint">Leave blank to keep the saved URL.</span>
+                {% endif %}
+            </div>
+        </div>
+
+        <div data-notif-field-group="kodi"{% if row.kind != "kodi" %} style="display:none"{% endif %}>
+            {% let kodi = &row.kodi %}
+            {% let kodi_has_password = row.kodi_has_password %}
+            {%- let kodi_prefix %}notif-edit-kodi-{{ row.id }}{% endlet -%}
+{%~ include "partials/settings/notifications/kodi_fields.html" ~%}
+        </div>
+
+        <div data-notif-field-group="script"{% if row.kind != "script" %} style="display:none"{% endif %}>
+            {% if row.script_turned_off() %}
+            <div class="alert alert-warn">Custom scripts are turned off by the <code>RYOKAN_CUSTOM_SCRIPTS</code> environment variable. This one is kept as it is but does not run, and it can't be saved or tested until the variable is removed or set to <code>1</code>.</div>
+            {% endif %}
+            <div class="form-group">
+                <label for="notif-edit-script-path-{{ row.id }}">Path</label>
+                <input id="notif-edit-script-path-{{ row.id }}" type="text" name="script_path" autocomplete="off" spellcheck="false"
+                       value="{{ row.script_path }}" placeholder="/config/scripts/after-import.sh">
+                <span class="form-hint">A program Ryokan can run, such as an executable shell script. In Docker, a path inside the container. It gets the event as environment variables.</span>
+            </div>
+            <div class="form-group">
+                <label for="notif-edit-script-timeout-{{ row.id }}">Time limit (minutes)</label>
+                <input id="notif-edit-script-timeout-{{ row.id }}" type="number" name="script_timeout_minutes" min="1" max="{{ crate::services::notifications::script::MAX_TIMEOUT_MINUTES }}" step="1" value="{{ row.script_timeout_minutes }}">
+                <span class="form-hint">A script still running after this long is stopped. Send test runs the saved script once with <code>ryokan_eventtype=Test</code>.</span>
+            </div>
+        </div>
+
+        <fieldset class="settings-subform">
+            <legend>Events</legend>
+            {# Siblings in one list, so the list's rule parts them. #}
+            <div class="setting-rows">
+            {% for ev in notification_event_toggles %}
+                {%- let title_text %}{{ ev.label }}{% endlet -%}
+                {%- let desc_text %}{{ ev.description }}{% endlet -%}
+                {% call ui::setting_row(title_text, desc_text) %}
+                    <input type="checkbox" name="event_{{ ev.kind }}" {% if ev.enabled %}checked{% endif %}>
+                {% endcall %}
+            {% endfor %}
+            </div>
+        </fieldset>
+    </div>
+    <div class="modal-footer">
+        <button type="button" class="btn btn-secondary"
+                data-test-provider="{{ row.id }}">Send test</button>
+        <span class="notif-modal-test-result" id="notif-modal-test-result-{{ row.id }}"></span>
+        <span style="margin-left:auto"></span>
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save</button>
+    </div>
+</form>

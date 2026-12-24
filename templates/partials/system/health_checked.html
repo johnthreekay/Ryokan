@@ -1,0 +1,7 @@
+{# The answer to Check Now: the list, its number in the sidebar, and the same
+   number for a screen reader to say. #}
+{% let health_oob = true %}
+{% include "partials/system/health.html" %}
+{% include "partials/system/health_count.html" %}
+{%- let (unwell, _) = crate::services::health::count() %}
+<span id="health-said" hx-swap-oob="innerHTML">{% if unwell == 0 %}No problems{% else %}{{ unwell }} problem{% if unwell != 1 %}s{% endif %}{% endif %} found.</span>

@@ -2,7 +2,7 @@
 //! and the classify scan that writes tag rows for library files missing a
 //! confident one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use futures_util::{StreamExt, stream};
@@ -12,7 +12,7 @@ use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, grabbed_torrents, series};
 use crate::services::numbering::{Numbering, Reading};
 use crate::services::source::{self, SeriesContext};
-use crate::services::{logger, media};
+use crate::services::{library_root, logger, media};
 
 use super::POST_PROC_LOCK;
 
@@ -22,7 +22,7 @@ pub fn sqlite_age_secs(timestamp: &str) -> Option<i64> {
     crate::services::datetime::sqlite_age_secs(timestamp)
 }
 
-pub fn grab_is_stale(grabbed_at: &str, max_age_secs: i64) -> bool {
+pub(super) fn grab_is_stale(grabbed_at: &str, max_age_secs: i64) -> bool {
     sqlite_age_secs(grabbed_at).is_some_and(|elapsed| elapsed > max_age_secs)
 }
 
@@ -80,6 +80,8 @@ pub struct LibraryClassifyReport {
     pub files_scanned: usize,
     pub files_classified: usize,
     pub files_needing_review: usize,
+    /// Files left alone until it is known whose season they are.
+    pub files_undecided: usize,
 }
 
 impl LibraryClassifyReport {
@@ -110,26 +112,88 @@ impl LibraryClassifyReport {
 /// another grab's release.
 pub(crate) struct ReleaseNames {
     records: HashMap<i32, Vec<episode_tags::FileRecord>>,
+    /// Newest first, a release of specials that lists no episode left out.
     imported_grabs: Vec<(String, Vec<i32>)>,
+    /// Every grab's, ended ones too: a row the scan filed under one outlives
+    /// its `imported` state. `None` when they could not be read.
+    grab_titles: Option<HashSet<String>>,
+}
+
+fn base_of(name: &str) -> &str {
+    name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
 fn stem_of(name: &str) -> &str {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let base = base_of(name);
     Path::new(base)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(base)
 }
 
+/// Of `rows`, newest first, the one `file` came from. Rows name a file by
+/// stem: a script may have changed its container.
+///
+/// Every release of an episode lands under one name, so several rows can
+/// name the file. A `completed` one goes before a replaced or removed one,
+/// then a single download's with the file's exact size, then the newest. A
+/// batch's row holds the pack's size, which says nothing.
+fn row_of_file<'a>(
+    rows: impl DoubleEndedIterator<Item = &'a episode_tags::FileRecord>,
+    file_name: &str,
+    size_bytes: u64,
+) -> Option<&'a episode_tags::FileRecord> {
+    let stem = stem_of(file_name);
+    // `max_by_key` keeps the last of equals.
+    rows.rev()
+        .filter(|r| !r.release_title.is_empty() && stem_of(&r.file_name) == stem)
+        .max_by_key(|r| {
+            let its_size = !r.is_batch && size_bytes > 0 && r.size_bytes as u64 == size_bytes;
+            (r.state == "completed", its_size)
+        })
+}
+
+/// The release the series' library file at `path` came from, by the history.
+/// `None` for a file no row names, and for one with the name of an import
+/// that is gone, which is another file ([`ReleaseNames::is_the_import`]).
+pub(crate) async fn release_of_library_file(
+    db: &sqlx::SqlitePool,
+    series_id: i64,
+    path: &Path,
+) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let rows = episode_tags::file_records_naming(db, series_id, stem_of(name))
+        .await
+        .ok()?;
+    let size_bytes = tokio::fs::metadata(path).await.map_or(0, |m| m.len());
+    row_of_file(rows.iter(), name, size_bytes)
+        .filter(|r| r.state == "completed")
+        .map(|r| r.release_title.clone())
+}
+
 impl ReleaseNames {
     pub(crate) async fn load(db: &sqlx::SqlitePool, series_id: i64) -> Self {
+        let mut imported_grabs = grabbed_torrents::imported_grabs_for_series(db, series_id)
+            .await
+            .unwrap_or_default();
+        // A release of specials lists no episode and holds none.
+        if imported_grabs.iter().any(|(_, eps)| eps.is_empty()) {
+            let anchors = match series::get_by_id(db, series_id).await {
+                Ok(Some(row)) => crate::services::grab_commit::series_anchors(&row),
+                _ => Default::default(),
+            };
+            imported_grabs.retain(|(name, eps)| {
+                !eps.is_empty() || !media::is_special_release_for(name, &anchors)
+            });
+        }
         ReleaseNames {
             records: episode_tags::file_records_for_series(db, series_id)
                 .await
                 .unwrap_or_default(),
-            imported_grabs: grabbed_torrents::imported_grabs_for_series(db, series_id)
+            imported_grabs,
+            grab_titles: grabbed_torrents::titles_for_series(db, series_id)
                 .await
-                .unwrap_or_default(),
+                .ok(),
         }
     }
 
@@ -145,19 +209,197 @@ impl ReleaseNames {
             .find(|r| r.state == "completed" && !r.file_name.is_empty())
     }
 
-    /// A history row that names this file (by stem: a script may have
-    /// changed its container). Every release of an episode lands under one
-    /// name, so a `completed` row goes before a replaced or removed one.
+    /// The history row that names this file ([`row_of_file`]).
     fn names(&self, file: &media::EpisodeFile) -> Option<&episode_tags::FileRecord> {
-        let stem = stem_of(&file.filename);
-        let naming = || {
-            self.records(file.episode_number)
-                .iter()
-                .filter(|r| !r.release_title.is_empty() && stem_of(&r.file_name) == stem)
+        let rows = self.records(file.episode_number).iter();
+        row_of_file(rows, &file.filename, file.size_bytes)
+    }
+
+    /// The group of the release `file` came from, empty for a file that is
+    /// on record under its own name only.
+    pub(crate) fn group_of(&self, file: &media::EpisodeFile) -> String {
+        let base = file.filename.rsplit('/').next().unwrap_or(&file.filename);
+        let Some(row) = self
+            .names(file)
+            .filter(|r| r.release_title != base && r.release_title != stem_of(base))
+        else {
+            return String::new();
         };
-        naming()
-            .find(|r| r.state == "completed")
-            .or_else(|| naming().next())
+        if !row.release_group.is_empty() {
+            return row.release_group.clone();
+        }
+        crate::services::source_filename::classify_filename(&row.release_title)
+            .release_group
+            .unwrap_or_default()
+    }
+
+    /// The history rows that name the file at `path` as `episode` under a
+    /// release that is not the file's own name, and may be an import's.
+    ///
+    /// The library scan and Reclassify file what they find in an episode's
+    /// place under that episode's release ([`Self::release_of`]), which is no
+    /// word on what the file is, or under its own name or path. Their rows say
+    /// who wrote them, except those older than that mark.
+    fn under_a_release(
+        &self,
+        path: &str,
+        episode: i32,
+    ) -> impl Iterator<Item = &episode_tags::FileRecord> {
+        let stem = stem_of(path);
+        self.records(episode).iter().filter(move |r| {
+            // Its own name in this container, or in the one on record.
+            let own_names = [base_of(path), base_of(&r.file_name), stem];
+            stem_of(&r.file_name) == stem
+                && r.written_by != "scan"
+                && !r.release_title.is_empty()
+                && !own_names.contains(&base_of(&r.release_title))
+        })
+    }
+
+    /// Whether a person said in Library Import that this file is the series'.
+    /// A row that has ended says it too: Undo puts the same file back. Which
+    /// episode it is they did not say, so where the name leaves that open the
+    /// file is still not to be taken for the one it reads as.
+    ///
+    /// The file keeps the name it came with, and another season's can have
+    /// the same (`Overlord - 05.mkv`, in another folder or put there later),
+    /// so the size has to be the picked file's. Whatever deletes or replaces
+    /// by this needs `media::scan_series_folder`: a names-only scan has no
+    /// sizes, and a link whose drive is gone has none either.
+    pub(crate) fn picked_by_hand(&self, file: &media::EpisodeFile) -> bool {
+        self.picks_of_its_name(file)
+            .any(|r| u64::try_from(r.size_bytes) == Ok(file.size_bytes))
+    }
+
+    /// [`Self::picked_by_hand`] by the name alone, for a names-only scan.
+    pub(crate) fn picked_by_its_name(&self, file: &media::EpisodeFile) -> bool {
+        self.picks_of_its_name(file).next().is_some()
+    }
+
+    /// None for a `.strm` stub: two of one name are often equally long.
+    fn picks_of_its_name<'a>(
+        &'a self,
+        file: &'a media::EpisodeFile,
+    ) -> impl Iterator<Item = &'a episode_tags::FileRecord> {
+        let stem = stem_of(&file.filename);
+        let is_stub = media::is_stream_stub(&file.filename);
+        self.records(file.episode_number)
+            .iter()
+            .filter(move |r| !is_stub && r.picked_by_hand && stem_of(&r.file_name) == stem)
+    }
+
+    /// True when an import of the series may have left this file, by the
+    /// history.
+    pub(crate) fn imported(&self, file: &media::EpisodeFile) -> bool {
+        self.release_on_record(file).is_some()
+    }
+
+    /// The release the history has this file under, by a row that may be an
+    /// import's.
+    pub(crate) fn release_on_record(&self, file: &media::EpisodeFile) -> Option<&str> {
+        self.under_a_release(&file.filename, file.episode_number)
+            .next()
+            .map(|row| row.release_title.as_str())
+    }
+
+    /// Whether an import wrote `row`, one of [`Self::under_a_release`]'s.
+    ///
+    /// One with no mark can be the scan's, which writes no group, where a
+    /// grab's row has its release's. Without one it counts where its title is
+    /// no grab's and no other file's: Library Import's, which keeps the name
+    /// the file came with. The scan's row outlives the grab (its pack handed
+    /// to another series, its blocklist entry removed), so the other files are
+    /// asked too.
+    fn is_an_imports(&self, row: &episode_tags::FileRecord) -> bool {
+        row.written_by == "import"
+            || !row.release_group.is_empty()
+            || self
+                .grab_titles
+                .as_ref()
+                .is_some_and(|titles| !titles.contains(&row.release_title))
+                && !self.is_shared(row)
+    }
+
+    /// The episode list of each imported grab of the row's release.
+    fn episodes_grabbed<'a>(
+        &'a self,
+        row: &'a episode_tags::FileRecord,
+    ) -> impl Iterator<Item = &'a [i32]> {
+        self.imported_grabs
+            .iter()
+            .filter(|(title, _)| *title == row.release_title)
+            .map(|(_, episodes)| episodes.as_slice())
+    }
+
+    /// Whether the history has another file under the row's release.
+    fn is_shared(&self, row: &episode_tags::FileRecord) -> bool {
+        self.records.values().flatten().any(|r| {
+            r.release_title == row.release_title && stem_of(&r.file_name) != stem_of(&row.file_name)
+        })
+    }
+
+    /// [`Self::imported`] by a row only an import can have written, for a
+    /// file whose name leaves its episode open. Once the import's file is
+    /// gone, what has its name can be another, so then the size has to be the
+    /// file's too. A pack's row has the pack's, and two stubs are often equally
+    /// long.
+    pub(crate) fn imported_for_sure(&self, file: &media::EpisodeFile) -> bool {
+        let episode = file.episode_number;
+        let is_back = |row: &episode_tags::FileRecord| {
+            file.size_bytes > 0
+                && u64::try_from(row.size_bytes) == Ok(file.size_bytes)
+                && !media::is_stream_stub(&file.filename)
+        };
+        self.under_a_release(&file.filename, episode)
+            .any(|row| self.is_an_imports(row) && (row.state == "completed" || is_back(row)))
+    }
+
+    /// Whether the file at `path` is the one an import left for `episode`,
+    /// whatever the scan reads off its name, asked before it is replaced.
+    ///
+    /// Only a row that still stands counts: a `removed` or `replaced` one
+    /// says that Ryokan's file is gone, and what has its name now is
+    /// another. A row with no mark and no group is known by its grab, where
+    /// that is of this one episode. An old batch's list says nothing: it can
+    /// be empty, or the whole series.
+    pub(crate) fn is_the_import(&self, path: &str, episode: i32) -> bool {
+        self.under_a_release(path, episode).any(|row| {
+            let of_this_one = || {
+                let mut grabbed = self.episodes_grabbed(row).peekable();
+                grabbed.peek().is_some()
+                    && grabbed.all(|episodes| episodes == [episode])
+                    && !self.is_shared(row)
+            };
+            row.state == "completed" && (self.is_an_imports(row) || of_this_one())
+        })
+    }
+
+    /// Whether another file than the one at `path` is there `now` that an
+    /// import left for `episode`.
+    pub(crate) fn has_another_import(
+        &self,
+        episode: i32,
+        path: &str,
+        now: &[media::EpisodeFile],
+    ) -> bool {
+        now.iter().any(|f| {
+            stem_of(&f.filename) != stem_of(path) && self.is_the_import(&f.filename, episode)
+        })
+    }
+
+    /// Whether `file` is called exactly as an import of its episode was,
+    /// container included.
+    pub(crate) fn has_the_recorded_name(&self, file: &media::EpisodeFile) -> bool {
+        let base = |path: &str| path.rsplit(['/', '\\']).next().map(String::from);
+        let own = base(&file.filename);
+        self.records(file.episode_number)
+            .iter()
+            .any(|r| r.written_by != "scan" && base(&r.file_name) == own)
+    }
+
+    /// Whether the file is the series' whatever its name says of the show.
+    pub(crate) fn is_the_series(&self, file: &media::EpisodeFile) -> bool {
+        self.picked_by_hand(file) || self.imported_for_sure(file)
     }
 
     /// True when the file Ryokan imported for the episode is known to be
@@ -203,11 +445,7 @@ impl ReleaseNames {
         self.imported_grabs
             .iter()
             .find(|(_, eps)| eps.contains(&episode))
-            .or_else(|| {
-                self.imported_grabs
-                    .iter()
-                    .find(|(name, eps)| eps.is_empty() && !media::is_special_release(name))
-            })
+            .or_else(|| self.imported_grabs.iter().find(|(_, eps)| eps.is_empty()))
             .map(|(name, _)| name.as_str())
     }
 }
@@ -228,10 +466,18 @@ struct PendingClassification {
     /// or empty. Preferred as the L1 input: the import renames files
     /// without release tags, and the renamed file classifies as unknown.
     original_torrent_name: String,
-    /// The span's episodes that need a row, each with whether a tag row
-    /// exists (update it, else `record_grab` + `mark_completed`). Pinned and
-    /// confidently classified episodes are left out.
-    episodes_to_write: Vec<(i32, bool)>,
+    /// The file's size and modification time when it was listed.
+    stamp: FileStamp,
+    /// The span's episodes that need a row, each with its tag row as it was
+    /// listed, `None` for one with no row. Pinned and confidently
+    /// classified episodes are left out.
+    episodes_to_write: Vec<(i32, Option<episode_tags::EpisodeQualityTag>)>,
+}
+
+type FileStamp = (u64, Option<std::time::SystemTime>);
+
+fn file_stamp(meta: &std::fs::Metadata) -> FileStamp {
+    (meta.len(), meta.modified().ok())
 }
 
 /// Classify every tracked series' video files that lack a confident tag
@@ -245,8 +491,10 @@ struct PendingClassification {
 /// Locking: enumeration holds `POST_PROC_LOCK` so the work list is a
 /// consistent snapshot. The lock is released before ffprobe, which can take
 /// hundreds of ms a file and would otherwise stall the one-minute
-/// post-processing loop. An import landing between classify and persist
-/// leaves one row briefly stale, fixed by the next scan.
+/// post-processing loop. So a grab or an import can come between the
+/// listing and the write, minutes later on a slow disk: a verdict is
+/// written only while its file is the one listed and the episode's row
+/// still says what it said then. A dropped one is left to the next scan.
 pub async fn scan_library_for_unclassified(state: &AppState) -> LibraryClassifyReport {
     scan_for_unclassified(state, None).await
 }
@@ -276,6 +524,12 @@ async fn scan_for_unclassified(
             None => return report,
         };
         if cfg.media_root.is_empty() {
+            return report;
+        }
+        // Read as the library, the empty folder an unmounted share leaves
+        // says every file is gone.
+        if !library_root::media_root_is_there(&state.db, &cfg).await {
+            library_root::warn_not_there(&state.db, &cfg).await;
             return report;
         }
 
@@ -312,7 +566,8 @@ async fn scan_for_unclassified(
             let disk_files = media::scan_series_folder(&cfg.media_root, &row.folder_name).await;
             let series_root = Path::new(&cfg.media_root).join(&row.folder_name);
             // The series' own files and those whose season is unclear,
-            // never another season's (`own_season`).
+            // never another season's nor a special numbered like an episode
+            // (`own_season`).
             let files = crate::services::own_season::read_files(
                 &state.db,
                 row.id,
@@ -320,7 +575,8 @@ async fn scan_for_unclassified(
                 disk_files.clone(),
             )
             .await;
-            let present = files.present();
+            let files = crate::services::own_season::surest_first(&state.db, row.id, files).await;
+            let present = files.own_or_maybe();
             settle_rows_with_no_download(state, &cfg, row, Some(&series_root), &present, dead_rows)
                 .await;
             let mut existing = episode_tags::get_for_series(&state.db, row.id)
@@ -336,9 +592,16 @@ async fn scan_for_unclassified(
 
             // An imported episode whose file is gone would otherwise keep
             // reading as downloaded and never be searched again.
-            let gone =
-                forget_files_that_are_gone(state, row, &series_root, &present, &existing, &names)
-                    .await;
+            let gone = forget_files_that_are_gone(
+                state,
+                &cfg,
+                row,
+                &series_root,
+                &present,
+                &existing,
+                &names,
+            )
+            .await;
             for episode in gone {
                 existing.remove(&episode);
             }
@@ -347,15 +610,41 @@ async fn scan_for_unclassified(
             }
             report.series_scanned += 1;
 
-            // A tag row says the episode is here, so another season's file
-            // (`present` past `files.own`) never writes one.
+            // Where several files read as one episode, its row is about one
+            // whose name says it is the episode, not about the `Picture
+            // Drama 02` beside it. A commentary's name says so too, and it
+            // leaves the row to a `02.mkv`.
+            let mut copies: HashMap<i32, usize> = HashMap::new();
+            for ep in files.held().flat_map(|f| f.episodes()) {
+                *copies.entry(ep).or_default() += 1;
+            }
+            let shared: Vec<media::EpisodeFile> = files
+                .held()
+                .filter(|f| f.episodes().any(|ep| copies[&ep] > 1))
+                .cloned()
+                .collect();
+            let (mut named, doubtful) = if shared.is_empty() {
+                Default::default()
+            } else {
+                super::split_by_own_name(&state.db, row, shared).await
+            };
+            named.retain(|f| !f.is_commentary());
+
+            // Another season's file and a special's are not in `held`. One
+            // that may yet turn out to be keeps a row that is there and
+            // writes none: a tag row says the episode is here.
             let own_files = files.own.len();
-            for (at, file) in present.iter().enumerate() {
+            for (at, file) in files.held().enumerate() {
+                if files.is_undecided(file) {
+                    report.files_undecided += 1;
+                    continue;
+                }
                 report.files_scanned += 1;
 
                 // An episode needs a row when it has none, or an empty or
                 // "unknown" source the full pipeline has not tried yet.
-                // Pinned rows are never touched. `needs_review` is not
+                // Pinned rows are never touched, nor is a download's: it
+                // describes a file that is not here yet. `needs_review` is not
                 // checked on purpose: an unknown row in review holds no
                 // user decision (resolving it pins the row). A
                 // multi-episode file is picked up when any episode needs a
@@ -364,7 +653,9 @@ async fn scan_for_unclassified(
                     match existing.get(&ep) {
                         None => true,
                         Some(t) => {
-                            if t.manual_override {
+                            let downloading = t.state == "grabbed"
+                                && !dead_rows.iter().any(|d| d.episode_number == ep);
+                            if t.manual_override || downloading {
                                 return false;
                             }
                             let src = t.source.trim();
@@ -392,14 +683,17 @@ async fn scan_for_unclassified(
                             let stem = stem_of(&recorded.file_name);
                             disk_files.iter().any(|f| stem_of(&f.filename) == stem)
                         });
-                if !replaced_by_hand && !file.episodes().any(needs_row) {
+                let is_doubtful = doubtful.iter().any(|f| f.filename == file.filename);
+                let writes_row =
+                    |ep: i32| needs_row(ep) && !(is_doubtful && named.iter().any(|f| f.holds(ep)));
+                if !replaced_by_hand && !file.episodes().any(writes_row) {
                     continue;
                 }
 
                 let file_path = series_root.join(&file.filename);
-                if !file_path.exists() {
+                let Ok(meta) = std::fs::metadata(&file_path) else {
                     continue;
-                }
+                };
 
                 let title = Path::new(&file.filename)
                     .file_name()
@@ -426,11 +720,12 @@ async fn scan_for_unclassified(
                     file_path,
                     title,
                     original_torrent_name,
+                    stamp: file_stamp(&meta),
                     episodes_to_write: file
                         .episodes()
-                        .filter(|ep| replaced_by_hand || needs_row(*ep))
+                        .filter(|ep| replaced_by_hand || writes_row(*ep))
                         // A hand-replaced file's rows were cleared above.
-                        .map(|ep| (ep, !replaced_by_hand && existing.contains_key(&ep)))
+                        .map(|ep| (ep, existing.get(&ep).filter(|_| !replaced_by_hand).cloned()))
                         .collect(),
                 });
             }
@@ -460,56 +755,54 @@ async fn scan_for_unclassified(
         };
         let classify_title = item.classify_title();
 
-        // One verdict per file, written to each episode in its list. A
-        // missing row is inserted through `record_grab` (an upsert) and
-        // completed, since `update_classification` only updates. The size
-        // is read only when a row is inserted (0 on failure).
-        let file_size = if item.episodes_to_write.iter().any(|(_, exists)| !exists) {
-            tokio::fs::metadata(&item.file_path)
-                .await
-                .map(|m| m.len() as i64)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let imported_basename = item
+        // The file may have been replaced or recycled during the probe,
+        // and the verdict is then the old one's.
+        let as_listed = tokio::fs::metadata(&item.file_path)
+            .await
+            .is_ok_and(|now| file_stamp(&now) == item.stamp);
+        if !as_listed {
+            continue;
+        }
+        let library_name = item
             .file_path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(classify_title)
-            .to_string();
-        for (ep, row_exists) in item.episodes_to_write.iter().copied() {
-            if !row_exists {
-                let _ = episode_tags::record_grab(
-                    &state.db,
-                    item.series_id,
-                    ep,
-                    &result,
-                    classify_title,
-                    "",
-                    file_size,
-                    is_batch,
-                )
-                .await;
-                let _ = episode_tags::mark_completed(&state.db, item.series_id, &[ep]).await;
-                // `record_grab` leaves the attempt stamp NULL (grab-time
-                // rows want a retry), so stamp it: the next sweep skips an
-                // unknown verdict.
-                let _ = episode_tags::stamp_classification_attempted(&state.db, item.series_id, ep)
-                    .await;
-                let _ = episode_tags::mark_grab_history_completed(
-                    &state.db,
-                    item.series_id,
-                    ep,
-                    &imported_basename,
-                    file_size,
-                )
-                .await;
-            } else {
-                // Stamps classification_attempted_at itself.
-                let _ = episode_tags::update_classification(&state.db, item.series_id, ep, &result)
-                    .await;
+            .unwrap_or(classify_title);
+
+        // One verdict per file, written to each episode in its list.
+        let mut written: Vec<i32> = Vec::new();
+        for (ep, listed) in &item.episodes_to_write {
+            let wrote = match listed {
+                Some(row) => {
+                    episode_tags::update_classification(
+                        &state.db,
+                        item.series_id,
+                        *ep,
+                        &result,
+                        row,
+                    )
+                    .await
+                }
+                None => {
+                    episode_tags::record_file_on_disk(
+                        &state.db,
+                        item.series_id,
+                        *ep,
+                        &result,
+                        classify_title,
+                        library_name,
+                        item.stamp.0 as i64,
+                        is_batch,
+                    )
+                    .await
+                }
+            };
+            if wrote.unwrap_or(false) {
+                written.push(*ep);
             }
+        }
+        if written.is_empty() {
+            continue;
         }
 
         report.files_classified += 1;
@@ -518,12 +811,12 @@ async fn scan_for_unclassified(
             // Off by default in the event matrix: one sweep can flip dozens
             // of rows.
             let verdict = result.label();
-            for (ep, _) in item.episodes_to_write.iter().copied() {
+            for ep in written {
                 crate::services::notifications::emit_classifier_needs_review(
                     state,
                     item.series_id,
                     ep,
-                    result.confidence as i32,
+                    result.confidence,
                     &verdict,
                 )
                 .await;
@@ -577,6 +870,24 @@ pub(crate) fn folder_read_whole(dir: &Path, depth: usize) -> bool {
     true
 }
 
+/// Whether a scan of a series' folder that found no file for an episode
+/// shows there is none: the media root is a folder, and the series' own is
+/// either absent (`None`: the series has none yet) or was listed whole. Only
+/// under a media root that `library_root::media_root_is_there`.
+pub(crate) async fn folder_is_known(media_root: &str, series_root: Option<&Path>) -> bool {
+    let media_root = std::path::PathBuf::from(media_root);
+    let root = series_root.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        media_root.is_dir()
+            && match &root {
+                None => true,
+                Some(root) => library_root::series_folder_says_all(root),
+            }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Put right a series' `grabbed` rows that nothing is downloading for
 /// (`episode_tags::grabbed_rows_with_no_download`). Every search skips an
 /// episode that reads as downloading, so such a row would keep it from
@@ -591,7 +902,8 @@ pub(crate) fn folder_read_whole(dir: &Path, depth: usize) -> bool {
 /// * A file holds the episode: the row goes back to the file it
 ///   displaced, or is dropped for the scan to write again from the file
 ///   under the release the history names for it. A pinned row keeps its
-///   classification and becomes `completed`.
+///   classification and becomes `completed`, under the release it
+///   displaced if it did.
 /// * No file holds it: the row fails when a grab of its release failed
 ///   or was imported without it, and is undone like a cancelled grab's
 ///   otherwise. Nothing is given back to a file that is not there.
@@ -609,24 +921,7 @@ async fn settle_rows_with_no_download(
     if dead_rows.is_empty() {
         return;
     }
-    let media_root = std::path::PathBuf::from(&cfg.media_root);
-    let root = series_root.map(Path::to_path_buf);
-    let folder_known = tokio::task::spawn_blocking(move || {
-        media_root.is_dir()
-            && match &root {
-                None => true,
-                // Not there at all is known. A link that leads nowhere
-                // is there, and may be a mount that dropped: listing it
-                // fails, like any folder that cannot be read.
-                Some(root) => match std::fs::symlink_metadata(root) {
-                    Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-                    Ok(_) => folder_read_whole(root, 0),
-                },
-            }
-    })
-    .await
-    .unwrap_or(false);
-    if !folder_known {
+    if !folder_is_known(&cfg.media_root, series_root).await {
         return;
     }
     let mut settled: Vec<i32> = Vec::new();
@@ -637,6 +932,13 @@ async fn settle_rows_with_no_download(
         let ep = dead.episode_number;
         let written = if present.iter().any(|f| f.holds(ep)) {
             if dead.pinned {
+                let _ = episode_tags::give_back_displaced_tag(
+                    &state.db,
+                    row.id,
+                    &dead.release_title,
+                    ep,
+                )
+                .await;
                 let _ = episode_tags::mark_completed(&state.db, row.id, &[ep]).await;
             }
             episode_tags::clear_grab_rows_for_removal(
@@ -648,6 +950,9 @@ async fn settle_rows_with_no_download(
             .await
         } else {
             let _ = episode_tags::forget_displaced_tag(&state.db, row.id, ep).await;
+            // Its history says so too, or the next start would give the
+            // row back to the file.
+            let _ = episode_tags::mark_file_history_removed(&state.db, row.id, ep).await;
             if dead.behind_imported || dead.behind_failed {
                 episode_tags::mark_grab_failed_for_episodes(
                     &state.db,
@@ -695,12 +1000,15 @@ async fn settle_rows_with_no_download(
 ///
 /// Only when it can be shown: the history names a file the import left (a
 /// download finished with post-processing off has no library file by
-/// design), no file in `present` holds the episode, and the folder was read
-/// whole. A folder that is missing or unreadable says nothing (an unmounted
-/// share looks the same). A pinned row keeps its classification. The grab's
+/// design), no file in `present` holds the episode, and the series' folder is
+/// absent or was read whole. A pinned row keeps its classification. The grab's
 /// own row is left alone: its download may still be seeding.
+///
+/// The media root is looked at again: a share that drops during the scan takes
+/// every series folder with it.
 async fn forget_files_that_are_gone(
     state: &AppState,
+    cfg: &config::Config,
     row: &series::Series,
     series_root: &Path,
     present: &[media::EpisodeFile],
@@ -720,10 +1028,10 @@ async fn forget_files_that_are_gone(
         return gone;
     }
     let root = series_root.to_path_buf();
-    let read_whole = tokio::task::spawn_blocking(move || folder_read_whole(&root, 0))
+    let says_all = tokio::task::spawn_blocking(move || library_root::series_folder_says_all(&root))
         .await
         .unwrap_or(false);
-    if !read_whole {
+    if !says_all || !library_root::media_root_is_there(&state.db, cfg).await {
         return Vec::new();
     }
     gone.sort_unstable();
@@ -958,6 +1266,45 @@ mod tests {
         assert_eq!(report.files_scanned, 0);
     }
 
+    /// A Picture Drama reads as an episode by its number. Beside that
+    /// episode's file, whichever is scanned last, the row is about the
+    /// episode's.
+    #[tokio::test]
+    async fn an_episode_is_tagged_from_its_own_file_and_not_a_special_s() {
+        let db = crate::test_support::in_memory_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let media_root = dir.path().to_string_lossy().into_owned();
+        sqlx::query(
+            "INSERT INTO config (id, media_root, post_processing_mode) VALUES (1, ?, 'hardlink')",
+        )
+        .bind(&media_root)
+        .execute(&db)
+        .await
+        .unwrap();
+        let series_id = crate::test_support::seed_series(&db, 1, "Princess Principal").await;
+        let folder = dir.path().join("Princess Principal");
+        std::fs::create_dir_all(folder.join("Season 01")).unwrap();
+        let episode = "[HorribleSubs] Princess Principal - 02 [1080p].mkv";
+        // Only a special for episode 3: it is still counted, as before.
+        for name in [
+            episode,
+            "Season 01/[Kametsu] Princess Principal Picture Drama - 02 (BD 1080p Hi10 FLAC) [3D80A3AA].mkv",
+            "Season 01/[Kametsu] Princess Principal Picture Drama - 03 (BD 1080p Hi10 FLAC).mkv",
+        ] {
+            std::fs::write(folder.join(name), b"video").unwrap();
+        }
+        let scanned = media::scan_series_folder(&media_root, "Princess Principal").await;
+        assert_eq!(scanned.len(), 3, "{scanned:?}");
+
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let report = scan_series_for_unclassified(&state, series_id).await;
+        assert_eq!(report.files_classified, 2);
+
+        let tags = episode_tags::get_for_series(&db, series_id).await.unwrap();
+        assert_eq!(tags[&2].release_title, episode);
+        assert!(tags.contains_key(&3));
+    }
+
     /// The sweep classifies several files at once, yet writes their rows
     /// in the folder's order, each with its own file's verdict.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1023,6 +1370,115 @@ mod tests {
         for (ep, tag) in &written {
             let want = if ep % 2 == 1 { "1080p" } else { "720p" };
             assert!(tag.contains(want), "episode {ep} tagged {tag}");
+        }
+    }
+
+    // ── files that are gone ───────────────────────────────────────────
+
+    /// The share drops after the scan found the library there, and every
+    /// series folder is gone with it.
+    #[tokio::test]
+    async fn a_share_that_drops_during_the_scan_forgets_no_file() {
+        const NAME: &str = "Show - S01E01.mkv";
+        let disk = tempfile::TempDir::new().unwrap();
+        let root = disk.path().join("library");
+        std::fs::create_dir_all(root.join("Show")).unwrap();
+        let db = crate::test_support::in_memory_pool().await;
+        // The folder last taken for the library is kept on this row.
+        sqlx::query("INSERT INTO config (id) VALUES (1)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let id = crate::test_support::seed_series(&db, 1, "Show").await;
+        let unknown = source::ClassificationResult::unknown();
+        episode_tags::record_file_on_disk(&db, id, 1, &unknown, NAME, NAME, 1, false)
+            .await
+            .unwrap();
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let cfg = config::Config {
+            media_root: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        let existing = episode_tags::get_for_series(&db, id).await.unwrap();
+        let names = ReleaseNames::load(&db, id).await;
+        let forget = async || {
+            let folder = root.join("Show");
+            forget_files_that_are_gone(&state, &cfg, &row, &folder, &[], &existing, &names).await
+        };
+        assert!(library_root::media_root_is_there(&db, &cfg).await);
+
+        let away = disk.path().join("away");
+        std::fs::rename(&root, &away).unwrap();
+        assert_eq!(forget().await, Vec::<i32>::new());
+        // The mount point it leaves.
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(forget().await, Vec::<i32>::new());
+        assert!(episode_tags::is_completed(&db, id, 1).await);
+
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::rename(&away, &root).unwrap();
+        std::fs::remove_dir(root.join("Show")).unwrap();
+        assert_eq!(forget().await, [1]);
+    }
+
+    // ── who wrote a history row ───────────────────────────────────────
+
+    /// The scan's row names the release a file likely is, and says nothing of
+    /// whether Ryokan put it there. An import that lands under the same name
+    /// makes the row its own.
+    #[tokio::test]
+    async fn only_an_imports_row_makes_a_file_ryokans_own() {
+        const RELEASE: &str = "Show (BD 1080p)";
+        const NAME: &str = "Show - S01E05.mkv";
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, 1, "Show").await;
+        crate::test_support::seed_grabbed_torrent(&db, id, "h", RELEASE, &[4, 5]).await;
+        let file = media::EpisodeFile::at(NAME).unwrap();
+        let is_ours = async || {
+            let names = ReleaseNames::load(&db, id).await;
+            assert_eq!(names.release_of(&file), Some(RELEASE));
+            [
+                names.imported(&file),
+                names.imported_for_sure(&file),
+                names.is_the_import(NAME, 5),
+                names.has_the_recorded_name(&file),
+            ]
+        };
+        let unknown = source::ClassificationResult::unknown();
+        episode_tags::record_file_on_disk(&db, id, 5, &unknown, RELEASE, NAME, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(is_ours().await, [false; 4]);
+
+        let landed = episode_tags::LandedFile {
+            release_title: RELEASE,
+            release_group: "",
+            quality_tag: "BD-1080p",
+            file_name: NAME,
+            size_bytes: 1,
+            is_batch: false,
+        };
+        for _ in 0..2 {
+            episode_tags::complete_grab_history(&db, id, 5, &landed)
+                .await
+                .unwrap();
+            assert_eq!(is_ours().await, [true; 4]);
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episode_grab_history")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // Once the file is gone, another can have its name. An older
+        // version's row can be the scan's.
+        for sql in [
+            "UPDATE episode_grab_history SET state = 'removed'",
+            "UPDATE episode_grab_history SET state = 'completed', written_by = ''",
+        ] {
+            sqlx::query(sql).execute(&db).await.unwrap();
+            assert_eq!(is_ours().await, [true, false, false, true], "{sql}");
         }
     }
 }

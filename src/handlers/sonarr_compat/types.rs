@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::handlers::arr_shared::AlternateTitle;
+
 // ── Sonarr-compatible types ────────────────────────────────────────────────
 
 #[derive(Serialize, Clone)]
@@ -12,8 +14,10 @@ use serde::{Deserialize, Serialize};
 pub struct SonarrSeries {
     pub id: i64,
     pub title: String,
+    pub alternate_titles: Vec<AlternateTitle>,
     pub sort_title: String,
     pub status: String,
+    pub ended: bool,
     pub overview: String,
     pub network: String,
     pub air_time: String,
@@ -37,7 +41,6 @@ pub struct SonarrSeries {
     pub first_aired: String,
     pub series_type: String,
     pub clean_title: String,
-    pub imdb_id: String,
     pub title_slug: String,
     pub certification: String,
     pub genres: Vec<String>,
@@ -54,6 +57,7 @@ pub struct SonarrSeries {
 pub struct SonarrImage {
     pub cover_type: String,
     pub url: String,
+    pub remote_url: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -159,8 +163,8 @@ pub struct UpdateSeriesBody {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommandBody {
     pub name: Option<String>,
-    #[serde(rename = "seriesId")]
     pub series_id: Option<i64>,
 }

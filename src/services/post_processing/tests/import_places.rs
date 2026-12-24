@@ -3,13 +3,14 @@
 //! mocked.
 
 use crate::services::download_client::{DownloadClient, DownloadItemState};
-use crate::services::post_processing;
+use crate::services::{anibridge, post_processing};
+use crate::test_support::{THE_OUTCAST_2, make_sequel};
 use std::sync::Arc;
 
 use super::POST_PROC_TEST_SERIALIZER;
 use super::import_guards::{
-    OLD_BODY, ScriptedClient, cache_detail, landed, library_bodies, run_recording_deletes, seeding,
-    write_library_episode,
+    OLD_BODY, ScriptedClient, cache_detail, import_whole_episodes, landed, library_bodies,
+    run_recording_deletes, seeding, write_library_episode,
 };
 use super::run_once::{
     ImportFixture, install_pool, seed_import_fixture, state_and_reason, write_sources,
@@ -154,11 +155,120 @@ async fn a_missing_media_root_never_fails_what_waits_for_it() {
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
 }
 
-/// The root is looked for before each file. A share that drops mid-pack is
-/// not made again on the local disk. Here the root goes away once the
-/// first file has landed.
+/// "Show Title" with episodes 1 and 2 in the library and on record, and a
+/// finished download of episode 3. The media root is a folder that can be
+/// moved away. Returns it and the season folder.
+async fn library_with_a_waiting_download(
+    label: &str,
+) -> (ImportFixture, std::path::PathBuf, std::path::PathBuf) {
+    use crate::models::{episode_tags, grabbed_torrents};
+
+    let files = ["[G] Show Title - 03.mkv"];
+    let fx = seed_import_fixture(label, "[G] Show Title - 03", &[3], false, &files).await;
+    write_sources(&fx, &files);
+    let root = fx.media_root.path().join("nas").join("anime");
+    let season = root.join("Show Title").join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    set_media_root(&fx, &root).await;
+    for episode in [1, 2] {
+        let release = format!("[G] Show Title - {episode:02}");
+        let name = format!("Show Title - S01E{episode:02}.mkv");
+        std::fs::write(season.join(&name), OLD_BODY).unwrap();
+        let size = OLD_BODY.len() as i64;
+        let class = crate::services::source::classify_release_sync(&release, None);
+        let grab =
+            grabbed_torrents::record_grab(&fx.db, &name, &release, fx.series_id, &[episode], false)
+                .await
+                .unwrap()
+                .unwrap();
+        crate::test_support::mark_imported(&fx.db, grab)
+            .await
+            .unwrap();
+        episode_tags::record_grab(
+            &fx.db,
+            fx.series_id,
+            episode,
+            &class,
+            &release,
+            "",
+            size,
+            false,
+        )
+        .await
+        .unwrap();
+        episode_tags::mark_completed(&fx.db, fx.series_id, &[episode])
+            .await
+            .unwrap();
+        episode_tags::mark_grab_history_completed(&fx.db, fx.series_id, episode, &name, size)
+            .await
+            .unwrap();
+    }
+    (fx, root, season)
+}
+
+/// An unmounted share that leaves an empty folder where the media root was:
+/// the import waits rather than landing there, and the classify scan does
+/// not take the episodes on record for gone.
 #[tokio::test]
-async fn a_media_root_that_goes_away_mid_pack_is_not_made_again() {
+async fn an_empty_folder_in_the_librarys_place_takes_no_import() {
+    use crate::models::episode_tags;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, root, season) = library_with_a_waiting_download("rootempty").await;
+    let away = root.with_extension("nas");
+    std::fs::rename(&root, &away).unwrap();
+    std::fs::create_dir(&root).unwrap();
+
+    post_processing::run_once(&fx.state).await;
+    post_processing::scan_series_for_unclassified(&fx.state, fx.series_id).await;
+
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        0,
+        "the import wrote under the mount point"
+    );
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    for episode in [1, 2] {
+        assert!(
+            episode_tags::is_completed(&fx.db, fx.series_id, episode).await,
+            "episode {episode} was written off"
+        );
+    }
+
+    std::fs::remove_dir(&root).unwrap();
+    std::fs::rename(&away, &root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(season.join("Show Title - S01E03.mkv").is_file());
+}
+
+/// A library started over on a new, empty disk. What waits for the library
+/// goes on waiting until the user says the folder is right, then lands in it.
+#[tokio::test]
+async fn a_download_waits_until_an_empty_media_root_is_accepted() {
+    use crate::models::config;
+    use crate::services::library_root;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, root, season) = library_with_a_waiting_download("rootsetagain").await;
+    std::fs::rename(&root, root.with_extension("old")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+
+    let cfg = config::get_config(&fx.db).await.unwrap().unwrap();
+    let shown = library_root::doubted(&fx.db, &cfg).await.unwrap();
+    library_root::accept(&fx.db, &cfg, &shown).await.unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert!(season.join("Show Title - S01E03.mkv").is_file());
+}
+
+/// The root is looked for before each file. A share that drops mid-pack is
+/// not made again on the local disk, and the rest of the pack is imported
+/// once it is back. Here the root goes away once the first file has landed.
+#[tokio::test]
+async fn a_pack_whose_media_root_goes_away_midway_waits_for_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let names: Vec<String> = (1..=40)
         .map(|n| format!("[G] Show Title - {n:02}.mkv"))
@@ -207,15 +317,22 @@ async fn a_media_root_that_goes_away_mid_pack_is_not_made_again() {
                 .count()
         })
         .unwrap_or(0);
-    // What landed stays, and the rest is still in the download, which is
-    // kept.
+    assert!(placed > 0);
     if placed < files.len() {
-        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
-        assert_eq!(
-            crate::models::grabbed_torrents::import_mode(&fx.db, fx.grab_id)
-                .await
-                .as_deref(),
-            Some("partial")
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
+    }
+
+    std::fs::rename(&unmounted, &root).unwrap();
+    post_processing::run_once(&fx.state).await;
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let mode = crate::models::grabbed_torrents::import_mode(&fx.db, fx.grab_id).await;
+    assert_ne!(mode.as_deref(), Some("partial"));
+    let season = root.join("Show Title").join("Season 01");
+    for n in 1..=40 {
+        assert!(
+            season
+                .join(format!("Show Title - S01E{n:02}.mkv"))
+                .is_file()
         );
     }
 }
@@ -398,6 +515,32 @@ async fn a_pack_of_two_series_is_imported_whole_when_every_file_is_filed() {
     assert_eq!(deleted, vec!["bothland".to_string()]);
 }
 
+/// A pack routed at import has rows with no release group. The import knows
+/// it, and only its rows have one (`ReleaseNames::imported_for_sure`).
+#[tokio::test]
+async fn an_import_fills_in_the_group_a_routed_grab_left_out() {
+    use crate::models::episode_tags::record_grab;
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let (fx, other) = two_series_pack("nogroup").await;
+    let unknown = crate::services::source::ClassificationResult::unknown();
+    record_grab(&fx.db, other, 2, &unknown, TWO_SERIES_PACK, "", 0, true)
+        .await
+        .unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert!(other_show_landed(&fx));
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT state, release_group, file_name FROM episode_grab_history WHERE series_id = ?",
+    )
+    .bind(other)
+    .fetch_all(&fx.db)
+    .await
+    .unwrap();
+    let landed = "Other Show - S01E02.mkv";
+    assert_eq!(rows, [("completed".into(), "G".into(), landed.into())]);
+}
+
 /// The pack's own series is removed while it downloads. Its file is
 /// filed nowhere, so the import is partial and the download stays.
 #[tokio::test]
@@ -441,14 +584,15 @@ async fn a_pack_handed_to_a_sibling_keeps_its_download() {
     );
 }
 
-/// A sibling's series folder can't be made (a file sits at its path).
-/// Its file is left behind, so the import is partial and the download
-/// stays.
+/// A sibling's series folder can't be made (a file sits at its path). The
+/// grab waits with the sibling's file, and files it once the folder can be
+/// made.
 #[tokio::test]
-async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
+async fn a_pack_whose_siblings_folder_cannot_be_made_waits_for_it() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let (fx, _other) = two_series_pack("siblingfolder").await;
-    std::fs::write(fx.media_root.path().join("Other Show"), b"not a folder").unwrap();
+    let in_the_way = fx.media_root.path().join("Other Show");
+    std::fs::write(&in_the_way, b"not a folder").unwrap();
 
     let deleted = run_recording_deletes(&fx, "siblingfolder", &TWO_SERIES_FILES).await;
 
@@ -461,9 +605,106 @@ async fn a_pack_whose_siblings_folder_cannot_be_made_keeps_its_download() {
         fx.source_dir.join(TWO_SERIES_FILES[1]).exists(),
         "the sibling's file is still only in the download folder"
     );
-    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
-    assert_eq!(import_mode(&fx).await.as_deref(), Some("partial"));
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "pending");
     assert_eq!(deleted, Vec::<String>::new());
+
+    std::fs::remove_file(&in_the_way).unwrap();
+    post_processing::run_once(&fx.state).await;
+
+    assert!(other_show_landed(&fx), "the sibling's episode landed");
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_ne!(import_mode(&fx).await.as_deref(), Some("partial"));
+}
+
+/// A TV season's grab whose files are in `files`, in a client that is told
+/// to remove what is imported.
+async fn season_grab(
+    hash: &str,
+    title: &str,
+    is_batch: bool,
+    files: &[&str],
+    mode: &str,
+) -> ImportFixture {
+    let fx = seed_import_fixture(hash, title, &[1, 2], is_batch, files).await;
+    for file in files {
+        std::fs::create_dir_all(fx.source_dir.join(file).parent().unwrap()).unwrap();
+    }
+    write_sources(&fx, files);
+    for sql in [
+        "UPDATE series SET format = 'TV', episodes = 2",
+        "UPDATE download_clients SET remove_completed = 1",
+    ] {
+        sqlx::query(sql).execute(&fx.db).await.unwrap();
+    }
+    sqlx::query("UPDATE config SET post_processing_mode = ? WHERE id = 1")
+        .bind(mode)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    fx
+}
+
+/// `Movie 01` comes with its season. Only the download holds the film, so the
+/// episodes land and the download stays, whether the pack was grabbed as one
+/// or for its episodes.
+#[tokio::test]
+async fn a_numbered_film_packed_with_its_season_stays_in_the_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let film = "[Group] Show Title - Movie 01 - Second Title.mkv";
+    let files = [
+        film,
+        "[Group] Show Title - S01E01.mkv",
+        "[Group] Show Title - S01E02.mkv",
+    ];
+    for (mode, is_batch) in [("move", true), ("move", false), ("hardlink", true)] {
+        let hash = format!("seasonfilm{mode}{is_batch}");
+        let title = "[Group] Show Title (Season 1 + Movie) [BD 1080p]";
+        let fx = season_grab(&hash, title, is_batch, &files, mode).await;
+
+        let deleted = run_recording_deletes(&fx, &hash, &files).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(
+            landed(&fx),
+            ["Show Title - S01E01.mkv", "Show Title - S01E02.mkv"],
+            "{hash}"
+        );
+        assert_eq!(
+            import_mode(&fx).await.as_deref(),
+            Some("partial"),
+            "{hash}: counted whole, the client's copy is removed later"
+        );
+        assert_eq!(deleted, Vec::<String>::new(), "{hash}");
+        assert!(fx.source_dir.join(film).is_file(), "{hash}");
+    }
+}
+
+/// A pack's `Specials/` holds what its folder says, each under its own
+/// number: an extra's label before the number does not make it number 1.
+#[tokio::test]
+async fn a_labeled_special_keeps_its_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[Group] Show Title - S01E01.mkv",
+        "[Group] Show Title - S01E02.mkv",
+        "Specials/[Group] Show Title - Mini Anime 02.mkv",
+        "Specials/[Group] Show Title - Mini Anime 03.mkv",
+    ];
+    let title = "[Group] Show Title (Season 1 + Specials) [BD 1080p]";
+    let fx = season_grab("labeledspecials", title, true, &files, "hardlink").await;
+
+    run_recording_deletes(&fx, "labeledspecials", &files).await;
+
+    let mut specials: Vec<String> = std::fs::read_dir(series_dir(&fx).join("Specials"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".mkv"))
+        .collect();
+    specials.sort();
+    assert_eq!(
+        specials,
+        ["Show Title - S00E02.mkv", "Show Title - S00E03.mkv"]
+    );
 }
 
 /// A partial import is recorded in the same statement that marks the grab
@@ -690,7 +931,7 @@ async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
         }})))
         .mount(&anilist)
         .await;
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", anilist.uri()) };
+    let _anilist = crate::services::anilist::api_for_test(anilist.uri());
 
     let hash = "0123456789abcdef0123456789abcdef01234567";
     let title = "[Group] Show Title + Alpha Beta [BD 1080p]";
@@ -770,7 +1011,6 @@ async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
         }
     })
     .await;
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
     let routes = routes.expect("the pack is routed to both series");
     let route_of = |series_id| {
         routes
@@ -810,25 +1050,31 @@ async fn a_picker_pack_with_a_file_left_out_routes_by_the_clients_indices() {
 
 /// A pack of a second and third season numbered through from the first
 /// (`13` on), grabbed for the second with the third in the library: the
-/// third's files go to the third, not past the second's end.
+/// third's files go to the third, not past the second's end. Of another length
+/// than its episodes, they stay in the download and the second's import.
 #[tokio::test]
 async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
-    use crate::models::{metadata_cache, series};
-    use crate::services::anilist::RelatedEntry;
-
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, minutes, routed, lands) in [
+        ("twoseasons", 24, false, true),
+        ("routedbefore", 24, true, true),
+        ("longerfiles", 5, false, false),
+    ] {
+        two_seasons_numbered_through(hash, minutes, routed, lands).await;
+    }
+}
+
+/// `minutes` is how long AniList says the third season's episodes are, and
+/// `routed` whether the grab wrote a route for the second's.
+async fn two_seasons_numbered_through(hash: &str, minutes: i32, routed: bool, lands: bool) {
+    use crate::models::{grabbed_torrents, metadata_cache, series};
+    use crate::services::anilist::{AnimeDetail, RelatedEntry};
+
     let names: Vec<String> = (13..=24)
         .map(|n| format!("[G] Show Title - {n} [1080p].mkv"))
         .collect();
     let files: Vec<&str> = names.iter().map(String::as_str).collect();
-    let fx = seed_import_fixture(
-        "twoseasons",
-        "[G] Show Title II + III [1080p]",
-        &[],
-        true,
-        &files,
-    )
-    .await;
+    let fx = seed_import_fixture(hash, "[G] Show Title II + III [1080p]", &[], true, &files).await;
     write_sources(&fx, &files);
     sqlx::query(
         "UPDATE series SET format = 'TV', episodes = 6, cumulative_prior_episodes = 12 \
@@ -863,13 +1109,31 @@ async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
     metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
         .await
         .unwrap();
-    // Auto-expand asks for the neighbors' details. Nothing here reaches
-    // the network.
-    unsafe { std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9") };
+    let of_third = AnimeDetail {
+        id: 3,
+        duration: Some(minutes),
+        relations: Vec::new(),
+        ..detail
+    };
+    metadata_cache::upsert_provider(&fx.db, 3, None, &of_third)
+        .await
+        .unwrap();
+    if routed {
+        let second = grabbed_torrents::GrabSeriesRoute {
+            grab_id: fx.grab_id,
+            series_id: fx.series_id,
+            file_indices: (0..6).collect(),
+            episode_numbers: (1..=6).collect(),
+            matched_subtitle: String::new(),
+            episode_offset: 12,
+        };
+        grabbed_torrents::record_grab_series_routes(&fx.db, &[second])
+            .await
+            .unwrap();
+    }
 
-    post_processing::run_once(&fx.state).await;
+    import_whole_episodes(&fx).await;
 
-    unsafe { std::env::remove_var("RYOKAN_ANILIST_API_BASE") };
     assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
     let of = |title: &str| -> Vec<String> {
         (1..=6)
@@ -884,13 +1148,185 @@ async fn a_pack_of_two_seasons_numbered_through_lands_in_both() {
         .folder_name;
     let mut in_third: Vec<String> =
         std::fs::read_dir(fx.media_root.path().join(folder).join("Season 01"))
-            .expect("the third season's folder")
+            .into_iter()
+            .flatten()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| name.ends_with(".mkv"))
             .collect();
     in_third.sort();
-    assert_eq!(in_third, of("Show Title III"));
+    if lands {
+        assert_eq!(in_third, of("Show Title III"));
+        return;
+    }
+    assert_eq!(in_third, Vec::<String>::new());
+    assert!(files.iter().all(|name| fx.source_dir.join(name).exists()));
+    assert_eq!(import_mode(&fx).await.as_deref(), Some("partial"));
+    let said: String = sqlx::query_scalar(
+        "SELECT detail FROM logs WHERE message = 'Auto-expand: 6 file(s) in batch \
+         ''[G] Show Title II + III [1080p]'' are numbered as ''Show Title III'' but stay in \
+         the download'",
+    )
+    .fetch_one(&fx.db)
+    .await
+    .unwrap();
+    assert!(
+        said.starts_with("they are about 24 minutes long and its episodes 5;"),
+        "{said}"
+    );
+}
+
+/// A pack of a whole season that AniList has as two entries, grabbed for the
+/// first: each gets its files. This is why the automatic paths take such a
+/// pack (`identify::holds_the_target_and_the_next`).
+#[tokio::test]
+async fn a_pack_of_a_season_in_two_entries_lands_in_both() {
+    use crate::models::metadata_cache;
+    use crate::services::anilist::RelatedEntry;
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // The entry, the season before it, the season's other half, and the
+    // episodes before that in the show and in the season where it is in the
+    // library already.
+    let cases = [
+        (
+            "mushoku",
+            "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]",
+            "[SubsPlease] Mushoku Tensei S2 - {}v2 (1080p).mkv",
+            ("Mushoku Tensei: Jobless Reincarnation Season 2", 12, 23),
+            ("Mushoku Tensei: Jobless Reincarnation Cour 2", 12),
+            (
+                "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+                12,
+                None,
+            ),
+        ),
+        (
+            "jojo",
+            "[HorribleSubs] JoJo's Bizarre Adventure - Stardust Crusaders (1-48) [720p] (Unofficial Batch)",
+            "[G] JoJo's Bizarre Adventure - Stardust Crusaders - {} [720p].mkv",
+            ("JoJo's Bizarre Adventure: Stardust Crusaders", 24, 26),
+            ("JoJo's Bizarre Adventure (TV)", 26),
+            (
+                "JoJo's Bizarre Adventure: Stardust Crusaders - Battle in Egypt",
+                24,
+                None,
+            ),
+        ),
+        (
+            "rezero",
+            "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 (01-25) (1080p) [Batch]",
+            "[Group] Re Zero kara Hajimeru Isekai Seikatsu S2 - {} (1080p).mkv",
+            ("Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season", 13, 25),
+            ("Re:Zero kara Hajimeru Isekai Seikatsu", 25),
+            (
+                "Re:Zero kara Hajimeru Isekai Seikatsu 2nd Season Part 2",
+                12,
+                Some((38, 13)),
+            ),
+        ),
+    ];
+    // A push records the title's numbers as they stand, and a usenet job gets no
+    // routes before its import.
+    for (case, as_titled) in cases
+        .into_iter()
+        .flat_map(|case| [(case, false), (case, true)])
+    {
+        let (hash, pack, file, (title, count, offset), before, (after, rest, in_library)) = case;
+        let hash = format!("{hash}{as_titled}");
+        let names: Vec<String> = (1..=count + rest)
+            .map(|n| file.replace("{}", &format!("{n:02}")))
+            .collect();
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        let recorded: Vec<i32> = (1..=if as_titled { count + rest } else { count }).collect();
+        let fx = seed_import_fixture(&hash, pack, &recorded, true, &files).await;
+        write_sources(&fx, &files);
+        sqlx::query(
+            "UPDATE series SET format = 'TV', episodes = ?, title = ?, title_romaji = ?, \
+             title_english = ?, cumulative_prior_episodes = ?, cumulative_offset_known = 1, \
+             cumulative_offset_source = 'walk' WHERE id = ?",
+        )
+        .bind(count)
+        .bind(title)
+        .bind(title)
+        .bind(title)
+        .bind(offset)
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+        cache_detail(&fx, count).await;
+        let mut detail = metadata_cache::get_by_series_id(&fx.db, fx.series_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail;
+        detail.title_romaji = title.into();
+        detail.title_english = title.into();
+        let related = |id: i64, title: &str, episodes: i32, relation: &str| RelatedEntry {
+            id,
+            id_mal: None,
+            title_romaji: title.to_string(),
+            title_english: title.to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(episodes),
+            relation_type: relation.to_string(),
+            season_year: Some(2020),
+            media_type: "ANIME".to_string(),
+        };
+        detail.relations = vec![
+            related(2, before.0, before.1, "PREQUEL"),
+            related(3, after, rest, "SEQUEL"),
+        ];
+        metadata_cache::upsert(&fx.db, fx.series_id, 1, None, &detail)
+            .await
+            .unwrap();
+        detail.id = 3;
+        metadata_cache::upsert_provider(&fx.db, 3, None, &detail)
+            .await
+            .unwrap();
+
+        if let Some((in_show, in_season)) = in_library {
+            let second = crate::test_support::seed_series(&fx.db, 3, after).await;
+            sqlx::query(
+                "UPDATE series SET format = 'TV', episodes = ?, cumulative_prior_episodes = ?, \
+                 cumulative_offset_known = 1, cumulative_offset_source = 'walk', \
+                 cumulative_offset_season = 2, cumulative_offset_season_prior = ? WHERE id = ?",
+            )
+            .bind(rest)
+            .bind(in_show)
+            .bind(in_season)
+            .bind(second)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        }
+
+        import_whole_episodes(&fx).await;
+
+        assert_eq!(
+            state_and_reason(&fx.db, fx.grab_id).await.0,
+            "imported",
+            "{pack}"
+        );
+        for (anilist_id, count) in [(1, count), (3, rest)] {
+            let landed: Vec<i32> = sqlx::query_scalar(
+                "SELECT t.episode_number FROM episode_quality_tags t \
+                 JOIN series s ON s.id = t.series_id \
+                 WHERE s.anilist_id = ? AND t.state = 'completed' ORDER BY t.episode_number",
+            )
+            .bind(anilist_id)
+            .fetch_all(&fx.db)
+            .await
+            .unwrap();
+            let whole: Vec<i32> = (1..=count).collect();
+            assert_eq!(landed, whole, "{pack}: entry {anilist_id}, {recorded:?}");
+        }
+    }
 }
 
 async fn stamp_unverifiable(fx: &ImportFixture, reason: &str, file_count: usize) {
@@ -1097,6 +1533,41 @@ async fn a_season_that_follows_a_film_keeps_its_own_season_tag() {
     .await
     .unwrap();
     assert_eq!(said, 1);
+}
+
+/// A complete collection grabbed for the first season, each later season
+/// counted from 1 behind a marker that is no tag. The first season lands,
+/// the rest stays in the download, and the release is not blocklisted.
+#[tokio::test]
+async fn a_complete_packs_first_season_lands_and_the_rest_stays() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "[G] Show Title - 01 [720p].mkv",
+        "[G] Show Title - 02 [720p].mkv",
+        "[G] Show Title S2 - 01 [720p].mkv",
+        "[G] Show Title S2 - 02 [720p].mkv",
+        "[G] Show Title S2 - 03 [720p].mkv",
+        "[G] Show Title III - 1 [720p].mkv",
+    ];
+    let title = "[G] Show Title Complete [S01-S03] [720p]";
+    let fx = seed_import_fixture("completepack", title, &[1, 2], true, &files).await;
+    mark_first_season(&fx).await;
+    write_sources(&fx, &files);
+
+    let deleted = run_recording_deletes(&fx, "completepack", &files).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(
+        landed(&fx),
+        vec![
+            "Show Title - S01E01.mkv".to_string(),
+            "Show Title - S01E02.mkv".to_string()
+        ]
+    );
+    assert_eq!(deleted, Vec::<String>::new());
+    for file in files {
+        assert!(fx.source_dir.join(file).exists(), "{file}");
+    }
 }
 
 /// Another season's files are left in the download folder, their only
@@ -1636,6 +2107,105 @@ async fn a_special_grabbed_from_an_episodes_row_gives_the_episode_its_tag_back()
     assert!(of_episode_3.is_empty(), "{of_episode_3:?}");
 }
 
+/// The `.mkv` names in the Specials folder, sorted.
+fn specials_in(fx: &ImportFixture) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(series_dir(fx).join("Specials"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".mkv"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Erai-raws name the OADs of a show `<Show> OAD - 08`. A batch of them
+/// picked by hand for the TV series landed as episodes 1 to 8, over the
+/// episode 8 on disk.
+#[tokio::test]
+async fn a_pack_of_oads_named_after_the_show_replaces_no_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let title = "[Group] Show Title OAD - 01 ~ 08 [1080p][BATCH]";
+    let files = [
+        "[Group] Show Title OAD - 07 [1080p].mkv",
+        "[Group] Show Title OAD - 08 [1080p].mkv",
+    ];
+    // The list a grab made before the pack read as specials holds.
+    let list: Vec<i32> = (1..=8).collect();
+    let fx = seed_import_fixture("oadbatch", title, &list, true, &files).await;
+    write_sources(&fx, &files);
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 25 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 8);
+    fx.seed_grab_tags(title, &list).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+    let specials = specials_in(&fx);
+    assert!(
+        specials.len() == 2 && specials[0].contains("S00E07") && specials[1].contains("S00E08"),
+        "{specials:?}"
+    );
+    // No episode reads as downloading or downloaded by the pack.
+    assert!(fx.tag_states().await.is_empty());
+}
+
+/// One of those OADs, picked from episode 8's own list.
+#[tokio::test]
+async fn an_oad_picked_from_an_episodes_row_is_filed_as_a_special() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let oad = "[Group] Show Title OAD - 08 END [1080p].mkv";
+    let fx = seed_import_fixture("oadfromrow", oad, &[8], false, &[oad]).await;
+    write_sources(&fx, &[oad]);
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 25 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 8);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+    let specials = specials_in(&fx);
+    assert!(
+        specials.len() == 1 && specials[0].contains("S00E08"),
+        "{specials:?}"
+    );
+}
+
+/// Two OVAs in one file, `OVA 01 - 02`, picked from episode 2's own list.
+#[tokio::test]
+async fn an_ova_range_across_a_spaced_dash_replaces_no_episode() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let ova = "[Group] Show Title OVA 01 - 02 [480p].mkv";
+    let fx = seed_import_fixture("ovarange", ova, &[2], false, &[ova]).await;
+    write_sources(&fx, &[ova]);
+    sqlx::query("UPDATE series SET format = 'TV', episodes = 13 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_library_episode(&fx, 2);
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    assert_eq!(library_bodies(&fx), vec![OLD_BODY.to_string()]);
+    let specials = specials_in(&fx);
+    assert!(
+        specials.len() == 1 && specials[0].contains("S00E01"),
+        "{specials:?}"
+    );
+}
+
 /// A special's grab lists no episode. A file with no history is
 /// classified under the newest grab that lists none, which is meant for
 /// old batches: the special is not the release it came from.
@@ -1648,7 +2218,21 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
     let ova = "[A] Show Title - OVA (1080p) [BH10K001].mkv";
     let fx = seed_import_fixture("ovanolist", ova, &[], false, &[]).await;
-    grabbed_torrents::mark_imported(&fx.db, fx.grab_id)
+    crate::test_support::mark_imported(&fx.db, fx.grab_id)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    // A pack of specials whose marker ends the show's name.
+    let oads = "[B] Show Title OAD - 01 ~ 08 [1080p][BATCH]";
+    let id = grabbed_torrents::record_grab(&fx.db, "oadnolist", oads, fx.series_id, &[], true)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::test_support::mark_imported(&fx.db, id)
         .await
         .unwrap();
     write_library_episode(&fx, 4);
@@ -1662,7 +2246,323 @@ async fn a_file_with_no_history_is_not_taken_for_a_specials() {
         .await
         .unwrap()
         .unwrap();
-    grabbed_torrents::mark_imported(&fx.db, id).await.unwrap();
+    crate::test_support::mark_imported(&fx.db, id)
+        .await
+        .unwrap();
     let names = ReleaseNames::load(&fx.db, fx.series_id).await;
     assert_eq!(names.release_of(&files[0]), Some(batch));
+}
+
+/// A library that existed before Ryokan, its files named `<Name with a
+/// number> (<year>) <NN>.mkv` (`Cyborg 009 (1979) 31.mkv` in the
+/// AnimeTosho corpus). The scan read every one as the name's number, so an
+/// upgrade of that one episode retired the whole season.
+#[tokio::test]
+async fn an_upgrade_of_one_episode_keeps_the_other_files_of_a_show_named_with_a_number() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = ["[New] Golgo 13 - 13 (1080p).mkv"];
+    let fx = seed_import_fixture(
+        "golgo13",
+        "[New] Golgo 13 - 13 (1080p)",
+        &[13],
+        false,
+        &files,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET title_romaji = 'Golgo 13', title_english = 'Golgo 13' WHERE id = ?",
+    )
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    write_sources(&fx, &files);
+    let old: Vec<std::path::PathBuf> = (1..=14)
+        .map(|n| write_in_series(&fx, &format!("Golgo 13 (2008) {n:02}.mkv")))
+        .collect();
+
+    post_processing::run_once(&fx.state).await;
+
+    let gone: Vec<String> = old
+        .iter()
+        .filter(|p| !p.exists())
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        gone,
+        vec!["Golgo 13 (2008) 13.mkv".to_string()],
+        "importing episode 13 removed {} files (state {:?})",
+        gone.len(),
+        state_and_reason(&fx.db, fx.grab_id).await
+    );
+}
+
+/// A disc volume's pack titled `21-24` that carries the disc's
+/// mini-anime `09` and `10` in a folder of its own: the shorts are not
+/// filed as the series' episodes 9 and 10 over the real ones, and the
+/// download stays for them.
+#[tokio::test]
+async fn a_volume_packs_mini_anime_folder_never_replaces_earlier_episodes() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let files = [
+        "～●●的魔法/[Group][Show Title][～●●的魔法][09][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "～●●的魔法/[Group][Show Title][～●●的魔法][10][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][21][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][22][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][23][1080P][BDRip][HEVC-10bit][FLAC].mkv",
+        "[Group][Show Title][24][1080P][BDRip][HEVC-10bit][FLACx2].mkv",
+    ];
+    let title = "[Group][Show Title][21-24TV][BOX6][1080P][BDRip][HEVC-10bit][FLAC][MKV]";
+    let fx = seed_import_fixture("box6", title, &[21, 22, 23, 24], true, &files).await;
+    sqlx::query("UPDATE series SET episodes = 28 WHERE id = ?")
+        .bind(fx.series_id)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    for ep in [9, 10, 21, 22, 23, 24] {
+        write_library_episode(&fx, ep);
+    }
+    for name in files {
+        let path = fx.source_dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"video content").unwrap();
+    }
+
+    let deleted = run_recording_deletes(&fx, "box6", &files).await;
+    assert!(
+        deleted.is_empty(),
+        "the shorts' only copy left: {deleted:?}"
+    );
+    let import_mode: String =
+        sqlx::query_scalar("SELECT import_mode FROM grabbed_torrents WHERE hash = 'box6'")
+            .fetch_one(&fx.db)
+            .await
+            .unwrap();
+    assert_eq!(import_mode, "partial", "the download stays for the shorts");
+
+    let season_dir = fx.media_root.path().join("Show Title").join("Season 01");
+    let body_of = |ep: i32| -> String {
+        let name = landed(&fx)
+            .into_iter()
+            .find(|n| n.contains(&format!("S01E{ep:02}")))
+            .unwrap_or_else(|| panic!("episode {ep} has no file: {:?}", landed(&fx)));
+        std::fs::read_to_string(season_dir.join(name)).unwrap()
+    };
+    assert_eq!(
+        body_of(21),
+        "video content",
+        "the volume's own episodes land"
+    );
+    assert_eq!(
+        (body_of(9), body_of(10)),
+        (OLD_BODY.to_string(), OLD_BODY.to_string()),
+        "the mini-anime shorts replaced the real episodes 9 and 10: {:?}",
+        landed(&fx)
+    );
+}
+
+/// A template the settings page accepts, whose names the scan reads as
+/// episode 8 for this show, and the show set up with it.
+const YEAR_TEMPLATE: &str = "{series.title} ({series.year}) {episode.number:00}{ext}";
+const TEAM_08: &str = "Kidou Senshi Gundam: Dai 08 MS Shoutai";
+
+async fn seed_team_08(hash: &str, episode: i32) -> ImportFixture {
+    use crate::services::naming::{TemplateKind, validate};
+
+    validate(TemplateKind::EpisodeFile, YEAR_TEMPLATE).expect("the template is accepted");
+    let title = format!("[New] {TEAM_08} - {episode:02} (1080p)");
+    let file = format!("{title}.mkv");
+    let fx = seed_import_fixture(hash, &title, &[episode], false, &[&file]).await;
+    sqlx::query(
+        "UPDATE series SET title = ?1, title_romaji = ?1, season_year = 1996, episodes = 12 \
+         WHERE id = ?2",
+    )
+    .bind(TEAM_08)
+    .bind(fx.series_id)
+    .execute(&fx.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE config SET episode_file_format = ? WHERE id = 1")
+        .bind(YEAR_TEMPLATE)
+        .execute(&fx.db)
+        .await
+        .unwrap();
+    write_sources(&fx, &[&file]);
+    fx
+}
+
+/// The series folder's files by the episode the scan reads each as.
+async fn episodes_on_disk(fx: &ImportFixture) -> Vec<(i32, String)> {
+    let root = fx.media_root.path().to_string_lossy().into_owned();
+    let mut found: Vec<(i32, String)> =
+        crate::services::media::scan_series_folder(&root, "Show Title")
+            .await
+            .into_iter()
+            .map(|f| (f.episode_number, f.filename))
+            .collect();
+    found.sort();
+    found
+}
+
+#[tokio::test]
+async fn an_import_is_read_back_as_its_episode_whatever_number_the_title_has() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_team_08("team08e3", 3).await;
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    let on_disk = episodes_on_disk(&fx).await;
+    assert_eq!(on_disk.len(), 1, "{on_disk:?}");
+    assert_eq!(on_disk[0].0, 3, "{on_disk:?}");
+}
+
+/// The names the template gave this show's files before, each read as
+/// episode 8. Importing episode 8 takes none of them for an old copy.
+#[tokio::test]
+async fn an_import_keeps_other_episodes_whose_names_read_as_its_own() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_team_08("team08e8", 8).await;
+    let earlier: Vec<std::path::PathBuf> = (1..=7)
+        .map(|n| {
+            let name = format!("Kidou Senshi Gundam_ Dai 08 MS Shoutai (1996) {n:02}.mkv");
+            write_in_series(&fx, &format!("Season 01/{name}"))
+        })
+        .collect();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+    for path in &earlier {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap_or_default(),
+            OLD_BODY,
+            "{}",
+            path.display()
+        );
+    }
+    let on_disk = episodes_on_disk(&fx).await;
+    assert_eq!(on_disk.len(), 8, "{on_disk:?}");
+}
+
+/// A library can keep its files as links to another drive. While that
+/// drive is offline the link still has the special's name, and a new
+/// special does not take its place. That is no fault of the release, which
+/// stays off the blocklist.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_special_does_not_replace_a_link_whose_target_is_offline() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (i, mode) in ["hardlink", "copy", "move"].into_iter().enumerate() {
+        let file = "[Group] Show Title - OVA 01 (1080p).mkv";
+        let title = "[Group] Show Title - OVA 01 (1080p)";
+        let hash = format!("offlinespecial{i}");
+        let fx = seed_import_fixture(&hash, title, &[3], false, &[file]).await;
+        sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+            .bind(fx.series_id)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE config SET post_processing_mode = ? WHERE id = 1")
+            .bind(mode)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        write_sources(&fx, &[file]);
+        let specials = series_dir(&fx).join(post_processing::SPECIALS_FOLDER);
+        std::fs::create_dir_all(&specials).unwrap();
+        let link = specials.join("Show Title - S00E01.mkv");
+        let offline = std::path::Path::new("/mnt/offline-drive/Show Title - S00E01.mkv");
+        std::os::unix::fs::symlink(offline, &link).unwrap();
+
+        let deleted = run_recording_deletes(&fx, &hash, &[file]).await;
+
+        assert_eq!(std::fs::read_link(&link).unwrap(), offline, "{mode}");
+        assert_eq!(std::fs::read_dir(&specials).unwrap().count(), 1, "{mode}");
+        let (state, reason, _) = state_and_reason(&fx.db, fx.grab_id).await;
+        assert_eq!(
+            (state.as_str(), reason.as_str()),
+            ("removed", "given_up"),
+            "{mode}"
+        );
+        assert_eq!(deleted, Vec::<String>::new(), "{mode}");
+        assert!(fx.source_dir.join(file).exists(), "{mode}");
+    }
+}
+
+/// Under templates the settings page accepts, an episode whose title no
+/// provider has yet is still found in the library after its import.
+#[tokio::test]
+async fn an_import_without_an_episode_title_is_read_back_as_its_episode() {
+    use crate::services::naming::{TemplateKind, validate};
+
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    for (hash, template, want) in [
+        (
+            "untitlednumber",
+            "{episode.number:00} - {episode.title} [{quality.full}]{ext}",
+            "Season 01/05 - [1080p BluRay].mkv",
+        ),
+        (
+            "untitledseries",
+            "{series.title} {episode.number:00} - {episode.title} [{quality.full}]{ext}",
+            "Season 01/Show Title - S01E05.mkv",
+        ),
+    ] {
+        validate(TemplateKind::EpisodeFile, template).expect("the template is accepted");
+        let title = "[Group] Show Title - 05 (BD 1080p)";
+        let file = format!("{title}.mkv");
+        let fx = seed_import_fixture(hash, title, &[5], false, &[&file]).await;
+        sqlx::query("UPDATE config SET episode_file_format = ? WHERE id = 1")
+            .bind(template)
+            .execute(&fx.db)
+            .await
+            .unwrap();
+        write_sources(&fx, &[&file]);
+
+        post_processing::run_once(&fx.state).await;
+
+        assert_eq!(state_and_reason(&fx.db, fx.grab_id).await.0, "imported");
+        assert_eq!(episodes_on_disk(&fx).await, [(5, want.to_string())]);
+    }
+}
+
+/// Releases under the season the series' title only numbers ("The Outcast
+/// 2"), which is longer than the season before it: `S2 - 14` is no episode 2.
+#[tokio::test]
+async fn a_release_of_the_season_the_title_only_numbers_lands_as_its_own_episodes() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _mappings = anibridge::TEST_CACHE_LOCK.lock().await;
+    let show = "[Group] Hitori no Shita - The Outcast S2";
+    let mapped = [(THE_OUTCAST_2.anilist_id, 1, 2, Some(0))];
+    for placements in [&mapped[..], &[]] {
+        anibridge::seed_tvdb_placements_for_tests(placements).await;
+        for (title, episodes) in [
+            (format!("{show} - 14 (1080p)"), 14..=14),
+            (format!("{show} (13-24) (1080p) [Batch]"), 13..=24),
+        ] {
+            let episodes: Vec<i32> = episodes.collect();
+            let files: Vec<String> = episodes
+                .iter()
+                .map(|n| format!("{show} - {n:02} (1080p).mkv"))
+                .collect();
+            let files: Vec<&str> = files.iter().map(String::as_str).collect();
+            let is_pack = files.len() > 1;
+            let fx = seed_import_fixture("numbered", &title, &episodes, is_pack, &files).await;
+            make_sequel(&fx.db, fx.series_id, &THE_OUTCAST_2).await;
+            write_sources(&fx, &files);
+
+            post_processing::run_once(&fx.state).await;
+
+            let state = state_and_reason(&fx.db, fx.grab_id).await;
+            assert_eq!(state.0, "imported", "{title}: {state:?}");
+            let landed = landed(&fx);
+            let missing = |n: &&i32| !landed.iter().any(|f| f.ends_with(&format!("E{n:02}.mkv")));
+            assert_eq!(
+                (landed.len(), episodes.iter().find(missing)),
+                (episodes.len(), None),
+                "{title}: {landed:#?}"
+            );
+        }
+    }
 }

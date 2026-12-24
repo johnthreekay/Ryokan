@@ -8,7 +8,25 @@
    list is in the sidebar (`nav_system_sub`). #}
 <div class="page-toolbar settings-toolbar">
     <h2>{{ crate::handlers::system::section_name(tab.as_str()) }}</h2>
-    {% if tab == "logs" %}
+    {% if tab == "health" %}
+    {# Most checks answer in a tenth of a second and find what was there
+       before. The icon turns once at least, so a press is seen to work,
+       and a line that stays is not replaced: a click held on its icon
+       would be lost. #}
+    <form method="post" action="/system/health/check" class="page-toolbar-end"
+          hx-post="/system/health/check" hx-target="#health-list" hx-swap="outerMorph"
+          hx-disable="find button[type=submit]"
+          hx-on::before:request="this.classList.add('is-checking')"
+          hx-on:animationiteration="this.matches('.htmx-request') || this.classList.remove('is-checking')"
+          hx-on::response:error="window.ryokanToast({kind: 'error', title: 'Check failed', body: 'Ryokan could not run the check.'})"
+          hx-on::error="window.ryokanToast({kind: 'error', title: 'Check failed', body: 'Ryokan could not be reached.'})">
+        <button type="submit" class="btn btn-flat btn-sm">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>Check Now</span>
+        </button>
+    </form>
+    <span class="visually-hidden" id="health-said" role="status"></span>
+    {% else if tab == "logs" %}
     {# Outside `#logs-panel`, so a filter change or a page jump does not
        reset Live. #}
     <div class="page-toolbar-end">
@@ -37,18 +55,11 @@
             <span>Clear</span>
         </button>
     </div>
-    {% else if tab == "rss" %}
-    <div class="page-toolbar-end">
-        <button type="button" class="btn btn-flat btn-sm" onclick="runRssSync(this)">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
-            <span>Sync RSS Now</span>
-        </button>
-    </div>
-    {% else if tab == "debug" %}
+    {% else if tab == "debug" || tab == "backup" %}
     <div class="page-toolbar-end">
         {# Filled while the form holds an unsaved change (settings_form.js). #}
         <span class="visually-hidden" id="settings-unsaved" role="status"></span>
-        <button type="submit" form="settings-debug-form" class="btn btn-flat btn-sm settings-save" id="settings-save">
+        <button type="submit" form="settings-{{ tab }}-form" class="btn btn-flat btn-sm settings-save" id="settings-save">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
             <span>Save</span>
         </button>
@@ -60,13 +71,6 @@
    Tasks tables get the page's width. #}
 <div class="tabbed-page{% if tab == "logs" || tab == "tasks" %} subpage{% endif %}">
 
-{% if recycle_unwritable %}
-<div class="alert alert-warn" role="status">
-    <strong>Recycle bin is not writable. Deletes are refused until this is fixed.</strong>
-    Check the <a href="/settings?tab=general#recycle_bin_path">recycle bin path</a> and its permissions, or clear the path to delete permanently. The refused deletes are listed under <a href="/system?tab=logs">System &rarr; Logs</a>.
-</div>
-{% endif %}
-
 <div class="tabbed-layout">
 <div class="tabbed-content setting-list">
 
@@ -74,16 +78,17 @@
    flash message adds its own branch for the toast title. #}
 {% if let Some(msg) = debug_message %}
     {% if tab == "debug" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Debug" hidden>{{ msg }}</div>{% endif %}
-    {% if tab == "notifications" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Notifications" hidden>{{ msg }}</div>{% endif %}
     {% if tab == "backup" %}<div data-ryokan-toast="success" data-ryokan-toast-title="Backup" hidden>{{ msg }}</div>{% endif %}
 {% endif %}
 {% if let Some(err) = debug_error %}
     {% if tab == "debug" %}<div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Debug action failed">{{ err }}</div>{% endif %}
-    {% if tab == "notifications" %}<div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Notification provider error">{{ err }}</div>{% endif %}
     {% if tab == "backup" %}<div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Backup">{{ err }}</div>{% endif %}
 {% endif %}
 
-{% if tab == "logs" %}
+{% if tab == "health" %}
+{% include "partials/system/health.html" %}
+
+{% else if tab == "logs" %}
 {# The Search page's shape. The form stays outside `#logs-panel`, the
    region that filters and page links swap (`hx-select`, URL pushed):
    the box filters as it is typed in (`filterLogsSoon`), and replacing
@@ -172,78 +177,6 @@
 </div>{# /#logs-panel #}
 </div>{# /.logs-page #}
 
-{% else if tab == "rss" %}
-<div class="rss-panel">
-    <div class="cf-section">
-        <div class="cf-section-header">
-            <h3>Status</h3>
-        </div>
-        <div class="rss-stat-row"><span>Auto sync</span><strong>{% if rss_enabled %}Enabled{% else %}Disabled{% endif %}</strong></div>
-        <div class="rss-stat-row"><span>Interval</span><strong>{{ rss_interval_minutes }} min</strong></div>
-        {% if let Some(run) = rss_last_run %}
-        <div class="rss-stat-row"><span>Last run</span><strong>{{ run.started_at }}</strong></div>
-        <div class="rss-stat-row"><span>Result</span><strong>{{ run.status }}</strong></div>
-        <div class="rss-stat-row"><span>Summary</span><strong>{{ run.detail }}</strong></div>
-        {% else %}
-        <div class="form-hint">No RSS sync has been recorded yet.</div>
-        {% endif %}
-    </div>
-
-    <div class="cf-section">
-        <div class="cf-section-header">
-            <h3>Recent RSS decisions</h3>
-        </div>
-        {% if rss_recent.is_empty() %}
-        <div class="logs-empty">No RSS decisions recorded yet.</div>
-        {% else %}
-        <div class="rss-table-controls">
-            <input type="search" id="rss-filter-search" class="settings-input" placeholder="Filter by series, release, group, or reason" oninput="filterRssRows()">
-            <select id="rss-filter-decision" onchange="filterRssRows()">
-                <option value="all">All decisions</option>
-                <option value="grabbed">Grabbed</option>
-                <option value="rejected">Rejected</option>
-                <option value="skipped">Skipped</option>
-                <option value="error">Error</option>
-            </select>
-        </div>
-        <div class="rss-table-wrap">
-            <table class="rss-table table-stacks" id="rss-decision-table">
-                <thead>
-                    <tr>
-                        <th>Time</th>
-                        <th>Series</th>
-                        <th>Release</th>
-                        <th>Decision</th>
-                        <th>Reason</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for entry in rss_recent %}
-                    <tr data-rss-decision="{{ entry.decision }}" data-rss-text="{{ entry.series_title }} {{ entry.title }} {{ entry.group_name }} {{ entry.reason }}">
-                        <td>{{ entry.created_at }}</td>
-                        <td>{{ entry.series_title }}</td>
-                        <td class="stack-first">
-                            <div>{{ entry.title }}</div>
-                            <div class="rss-release-meta">{% if !entry.group_name.is_empty() %}[{{ entry.group_name }}]{% endif %}{% if entry.is_batch %} batch{% endif %}</div>
-                        </td>
-                        <td><span class="log-badge rss-decision-badge rss-decision-{{ entry.decision }}">{{ entry.decision }}</span></td>
-                        <td class="rss-reason-cell stack-line"><div class="rss-reason-text">{{ entry.reason }}</div></td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-        {% endif %}
-        {# Cursor pagination, shown when either direction is reachable. #}
-        {% if rss_older_id.is_some() || rss_before_id.is_some() %}
-        <nav class="pager" aria-label="Pages of decisions">
-            {% if rss_before_id.is_some() %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=rss" aria-label="Newest decisions" title="Newest decisions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 17l-5-5 5-5"/><path d="M18 17l-5-5 5-5"/></svg></span>{% endif %}
-            {% if let Some(older) = rss_older_id %}<a class="btn btn-ghost btn-sm pager-page pager-arrow" href="/system?tab=rss&before_id={{ older }}" rel="next" aria-label="Older decisions" title="Older decisions"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></a>{% else %}<span class="btn btn-ghost btn-sm pager-page pager-arrow pager-off" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 17l5-5-5-5"/><path d="M6 17l5-5-5-5"/></svg></span>{% endif %}
-        </nav>
-        {% endif %}
-    </div>
-</div>
-
 {% else if tab == "tasks" %}
         {% if scheduled_tasks.is_empty() %}
         <div class="empty-state"><p>No scheduled tasks.</p></div>
@@ -263,7 +196,7 @@
                     {# A mark only for the unusual: off, failed, warned or
                        still running. #}
                     {% for task in scheduled_tasks %}
-                    <tr>
+                    <tr id="task-{{ task.task_key }}">
                         <td class="task-name" title="{{ task.task_key }}">{{ task.display_name }}{% if !task.enabled %} <span class="pill pill-off">Disabled</span>{% endif %}</td>
                         <td class="task-schedule">{{ task.schedule_label }}</td>
                         {# The exact UTC stamp is the tooltip. A run not yet
@@ -277,106 +210,6 @@
             </table>
         </div>
         {% endif %}
-{% else if tab == "review" %}
-<div class="rss-panel">
-    <div class="cf-section">
-        {# Always rendered: JS reveals it when a bulk apply empties the
-           table, where a reload would cut off the success toast. #}
-        <div class="logs-empty" id="review-empty-state" {% if !review_entries.is_empty() %}hidden{% endif %}>
-            <p>No episodes currently flagged for review.</p>
-            <p class="form-hint">Episodes land here when Ryokan is unsure of a file's source or resolution.</p>
-        </div>
-        {% if !review_entries.is_empty() %}
-        {# Always visible: rows start selected. #}
-        <div id="review-bulk-bar" class="review-bulk-bar">
-            <span class="review-bulk-count"><span id="review-bulk-count-n">0</span> selected</span>
-            <select id="review-bulk-source" class="folder-select">
-                <option value="bluray_bdmv">BD-RAW</option>
-                <option value="bluray_remux">BD-Remux</option>
-                <option value="bluray" selected>BD</option>
-                <option value="web">WEB</option>
-                <option value="webrip">WEBRIP</option>
-                <option value="dvd">DVD</option>
-                <option value="hdtv">HDTV</option>
-                <option value="tv">TV</option>
-            </select>
-            <select id="review-bulk-resolution" class="folder-select">
-                <option value="2160p">2160p</option>
-                <option value="1080p" selected>1080p</option>
-                <option value="720p">720p</option>
-                <option value="576p">576p</option>
-                <option value="480p">480p</option>
-            </select>
-            <button type="button" class="btn btn-primary" id="review-bulk-apply">Apply to selected</button>
-            <button type="button" class="btn btn-secondary" id="review-bulk-clear">Clear selection</button>
-        </div>
-        <div class="review-list">
-            <table class="review-table table-stacks">
-                <thead>
-                    <tr>
-                        <th class="review-col-select">
-                            <label class="checkbox-row" style="margin:0;display:inline-flex">
-                                <input type="checkbox" id="review-select-all" aria-label="Select all" checked>
-                                <span class="stack-caption">Select all</span>
-                            </label>
-                        </th>
-                        <th>Series</th>
-                        <th>Episode</th>
-                        <th>Current tag</th>
-                        <th>Release</th>
-                        <th class="review-col-confidence">Confidence</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for entry in review_entries %}
-                    <tr data-series-id="{{ entry.series_id }}" data-episode="{{ entry.episode_number }}"
-                        data-current-source="{{ entry.source }}" data-current-resolution="{{ entry.resolution }}"
-                        data-current-is-remux="{{ entry.is_remux }}" data-current-is-bdmv="{{ entry.is_bdmv }}"
-                        data-current-web-kind="{{ entry.web_kind }}">
-                        <td class="review-col-select">
-                            <label class="checkbox-row" style="margin:0;display:inline-flex">
-                                <input type="checkbox" class="review-row-check" aria-label="Select row" checked>
-                            </label>
-                        </td>
-                        <td class="stack-first">
-                            <a href="/series/{{ entry.series_id }}" class="review-series-link" style="display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit">
-                                {% if !entry.cover_url.is_empty() %}
-                                <img src="{{ entry.cover_url }}" alt="" loading="lazy" style="width:32px;height:46px;object-fit:cover;border-radius:var(--radius-sm)">
-                                {% endif %}
-                                {# base.css shows the variant matching
-                                   html[data-title-language]. #}
-                                <p class="title-switcher" style="margin:0">
-                                    <span class="title-option" data-title-lang="english">{% if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else %}{{ entry.series_title }}{% endif %}</span>
-                                    <span class="title-option" data-title-lang="romaji">{% if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else %}{{ entry.series_title }}{% endif %}</span>
-                                    <span class="title-option" data-title-lang="native">{% if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else %}{{ entry.series_title }}{% endif %}</span>
-                                </p>
-                            </a>
-                        </td>
-                        <td data-label="Episode">{{ entry.episode_number }}</td>
-                        <td>
-                            <span class="tag tag-quality">{{ entry.quality_tag }}</span>
-                        </td>
-                        <td class="review-col-release stack-line" title="{{ entry.release_title }}">
-                            {{ entry.release_title }}
-                            {% if !entry.release_group.is_empty() %}
-                            <span class="form-hint">{{ entry.release_group }}</span>
-                            {% endif %}
-                        </td>
-                        <td class="review-col-confidence" data-label="Confidence">
-                            {{ "{:.0}%"|format(entry.classification_confidence * 100.0) }}
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-        {% endif %}
-    </div>
-</div>
-{% else if tab == "misgrabs" %}
-{%~ include "partials/system/misgrabs.html" ~%}
-{% else if tab == "notifications" %}
-{%~ include "partials/system/notifications.html" ~%}
 {% else if tab == "backup" %}
 {%~ include "partials/system/backup.html" ~%}
 {% else if tab == "debug" %}
@@ -427,8 +260,6 @@
 {% endblock %}
 
 {% block page_js %}
-{% if tab == "review" %}<script src="/static/js/needs_review.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
-{% if tab == "misgrabs" %}<script src="/static/js/misgrabs.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
-{% if tab == "debug" %}<script src="/static/js/settings_form.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
+{% if tab == "debug" || tab == "backup" %}<script src="/static/js/settings_form.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
 <script src="/static/js/system.js?v={{ crate::asset_version() }}" defer></script>
 {% endblock %}

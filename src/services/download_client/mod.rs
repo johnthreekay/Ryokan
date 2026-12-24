@@ -36,6 +36,26 @@ pub(crate) fn normalize_info_hash(raw: &str) -> Option<String> {
         .then(|| hash.to_ascii_lowercase())
 }
 
+/// The protocol of the client a grab's id came from: an info-hash is a
+/// torrent's, `SABnzbd_nzo_...` or a UUID (SABnzbd 5) a usenet job's.
+/// `None` for an id that is neither, which rules no client out.
+pub(crate) fn protocol_of_id(id: &str) -> Option<&'static str> {
+    if normalize_info_hash(id).is_some() {
+        return Some("torrent");
+    }
+    let is_uuid = id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && id.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
+    (is_uuid || id.starts_with("SABnzbd_nzo_")).then_some("usenet")
+}
+
+/// Whether a grab's stored id is to be taken for a usenet job's, when one
+/// client has to be chosen for it. Told by what it is not, so the shape
+/// SABnzbd uses next is one too. A grab with no id is a torrent whose hash
+/// is not known yet. To rule clients out, ask [`protocol_of_id`].
+pub(crate) fn is_usenet_job_id(id: &str) -> bool {
+    !id.trim().is_empty() && normalize_info_hash(id).is_none()
+}
+
 /// Refuse a hash [`normalize_info_hash`] wouldn't accept, before it is
 /// sent to a client.
 pub(crate) fn check_info_hash(hash: &str) -> Result<(), String> {
@@ -49,13 +69,76 @@ pub(crate) fn check_info_hash(hash: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a failed list only means the client started moments ago. It
+/// answers, and lists again within the minute, so it isn't unreachable.
+pub(crate) fn still_starting(err: &str) -> bool {
+    err.starts_with(deluge::DAEMON_STARTING)
+}
+
+/// How the error starts when a release's link gave no torrent, as opposed
+/// to a client that failed or refused one.
+const LINK_ERROR: &str = "No torrent from the release's link";
+
+/// The error of an add whose link gave no torrent, and why.
+pub(crate) fn link_error(why: &str) -> String {
+    format!("{LINK_ERROR}: {why}")
+}
+
+/// [`link_error`] for a link with no answer within `limit`. The client is
+/// sent nothing then: it would wait on the same link, and add the torrent
+/// whenever it comes, to a grab that has ended.
+pub(crate) fn link_too_slow(limit: Duration) -> String {
+    link_error(&format!(
+        "it did not answer within {} seconds",
+        limit.as_secs()
+    ))
+}
+
+/// The error of an add for which `client` was handed a link that Ryokan
+/// could not read (`unread` says why). `error` as it is for any other add.
+pub(crate) fn link_unread(unread: Option<String>, client: &str, error: String) -> String {
+    match unread {
+        Some(why) => link_error(&format!(
+            "Ryokan could not read it ({why}), and neither could {client}: {error}"
+        )),
+        None => error,
+    }
+}
+
+/// Whether a failed add is the link's doing. The same link again would
+/// fail again.
+pub(crate) fn is_link_error(err: &str) -> bool {
+    err.starts_with(LINK_ERROR)
+}
+
+/// Why a release the client already holds under another label is not
+/// grabbed. The torrent is another app's or the person's, and what Ryokan
+/// follows it also removes with its files, so it is left as it is.
+pub(crate) fn held_under_another_label(client: &str, held: &str, ours: &str) -> String {
+    format!(
+        "This release is already in {client} under the label \"{held}\", where Ryokan does not \
+         follow it. Move it to \"{ours}\" in {client} or remove it there, then grab again."
+    )
+}
+
 /// Refuse a release URL that isn't `magnet:`, `http://` or `https://`
 /// (case-insensitive). Every add method calls this before any request.
 /// The URLs come from feeds, indexers and autobrr; Transmission's
 /// `filename` and rTorrent's `load.start_verbose` also take a path on
 /// the client's machine, and rTorrent answers success for a string it
 /// can't load.
+///
+/// A control character inside the URL is refused too: qBittorrent reads
+/// `urls` as one source per line, so a line break in a feed's link would
+/// add a second torrent past every check, a local path included. No real
+/// link has one.
 pub(crate) fn check_release_url(url: &str) -> Result<(), String> {
+    if url.trim().contains(char::is_control) {
+        return Err(format!(
+            "add rejected url={}: it has a line break or another control character in it",
+            crate::services::sanitize::redact_url(url)
+        ));
+    }
     let lowered = url.trim().to_ascii_lowercase();
     if lowered.starts_with("magnet:")
         || lowered.starts_with("http://")
@@ -69,10 +152,59 @@ pub(crate) fn check_release_url(url: &str) -> Result<(), String> {
     }
 }
 
+/// Why a grab's download is not deleted from its client
+/// ([`crate::AppState::client_to_delete_from`]), to follow its name.
+#[derive(Debug)]
+pub(crate) enum LeftThere {
+    /// There is no client to ask, and why.
+    NoClient(String),
+    /// It is under another category or label by now.
+    FiledElsewhere,
+    /// The client's error.
+    NoAnswer(String),
+}
+
+impl std::fmt::Display for LeftThere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoClient(why) => f.write_str(why),
+            Self::FiledElsewhere => f.write_str("it is no longer under Ryokan's category or label"),
+            Self::NoAnswer(e) => write!(f, "its download client did not answer: {e}"),
+        }
+    }
+}
+
+/// Why a grab's download is not among the ones its client lists as
+/// Ryokan's ([`DownloadClient::why_unlisted`]).
+#[derive(Debug, Clone)]
+pub enum Unlisted {
+    /// The client says it does not have it.
+    Gone,
+    /// The client has it, filed under something other than Ryokan's
+    /// category or label: the setting was changed since the grab, or the
+    /// label was, by a person or another app.
+    Elsewhere(Box<DownloadItem>),
+    /// It is Ryokan's: labeled again, or added, since the list was taken.
+    Listed,
+    /// The client stopped uncleanly and came back with the bare torrent.
+    /// Whatever else Ryokan had asked for is lost with the label: the
+    /// files kept, the seed limits.
+    LostLabel,
+}
+
 #[async_trait]
 pub trait DownloadClient: Send + Sync {
     /// Test connection and return the client's version string.
     async fn test(&self) -> Result<String, String>;
+
+    /// A setting of the client's own that keeps downloads from being
+    /// imported, as sentences for a person. Test shows it, and the log
+    /// line for a download that is gone from the client gives it as a
+    /// possible reason (`post_processing::why_gone`). `None` when there is
+    /// none or it can't be read.
+    async fn settings_warning(&self) -> Option<String> {
+        None
+    }
 
     /// Add a torrent by magnet or `.torrent` URL. `info_hash` is the
     /// hash Ryokan already knows for it (may be empty).
@@ -82,9 +214,11 @@ pub trait DownloadClient: Send + Sync {
     /// `Download(...) -> string`). The id is stored on
     /// `grabbed_torrents.hash` and passed to every later call.
     ///
-    /// The default returns `info_hash`, which is the id for every BT
-    /// client. SABnzbd overrides it to return the `nzo_id` its add
-    /// answers with.
+    /// Every client overrides it. A BT client returns the torrent's own
+    /// hash: the caller has none for a link that leads to a magnet, and a
+    /// grab stored without one has to read the link again to be followed.
+    /// SABnzbd returns the `nzo_id` its add answers with. The default
+    /// returns `info_hash`.
     async fn add_torrent_returning_id(
         &self,
         url: &str,
@@ -101,11 +235,24 @@ pub trait DownloadClient: Send + Sync {
     ///
     /// qBit 5.x and Deluge fetch no metadata for a torrent added paused,
     /// so those impls add it running, wait up to 10 s for metadata, then
-    /// skip every file. The call blocks for that wait.
+    /// stop it (qBit skips every file too). The call blocks for that wait.
     ///
     /// The default is a plain add, which downloads everything.
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
         self.add_torrent(url, info_hash).await
+    }
+
+    /// Put an item the client held before [`add_torrent_paused`](Self::add_torrent_paused)
+    /// where [`list_scoped`](Self::list_scoped) lists it. The picker calls it
+    /// when its grab is committed, never when it opens: the item can be
+    /// another app's.
+    ///
+    /// An item another app has labeled by now is an error, as it is to an add.
+    ///
+    /// The default does nothing, for a client whose add has already labeled
+    /// the item or refused it.
+    async fn take_over(&self, _info_hash: &str) -> Result<(), String> {
+        Ok(())
     }
 
     /// Add a torrent and narrow it to some of its files. `pick` gets the
@@ -113,6 +260,11 @@ pub trait DownloadClient: Send + Sync {
     /// Each impl waits for metadata itself and must be idempotent: a
     /// re-narrow of a torrent an earlier grab narrowed only adds files,
     /// reading each file's `wanted` back first.
+    ///
+    /// Grab paths call it through [`grab_narrowing::add`], which finishes
+    /// what [`SelectiveOutcome::AwaitingFiles`] leaves open.
+    ///
+    /// [`grab_narrowing::add`]: crate::services::grab_narrowing::add
     ///
     /// `pick` is `&mut dyn FnMut`, not generic, to keep the trait
     /// object-safe.
@@ -124,9 +276,70 @@ pub trait DownloadClient: Send + Sync {
     ) -> Result<SelectiveOutcome, String>;
 
     /// Only the items Ryokan added: qBit by category, Deluge by label,
-    /// Transmission by label (4.x) or save-path prefix, rTorrent by
-    /// `custom1`, SABnzbd by category.
+    /// Transmission by label (3.00 or later), rTorrent by `custom1`,
+    /// SABnzbd by category.
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String>;
+
+    /// Everything the client holds, in any category or label: other apps'
+    /// downloads and the user's own. Only for showing that something is not
+    /// there: another app's claim on files before Ryokan deletes them, or a
+    /// grab's download ([`held`](Self::held)). What is Ryokan's to remove is
+    /// [`list_scoped`](Self::list_scoped).
+    ///
+    /// The default is an error, so that a client without it keeps the files
+    /// and the grab.
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        Err("this client lists only Ryokan's downloads".to_string())
+    }
+
+    /// Where a finished usenet job was unpacked, word for word as the client
+    /// reports it. [`list_scoped`](Self::list_scoped) gives the likeliest
+    /// folder of the job, which is not enough to delete by. `None` for a job
+    /// the client doesn't know, and for every torrent client.
+    async fn finished_storage(&self, _id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// One download by its id, whatever its category or label. `Ok(None)`
+    /// is the client saying that it does not have it, which is what ends a
+    /// grab, so anything less certain is an `Err`.
+    async fn held(&self, id: &str) -> Result<Option<DownloadItem>, String> {
+        let all = self.list_all().await?;
+        Ok(all.into_iter().find(|i| i.hash.eq_ignore_ascii_case(id)))
+    }
+
+    /// Whether `item`, just answered by [`held`](Self::held), is one
+    /// [`list_scoped`](Self::list_scoped) lists. The default takes the list
+    /// again, which is no good for a client that answers it from a cache.
+    async fn is_listed(&self, item: &DownloadItem) -> Result<bool, String> {
+        let ours = self.list_scoped().await?;
+        Ok(ours.iter().any(|i| i.hash.eq_ignore_ascii_case(&item.hash)))
+    }
+
+    /// Why [`list_scoped`](Self::list_scoped) missed a download last known to
+    /// have its label `label_age_secs` ago. With 0 no label counts as lost.
+    /// The default is a client that loses none.
+    async fn why_unlisted(&self, id: &str, _label_age_secs: i64) -> Result<Unlisted, String> {
+        let Some(item) = self.held(id).await? else {
+            return Ok(Unlisted::Gone);
+        };
+        Ok(match self.is_listed(&item).await? {
+            true => Unlisted::Listed,
+            false => Unlisted::Elsewhere(Box::new(item)),
+        })
+    }
+
+    /// Whether the client started less than `secs` ago. The default is a
+    /// client that loses nothing.
+    async fn started_within(&self, _secs: i64) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Give a torrent that [lost its label](Unlisted::LostLabel) Ryokan's
+    /// again.
+    async fn label_again(&self, _info_hash: &str) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Files inside a torrent; empty while metadata isn't in yet (qBit
     /// answers 404, Deluge and Transmission an empty list). See
@@ -136,6 +349,15 @@ pub trait DownloadClient: Send + Sync {
     async fn pause(&self, info_hash: &str) -> Result<(), String>;
     async fn resume(&self, info_hash: &str) -> Result<(), String>;
     async fn delete(&self, info_hash: &str, delete_files: bool) -> Result<(), String>;
+
+    /// [`Self::delete`] with the files, answering where some of them stayed,
+    /// as Ryokan sees it. Only rTorrent's can: Ryokan removes those itself.
+    async fn delete_with_files(
+        &self,
+        info_hash: &str,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        self.delete(info_hash, true).await.map(|()| None)
+    }
 
     /// Mark files wanted or skipped. Native values: qBit 1 / 0, Deluge
     /// 4 / 0, Transmission `files-wanted` / `files-unwanted`, rTorrent
@@ -173,12 +395,19 @@ pub trait DownloadClient: Send + Sync {
     ///
     /// A `None` field leaves that limit alone on Deluge and Transmission.
     /// qBit sets both limits in one call, so `None` there resets the
-    /// torrent to the global limit. That is only safe because the one
-    /// caller, [`apply_indexer_seed_rules`], runs once on a fresh add.
+    /// torrent to the global limit. That is only safe because the rules
+    /// go once to a torrent Ryokan added: at the grab, or later when that
+    /// failed or there was no hash (`post_processing::seed_rules`).
     ///
     /// The default does nothing.
     async fn set_seed_rules(&self, _info_hash: &str, _rules: SeedRules) -> Result<(), String> {
         Ok(())
+    }
+
+    /// False for a client with no per-torrent seed limits, whose
+    /// [`set_seed_rules`](Self::set_seed_rules) can only fail.
+    fn takes_seed_rules(&self) -> bool {
+        true
     }
 }
 
@@ -204,53 +433,79 @@ impl SeedRules {
     }
 }
 
-/// Hand the client the indexer's seed rules after an add.
-///
-/// Returns `true` when rules were attempted, whether or not the client
-/// took them: that sets `grabbed_torrents.respect_seed_rules`, and the
-/// user's intent stands either way, so Ryokan's own deletes still skip
-/// the torrent. `false` with no indexer (Nyaa), no rules, a newznab
-/// indexer, or a failed read. A client error is logged, never returned:
-/// it must not fail a grab that succeeded.
-pub async fn apply_indexer_seed_rules(
+/// The name and the seed rules of a grab's indexer. `None` with no
+/// indexer (Nyaa, or one deleted since), no rules, or a newznab one.
+pub(crate) async fn indexer_seed_rules(
     db: &sqlx::SqlitePool,
-    client: &dyn DownloadClient,
-    info_hash: &str,
     indexer_id: Option<i64>,
-) -> bool {
+) -> Result<Option<(String, SeedRules)>, sqlx::Error> {
     let Some(id) = indexer_id else {
-        return false;
+        return Ok(None);
     };
-    let row = match crate::models::indexers::get_by_id(db, id).await {
-        Ok(Some(r)) => r,
-        _ => return false,
+    let Some(row) = crate::models::indexers::get_by_id(db, id).await? else {
+        return Ok(None);
     };
     // Usenet has nothing to seed. A newznab row can still hold values
     // the dialog no longer shows, and the flag would keep Ryokan from
     // ever removing the job.
     if row.kind == crate::models::indexers::KIND_NEWZNAB {
-        return false;
+        return Ok(None);
     }
     let rules = SeedRules::from_indexer_row(&row);
-    if rules.is_empty() {
+    Ok((!rules.is_empty()).then_some((row.name, rules)))
+}
+
+/// Hand the client the indexer's seed rules after an add. `false` when a
+/// client that has such limits does not have them yet. A client error is
+/// logged, never returned: it must not fail a grab that succeeded.
+async fn apply_indexer_seed_rules(
+    db: &sqlx::SqlitePool,
+    client: &dyn DownloadClient,
+    info_hash: &str,
+    name: &str,
+    rules: SeedRules,
+) -> bool {
+    let takes_rules = client.takes_seed_rules();
+    // Listed without an info-hash: no download to set them on yet.
+    if info_hash.is_empty() && takes_rules {
         return false;
     }
-    if let Err(e) = client.set_seed_rules(info_hash, rules).await {
-        crate::services::logger::warn(
-            db,
-            crate::models::log::LogCategory::Grab,
-            &format!("indexer #{} ({}): set_seed_rules failed", row.id, row.name),
-            &format!("{info_hash}: {e}"),
+    let Err(e) = client.set_seed_rules(info_hash, rules).await else {
+        return true;
+    };
+    // Often only too early: qBittorrent answers an add before it has
+    // fetched the .torrent.
+    let (message, next) = if takes_rules {
+        (
+            format!("{name}'s seed rules are not set yet"),
+            ". Tried again once the client lists the download.",
         )
-        .await;
-    }
-    true
+    } else {
+        (format!("{name}'s seed rules were not set"), "")
+    };
+    crate::services::logger::warn(
+        db,
+        crate::models::log::LogCategory::Grab,
+        &message,
+        &format!("{info_hash}: {e}{next}"),
+    )
+    .await;
+    !takes_rules
 }
 
 /// What every grab path does once the client has taken a release and
-/// its row is written: hand the client the indexer's seed rules
-/// ([`apply_indexer_seed_rules`]) and stamp the indexer and the
-/// `respect_seed_rules` flag on the row. Returns the flag.
+/// its row is written: stamp the indexer and its seed rules on the row
+/// and hand the client the rules ([`apply_indexer_seed_rules`]). Returns
+/// `respect_seed_rules`, which holds for rules the client doesn't have
+/// too: the user's intent stands, so Ryokan's own deletes skip the
+/// torrent.
+///
+/// The row says the rules are owed before the client is asked, and stops
+/// saying so once it has them. Asking can take ten seconds (qBittorrent
+/// still fetching the link), and a page closed or a process stopped
+/// meanwhile would leave a row that knows of no rules: the finished-seed
+/// sweep then deletes the torrent at the client's own limit. Rules still
+/// owed are set by `post_processing::seed_rules`.
 ///
 /// A new grab path calls this, never the two steps apart, so a
 /// tracker's ratio holds whichever path grabbed
@@ -262,12 +517,20 @@ pub async fn stamp_seed_rules(
     info_hash: &str,
     indexer_id: Option<i64>,
 ) -> bool {
-    let respected = apply_indexer_seed_rules(db, client, info_hash, indexer_id).await;
-    let _ = crate::models::grabbed_torrents::set_indexer_attribution(
-        db, grab_id, indexer_id, respected,
-    )
-    .await;
-    respected
+    use crate::models::grabbed_torrents;
+    let rules = indexer_seed_rules(db, indexer_id).await.ok().flatten();
+    let owed = rules.is_some() && client.takes_seed_rules();
+    let _ =
+        grabbed_torrents::set_indexer_attribution(db, grab_id, indexer_id, rules.is_some(), owed)
+            .await;
+    let Some((name, rules)) = rules else {
+        return false;
+    };
+    let told = apply_indexer_seed_rules(db, client, info_hash, &name, rules).await;
+    if told && owed {
+        let _ = grabbed_torrents::clear_seed_rules_owed(db, grab_id).await;
+    }
+    true
 }
 
 /// Outcome of an [`DownloadClient::add_torrent`] call.
@@ -284,9 +547,11 @@ pub enum AddOutcome {
 pub enum SelectiveOutcome {
     /// Narrowed to these file indices (a strict subset).
     Filtered(Vec<usize>),
-    /// Downloading every file: `pick` returned `None` or every file, or
-    /// metadata never arrived.
+    /// Downloading every file: `pick` returned `None` or every file.
     FullDownload,
+    /// The client has the release but not its file list yet, so nothing
+    /// is narrowed and every file still counts as wanted.
+    AwaitingFiles,
 }
 
 /// A torrent (or usenet job) as seen through the `DownloadClient` trait.
@@ -319,10 +584,28 @@ pub struct DownloadItem {
     pub seeding_done: bool,
 }
 
+impl DownloadItem {
+    /// Seconds until the download is whole at its present speed. `None`
+    /// while nothing comes in.
+    pub fn secs_left(&self) -> Option<i64> {
+        if self.progress >= 1.0 {
+            return Some(0);
+        }
+        // Not `eta`: a stalled torrent's is 0, less, or 100 days, by client.
+        (self.size > 0 && self.dlspeed > 0).then(|| {
+            let left = self.size as f64 * (1.0 - self.progress);
+            (left / self.dlspeed as f64) as i64
+        })
+    }
+}
+
 /// One file inside a torrent.
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 pub struct DownloadFile {
-    /// Path within the torrent, relative to the save path.
+    /// Path within the torrent, relative to the save path. A pack's own
+    /// folder comes first (`Pack/01.mkv`): readers of the name count it as
+    /// part of the title. Missing only when the client keeps the files
+    /// without one.
     pub name: String,
     pub size: i64,
     pub progress: f64,
@@ -352,14 +635,22 @@ pub enum DownloadItemState {
     /// A problem the client may recover from, with the item not moving:
     /// qBittorrent's `error` (a full disk) and `missingFiles` (an
     /// unmounted download path), a Transmission local error, Deluge's
-    /// `Error`, an rTorrent item stopped with a message. Sonarr's
-    /// `Warning`. Post-processing waits on it, so a dropped mount never
-    /// becomes a blocklisted grab whose data is deleted.
+    /// `Error`, an rTorrent item stopped with a message, a SABnzbd job
+    /// that failed without a word against the release (no room to unpack
+    /// or move). Sonarr's `Warning`. Post-processing waits on it, so a
+    /// dropped mount never becomes a blocklisted grab whose data is
+    /// deleted.
     Warning,
-    /// The client's own failed-download verdict (only SABnzbd `Failed`):
-    /// the grab fails, the release is blocklisted, the item is removed
-    /// with its data, and a replacement is searched for. A state Sonarr
-    /// does not fail belongs in [`Self::Warning`].
+    /// The client never got the download's file from the indexer (only
+    /// SABnzbd, which fetches the NZB itself): a daily grab limit, an
+    /// indexer that is down. Ends the grab like [`Self::Errored`], but
+    /// says nothing about the release, which stays off the blocklist.
+    NotFetched,
+    /// The client's own failed-download verdict (only a SABnzbd `Failed`
+    /// that blames the release): the grab fails, the release is
+    /// blocklisted, the item is removed with its data, and a replacement
+    /// is searched for. A state Sonarr does not fail belongs in
+    /// [`Self::Warning`].
     Errored,
 }
 
@@ -378,47 +669,6 @@ impl DownloadItemState {
 
     pub fn is_errored(self) -> bool {
         matches!(self, Self::Errored)
-    }
-}
-
-/// The single-client-era `<client>_download_path` for
-/// `config.active_client`. Empty means no rewrite. Only the episode
-/// delete's fallback still reads it; post-processing uses the
-/// `download_clients` rows.
-pub fn per_client_download_path(config: &crate::models::config::Config) -> &str {
-    match config.active_client.as_str() {
-        "deluge" => &config.deluge_download_path,
-        "transmission" => &config.transmission_download_path,
-        "rtorrent" => &config.rtorrent_download_path,
-        _ => &config.qbit_download_path,
-    }
-}
-
-/// Swap the client's `client_save_path` prefix on `path` for
-/// `local_download_path`, Ryokan's view of the same folder
-/// (`/downloads/Show.mkv` with `/downloads` and `/mnt/dl` gives
-/// `/mnt/dl/Show.mkv`). Trailing slashes on the prefixes don't matter.
-///
-/// An empty prefix, or a path outside `client_save_path`, comes back
-/// unchanged: a silent rewrite of an unexpected path would hide a wrong
-/// setting behind a later "file not found".
-pub fn translate_client_path(
-    path: &str,
-    client_save_path: &str,
-    local_download_path: &str,
-) -> String {
-    let remote = client_save_path.trim_end_matches('/');
-    let local = local_download_path.trim_end_matches('/');
-    if local.is_empty() {
-        return path.to_string();
-    }
-    if remote.is_empty() {
-        return path.to_string();
-    }
-    if let Some(rest) = path.strip_prefix(remote) {
-        format!("{local}{rest}")
-    } else {
-        path.to_string()
     }
 }
 
@@ -473,11 +723,11 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
     let mut all_usenet_ids: Vec<i64> = Vec::new();
     for row in rows {
         let client: Option<Arc<dyn DownloadClient>> = match row.kind.as_str() {
-            "deluge" if !row.url.is_empty() => Some(Arc::new(deluge::DelugeClient::new(
-                &row.url,
-                &row.password,
-                &row.label,
-            ))),
+            "deluge" if !row.url.is_empty() => Some(Arc::new(
+                deluge::DelugeClient::new(&row.url, &row.password, &row.label)
+                    .with_last_daemon(&row.deluge_daemon)
+                    .saved_as(db, row.id),
+            )),
             "transmission" if !row.url.is_empty() => {
                 Some(Arc::new(transmission::TransmissionClient::new(
                     &row.url,
@@ -486,12 +736,11 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
                     &row.label,
                 )))
             }
-            "rtorrent" if !row.url.is_empty() => Some(Arc::new(rtorrent::RtorrentClient::new(
-                &row.url,
-                &row.username,
-                &row.password,
-                &row.label,
-            ))),
+            // The one client whose files Ryokan deletes itself.
+            "rtorrent" if !row.url.is_empty() => Some(Arc::new(
+                rtorrent::RtorrentClient::new(&row.url, &row.username, &row.password, &row.label)
+                    .with_download_path(&row.download_path),
+            )),
             "qbittorrent" if !row.url.is_empty() => Some(Arc::new(qbittorrent::QbitClient::new(
                 &row.url,
                 &row.username,
@@ -562,6 +811,27 @@ pub async fn rebuild_clients_cache(cache: &crate::DownloadClientsCache, db: &sql
         default_usenet_id,
     });
     *cache.write().await = pool;
+}
+
+/// What comes before the warnings in a client's `test` answer.
+const TEST_WARNING: &str = " (warning: ";
+
+/// A `test` answer with what the user has to change.
+/// The client can be reached, so the answer is no error.
+pub(crate) fn with_test_warnings(answer: String, warnings: &[String]) -> String {
+    if warnings.is_empty() {
+        return answer;
+    }
+    format!("{answer}{TEST_WARNING}{})", warnings.join(". "))
+}
+
+/// The warnings of a `test` answer ([`with_test_warnings`]), and the
+/// answer without them.
+pub(crate) fn split_test_warnings(answer: &str) -> (&str, Option<&str>) {
+    match answer.split_once(TEST_WARNING) {
+        Some((answer, warnings)) => (answer, Some(warnings.strip_suffix(')').unwrap_or(warnings))),
+        None => (answer, None),
+    }
 }
 
 /// Poll `get_files` until it lists files or `timeout` passes, from
@@ -648,9 +918,7 @@ mod rebuild_order_tests {
             .connect_with(options)
             .await
             .expect("open the database file");
-        crate::models::migrations::migrate(&db)
-            .await
-            .expect("run migrations");
+        crate::test_support::load_schema(&db).await;
         let id = insert(&db, form(true)).await.unwrap();
         let cache: crate::DownloadClientsCache = Arc::new(tokio::sync::RwLock::new(Arc::new(
             crate::DownloadClientPool {
@@ -701,50 +969,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl DownloadClient for SeedRecorder {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
-        }
-        fn protocol(&self) -> &'static str {
-            "torrent"
-        }
+    impl crate::test_support::FakeClient for SeedRecorder {
         async fn set_seed_rules(&self, hash: &str, rules: SeedRules) -> Result<(), String> {
             self.rules
                 .lock()
@@ -774,6 +999,7 @@ mod tests {
                         priority: 25,
                         enabled: true,
                         is_private_tracker: false,
+                        whole_torrents: false,
                         seed_ratio: ratio,
                         seed_time_minutes: ratio.map(|_| 90),
                         min_seeders: 0,
@@ -901,62 +1127,6 @@ mod tests {
     }
 
     #[test]
-    fn translate_client_path_rewrites_matching_prefix() {
-        assert_eq!(
-            translate_client_path("/downloads/anime/file.mkv", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox/anime/file.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_trims_trailing_slashes() {
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "/downloads/", "/mnt/seedbox/"),
-            "/mnt/seedbox/x.mkv"
-        );
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox/x.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_empty_local_passes_through() {
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "/downloads", ""),
-            "/downloads/x.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_non_matching_prefix_unchanged() {
-        assert_eq!(
-            translate_client_path("/other/path.mkv", "/downloads", "/mnt/seedbox"),
-            "/other/path.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_empty_remote_passes_through() {
-        assert_eq!(
-            translate_client_path("/downloads/x.mkv", "", "/mnt/seedbox"),
-            "/downloads/x.mkv"
-        );
-    }
-
-    #[test]
-    fn translate_client_path_exact_match_collapses_to_local() {
-        assert_eq!(
-            translate_client_path("/downloads", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox"
-        );
-        assert_eq!(
-            translate_client_path("/downloads/", "/downloads", "/mnt/seedbox"),
-            "/mnt/seedbox/"
-        );
-    }
-
-    #[test]
     fn state_is_complete_catches_all_seed_variants() {
         use DownloadItemState::*;
         assert!(Seeding.is_complete());
@@ -974,6 +1144,7 @@ mod tests {
         assert!(!DownloadingQueued.is_complete());
         assert!(!CheckingDownload.is_complete());
         assert!(!Paused.is_complete());
+        assert!(!NotFetched.is_complete());
         assert!(!Errored.is_complete());
     }
 
@@ -992,6 +1163,8 @@ mod tests {
             CheckingSeed,
             Paused,
             PausedComplete,
+            Warning,
+            NotFetched,
         ] {
             assert!(!v.is_errored(), "{v:?} should not be errored");
         }
@@ -1013,6 +1186,7 @@ mod tests {
                 DownloadItemState::Paused => "paused",
                 DownloadItemState::PausedComplete => "paused-complete",
                 DownloadItemState::Warning => "warning",
+                DownloadItemState::NotFetched => "not-fetched",
                 DownloadItemState::Errored => "errored",
             }
         }
@@ -1029,6 +1203,7 @@ mod tests {
             Paused,
             PausedComplete,
             Warning,
+            NotFetched,
             Errored,
         ];
         list.into_iter().map(|v| (v, _slug(v))).collect()
@@ -1065,6 +1240,32 @@ mod tests {
             });
             assert_eq!(parsed, v);
         }
+    }
+
+    #[test]
+    fn secs_left_is_known_only_while_something_comes_in() {
+        let left = |size: i64, progress: f64, dlspeed: i64, eta: i64| {
+            DownloadItem {
+                hash: "a".repeat(40),
+                name: "Some.Release.mkv".to_string(),
+                size,
+                progress,
+                dlspeed,
+                state: String::new(),
+                category: String::new(),
+                eta,
+                save_path: String::new(),
+                content_path: String::new(),
+                state_kind: DownloadItemState::Downloading,
+                seeding_done: false,
+            }
+            .secs_left()
+        };
+        // Finished, whatever the eta says (a seeding torrent's is the time
+        // to its limit).
+        assert_eq!(left(1_000, 1.0, 0, 8_640_000), Some(0));
+        assert_eq!(left(1_000, 0.75, 50, 0), Some(5));
+        assert_eq!(left(1_000, 0.99, 0, 8_640_000), None, "stalled");
     }
 
     #[test]

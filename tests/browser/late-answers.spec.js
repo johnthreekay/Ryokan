@@ -1,5 +1,5 @@
-// System's long runs (Sync RSS Now, a task's Run now, a restore upload)
-// reload System when done. They can take minutes and survive a boosted
+// The long runs (Sync RSS Now, a task's Run now, a restore upload) reload
+// their page when done. They can take minutes and survive a boosted
 // navigation, so if another page is showing by then they must toast
 // instead of reloading it (a half-filled form, an open file picker).
 
@@ -24,25 +24,25 @@ async function hold(page, url, json) {
 
 async function typeElsewhereWhile(page, held, toast) {
   await clickSidebarLink(page, '/settings', '/settings');
-  const field = page.locator('[name="rss_interval_minutes"]');
-  await field.fill('77');
+  const field = page.locator('#title_language');
+  await field.selectOption('native');
   held.open();
   await expect(page.locator('#ryokan-toast-stack')).toContainText(toast);
   await page.waitForTimeout(1800);
   expect(new URL(page.url()).pathname).toBe('/settings');
-  await expect(field).toHaveValue('77');
+  await expect(field).toHaveValue('native');
 }
 
 test('an_rss_sync_that_ends_elsewhere_reloads_nothing', async ({ page }) => {
   const held = await hold(page, '**/api/rss/sync', { ok: true, message: 'Processed 3 items' });
-  await page.goto('/system?tab=rss');
+  await page.goto('/downloads?tab=rss');
   await page.locator('main button', { hasText: 'Sync RSS Now' }).click();
   await typeElsewhereWhile(page, held, 'Processed 3 items');
 });
 
 test('an_rss_sync_that_ends_on_its_page_draws_it_again', async ({ page }) => {
   const held = await hold(page, '**/api/rss/sync', { ok: true, message: 'Processed 3 items' });
-  await page.goto('/system?tab=rss');
+  await page.goto('/downloads?tab=rss');
   await page.locator('main button', { hasText: 'Sync RSS Now' }).click();
   await page.evaluate(() => (window.__stayed = true));
   held.open();
@@ -98,7 +98,7 @@ test('a_restore_upload_that_fails_elsewhere_says_so', async ({ page }) => {
   });
   await page.locator('#restore-upload').click();
   await clickSidebarLink(page, '/settings', '/settings');
-  await expect(page.locator('[name="rss_interval_minutes"]')).toBeVisible();
+  await expect(page.locator('#title_language')).toBeVisible();
   held.open();
   await expect(page.locator('#ryokan-toast-stack'), 'the failed upload is reported').toContainText(
     'Restore upload failed',

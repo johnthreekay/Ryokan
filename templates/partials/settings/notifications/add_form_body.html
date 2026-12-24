@@ -1,0 +1,89 @@
+{% import "ui.html" as ui %}
+{# The Add provider dialog's body (`GET /settings/notifications/add-form`, also
+   rendered with the section so the first open needs no fetch). It opens on
+   webhook; system.js shows the picked kind's field group and the events it
+   can use (`data-events`, all of them without one). Custom script is offered only while
+   `RYOKAN_CUSTOM_SCRIPTS` allows scripts. #}
+<form method="post" action="/settings/notifications/upsert"
+      class="notif-modal-form"
+      hx-post="/settings/notifications/upsert"
+      hx-target="#notif-section"
+      hx-swap="outerHTML"
+      hx-disable="find button[type=submit]">
+    <div class="modal-body dialog-rows">
+        <div class="form-row">
+            {% call ui::field("Name", for_id = "notif-add-name") %}
+                <input id="notif-add-name" type="text" name="name" required maxlength="100" placeholder="e.g. Discord (anime)">
+            {% endcall %}
+            {% call ui::field("Kind", for_id = "notif-add-kind") %}
+                <select id="notif-add-kind" name="kind" data-notif-kind-select>
+                    <option value="webhook" selected>Generic webhook</option>
+                    <option value="discord">Discord</option>
+                    <option value="kodi" data-events="{{ crate::services::notifications::kodi::EVENTS }}">Kodi</option>
+                    {% if crate::services::notifications::script::enabled() %}
+                    <option value="script">Custom script</option>
+                    {% endif %}
+                </select>
+            {% endcall %}
+        </div>
+        <div class="setting-rows">
+            {% call ui::setting_row("Enabled") %}
+                <input type="checkbox" name="enabled" checked>
+            {% endcall %}
+        </div>
+
+        <div data-notif-field-group="webhook">
+            {% call ui::field("URL", for_id = "notif-add-webhook-url", field_hint = "Any receiver that takes a JSON POST, such as ntfy, Apprise or n8n.") %}
+                <input id="notif-add-webhook-url" type="password" name="webhook_url" autocomplete="new-password" placeholder="https://example.com/hook">
+            {% endcall %}
+            {% call ui::field("HMAC secret <span class=\"form-hint\">(optional)</span>", for_id = "notif-add-webhook-secret", field_hint = "Signs each delivery in <code>X-Ryokan-Signature</code> and <code>X-Ryokan-Signature-V2</code>.") %}
+                <input id="notif-add-webhook-secret" type="password" name="webhook_secret" autocomplete="new-password">
+            {% endcall %}
+            {% call ui::field("Custom headers <span class=\"form-hint\">(optional)</span>", for_id = "notif-add-webhook-headers", field_hint = "One per line as <code>Header-Name: value</code>.") %}
+                <textarea id="notif-add-webhook-headers" name="webhook_headers" rows="3" placeholder="X-Title: Ryokan grab&#10;X-Priority: high"></textarea>
+            {% endcall %}
+        </div>
+
+        <div data-notif-field-group="discord" style="display:none">
+            {% call ui::field("Discord webhook URL", for_id = "notif-add-discord-webhook-url", field_hint = "From Discord: Server Settings → Integrations → Webhooks → Copy Webhook URL.") %}
+                <input id="notif-add-discord-webhook-url" type="password" name="discord_webhook_url" autocomplete="new-password" placeholder="https://discord.com/api/webhooks/...">
+            {% endcall %}
+        </div>
+
+        <div data-notif-field-group="kodi" style="display:none">
+            {% let kodi = crate::services::notifications::kodi::KodiConfig::default() %}
+            {% let kodi_has_password = false %}
+            {% let kodi_prefix = "notif-add-kodi" %}
+{%~ include "partials/settings/notifications/kodi_fields.html" ~%}
+        </div>
+
+        {# The script path is not a secret, so it is a plain field. #}
+        <div data-notif-field-group="script" style="display:none">
+            {% call ui::field("Path", for_id = "notif-add-script-path", field_hint = "A program Ryokan can run, such as an executable shell script. In Docker, a path inside the container. It gets the event as environment variables.") %}
+                <input id="notif-add-script-path" type="text" name="script_path" autocomplete="off" spellcheck="false" placeholder="/config/scripts/after-import.sh">
+            {% endcall %}
+            {% call ui::field("Time limit (minutes)", for_id = "notif-add-script-timeout", field_hint = "A script still running after this long is stopped. Scripts run one at a time.") %}
+                <input id="notif-add-script-timeout" type="number" name="script_timeout_minutes" min="1" max="{{ crate::services::notifications::script::MAX_TIMEOUT_MINUTES }}" step="1" value="{{ crate::services::notifications::script::DEFAULT_TIMEOUT_MINUTES }}">
+            {% endcall %}
+        </div>
+
+        <fieldset class="settings-subform">
+            <legend>Events</legend>
+            {# Siblings in one list, so the list's rule parts them. #}
+            <div class="setting-rows">
+            {% for ev in notification_event_toggles %}
+                {%- let title_text %}{{ ev.label }}{% endlet -%}
+                {%- let desc_text %}{{ ev.description }}{% endlet -%}
+                {% call ui::setting_row(title_text, desc_text) %}
+                    <input type="checkbox" name="event_{{ ev.kind }}" {% if ev.enabled %}checked{% endif %}>
+                {% endcall %}
+            {% endfor %}
+            </div>
+        </fieldset>
+    </div>
+    {# At the right end, where every other dialog's are. #}
+    <div class="modal-footer modal-footer-end">
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">Add</button>
+    </div>
+</form>

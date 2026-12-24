@@ -1,0 +1,129 @@
+{
+  "name": "hataraku-maou-sama",
+  "roots": [
+    15809
+  ],
+  "nodes": [
+    {
+      "id": 15809,
+      "mal_id": 15809,
+      "title_romaji": "Hataraku Maou-sama!",
+      "title_english": "The Devil is a Part-Timer!",
+      "title_native": "はたらく魔王さま!",
+      "synonyms": [
+        "ผู้กล้าซึนซ่าส์กับจอมมารสู้ชีวิต",
+        "Raja Iblis Nyambi!",
+        "打工吧！魔王大人"
+      ],
+      "format": "TV",
+      "episodes": 13,
+      "season_year": 2013,
+      "end_year": 2013
+    },
+    {
+      "id": 130592,
+      "mal_id": 48413,
+      "title_romaji": "Hataraku Maou-sama!!",
+      "title_english": "The Devil is a Part-Timer! Season 2",
+      "title_native": "はたらく魔王さま！！",
+      "synonyms": [
+        "ผู้กล้าซึนซ่าส์กับจอมมารสู้ชีวิต ภาค 2",
+        "Hataraku Maou-sama! 2",
+        "The Devil is a Part-Timer!!",
+        "Hataraku Maou-sama 2nd Season",
+        "打工吧！魔王大人 第二季",
+        "Raja Iblis Nyambi! Musim Kedua"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2022,
+      "end_year": 2022
+    },
+    {
+      "id": 154539,
+      "mal_id": 52970,
+      "title_romaji": "Chiichai! Maou-sama!!",
+      "title_english": "",
+      "title_native": "ちいちゃい！魔王さま!!",
+      "synonyms": [
+        "The Devil is a Part-Timer! Season 2 Mini Anime"
+      ],
+      "format": "ONA",
+      "episodes": 24,
+      "season_year": 2022,
+      "end_year": 2023
+    },
+    {
+      "id": 155168,
+      "mal_id": 53200,
+      "title_romaji": "Hataraku Maou-sama!! 2nd Season",
+      "title_english": "The Devil is a Part-Timer! Season 2 Part 2",
+      "title_native": "はたらく魔王さま！！2nd Season",
+      "synonyms": [
+        "The Devil is a Part-Timer! Season 3"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2023,
+      "end_year": 2023
+    }
+  ],
+  "edges": [
+    {
+      "from": 15809,
+      "to": 130592,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 130592,
+      "to": 15809,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 130592,
+      "to": 154539,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 130592,
+      "to": 155168,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 155168,
+      "to": 130592,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 155168,
+      "to": 154539,
+      "relation": "SIDE_STORY"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 15809,
+      "tvdb_id": 267441,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 130592,
+      "tvdb_id": 267441,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 155168,
+      "tvdb_id": 267441,
+      "season": 2,
+      "episode_offset": 12
+    }
+  ],
+  "offsets": [
+    {
+      "id": 155168,
+      "episodes": 12
+    }
+  ]
+}

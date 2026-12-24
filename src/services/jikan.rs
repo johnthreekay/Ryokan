@@ -14,7 +14,7 @@ use crate::services::logger;
 /// Default base for the MAL fallback. Tenrai's v1 API has Jikan v4's
 /// schema and needs no auth; Jikan's public API closes October 1, 2026.
 /// `JIKAN_API_BASE` overrides it with any Jikan-v4-compatible base.
-const JIKAN_API: &str = "https://api.tenrai.org/v1";
+const JIKAN_API: &str = crate::services::provider_address("https://api.tenrai.org/v1");
 
 /// Most episode-list pages fetched for one series (100 episodes each).
 const MAX_EPISODE_PAGES: i32 = 50;
@@ -98,8 +98,16 @@ fn is_rate_limited(status: reqwest::StatusCode, body: &str) -> bool {
         || body.to_ascii_lowercase().contains("rate limit")
 }
 
+/// The pause before a rate-limited request's second try; each later one is
+/// twice the last.
+const FIRST_BACKOFF: Duration = if cfg!(any(test, feature = "test-support")) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_millis(700)
+};
+
 async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<String, String> {
-    let mut backoff = Duration::from_millis(700);
+    let mut backoff = FIRST_BACKOFF;
     let mut last_err = String::new();
 
     for attempt in 0..4 {
@@ -136,7 +144,7 @@ async fn get_text_with_retry(client: &reqwest::Client, url: &str) -> Result<Stri
         }
 
         // Retries spent on a rate limit: arm the cooldown so every later
-        // call skips the round trip and the ~9 s of retry sleep.
+        // call skips the round trip and the ~5 s of retry sleep.
         if is_rate_limited(status, &text) {
             set_jikan_cooldown(retry_after_secs);
         }
@@ -701,7 +709,7 @@ pub async fn get_anime_detail(mal_id: i64) -> Result<AnimeDetail, String> {
     })
 }
 
-async fn fetch_relation_groups_raw(mal_id: i64) -> Vec<RelationGroupResponse> {
+async fn fetch_relation_groups_raw(mal_id: i64) -> Result<Vec<RelationGroupResponse>, String> {
     let client = &*HTTP_CLIENT;
     let api_base = std::env::var("JIKAN_API_BASE").unwrap_or_else(|_| JIKAN_API.to_string());
     let url = format!(
@@ -709,20 +717,23 @@ async fn fetch_relation_groups_raw(mal_id: i64) -> Vec<RelationGroupResponse> {
         api_base.trim_end_matches('/'),
         mal_id
     );
-    match get_json_with_retry::<RelationsResponse>(client, &url).await {
-        Ok(body) => body.data,
-        Err(_) => Vec::new(),
-    }
+    get_json_with_retry::<RelationsResponse>(client, &url)
+        .await
+        .map(|body| body.data)
 }
 
-async fn fetch_sequel_chain_ids(start_mal_id: i64, max_extra: usize) -> Vec<i64> {
+/// The sequels after `start_mal_id` in order, at most `max_extra`, and
+/// whether every request for them was answered.
+async fn fetch_sequel_chain_ids(start_mal_id: i64, max_extra: usize) -> (Vec<i64>, bool) {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     seen.insert(start_mal_id);
     let mut current = start_mal_id;
 
     for _ in 0..max_extra {
-        let groups = fetch_relation_groups_raw(current).await;
+        let Ok(groups) = fetch_relation_groups_raw(current).await else {
+            return (out, false);
+        };
         let next_id = groups
             .into_iter()
             .find(|g| g.relation.eq_ignore_ascii_case("Sequel"))
@@ -746,27 +757,42 @@ async fn fetch_sequel_chain_ids(start_mal_id: i64, max_extra: usize) -> Vec<i64>
         current = next_id;
     }
 
-    out
+    (out, true)
 }
 
 pub async fn fetch_episode_titles(db: &SqlitePool, mal_id: i64) -> HashMap<i32, EpisodeInfo> {
-    if let Ok(Some(cached)) = get_cached_episodes(db, mal_id).await {
-        return cached;
-    }
+    cached_or_fetched(db, mal_id).await.0
+}
 
-    match fetch_from_jikan(mal_id).await {
-        Ok((episodes, complete)) => {
-            if complete {
-                let _ = cache_episodes(db, mal_id, &episodes).await;
-            }
-            episodes
-        }
-        // Not cached: see `fetch_from_jikan`. The next caller asks again.
+/// The cached list within its TTL, else MAL's. `false` when MAL did not
+/// give all of it: see [`fetch_over_last_known`].
+async fn cached_or_fetched(db: &SqlitePool, mal_id: i64) -> (HashMap<i32, EpisodeInfo>, bool) {
+    if let Ok(Some(cached)) = get_cached_episodes(db, mal_id).await {
+        return (cached, true);
+    }
+    let (episodes, complete) = fetch_over_last_known(db, mal_id).await;
+    if complete {
+        let _ = cache_episodes(db, mal_id, &episodes).await;
+    }
+    (episodes, complete)
+}
+
+/// MAL's list, asked for now, and whether all of it arrived. What did not
+/// arrive comes from the last list MAL gave, however old: a request that
+/// failed says nothing about an episode's title. Not cached here, and an
+/// incomplete list never is, so the next caller asks again.
+async fn fetch_over_last_known(db: &SqlitePool, mal_id: i64) -> (HashMap<i32, EpisodeInfo>, bool) {
+    let arrived = match fetch_from_jikan(mal_id).await {
+        Ok((episodes, true)) => return (episodes, true),
+        Ok((first_pages, false)) => first_pages,
         Err(err) => {
             log_episode_fetch_failure(db, mal_id, &err).await;
             HashMap::new()
         }
-    }
+    };
+    let mut episodes = last_known_episodes(db, mal_id).await;
+    episodes.extend(arrived);
+    (episodes, false)
 }
 
 /// The System → Logs line for a failed episode-list fetch, which
@@ -795,8 +821,18 @@ pub async fn fetch_episode_titles_for_detail(
     db: &SqlitePool,
     detail: &AnimeDetail,
 ) -> HashMap<i32, EpisodeInfo> {
+    fetch_episode_list_for_detail(db, detail).await.0
+}
+
+/// [`fetch_episode_titles_for_detail`], and whether MAL answered for the
+/// whole list. After a `false`, an episode missing here may have a title
+/// all the same.
+pub async fn fetch_episode_list_for_detail(
+    db: &SqlitePool,
+    detail: &AnimeDetail,
+) -> (HashMap<i32, EpisodeInfo>, bool) {
     let Some(mal_id) = detail.id_mal else {
-        return HashMap::new();
+        return (HashMap::new(), true);
     };
 
     // An airing series has `episodes: null`, so without
@@ -826,35 +862,33 @@ pub async fn fetch_episode_titles_for_detail(
             || detail.is_finished()
             || cached_count + JIKAN_LAG_TOLERANCE >= effective_target
         {
-            return cached.clone();
+            return (cached.clone(), true);
         }
     }
 
     // Fetch directly, not through `fetch_episode_titles`, which would
-    // return the same short cache. A failure leaves the cache alone and
-    // serves what was cached, so the next tick asks again instead of
-    // reading a 7-day sentinel.
-    let fresh = match fetch_from_jikan(mal_id).await {
-        Ok((fresh, true)) => fresh,
-        // A later page failed: served for this call, never cached, since
-        // a finished entry's cached list is not checked against its count.
-        Ok((partial, false)) => return partial,
-        Err(err) => {
-            log_episode_fetch_failure(db, mal_id, &err).await;
-            return cached.unwrap_or_default();
-        }
-    };
-    let _ = cache_episodes(db, mal_id, &fresh).await;
+    // return the same short cache. A failure leaves the cache alone, so
+    // the next tick asks again instead of reading a 7-day sentinel, or a
+    // finished entry's cut-short list, which no count check would catch.
+    let (mut merged, complete) = fetch_over_last_known(db, mal_id).await;
+    if !complete {
+        return (merged, false);
+    }
     let target_count = effective_target;
-    let mut merged = fresh;
     if target_count <= 0 || (merged.len() as i32) >= target_count {
-        return merged;
+        let _ = cache_episodes(db, mal_id, &merged).await;
+        return (merged, true);
     }
 
-    let sequel_ids = fetch_sequel_chain_ids(mal_id, 4).await;
+    let (sequel_ids, mut chain_read) = fetch_sequel_chain_ids(mal_id, 4).await;
     let mut next_number = merged.keys().max().copied().unwrap_or(0) + 1;
     for sequel_id in sequel_ids {
-        let sequel_eps = fetch_episode_titles(db, sequel_id).await;
+        let (sequel_eps, whole) = cached_or_fetched(db, sequel_id).await;
+        // The next sequel's episodes would take this one's numbers.
+        if !whole {
+            chain_read = false;
+            break;
+        }
         if sequel_eps.is_empty() {
             continue;
         }
@@ -865,13 +899,38 @@ pub async fn fetch_episode_titles_for_detail(
             next_number += 1;
             if target_count > 0 && (merged.len() as i32) >= target_count {
                 let _ = cache_episodes(db, mal_id, &merged).await;
-                return merged;
+                return (merged, true);
             }
         }
     }
 
+    // A list from before that has the sequels' episodes outlives one
+    // without them.
+    if !chain_read {
+        let mut known = last_known_episodes(db, mal_id).await;
+        if known.keys().any(|n| !merged.contains_key(n)) {
+            known.extend(merged);
+            return (known, false);
+        }
+    }
     let _ = cache_episodes(db, mal_id, &merged).await;
-    merged
+    (merged, chain_read)
+}
+
+/// The titled episodes of the last list MAL gave, past its TTL too. A row
+/// with no title is left out: another provider may have one by now.
+async fn last_known_episodes(db: &SqlitePool, mal_id: i64) -> HashMap<i32, EpisodeInfo> {
+    let rows: Vec<(i32, String, String)> = sqlx::query_as(
+        "SELECT episode_number, title, aired FROM episode_cache
+         WHERE mal_id = ? AND episode_number > 0 AND TRIM(title) != ''",
+    )
+    .bind(mal_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    rows.into_iter()
+        .map(|(number, title, aired)| (number, EpisodeInfo { title, aired }))
+        .collect()
 }
 
 async fn get_cached_episodes(
@@ -958,12 +1017,12 @@ async fn cache_episodes(
     Ok(())
 }
 
-/// Drop every cached episode row for a MAL id, sentinel included, so
-/// the next read fetches. The manual metadata rebuild calls it: a
-/// sentinel left by a cold answer would otherwise keep Kitsu's titles
-/// for its 7-day TTL.
+/// End the TTL of every cached episode row for a MAL id, sentinel
+/// included, so the next read fetches. The manual metadata rebuild calls
+/// it: a sentinel left by a cold answer would otherwise keep Kitsu's
+/// titles for its 7-day TTL. The rows stay, for a fetch that fails.
 pub async fn invalidate_episode_cache(db: &SqlitePool, mal_id: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM episode_cache WHERE mal_id = ?")
+    sqlx::query("UPDATE episode_cache SET cached_at = '1970-01-01 00:00:00' WHERE mal_id = ?")
         .bind(mal_id)
         .execute(db)
         .await?;

@@ -3,6 +3,8 @@ use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use crate::services::health::outcomes;
+
 const NYAA_BASE_DEFAULT: &str = "https://nyaa.si";
 
 /// Nyaa's origin. `RYOKAN_NYAA_API_BASE` is a test-only override, re-read
@@ -100,6 +102,7 @@ pub const NYAA_BUFFER: usize = NYAA_MAX_CONCURRENCY * 4;
 
 mod scraper;
 
+pub(crate) use scraper::parse_size;
 use scraper::{parse_listing, parse_rss_listing, parse_view_page, sanitize_query_for_nyaa};
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
@@ -150,6 +153,9 @@ pub struct SearchResult {
     /// Kept beside the id so it survives the indexer's deletion.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub indexer_name: String,
+    /// The usenet post, `None` for a torrent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usenet: Option<crate::models::grabbed_torrents::UsenetPost>,
     /// How the title matched the series (alias, verbatim or fuzzy, search
     /// phase), stamped by the auto-search title gate. `None` for manual
     /// searches and older JSON. Scoring's "Title match confidence" line.
@@ -158,6 +164,18 @@ pub struct SearchResult {
 }
 
 impl SearchResult {
+    /// What tells this release from the others of a search: its hash, or
+    /// the post with its indexer (one title has several), else the title.
+    pub fn dedupe_key(&self) -> String {
+        match &self.usenet {
+            _ if !self.info_hash.is_empty() => self.info_hash.clone(),
+            Some(post) if !post.guid.is_empty() => {
+                format!("nzb:{}:{}", post.indexer_id.unwrap_or(0), post.guid)
+            }
+            _ => self.title.to_lowercase(),
+        }
+    }
+
     /// `link` for an `href`; see [`crate::services::html::safe_href`].
     pub fn safe_link(&self) -> &str {
         crate::services::html::safe_href(&self.link)
@@ -170,6 +188,11 @@ impl SearchResult {
         } else {
             &self.upload_date
         }
+    }
+
+    /// The year of `upload_date`.
+    pub fn upload_year(&self) -> Option<i32> {
+        self.upload_date.split_once('-')?.0.parse().ok()
     }
 
     /// The source as a short tag for a results row: "BD", "WEB", "DVD",
@@ -516,12 +539,14 @@ async fn search_at(
 ) -> Result<SearchResponse, String> {
     search_inner(base, opts, page, order, form, asked)
         .await
+        .inspect(|_| outcomes::worked(outcomes::Service::Nyaa))
         .map_err(|failure| {
             let at = std::time::Instant::now();
             let mut last = LAST_SEARCH_FAILURE.lock().unwrap();
             let error = match failure {
                 Failure::Refused(error) => error,
                 Failure::Sent(error) => {
+                    outcomes::failed(outcomes::Service::Nyaa, &error);
                     last.sent = Some((at, error.clone()));
                     error
                 }

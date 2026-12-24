@@ -59,7 +59,7 @@ volumes:
 
 Here `/srv/media` holds two folders, `/srv/media/downloads` and `/srv/media/anime`. Use your own folder in place of `/srv/media` on both sides of the mount.
 
-- Enter `/srv/media/anime` as the **Media Root Path**, during first-run setup or later under Settings → General.
+- Enter `/srv/media/anime` as the **Media Root Path**, during first-run setup or later under Settings → Media Library.
 - Mount the same folder at the same path in your download client, and have the client save into `/srv/media/downloads`. Ryokan looks for a finished file at exactly the path the client reports.
 
 Keep downloads and the library in one mount like this. Ryokan can then hardlink, so an imported episode takes no extra space while the torrent keeps seeding. With two mounts it copies each file instead. See [Volume layout](docker.md#volume-layout).
@@ -85,7 +85,7 @@ To start the container as that user directly, with no root step, see [Running wi
 
 The first time you open Ryokan it asks you to create an account.
 
-A second page then asks where your library is, how finished downloads are placed in it, and for an optional media server. Click **Save and continue**, or **Skip for now** to do it later. If you skip it, Ryokan does not import finished downloads until you fill in the **Media root path** under **Settings → General** and turn on **Enable post-processing** there.
+A second page then asks where your library is, how finished downloads are placed in it, and for an optional media server. Click **Save and continue**, or **Skip for now** to do it later. If you skip it, Ryokan does not import finished downloads until you fill in the **Media root path** under **Settings → Media Library** and turn on **Enable post-processing** there.
 
 If you forget the password, see [Reset auth](docker.md#reset-auth).
 
@@ -108,4 +108,4 @@ Your data is kept in the volume. The database is upgraded automatically on start
 
 ---
 
-*Page last edited: 2026-12-21.*
+*Page last edited: 2026-12-23.*

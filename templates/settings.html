@@ -9,7 +9,7 @@
    joins it by `form=`. #}
 <div class="page-toolbar settings-toolbar">
     <h2>{{ crate::handlers::settings::section_name(tab.as_str()) }}</h2>
-    {% if tab == "integrations" || tab == "quality" || tab == "general" %}
+    {% if crate::handlers::settings::section_has_form(tab.as_str()) %}
     <div class="page-toolbar-end">
         {# With an unsaved change, settings_form.js fills the button in
            (`btn-flat-primary`) and this status tells a screen reader. #}
@@ -17,13 +17,6 @@
         <button type="submit" form="settings-{{ tab }}-form" class="btn btn-flat btn-sm settings-save" id="settings-save">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
             <span>Save</span>
-        </button>
-    </div>
-    {% else if tab == "groups" %}
-    <div class="page-toolbar-end">
-        <button type="button" class="btn btn-flat btn-sm" data-modal-open="group-edit-modal">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            <span>Add Group</span>
         </button>
     </div>
     {% endif %}
@@ -37,11 +30,17 @@
 <div class="tabbed-layout">
 <div class="tabbed-content setting-list">
 
-{# Each tab's form posts only its own fields. The plain `/settings` POST
-   (`settings_submit`) stays mounted for outside callers. No page uses
-   it. #}
+{# Each tab's form posts only its own fields. #}
 {% if tab == "integrations" %}
 {%~ include "partials/settings/integrations_form.html" ~%}
+{% endif %}
+
+{% if tab == "library" %}
+{%~ include "partials/settings/library_form.html" ~%}
+{% endif %}
+
+{% if tab == "grabbing" %}
+{%~ include "partials/settings/grabbing_form.html" ~%}
 {% endif %}
 
 {% if tab == "quality" %}
@@ -95,6 +94,12 @@
 </div>
 {% endif %}
 
+{% if tab == "notifications" %}
+<div class="settings-tab-panel active">
+{%~ include "partials/settings/notifications.html" ~%}
+</div>
+{% endif %}
+
 {# Actions post through htmx to /settings/api-keys/* and get the cards
    back (`handlers::api_keys::ui_*`). Show and Copy use the JSON API
    under /api/api-keys/*. #}
@@ -111,18 +116,13 @@
 
 {% endblock %}
 
-{# The section list in the sidebar. Its order follows setting Ryokan up
-   from scratch: the basics, where releases come from, how they are
-   graded, then API Keys. #}
+{# The section list in the sidebar: Ryokan and the library, then a release's
+   way in (clients, indexers, what is grabbed, how it is graded), then the
+   other programs. #}
 {% block nav_settings_sub %}
-<a href="/settings?tab=general" class="side-link side-sub{% if tab == "general" %} active{% endif %}"{% if tab == "general" %} aria-current="page"{% endif %}>General</a>
-<a href="/settings?tab=integrations" class="side-link side-sub{% if tab == "integrations" %} active{% endif %}"{% if tab == "integrations" %} aria-current="page"{% endif %}>Connections</a>
-<a href="/settings?tab=downloads" class="side-link side-sub{% if tab == "downloads" %} active{% endif %}"{% if tab == "downloads" %} aria-current="page"{% endif %}>Download Clients</a>
-<a href="/settings?tab=indexers" class="side-link side-sub{% if tab == "indexers" %} active{% endif %}"{% if tab == "indexers" %} aria-current="page"{% endif %}>Indexers</a>
-<a href="/settings?tab=quality" class="side-link side-sub{% if tab == "quality" %} active{% endif %}"{% if tab == "quality" %} aria-current="page"{% endif %}>Quality &amp; Releases</a>
-<a href="/settings?tab=custom_formats" class="side-link side-sub{% if tab == "custom_formats" %} active{% endif %}"{% if tab == "custom_formats" %} aria-current="page"{% endif %}>Custom Formats</a>
-<a href="/settings?tab=groups" class="side-link side-sub{% if tab == "groups" %} active{% endif %}"{% if tab == "groups" %} aria-current="page"{% endif %}>Release Groups</a>
-<a href="/settings?tab=api_keys" class="side-link side-sub{% if tab == "api_keys" %} active{% endif %}"{% if tab == "api_keys" %} aria-current="page"{% endif %}>API Keys</a>
+{% for section in crate::handlers::settings::SECTIONS %}
+<a href="/settings?tab={{ section.0 }}" class="side-link side-sub{% if tab == section.0 %} active{% endif %}"{% if tab == section.0 %} aria-current="page"{% endif %}>{{ section.1 }}</a>
+{% endfor %}
 {% endblock %}
 
 {% block page_js %}

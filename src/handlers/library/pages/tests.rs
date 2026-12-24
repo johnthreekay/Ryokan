@@ -16,7 +16,11 @@ fn unique_media_root(suffix: &str) -> std::path::PathBuf {
     root
 }
 
-fn empty_anime_detail(id: i64, title_english: &str, episodes: Option<i32>) -> anilist::AnimeDetail {
+pub(in crate::handlers::library) fn empty_anime_detail(
+    id: i64,
+    title_english: &str,
+    episodes: Option<i32>,
+) -> anilist::AnimeDetail {
     anilist::AnimeDetail {
         is_adult: false,
         id,
@@ -53,10 +57,7 @@ fn empty_anime_detail(id: i64, title_english: &str, episodes: Option<i32>) -> an
 /// episode 1 cut in two). A file past `ep_count` gets its own row.
 #[tokio::test]
 async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -89,7 +90,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
 
     let detail = empty_anime_detail(21320, "Owarimonogatari", Some(12));
 
-    let (episodes, on_disk_count, downloaded_count, _size, _monitored) = build_episodes(
+    let (episodes, removal, downloaded_count, _size, _monitored) = build_episodes(
         &db,
         &detail,
         Some(series_id),
@@ -111,7 +112,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
         .find(|e| e.number == 13)
         .expect("ep 13 row present");
     assert!(ep13.on_disk, "ep 13 must render as on_disk");
-    assert_eq!(on_disk_count, 13, "on_disk_count must include the overflow");
+    assert_eq!(removal.files.len(), 13, "a delete takes the overflow too");
     assert_eq!(downloaded_count, 13, "downloaded_count same");
 
     // Cleanup (best effort).
@@ -121,10 +122,7 @@ async fn build_episodes_surfaces_on_disk_files_beyond_anilist_episode_count() {
 /// With every file inside the count, the overflow pass adds no duplicate.
 #[tokio::test]
 async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -177,10 +175,7 @@ async fn build_episodes_does_not_duplicate_rows_when_disk_matches_count() {
 async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     use crate::services::source::ClassificationResult;
 
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -224,7 +219,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
 
     let detail = empty_anime_detail(21262, "Owarimonogatari", Some(12));
 
-    let (episodes, on_disk_count, downloaded_count, _size, _monitored) = build_episodes(
+    let (episodes, removal, downloaded_count, _size, _monitored) = build_episodes(
         &db,
         &detail,
         Some(series_id),
@@ -247,7 +242,7 @@ async fn build_episodes_surfaces_grab_tags_beyond_ep_count_without_disk_file() {
     assert!(!ep13.on_disk, "no disk file yet, so on_disk must be false");
     assert!(!ep13.downloaded, "tag state is 'grabbed', not 'completed'");
     assert_eq!(ep13.quality_state, "grabbed");
-    assert_eq!(on_disk_count, 0, "nothing on disk yet");
+    assert!(removal.files.is_empty(), "nothing on disk yet");
     assert_eq!(downloaded_count, 0, "nothing completed yet");
 
     std::fs::remove_dir_all(&media_root).ok();
@@ -585,30 +580,6 @@ fn should_persist_detail_cache_real_anilist_id_requires_match() {
 }
 
 #[test]
-fn normalize_system_tab_known_tabs_pass_through() {
-    for tab in ["debug", "rss", "tasks", "review"] {
-        assert_eq!(
-            crate::handlers::system::normalize_system_tab_for_test(Some(tab.into())),
-            tab
-        );
-    }
-}
-
-#[test]
-fn normalize_system_tab_retired_help_and_scoring_fall_back_to_the_default() {
-    // The scoring reference and the help page moved to the docs site;
-    // an old bookmark lands on the default tab instead of a blank one.
-    let default = crate::handlers::system::normalize_system_tab_for_test(None);
-    for old in ["help", "scoring"] {
-        assert_eq!(
-            crate::handlers::system::normalize_system_tab_for_test(Some(old.into())),
-            default,
-            "{old}"
-        );
-    }
-}
-
-#[test]
 fn series_template_title_cell_is_always_clickable() {
     // Every title-less row renders inside the clickable `ep-title-btn`,
     // never as a standalone `ep-missing-text` span (rows past the real
@@ -634,38 +605,11 @@ fn series_template_title_cell_is_always_clickable() {
     );
 }
 
-#[test]
-fn normalize_system_tab_unknown_or_missing_defaults_to_logs() {
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(None),
-        "logs"
-    );
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(Some("garbage".into())),
-        "logs"
-    );
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(Some("".into())),
-        "logs"
-    );
-}
-
-#[test]
-fn misgrabs_tab_is_recognized() {
-    assert_eq!(
-        crate::handlers::system::normalize_system_tab_for_test(Some("misgrabs".into())),
-        "misgrabs"
-    );
-}
-
 /// A season in progress with no dated episode list: the airing schedule
 /// says which episodes have aired, so those are missing, not unaired.
 #[tokio::test]
 async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
     let (series_id, _) = series::upsert(
         &db,
         series::SeriesCore {
@@ -722,6 +666,18 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
     )
     .await;
     assert_eq!(unaired_of(&episodes), (7..=13).collect::<Vec<_>>());
+    // Their dates come from the schedule, in UTC as the calendar's days.
+    let day_7: String = sqlx::query_scalar(
+        "SELECT date(airing_at, 'unixepoch') FROM episode_airings WHERE episode = 7",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    let aired_of = |n: i32| {
+        let episode = episodes.iter().find(|e| e.number == n);
+        episode.map(|e| e.aired.clone()).unwrap_or_default()
+    };
+    assert_eq!((aired_of(6), aired_of(7)), (String::new(), day_7));
 
     // An untracked series has no schedule rows: the detail's next
     // airing episode answers instead.
@@ -758,10 +714,7 @@ async fn undated_episodes_before_the_next_airing_slot_are_missing_not_unaired() 
 /// stays unaired until its slot.
 #[tokio::test]
 async fn an_airing_slot_decides_before_the_provider_date() {
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
     let (series_id, _) = series::upsert(
         &db,
         series::SeriesCore {
@@ -1131,7 +1084,7 @@ async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card()
             std::fs::write(season.join(format!("Kept Show - S02E{ep:02}.mkv")), b"x").unwrap();
         }
         let detail = empty_anime_detail(anilist_id, title, Some(3));
-        let (episodes, count, _, _, _) = build_episodes(
+        let (episodes, ..) = build_episodes(
             &db,
             &detail,
             Some(id),
@@ -1141,7 +1094,7 @@ async fn a_sequel_s_own_season_files_are_its_episodes_on_the_page_and_the_card()
         )
         .await;
         assert_eq!(episodes.len(), 3, "{title}: no second row for a file");
-        on_disk.push(count);
+        on_disk.push(episodes.iter().filter(|e| e.on_disk).count());
     }
     assert_eq!(on_disk, [3, 0]);
 
@@ -1643,10 +1596,7 @@ async fn relation_card_one_by_one(
 async fn relation_cards_from_batched_reads_match_the_per_card_lookups() {
     use crate::models::artwork_cache;
 
-    let db = sqlx::SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let add = |anilist_id: i64, mal_id: Option<i64>, title: &'static str| {
         let db = db.clone();
@@ -2054,8 +2004,13 @@ async fn a_bare_id_that_is_no_library_series_is_not_found() {
     let db = crate::test_support::in_memory_pool().await;
     // A library series whose AniList id is 54, and the cached entry of
     // AniList 55, which is not in the library.
+    // Both have their details cached, so no page asks a provider.
     let kept = crate::test_support::seed_series(&db, 54, "Kept Show").await;
     assert_ne!(kept, 54);
+    let detail = empty_anime_detail(54, "Kept Show", Some(12));
+    crate::models::metadata_cache::upsert(&db, kept, 54, None, &detail)
+        .await
+        .expect("series cache");
     crate::models::metadata_cache::upsert_provider(
         &db,
         55,

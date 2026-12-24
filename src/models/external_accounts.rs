@@ -48,6 +48,9 @@ pub struct ExternalAccount {
     /// token dead), cleared by the next good one. Drives the "Re-link
     /// required" banner, the only sign the quiet sync has stopped.
     pub last_sync_auth_failed: bool,
+    /// The list entries a later delta sync tries again, as
+    /// `external_sync::cursor::FailedEntries` writes them.
+    pub sync_failed_entries: String,
 }
 
 /// Input for [`link`], filled by the OAuth handler after the token
@@ -85,6 +88,7 @@ impl std::fmt::Debug for ExternalAccount {
             .field("skip_already_watched", &self.skip_already_watched)
             .field("last_sync_deferred_count", &self.last_sync_deferred_count)
             .field("last_sync_auth_failed", &self.last_sync_auth_failed)
+            .field("sync_failed_entries", &self.sync_failed_entries)
             .finish()
     }
 }
@@ -126,7 +130,8 @@ async fn current_raw(db: &SqlitePool) -> Result<Option<ExternalAccountRaw>, Stri
                 list_last_synced_at, list_full_resync_at, linked_at,
                 import_watching, import_planning, import_paused,
                 import_dropped, import_completed, skip_already_watched,
-                last_sync_deferred_count, last_sync_auth_failed
+                last_sync_deferred_count, last_sync_auth_failed,
+                sync_failed_entries
            FROM external_accounts
           ORDER BY linked_at DESC
           LIMIT 1",
@@ -141,6 +146,17 @@ async fn current_raw(db: &SqlitePool) -> Result<Option<ExternalAccountRaw>, Stri
 pub async fn current_row(db: &SqlitePool) -> Result<Option<(i64, String, String)>, String> {
     sqlx::query_as(
         "SELECT id, provider, username FROM external_accounts ORDER BY linked_at DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .map_err(|e| format!("external_accounts query failed: {e}"))
+}
+
+/// The linked account's provider, and whether its last sync failed on the
+/// sign-in ([`ExternalAccount::last_sync_auth_failed`]).
+pub async fn sign_in_failed(db: &SqlitePool) -> Result<Option<(String, bool)>, String> {
+    sqlx::query_as(
+        "SELECT provider, last_sync_auth_failed FROM external_accounts ORDER BY linked_at DESC LIMIT 1",
     )
     .fetch_optional(db)
     .await
@@ -413,6 +429,21 @@ pub async fn stamp_list_synced(
     Ok(())
 }
 
+/// Store [`ExternalAccount::sync_failed_entries`].
+pub async fn update_sync_failed_entries(
+    db: &SqlitePool,
+    id: i64,
+    failed_entries: &str,
+) -> Result<(), String> {
+    sqlx::query("UPDATE external_accounts SET sync_failed_entries = ? WHERE id = ?")
+        .bind(failed_entries)
+        .bind(id)
+        .execute(db)
+        .await
+        .map_err(|e| format!("update_sync_failed_entries failed: {e}"))?;
+    Ok(())
+}
+
 pub async fn update_preferences(
     db: &SqlitePool,
     id: i64,
@@ -469,6 +500,7 @@ struct ExternalAccountRaw {
     skip_already_watched: bool,
     last_sync_deferred_count: i64,
     last_sync_auth_failed: bool,
+    sync_failed_entries: String,
 }
 
 impl ExternalAccountRaw {
@@ -508,6 +540,7 @@ impl ExternalAccountRaw {
             skip_already_watched: self.skip_already_watched,
             last_sync_deferred_count: self.last_sync_deferred_count,
             last_sync_auth_failed: self.last_sync_auth_failed,
+            sync_failed_entries: self.sync_failed_entries,
         })
     }
 }
@@ -515,13 +548,7 @@ impl ExternalAccountRaw {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::SqlitePool;
-
-    async fn in_memory_pool() -> SqlitePool {
-        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
-        pool
-    }
+    use crate::test_support::in_memory_pool;
 
     fn sample_anilist_request() -> LinkRequest {
         LinkRequest {

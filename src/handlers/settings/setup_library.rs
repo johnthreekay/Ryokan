@@ -3,7 +3,8 @@
 //! `/setup` sends the new user here to set the media root and,
 //! optionally, a media server. Saving turns post-processing on, which is
 //! off by default, so a user who follows setup gets imports. The step can
-//! be skipped, and Settings → General holds the same options later.
+//! be skipped, and Settings → Media Library and Connections hold the same
+//! options later.
 
 use askama::Template;
 use axum::Form;
@@ -18,7 +19,7 @@ use crate::handlers::secret_field;
 use crate::models::config;
 use crate::models::log::LogCategory;
 use crate::services::jellyfin::{JellyfinClient, MediaServerKind};
-use crate::services::logger;
+use crate::services::{library_root, logger};
 
 use super::CONFIG_WRITE_LOCK;
 
@@ -77,8 +78,8 @@ pub async fn setup_library_page(State(state): State<AppState>) -> Response {
     render(&cfg, None, false)
 }
 
-/// The media root must be a folder Ryokan can write to. Settings → General
-/// only warns, but here a path that exists only on the host (the usual
+/// The media root must be a folder Ryokan can write to. Settings only
+/// warns, but here a path that exists only on the host (the usual
 /// Docker mistake) would turn on post-processing that fails every import.
 async fn check_media_root(path: &str) -> Result<(), String> {
     if path.is_empty() {
@@ -102,26 +103,11 @@ async fn check_media_root(path: &str) -> Result<(), String> {
             "Ryokan can't find the folder {path}. In Docker this is a path inside the container, on a mounted volume."
         ));
     }
-    // A random name: the PID is always 1 in Docker, so a PID-named probe
-    // a crash left behind would fail `create_new` forever.
-    let probe = root.join(format!(
-        ".ryokan-write-test-{}",
-        hex::encode(rand::random::<[u8; 8]>())
-    ));
-    match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .await
-    {
-        Ok(_) => {
-            let _ = tokio::fs::remove_file(&probe).await;
-            Ok(())
-        }
-        Err(e) => Err(format!(
+    library_root::try_writing(root).await.map_err(|e| {
+        format!(
             "Ryokan can't write to {path} ({e}). In Docker, the PUID and PGID the container runs as must own it."
-        )),
-    }
+        )
+    })
 }
 
 pub async fn setup_library_submit(

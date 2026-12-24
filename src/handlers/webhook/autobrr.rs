@@ -23,9 +23,11 @@
 //! shown on Settings → Indexers. `filter` is logged, not acted on.
 //!
 //! Authentication:
-//! `X-Api-Key` header or `?apikey=` query param, compared in constant
-//! time with `config.autobrr_api_key`. Missing or wrong: 401. No key
-//! configured: 503 ("autobrr webhook is disabled").
+//! `X-Api-Key` header or `?apikey=` query param (autobrr's Webhook action
+//! sends no headers of its own, so the address on the settings page holds
+//! the key), compared in constant time with `config.autobrr_api_key`.
+//! Missing or wrong: 401. No key configured: 503 ("autobrr webhook is
+//! disabled").
 
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
@@ -33,10 +35,12 @@ use subtle::ConstantTimeEq;
 
 use crate::AppState;
 use crate::handlers::auth::sanitize_for_log_capped;
+use crate::models::grabbed_torrents::ChosenBy;
 use crate::models::log::LogCategory;
 use crate::models::{config, grabbed_torrents};
-use crate::services::download_client::{self, AddOutcome};
-use crate::services::{logger, rss};
+use crate::services::download_client::AddOutcome;
+use crate::services::grab_send::{About, Grab, NotBegun, Outcome};
+use crate::services::{grab_narrowing, logger, rss};
 
 /// The JSON body autobrr POSTs (see the module docs). Fields default, so
 /// a hand-edited template that leaves one out still parses.
@@ -186,7 +190,7 @@ async fn check_api_key(
     path = "/api/webhook/autobrr",
     tag = "Webhook",
     summary = "autobrr push webhook",
-    description = "Receives a release push from autobrr's Webhook action and dispatches it to the active download client. API key required via X-Api-Key header or ?apikey= query param. The release has to name a tracked series, and is then judged as an RSS item is: the series' group filter, monitoring, the file already on disk and what is already downloading. A release that is not taken is skipped (200 with status=skipped) so autobrr doesn't retry. Per-indexer seed rules from the matching `indexers` row apply automatically. A push whose indexer matches no configured indexer goes to the default torrent client when it is a torrent and is skipped otherwise.",
+    description = "Receives a release push from autobrr's Webhook action and dispatches it to the active download client. API key required via X-Api-Key header or ?apikey= query param. The release has to name a tracked series, and is then judged as an RSS item is: the series' group filter, the audio preference, monitoring, the file already on disk and what is already downloading. A release that is not taken is skipped (200 with status=skipped) so autobrr doesn't retry. Per-indexer seed rules from the matching `indexers` row apply automatically. A push whose indexer matches no configured indexer goes to the default torrent client when it is a torrent and is skipped otherwise.",
     request_body = AutobrrPayload,
     responses(
         (status = 200, description = "Push handled (grabbed, deduped, or skipped)", body = AutobrrResponse),
@@ -209,13 +213,18 @@ pub async fn webhook_autobrr(
             return err_json(StatusCode::BAD_REQUEST, "body too large or unreadable");
         }
     };
-    let payload: AutobrrPayload = match serde_json::from_slice(&bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            return err_json(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}"));
-        }
-    };
+    match serde_json::from_slice(&bytes) {
+        Ok(payload) => take_push(&state, payload).await,
+        Err(e) => err_json(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")),
+    }
+}
 
+/// Judge a pushed release and grab it. The Sonarr shim's `/release/push`
+/// takes its releases here too.
+pub(crate) async fn take_push(
+    state: &AppState,
+    payload: AutobrrPayload,
+) -> (StatusCode, Json<AutobrrResponse>) {
     if payload.torrent_name.trim().is_empty() {
         return err_json(StatusCode::BAD_REQUEST, "torrent_name is required");
     }
@@ -306,8 +315,8 @@ pub async fn webhook_autobrr(
     let magnet = download_url.starts_with("magnet:");
 
     // A settings read that fails is answered with a 503 (autobrr retries)
-    // rather than read as "no group filter", which would grab a group
-    // the user filtered out.
+    // rather than read as the defaults, which would grab a release the
+    // user's own settings refuse.
     let cfg = match config::get_config(&state.db).await {
         Ok(cfg) => cfg.unwrap_or_default(),
         Err(e) => {
@@ -322,16 +331,19 @@ pub async fn webhook_autobrr(
         }
     };
     // Judge it as the RSS sync judges a feed item (`rss::judge_push`):
-    // the title must name a tracked series, then the group filter,
-    // monitoring, the file on disk (only an upgrade replaces it) and what
-    // is already downloading. All before any client is asked or .torrent
-    // fetched: autobrr's filters can't know what the library holds. A
-    // refusal is logged and skipped.
+    // the title must name a tracked series, then the release filter
+    // (group and audio), monitoring, the file on disk (only an upgrade
+    // replaces it) and what is already downloading. All before any client
+    // is asked, and with no .torrent fetched but a pack's whose name
+    // doesn't say what it holds: autobrr's filters can't know what the
+    // library holds. A refusal is logged and skipped.
     let judged = match rss::judge_push(
-        &state,
+        state,
         &cfg,
         &payload.torrent_name,
         &info_hash_lc,
+        payload.torrent_url.trim(),
+        i64::try_from(payload.size_bytes).unwrap_or(0),
         indexer_id,
     )
     .await
@@ -369,24 +381,21 @@ pub async fn webhook_autobrr(
         state.client_for_indexer_with_id(indexer_id).await
     };
     let (client, dispatch_client_id) = match resolved {
-        Some(t) => t,
+        Ok(route) => route,
         // Unmatched, hashless and no torrent client: most likely a Usenet
         // push on a Usenet-only install, which a 503 would retry forever.
-        None if unmatched && info_hash_lc.is_empty() && !magnet => {
-            return skip_not_a_torrent(&state, &safe_indexer, &safe_release).await;
+        Err(_) if unmatched && info_hash_lc.is_empty() && !magnet => {
+            return skip_not_a_torrent(state, &safe_indexer, &safe_release).await;
         }
-        None => {
+        Err(why) => {
             logger::error(
                 &state.db,
                 LogCategory::Grab,
-                "autobrr: no download client configured — cannot dispatch push",
+                &format!("autobrr: cannot dispatch push: {why}"),
                 &safe_release,
             )
             .await;
-            return err_json(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no download client configured",
-            );
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, &why);
         }
     };
     // No hash in the push or the magnet: read it from the .torrent, so
@@ -401,7 +410,7 @@ pub async fn webhook_autobrr(
         match read_release_link(payload.torrent_url.trim()).await {
             ReleaseLink::Torrent(hash) => info_hash_lc = hash,
             _ if unmatched && !magnet => {
-                return skip_not_a_torrent(&state, &safe_indexer, &safe_release).await;
+                return skip_not_a_torrent(state, &safe_indexer, &safe_release).await;
             }
             // Not a torrent: not sent, as in the RSS sync (the client
             // would answer Ok and add nothing). With a magnet the link
@@ -434,6 +443,12 @@ pub async fn webhook_autobrr(
             }
         }
     }
+    // A push says little of its post: no guid, no date.
+    let usenet_post = (client.protocol() == "usenet").then(|| grabbed_torrents::UsenetPost {
+        indexer_id,
+        size_bytes: i64::try_from(payload.size_bytes).unwrap_or(0),
+        ..Default::default()
+    });
     // The blocklist as the RSS sync reads it, once the series and final
     // hash are known: the hash (a misgrab blocks it only for its own
     // series), or the release's title for this series, so the same
@@ -443,6 +458,7 @@ pub async fn webhook_autobrr(
         series.id,
         &info_hash_lc,
         &payload.torrent_name,
+        usenet_post.as_ref(),
     )
     .await
     {
@@ -476,40 +492,50 @@ pub async fn webhook_autobrr(
         .await;
         return skipped("another release of this episode was grabbed since the push arrived");
     }
-    // The row first, then the client (`AheadGrab`): a process that dies
-    // between the two leaves a grab that is found again.
-    let ahead = grabbed_torrents::AheadGrab::write(
+    // A pack that holds other series' films or seasons brings only this
+    // one's. The `.torrent` link carries the file list that takes; a
+    // magnet waits on peers for it.
+    let narrow_by = grab_narrowing::detail_to_narrow_by(
         &state.db,
-        grabbed_torrents::GrabAhead {
-            hash: &info_hash_lc,
-            torrent_name: &payload.torrent_name,
-            series_id: series.id,
-            is_batch,
-            download_client_id: Some(dispatch_client_id),
-            source_url: &download_url,
-            // Ryokan's own pick: the import replaces a file with it
-            // only as an upgrade.
-            automatic: true,
-        },
+        &*client,
+        &info_hash_lc,
+        series.id,
+        is_batch,
     )
     .await;
-    // Removed since the push was matched: nothing could record the grab.
-    if ahead.series_gone() {
-        return skipped("series is no longer in the library");
-    }
-    // The row written ahead is what the next push's look finds. With no
-    // hash there is none until the client has answered, so the next
-    // push waits for that.
-    if ahead.id().is_some() {
+    let download_url = match payload.torrent_url.trim() {
+        link if narrow_by.is_some() && !link.is_empty() => link.to_string(),
+        _ => download_url,
+    };
+    let grab = Grab {
+        client: &client,
+        client_id: dispatch_client_id,
+        series_id: Some(series.id),
+        title: &payload.torrent_name,
+        info_hash: &info_hash_lc,
+        url: &download_url,
+        is_batch,
+        indexer_id,
+        usenet_post: usenet_post.as_ref(),
+        chosen_by: ChosenBy::Ryokan,
+        chosen_under: None,
+    };
+    let begun = match grab.begin(&state.db).await {
+        Ok(begun) => begun,
+        // Removed since the push was matched.
+        Err(NotBegun::SeriesGone) => return skipped("series is no longer in the library"),
+        Err(NotBegun::AnotherSeriesDownload) => {
+            return skipped("release is already downloading for another series");
+        }
+    };
+    // The row is what the next push's look finds. With no hash there is
+    // none until the client has answered, so the next push waits for that.
+    if begun.has_row() {
         last_look = None;
     }
-    let (add_outcome, canonical_id) = match client
-        .add_torrent_returning_id(&download_url, &info_hash_lc)
-        .await
-    {
-        Ok(t) => t,
+    let sent = match begun.send(&state.db, narrow_by.as_ref()).await {
+        Ok(sent) => sent,
         Err(e) => {
-            ahead.refused().await;
             logger::error(
                 &state.db,
                 LogCategory::Grab,
@@ -520,69 +546,41 @@ pub async fn webhook_autobrr(
             return err_json(StatusCode::BAD_GATEWAY, format!("client add failed: {e}"));
         }
     };
-
-    // Record the grab under the client's own id (`canonical_id`: the
-    // hash for BT, SAB's `nzo_id`). With no row the release is already in
-    // the client, so nothing is unwound: the stamps below are skipped.
-    let grab_id = ahead
-        .sent(
-            &canonical_id,
-            &payload.torrent_name,
-            series.id,
-            &ep_nums,
-            is_batch,
-        )
-        .await
-        .ok()
-        .flatten();
+    let episodes = rss::recorded_episodes(
+        &state.db,
+        &series,
+        &payload.torrent_name,
+        &ep_nums,
+        is_batch,
+    )
+    .await;
+    let recorded = sent.record(&state.db, &episodes).await;
     drop(last_look);
-    // The tag and history rows every grab path writes. Without them the
-    // episode reads as missing while it downloads, and a search grabs it
-    // again.
-    if grab_id.is_some() {
-        for ep in &ep_nums {
-            let _ = crate::models::episode_tags::record_grab(
-                &state.db,
-                series.id,
-                *ep,
-                &judged.classification,
-                &payload.torrent_name,
-                &judged.group,
-                i64::try_from(payload.size_bytes).unwrap_or(0),
-                is_batch,
-            )
-            .await;
-        }
+    if let Outcome::NotSaved(e) = &recorded.outcome {
+        return err_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the release is downloading, but its grab could not be saved: {e}"),
+        );
     }
-    // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
-    if let Some(gid) = grab_id {
-        let _ =
-            crate::models::grabbed_torrents::set_source_url(&state.db, gid, &download_url).await;
-    }
-    if let Some(gid) = grab_id {
-        download_client::stamp_seed_rules(&state.db, &*client, gid, &canonical_id, indexer_id)
-            .await;
-        // Post-processing routes by this stamp. NULL would fall back to
-        // the default, wrong for a grab sent to another client.
-        let _ =
-            grabbed_torrents::set_download_client(&state.db, gid, Some(dispatch_client_id)).await;
-        // `Grabbed` with no score: a push gets no scoring pass.
-        let indexer = crate::services::notifications::resolve_indexer_name(&state, indexer_id)
-            .await
-            .or_else(|| Some(safe_indexer.clone()).filter(|name| !name.is_empty()));
-        crate::services::notifications::emit_grabbed(
-            &state,
-            series.id,
-            ep_nums.first().copied().unwrap_or(0),
-            &payload.torrent_name,
-            indexer,
-            None,
-            Some(client.sonarr_impl_name().to_string()),
+    recorded
+        .finish(
+            state,
+            About {
+                classification: &judged.classification,
+                group: &judged.group,
+                size_bytes: i64::try_from(payload.size_bytes).unwrap_or(0),
+                // A push gets no scoring pass.
+                score: None,
+                match_provenance: None,
+                source_name: (indexer_id.is_none() && !safe_indexer.is_empty())
+                    .then(|| safe_indexer.clone()),
+                detail: None,
+            },
         )
         .await;
-    }
+    let added = &recorded.added;
 
-    let outcome_label = match add_outcome {
+    let outcome_label = match added.outcome {
         AddOutcome::Added => "added",
         AddOutcome::AlreadyPresent => "already_present",
     };
@@ -606,7 +604,10 @@ pub async fn webhook_autobrr(
             "autobrr push: '{}' → series #{} ({}) [{}]{routing}",
             safe_release, series.id, series.title, outcome_label
         ),
-        &format!("indexer={safe_indexer}, filter={safe_filter}{size_label}"),
+        &format!(
+            "indexer={safe_indexer}, filter={safe_filter}{size_label}{}",
+            added.log_suffix()
+        ),
     )
     .await;
     ok(format!(

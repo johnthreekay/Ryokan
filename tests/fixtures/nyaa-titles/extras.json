@@ -306,6 +306,117 @@
       },
       "verified": "hand",
       "note": "a promo video with its number glued on, like NCOP1; the automatic search grabbed this one as the film (bug hunt 2026-12)"
+    },
+    {
+      "title": "Toradora Episode 6 Bonus Clip (Ami's Impressions) [BD Remux]",
+      "url": "https://nyaa.si/view/2088594",
+      "category": "1_2",
+      "expect": {
+        "extra": true,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Toradora!",
+          "Toradora"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a bonus clip after the episode number is the disc's extra, not the episode"
+    },
+    {
+      "title": "Insomniacs After School S01E05 Canopus 1080p HIDI WEB-DL AAC2.0 H 264 DUAL-VARYG (Kimi wa Houkago Insomnia PV, Dual-Audio, Multi-Subs)",
+      "url": "https://nyaa.si/view/1910469",
+      "expect": {
+        "group": "VARYG",
+        "seasons": [
+          1
+        ],
+        "episodes": [
+          5
+        ],
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Insomniacs after school",
+          "Kimi wa Houkago Insomnia"
+        ],
+        "episodes": [
+          5
+        ]
+      },
+      "verified": "hand",
+      "note": "the note's alternate name ends in PV; the release is the tagged episode"
+    },
+    {
+      "title": "[anon] JoJo's Bizarre Adventure - S06E02 (1080p NF WEB-DL Dual Audio H.264 Custom ED AAC) [Custom Mux].mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "anon",
+        "seasons": [
+          6
+        ],
+        "episodes": [
+          2
+        ],
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "Custom ED says how the tagged episode was made (AnimeTosho 694494)"
+    },
+    {
+      "title": "Itsudatte Bokura no Koi wa 10 cm Datta. - 05 (1280x720 HEVC2 AAC).mkv",
+      "url": "https://nyaa.si/view/990206",
+      "expect": {
+        "episodes": [
+          5
+        ],
+        "resolution": 720,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Itsudatte Bokura no Koi wa 10 cm Datta."
+        ],
+        "episodes": [
+          5
+        ]
+      },
+      "verified": "hand",
+      "note": "10 cm in the name is a length, not a commercial"
+    },
+    {
+      "title": "[Erai-raws] Itsudatte Bokura no Koi wa 10 cm Datta. - 01~06 [1080p][Multiple Subtitle]",
+      "url": "https://nyaa.si/view/992112",
+      "expect": {
+        "group": "Erai-raws",
+        "episodes": {
+          "first": 1,
+          "last": 6
+        },
+        "resolution": 1080,
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "Itsudatte Bokura no Koi wa 10 cm Datta."
+        ],
+        "episodes": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6
+        ]
+      },
+      "verified": "hand",
+      "note": "the pack of the same show"
     }
   ]
 }

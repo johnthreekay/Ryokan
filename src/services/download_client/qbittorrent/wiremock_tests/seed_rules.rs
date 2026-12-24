@@ -221,3 +221,45 @@ async fn seed_rules_say_so_when_the_torrent_never_appears() {
         .expect_err("a torrent that never appears is an error");
     assert!(err.contains("not in the session"), "{err}");
 }
+
+/// The list a sweep reads right after must show the new limits: under the
+/// old ones a torrent stopped at ratio 0 is done, and is deleted.
+#[tokio::test]
+async fn seed_rules_are_seen_by_the_next_list() {
+    let (server, client) = new_fixture().await;
+    let stopped = |max_ratio: f64| {
+        ResponseTemplate::new(200).set_body_string(format!(
+            r#"[{{"hash":"{HASH}","name":"n","size":1,"progress":1.0,"dlspeed":0,"state":"stoppedUP","category":"ryokan-test","eta":0,"ratio":0.0,"max_ratio":{max_ratio}}}]"#
+        ))
+    };
+    let list = || Mock::given(method("GET")).and(path("/api/v2/torrents/info"));
+    list()
+        .respond_with(stopped(0.0))
+        .up_to_n_times(1)
+        .with_priority(6)
+        .mount(&server)
+        .await;
+    list()
+        .respond_with(stopped(1.0))
+        .with_priority(7)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/setShareLimits"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    assert!(client.list_scoped().await.unwrap()[0].seeding_done);
+    client
+        .set_seed_rules(
+            HASH,
+            SeedRules {
+                ratio: Some(1.0),
+                time_minutes: Some(4320),
+            },
+        )
+        .await
+        .expect("seed rules");
+    assert!(!client.list_scoped().await.unwrap()[0].seeding_done);
+}

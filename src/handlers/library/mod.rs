@@ -134,9 +134,8 @@ struct SeriesTemplate {
     media_root: String,
     episodes: Vec<Episode>,
     ep_total: i32,
-    /// Episodes whose file is under `media_root`, for the delete
-    /// confirmation ("N episode files will be deleted from disk").
-    on_disk_count: i32,
+    /// What "Delete files" takes from the folder, for the remove dialog.
+    removal: cleanup::FolderPlan,
     /// Episodes counted as downloaded for the season badge: on disk or
     /// `completed` (`Episode.downloaded`), so the badge moves when a
     /// download finishes with post-processing off.
@@ -607,12 +606,6 @@ pub struct RemoveSeriesForm {
     add_exclusion: Option<bool>,
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SetFolderForm {
-    series_id: i64,
-    folder_name: String,
-}
-
 /// The series page's Refresh and scan button.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct RefreshSeriesForm {
@@ -631,20 +624,6 @@ pub struct SetEpisodeMonitoringForm {
     series_id: i64,
     episode_number: i32,
     monitored: bool,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SetAllowUpgradesForm {
-    series_id: i64,
-    allow: bool,
-}
-
-/// Toggles `series.allow_pt_upgrades`: whether the upgrade sweep may take
-/// a private-tracker release for this series.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SetAllowPtUpgradesForm {
-    series_id: i64,
-    allow: bool,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -706,8 +685,8 @@ pub struct ReclassifyEpisodeForm {
     pub episode_number: i32,
 }
 
-/// Manual overrides for a selection of rows on `/library/review`, applied
-/// in one transaction.
+/// Manual overrides for a selection of rows on `/library/needs-review`,
+/// applied in one transaction.
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct BulkManualOverrideForm {
     pub items: Vec<SetManualOverrideForm>,

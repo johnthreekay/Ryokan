@@ -396,7 +396,7 @@ test('no_toast_writes_no_toast_area', async ({ page }) => {
 
 test('toasts_keep_to_their_area_at_the_sidebars_foot', async ({ page }) => {
   // A window where the sidebar's foot holds two or three cards.
-  await open(page, 900);
+  await open(page, 1010);
   const failed = (n) => ({ kind: 'error', category: 'grab', title: 'Grab failed', body: `Release ${n} was refused.` });
   await fire(page, [1, 2, 3, 4, 5, 6, 7, 8].map(failed));
   await expect(stack(page).locator('.ryokan-toast')).toHaveCount(8);

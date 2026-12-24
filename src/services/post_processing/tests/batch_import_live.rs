@@ -3,12 +3,12 @@
 //! mocked.
 
 use crate::models::grabbed_torrents;
-use crate::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
-};
+use crate::services::download_client::{DownloadFile, DownloadItem, DownloadItemState};
+use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+    build_test_app_state, in_memory_pool, record_notifications, seed_grabbed_torrent, seed_series,
+    seeding_item,
 };
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -18,69 +18,49 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use super::POST_PROC_TEST_SERIALIZER;
 
 /// One canned complete torrent and file list, saved in a real temp dir.
-struct BatchClient {
+pub(super) struct BatchClient {
     torrent: DownloadItem,
+    /// An earlier download that is still in the client.
+    earlier: Option<DownloadItem>,
     files: Vec<DownloadFile>,
     /// `delete` calls seen.
     deleted: AtomicUsize,
 }
 
 impl BatchClient {
-    fn new(torrent: DownloadItem, files: Vec<DownloadFile>) -> Self {
+    pub(super) fn new(torrent: DownloadItem, files: Vec<DownloadFile>) -> Self {
         Self {
             torrent,
+            earlier: None,
             files,
             deleted: AtomicUsize::new(0),
         }
     }
+
+    fn also_holding(mut self, hash: &str) -> Self {
+        self.earlier = Some(seeding_item(hash));
+        self
+    }
 }
 
 #[async_trait]
-impl DownloadClient for BatchClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl crate::test_support::FakeClient for BatchClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        Ok(vec![self.torrent.clone()])
+        let earlier = self.earlier.iter().cloned();
+        Ok(std::iter::once(self.torrent.clone())
+            .chain(earlier)
+            .collect())
     }
     async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
         Ok(self.files.clone())
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
     }
     async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
         self.deleted.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
-    }
 }
 
-fn complete_torrent(hash: &str, save_path: &Path) -> DownloadItem {
+pub(super) fn complete_torrent(hash: &str, save_path: &Path) -> DownloadItem {
     DownloadItem {
         hash: hash.to_string(),
         name: format!("torrent-{hash}"),
@@ -97,7 +77,7 @@ fn complete_torrent(hash: &str, save_path: &Path) -> DownloadItem {
     }
 }
 
-fn complete_file(name: &str) -> DownloadFile {
+pub(super) fn complete_file(name: &str) -> DownloadFile {
     DownloadFile {
         name: name.to_string(),
         size: 100,
@@ -108,7 +88,7 @@ fn complete_file(name: &str) -> DownloadFile {
 
 /// Fresh per-test tree `<tmp>/ryokan-live-<tag>-<pid>/{downloads,media}`,
 /// cleared of any crashed run's leftovers first.
-fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+pub(super) fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = std::env::temp_dir().join(format!("ryokan-live-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let downloads = root.join("downloads");
@@ -118,7 +98,7 @@ fn temp_dirs(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
     (root, downloads, media)
 }
 
-async fn seed_config(db: &sqlx::SqlitePool, media_root: &Path) {
+pub(super) async fn seed_config(db: &sqlx::SqlitePool, media_root: &Path) {
     sqlx::query(
         "INSERT INTO config (id, post_processing_enabled, media_root) \
          VALUES (1, 1, ?) \
@@ -131,7 +111,7 @@ async fn seed_config(db: &sqlx::SqlitePool, media_root: &Path) {
 }
 
 /// Recursively collect basenames of files with the given extension.
-fn collect_files(root: &Path, ext: &str) -> Vec<String> {
+pub(super) fn collect_files(root: &Path, ext: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -151,7 +131,7 @@ fn collect_files(root: &Path, ext: &str) -> Vec<String> {
     out
 }
 
-async fn grab_state(db: &sqlx::SqlitePool, id: i64) -> String {
+pub(super) async fn grab_state(db: &sqlx::SqlitePool, id: i64) -> String {
     sqlx::query_scalar("SELECT state FROM grabbed_torrents WHERE id = ?")
         .bind(id)
         .fetch_one(db)
@@ -324,6 +304,7 @@ async fn live_batch_import_fails_closed_on_slot_collision() {
         names.iter().map(|n| complete_file(n)).collect(),
     ));
     let state = build_test_app_state(db.clone(), Some(client));
+    let events = record_notifications(&state).await;
 
     post_processing::run_once(&state).await;
 
@@ -338,6 +319,23 @@ async fn live_batch_import_fails_closed_on_slot_collision() {
         "sources untouched"
     );
     assert_eq!(grab_state(&db, grab_id).await, "failed");
+    // Failed is blocklisted: whoever asked for Import failed hears of it,
+    // once, however often the pass comes back.
+    post_processing::run_once(&state).await;
+    match &events.wait_for(1).await[..] {
+        [
+            NotificationEvent::ImportFailed {
+                source_path,
+                reason,
+                episode_number: Some(5),
+                ..
+            },
+        ] => {
+            assert_eq!(source_path, "Show 05-06 pack");
+            assert!(reason.contains("no files were changed"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -398,7 +396,11 @@ async fn live_batch_import_skips_corpus_pack_extras() {
 
 /// `<media>/Show/Season 01/Show - S01E05.mkv` holding `old bytes`, with
 /// an imported grab row for episode 5 as its predecessor.
-async fn seed_imported_e05(db: &sqlx::SqlitePool, media: &Path, series_id: i64) -> (PathBuf, i64) {
+pub(super) async fn seed_imported_e05(
+    db: &sqlx::SqlitePool,
+    media: &Path,
+    series_id: i64,
+) -> (PathBuf, i64) {
     let season_dir = media.join("Show").join("Season 01");
     std::fs::create_dir_all(&season_dir).expect("create season dir");
     let dest = season_dir.join("Show - S01E05.mkv");
@@ -445,10 +447,13 @@ async fn live_upgrade_keeps_old_file_when_placement_fails() {
     .unwrap()
     .unwrap();
 
-    let client = Arc::new(BatchClient::new(
-        complete_torrent("livehash-upgrade-fail", &downloads),
-        vec![complete_file("Show - 05v2 (1080p).mkv")],
-    ));
+    let client = Arc::new(
+        BatchClient::new(
+            complete_torrent("livehash-upgrade-fail", &downloads),
+            vec![complete_file("Show - 05v2 (1080p).mkv")],
+        )
+        .also_holding("oldhash-e05"),
+    );
     let state = build_test_app_state(db.clone(), Some(client.clone()));
 
     post_processing::run_once(&state).await;
@@ -500,10 +505,13 @@ async fn live_upgrade_swaps_new_file_in_after_placement() {
     .unwrap()
     .unwrap();
 
-    let client = Arc::new(BatchClient::new(
-        complete_torrent("livehash-upgrade-ok", &downloads),
-        vec![complete_file("Show - 05v2 (1080p).mkv")],
-    ));
+    let client = Arc::new(
+        BatchClient::new(
+            complete_torrent("livehash-upgrade-ok", &downloads),
+            vec![complete_file("Show - 05v2 (1080p).mkv")],
+        )
+        .also_holding("oldhash-e05"),
+    );
     let state = build_test_app_state(db.clone(), Some(client.clone()));
 
     post_processing::run_once(&state).await;
@@ -720,10 +728,13 @@ async fn live_upgrade_finds_the_old_file_named_under_another_template() {
     .await
     .unwrap()
     .unwrap();
-    let client = Arc::new(BatchClient::new(
-        complete_torrent("livehash-naming-upgrade", &downloads),
-        vec![complete_file("Show - 05v2 (1080p).mkv")],
-    ));
+    let client = Arc::new(
+        BatchClient::new(
+            complete_torrent("livehash-naming-upgrade", &downloads),
+            vec![complete_file("Show - 05v2 (1080p).mkv")],
+        )
+        .also_holding("oldhash-naming"),
+    );
     let state = build_test_app_state(db.clone(), Some(client.clone()));
 
     post_processing::run_once(&state).await;

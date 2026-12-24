@@ -48,6 +48,7 @@ fn row(id: i64, title: &str) -> series::Series {
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,
+        cumulative_offset_season_prior: None,
         episode_numbering: String::new(),
         monitor_mode_manual_override: false,
         user_score: None,
@@ -102,6 +103,7 @@ fn history_matching() {
     for title in &history {
         let fields = release_title::release_fields(title);
         let pseudo = RssItem {
+            usenet: None,
             title: title.clone(),
             link: String::new(),
             guid: String::new(),
@@ -111,6 +113,9 @@ fn history_matching() {
             group: fields.group,
             resolution: fields.resolution,
             is_batch: fields.is_batch,
+            categories: Vec::new(),
+            posted: None,
+            size_bytes: 0,
             source: RssSource::Nyaa,
         };
         if let Some(found) = best_series_match(&pseudo, &metas) {

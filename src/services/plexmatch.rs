@@ -261,11 +261,11 @@ async fn sync_inner(db: &SqlitePool, cfg: &Config, series: &Series) -> Result<Sy
     let tagged: std::collections::HashMap<String, (i32, i32, i32)> = scan
         .iter()
         .filter_map(|f| {
-            let season = f.season_number?;
-            Some((
-                f.filename.clone(),
-                (season, f.episode_number, f.episode_last),
-            ))
+            // The name's own tag, not the season its folder gives it: the
+            // question is what Plex can read of the name.
+            let (_, name) = f.filename.rsplit_once('/').unwrap_or(("", &f.filename));
+            let span = media::parse_episode_span(&name.to_lowercase())?;
+            Some((f.filename.clone(), (span.season?, span.first, span.last)))
         })
         .collect();
     let total = i64::from(series.episodes.unwrap_or(0));

@@ -56,8 +56,7 @@ use super::search::{AutoSearchQuery, auto_search_series};
 use super::{
     AddBody, AddSeriesForm, BulkManualOverrideForm, LibraryContains, LibraryContainsQuery,
     LibraryEntry, LibraryListQuery, ReclassifyEpisodeForm, RefreshSeriesForm, RemoveSeriesForm,
-    SetAllowPtUpgradesForm, SetAllowUpgradesForm, SetEpisodeMonitoringForm, SetFolderForm,
-    SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
+    SetEpisodeMonitoringForm, SetManualOverrideForm, SetMonitoringForm, SetSearchOverridesForm,
 };
 
 #[utoipa::path(
@@ -177,12 +176,12 @@ pub async fn add_series(
         // The search (and the sync choice's list pass) waits for the
         // hydration: what is monitored depends on the count and air dates.
         if added.created && matches!(chosen, Some(Ok(_))) {
-            follow_new_series(
-                &state,
-                id,
-                choice == Some(MONITOR_MODE_SYNC_SENTINEL),
-                hydrated,
-            );
+            let owed = if choice == Some(MONITOR_MODE_SYNC_SENTINEL) {
+                series::OwedSearch::ChosenBySync
+            } else {
+                series::OwedSearch::Chosen
+            };
+            follow_new_series(&state, id, owed, hydrated).await;
         }
     }
 
@@ -394,13 +393,20 @@ pub async fn reconcile_fallbacks(
     request_body = RemoveSeriesForm,
     responses(
         (status = 200, description = "Series removed", body = serde_json::Value),
-        (status = 409, description = "A download of the series is being imported; nothing was removed"),
+        (status = 409, description = "An import or another delete of the series is running. Nothing was removed"),
         (status = 500, description = "Database error"),
     ),
 )]
 pub async fn remove_series(
     State(state): State<AppState>,
     Json(form): Json<RemoveSeriesForm>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
+    crate::services::shutdown::to_the_end("removing a series", remove_one(state, form)).await
+}
+
+async fn remove_one(
+    state: AppState,
+    form: RemoveSeriesForm,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, Json<serde_json::Value>)> {
     let series_id = form.id;
     let delete_files = form.delete_files.unwrap_or(true);
@@ -533,7 +539,11 @@ pub async fn remove_series(
     );
     // The row goes even after a partial cleanup, so log what stayed
     // behind (the page's toast reads the fields below).
-    if matches!(folder_status, "error" | "refused") || !torrent_failures.is_empty() {
+    if matches!(
+        folder_status,
+        "error" | "refused" | "recycled_partly" | "removed_partly"
+    ) || !torrent_failures.is_empty()
+    {
         logger::warn(
             &state.db,
             LogCategory::Library,
@@ -562,67 +572,6 @@ pub async fn remove_series(
         "folder_detail": folder_detail,
         "jellyfin": jellyfin_status,
     })))
-}
-
-#[utoipa::path(
-    post,
-    path = "/api/library/folder",
-    tag = "Library",
-    summary = "Set series folder name",
-    description = "Set the media library folder name for a tracked series.",
-    request_body = SetFolderForm,
-    responses(
-        (status = 200, description = "Folder updated", body = serde_json::Value),
-        (status = 400, description = "Not a usable folder name"),
-        (status = 404, description = "No such series"),
-        (status = 409, description = "Another series uses that folder"),
-        (status = 500, description = "Database error"),
-    ),
-)]
-pub async fn set_folder(
-    State(state): State<AppState>,
-    Json(form): Json<SetFolderForm>,
-) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let sanitized = crate::services::media::sanitize_folder_name(&form.folder_name);
-    if sanitized.is_empty() || sanitized != form.folder_name {
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "Invalid folder name".to_string(),
-        ));
-    }
-
-    let db_error = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    let Some(row) = series::get_by_id(&state.db, form.series_id)
-        .await
-        .map_err(db_error)?
-    else {
-        return Err((
-            axum::http::StatusCode::NOT_FOUND,
-            "Series not found".to_string(),
-        ));
-    };
-    // Two series in one folder read each other's files, and deleting or
-    // upgrading one recycles the other's episodes.
-    if let Some(other) = series::other_series_in_folder(&state.db, form.series_id, &sanitized)
-        .await
-        .map_err(db_error)?
-    {
-        return Err((
-            axum::http::StatusCode::CONFLICT,
-            format!("{other} already uses that folder."),
-        ));
-    }
-
-    // Not a mode change: only episodes on disk in one folder and not the
-    // other are decided again (`monitoring::folder_changed`).
-    let before = monitoring_service::episodes_on_disk(&state.db, &row).await;
-    series::update_folder(&state.db, form.series_id, &sanitized)
-        .await
-        .map_err(db_error)?;
-    let _ = monitoring_service::folder_changed(&state.db, form.series_id, &before).await;
-    // `.plexmatch` lists the folder's episode files.
-    crate::services::plexmatch::sync_series(&state.db, form.series_id).await;
-    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 /// Refresh and scan (Sonarr's "Refresh & Scan"): fetch the series'
@@ -810,14 +759,18 @@ pub(crate) struct ChoiceOutcome {
     pub manual_override: bool,
 }
 
-/// True when a search may follow a monitor choice: a download client
-/// exists, and either the caller asked for one and "auto-grab on add"
-/// is on, or "search on monitoring change" is.
+/// True when a search may follow a monitor choice: what it finds has a
+/// download client to go to, of either protocol, and either the caller
+/// asked for one and "auto-grab on add" is on, or "search on monitoring
+/// change" is.
 async fn search_follows_choice(state: &AppState, auto_grab: bool) -> bool {
-    if state.default_download_client().await.is_none() {
+    let cfg = config::get_config(&state.db).await.ok().flatten();
+    if crate::services::upgrade::grab_routes(state, &cfg.clone().unwrap_or_default())
+        .await
+        .is_err()
+    {
         return false;
     }
-    let cfg = config::get_config(&state.db).await.ok().flatten();
     let auto_grab_on_add = cfg.as_ref().map(|c| c.auto_grab_on_add).unwrap_or(true);
     let search_on_change = cfg
         .as_ref()
@@ -954,27 +907,56 @@ pub(crate) async fn apply_monitor_choice(
     })
 }
 
-/// What follows the Add New choice on a new series once `hydrated` (the
-/// metadata task, which writes the monitor rows from the count and air
-/// dates) is done: the sync choice's watch-list pass, then the search of
-/// whatever is monitored. Decided earlier, an airing show was never
-/// searched.
-fn follow_new_series(
+/// What follows the add of a new series once `hydrated` (the metadata task,
+/// which writes the monitor rows from the count and air dates) is done: the
+/// sync choice's watch-list pass, then the search of whatever is monitored.
+/// Decided earlier, an airing show was never searched. It is on record until
+/// the search begins, for [`resume_adds`].
+pub(crate) async fn follow_new_series(
     state: &AppState,
     series_id: i64,
-    sync: bool,
+    owed: series::OwedSearch,
     hydrated: tokio::task::JoinHandle<()>,
+) {
+    let _ = series::set_owed_search(&state.db, series_id, Some(owed)).await;
+    start_owed_search(state, series_id, owed, Some(hydrated));
+}
+
+/// Finish the adds the last stop cut short: the metadata, and the searches
+/// that were waiting for it. Called once, at startup.
+pub async fn resume_adds(state: &AppState) {
+    let mut hydrating: std::collections::HashMap<_, _> = library_add::resume_hydration(state)
+        .await
+        .into_iter()
+        .collect();
+    for (id, owed) in series::owed_searches(&state.db).await.unwrap_or_default() {
+        start_owed_search(state, id, owed, hydrating.remove(&id));
+    }
+}
+
+fn start_owed_search(
+    state: &AppState,
+    series_id: i64,
+    owed: series::OwedSearch,
+    hydrated: Option<tokio::task::JoinHandle<()>>,
 ) {
     let state = state.clone();
     tokio::spawn(async move {
         // A hydration that panicked or failed leaves the request-time
         // monitoring in place; the search still runs on that.
-        let _ = hydrated.await;
-        if sync {
+        if let Some(hydrated) = hydrated {
+            let _ = hydrated.await;
+        }
+        if owed == series::OwedSearch::ChosenBySync {
             crate::services::external_sync::sync_after_choice(&state).await;
         }
-        let monitored = monitoring::get_monitored_episode_numbers(&state.db, series_id).await;
-        if monitored.is_ok_and(|eps| !eps.is_empty()) && search_follows_choice(&state, true).await {
+        let _ = series::set_owed_search(&state.db, series_id, None).await;
+        if owed == series::OwedSearch::Requested {
+            super::search::queue_shim_search(state, series_id, std::time::Duration::ZERO).await;
+            return;
+        }
+        let wanted = monitoring::get_grabbable_episode_numbers(&state.db, series_id).await;
+        if wanted.is_ok_and(|eps| !eps.is_empty()) && search_follows_choice(&state, true).await {
             let _ = auto_search_series(
                 axum::extract::State(state),
                 axum::extract::Path(series_id),
@@ -1190,97 +1172,6 @@ pub async fn set_episode_monitoring(
     }
 }
 
-/// Toggle the per-series upgrade opt-in. Off, the upgrade sweep skips the
-/// series.
-#[utoipa::path(
-    post,
-    path = "/api/library/allow-upgrades",
-    tag = "Library",
-    summary = "Toggle series upgrade opt-in",
-    description = "Enable or disable automated upgrades for a single tracked series.",
-    request_body = SetAllowUpgradesForm,
-    responses(
-        (status = 200, description = "Allow-upgrades toggled", body = serde_json::Value),
-        (status = 500, description = "Database error"),
-    ),
-)]
-pub async fn set_allow_upgrades(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<SetAllowUpgradesForm>,
-) -> Result<Response, (StatusCode, String)> {
-    series::update_allow_upgrades(&state.db, form.series_id, form.allow)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    logger::info(
-        &state.db,
-        LogCategory::Library,
-        &format!(
-            "Upgrade opt-in for series {} set to {}",
-            form.series_id, form.allow
-        ),
-        "",
-    )
-    .await;
-    // HTMX: an empty 200 (the checkbox already shows the state).
-    // Otherwise JSON; the body is form-encoded either way.
-    if is_htmx {
-        Ok(StatusCode::OK.into_response())
-    } else {
-        Ok(Json(serde_json::json!({
-            "ok": true,
-            "series_id": form.series_id,
-            "allow_upgrades": form.allow,
-        }))
-        .into_response())
-    }
-}
-
-/// Toggle the per-series private-tracker upgrade opt-in (default off).
-/// Off, the upgrade sweep never picks a private-tracker release for the
-/// series. First grabs and manual searches aren't gated.
-#[utoipa::path(
-    post,
-    path = "/api/library/allow-pt-upgrades",
-    tag = "Library",
-    summary = "Toggle series PT upgrade opt-in",
-    description = "Enable or disable private-tracker-sourced upgrades for a single tracked series. Default off — when off, the upgrade sweep skips upgrade candidates whose source indexer is marked private (`indexers.is_private_tracker = 1`). Initial grabs and manual searches aren't affected.",
-    request_body = SetAllowPtUpgradesForm,
-    responses(
-        (status = 200, description = "PT upgrade opt-in toggled", body = serde_json::Value),
-        (status = 500, description = "Database error"),
-    ),
-)]
-pub async fn set_allow_pt_upgrades(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<SetAllowPtUpgradesForm>,
-) -> Result<Response, (StatusCode, String)> {
-    series::update_allow_pt_upgrades(&state.db, form.series_id, form.allow)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    logger::info(
-        &state.db,
-        LogCategory::Library,
-        &format!(
-            "PT upgrade opt-in for series {} set to {}",
-            form.series_id, form.allow
-        ),
-        "",
-    )
-    .await;
-    if is_htmx {
-        Ok(StatusCode::OK.into_response())
-    } else {
-        Ok(Json(serde_json::json!({
-            "ok": true,
-            "series_id": form.series_id,
-            "allow_pt_upgrades": form.allow,
-        }))
-        .into_response())
-    }
-}
-
 /// Save the series Edit dialog: search overrides, aliases, group list,
 /// numbering and the upgrade boxes. An empty string clears an override back to the
 /// global default.
@@ -1405,6 +1296,7 @@ pub async fn set_search_overrides(
                         crate::services::numbering::NumberingSetting::from_str(
                             &row.episode_numbering,
                         ),
+                        row.tag_season(),
                     ),
                     oob: true,
                 }
@@ -1505,6 +1397,9 @@ pub async fn set_manual_override(
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if source_str.is_empty() {
+        read_the_unpinned_file(&state, form.series_id, form.episode_number).await;
+    }
 
     let action = if source_str.is_empty() {
         "cleared".to_string()
@@ -1543,6 +1438,14 @@ pub async fn set_manual_override(
         "is_remux": form.is_remux,
     }))
     .into_response())
+}
+
+/// Taking the pin off leaves what the release's title says, and many name
+/// no source (`[SubsPlease] Rilakkuma - 37 (1080p)`). No automatic upgrade
+/// replaces a file of an unknown source, so the file is read at once. With no
+/// file to read, the title's answer stands.
+async fn read_the_unpinned_file(state: &AppState, series_id: i64, episode_number: i32) {
+    let _ = reclassify_on_disk_episode(state, series_id, episode_number).await;
 }
 
 /// 409 unless the episode has a tag row or an untagged file on disk.
@@ -1667,7 +1570,12 @@ pub async fn bulk_manual_override(
         .await;
 
         match write_result {
-            Ok(_) => applied += 1,
+            Ok(_) => {
+                applied += 1;
+                if source_str.is_empty() {
+                    read_the_unpinned_file(&state, item.series_id, item.episode_number).await;
+                }
+            }
             Err(e) => failed.push(serde_json::json!({
                 "series_id": item.series_id,
                 "episode_number": item.episode_number,
@@ -1770,6 +1678,7 @@ pub(crate) async fn reclassify_on_disk_episode(
         media::scan_series_folder(&cfg.media_root, &series_row.folder_name).await,
     )
     .await;
+    let files = own_season::surest_first(&state.db, series_row.id, files).await;
     let file = files.shown().find(|f| f.holds(episode_number)).ok_or((
         axum::http::StatusCode::NOT_FOUND,
         format!(
@@ -1814,67 +1723,67 @@ pub(crate) async fn reclassify_on_disk_episode(
     )
     .await;
 
-    // UPDATE when a row exists, `record_grab` otherwise. One row per
-    // episode the file holds; a pinned sibling episode keeps its pin.
+    // One row per episode the file holds; a pinned sibling episode keeps its
+    // pin. While a download holds the episode's row, the file's verdict goes
+    // under it. A row that changed during the probe is not this file's.
     let file_size = tokio::fs::metadata(&file_path)
         .await
         .map(|m| m.len() as i64)
         .unwrap_or(0);
-    let imported_basename = file_path
+    let library_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(&classify_title)
-        .to_string();
+        .unwrap_or(&classify_title);
+    let internal = |e: sqlx::Error| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     for ep in file.episodes() {
-        if ep != episode_number && existing_tags.get(&ep).is_some_and(|t| t.manual_override) {
+        let listed = existing_tags.get(&ep);
+        if ep != episode_number && listed.is_some_and(|t| t.manual_override) {
             continue;
         }
-        let row_exists = existing_tags.contains_key(&ep);
-        if row_exists {
-            episode_tags::update_classification(&state.db, series_id, ep, &result)
-                .await
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            if result.needs_review {
-                let verdict = result.label();
-                crate::services::notifications::emit_classifier_needs_review(
-                    state,
+        let written = match listed {
+            Some(row) => {
+                episode_tags::classify_file_under_download(
+                    &state.db,
                     series_id,
                     ep,
-                    result.confidence as i32,
-                    &verdict,
+                    &result,
+                    &classify_title,
                 )
-                .await;
+                .await
+                .map_err(internal)?
+                    || episode_tags::update_classification(&state.db, series_id, ep, &result, row)
+                        .await
+                        .map_err(internal)?
             }
-        } else {
-            episode_tags::record_grab(
+            None => episode_tags::record_file_on_disk(
                 &state.db,
                 series_id,
                 ep,
                 &result,
                 &classify_title,
-                "",
+                library_name,
                 file_size,
                 is_batch,
             )
             .await
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            episode_tags::stamp_classification_attempted(&state.db, series_id, ep)
-                .await
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            // `record_grab` writes `grabbed`, but the file is on disk:
-            // mark it completed, as the scan does.
-            episode_tags::mark_completed(&state.db, series_id, &[ep])
-                .await
-                .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            episode_tags::mark_grab_history_completed(
-                &state.db,
+            .map_err(internal)?,
+        };
+        if !written && ep == episode_number {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "The episode changed while its file was being read. Try again.".to_string(),
+            ));
+        }
+        if written && listed.is_some() && result.needs_review {
+            let verdict = result.label();
+            crate::services::notifications::emit_classifier_needs_review(
+                state,
                 series_id,
                 ep,
-                &imported_basename,
-                file_size,
+                result.confidence,
+                &verdict,
             )
-            .await
-            .map_err(|e| (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            .await;
         }
     }
 
@@ -1908,7 +1817,7 @@ pub(crate) async fn reclassify_on_disk_episode(
     responses(
         (status = 200, description = "Classification applied", body = serde_json::Value),
         (status = 404, description = "Series or on-disk file not found"),
-        (status = 409, description = "Episode is pinned via manual_override"),
+        (status = 409, description = "Episode is pinned via manual_override, or it changed while its file was being read"),
         (status = 500, description = "Database or classifier error"),
     ),
 )]
@@ -1955,25 +1864,6 @@ pub async fn reclassify_episode(
         "needs_review": result.needs_review,
     }))
     .into_response())
-}
-
-#[utoipa::path(
-    get,
-    path = "/api/library/folders",
-    tag = "Library",
-    summary = "List media folders",
-    description = "List existing folder names under the configured media root directory.",
-    responses(
-        (status = 200, description = "Folder list", body = Vec<String>),
-    ),
-)]
-pub async fn list_folders(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<String>>, (axum::http::StatusCode, String)> {
-    let cfg = config::get_config(&state.db).await.ok().flatten();
-    let media_root = cfg.map(|c| c.media_root).unwrap_or_default();
-    let folders = media::list_media_folders(&media_root);
-    Ok(Json(folders))
 }
 
 #[cfg(test)]

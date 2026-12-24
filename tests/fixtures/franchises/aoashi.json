@@ -1,0 +1,63 @@
+{
+  "name": "aoashi",
+  "roots": [
+    134732
+  ],
+  "nodes": [
+    {
+      "id": 134732,
+      "mal_id": 49052,
+      "title_romaji": "Aoashi",
+      "title_english": "Aoashi",
+      "title_native": "アオアシ",
+      "synonyms": [
+        "AOASHI แข็งเด็กหัวใจนักสู้",
+        "أواشي",
+        "Ao Ashi - Playmaker"
+      ],
+      "format": "TV",
+      "episodes": 24,
+      "season_year": 2022,
+      "end_year": 2022
+    },
+    {
+      "id": 191788,
+      "mal_id": 61603,
+      "title_romaji": "Aoashi 2nd Season",
+      "title_english": "Aoashi Season 2",
+      "title_native": "アオアシ 第2期",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 24,
+      "season_year": 2026,
+      "end_year": null
+    }
+  ],
+  "edges": [
+    {
+      "from": 134732,
+      "to": 191788,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 191788,
+      "to": 134732,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 134732,
+      "tvdb_id": 407840,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 191788,
+      "tvdb_id": 407840,
+      "season": 2,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": []
+}

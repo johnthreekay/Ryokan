@@ -42,16 +42,12 @@ use services::{
         handlers::library::crud::library_list,
         handlers::library::crud::remove_series,
         handlers::library::crud::reconcile_fallbacks,
-        handlers::library::crud::set_folder,
         handlers::library::crud::refresh_series,
         handlers::library::crud::set_monitoring,
         handlers::library::crud::set_episode_monitoring,
-        handlers::library::crud::set_allow_upgrades,
-        handlers::library::crud::set_allow_pt_upgrades,
         handlers::library::crud::set_search_overrides,
         handlers::library::crud::set_manual_override,
         handlers::library::crud::reclassify_episode,
-        handlers::library::crud::list_folders,
         handlers::library::search::auto_search_series,
         handlers::library::search::auto_search_episode,
         handlers::library::search::search_batch_releases,
@@ -69,7 +65,6 @@ use services::{
         // Search
         handlers::search::search_page_api,
         handlers::search::grab_release,
-        handlers::search::get_torrents,
         // Downloads
         handlers::downloads::api_pause_torrent,
         handlers::downloads::api_resume_torrent,
@@ -96,9 +91,7 @@ use services::{
         // Settings: download clients
         handlers::settings::download_clients::settings_download_clients_upsert,
         handlers::settings::download_clients::settings_download_clients_delete,
-        handlers::settings::download_clients::settings_download_clients_set_default,
         handlers::settings::download_clients::settings_download_clients_test,
-        handlers::settings::download_clients::settings_download_clients_section,
         handlers::settings::download_clients::settings_download_clients_edit_form,
         handlers::settings::download_clients::settings_download_clients_add_form,
         handlers::settings::download_clients::settings_download_clients_status,
@@ -108,7 +101,6 @@ use services::{
         handlers::settings::autobrr_key::settings_autobrr_regenerate_key,
         // Webhooks
         handlers::webhook::autobrr::webhook_autobrr,
-        handlers::system::api_logs_poll,
         handlers::system::api_logs_clear,
         handlers::system::api_logs_export,
         handlers::system::api_logs_client,
@@ -124,7 +116,6 @@ use services::{
         handlers::system::api_force_upgrade_search,
         handlers::system::api_rebuild_cached_metadata,
         handlers::system::api_anibridge_reload,
-        handlers::system::api_system_tasks,
         // Grab: interactive file picker
         handlers::grab::grab_preview,
         handlers::grab::grab_preview_status,
@@ -143,15 +134,12 @@ use services::{
         // Progress stream
         handlers::progress::stream_progress,
         // Settings: indexer section, forms, and tests
-        handlers::settings::indexers::settings_indexers_section,
         handlers::settings::indexers::settings_indexers_add_form,
         handlers::settings::indexers::settings_indexers_edit_form,
-        handlers::settings::indexers::settings_indexers_test_rss,
         handlers::settings::indexers::settings_indexers_test_stateless,
         // Settings: direct RSS feeds
         handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_upsert,
         handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_delete,
-        handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_test,
         // Settings: naming preview
         handlers::settings::naming::naming_preview,
         // Settings: watch-list sync exclusions
@@ -188,8 +176,6 @@ use services::{
         services::auto_search::AutoSearchHit,
         services::progress::ProgressEvent,
         services::progress::ProgressPoll,
-        services::task_registry::TaskSnapshot,
-        handlers::system::SystemTasksResponse,
         models::log::LogEntry,
         models::episode_tags::GrabHistoryEntry,
         handlers::system::ClientLogForm,
@@ -197,11 +183,9 @@ use services::{
         handlers::library::LibraryContains,
         handlers::library::LibraryEntry,
         handlers::library::RemoveSeriesForm,
-        handlers::library::SetFolderForm,
         handlers::library::RefreshSeriesForm,
         handlers::library::SetMonitoringForm,
         handlers::library::SetEpisodeMonitoringForm,
-        handlers::library::SetAllowUpgradesForm,
         handlers::library::SetManualOverrideForm,
         handlers::library::BulkManualOverrideForm,
         handlers::library::ReclassifyEpisodeForm,
@@ -250,16 +234,6 @@ fn api_doc() -> utoipa::openapi::OpenApi {
     doc
 }
 
-/// One handler at several paths, for the shims' case variants
-/// (`qualityprofile` / `qualityProfile`: Seerr versions differ).
-fn aliased(paths: &[&str], handler: axum::routing::MethodRouter<AppState>) -> Router<AppState> {
-    let mut router = Router::new();
-    for path in paths {
-        router = router.route(path, handler.clone());
-    }
-    router
-}
-
 /// Run a background task forever. Each run of `make_fut()` gets its own
 /// `tokio::spawn`, so a panic ends that run, not the task: it is logged
 /// and the task restarts after a backoff.
@@ -283,23 +257,15 @@ where
     let mut backoff = MIN_BACKOFF;
     loop {
         let started = Instant::now();
-        task_state.mark_started(unix_now());
+        task_state.started();
         let handle = tokio::spawn(make_fut());
-        let exit_kind = match handle.await {
+        match handle.await {
             Err(e) if e.is_panic() => {
                 tracing::error!("Background task '{}' panicked: {:?}", name, e);
-                services::task_registry::ExitKind::Panic
             }
-            Err(e) => {
-                tracing::error!("Background task '{}' join error: {:?}", name, e);
-                services::task_registry::ExitKind::JoinError
-            }
-            Ok(()) => {
-                tracing::warn!("Background task '{}' exited normally", name);
-                services::task_registry::ExitKind::Normal
-            }
-        };
-        task_state.mark_exited(unix_now(), exit_kind);
+            Err(e) => tracing::error!("Background task '{}' join error: {:?}", name, e),
+            Ok(()) => tracing::warn!("Background task '{}' exited normally", name),
+        }
 
         if started.elapsed() >= HEALTHY_RUNTIME {
             backoff = MIN_BACKOFF;
@@ -307,16 +273,9 @@ where
             backoff = (backoff * 2).min(MAX_BACKOFF);
         }
         tracing::warn!("supervise '{}': restarting in {:?}", name, backoff);
-        task_state.mark_backoff(backoff.as_millis() as u64);
+        task_state.ended(backoff);
         tokio::time::sleep(backoff).await;
     }
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// `--sanitize-db-for-debug`: copy the live database
@@ -729,15 +688,7 @@ async fn async_main() {
         &db,
     )
     .await;
-    // Probe the download clients in the background, so the first visit to
-    // Settings > Connections shows their status at once. Not awaited: an
-    // unreachable client would delay the bind by ~5 s.
-    {
-        let prewarm_state = state.clone();
-        tokio::spawn(async move {
-            handlers::settings::download_clients::prewarm_dc_status_cache(&prewarm_state).await;
-        });
-    }
+    handlers::settings::download_clients::log_refused_labels(&state).await;
     if let Ok(Some(config)) = models::config::get_config(&db).await
         && let Some(client) = JellyfinClient::from_config(&config)
     {
@@ -769,7 +720,7 @@ async fn async_main() {
     let protected_routes = Router::new()
         .route("/", get(handlers::library::pages::index))
         .route(
-            "/library/review",
+            "/library/needs-review",
             get(handlers::library::pages::needs_review_page),
         )
         .route("/library/recycle", get(handlers::library::recycle::page))
@@ -867,10 +818,6 @@ async fn async_main() {
             get(handlers::library::search::api_series_detail),
         )
         .route(
-            "/api/library/folder",
-            post(handlers::library::crud::set_folder),
-        )
-        .route(
             "/api/library/refresh",
             post(handlers::library::crud::refresh_series),
         )
@@ -881,14 +828,6 @@ async fn async_main() {
         .route(
             "/api/library/episode-monitoring",
             post(handlers::library::crud::set_episode_monitoring),
-        )
-        .route(
-            "/api/library/allow-upgrades",
-            post(handlers::library::crud::set_allow_upgrades),
-        )
-        .route(
-            "/api/library/allow-pt-upgrades",
-            post(handlers::library::crud::set_allow_pt_upgrades),
         )
         .route(
             "/api/library/search-overrides",
@@ -1002,10 +941,6 @@ async fn async_main() {
             "/api/series/{anilist_id}/episodes",
             get(handlers::library::episodes::series_episodes_json),
         )
-        .route(
-            "/api/library/folders",
-            get(handlers::library::crud::list_folders),
-        )
         .route("/api/grab", post(handlers::search::grab_release))
         // Interactive file picker.
         .route("/api/grab/preview", post(handlers::grab::grab_preview))
@@ -1025,9 +960,6 @@ async fn async_main() {
         .route("/api/grab/cancel", post(handlers::grab::grab_cancel))
         // Answers a key with the `search` scope too.
         .route("/api/search/page", get(handlers::search::search_page_api))
-        // The download queue as JSON; the Activity page uses
-        // `/downloads/queue`.
-        .route("/api/torrents", get(handlers::search::get_torrents))
         .route("/downloads", get(handlers::downloads::downloads_page))
         // The queue's rows, for the page's five-second poll.
         .route(
@@ -1058,10 +990,7 @@ async fn async_main() {
             "/api/library/misgrabs/{id}/dismiss",
             post(handlers::library::misgrabs::dismiss_misgrab),
         )
-        .route(
-            "/settings",
-            get(handlers::settings::settings_page).post(handlers::settings::settings_submit),
-        )
+        .route("/settings", get(handlers::settings::settings_page))
         // First-run library step; `/setup` sends a new account here.
         .route(
             "/setup/library",
@@ -1069,10 +998,25 @@ async fn async_main() {
                 .post(handlers::settings::setup_library::setup_library_submit),
         )
         // Each Settings tab posts only its own fields to its own route.
-        // The `/settings` POST above is the old all-fields endpoint.
         .route(
             "/settings/general",
             post(handlers::settings::settings_general_submit),
+        )
+        .route(
+            "/settings/library",
+            post(handlers::settings::library::submit),
+        )
+        .route(
+            "/settings/library/media-root/accept",
+            post(handlers::settings::library::accept_media_root),
+        )
+        .route(
+            "/settings/grabbing",
+            post(handlers::settings::grabbing::submit),
+        )
+        .route(
+            "/settings/groups/preferences",
+            post(handlers::settings::release_groups::submit),
         )
         // Naming template preview. Saves nothing.
         .route(
@@ -1088,12 +1032,12 @@ async fn async_main() {
             get(handlers::system::backup::api_backup_download),
         )
         .route(
-            "/api/backup/run",
+            "/api/tasks/backup",
             post(handlers::system::backup::api_backup_run),
         )
         .route(
-            "/api/tasks/backup",
-            post(handlers::system::backup::api_backup_run),
+            "/system/backup/settings",
+            post(handlers::system::backup::settings_submit),
         )
         .route(
             "/system/backup/run",
@@ -1171,10 +1115,6 @@ async fn async_main() {
             post(handlers::settings::indexers::settings_indexers_delete),
         )
         .route(
-            "/settings/indexers/section",
-            get(handlers::settings::indexers::settings_indexers_section),
-        )
-        .route(
             "/settings/indexers/add-form",
             get(handlers::settings::indexers::settings_indexers_add_form),
         )
@@ -1191,10 +1131,6 @@ async fn async_main() {
             get(handlers::settings::indexers::settings_indexers_nyaa_form),
         )
         .route(
-            "/settings/indexers/test-rss",
-            post(handlers::settings::indexers::settings_indexers_test_rss),
-        )
-        .route(
             "/api/indexers/test",
             post(handlers::settings::indexers::settings_indexers_test_stateless),
         )
@@ -1207,20 +1143,12 @@ async fn async_main() {
             post(handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_delete),
         )
         .route(
-            "/settings/direct-rss-feeds/test",
-            post(handlers::settings::direct_rss_feeds::settings_direct_rss_feeds_test),
-        )
-        .route(
             "/settings/download-clients/upsert",
             post(handlers::settings::download_clients::settings_download_clients_upsert),
         )
         .route(
             "/settings/download-clients/delete",
             post(handlers::settings::download_clients::settings_download_clients_delete),
-        )
-        .route(
-            "/settings/download-clients/set-default",
-            post(handlers::settings::download_clients::settings_download_clients_set_default),
         )
         .route(
             "/api/download-clients/test",
@@ -1235,28 +1163,20 @@ async fn async_main() {
         // Notification providers. Upsert and delete rebuild the provider
         // cache themselves.
         .route(
-            "/system/notifications/upsert",
-            post(handlers::system::notifications::notifications_upsert),
+            "/settings/notifications/upsert",
+            post(handlers::settings::notifications::notifications_upsert),
         )
         .route(
-            "/system/notifications/delete",
-            post(handlers::system::notifications::notifications_delete),
+            "/settings/notifications/delete",
+            post(handlers::settings::notifications::notifications_delete),
         )
         .route(
-            "/system/notifications/{id}/edit-form",
-            get(handlers::system::notifications::notifications_edit_form),
+            "/settings/notifications/{id}/edit-form",
+            get(handlers::settings::notifications::notifications_edit_form),
         )
         .route(
-            "/system/notifications/section",
-            get(handlers::system::notifications::notifications_section),
-        )
-        .route(
-            "/system/notifications/add-form",
-            get(handlers::system::notifications::notifications_add_form),
-        )
-        .route(
-            "/api/download-clients/section",
-            get(handlers::settings::download_clients::settings_download_clients_section),
+            "/settings/notifications/add-form",
+            get(handlers::settings::notifications::notifications_add_form),
         )
         .route(
             "/settings/download-clients/{id}/edit-form",
@@ -1316,6 +1236,10 @@ async fn async_main() {
             "/system",
             get(handlers::system::system_page).post(handlers::system::debug_settings_submit),
         )
+        .route(
+            "/system/health/check",
+            post(handlers::system::health_check_form),
+        )
         .route("/api/rss/sync", post(handlers::system::api_rss_sync))
         .route(
             "/api/rss/clear-history",
@@ -1357,13 +1281,11 @@ async fn async_main() {
             "/api/system/reload-anibridge",
             post(handlers::system::api_anibridge_reload),
         )
-        .route("/api/system/tasks", get(handlers::system::api_system_tasks))
         // The calendar page; the iCal feed is in `calendar_routes`.
         .route("/calendar", get(handlers::calendar::page))
         .route("/wanted", get(handlers::wanted::page))
         .route("/wanted/search-menu", get(handlers::wanted::search_menu))
         .route("/api/wanted/search", post(handlers::wanted::search))
-        .route("/api/logs/poll", get(handlers::system::api_logs_poll))
         // The same entries as table rows, for the Logs tab's live poll.
         .route("/system/logs/rows", get(handlers::system::logs_rows))
         .route("/api/logs/clear", post(handlers::system::api_logs_clear))
@@ -1385,114 +1307,17 @@ async fn async_main() {
         // Behind auth: the OpenAPI document is a complete map of the
         // application for any scanner.
         .merge(SwaggerUi::new("/api-docs").url("/api-docs/openapi.json", api_doc()))
+        .layer(middleware::from_fn(
+            handlers::response_layers::health_after_settings,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             handlers::auth::require_auth,
         ));
 
-    // Sonarr v3 shim for Seerr, authenticated by API key, not cookie.
-    let sonarr_routes = Router::new()
-        .route(
-            "/api/v3/system/status",
-            get(handlers::sonarr_compat::system_status),
-        )
-        .merge(aliased(
-            &["/api/v3/qualityprofile", "/api/v3/qualityProfile"],
-            get(handlers::sonarr_compat::quality_profiles),
-        ))
-        .merge(aliased(
-            &["/api/v3/rootfolder", "/api/v3/rootFolder"],
-            get(handlers::sonarr_compat::root_folders),
-        ))
-        .merge(aliased(
-            &["/api/v3/languageprofile", "/api/v3/languageProfile"],
-            get(handlers::sonarr_compat::language_profiles),
-        ))
-        .route(
-            "/api/v3/tag",
-            get(handlers::sonarr_compat::list_tags).post(handlers::sonarr_compat::create_tag),
-        )
-        .merge(aliased(
-            &["/api/v3/downloadclient", "/api/v3/downloadClient"],
-            get(handlers::sonarr_compat::list_download_clients),
-        ))
-        .route(
-            "/api/v3/series",
-            get(handlers::sonarr_compat::list_series)
-                .post(handlers::sonarr_compat::add_series)
-                .put(handlers::sonarr_compat::update_series),
-        )
-        .route(
-            "/api/v3/series/{id}",
-            get(handlers::sonarr_compat::get_series),
-        )
-        .route(
-            "/api/v3/series/lookup",
-            get(handlers::sonarr_compat::series_lookup),
-        )
-        .route(
-            "/api/v3/command",
-            post(handlers::sonarr_compat::execute_command),
-        )
-        // Seerr's download-sync job reads this every minute.
-        .route("/api/v3/queue", get(handlers::sonarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::sonarr_compat::require_api_key,
-        ));
-
-    // Radarr v3 shim for anime movies, under the URL base `/radarr` that
-    // Seerr is configured with.
-    let radarr_routes = Router::new()
-        .route(
-            "/radarr/api/v3/system/status",
-            get(handlers::radarr_compat::system_status),
-        )
-        .merge(aliased(
-            &[
-                "/radarr/api/v3/qualityprofile",
-                "/radarr/api/v3/qualityProfile",
-            ],
-            get(handlers::radarr_compat::quality_profiles),
-        ))
-        .merge(aliased(
-            &["/radarr/api/v3/rootfolder", "/radarr/api/v3/rootFolder"],
-            get(handlers::radarr_compat::root_folders),
-        ))
-        .route(
-            "/radarr/api/v3/tag",
-            get(handlers::radarr_compat::list_tags).post(handlers::radarr_compat::create_tag),
-        )
-        .merge(aliased(
-            &[
-                "/radarr/api/v3/downloadclient",
-                "/radarr/api/v3/downloadClient",
-            ],
-            get(handlers::radarr_compat::list_download_clients),
-        ))
-        .route(
-            "/radarr/api/v3/movie",
-            get(handlers::radarr_compat::list_movies)
-                .post(handlers::radarr_compat::add_movie)
-                .put(handlers::radarr_compat::update_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie/{id}",
-            get(handlers::radarr_compat::get_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie/lookup",
-            get(handlers::radarr_compat::movie_lookup),
-        )
-        .route(
-            "/radarr/api/v3/command",
-            post(handlers::radarr_compat::execute_command),
-        )
-        .route("/radarr/api/v3/queue", get(handlers::radarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::radarr_compat::require_api_key,
-        ));
+    // The Sonarr and Radarr shims, authenticated by API key, not cookie.
+    let sonarr_routes = handlers::sonarr_compat::routes(state.clone());
+    let radarr_routes = handlers::radarr_compat::routes(state.clone());
 
     // autobrr webhook, outside cookie auth: the handler checks its own key
     // (`X-Api-Key` or `?apikey=`) rather than a middleware.
@@ -1664,17 +1489,22 @@ async fn async_main() {
 
     // Load the anibridge mappings now, so the first Seerr request doesn't
     // wait for the download; then store the split offset of any library
-    // series that continues its MAL entry (cache only). `expect_mappings`
+    // series that continues its MAL entry, and the TVDB season any other
+    // series starts part-way into (cache only). Then finish the adds the
+    // last stop cut short, which read the mappings. `expect_mappings`
     // runs before any task, so `services::own_season` treats the tables
     // as unknown, not empty, until they arrive.
     services::anibridge::expect_mappings();
     {
         let db = db.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             if services::anibridge::ensure_loaded().await {
                 services::metadata_sync::apply_split_offsets(&db).await;
+                services::metadata_sync::apply_tag_seasons(&db).await;
             }
             release_free_memory().await;
+            handlers::library::crud::resume_adds(&state).await;
         });
     }
 
@@ -1694,20 +1524,20 @@ async fn async_main() {
             supervise(&registry, "rss_sync", move || {
                 let inner_state = rss_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(60));
                     // From the last recorded run, so a restart doesn't sync
                     // at once. Never run: fire on the first tick.
-                    let mut minutes_since_last: i64 =
+                    let mut last_run = services::ticks::LastRun::minutes_ago(
                         models::scheduled_tasks::minutes_since_last_finished(
                             &inner_state.db,
                             "rss_sync",
                         )
                         .await
-                        .unwrap_or(10_000);
+                        .unwrap_or(10_000),
+                    );
                     let mut consecutive_errors: i64 = 0;
                     loop {
                         interval.tick().await;
-                        minutes_since_last += 1;
 
                         let cfg = match models::config::get_config(&inner_state.db).await {
                             Ok(Some(cfg)) => cfg,
@@ -1733,16 +1563,16 @@ async fn async_main() {
                         } else {
                             every
                         };
-                        if minutes_since_last < backoff {
+                        if last_run.minutes() < backoff {
                             continue;
                         }
                         // A manual Sync now is running and stands for this one.
                         if services::rss::is_running() {
-                            minutes_since_last = 0;
+                            last_run.starts();
                             continue;
                         }
 
-                        minutes_since_last = 0;
+                        last_run.starts();
                         let _ = models::scheduled_tasks::mark_started(
                             &inner_state.db,
                             "rss_sync",
@@ -1781,6 +1611,7 @@ async fn async_main() {
                                 .await;
                             }
                         }
+                        last_run.ends(every);
                     }
                 }
             })
@@ -2140,30 +1971,37 @@ async fn async_main() {
                             )
                             .await
                             {
-                                Ok(report) if report.entries > 0 || report.date_dirs > 0 => {
-                                    services::logger::info(
-                                        &cleanup_db,
-                                        models::log::LogCategory::System,
-                                        &format!(
-                                            "Recycle bin purge removed {} entr{} ({})",
-                                            report.entries,
-                                            if report.entries == 1 { "y" } else { "ies" },
-                                            services::recycle::human_bytes(report.bytes)
-                                        ),
-                                        &format!(
-                                            "age_days={} date_dirs={} bytes={}",
-                                            cfg.recycle_bin_age_days,
-                                            report.date_dirs,
-                                            report.bytes
-                                        ),
-                                    )
-                                    .await;
+                                Ok(report) => {
+                                    if report.entries > 0 || report.date_dirs > 0 {
+                                        services::logger::info(
+                                            &cleanup_db,
+                                            models::log::LogCategory::System,
+                                            &format!(
+                                                "Recycle bin purge removed {} entr{} ({})",
+                                                report.entries,
+                                                if report.entries == 1 { "y" } else { "ies" },
+                                                services::recycle::human_bytes(report.bytes)
+                                            ),
+                                            &format!(
+                                                "age_days={} date_dirs={} bytes={}",
+                                                cfg.recycle_bin_age_days,
+                                                report.date_dirs,
+                                                report.bytes
+                                            ),
+                                        )
+                                        .await;
+                                    }
+                                    if let Some(left) = report.left {
+                                        tracing::warn!("Recycle bin purge could not delete {left}");
+                                        cleanup_errors.push(format!(
+                                            "recycle purge: could not delete {left}"
+                                        ));
+                                    }
                                 }
                                 Err(e) => {
                                     cleanup_errors.push(format!("recycle purge: {}", e));
                                     tracing::error!("Recycle bin purge failed: {}", e);
                                 }
-                                _ => {}
                             }
                         }
                         // An import that died mid-copy leaves `<dest>.ryokan-tmp`
@@ -2299,7 +2137,7 @@ async fn async_main() {
             supervise(&registry, "post_processing", move || {
                 let pp_state = pp_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(60));
                     loop {
                         interval.tick().await;
                         let enabled = models::config::get_config(&pp_state.db)
@@ -2516,7 +2354,7 @@ async fn async_main() {
                 let searches = progress_state.interactive_search_cache.clone();
                 let imports = progress_state.import_sessions.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(30));
                     loop {
                         interval.tick().await;
                         progress.sweep(std::time::Duration::from_secs(60)).await;
@@ -2540,7 +2378,7 @@ async fn async_main() {
             supervise(&registry, "grab_sweep", move || {
                 let state = grab_sweep_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(services::grab_sweep::SWEEP_INTERVAL);
+                    let mut interval = services::ticks::every(services::grab_sweep::SWEEP_INTERVAL);
                     loop {
                         interval.tick().await;
                         if let Err(e) = services::grab_sweep::sweep_once(&state).await {
@@ -2557,6 +2395,18 @@ async fn async_main() {
         });
     }
 
+    // System, Health.
+    {
+        let health_state = state.clone();
+        tokio::spawn(async move {
+            let registry = health_state.tasks.clone();
+            supervise(&registry, "health", move || {
+                services::health::watch(health_state.clone())
+            })
+            .await;
+        });
+    }
+
     // Misgrab guardrails: check unchecked grabs against their file list
     // and remediate (`services::misgrab`).
     {
@@ -2566,7 +2416,7 @@ async fn async_main() {
             supervise(&registry, "misgrab_sweep", move || {
                 let state = misgrab_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(services::misgrab::SWEEP_INTERVAL);
+                    let mut interval = services::ticks::every(services::misgrab::SWEEP_INTERVAL);
                     loop {
                         interval.tick().await;
                         match services::misgrab::sweep_once(&state).await {
@@ -2606,13 +2456,13 @@ async fn async_main() {
             supervise(&registry, "external_sync", move || {
                 let state = ext_sync_state.clone();
                 async move {
-                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-                    let mut minutes_since_last: i64 =
-                        services::external_sync::minutes_since_last_run(&state.db).await;
+                    let mut interval = services::ticks::every(std::time::Duration::from_secs(60));
+                    let mut last_run = services::ticks::LastRun::minutes_ago(
+                        services::external_sync::minutes_since_last_run(&state.db).await,
+                    );
                     let mut consecutive_errors: i64 = 0;
                     loop {
                         interval.tick().await;
-                        minutes_since_last += 1;
 
                         let cfg = match models::config::get_config(&state.db).await {
                             Ok(Some(cfg)) => cfg,
@@ -2645,18 +2495,18 @@ async fn async_main() {
                         } else {
                             every
                         };
-                        if minutes_since_last < backoff {
+                        if last_run.minutes() < backoff {
                             continue;
                         }
 
-                        // No account: write no run row, and leave the
-                        // counter so a new link syncs on the next tick
-                        // instead of a full interval later.
+                        // No account: write no run row, and leave the last
+                        // run as it is, so a new link syncs on the next
+                        // tick instead of a full interval later.
                         if !has_linked {
                             continue;
                         }
 
-                        minutes_since_last = 0;
+                        last_run.starts();
                         let _ = models::scheduled_tasks::mark_started(
                             &state.db,
                             "external_sync",
@@ -2696,6 +2546,7 @@ async fn async_main() {
                                 .await;
                             }
                         }
+                        last_run.ends(every);
                     }
                 }
             })

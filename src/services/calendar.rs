@@ -349,10 +349,7 @@ fn pick_title(lang: &str, romaji: &str, english: &str, native: &str, db_title: &
 mod tests {
     use super::*;
     use crate::models::episode_airings::{self, EpisodeAiring};
-
-    async fn pool() -> SqlitePool {
-        crate::test_support::in_memory_pool().await
-    }
+    use crate::test_support::in_memory_pool;
 
     async fn add_series(
         pool: &SqlitePool,
@@ -404,7 +401,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_db_returns_empty_without_error() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let cfg = Config::default();
         let out = fetch_upcoming(&pool, &cfg, 0, 1_000_000, true, 0)
             .await
@@ -414,7 +411,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_returns_only_in_window_airings_sorted() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let series_id = add_series(&pool, 1, "Series A", "all").await;
         episode_airings::upsert_for_series(
             &pool,
@@ -455,7 +452,7 @@ mod tests {
 
     #[tokio::test]
     async fn monitored_only_excludes_none_mode_series() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let unmonitored = add_series(&pool, 1, "Off", "none").await;
         let monitored = add_series(&pool, 2, "On", "all").await;
         // Future Seasons monitors the sequels, not this entry's own
@@ -494,7 +491,7 @@ mod tests {
 
     #[tokio::test]
     async fn negative_anilist_id_series_are_invisible() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         // The refresh never stamps one; the read side must still filter.
         sqlx::query("INSERT INTO series (anilist_id, title, monitor_mode) VALUES (?, ?, 'all')")
             .bind(-12345_i64)
@@ -608,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn each_episode_comes_with_its_state_and_title() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let id = add_series(&pool, 1, "Series A", "all").await;
         let now = 100_000;
         airings(
@@ -683,7 +680,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_series_that_monitors_nothing_has_no_missing_episode() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let id = add_series(&pool, 2, "Series B", "none").await;
         airings(&pool, id, &[(1, 1_000), (2, 9_000)]).await;
         // A row left from when the series was monitored does not count.
@@ -707,7 +704,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_in_the_series_folder_is_downloaded_without_a_tag() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let id = add_series(&pool, 3, "Series C", "all").await;
         sqlx::query("UPDATE series SET folder_name = 'Series C', episodes = 12 WHERE id = ?")
             .bind(id)

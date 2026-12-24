@@ -2,7 +2,7 @@
    fields to `/settings/quality`. #}
 <div id="settings-quality-region">
     {% if let Some(msg) = message %}
-    <div data-ryokan-toast="success" data-ryokan-toast-title="Quality &amp; Releases" hidden>{{ msg }}</div>
+    <div data-ryokan-toast="success" data-ryokan-toast-title="Quality" hidden>{{ msg }}</div>
     {% endif %}
     {% if let Some(err) = error %}
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Settings error">{{ err }}</div>

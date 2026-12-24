@@ -1,5 +1,4 @@
-//! Settings → Connections → Downloads handlers: upsert, delete and
-//! set-default, plus a JSON Test endpoint that saves nothing.
+//! Settings → Download Clients handlers: upsert, delete and set-default, plus a JSON Test endpoint that saves nothing.
 
 use askama::Template;
 use axum::{
@@ -13,11 +12,12 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::models::download_clients::{
-    DownloadClientForm, DownloadClientRow, delete, get_by_id, insert, list_all, set_default, update,
+    DownloadClientForm, DownloadClientRow, delete, get_by_id, insert, list_all, list_enabled,
+    update,
 };
 use crate::models::log::LogCategory;
 use crate::services::download_client::{
-    DownloadClient, deluge, qbittorrent, rtorrent, sabnzbd, transmission,
+    DownloadClient, deluge, qbittorrent, rtorrent, sabnzbd, split_test_warnings, transmission,
 };
 use crate::services::logger;
 
@@ -280,76 +280,6 @@ async fn render_section(state: &AppState) -> Response {
     .into_html_ok()
 }
 
-/// Pre-warm the status cache at startup, probing every pooled client in
-/// parallel, so the first visit to Settings doesn't flash "Probing…".
-/// Runs in the background so a slow probe can't delay the listener.
-///
-/// A client that doesn't answer is probed again when the startup grace
-/// ends (`notifications::DC_UNREACHABLE_STARTUP_GRACE_SECS`), and only
-/// then reported. A client started alongside Ryokan is often not
-/// listening yet within the first second; the second answer replaces the
-/// first in the cache, so the pill doesn't say "Unreachable" for the
-/// whole TTL.
-pub async fn prewarm_dc_status_cache(state: &AppState) {
-    let pool = state.download_clients.read().await.clone();
-    let all: Vec<i64> = pool.clients.keys().copied().collect();
-    drop(pool);
-    let down = probe_into_status_cache(state, &all).await;
-    if down.is_empty() {
-        return;
-    }
-    // Already past the grace (never at a real start): the failures were
-    // reported as they came.
-    let Some(wait) = crate::services::notifications::dc_unreachable_grace_left(state) else {
-        return;
-    };
-    tokio::time::sleep(wait).await;
-    probe_into_status_cache(state, &down).await;
-}
-
-/// Probe these clients, store each answer in the status cache, and
-/// report each failure ("Download client unreachable": once an hour per
-/// client, not inside the startup grace). Returns the ids that did not
-/// answer. The pill answers from this cache for its TTL, so a failure
-/// stored here unreported would never be reported.
-async fn probe_into_status_cache(state: &AppState, ids: &[i64]) -> Vec<i64> {
-    let pool = state.download_clients.read().await.clone();
-    let probes: Vec<_> = ids
-        .iter()
-        .filter_map(|id| pool.clients.get(id).map(|client| (*id, client.clone())))
-        .map(|(id, client)| async move { (id, client.test().await) })
-        .collect();
-    drop(pool);
-    let results = futures_util::future::join_all(probes).await;
-    let mut down = Vec::new();
-    for (id, res) in &results {
-        let Err(reason) = res else { continue };
-        down.push(*id);
-        if let Ok(Some(row)) = get_by_id(&state.db, *id).await {
-            crate::services::notifications::emit_download_client_unreachable(
-                state, *id, &row.kind, reason,
-            )
-            .await;
-        }
-    }
-    let mut guard = state.dc_status_cache.lock().unwrap();
-    let now = std::time::Instant::now();
-    for (id, res) in results {
-        let entry = match res {
-            Ok(version) => crate::DcStatusEntry {
-                version: Some(version),
-                error: String::new(),
-            },
-            Err(e) => crate::DcStatusEntry {
-                version: None,
-                error: e,
-            },
-        };
-        guard.insert(id, (now, entry));
-    }
-    down
-}
-
 /// The status cache's entries still within TTL, evicting the stale ones
 /// on the way so the map can't grow without bound.
 pub(super) fn snapshot_fresh_dc_status(
@@ -395,11 +325,52 @@ pub struct DownloadClientUpsertForm {
     /// on.
     #[serde(default)]
     pub remove_failed: Option<String>,
+    /// Delete a usenet job that turned out to be a misgrab, files included.
+    /// Default on.
+    #[serde(default)]
+    pub remove_misgrabs: Option<String>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct DownloadClientIdForm {
     pub id: i64,
+}
+
+/// The sources set to use client `row` that it could not serve as a
+/// `new_kind`: a torrent source and SABnzbd, or the other way round. Each
+/// source's own form checks its client's protocol, which a change of the
+/// client's Type goes around. A feed whose protocol is not known yet is left
+/// to the check made per release (`AppState::client_for_source`).
+async fn pins_it_would_strand(
+    state: &AppState,
+    row: &DownloadClientRow,
+    new_kind: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    use crate::services::download_client::{protocol_for_client_kind, protocol_for_indexer_kind};
+    let new = protocol_for_client_kind(new_kind);
+    if new == protocol_for_client_kind(&row.kind) {
+        return Ok(Vec::new());
+    }
+    let mut sources = Vec::new();
+    let nyaa_pin = crate::models::config::get_config(&state.db)
+        .await?
+        .and_then(|cfg| cfg.nyaa_download_client_id);
+    if nyaa_pin == Some(row.id) && new != Some("torrent") {
+        sources.push("Nyaa".to_string());
+    }
+    for indexer in crate::models::indexers::list_all(&state.db).await? {
+        let protocol = protocol_for_indexer_kind(&indexer.kind);
+        if indexer.download_client_id == Some(row.id) && protocol.is_some() && protocol != new {
+            sources.push(indexer.name);
+        }
+    }
+    for feed in crate::models::direct_rss_feeds::list_all(&state.db).await? {
+        let protocol = Some(feed.detected_protocol.as_str()).filter(|p| !p.is_empty());
+        if feed.download_client_id == Some(row.id) && protocol.is_some() && protocol != new {
+            sources.push(feed.name);
+        }
+    }
+    Ok(sources)
 }
 
 #[utoipa::path(
@@ -437,12 +408,27 @@ pub async fn settings_download_clients_upsert(
             "/settings?tab=downloads&err=URL+required",
         );
     }
+    if form.kind == KIND_DELUGE
+        && let Some(e) = deluge::label_error(&form.label)
+    {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            &format!("/settings?tab=downloads&err={}", urlencoding::encode(&e)),
+        );
+    }
     // Permissive: each client normalizes the URL itself (adding `http://`
     // for a scheme-less local address).
     if reqwest::Url::parse(url).is_err() && reqwest::Url::parse(&format!("http://{url}")).is_err() {
         return crate::handlers::responses::htmx_aware_redirect(
             is_htmx,
             "/settings?tab=downloads&err=Invalid+URL+syntax",
+        );
+    }
+
+    if let Err(e) = check_label(&form.kind, form.label.trim()) {
+        return crate::handlers::responses::htmx_aware_redirect(
+            is_htmx,
+            &format!("/settings?tab=downloads&err={}", urlencoding::encode(e)),
         );
     }
 
@@ -469,6 +455,29 @@ pub async fn settings_download_clients_upsert(
             is_htmx,
             "/settings?tab=downloads&err=This+client+was+deleted.+Nothing+was+saved.",
         );
+    }
+    if let Some(row) = &stored {
+        match pins_it_would_strand(&state, row, &form.kind).await {
+            Ok(sources) if sources.is_empty() => {}
+            answer => {
+                let msg = match answer {
+                    Ok(sources) => format!(
+                        "{} is the client for {}, whose releases the new type can't download. \
+                         Choose another client there first, or add a new client instead. \
+                         Nothing was saved.",
+                        row.name,
+                        sources.join(", ")
+                    ),
+                    Err(e) => {
+                        format!("Couldn't read what uses this client, so nothing was saved: {e}")
+                    }
+                };
+                return crate::handlers::responses::htmx_aware_redirect(
+                    is_htmx,
+                    &format!("/settings?tab=downloads&err={}", urlencoding::encode(&msg)),
+                );
+            }
+        }
     }
     let password = match crate::handlers::secret_field::resolve(
         &form.password,
@@ -532,6 +541,21 @@ pub async fn settings_download_clients_upsert(
                     &state.db,
                     LogCategory::System,
                     "Download client saved but its remove-failed switch was not",
+                    &format!("id={id}: {e}"),
+                )
+                .await;
+            }
+            if let Err(e) = crate::models::download_clients::set_remove_misgrabs(
+                &state.db,
+                id,
+                form.remove_misgrabs.is_some(),
+            )
+            .await
+            {
+                logger::error(
+                    &state.db,
+                    LogCategory::System,
+                    "Download client saved but its switch for wrong downloads was not",
                     &format!("id={id}: {e}"),
                 )
                 .await;
@@ -645,67 +669,29 @@ pub async fn settings_download_clients_delete(
     }
 }
 
-#[utoipa::path(
-    post,
-    path = "/settings/download-clients/set-default",
-    tag = "Settings",
-    summary = "Mark a download client as the default",
-    description = "Flips `is_default = 1` on the targeted row and clears the flag on every other row in one transaction. Used by the per-row \"Set default\" button on the Connections → Downloads list.",
-    responses(
-        (status = 303, description = "Redirect back to the Connections tab"),
-    ),
-)]
-pub async fn settings_download_clients_set_default(
-    State(state): State<AppState>,
-    HxRequest(is_htmx): HxRequest,
-    Form(form): Form<DownloadClientIdForm>,
-) -> Response {
-    let display_name = get_by_id(&state.db, form.id)
-        .await
-        .ok()
-        .flatten()
-        .map(|r| r.name)
-        .unwrap_or_else(|| format!("id={}", form.id));
-    match set_default(&state.db, form.id).await {
-        Ok(_) => {
-            logger::info(
+/// Refuse a qBittorrent category that qBittorrent would drop.
+fn check_label(kind: &str, label: &str) -> Result<(), &'static str> {
+    match qbittorrent::category_error(label) {
+        Some(e) if kind == KIND_QBITTORRENT => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Log each enabled client saved with a category its form would refuse now.
+/// The category is the user's to change.
+pub async fn log_refused_labels(state: &AppState) {
+    for row in list_enabled(&state.db).await.unwrap_or_default() {
+        if let Err(e) = check_label(&row.kind, &row.label) {
+            logger::warn(
                 &state.db,
-                LogCategory::System,
+                LogCategory::DownloadClient,
+                &format!("Download client '{}': {e}", row.name),
                 &format!(
-                    "Default download client set: {display_name} (id={})",
-                    form.id
+                    "category={}. Ryokan sends it no grabs until the category is changed.",
+                    row.label
                 ),
-                "",
             )
             .await;
-            crate::services::download_client::rebuild_clients_cache(
-                &state.download_clients,
-                &state.db,
-            )
-            .await;
-            // Re-probe on its next render.
-            state.dc_status_cache.lock().unwrap().clear();
-            if is_htmx {
-                // The whole section, so the default badge moves in one swap.
-                render_section(&state).await
-            } else {
-                let msg = urlencoding::encode(&format!("'{display_name}' is now the default"))
-                    .into_owned();
-                Redirect::to(&format!("/settings?tab=downloads&msg={msg}")).into_response()
-            }
-        }
-        Err(e) => {
-            logger::error(
-                &state.db,
-                LogCategory::System,
-                "Download client set-default failed",
-                &e.to_string(),
-            )
-            .await;
-            crate::handlers::responses::htmx_aware_redirect(
-                is_htmx,
-                "/settings?tab=downloads&err=Save+failed",
-            )
         }
     }
 }
@@ -756,6 +742,9 @@ pub async fn settings_download_clients_test(
     if url.is_empty() {
         return test_result_response(false, "URL required");
     }
+    if let Err(e) = check_label(&form.kind, form.label.trim()) {
+        return test_result_response(false, e);
+    }
     let stored = match form.id {
         Some(id) => match get_by_id(&state.db, id).await {
             Ok(row) => row,
@@ -785,9 +774,10 @@ pub async fn settings_download_clients_test(
             &password,
             form.label.trim(),
         )),
-        KIND_DELUGE => {
-            std::sync::Arc::new(deluge::DelugeClient::new(url, &password, form.label.trim()))
-        }
+        KIND_DELUGE => std::sync::Arc::new(
+            deluge::DelugeClient::new(url, &password, form.label.trim())
+                .with_last_daemon(stored.as_ref().map_or("", |r| &r.deluge_daemon)),
+        ),
         KIND_TRANSMISSION => std::sync::Arc::new(transmission::TransmissionClient::new(
             url,
             form.username.trim(),
@@ -812,17 +802,32 @@ pub async fn settings_download_clients_test(
     };
 
     match client.test().await {
-        Ok(version) => test_result_response(true, &format!("Connected: {version}")),
+        Ok(version) => {
+            // SABnzbd's answer has its warnings in it already.
+            let mut warned = split_test_warnings(&version).1.is_some();
+            let mut message = format!("Connected: {version}");
+            if !warned && let Some(warning) = client.settings_warning().await {
+                warned = true;
+                message = format!("{message}. Warning: {warning}");
+            }
+            test_answer(true, warned, &message)
+        }
         Err(err) => test_result_response(false, &err),
     }
 }
 
-/// The Test answer: an empty body, with the result in `HX-Trigger` for
-/// the toast listener in `static/js/settings.js`.
 fn test_result_response(ok: bool, message: &str) -> Response {
+    test_answer(ok, false, message)
+}
+
+/// The Test answer: an empty body, with the result in `HX-Trigger` for
+/// the toast listener in `static/js/settings.js`. `warned`: the message
+/// asks for something to be changed, so the toast stays up.
+fn test_answer(ok: bool, warned: bool, message: &str) -> Response {
     let payload = serde_json::json!({
         "ryokan-dc-test-result": {
             "ok": ok,
+            "warned": warned,
             "message": crate::handlers::responses::trigger_message(message),
         }
     });
@@ -839,22 +844,7 @@ fn test_result_response(ok: bool, message: &str) -> Response {
 
 // ── HTMX partial endpoints ─────────────────────────────────────────
 //
-// Read-only endpoints serving the section, Edit form and Add form
-// partials for swapping.
-
-#[utoipa::path(
-    get,
-    path = "/api/download-clients/section",
-    tag = "Settings",
-    summary = "Render the Download Clients section partial",
-    description = "Returns the cards-list + add-slot fragment that lives at #dc-section on the Download Clients tab. Used by Cancel buttons inside inline edit / add forms to restore the section to its baseline rendering without losing scroll position.",
-    responses(
-        (status = 200, description = "HTML fragment"),
-    ),
-)]
-pub async fn settings_download_clients_section(State(state): State<AppState>) -> Response {
-    render_section(&state).await
-}
+// Read-only endpoints serving the Edit form and Add form partials.
 
 #[utoipa::path(
     get,
@@ -1059,6 +1049,31 @@ mod tests {
         assert!(shown.ends_with('…'));
     }
 
+    /// A client that answers but whose own settings keep downloads from
+    /// being imported is not shown as simply connected.
+    #[test]
+    fn the_pill_of_a_client_with_a_warning_carries_it() {
+        let pill = |version: &str| {
+            DownloadClientStatusPillPartial {
+                version: Some(version.to_string()),
+                error: String::new(),
+                kind_label: "SABnzbd",
+            }
+            .render()
+            .unwrap()
+        };
+        let warned = pill("5.2.0 (warning: Set History Retention to Keep all jobs)");
+        assert!(warned.contains("dc-status-pill-warn"), "{warned}");
+        assert!(
+            warned.contains(r#"title="Set History Retention to Keep all jobs""#),
+            "{warned}"
+        );
+        assert!(warned.contains("SABnzbd 5.2.0: warning"), "{warned}");
+        let fine = pill("5.2.0");
+        assert!(fine.contains("dc-status-pill-ok"), "{fine}");
+        assert!(fine.contains("SABnzbd 5.2.0<"), "{fine}");
+    }
+
     fn upsert_form(id: Option<i64>, name: &str) -> DownloadClientUpsertForm {
         DownloadClientUpsertForm {
             id,
@@ -1073,6 +1088,48 @@ mod tests {
             is_default: None,
             remove_completed: Some("on".to_string()),
             remove_failed: Some("on".to_string()),
+            remove_misgrabs: Some("on".to_string()),
+        }
+    }
+
+    /// "Remove wrong downloads" is saved as it is ticked, and drawn
+    /// for SABnzbd alone.
+    #[tokio::test]
+    async fn the_switch_for_wrong_downloads_is_sabnzbds_and_is_saved() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let mut id = None;
+        for (kind, ticked) in [
+            ("sabnzbd", true),
+            ("sabnzbd", false),
+            ("sabnzbd", true),
+            ("qbittorrent", true),
+        ] {
+            let form = DownloadClientUpsertForm {
+                kind: kind.to_string(),
+                remove_misgrabs: ticked.then(|| "on".to_string()),
+                ..upsert_form(id, "client")
+            };
+            settings_download_clients_upsert(State(state.clone()), HxRequest(false), Form(form))
+                .await;
+            let rows = list_all(&db).await.unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("one client is saved: {}", rows.len());
+            };
+            assert_eq!(row.remove_misgrabs, ticked, "{kind}");
+            assert!(row.remove_failed, "the other switches stay");
+            id = Some(row.id);
+
+            let form = settings_download_clients_edit_form(State(state.clone()), Path(row.id));
+            let page = axum::body::to_bytes(form.await.into_body(), usize::MAX).await;
+            let page = String::from_utf8(page.unwrap().to_vec()).unwrap();
+            let checked = if ticked { "checked" } else { "" };
+            assert!(
+                page.contains(&format!(r#"name="remove_misgrabs" {checked}>"#)),
+                "{page}"
+            );
+            let hidden = page.contains(r#"<div data-dc-usenet-only style="display:none">"#);
+            assert_eq!(hidden, kind != "sabnzbd");
         }
     }
 
@@ -1169,6 +1226,17 @@ mod tests {
         state
     }
 
+    /// What a start does: a look, and another once the grace is over.
+    async fn start_up(state: &AppState) {
+        log_refused_labels(state).await;
+        let mut watch = crate::services::health::Watch::default();
+        watch.look(state, false).await;
+        if let Some(left) = crate::services::notifications::dc_unreachable_grace_left(state) {
+            tokio::time::sleep(left).await;
+            watch.look(state, false).await;
+        }
+    }
+
     /// A client down when Ryokan started is reported: the startup probe's
     /// failure would otherwise sit in the cache unreported for its TTL.
     #[tokio::test]
@@ -1181,7 +1249,7 @@ mod tests {
         form.url = "http://127.0.0.1:1".to_string();
         let client_id = save_client(&state, &db, form).await;
 
-        prewarm_dc_status_cache(&state).await;
+        start_up(&state).await;
 
         let cached = state
             .dc_status_cache
@@ -1214,7 +1282,7 @@ mod tests {
 
         let probe = tokio::spawn({
             let state = state.clone();
-            async move { prewarm_dc_status_cache(&state).await }
+            async move { start_up(&state).await }
         });
         // The first try failed, shows on the pill, and sent nothing.
         let mut shown = false;
@@ -1303,7 +1371,7 @@ mod tests {
         form.url = sab.uri();
         let client_id = save_client(&state, &db, form).await;
 
-        prewarm_dc_status_cache(&state).await;
+        start_up(&state).await;
 
         let cached = state
             .dc_status_cache
@@ -1425,6 +1493,42 @@ mod tests {
         assert_eq!(list_all(&state.db).await.unwrap().len(), 0);
     }
 
+    /// Deluge's Label plugin takes `[a-z0-9_-.]` after lower-casing: a
+    /// label it refuses is refused at save, a capital letter or a dot is
+    /// fine.
+    #[tokio::test]
+    async fn upsert_refuses_a_deluge_label_deluge_cannot_hold() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db, None);
+        let mut form = upsert_form(None, "Deluge");
+        form.kind = "deluge".to_string();
+        form.label = "My Anime".to_string();
+        let resp = settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(form),
+        )
+        .await;
+        let location = extract_location(resp);
+        assert!(location.contains("err=Deluge%20label"), "{location}");
+        assert_eq!(list_all(&state.db).await.unwrap().len(), 0);
+
+        for (n, label) in ["Anime", "anime.hd"].into_iter().enumerate() {
+            let mut form = upsert_form(None, &format!("Deluge {n}"));
+            form.kind = "deluge".to_string();
+            form.label = label.to_string();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let location = extract_location(resp);
+            assert!(!location.contains("err="), "{label}: {location}");
+            assert_eq!(list_all(&state.db).await.unwrap().len(), n + 1);
+        }
+    }
+
     #[tokio::test]
     async fn upsert_rejects_blank_name() {
         let db = in_memory_pool().await;
@@ -1448,6 +1552,155 @@ mod tests {
             settings_download_clients_upsert(State(state), axum_htmx::HxRequest(false), Form(form))
                 .await;
         assert!(extract_location(resp).contains("err=Invalid+URL+syntax"));
+    }
+
+    /// Save and Test both refuse a category qBittorrent would drop.
+    #[tokio::test]
+    async fn a_category_qbittorrent_drops_is_refused() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        for label in ["Anime/", "/anime", "a//b", "anime\\ryokan", "/"] {
+            let mut form = upsert_form(None, "qbit");
+            form.label = label.into();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let location = extract_location(resp);
+            assert!(
+                location.contains("allow%20this%20category"),
+                "{label}: {location}"
+            );
+
+            let resp = settings_download_clients_test(
+                State(state.clone()),
+                Form(DownloadClientTestForm {
+                    id: None,
+                    kind: "qbittorrent".into(),
+                    url: "http://127.0.0.1:9".into(),
+                    username: String::new(),
+                    password: String::new(),
+                    label: label.into(),
+                }),
+            )
+            .await;
+            let trigger = resp.headers()["HX-Trigger"].to_str().unwrap();
+            assert!(
+                trigger.contains("allow this category"),
+                "{label}: {trigger}"
+            );
+        }
+        assert!(list_all(&db).await.unwrap().is_empty());
+
+        // Names qBittorrent keeps, and another client's own rules.
+        for (kind, label) in [
+            ("qbittorrent", ""),
+            ("qbittorrent", "tv/anime"),
+            ("qbittorrent", "Anime & Co+1#x"),
+            ("qbittorrent", "アニメ"),
+            ("transmission", "Anime/"),
+        ] {
+            let mut form = upsert_form(None, "client");
+            form.kind = kind.into();
+            form.label = label.into();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let location = extract_location(resp);
+            assert!(location.contains("msg="), "{kind} {label}: {location}");
+        }
+    }
+
+    /// A client saved with such a category before the form refused it: its
+    /// card and the log at the start say what the form says, and the
+    /// category stays as saved.
+    #[tokio::test]
+    async fn a_saved_category_qbittorrent_drops_is_on_the_pill_and_in_the_log() {
+        use axum::extract::Path;
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        async fn body(resp: Response) -> String {
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            String::from_utf8(bytes.to_vec()).unwrap()
+        }
+        let qbit = MockServer::start().await;
+        Mock::given(path("/api/v2/auth/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .mount(&qbit)
+            .await;
+        Mock::given(path("/api/v2/app/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.3.0"))
+            .mount(&qbit)
+            .await;
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let url = qbit.uri();
+        let mut ids = Vec::new();
+        for (name, url, label, enabled) in [
+            ("saved", url.as_str(), "Anime/", true),
+            ("nested", url.as_str(), "tv/anime", true),
+            // Nothing listens on port 1.
+            ("down", "http://127.0.0.1:1", "/anime", true),
+            ("off", url.as_str(), "a//b", false),
+        ] {
+            let form = DownloadClientForm {
+                name,
+                kind: "qbittorrent",
+                url,
+                username: "u",
+                password: "p",
+                label,
+                download_path: "",
+                enabled,
+                is_default: false,
+            };
+            ids.push(insert(&db, form).await.unwrap());
+        }
+        crate::services::download_client::rebuild_clients_cache(&state.download_clients, &db).await;
+
+        start_up(&state).await;
+
+        let warned = "can&#39;t start or end with";
+        let section = body(render_section(&state).await).await;
+        assert_eq!(section.matches("dc-status-pill-warn").count(), 1);
+        assert_eq!(section.matches(warned).count(), 1, "{section}");
+        assert_eq!(section.matches("dc-status-pill-ok").count(), 1);
+        assert_eq!(section.matches("dc-status-pill-err").count(), 1);
+
+        // The card's own probe, once the cached answer is gone.
+        state.dc_status_cache.lock().unwrap().clear();
+        let mut pills = Vec::new();
+        for id in &ids[..2] {
+            let resp = settings_download_clients_status(State(state.clone()), Path(*id)).await;
+            pills.push(body(resp).await);
+        }
+        assert!(
+            pills[0].contains("qBittorrent v5.3.0: warning"),
+            "{pills:?}"
+        );
+        assert!(pills[0].contains(warned), "{pills:?}");
+        assert!(pills[1].contains("dc-status-pill-ok"), "{pills:?}");
+
+        let logged: Vec<String> = sqlx::query_scalar(
+            "SELECT message FROM logs WHERE message LIKE '%allow this category%' ORDER BY id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(logged[0].starts_with("Download client 'saved': qBittorrent doesn't allow"));
+        assert!(logged[1].starts_with("Download client 'down': "));
+        assert_eq!(
+            get_by_id(&db, ids[0]).await.unwrap().unwrap().label,
+            "Anime/"
+        );
     }
 
     #[tokio::test]
@@ -1494,6 +1747,125 @@ mod tests {
         );
     }
 
+    /// A torrent client saved as SABnzbd would be sent its torrent sources'
+    /// magnets. The save is refused while a source names it.
+    #[tokio::test]
+    async fn a_type_change_is_refused_while_a_source_needs_the_old_one() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let _ = settings_download_clients_upsert(
+            State(state.clone()),
+            axum_htmx::HxRequest(false),
+            Form(upsert_form(None, "Seedbox")),
+        )
+        .await;
+        let id: i64 = sqlx::query_scalar("SELECT id FROM download_clients")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        crate::models::config::save_config(&db, &Default::default())
+            .await
+            .unwrap();
+        let sources = [
+            (
+                "Tracker",
+                "INSERT INTO indexers (name, kind, url, download_client_id) \
+                 VALUES ('Tracker', 'torznab', 'http://t', ?)",
+                "DELETE FROM indexers",
+            ),
+            (
+                "Nyaa",
+                "UPDATE config SET nyaa_download_client_id = ?",
+                "UPDATE config SET nyaa_download_client_id = NULL",
+            ),
+            (
+                "Feed",
+                "INSERT INTO direct_rss_feeds (name, url, detected_protocol, download_client_id) \
+                 VALUES ('Feed', 'http://f', 'torrent', ?)",
+                "DELETE FROM direct_rss_feeds",
+            ),
+        ];
+        let save_as = async |kind: &str| {
+            let mut form = upsert_form(Some(id), "Seedbox");
+            form.kind = kind.to_string();
+            let resp = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let kind = get_by_id(&db, id).await.unwrap().unwrap().kind;
+            (extract_location(resp), kind)
+        };
+
+        for (source, pin, unpin) in sources {
+            sqlx::query(pin).bind(id).execute(&db).await.unwrap();
+            let (answer, kind) = save_as("sabnzbd").await;
+            assert!(answer.contains("err="), "{source}: {answer}");
+            assert!(answer.contains(source), "{answer}");
+            assert_eq!(kind, "qbittorrent", "{source}: nothing is saved");
+            // Another torrent client in its place serves the source as well.
+            assert_eq!(save_as("deluge").await.1, "deluge");
+            assert_eq!(save_as("qbittorrent").await.1, "qbittorrent");
+            sqlx::query(unpin).execute(&db).await.unwrap();
+        }
+        assert_eq!(save_as("sabnzbd").await.1, "sabnzbd");
+
+        // A row that is mismatched already can be put right.
+        sqlx::query(sources[0].1)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(save_as("qbittorrent").await.1, "qbittorrent");
+    }
+
+    /// What was sent to the torrent client is not in SABnzbd, whose list
+    /// would mark the grab removed.
+    #[tokio::test]
+    async fn a_type_change_takes_the_clients_id_off_its_grabs() {
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let id = crate::models::download_clients::insert(
+            &db,
+            DownloadClientForm {
+                name: "Seedbox",
+                kind: "qbittorrent",
+                url: "http://localhost:8080",
+                username: "",
+                password: "",
+                label: "",
+                download_path: "",
+                enabled: true,
+                is_default: false,
+            },
+        )
+        .await
+        .unwrap();
+        let series = crate::test_support::seed_series(&db, 77, "Show").await;
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let grab =
+            crate::test_support::seed_grabbed_torrent(&db, series, hash, "Show - 01", &[1]).await;
+        crate::models::grabbed_torrents::set_download_client(&db, grab, Some(id))
+            .await
+            .unwrap();
+        for (kind, stamp) in [("deluge", Some(id)), ("sabnzbd", None)] {
+            let mut form = upsert_form(Some(id), "Seedbox");
+            form.kind = kind.to_string();
+            let _ = settings_download_clients_upsert(
+                State(state.clone()),
+                axum_htmx::HxRequest(false),
+                Form(form),
+            )
+            .await;
+            let row = crate::models::grabbed_torrents::get_by_id(&db, grab)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.download_client_id, stamp, "{kind}");
+        }
+    }
+
     #[tokio::test]
     async fn delete_removes_row_and_nulls_indexer_pins() {
         let db = in_memory_pool().await;
@@ -1524,6 +1896,7 @@ mod tests {
                 priority: 25,
                 enabled: true,
                 is_private_tracker: true,
+                whole_torrents: false,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: 0,
@@ -1552,54 +1925,6 @@ mod tests {
             pin.is_none(),
             "indexer pin must be NULLed when client deleted"
         );
-    }
-
-    #[tokio::test]
-    async fn set_default_promotes_one_row_and_demotes_others() {
-        let db = in_memory_pool().await;
-        let a = crate::models::download_clients::insert(
-            &db,
-            DownloadClientForm {
-                name: "A",
-                kind: "qbittorrent",
-                url: "http://a",
-                username: "",
-                password: "",
-                label: "",
-                download_path: "",
-                enabled: true,
-                is_default: true,
-            },
-        )
-        .await
-        .unwrap();
-        let b = crate::models::download_clients::insert(
-            &db,
-            DownloadClientForm {
-                name: "B",
-                kind: "deluge",
-                url: "http://b",
-                username: "",
-                password: "",
-                label: "",
-                download_path: "",
-                enabled: true,
-                is_default: false,
-            },
-        )
-        .await
-        .unwrap();
-        let state = build_test_app_state(db, None);
-        let _ = settings_download_clients_set_default(
-            State(state.clone()),
-            axum_htmx::HxRequest(false),
-            Form(DownloadClientIdForm { id: b }),
-        )
-        .await;
-        let default_row = get_default(&state.db).await.unwrap().unwrap();
-        assert_eq!(default_row.id, b);
-        let a_row = get_by_id(&state.db, a).await.unwrap().unwrap();
-        assert!(!a_row.is_default);
     }
 }
 
@@ -1633,6 +1958,7 @@ mod write_only_secret_tests {
             is_default: Some("on".into()),
             remove_completed: None,
             remove_failed: None,
+            remove_misgrabs: None,
         }
     }
 
@@ -1724,6 +2050,111 @@ mod write_only_secret_tests {
             .unwrap_or("")
             .to_string();
         assert!(trigger.contains("address changed"), "{trigger}");
+    }
+
+    /// qBittorrent removing a finished torrent at a seeding limit takes
+    /// it before the import sees it. Test connects, and says so.
+    #[tokio::test]
+    async fn test_warns_when_qbittorrent_removes_torrents_at_a_seeding_limit() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (action, warns) in [(3, true), (0, false)] {
+            let qbit = MockServer::start().await;
+            let limits = serde_json::json!({
+                "max_ratio_enabled": true, "max_ratio": 0, "max_ratio_act": action
+            });
+            for (verb, at, answer) in [
+                (
+                    "POST",
+                    "/api/v2/auth/login",
+                    ResponseTemplate::new(200).set_body_string("Ok."),
+                ),
+                (
+                    "GET",
+                    "/api/v2/app/version",
+                    ResponseTemplate::new(200).set_body_string("v5.3.0"),
+                ),
+                (
+                    "GET",
+                    "/api/v2/app/preferences",
+                    ResponseTemplate::new(200).set_body_json(limits),
+                ),
+            ] {
+                Mock::given(method(verb))
+                    .and(path(at))
+                    .respond_with(answer)
+                    .mount(&qbit)
+                    .await;
+            }
+            let state = build_test_app_state(in_memory_pool().await, None);
+            let resp = settings_download_clients_test(
+                State(state),
+                Form(DownloadClientTestForm {
+                    id: None,
+                    kind: "qbittorrent".into(),
+                    url: qbit.uri(),
+                    username: "admin".into(),
+                    password: "adminadmin".into(),
+                    label: "ryokan".into(),
+                }),
+            )
+            .await;
+            let trigger = resp.headers()["HX-Trigger"].to_str().unwrap();
+            let result: serde_json::Value = serde_json::from_str(trigger).unwrap();
+            let result = &result["ryokan-dc-test-result"];
+            let message = result["message"].as_str().unwrap();
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["warned"], warns);
+            assert!(message.starts_with("Connected: v5.3.0"), "{message}");
+            assert_eq!(message.contains("seeding limit"), warns, "{message}");
+            // The toast's length cap leaves the advice whole.
+            assert!(!warns || message.ends_with("instead."), "{message}");
+        }
+    }
+
+    /// SABnzbd's warnings come inside its version answer.
+    #[tokio::test]
+    async fn test_says_when_sabnzbd_answered_with_a_warning() {
+        use wiremock::matchers::query_param;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (retention, warns) in [("all-delete", true), ("all", false)] {
+            let sab = MockServer::start().await;
+            for (mode, answer) in [
+                ("version", serde_json::json!({"version": "5.2.0"})),
+                ("queue", serde_json::json!({"queue": {"slots": []}})),
+                (
+                    "get_cats",
+                    serde_json::json!({"categories": ["*", "ryokan"]}),
+                ),
+                (
+                    "get_config",
+                    serde_json::json!({"config": {"misc": {"history_retention_option": retention}}}),
+                ),
+            ] {
+                Mock::given(query_param("mode", mode))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                    .mount(&sab)
+                    .await;
+            }
+            let state = build_test_app_state(in_memory_pool().await, None);
+            let resp = settings_download_clients_test(
+                State(state),
+                Form(DownloadClientTestForm {
+                    id: None,
+                    kind: "sabnzbd".into(),
+                    url: sab.uri(),
+                    username: String::new(),
+                    password: "key".into(),
+                    label: "ryokan".into(),
+                }),
+            )
+            .await;
+            let trigger = resp.headers()["HX-Trigger"].to_str().unwrap();
+            let result: serde_json::Value = serde_json::from_str(trigger).unwrap();
+            let result = &result["ryokan-dc-test-result"];
+            assert_eq!(result["ok"], true, "{trigger}");
+            assert_eq!(result["warned"], warns, "{trigger}");
+        }
     }
 
     #[tokio::test]

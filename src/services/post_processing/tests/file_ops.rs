@@ -433,6 +433,11 @@ async fn copy_mode_is_noop_when_paths_resolve_to_same_inode() {
 
     assert_eq!(fs::read(&src).unwrap(), b"payload");
     assert_eq!(fs::read(&dst).unwrap(), b"payload");
+    // Still one file: a copy would take its size on disk again.
+    assert_eq!(
+        fs::metadata(&src).unwrap().ino(),
+        fs::metadata(&dst).unwrap().ino()
+    );
 }
 
 #[tokio::test]

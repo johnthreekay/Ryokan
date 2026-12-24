@@ -1,361 +1,204 @@
-use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqlitePool};
+use std::sync::LazyLock;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Config {
-    /// Legacy single-client choice. The client pool reads the
-    /// `download_clients` table instead; this only seeds that table's
-    /// default row on upgrade. One of `qbittorrent`, `deluge`,
-    /// `transmission`, `rtorrent`, `sabnzbd`; anything else is saved as
-    /// `qbittorrent`.
-    pub active_client: String,
-    pub qbit_url: String,
-    pub qbit_user: String,
-    pub qbit_pass: String,
-    pub qbit_category: String,
-    /// Where Ryokan finds qBit's completed files on its own filesystem,
-    /// overriding qBit's `save_path` (qBit in a container, or a seedbox
-    /// mounted over SSHFS / NFS). The other clients' `*_download_path`
-    /// fields work the same way.
-    pub qbit_download_path: String,
-    /// Deluge Web UI base URL (`http://host:8112`); the client appends
-    /// `/json`.
-    pub deluge_url: String,
-    pub deluge_password: String,
-    /// Label on every Ryokan torrent in Deluge, so several Ryokan
-    /// instances can share one daemon. Same for Transmission and rtorrent.
-    pub deluge_label: String,
-    pub deluge_download_path: String,
-    /// Transmission RPC base URL (`http://host:9091`); the client
-    /// appends `/transmission/rpc`.
-    pub transmission_url: String,
-    pub transmission_user: String,
-    pub transmission_password: String,
-    pub transmission_label: String,
-    pub transmission_download_path: String,
-    /// rtorrent XML-RPC endpoint (`http://seedbox.example.com/RPC2`),
-    /// taken verbatim: deployments vary too much to append a path.
-    pub rtorrent_url: String,
-    pub rtorrent_user: String,
-    pub rtorrent_password: String,
-    /// Stored in rtorrent's `custom1` field (ruTorrent's convention).
-    pub rtorrent_label: String,
-    pub rtorrent_download_path: String,
-    pub jellyfin_url: String,
-    pub jellyfin_api_key: String,
-    /// Which server `jellyfin_url` / `jellyfin_api_key` belong to
-    /// (`jellyfin`, `emby`, `plex`; `services::jellyfin::MediaServerKind`).
-    pub media_server_kind: String,
-    /// "Write NFO files": the metadata files for the media server, which
-    /// [`MetadataFiles`](crate::services::jellyfin::MetadataFiles) picks
-    /// by `media_server_kind` (NFOs, or a `.plexmatch` for Plex). Off
-    /// writes neither and leaves existing files alone. Artwork is separate.
-    pub write_nfo_files: bool,
-    pub preferred_groups: String,
-    pub blocked_groups: String,
-    /// "Only grab from preferred groups": the preferred list becomes a
-    /// filter for every automatic grab, not only a score bonus. A series'
-    /// own `only_groups` replaces it. Read through
-    /// `services::group_filter::GroupFilter`.
-    pub strict_preferred_groups: bool,
-    pub preferred_resolution: String,
-    pub preferred_source: String,
-    pub cutoff_source: String,
-    pub cutoff_resolution: String,
-    /// Legacy combined preferred quality. Read `preferred_source` and
-    /// `preferred_resolution` instead.
-    pub quality_profile: String,
-    /// Legacy combined cutoff field. See `quality_profile`.
-    pub quality_cutoff: String,
-    pub finished_series_quality: String,
-    pub media_root: String,
-    pub title_language: String,
-    pub force_mal_fallback: bool,
-    pub rss_enabled: bool,
-    pub rss_interval_minutes: i32,
-    /// Master switch for the scheduled RSS sync: off fetches nothing
-    /// (Nyaa, indexer feeds, direct feeds) whatever the per-source flags
-    /// say. `rss_enabled` is only the Nyaa card's own feed box.
-    pub rss_master_enabled: bool,
-    /// Skip Nyaa's feed while still polling the others. The Nyaa card
-    /// writes it as the inverse of `rss_enabled`; both are read by
-    /// `services::rss::nyaa_rss_enabled`.
-    pub disable_nyaa_rss: bool,
-    pub force_kitsu_fallback: bool,
-    pub post_processing_enabled: bool,
-    pub post_processing_mode: String,
-    pub auto_grab_on_add: bool,
-    /// Changing a series' monitoring mode searches the newly monitored,
-    /// aired episodes.
-    pub search_on_monitoring_change: bool,
-    pub prefer_subs: bool,
-    pub allow_non_english: bool,
-    /// "Skip Japanese, Chinese and Korean titles in automatic searches":
-    /// automatic paths send no `auto_search::native_script_query` to
-    /// Nyaa's English-translated category, unless the series has such an
-    /// alternate title. Interactive searches send every query.
-    pub skip_native_script_queries: bool,
-    pub sonarr_enabled: bool,
-    pub sonarr_api_key: String,
-    pub radarr_enabled: bool,
-    pub radarr_api_key: String,
-    /// Key for the autobrr webhook, `POST /api/webhook/autobrr`. Empty
-    /// disables it (503).
-    pub autobrr_api_key: String,
-    pub upgrade_search_enabled: bool,
-    /// Candidates whose summed CF score is below this are rejected.
-    /// `i32::MIN` (the default) means no floor.
-    pub custom_format_minimum_score: i32,
-    /// Sonarr's "Propers and Repacks": `prefer_and_upgrade` (default),
-    /// `do_not_upgrade`, `do_not_prefer`. Read through
-    /// `source::ProperPolicy::from_str`.
-    pub proper_policy: String,
-    /// "Upgrade until Custom Format score": a file whose CF total
-    /// reaches this is not replaced for score alone. Sonarr's
-    /// `CutoffFormatScore`, default 0.
-    pub custom_format_cutoff_score: i32,
-    /// Least CF-score gain a same-quality release needs to replace the
-    /// file on disk. Sonarr's `MinUpgradeFormatScore`, default 1.
-    pub custom_format_upgrade_increment: i32,
-    /// Search for a replacement when the download client reports a
-    /// grab as failed. Sonarr's `AutoRedownloadFailed`, default on.
-    pub auto_redownload_failed: bool,
-    /// Import subtitle files next to the video (Sonarr's "Import Extra
-    /// Files"). Off by default.
-    pub import_extra_files: bool,
-    /// Comma list of extensions `import_extra_files` looks for.
-    pub extra_file_extensions: String,
-    /// Apply the fixed SeaDex "best release" boost (`SEADEX_SCORE_BOOST`).
-    /// Ignored while any Custom Format uses `SeaDexBest`, which scores it
-    /// instead.
-    pub seadex_enabled: bool,
-    /// Extra tokens appended to every Nyaa query (`bd 1080p`). A series'
-    /// own value wins.
-    pub default_custom_query_tokens: String,
-    /// Nyaa uploader restriction: sets `?u=<name>` on every Nyaa search
-    /// so only that account's uploads come back. The name must be a real
-    /// Nyaa account, or every search comes back empty. A series' own value
-    /// wins. Empty means no restriction.
-    pub default_restrict_to_uploader: String,
-    /// When a grab opens the file picker: `batches_only` (multi-file
-    /// torrents) or `never`. No `always`: a single file has nothing to
-    /// pick. Anything else is saved as `batches_only`.
-    pub grab_preview_mode: String,
-    /// Watch-list sync interval in minutes, 15..=10080. Clamped on save
-    /// and again by the task, so a hand-edited row can't go outside it.
-    pub external_sync_interval_minutes: i32,
-    /// The `download_clients` row built-in Nyaa grabs go to, like an
-    /// indexer's pin. `None` uses the default torrent client.
-    pub nyaa_download_client_id: Option<i64>,
-    /// A Search page grab that matches no library series adds one
-    /// (`services::library_link::resolve_or_add_series_for_grab`). Off,
-    /// the grab goes to the client with no library row.
-    pub manual_search_auto_add: bool,
-    /// Misgrab guardrails: when the files inside a grab clearly name a
-    /// different series, remove the download from the client, blocklist
-    /// the release, notify, and search again. Off keeps the download in
-    /// the client and only flags it on System > Misgrabs.
-    pub misgrab_auto_remove: bool,
-    /// Hours a grab may sit complete in the client with no importable
-    /// video before it is marked failed, counted from
-    /// `grabbed_torrents.completed_seen_at`. `0` retries forever.
-    pub import_stall_hours: i64,
-    /// The built-in Nyaa card's switch. Off skips Nyaa in every automatic
-    /// path and RSS; the Search page still uses it.
-    pub nyaa_enabled: bool,
-    /// Recycle bin root; empty makes every library delete permanent. See
-    /// `services::recycle`. On the same filesystem as `media_root` a
-    /// recycle is a rename, elsewhere a copy and unlink.
-    pub recycle_bin_path: String,
-    /// Days before the `cleanup` task purges a recycled entry's date
-    /// folder. `0` keeps entries until the bin is emptied by hand.
-    pub recycle_bin_age_days: i64,
-    /// Naming templates (`services::naming`). The series-folder one
-    /// applies once, at add time; the other two on every import. Empty
-    /// means the default.
-    pub series_folder_format: String,
-    pub season_folder_format: String,
-    pub episode_file_format: String,
-    /// `disabled`, `daily` or `weekly`.
-    pub backup_schedule: String,
-    /// Empty = `<data dir>/backups`.
-    pub backup_directory: String,
-    pub backup_retention_count: i64,
-    pub backup_include_artwork: bool,
-}
+use sqlx::{AssertSqlSafe, FromRow, SqlitePool};
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            active_client: "qbittorrent".to_string(),
-            qbit_url: String::new(),
-            qbit_user: String::new(),
-            qbit_pass: String::new(),
-            qbit_category: String::new(),
-            qbit_download_path: String::new(),
-            deluge_url: String::new(),
-            deluge_password: String::new(),
-            deluge_label: "ryokan".to_string(),
-            deluge_download_path: String::new(),
-            transmission_url: String::new(),
-            transmission_user: String::new(),
-            transmission_password: String::new(),
-            transmission_label: "ryokan".to_string(),
-            transmission_download_path: String::new(),
-            rtorrent_url: String::new(),
-            rtorrent_user: String::new(),
-            rtorrent_password: String::new(),
-            rtorrent_label: "ryokan".to_string(),
-            rtorrent_download_path: String::new(),
-            jellyfin_url: String::new(),
-            jellyfin_api_key: String::new(),
-            media_server_kind: "jellyfin".to_string(),
-            write_nfo_files: true,
-            preferred_groups: String::new(),
-            blocked_groups: String::new(),
-            strict_preferred_groups: false,
-            preferred_resolution: "1080".to_string(),
-            preferred_source: "web".to_string(),
-            cutoff_source: "bluray".to_string(),
-            cutoff_resolution: "1080".to_string(),
-            quality_profile: "web_1080".to_string(),
-            quality_cutoff: "bd_1080".to_string(),
-            finished_series_quality: "prefer_bd".to_string(),
-            media_root: String::new(),
-            title_language: "english".to_string(),
-            force_mal_fallback: false,
-            rss_enabled: true,
-            rss_interval_minutes: 15,
-            rss_master_enabled: true,
-            disable_nyaa_rss: false,
-            force_kitsu_fallback: false,
-            post_processing_enabled: false,
-            post_processing_mode: "hardlink".to_string(),
-            auto_grab_on_add: true,
-            search_on_monitoring_change: false,
-            prefer_subs: true,
-            allow_non_english: false,
-            skip_native_script_queries: false,
-            sonarr_enabled: false,
-            sonarr_api_key: String::new(),
-            radarr_enabled: false,
-            radarr_api_key: String::new(),
-            autobrr_api_key: String::new(),
-            upgrade_search_enabled: false,
-            custom_format_minimum_score: i32::MIN,
-            proper_policy: "prefer_and_upgrade".to_string(),
-            custom_format_cutoff_score: 0,
-            custom_format_upgrade_increment: 1,
-            auto_redownload_failed: true,
-            import_extra_files: false,
-            extra_file_extensions:
-                crate::services::post_processing::extras::DEFAULT_EXTRA_FILE_EXTENSIONS.to_string(),
-            seadex_enabled: false,
-            default_custom_query_tokens: String::new(),
-            default_restrict_to_uploader: String::new(),
-            grab_preview_mode: "batches_only".to_string(),
-            external_sync_interval_minutes: 30,
-            nyaa_download_client_id: None,
-            manual_search_auto_add: true,
-            misgrab_auto_remove: true,
-            import_stall_hours: 24,
-            nyaa_enabled: true,
-            recycle_bin_path: String::new(),
-            recycle_bin_age_days: 14,
-            series_folder_format: crate::services::naming::DEFAULT_SERIES_FOLDER_FORMAT.to_string(),
-            season_folder_format: crate::services::naming::DEFAULT_SEASON_FOLDER_FORMAT.to_string(),
-            episode_file_format: crate::services::naming::DEFAULT_EPISODE_FILE_FORMAT.to_string(),
-            backup_schedule: "disabled".to_string(),
-            backup_directory: String::new(),
-            backup_retention_count: 7,
-            backup_include_artwork: false,
+use crate::services::anibridge::SeasonNumbers;
+use crate::services::naming::{
+    DEFAULT_EPISODE_FILE_FORMAT, DEFAULT_SEASON_FOLDER_FORMAT, DEFAULT_SERIES_FOLDER_FORMAT,
+};
+use crate::services::post_processing::extras::DEFAULT_EXTRA_FILE_EXTENSIONS;
+
+/// Every setting, once: its name, which is also its column's, its type
+/// and its default. [`Config`], the SELECT and the upsert all follow from
+/// this list. A new setting is a line here and a column in the migrations,
+/// `NOT NULL` with the same default.
+macro_rules! settings {
+    (
+        // Read with the rest, but written by its own handler alone.
+        read_only { $( $(#[$ro_doc:meta])* $ro_name:ident: $ro_ty:ty = $ro_default:expr; )* }
+        saved { $( $(#[$doc:meta])* $name:ident: $ty:ty = $default:expr; )* }
+    ) => {
+        #[derive(Debug, Clone, FromRow)]
+        pub struct Config {
+            $( $(#[$doc])* pub $name: $ty, )*
+            $( $(#[$ro_doc])* pub $ro_name: $ro_ty, )*
         }
-    }
+
+        impl Default for Config {
+            fn default() -> Self {
+                Self {
+                    $( $name: $default, )*
+                    $( $ro_name: $ro_default, )*
+                }
+            }
+        }
+
+        /// The columns a save writes.
+        const COLUMNS: &[&str] = &[$( stringify!($name) ),*];
+        const READ_ONLY_COLUMNS: &[&str] = &[$( stringify!($ro_name) ),*];
+
+        /// A save's values, in the order of [`COLUMNS`].
+        fn bind_columns<'q>(query: SettingsQuery<'q>, config: &'q Config) -> SettingsQuery<'q> {
+            query$( .bind(&config.$name) )*
+        }
+
+        /// Every setting at a value that is not its default.
+        #[cfg(test)]
+        fn nothing_at_its_default() -> Config {
+            use tests::OtherValue;
+            let default = Config::default();
+            Config {
+                $( $name: default.$name.other_value(stringify!($name)), )*
+                $( $ro_name: default.$ro_name, )*
+            }
+        }
+    };
 }
 
-#[derive(Debug, FromRow)]
-struct ConfigRow {
-    active_client: String,
-    qbit_url: String,
-    qbit_user: String,
-    qbit_pass: String,
-    qbit_category: String,
-    qbit_download_path: String,
-    deluge_url: String,
-    deluge_password: String,
-    deluge_label: String,
-    deluge_download_path: String,
-    transmission_url: String,
-    transmission_user: String,
-    transmission_password: String,
-    transmission_label: String,
-    transmission_download_path: String,
-    rtorrent_url: String,
-    rtorrent_user: String,
-    rtorrent_password: String,
-    rtorrent_label: String,
-    rtorrent_download_path: String,
-    jellyfin_url: String,
-    jellyfin_api_key: String,
-    media_server_kind: String,
-    write_nfo_files: i64,
-    preferred_groups: String,
-    blocked_groups: String,
-    strict_preferred_groups: i64,
-    preferred_resolution: String,
-    preferred_source: String,
-    cutoff_source: String,
-    cutoff_resolution: String,
-    quality_profile: String,
-    quality_cutoff: String,
-    finished_series_quality: String,
-    media_root: String,
-    title_language: String,
-    force_mal_fallback: i64,
-    rss_enabled: i64,
-    rss_interval_minutes: i64,
-    rss_master_enabled: i64,
-    disable_nyaa_rss: i64,
-    force_kitsu_fallback: i64,
-    post_processing_enabled: i64,
-    post_processing_mode: String,
-    auto_grab_on_add: i64,
-    search_on_monitoring_change: i64,
-    prefer_subs: i64,
-    allow_non_english: i64,
-    skip_native_script_queries: i64,
-    sonarr_enabled: i64,
-    sonarr_api_key: String,
-    radarr_enabled: i64,
-    radarr_api_key: String,
-    autobrr_api_key: String,
-    upgrade_search_enabled: i64,
-    custom_format_minimum_score: i64,
-    proper_policy: String,
-    custom_format_cutoff_score: i64,
-    custom_format_upgrade_increment: i64,
-    auto_redownload_failed: i64,
-    import_extra_files: i64,
-    extra_file_extensions: String,
-    seadex_enabled: i64,
-    default_custom_query_tokens: String,
-    default_restrict_to_uploader: String,
-    grab_preview_mode: String,
-    external_sync_interval_minutes: i64,
-    nyaa_download_client_id: Option<i64>,
-    manual_search_auto_add: i64,
-    misgrab_auto_remove: i64,
-    import_stall_hours: i64,
-    nyaa_enabled: i64,
-    recycle_bin_path: String,
-    recycle_bin_age_days: i64,
-    series_folder_format: String,
-    season_folder_format: String,
-    episode_file_format: String,
-    backup_schedule: String,
-    backup_directory: String,
-    backup_retention_count: i64,
-    backup_include_artwork: i64,
+type SettingsQuery<'q> = sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>;
+
+settings! {
+    read_only {
+        /// The `download_clients` row built-in Nyaa grabs go to, like an
+        /// indexer's pin. `None` uses the default torrent client.
+        nyaa_download_client_id: Option<i64> = None;
+    }
+
+    saved {
+        jellyfin_url: String = String::new();
+        jellyfin_api_key: String = String::new();
+        /// Which server `jellyfin_url` / `jellyfin_api_key` belong to
+        /// (`jellyfin`, `emby`, `plex`; `services::jellyfin::MediaServerKind`).
+        media_server_kind: String = "jellyfin".to_string();
+        /// "Write NFO files": the metadata files for the media server, which
+        /// [`MetadataFiles`](crate::services::jellyfin::MetadataFiles) picks
+        /// by `media_server_kind` (NFOs, or a `.plexmatch` for Plex). Off
+        /// writes neither and leaves existing files alone. Artwork is separate.
+        write_nfo_files: bool = true;
+        preferred_groups: String = String::new();
+        blocked_groups: String = String::new();
+        /// "Only grab from preferred groups": the preferred list becomes a
+        /// filter for every automatic grab, not only a score bonus. A series'
+        /// own `only_groups` replaces it. Read through
+        /// `services::group_filter::GroupFilter`.
+        strict_preferred_groups: bool = false;
+        preferred_resolution: String = "1080".to_string();
+        preferred_source: String = "web".to_string();
+        cutoff_source: String = "bluray".to_string();
+        cutoff_resolution: String = "1080".to_string();
+        finished_series_quality: String = "prefer_bd".to_string();
+        media_root: String = String::new();
+        title_language: String = "english".to_string();
+        force_mal_fallback: bool = false;
+        rss_enabled: bool = true;
+        rss_interval_minutes: i32 = 15;
+        /// Master switch for the scheduled RSS sync: off fetches nothing
+        /// (Nyaa, indexer feeds, direct feeds) whatever the per-source flags
+        /// say. `rss_enabled` is only the Nyaa card's own feed box.
+        rss_master_enabled: bool = true;
+        /// Skip Nyaa's feed while still polling the others. The Nyaa card
+        /// writes it as the inverse of `rss_enabled`; both are read by
+        /// `services::rss::nyaa_rss_enabled`.
+        disable_nyaa_rss: bool = false;
+        force_kitsu_fallback: bool = false;
+        post_processing_enabled: bool = false;
+        post_processing_mode: String = "hardlink".to_string();
+        auto_grab_on_add: bool = true;
+        /// Changing a series' monitoring mode searches the newly monitored,
+        /// aired episodes.
+        search_on_monitoring_change: bool = false;
+        prefer_subs: bool = true;
+        allow_non_english: bool = false;
+        /// "Skip Japanese, Chinese and Korean titles in automatic searches":
+        /// automatic paths send no `auto_search::native_script_query` to
+        /// Nyaa's English-translated category, unless the series has such an
+        /// alternate title. Interactive searches send every query.
+        skip_native_script_queries: bool = false;
+        sonarr_enabled: bool = false;
+        sonarr_api_key: String = String::new();
+        radarr_enabled: bool = false;
+        radarr_api_key: String = String::new();
+        /// Key for the autobrr webhook, `POST /api/webhook/autobrr`. Empty
+        /// disables it (503).
+        autobrr_api_key: String = String::new();
+        upgrade_search_enabled: bool = false;
+        /// Candidates whose summed CF score is below this are rejected.
+        /// `i32::MIN` (the default) means no floor.
+        custom_format_minimum_score: i32 = i32::MIN;
+        /// Sonarr's "Propers and Repacks": `prefer_and_upgrade` (default),
+        /// `do_not_upgrade`, `do_not_prefer`. Read through
+        /// `source::ProperPolicy::from_str`.
+        proper_policy: String = "prefer_and_upgrade".to_string();
+        /// "Upgrade until Custom Format score": a file whose CF total
+        /// reaches this is not replaced for score alone. Sonarr's
+        /// `CutoffFormatScore`, default 0.
+        custom_format_cutoff_score: i32 = 0;
+        /// Least CF-score gain a same-quality release needs to replace the
+        /// file on disk. Sonarr's `MinUpgradeFormatScore`, default 1.
+        custom_format_upgrade_increment: i32 = 1;
+        /// Search for a replacement when the download client reports a
+        /// grab as failed. Sonarr's `AutoRedownloadFailed`, default on.
+        auto_redownload_failed: bool = true;
+        /// Import subtitle files next to the video (Sonarr's "Import Extra
+        /// Files"). Off by default.
+        import_extra_files: bool = false;
+        /// Comma list of extensions `import_extra_files` looks for.
+        extra_file_extensions: String = DEFAULT_EXTRA_FILE_EXTENSIONS.to_string();
+        /// Apply the fixed SeaDex "best release" boost (`SEADEX_SCORE_BOOST`).
+        /// Ignored while any Custom Format uses `SeaDexBest`, which scores it
+        /// instead.
+        seadex_enabled: bool = false;
+        /// Extra tokens appended to every Nyaa query (`bd 1080p`). A series'
+        /// own value wins.
+        default_custom_query_tokens: String = String::new();
+        /// Nyaa uploader restriction: sets `?u=<name>` on every Nyaa search
+        /// so only that account's uploads come back. The name must be a real
+        /// Nyaa account, or every search comes back empty. A series' own value
+        /// wins. Empty means no restriction.
+        default_restrict_to_uploader: String = String::new();
+        /// When a grab opens the file picker: `batches_only` (multi-file
+        /// torrents) or `never`. No `always`: a single file has nothing to
+        /// pick. Anything else is saved as `batches_only`.
+        grab_preview_mode: String = "batches_only".to_string();
+        /// Watch-list sync interval in minutes, 15..=10080. Clamped on save
+        /// and again by the task, so a hand-edited row can't go outside it.
+        external_sync_interval_minutes: i32 = 30;
+        /// A Search page grab that matches no library series adds one
+        /// (`services::library_link::resolve_or_add_series_for_grab`). Off,
+        /// the grab goes to the client with no library row.
+        manual_search_auto_add: bool = true;
+        /// Misgrab guardrails: when the files inside a grab clearly name a
+        /// different series, remove the download from the client, blocklist
+        /// the release, notify, and search again. Off keeps the download in
+        /// the client and only flags it on Activity > Misgrabs.
+        misgrab_auto_remove: bool = true;
+        /// Hours a grab may sit complete in the client with no importable
+        /// video before it is marked failed, counted from
+        /// `grabbed_torrents.completed_seen_at`. `0` retries forever.
+        import_stall_hours: i64 = 24;
+        /// The built-in Nyaa card's switch. Off skips Nyaa in every automatic
+        /// path and RSS; the Search page still uses it.
+        nyaa_enabled: bool = true;
+        /// Recycle bin root; empty makes every library delete permanent. See
+        /// `services::recycle`. On the same mount as `media_root` a
+        /// recycle is a rename, elsewhere a copy and unlink.
+        recycle_bin_path: String = String::new();
+        /// Days before the `cleanup` task purges a recycled entry's date
+        /// folder. `0` keeps entries until the bin is emptied by hand.
+        recycle_bin_age_days: i64 = 14;
+        /// Naming templates (`services::naming`). The series-folder one
+        /// applies once, at add time; the other two on every import. Empty
+        /// means the default.
+        series_folder_format: String = DEFAULT_SERIES_FOLDER_FORMAT.to_string();
+        season_folder_format: String = DEFAULT_SEASON_FOLDER_FORMAT.to_string();
+        episode_file_format: String = DEFAULT_EPISODE_FILE_FORMAT.to_string();
+        /// `disabled`, `daily` or `weekly`.
+        backup_schedule: String = "disabled".to_string();
+        /// Empty = `<data dir>/backups`.
+        backup_directory: String = String::new();
+        backup_retention_count: i64 = 7;
+        backup_include_artwork: bool = false;
+    }
 }
 
 /// The title language for page rendering, `"english"` on any error or
@@ -394,6 +237,30 @@ pub async fn set_search_default_sort(db: &SqlitePool, slug: &str) -> Result<(), 
         .map(|_| ())
 }
 
+/// Whose season numbers Seerr's requests carry: TMDB's, which is Seerr's
+/// own default, or TheTVDB's. Outside [`Config`] like the two around it.
+pub async fn get_sonarr_season_numbers(db: &SqlitePool) -> SeasonNumbers {
+    sqlx::query_scalar::<_, String>("SELECT sonarr_season_numbers FROM config WHERE id = 1")
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|slug| SeasonNumbers::from_slug(&slug))
+        .unwrap_or(SeasonNumbers::Tmdb)
+}
+
+/// Store whose season numbers Seerr sends. The config row has to exist.
+pub async fn set_sonarr_season_numbers(
+    db: &SqlitePool,
+    numbers: SeasonNumbers,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE config SET sonarr_season_numbers = ? WHERE id = 1")
+        .bind(numbers.as_str())
+        .execute(db)
+        .await
+        .map(|_| ())
+}
+
 /// The id of the theme the interface is drawn in (`services::theme`), or
 /// the default theme with no row yet or an empty value.
 pub async fn get_theme(db: &SqlitePool) -> String {
@@ -414,6 +281,44 @@ pub async fn set_theme(db: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .map(|_| ())
+}
+
+/// A folder taken for the library (`services::library_root`).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct LibraryRoot {
+    pub path: String,
+    /// 0 where there is none to read.
+    pub inode: i64,
+    /// How many series folders, and whatever else is not hidden, it holds.
+    pub entries: i64,
+}
+
+/// The media root as it was last taken for the library. `None` before the
+/// first time. A saved change of the media root turns its path into
+/// "(set since)", which is no media root's (`save_config`).
+pub async fn get_library_root_seen(db: &SqlitePool) -> Option<LibraryRoot> {
+    sqlx::query_as::<_, LibraryRoot>(
+        "SELECT library_root_path AS path, library_root_inode AS inode, \
+         library_root_entries AS entries FROM config WHERE id = 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+    .filter(|root| !root.path.is_empty())
+}
+
+pub async fn set_library_root_seen(db: &SqlitePool, root: &LibraryRoot) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE config SET library_root_path = ?, library_root_inode = ?, \
+         library_root_entries = ? WHERE id = 1",
+    )
+    .bind(&root.path)
+    .bind(root.inode)
+    .bind(root.entries)
+    .execute(db)
+    .await
+    .map(|_| ())
 }
 
 /// The two config values the series-folder template needs at add time.
@@ -454,288 +359,100 @@ pub async fn get_naming_prefs(db: &SqlitePool) -> NamingPrefs {
 }
 
 pub async fn get_config(db: &SqlitePool) -> Result<Option<Config>, sqlx::Error> {
-    let row: Option<ConfigRow> = sqlx::query_as(
-        "SELECT active_client, qbit_url, qbit_user, qbit_pass, qbit_category, qbit_download_path, deluge_url, deluge_password, deluge_label, deluge_download_path, transmission_url, transmission_user, transmission_password, transmission_label, transmission_download_path, rtorrent_url, rtorrent_user, rtorrent_password, rtorrent_label, rtorrent_download_path, jellyfin_url, jellyfin_api_key, preferred_groups, blocked_groups, preferred_resolution, preferred_source, cutoff_source, cutoff_resolution, quality_profile, quality_cutoff, finished_series_quality, media_root, title_language, force_mal_fallback, rss_enabled, rss_interval_minutes, rss_master_enabled, disable_nyaa_rss, force_kitsu_fallback, post_processing_enabled, post_processing_mode, auto_grab_on_add, search_on_monitoring_change, prefer_subs, allow_non_english, sonarr_enabled, sonarr_api_key, radarr_enabled, radarr_api_key, autobrr_api_key, upgrade_search_enabled, custom_format_minimum_score, proper_policy, custom_format_cutoff_score, custom_format_upgrade_increment, auto_redownload_failed, import_extra_files, extra_file_extensions, seadex_enabled, default_custom_query_tokens, default_restrict_to_uploader, grab_preview_mode, external_sync_interval_minutes, nyaa_download_client_id, manual_search_auto_add, recycle_bin_path, recycle_bin_age_days, series_folder_format, season_folder_format, episode_file_format, backup_schedule, backup_directory, backup_retention_count, backup_include_artwork, misgrab_auto_remove, import_stall_hours, nyaa_enabled, media_server_kind, strict_preferred_groups, skip_native_script_queries, write_nfo_files FROM config WHERE id = 1",
-    )
-    .fetch_optional(db)
-    .await?;
-
-    Ok(row.map(|r| Config {
-        active_client: r.active_client,
-        qbit_url: r.qbit_url,
-        qbit_user: r.qbit_user,
-        qbit_pass: r.qbit_pass,
-        qbit_category: r.qbit_category,
-        qbit_download_path: r.qbit_download_path,
-        deluge_url: r.deluge_url,
-        deluge_password: r.deluge_password,
-        deluge_label: r.deluge_label,
-        deluge_download_path: r.deluge_download_path,
-        transmission_url: r.transmission_url,
-        transmission_user: r.transmission_user,
-        transmission_password: r.transmission_password,
-        transmission_label: r.transmission_label,
-        transmission_download_path: r.transmission_download_path,
-        rtorrent_url: r.rtorrent_url,
-        rtorrent_user: r.rtorrent_user,
-        rtorrent_password: r.rtorrent_password,
-        rtorrent_label: r.rtorrent_label,
-        rtorrent_download_path: r.rtorrent_download_path,
-        jellyfin_url: r.jellyfin_url,
-        jellyfin_api_key: r.jellyfin_api_key,
-        media_server_kind: r.media_server_kind,
-        write_nfo_files: r.write_nfo_files != 0,
-        preferred_groups: r.preferred_groups,
-        blocked_groups: r.blocked_groups,
-        strict_preferred_groups: r.strict_preferred_groups != 0,
-        preferred_resolution: r.preferred_resolution,
-        preferred_source: r.preferred_source,
-        cutoff_source: r.cutoff_source,
-        cutoff_resolution: r.cutoff_resolution,
-        quality_profile: r.quality_profile,
-        quality_cutoff: r.quality_cutoff,
-        finished_series_quality: r.finished_series_quality,
-        media_root: r.media_root,
-        title_language: r.title_language,
-        force_mal_fallback: r.force_mal_fallback != 0,
-        rss_enabled: r.rss_enabled != 0,
-        rss_interval_minutes: r.rss_interval_minutes as i32,
-        rss_master_enabled: r.rss_master_enabled != 0,
-        disable_nyaa_rss: r.disable_nyaa_rss != 0,
-        force_kitsu_fallback: r.force_kitsu_fallback != 0,
-        post_processing_enabled: r.post_processing_enabled != 0,
-        post_processing_mode: r.post_processing_mode,
-        auto_grab_on_add: r.auto_grab_on_add != 0,
-        search_on_monitoring_change: r.search_on_monitoring_change != 0,
-        prefer_subs: r.prefer_subs != 0,
-        allow_non_english: r.allow_non_english != 0,
-        skip_native_script_queries: r.skip_native_script_queries != 0,
-        sonarr_enabled: r.sonarr_enabled != 0,
-        sonarr_api_key: r.sonarr_api_key,
-        radarr_enabled: r.radarr_enabled != 0,
-        radarr_api_key: r.radarr_api_key,
-        autobrr_api_key: r.autobrr_api_key,
-        upgrade_search_enabled: r.upgrade_search_enabled != 0,
-        custom_format_minimum_score: r.custom_format_minimum_score as i32,
-        proper_policy: r.proper_policy,
-        custom_format_cutoff_score: r.custom_format_cutoff_score as i32,
-        custom_format_upgrade_increment: r.custom_format_upgrade_increment as i32,
-        auto_redownload_failed: r.auto_redownload_failed != 0,
-        import_extra_files: r.import_extra_files != 0,
-        extra_file_extensions: r.extra_file_extensions,
-        seadex_enabled: r.seadex_enabled != 0,
-        default_custom_query_tokens: r.default_custom_query_tokens,
-        default_restrict_to_uploader: r.default_restrict_to_uploader,
-        grab_preview_mode: r.grab_preview_mode,
-        external_sync_interval_minutes: r.external_sync_interval_minutes as i32,
-        nyaa_download_client_id: r.nyaa_download_client_id,
-        manual_search_auto_add: r.manual_search_auto_add != 0,
-        misgrab_auto_remove: r.misgrab_auto_remove != 0,
-        import_stall_hours: r.import_stall_hours,
-        nyaa_enabled: r.nyaa_enabled != 0,
-        recycle_bin_path: r.recycle_bin_path,
-        recycle_bin_age_days: r.recycle_bin_age_days,
-        series_folder_format: r.series_folder_format,
-        season_folder_format: r.season_folder_format,
-        episode_file_format: r.episode_file_format,
-        backup_schedule: r.backup_schedule,
-        backup_directory: r.backup_directory,
-        backup_retention_count: r.backup_retention_count,
-        backup_include_artwork: r.backup_include_artwork != 0,
-    }))
+    static SELECT: LazyLock<String> = LazyLock::new(|| {
+        let columns = [COLUMNS, READ_ONLY_COLUMNS].concat().join(", ");
+        format!("SELECT {columns} FROM config WHERE id = 1")
+    });
+    sqlx::query_as(AssertSqlSafe(SELECT.as_str()))
+        .fetch_optional(db)
+        .await
 }
 
 /// Upsert the config row.
 pub async fn save_config(db: &SqlitePool, config: &Config) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        r#"
-        INSERT INTO config (id, active_client, qbit_url, qbit_user, qbit_pass, qbit_category, qbit_download_path, deluge_url, deluge_password, deluge_label, deluge_download_path, transmission_url, transmission_user, transmission_password, transmission_label, transmission_download_path, rtorrent_url, rtorrent_user, rtorrent_password, rtorrent_label, rtorrent_download_path, jellyfin_url, jellyfin_api_key, preferred_groups, blocked_groups, preferred_resolution, preferred_source, cutoff_source, cutoff_resolution, quality_profile, quality_cutoff, finished_series_quality, media_root, title_language, force_mal_fallback, rss_enabled, rss_interval_minutes, rss_master_enabled, disable_nyaa_rss, force_kitsu_fallback, post_processing_enabled, post_processing_mode, auto_grab_on_add, search_on_monitoring_change, prefer_subs, allow_non_english, sonarr_enabled, sonarr_api_key, radarr_enabled, radarr_api_key, autobrr_api_key, upgrade_search_enabled, custom_format_minimum_score, proper_policy, custom_format_cutoff_score, custom_format_upgrade_increment, auto_redownload_failed, import_extra_files, extra_file_extensions, seadex_enabled, default_custom_query_tokens, default_restrict_to_uploader, grab_preview_mode, external_sync_interval_minutes, manual_search_auto_add, recycle_bin_path, recycle_bin_age_days, series_folder_format, season_folder_format, episode_file_format, backup_schedule, backup_directory, backup_retention_count, backup_include_artwork, misgrab_auto_remove, import_stall_hours, nyaa_enabled, media_server_kind, strict_preferred_groups, skip_native_script_queries, write_nfo_files)
-        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-            active_client = excluded.active_client,
-            qbit_url = excluded.qbit_url,
-            qbit_user = excluded.qbit_user,
-            qbit_pass = excluded.qbit_pass,
-            qbit_category = excluded.qbit_category,
-            qbit_download_path = excluded.qbit_download_path,
-            deluge_url = excluded.deluge_url,
-            deluge_password = excluded.deluge_password,
-            deluge_label = excluded.deluge_label,
-            deluge_download_path = excluded.deluge_download_path,
-            transmission_url = excluded.transmission_url,
-            transmission_user = excluded.transmission_user,
-            transmission_password = excluded.transmission_password,
-            transmission_label = excluded.transmission_label,
-            transmission_download_path = excluded.transmission_download_path,
-            rtorrent_url = excluded.rtorrent_url,
-            rtorrent_user = excluded.rtorrent_user,
-            rtorrent_password = excluded.rtorrent_password,
-            rtorrent_label = excluded.rtorrent_label,
-            rtorrent_download_path = excluded.rtorrent_download_path,
-            jellyfin_url = excluded.jellyfin_url,
-            jellyfin_api_key = excluded.jellyfin_api_key,
-            preferred_groups = excluded.preferred_groups,
-            blocked_groups = excluded.blocked_groups,
-            preferred_resolution = excluded.preferred_resolution,
-            preferred_source = excluded.preferred_source,
-            cutoff_source = excluded.cutoff_source,
-            cutoff_resolution = excluded.cutoff_resolution,
-            quality_profile = excluded.quality_profile,
-            quality_cutoff = excluded.quality_cutoff,
-            finished_series_quality = excluded.finished_series_quality,
-            media_root = excluded.media_root,
-            title_language = excluded.title_language,
-            force_mal_fallback = excluded.force_mal_fallback,
-            rss_enabled = excluded.rss_enabled,
-            rss_interval_minutes = excluded.rss_interval_minutes,
-            rss_master_enabled = excluded.rss_master_enabled,
-            disable_nyaa_rss = excluded.disable_nyaa_rss,
-            force_kitsu_fallback = excluded.force_kitsu_fallback,
-            post_processing_enabled = excluded.post_processing_enabled,
-            post_processing_mode = excluded.post_processing_mode,
-            auto_grab_on_add = excluded.auto_grab_on_add,
-            search_on_monitoring_change = excluded.search_on_monitoring_change,
-            prefer_subs = excluded.prefer_subs,
-            allow_non_english = excluded.allow_non_english,
-            sonarr_enabled = excluded.sonarr_enabled,
-            sonarr_api_key = excluded.sonarr_api_key,
-            radarr_enabled = excluded.radarr_enabled,
-            radarr_api_key = excluded.radarr_api_key,
-            autobrr_api_key = excluded.autobrr_api_key,
-            upgrade_search_enabled = excluded.upgrade_search_enabled,
-            custom_format_minimum_score = excluded.custom_format_minimum_score,
-            proper_policy = excluded.proper_policy,
-            custom_format_cutoff_score = excluded.custom_format_cutoff_score,
-            custom_format_upgrade_increment = excluded.custom_format_upgrade_increment,
-            auto_redownload_failed = excluded.auto_redownload_failed,
-            import_extra_files = excluded.import_extra_files,
-            extra_file_extensions = excluded.extra_file_extensions,
-            seadex_enabled = excluded.seadex_enabled,
-            default_custom_query_tokens = excluded.default_custom_query_tokens,
-            default_restrict_to_uploader = excluded.default_restrict_to_uploader,
-            grab_preview_mode = excluded.grab_preview_mode,
-            external_sync_interval_minutes = excluded.external_sync_interval_minutes,
-            manual_search_auto_add = excluded.manual_search_auto_add,
-            recycle_bin_path = excluded.recycle_bin_path,
-            recycle_bin_age_days = excluded.recycle_bin_age_days,
-            series_folder_format = excluded.series_folder_format,
-            season_folder_format = excluded.season_folder_format,
-            episode_file_format = excluded.episode_file_format,
-            backup_schedule = excluded.backup_schedule,
-            backup_directory = excluded.backup_directory,
-            backup_retention_count = excluded.backup_retention_count,
-            backup_include_artwork = excluded.backup_include_artwork,
-            misgrab_auto_remove = excluded.misgrab_auto_remove,
-            import_stall_hours = excluded.import_stall_hours,
-            nyaa_enabled = excluded.nyaa_enabled,
-            media_server_kind = excluded.media_server_kind,
-            strict_preferred_groups = excluded.strict_preferred_groups,
-            skip_native_script_queries = excluded.skip_native_script_queries,
-            write_nfo_files = excluded.write_nfo_files
-        "#,
-    )
-    .bind(&config.active_client)
-    .bind(&config.qbit_url)
-    .bind(&config.qbit_user)
-    .bind(&config.qbit_pass)
-    .bind(&config.qbit_category)
-    .bind(&config.qbit_download_path)
-    .bind(&config.deluge_url)
-    .bind(&config.deluge_password)
-    .bind(&config.deluge_label)
-    .bind(&config.deluge_download_path)
-    .bind(&config.transmission_url)
-    .bind(&config.transmission_user)
-    .bind(&config.transmission_password)
-    .bind(&config.transmission_label)
-    .bind(&config.transmission_download_path)
-    .bind(&config.rtorrent_url)
-    .bind(&config.rtorrent_user)
-    .bind(&config.rtorrent_password)
-    .bind(&config.rtorrent_label)
-    .bind(&config.rtorrent_download_path)
-    .bind(&config.jellyfin_url)
-    .bind(&config.jellyfin_api_key)
-    .bind(&config.preferred_groups)
-    .bind(&config.blocked_groups)
-    .bind(&config.preferred_resolution)
-    .bind(&config.preferred_source)
-    .bind(&config.cutoff_source)
-    .bind(&config.cutoff_resolution)
-    .bind(&config.quality_profile)
-    .bind(&config.quality_cutoff)
-    .bind(&config.finished_series_quality)
-    .bind(&config.media_root)
-    .bind(&config.title_language)
-    .bind(if config.force_mal_fallback { 1_i64 } else { 0_i64 })
-    .bind(if config.rss_enabled { 1_i64 } else { 0_i64 })
-    .bind(config.rss_interval_minutes as i64)
-    .bind(if config.rss_master_enabled { 1_i64 } else { 0_i64 })
-    .bind(if config.disable_nyaa_rss { 1_i64 } else { 0_i64 })
-    .bind(if config.force_kitsu_fallback { 1_i64 } else { 0_i64 })
-    .bind(if config.post_processing_enabled { 1_i64 } else { 0_i64 })
-    .bind(&config.post_processing_mode)
-    .bind(if config.auto_grab_on_add { 1_i64 } else { 0_i64 })
-    .bind(if config.search_on_monitoring_change {
-        1_i64
-    } else {
-        0_i64
-    })
-    .bind(if config.prefer_subs { 1_i64 } else { 0_i64 })
-    .bind(if config.allow_non_english { 1_i64 } else { 0_i64 })
-    .bind(if config.sonarr_enabled { 1_i64 } else { 0_i64 })
-    .bind(&config.sonarr_api_key)
-    .bind(if config.radarr_enabled { 1_i64 } else { 0_i64 })
-    .bind(&config.radarr_api_key)
-    .bind(&config.autobrr_api_key)
-    .bind(if config.upgrade_search_enabled { 1_i64 } else { 0_i64 })
-    .bind(config.custom_format_minimum_score as i64)
-    .bind(&config.proper_policy)
-    .bind(config.custom_format_cutoff_score as i64)
-    .bind(config.custom_format_upgrade_increment as i64)
-    .bind(if config.auto_redownload_failed { 1_i64 } else { 0_i64 })
-    .bind(if config.import_extra_files { 1_i64 } else { 0_i64 })
-    .bind(&config.extra_file_extensions)
-    .bind(if config.seadex_enabled { 1_i64 } else { 0_i64 })
-    .bind(&config.default_custom_query_tokens)
-    .bind(&config.default_restrict_to_uploader)
-    .bind(&config.grab_preview_mode)
-    .bind(config.external_sync_interval_minutes as i64)
-    .bind(if config.manual_search_auto_add {
-        1_i64
-    } else {
-        0_i64
-    })
-    .bind(&config.recycle_bin_path)
-    .bind(config.recycle_bin_age_days)
-    .bind(&config.series_folder_format)
-    .bind(&config.season_folder_format)
-    .bind(&config.episode_file_format)
-    .bind(&config.backup_schedule)
-    .bind(&config.backup_directory)
-    .bind(config.backup_retention_count)
-    .bind(if config.backup_include_artwork {
-        1_i64
-    } else {
-        0_i64
-    })
-    .bind(if config.misgrab_auto_remove { 1_i64 } else { 0_i64 })
-    .bind(config.import_stall_hours)
-    .bind(if config.nyaa_enabled { 1_i64 } else { 0_i64 })
-    .bind(&config.media_server_kind)
-    .bind(if config.strict_preferred_groups {
-        1_i64
-    } else {
-        0_i64
-    })
-    .bind(if config.skip_native_script_queries {
-        1_i64
-    } else {
-        0_i64
-    })
-    .bind(if config.write_nfo_files { 1_i64 } else { 0_i64 })
-    .execute(db)
-    .await?;
-
+    static UPSERT: LazyLock<String> = LazyLock::new(|| {
+        let columns = COLUMNS.join(", ");
+        let values = vec!["?"; COLUMNS.len()].join(", ");
+        let updates: Vec<String> = COLUMNS
+            .iter()
+            .map(|column| format!("{column} = excluded.{column}"))
+            .collect();
+        format!(
+            "INSERT INTO config (id, {columns}) VALUES (1, {values}) \
+             ON CONFLICT(id) DO UPDATE SET {}, \
+             library_root_path = CASE WHEN media_root = excluded.media_root \
+                 THEN library_root_path ELSE '(set since)' END",
+            updates.join(", ")
+        )
+    });
+    bind_columns(sqlx::query(AssertSqlSafe(UPSERT.as_str())), config)
+        .execute(db)
+        .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::in_memory_pool;
+
+    /// A value other than `self`, told apart from other settings' by name.
+    pub(super) trait OtherValue {
+        fn other_value(&self, name: &str) -> Self;
+    }
+    impl OtherValue for String {
+        fn other_value(&self, name: &str) -> Self {
+            format!("other {name}")
+        }
+    }
+    impl OtherValue for bool {
+        fn other_value(&self, _name: &str) -> Self {
+            !self
+        }
+    }
+    impl OtherValue for i32 {
+        fn other_value(&self, name: &str) -> Self {
+            1000 + name.len() as i32
+        }
+    }
+    impl OtherValue for i64 {
+        fn other_value(&self, name: &str) -> Self {
+            1000 + name.len() as i64
+        }
+    }
+
+    #[tokio::test]
+    async fn every_setting_reads_back_as_it_was_saved() {
+        let db = in_memory_pool().await;
+        for saved in [nothing_at_its_default(), Config::default()] {
+            save_config(&db, &saved).await.unwrap();
+            let read = get_config(&db).await.unwrap().unwrap();
+            assert_eq!(format!("{read:#?}"), format!("{saved:#?}"));
+        }
+    }
+
+    /// Setup saves `Config::default()`, but a column's own default is what
+    /// an upgrade gives everyone who already has a row.
+    #[tokio::test]
+    async fn a_new_column_starts_at_the_settings_default() {
+        let db = in_memory_pool().await;
+        sqlx::query("DELETE FROM config")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO config (id) VALUES (1)")
+            .execute(&db)
+            .await
+            .unwrap();
+        let read = get_config(&db).await.unwrap().unwrap();
+        let expected = Config {
+            // Blank until the step that splits the older combined quality
+            // settings fills them.
+            preferred_source: String::new(),
+            cutoff_source: String::new(),
+            cutoff_resolution: String::new(),
+            ..Config::default()
+        };
+        assert_eq!(format!("{read:#?}"), format!("{expected:#?}"));
+    }
 }

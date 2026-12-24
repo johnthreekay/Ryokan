@@ -2,6 +2,7 @@ use super::super::*;
 
 fn item(title: &str) -> RssItem {
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),
@@ -11,6 +12,9 @@ fn item(title: &str) -> RssItem {
         group: crate::services::release_title::release_fields(title).group,
         resolution: crate::services::release_title::release_fields(title).resolution,
         is_batch: crate::services::release_title::parse(title).is_batch(),
+        categories: Vec::new(),
+        posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     }
 }

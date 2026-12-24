@@ -78,4 +78,4 @@ Through 2.4.1 no cookie route read a key. The create form offered `library:write
 
 ## Sonarr/Radarr shim auth (out of scope)
 
-The `sonarr_compat` / `radarr_compat` routers are merged **outside** the cookie-auth layer and use `arr_auth::check_api_key`. See `src/handlers/AGENTS.md` ("API-key surfaces") and `arr_auth.rs`.
+The `sonarr_compat` / `radarr_compat` routers are merged **outside** the cookie-auth layer and use `arr_auth::check_api_key`. See `src/handlers/sonarr_compat/AGENTS.md` and `arr_auth.rs`.

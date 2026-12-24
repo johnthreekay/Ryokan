@@ -4,7 +4,7 @@ use axum::{Json, extract::State};
 
 use crate::AppState;
 use crate::handlers::arr_shared::{
-    DownloadClientEntry, QualityProfile, SystemStatus, Tag, TagBody,
+    DownloadClientEntry, QualityProfile, SONARR_VERSION, SystemStatus, Tag, TagBody,
 };
 use crate::models::config;
 
@@ -14,7 +14,11 @@ use super::types::{LanguageProfile, RootFolder};
 
 /// GET /api/v3/system/status
 pub async fn system_status(State(state): State<AppState>) -> Json<SystemStatus> {
-    Json(SystemStatus::default_with_name("Ryokan", state.start_time))
+    Json(SystemStatus::new(
+        "Ryokan",
+        SONARR_VERSION,
+        state.start_time,
+    ))
 }
 
 /// GET /api/v3/qualityprofile

@@ -38,6 +38,7 @@ async fn seed_indexer(db: &SqlitePool, name: &str) -> i64 {
             priority: 25,
             enabled: true,
             is_private_tracker: true,
+            whole_torrents: false,
             seed_ratio: Some(2.0),
             seed_time_minutes: None,
             min_seeders: 0,
@@ -183,7 +184,7 @@ async fn blocklisted_hash_skips_with_200() {
     .await
     .unwrap()
     .expect("record_grab returns id");
-    crate::models::grabbed_torrents::mark_failed(&db, grab_id)
+    crate::test_support::mark_failed(&db, grab_id, "")
         .await
         .unwrap();
     let state = build_test_app_state(db, None);
@@ -212,7 +213,10 @@ async fn no_download_client_returns_503() {
     let body = r#"{"torrent_name": "Test Show - 01 [BD 1080p]", "info_hash": "feedfacefeedfacefeedfacefeedfacefeedface", "magnet_uri": "magnet:m", "indexer": "Nyaa"}"#;
     let (status, body) = post_payload(app, body).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body.contains("download client"), "body: {body}");
+    assert!(
+        body.contains("Download client not configured"),
+        "body: {body}"
+    );
 }
 
 #[tokio::test]
@@ -230,18 +234,21 @@ async fn an_info_hash_that_is_not_a_hash_returns_400() {
 }
 
 /// Accepts every add and counts them; nothing else is called on the
-/// push path. `usenet` makes it report the Usenet protocol.
+/// push path. `usenet` makes it report the Usenet protocol. `files` is what
+/// a release holds, and `narrowed` gets the link a narrowed add came with and
+/// the files it asked to keep.
 #[derive(Default)]
 struct AcceptingClient {
     adds: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     usenet: bool,
+    files: Vec<String>,
+    narrowed: NarrowedAdd,
 }
 
+type NarrowedAdd = std::sync::Arc<std::sync::Mutex<Option<(String, Option<Vec<usize>>)>>>;
+
 #[async_trait::async_trait]
-impl crate::services::download_client::DownloadClient for AcceptingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("ok".into())
-    }
+impl crate::test_support::FakeClient for AcceptingClient {
     async fn add_torrent(
         &self,
         _u: &str,
@@ -255,37 +262,26 @@ impl crate::services::download_client::DownloadClient for AcceptingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _u: &str,
-        _h: &str,
-        _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+        u: &str,
+        h: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-        Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-    }
-    async fn list_scoped(
-        &self,
-    ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-        Ok(vec![])
+        use crate::services::download_client::SelectiveOutcome;
+        self.add_torrent(u, h).await?;
+        *self.narrowed.lock().unwrap() = Some((u.to_string(), pick(&self.files)));
+        Ok(SelectiveOutcome::FullDownload)
     }
     async fn get_files(
         &self,
         _h: &str,
     ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
+        let file = |name: &String| crate::services::download_client::DownloadFile {
+            name: name.clone(),
+            size: 1,
+            progress: 0.0,
+            wanted: true,
+        };
+        Ok(self.files.iter().map(file).collect())
     }
 }
 
@@ -312,10 +308,7 @@ struct WatchingClient {
 }
 
 #[async_trait::async_trait]
-impl crate::services::download_client::DownloadClient for WatchingClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("ok".into())
-    }
+impl crate::test_support::FakeClient for WatchingClient {
     async fn add_torrent(
         &self,
         _u: &str,
@@ -335,37 +328,12 @@ impl crate::services::download_client::DownloadClient for WatchingClient {
     }
     async fn add_torrent_with_file_filter(
         &self,
-        _u: &str,
-        _h: &str,
+        u: &str,
+        h: &str,
         _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
     ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
+        self.add_torrent(u, h).await?;
         Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-    }
-    async fn list_scoped(
-        &self,
-    ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-        Ok(vec![])
-    }
-    async fn get_files(
-        &self,
-        _h: &str,
-    ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _h: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 
@@ -866,6 +834,56 @@ async fn the_series_list_lifts_the_global_block_for_its_groups() {
     assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
 }
 
+#[tokio::test]
+async fn a_push_under_the_custom_format_minimum_is_skipped() {
+    // No Custom Format here, so the total is 0.
+    let (app, db, seen) = watched_app(Answer::Accept).await;
+    for (minimum, grabs) in [(600, 0), (0, 1)] {
+        sqlx::query("UPDATE config SET custom_format_minimum_score = ? WHERE id = 1")
+            .bind(minimum)
+            .execute(&db)
+            .await
+            .unwrap();
+        let (status, body) = post_payload(app.clone(), &push_from("GroupA")).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(
+            body.contains("Custom Format score 0 is under the minimum of 600"),
+            grabs == 0,
+            "body: {body}"
+        );
+        assert_eq!(seen.lock().unwrap().is_empty(), grabs == 0);
+        assert_eq!(grab_rows(&db).await.len(), grabs, "body: {body}");
+    }
+}
+
+#[tokio::test]
+async fn a_pushed_dub_is_skipped_only_when_subs_are_preferred() {
+    let dub = push("[GroupA] Test Show - 04 [English Dub] [1080p]", 'a');
+    let (app, db, seen) = watched_app(Answer::Accept).await;
+    let (status, body) = post_payload(app.clone(), &dub).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(
+        body.contains("Dub without the original audio"),
+        "body: {body}"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(grab_rows(&db).await.is_empty());
+
+    // Dual audio has the original too.
+    let dual = push("[GroupA] Test Show - 04 [Dual Audio] [1080p]", 'b');
+    let (_, body) = post_payload(app, &dual).await;
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+
+    let (app, db, _) = watched_app(Answer::Accept).await;
+    sqlx::query("UPDATE config SET prefer_subs = 0 WHERE id = 1")
+        .execute(&db)
+        .await
+        .unwrap();
+    let (_, body) = post_payload(app, &dub).await;
+    assert_eq!(grab_rows(&db).await.len(), 1, "body: {body}");
+}
+
 // ── A push is judged as RSS judges a feed item ──
 //
 // Monitoring, the file on disk and what is downloading all count, and a
@@ -917,7 +935,7 @@ async fn pushed_app(
         db,
         Some(std::sync::Arc::new(AcceptingClient {
             adds: adds.clone(),
-            usenet: false,
+            ..Default::default()
         })),
     );
     (state, id, adds)
@@ -932,6 +950,43 @@ fn push(title: &str, hash_digit: char) -> String {
 
 fn adds(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
     count.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Added under Future Episodes while AniList gave no answer: every row is a
+/// guess, and the pushed episode has aired, so it is the backlog the mode
+/// leaves out. Missing Episodes asks for just that, and a row turned on by
+/// hand is no guess.
+#[tokio::test]
+async fn a_push_is_not_grabbed_on_a_row_future_episodes_only_guessed() {
+    use crate::models::monitoring::{MonitorMode, set_episode_monitored};
+    let (state, id, count) =
+        pushed_app("Kyoufu Collector", "HORROR COLLECTOR", 12, "RELEASING").await;
+    let third = "[SubsPlease] Kyoufu Collector - 03 (1080p) [DCDE5ACD].mkv";
+    let eighth = "[SubsPlease] Kyoufu Collector - 08 (1080p) [AA64AFE9].mkv";
+    let set_mode = async |mode| {
+        crate::services::monitoring::set_mode(&state.db, id, mode, Some(true))
+            .await
+            .unwrap();
+    };
+
+    set_mode(MonitorMode::Future).await;
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(third, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(body.contains("not monitored"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+    assert!(grab_rows(&state.db).await.is_empty());
+
+    set_episode_monitored(&state.db, id, 3, true).await.unwrap();
+    let (_, body) = post_payload(autobrr_webhook_router(state.clone()), &push(third, 'a')).await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+
+    set_mode(MonitorMode::Missing).await;
+    let (_, body) = post_payload(autobrr_webhook_router(state.clone()), &push(eighth, 'b')).await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 2);
 }
 
 #[tokio::test]
@@ -1054,8 +1109,10 @@ async fn a_push_for_an_episode_on_disk_is_taken_only_as_an_upgrade() {
 
 #[tokio::test]
 async fn a_pushed_season_pack_is_recorded_as_a_batch() {
-    // A pack by title alone, with no episode numbers, is still a batch.
-    let (state, _, count) = pushed_app(
+    // A pack by title alone, with no episode numbers, is still a batch, and
+    // holds the whole season: recorded with none, nothing showed it
+    // downloading and a search fetched every episode again.
+    let (state, id, count) = pushed_app(
         "Sousou no Frieren",
         "Frieren: Beyond Journey's End",
         28,
@@ -1078,7 +1135,22 @@ async fn a_pushed_season_pack_is_recorded_as_a_batch() {
             .fetch_one(&state.db)
             .await
             .unwrap();
-    assert_eq!((is_batch, episodes.as_str()), (1, "[]"));
+    let whole: Vec<i32> = (1..=28).collect();
+    assert_eq!(is_batch, 1);
+    assert_eq!(
+        serde_json::from_str::<Vec<i32>>(&episodes).unwrap(),
+        whole,
+        "{episodes}"
+    );
+    let tagged: Vec<i32> = sqlx::query_scalar(
+        "SELECT episode_number FROM episode_quality_tags \
+         WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(tagged, whole);
 }
 
 #[tokio::test]
@@ -1147,6 +1219,393 @@ async fn a_push_under_the_franchise_name_goes_to_the_sequel_its_number_maps_into
     assert_eq!(adds(&count), 1);
 }
 
+// ── What Settings tells the user to paste into autobrr ──
+
+/// The fields of autobrr's `domain.Macro` (v1.93.0), which its action
+/// templates are filled in from. Go stops at a name that is not here.
+const AUTOBRR_MACROS: &[&str] = &[
+    "Artists",
+    "Audio",
+    "AudioChannels",
+    "AudioFormat",
+    "Bitrate",
+    "Bonus",
+    "Categories",
+    "Category",
+    "Codec",
+    "Container",
+    "Cookie",
+    "CurrentDay",
+    "CurrentHour",
+    "CurrentMinute",
+    "CurrentMonth",
+    "CurrentSecond",
+    "CurrentYear",
+    "CurrentTimeUnixMS",
+    "CurrentUnixTimeMS",
+    "Description",
+    "DownloadUrl",
+    "Episode",
+    "FilterID",
+    "FilterName",
+    "Freeleech",
+    "FreeleechPercent",
+    "Group",
+    "GroupID",
+    "HDR",
+    "HasCue",
+    "HasLog",
+    "Implementation",
+    "Indexer",
+    "IndexerIdentifier",
+    "IndexerIdentifierExternal",
+    "IndexerName",
+    "InfoUrl",
+    "IsDuplicate",
+    "Language",
+    "Leechers",
+    "LogScore",
+    "MagnetURI",
+    "MetaIMDB",
+    "MetaTMDB",
+    "MetaTVDB",
+    "MetaIGDB",
+    "Origin",
+    "Other",
+    "PreTime",
+    "Protocol",
+    "Proper",
+    "Region",
+    "ReleaseTags",
+    "Repack",
+    "Resolution",
+    "Season",
+    "Seeders",
+    "Size",
+    "SizeString",
+    "SkipDuplicateProfileID",
+    "SkipDuplicateProfileName",
+    "Source",
+    "Tags",
+    "Title",
+    "TorrentDataRawBytes",
+    "TorrentHash",
+    "TorrentID",
+    "TorrentName",
+    "TorrentPathName",
+    "TorrentUrl",
+    "TorrentTmpFile",
+    "Type",
+    "Uploader",
+    "RecordLabel",
+    "RawVars",
+    "Website",
+    "Year",
+    "Month",
+    "Day",
+];
+
+/// The Indexers page's webhook address and body template, as a browser
+/// shows them.
+async fn shown_setup(state: &crate::AppState) -> (String, String) {
+    use axum::extract::{Query, State};
+    let page = crate::handlers::settings::settings_page(
+        State(state.clone()),
+        axum_htmx::HxRequest(false),
+        axum::http::HeaderMap::new(),
+        Query::try_from_uri(&"/settings?tab=indexers".parse().unwrap()).unwrap(),
+    )
+    .await;
+    let bytes = axum::body::to_bytes(page.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = String::from_utf8(bytes.to_vec()).unwrap();
+    let between = |from: &str, start: &str, end: &str| {
+        let rest = html.split_once(from).expect(from).1;
+        let rest = rest.split_once(start).expect(start).1;
+        rest.split_once(end).expect(end).0.to_string()
+    };
+    (
+        between("id=\"autobrr_webhook_url\"", "value=\"", "\""),
+        between("autobrr webhook body template", "code-block\">", "</pre>"),
+    )
+}
+
+/// `template` filled in as autobrr does it: `{{ .Name }}` as it is,
+/// `{{ toJson .Name }}` as a JSON value.
+fn fill_in(template: &str, value: impl Fn(&str) -> String) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some((before, after)) = rest.split_once("{{") {
+        let (action, after) = after.split_once("}}").expect("an open macro");
+        let action = action.trim();
+        let (json, name) = match action.strip_prefix("toJson ") {
+            Some(name) => (true, name),
+            None => (false, action),
+        };
+        let name = name.strip_prefix('.').expect("a field");
+        assert!(AUTOBRR_MACROS.contains(&name), "autobrr has no .{name}");
+        out.push_str(before);
+        out.push_str(&if json {
+            serde_json::to_string(&value(name)).unwrap()
+        } else {
+            value(name)
+        });
+        rest = after;
+    }
+    out + rest
+}
+
+#[tokio::test]
+async fn the_setup_settings_shows_works_in_autobrr() {
+    let (state, _, count) = pushed_app("Test Show", "Test Show", 12, "RELEASING").await;
+    let (address, template) = shown_setup(&state).await;
+    // The hash is known only when autobrr read the torrent, and a tracker
+    // gives a magnet or a file. A name can hold a quote.
+    let body = fill_in(&template, |name| {
+        match name {
+            "TorrentName" => r#"[Group] Test Show - 05 "Part \ One" (1080p).mkv"#,
+            "TorrentHash" => "aabbccddeeff00112233445566778899aabbccdd",
+            "TorrentUrl" => "https://tracker.example/download/5.torrent?key=a&b=c",
+            "MagnetURI" => "",
+            "IndexerIdentifier" => "nyaa",
+            "FilterName" => r#"My "anime" filter"#,
+            "Size" => "1342496268",
+            other => panic!("no value for .{other}"),
+        }
+        .to_string()
+    });
+    let payload: crate::handlers::webhook::autobrr::AutobrrPayload =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    assert_eq!(
+        payload.torrent_name,
+        r#"[Group] Test Show - 05 "Part \ One" (1080p).mkv"#
+    );
+    assert_eq!(payload.filter, r#"My "anime" filter"#);
+    assert_eq!(payload.size_bytes, 1_342_496_268);
+
+    // autobrr's Webhook action sends these two headers and no other.
+    let push = Request::builder()
+        .method("POST")
+        .uri(&address)
+        .header("content-type", "application/json")
+        .header("user-agent", "autobrr/v1.93.0 (linux/amd64)")
+        .body(Body::from(body))
+        .unwrap();
+    let answer = autobrr_webhook_router(state.clone())
+        .oneshot(push)
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK, "{address}");
+    assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn the_address_settings_shows_holds_no_key_before_there_is_one() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    assert_eq!(shown_setup(&state).await.0, "/api/webhook/autobrr");
+}
+
+#[tokio::test]
+async fn a_push_of_a_pack_with_the_seasons_before_is_skipped() {
+    // The import would find `S01E01` and `S02E01` for the second season's
+    // episode 1 and refuse the pack.
+    const PACK: &str = "[Judas] Mob Psycho 100 (Seasons 1-2 + OVA + Specials) [BD 1080p][HEVC x265 10bit][Dual-Audio][Multi-Subs] (Batch)";
+    let (state, id, count) =
+        pushed_app("Mob Psycho 100 II", "Mob Psycho 100 II", 13, "FINISHED").await;
+    sqlx::query(
+        "UPDATE series SET cumulative_prior_episodes = 12, cumulative_offset_source = 'rule' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(PACK, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("skipped"), "body: {body}");
+    assert!(body.contains("Holds earlier seasons too"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+
+    // The first season's import leaves the later seasons' files.
+    let (state, _, count) = pushed_app("Mob Psycho 100", "Mob Psycho 100", 12, "FINISHED").await;
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(PACK, 'b')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+}
+
+/// AniList has the season as two entries, and the pack names both alike. The
+/// first can take it, so it does not matter that the second is the older row.
+#[tokio::test]
+async fn a_push_of_both_parts_is_grabbed_for_the_first_part() {
+    use crate::services::anilist::RelatedEntry;
+    const PACK: &str = "[SubsPlease] Mushoku Tensei S2 (01-24) (1080p) [Batch]";
+    const FIRST: (i64, &str, &str) = (
+        146065,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+    );
+    const SECOND: (i64, &str, &str) = (
+        166873,
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+        "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+    );
+    let (state, second, count) = pushed_app(SECOND.1, SECOND.2, 12, "FINISHED").await;
+    let first = crate::test_support::seed_series(&state.db, FIRST.0, FIRST.1).await;
+    for (id, own, other, relation, before) in [
+        (second, SECOND, FIRST, "PREQUEL", 12),
+        (first, FIRST, SECOND, "SEQUEL", 23),
+    ] {
+        sqlx::query(
+            "UPDATE series SET anilist_id = ?, title_english = ?, format = 'TV', \
+             status = 'FINISHED', episodes = 12, monitor_mode = 'all', \
+             monitor_mode_manual_override = 1, cumulative_prior_episodes = ?, \
+             cumulative_offset_source = 'rule' WHERE id = ?",
+        )
+        .bind(own.0)
+        .bind(own.2)
+        .bind(before)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let detail = crate::services::anilist::AnimeDetail {
+            relations: vec![RelatedEntry {
+                id: other.0,
+                id_mal: None,
+                title_romaji: other.1.to_string(),
+                title_english: other.2.to_string(),
+                title_native: String::new(),
+                cover_url: String::new(),
+                format: "TV".to_string(),
+                status: "FINISHED".to_string(),
+                status_display: "Finished".to_string(),
+                episodes: Some(12),
+                relation_type: relation.to_string(),
+                season_year: Some(2023),
+                media_type: "ANIME".to_string(),
+            }],
+            ..crate::test_support::finished_detail(own.0, own.1, own.2, 12)
+        };
+        crate::models::metadata_cache::upsert(&state.db, id, own.0, None, &detail)
+            .await
+            .unwrap();
+    }
+    let client = AcceptingClient {
+        adds: count.clone(),
+        files: (1..=24)
+            .map(|n| format!("Pack/[SubsPlease] Mushoku Tensei S2 - {n:02} (1080p).mkv"))
+            .collect(),
+        ..Default::default()
+    };
+    let state = build_test_app_state(state.db.clone(), Some(std::sync::Arc::new(client)));
+
+    let (status, body) =
+        post_payload(autobrr_webhook_router(state.clone()), &push(PACK, 'a')).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+    let taken_for: Vec<i64> = sqlx::query_scalar("SELECT series_id FROM grabbed_torrents")
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(taken_for, [first]);
+
+    // The title says 1 to 24. Once the files are listed the first part's
+    // own are left, and the import gives the rest to the second.
+    let own: Vec<i32> = (1..=12).collect();
+    let mut recorded = Vec::new();
+    for _ in 0..200 {
+        let row: String = sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        recorded = serde_json::from_str::<Vec<i32>>(&row).unwrap();
+        if recorded == own {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(recorded, own);
+}
+
+/// Both shows match `Ranma1-2` alike. Told apart by the year or not at all,
+/// whichever was added first.
+#[tokio::test]
+async fn a_push_two_shows_match_alike_is_not_grabbed_for_the_older_row() {
+    use crate::services::anilist::RelatedEntry;
+    const OF_1989: (i64, &str, &str, i32, i32) = (210, "Ranma 1/2", "Ranma ½", 18, 1989);
+    const OF_2024: (i64, &str, &str, i32, i32) =
+        (178533, "Ranma 1/2 (2024)", "Ranma1/2 (2024)", 12, 2024);
+    const DATED: &str = "Ranma1-2.2024.S01.1080p.NF.WEB-DL.AAC2.0.H.264-VARYG";
+    const UNDATED: &str = "Ranma1-2.S01.1080p.NF.WEB-DL.AAC2.0.H.264.MULTi-VARYG";
+    for (older, newer) in [(OF_1989, OF_2024), (OF_2024, OF_1989)] {
+        let (state, first_row, count) = pushed_app(older.1, older.2, older.3, "FINISHED").await;
+        let second_row = crate::test_support::seed_series(&state.db, newer.0, newer.1).await;
+        for (id, own, other) in [(first_row, older, newer), (second_row, newer, older)] {
+            sqlx::query(
+                "UPDATE series SET anilist_id = ?, title_english = ?, format = 'TV', \
+                 status = 'FINISHED', episodes = ?, season_year = ?, end_year = ?, \
+                 monitor_mode = 'all', monitor_mode_manual_override = 1 WHERE id = ?",
+            )
+            .bind(own.0)
+            .bind(own.2)
+            .bind(own.3)
+            .bind(own.4)
+            .bind(own.4)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+            let detail = crate::services::anilist::AnimeDetail {
+                season_year: Some(own.4),
+                end_year: Some(own.4),
+                relations: vec![RelatedEntry {
+                    id: other.0,
+                    id_mal: None,
+                    title_romaji: other.1.to_string(),
+                    title_english: other.2.to_string(),
+                    title_native: String::new(),
+                    cover_url: String::new(),
+                    format: "TV".to_string(),
+                    status: "FINISHED".to_string(),
+                    status_display: "Finished".to_string(),
+                    episodes: Some(other.3),
+                    relation_type: "ALTERNATIVE".to_string(),
+                    season_year: Some(other.4),
+                    media_type: "ANIME".to_string(),
+                }],
+                ..crate::test_support::finished_detail(own.0, own.1, own.2, own.3)
+            };
+            crate::models::metadata_cache::upsert(&state.db, id, own.0, None, &detail)
+                .await
+                .unwrap();
+        }
+
+        for (title, digit) in [(UNDATED, 'a'), (DATED, 'b')] {
+            let (status, body) =
+                post_payload(autobrr_webhook_router(state.clone()), &push(title, digit)).await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            assert_eq!(
+                body.contains("grabbed"),
+                title == DATED,
+                "{title}, {} added first: {body}",
+                older.1
+            );
+        }
+        assert_eq!(adds(&count), 1);
+        let taken_for: Vec<i64> = sqlx::query_scalar(
+            "SELECT s.anilist_id FROM grabbed_torrents g JOIN series s ON s.id = g.series_id",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(taken_for, [OF_2024.0]);
+    }
+}
+
 // ── The blocklist by title, and two pushes at once ──
 
 /// A push with no hash and a link nothing answers at, so it goes on
@@ -1173,7 +1632,9 @@ async fn a_push_of_a_release_marked_failed_is_skipped_under_another_hash() {
         .await
         .unwrap()
         .unwrap();
-    gt::mark_failed(&state.db, failed).await.unwrap();
+    crate::test_support::mark_failed(&state.db, failed, "")
+        .await
+        .unwrap();
 
     let (status, body) =
         post_payload(autobrr_webhook_router(state.clone()), &push(title, 'b')).await;
@@ -1236,4 +1697,458 @@ async fn two_pushes_without_a_hash_at_once_are_one_grab() {
         post_payload(autobrr_webhook_router(state.clone()), &second),
     );
     assert_eq!(adds(&count), 1, "{one:?}\n{two:?}");
+}
+
+/// A season and its Part 2, both in the library: an episode downloading
+/// for the one keeps neither the same number of the other out nor a
+/// second release of itself in.
+#[tokio::test]
+async fn a_push_for_one_part_of_a_season_is_not_queued_by_the_other_part() {
+    use crate::models::series::{SeriesCore, upsert};
+    let (state, season, count) = pushed_app(
+        "Mushoku Tensei II: Isekai Ittara Honki Dasu",
+        "Mushoku Tensei: Jobless Reincarnation Season 2",
+        12,
+        "FINISHED",
+    )
+    .await;
+    let (part, _) = upsert(
+        &state.db,
+        SeriesCore {
+            anilist_id: 166873,
+            mal_id: None,
+            title: "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+            title_romaji: "Mushoku Tensei II: Isekai Ittara Honki Dasu Part 2",
+            title_english: "Mushoku Tensei: Jobless Reincarnation Season 2 Part 2",
+            title_native: "",
+            cover_url: "",
+            format: "TV",
+            status: "FINISHED",
+            episodes: Some(12),
+            season_year: Some(2024),
+            end_year: Some(2024),
+        },
+    )
+    .await
+    .unwrap();
+    // TVDB counts Part 2 on in season 2.
+    sqlx::query(
+        "UPDATE series SET monitor_mode = 'all', monitor_mode_manual_override = 1, \
+         cumulative_prior_episodes = 12, cumulative_offset_source = 'rule', \
+         cumulative_offset_season = 2, cumulative_offset_season_prior = 12 WHERE id = ?",
+    )
+    .bind(part)
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    // Part 2's episode 7 first, then the season's. Episode 8 the other
+    // way round, by the TVDB tags.
+    let pushes = [
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu Part 2 - 07 [1080p][HEVC][Multiple Subtitle]",
+            Some((part, "[7]")),
+        ),
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu - 07 [1080p][HEVC][Multiple Subtitle]",
+            Some((season, "[7]")),
+        ),
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu Part 2 - 07 [1080p][Multiple Subtitle]",
+            None,
+        ),
+        (
+            "[Erai-raws] Mushoku Tensei II - Isekai Ittara Honki Dasu - 07 [1080p][Multiple Subtitle]",
+            None,
+        ),
+        (
+            "Mushoku Tensei Jobless Reincarnation S02E08 The Fiance of Despair 1080p NF WEB-DL AAC2.0 H 264-VARYG",
+            Some((season, "[8]")),
+        ),
+        (
+            "Mushoku Tensei Jobless Reincarnation S02E20 Into the Labyrinth 1080p CR WEB-DL AAC2.0 H 264-VARYG",
+            Some((part, "[8]")),
+        ),
+        (
+            "Mushoku Tensei Jobless Reincarnation S02E20 Entering the Labyrinth 1080p AMZN WEB-DL DDP2.0 H 264-VARYG",
+            None,
+        ),
+    ];
+    let mut taken = 0;
+    for ((title, wanted), digit) in pushes.into_iter().zip("1234567".chars()) {
+        let (status, body) =
+            post_payload(autobrr_webhook_router(state.clone()), &push(title, digit)).await;
+        assert_eq!(status, StatusCode::OK, "{title}: {body}");
+        let Some((series_id, episodes)) = wanted else {
+            assert!(
+                body.contains("Logical episode is already queued"),
+                "{title}: {body}"
+            );
+            continue;
+        };
+        assert!(body.contains("grabbed for series"), "{title}: {body}");
+        taken += 1;
+        let row: (i64, String) = sqlx::query_as(
+            "SELECT series_id, episode_numbers FROM grabbed_torrents ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!((row.0, row.1.as_str()), (series_id, episodes), "{title}");
+    }
+    assert_eq!(adds(&count), taken);
+}
+
+/// An announced sequel under its show's name, as Future Seasons adds it
+/// (Future Episodes, every episode monitored), with the season before it
+/// not in the library. The titles are that season's real weeklies, which
+/// each fit the sequel's name and one of its episode numbers.
+#[tokio::test]
+async fn a_push_for_a_series_that_has_not_aired_is_skipped() {
+    let (state, id, count) = pushed_app(
+        "Kusuriya no Hitorigoto 3rd Season Part 2",
+        "The Apothecary Diaries Season 3 Cour 2",
+        12,
+        "NOT_YET_RELEASED",
+    )
+    .await;
+    sqlx::query("UPDATE series SET monitor_mode = 'future' WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let summary = crate::services::monitoring::recompute_series_monitoring(&state.db, id)
+        .await
+        .unwrap();
+    assert_eq!(summary.monitored_count, 12);
+    let answer = async |title: &str, digit: char| {
+        let (status, body) =
+            post_payload(autobrr_webhook_router(state.clone()), &push(title, digit)).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        body
+    };
+    for (title, digit) in [
+        (
+            "[ToonsHub] The Apothecary Diaries S03E09 1080p CR WEB-DL MULTi AAC2.0 H.264 (Kusuriya no Hitorigoto, Multi-Audio, Multi-Subs)",
+            'a',
+        ),
+        (
+            "[DKB] Kusuriya no Hitorigoto - S03E12 [1080p][END][HEVC x265 10bit][Multi-Subs][weekly]",
+            'b',
+        ),
+        (
+            "[Yameii] The Apothecary Diaries - S03E10 [English Dub] [CR WEB-DL 1080p H264 AAC] [FEFAD6E8] (Kusuriya no Hitorigoto Season 3 | S3)",
+            'c',
+        ),
+    ] {
+        let body = answer(title, digit).await;
+        assert!(body.contains("Not aired yet"), "{title}: {body}");
+    }
+    assert_eq!(adds(&count), 0);
+    assert!(grab_rows(&state.db).await.is_empty());
+
+    // The premiere, with the status not refreshed yet.
+    sqlx::query(
+        "INSERT INTO episode_airings (series_id, episode, airing_at) \
+         VALUES (?1, 1, unixepoch() - 60), (?1, 2, unixepoch() + 604740)",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let body = answer(
+        "[Group] Kusuriya no Hitorigoto 3rd Season Part 2 - 02 (1080p) [ABCD1234].mkv",
+        'd',
+    )
+    .await;
+    assert!(body.contains("Not aired yet"), "{body}");
+    let body = answer(
+        "[Group] Kusuriya no Hitorigoto 3rd Season Part 2 - 01 (1080p) [ABCD1234].mkv",
+        'e',
+    )
+    .await;
+    assert!(!body.contains("skipped"), "{body}");
+    assert_eq!(adds(&count), 1);
+}
+
+#[tokio::test]
+async fn a_push_tagged_season_zero_is_a_films_and_no_episode_of_an_ona_series() {
+    let (state, id, count) = pushed_app(
+        "Guimi Zhi Zhu: Xiaochou Pian",
+        "Lord of Mysteries",
+        13,
+        "FINISHED",
+    )
+    .await;
+    let shape = async |format: &str, episodes: i32| {
+        sqlx::query("UPDATE series SET format = ?, episodes = ? WHERE id = ?")
+            .bind(format)
+            .bind(episodes)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    };
+    let special = "Lord of Mysteries S00E01 Lord of Mysteries Special City of Silver 1427p CR WEB-DL DUAL AAC2.0 H.264-VARYG (Guimi Zhi Zhu Specials, Dual-Audio, Multi-Subs)";
+    let pack = "Lord of Mysteries S00E18-E20 1440p CR WEB-DL H.264 E-AC-3 [MoodiSubs]";
+    for format in ["ONA", "OVA"] {
+        shape(format, 13).await;
+        for title in [special, pack] {
+            let (status, body) =
+                post_payload(autobrr_webhook_router(state.clone()), &push(title, 'a')).await;
+            assert_eq!(status, StatusCode::OK, "body: {body}");
+            assert!(body.contains("skipped"), "{format} {title}: {body}");
+        }
+    }
+    assert_eq!(adds(&count), 0);
+    assert!(grab_rows(&state.db).await.is_empty());
+
+    // The series' own episode is taken, and so is a film's `S00E01`.
+    shape("ONA", 13).await;
+    let (_, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "Lord of Mysteries S01E02 1080p CR WEB-DL AAC2.0 H.264-VARYG",
+            'b',
+        ),
+    )
+    .await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    sqlx::query(
+        "UPDATE series SET title = 'Mirai no Mirai', title_romaji = 'Mirai no Mirai', title_english = 'Mirai' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    shape("MOVIE", 1).await;
+    let (_, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "Mirai S00E01 Mirai 1080p CR WEB-DL AAC2.0 H.264-VARYG (Mirai no Mirai)",
+            'c',
+        ),
+    )
+    .await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 2);
+}
+
+/// The second film of a trilogy in the library, and a pack of all three
+/// pushed for it. The push carries a magnet and the `.torrent` link.
+#[tokio::test]
+async fn a_pushed_trilogy_pack_brings_only_the_film_it_is_for() {
+    let (state, id, count) = pushed_app(
+        "Kizumonogatari II: Nekketsu-hen",
+        "Kizumonogatari Part 2: Nekketsu",
+        1,
+        "FINISHED",
+    )
+    .await;
+    sqlx::query(
+        "UPDATE series SET format = 'MOVIE', alternate_titles = 'Kizumonogatari' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .unwrap();
+    let detail = crate::services::anilist::AnimeDetail {
+        format: "MOVIE".to_string(),
+        relations: vec![crate::services::anilist::RelatedEntry {
+            id: 4241,
+            id_mal: None,
+            title_romaji: "Kizumonogatari I: Tekketsu-hen".to_string(),
+            title_english: "Kizumonogatari Part 1: Tekketsu".to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "MOVIE".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(1),
+            relation_type: "PREQUEL".to_string(),
+            season_year: Some(2016),
+            media_type: "ANIME".to_string(),
+        }],
+        ..crate::test_support::finished_detail(
+            4242,
+            "Kizumonogatari II: Nekketsu-hen",
+            "Kizumonogatari Part 2: Nekketsu",
+            1,
+        )
+    };
+    crate::models::metadata_cache::upsert(&state.db, id, 4242, None, &detail)
+        .await
+        .unwrap();
+    let narrowed = NarrowedAdd::default();
+    let client = AcceptingClient {
+        adds: count.clone(),
+        files: (1..=3)
+            .map(|n| format!("Kizumonogatari/Kizumonogatari - 0{n} [BD 1080p].mkv"))
+            .collect(),
+        narrowed: narrowed.clone(),
+        ..Default::default()
+    };
+    let state = build_test_app_state(state.db.clone(), Some(std::sync::Arc::new(client)));
+
+    let hash = "a".repeat(40);
+    let link = "https://nyaa.example/download/1.torrent";
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &format!(
+            r#"{{"torrent_name": "[DB] Kizumonogatari (Complete Movie Pack) [10bit BD1080p][HEVC-x265]", "info_hash": "{hash}", "magnet_uri": "magnet:?xt=urn:btih:{hash}", "torrent_url": "{link}", "indexer": "nyaa"}}"#
+        ),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
+    assert_eq!(
+        *narrowed.lock().unwrap(),
+        Some((link.to_string(), Some(vec![1])))
+    );
+}
+
+/// A pushed pack is split over the library's seasons in it as soon as the
+/// client lists its files, like one a search or the RSS sync grabbed.
+#[tokio::test]
+async fn a_pushed_pack_is_split_over_the_seasons_in_it() {
+    let (state, id, count) = pushed_app(
+        "JoJo no Kimyou na Bouken",
+        "JoJo's Bizarre Adventure",
+        26,
+        "FINISHED",
+    )
+    .await;
+    let detail = crate::services::anilist::AnimeDetail {
+        relations: vec![crate::services::anilist::RelatedEntry {
+            id: 802,
+            id_mal: None,
+            title_romaji: "JoJo no Kimyou na Bouken: Stardust Crusaders".to_string(),
+            title_english: "JoJo's Bizarre Adventure: Stardust Crusaders".to_string(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "TV".to_string(),
+            status: "FINISHED".to_string(),
+            status_display: "Finished".to_string(),
+            episodes: Some(24),
+            relation_type: "SEQUEL".to_string(),
+            season_year: Some(2014),
+            media_type: "ANIME".to_string(),
+        }],
+        ..crate::test_support::finished_detail(
+            4242,
+            "JoJo no Kimyou na Bouken",
+            "JoJo's Bizarre Adventure",
+            26,
+        )
+    };
+    crate::models::metadata_cache::upsert(&state.db, id, 4242, None, &detail)
+        .await
+        .unwrap();
+    crate::test_support::seed_series(&state.db, 802, "Stardust Crusaders").await;
+    let file =
+        |name: &str| format!("Pack/[Group] JoJo no Kimyou na Bouken - {name} [BD 1080p].mkv");
+    let client = AcceptingClient {
+        adds: count.clone(),
+        files: vec![
+            file("01"),
+            file("02"),
+            file("Stardust Crusaders - 01"),
+            file("Stardust Crusaders - 02"),
+        ],
+        ..Default::default()
+    };
+    let state = build_test_app_state(state.db.clone(), Some(std::sync::Arc::new(client)));
+
+    let pack = push(
+        "[Group] JoJo no Kimyou na Bouken (01-26) (BD 1080p) [Batch]",
+        'a',
+    );
+    let (_, body) = post_payload(autobrr_webhook_router(state.clone()), &pack).await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    let grab: i64 = sqlx::query_scalar("SELECT id FROM grabbed_torrents")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+
+    let mut routes = Vec::new();
+    for _ in 0..200 {
+        routes = crate::models::grabbed_torrents::get_series_routes(&state.db, grab)
+            .await
+            .unwrap();
+        if !routes.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let other = routes.iter().find(|r| r.series_id != id);
+    assert_eq!(
+        other.map(|r| r.file_indices.as_slice()),
+        Some(&[2, 3][..]),
+        "{routes:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_push_too_small_for_an_episode_is_skipped() {
+    let (state, id, count) = pushed_app("One Piece", "One Piece", 1000, "RELEASING").await;
+    let detail = crate::test_support::finished_detail(4242, "One Piece", "One Piece", 1000);
+    crate::models::metadata_cache::upsert(&state.db, id, 4242, None, &detail)
+        .await
+        .unwrap();
+    let sized = |bytes: u64, digit| {
+        push("[CCS-PV] One Piece 492(720p)[25B4E223]", digit).replacen(
+            '{',
+            &format!(r#"{{"size_bytes": {bytes}, "#),
+            1,
+        )
+    };
+    for (bytes, digit, answer, sent) in [
+        (5 << 20, 'a', "Too small to hold an episode", 0),
+        (300 << 20, 'b', "grabbed", 1),
+    ] {
+        let (status, body) =
+            post_payload(autobrr_webhook_router(state.clone()), &sized(bytes, digit)).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(body.contains(answer), "body: {body}");
+        assert_eq!(adds(&count), sent);
+    }
+}
+
+/// Real posts of Nyaa's English-translated category. A download with no
+/// video in it would hold the film's place until its import gives up.
+#[tokio::test]
+async fn a_pushed_subtitle_file_or_archive_is_skipped() {
+    let (state, id, count) = pushed_app(
+        "Kizumonogatari II: Nekketsu-hen",
+        "Kizumonogatari Part 2: Nekketsu",
+        1,
+        "FINISHED",
+    )
+    .await;
+    sqlx::query("UPDATE series SET format = 'MOVIE' WHERE id = ?")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    let (status, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push(
+            "[KizuSubs] Kizumonogatari II: Nekketsu-hen Subtitles.ass",
+            'a',
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(body.contains("not a video"), "body: {body}");
+    assert_eq!(adds(&count), 0);
+
+    let (_, body) = post_payload(
+        autobrr_webhook_router(state.clone()),
+        &push("[RH] Kizumonogatari II Nekketsu-hen [B65692B0].mkv", 'b'),
+    )
+    .await;
+    assert!(body.contains("grabbed"), "body: {body}");
+    assert_eq!(adds(&count), 1);
 }

@@ -287,6 +287,180 @@
       },
       "verified": "hand",
       "note": "a bare decimal .5 before metadata is a half episode too"
+    },
+    {
+      "title": "[SubsPlease] Tensei Shitara Slime Datta Ken - 24.9 (1080p) [68981671].mkv",
+      "url": "https://nyaa.si/view/1323495",
+      "category": "1_2",
+      "expect": {
+        "group": "SubsPlease",
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a recap between two seasons numbered 24.9: any fraction in an episode's slot is no episode, not only .5"
+    },
+    {
+      "title": "[EMBER] Tensei shitara Slime Datta Ken S01E24.9 [1080p] [HEVC WEBRip] (That Time I Got Reincarnated as a Slime)",
+      "url": "https://nyaa.si/view/1323545",
+      "category": "1_2",
+      "expect": {
+        "group": "EMBER",
+        "seasons": [
+          1
+        ],
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a recap between two seasons numbered 24.9: any fraction in an episode's slot is no episode, not only .5; in a tag too"
+    },
+    {
+      "title": "[Murraya-Subs] Tensei Shitara Slime Datta Ken - 24.9v2 [1080p] [ซับไทย]",
+      "url": "https://nyaa.si/view/1323674",
+      "category": "1_3",
+      "expect": {
+        "group": "Murraya-Subs",
+        "half_episode": true,
+        "version": 2,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a recap between two seasons numbered 24.9: any fraction in an episode's slot is no episode, not only .5; a glued version splits the fraction off"
+    },
+    {
+      "title": "Chitose Is in the Ramune Bottle S01E13 5 Recap 1080p CR WEB-DL AAC2.0 H.264-VARYG (Chitose-kun wa Ramune Bin no Naka, Multi-Subs)",
+      "url": "https://nyaa.si/view/2170618",
+      "category": "1_2",
+      "expect": {
+        "group": "VARYG",
+        "seasons": [
+          1
+        ],
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "the 13.5 recap with its dot written as a space (the file inside is S01E13.5.Recap), not the finale, episode 13"
+    },
+    {
+      "title": "[Cat66] Shingeki no Kyojin S01  - 16.5A OAD6 - Wall Sina, Goodbye (Part 1) (BD 1080p)",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Cat66",
+        "seasons": [
+          1
+        ],
+        "half_episode": true,
+        "episodes": null,
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Shingeki no Kyojin"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a file name: a bonus episode in two parts, 16.5A and 16.5B, not episode 16"
+    },
+    {
+      "title": "[Exiled-Destiny]_Durarara!!_Ep12.5_[BD_1080p_8bit]_(2FB5E9E3).mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Exiled-Destiny",
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a file name: `Ep` glued to the number"
+    },
+    {
+      "title": "[IrizaRaws] Himote House OVA - EP10.5 (BDRip 1920x1080 x264 10bit FLAC)",
+      "url": "https://nyaa.si/view/1395979",
+      "category": null,
+      "expect": {
+        "group": "IrizaRaws",
+        "half_episode": true,
+        "special": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "`EP` glued to the number, behind the label"
+    },
+    {
+      "title": "[ToonsHub] That Time I Got Reincarnated as a Slime Season 3 SP (E48.5) Extra Story- Diablo's Journal 1080p B-Global WEB-DL x264 (Multi-Subs)",
+      "url": "https://nyaa.si/view/1796363",
+      "category": null,
+      "expect": {
+        "group": "ToonsHub",
+        "seasons": [
+          3
+        ],
+        "half_episode": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "one recap between two seasons, not season 3's pack"
+    },
+    {
+      "title": "[UQW] Honzuki no Gekokujou Season 1 - OVA (Ep14.5) [BDRip 1080p HEVC-YUV420P10 FLAC].mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "UQW",
+        "seasons": [
+          1
+        ],
+        "special": true,
+        "resolution": 1080,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "a file name: the OVA, and in brackets where it belongs"
+    },
+    {
+      "title": "[neoHEVC] That Time I Got Reincarnated as a Slime [Season 2 + Season 1 Recap E24.9] [BD 1080p x265 HEVC AAC] [Dual Audio]",
+      "url": "https://nyaa.si/view/1401568",
+      "category": null,
+      "expect": {
+        "group": "neoHEVC",
+        "seasons": [
+          1,
+          2
+        ],
+        "resolution": 1080,
+        "batch": true
+      },
+      "verified": "hand",
+      "note": "season 2's pack with a recap in it"
+    },
+    {
+      "title": "[Gecko] Cat's Tea - S01 + Specials 1-5 + Extra (E5.5) (猫之茗; Mao Zhi Ming; The Cat's Tea) [BILI.WEB-DL 1080P AVC, AAC, M-SUB][BATCH]",
+      "url": "https://nyaa.si/view/2091175",
+      "category": null,
+      "expect": {
+        "group": "Gecko",
+        "seasons": [
+          1
+        ],
+        "episodes": null,
+        "includes_specials": true,
+        "resolution": 1080,
+        "batch": true
+      },
+      "verified": "hand",
+      "note": "season 1's pack with a half episode in it"
     }
   ]
 }

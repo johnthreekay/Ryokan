@@ -76,7 +76,7 @@ async fn remove_stamped_source_paths_removes_files_and_immediate_parent() {
     std::fs::write(&f2, b"b").unwrap();
     let stamps = vec![f1.display().to_string(), f2.display().to_string()];
 
-    let removed = remove_stamped_source_paths(&stamps).await;
+    let removed = remove_stamped_source_paths(&test_support::in_memory_pool().await, &stamps).await;
     assert_eq!(removed.len(), 2);
     assert!(!f1.exists());
     assert!(!f2.exists());
@@ -97,7 +97,11 @@ async fn remove_stamped_source_paths_does_not_ascend_above_one_level() {
     let f = job.join("file.mkv");
     std::fs::write(&f, b"data").unwrap();
 
-    let removed = remove_stamped_source_paths(&[f.display().to_string()]).await;
+    let removed = remove_stamped_source_paths(
+        &test_support::in_memory_pool().await,
+        &[f.display().to_string()],
+    )
+    .await;
     assert_eq!(removed.len(), 1);
     assert!(!f.exists(), "stamped file removed");
     assert!(!job.exists(), "empty job folder cleaned (one level up)");
@@ -112,7 +116,7 @@ async fn remove_stamped_source_paths_does_not_ascend_above_one_level() {
 async fn remove_stamped_source_paths_silently_skips_missing_files() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let stamps = vec![tmp.path().join("does-not-exist.mkv").display().to_string()];
-    let removed = remove_stamped_source_paths(&stamps).await;
+    let removed = remove_stamped_source_paths(&test_support::in_memory_pool().await, &stamps).await;
     assert!(removed.is_empty());
 }
 
@@ -128,11 +132,38 @@ async fn remove_stamped_source_paths_preserves_non_empty_parent() {
     std::fs::write(&bystander, b"b").unwrap();
 
     let stamps = vec![target.display().to_string()];
-    let removed = remove_stamped_source_paths(&stamps).await;
+    let removed = remove_stamped_source_paths(&test_support::in_memory_pool().await, &stamps).await;
     assert_eq!(removed.len(), 1);
     assert!(!target.exists());
     assert!(bystander.exists(), "unrelated sibling must survive");
     assert!(dir.exists(), "non-empty parent must not be pruned");
+}
+
+/// A download that was one file in a folder others share: SABnzbd can be
+/// about to unpack the next job there, so the folder stays, empty or not.
+#[tokio::test]
+async fn remove_stamped_source_paths_keeps_the_folder_of_a_single_file_download() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let category = tmp.path().join("anime");
+    std::fs::create_dir(&category).unwrap();
+    let file = category.join("[G] Show Title - 01.mkv");
+    std::fs::write(&file, b"a").unwrap();
+    let file = file.display().to_string();
+    let db = test_support::in_memory_pool().await;
+    let series_id = test_support::seed_series(&db, 1, "Show Title").await;
+    let grab_id =
+        grabbed_torrents::record_grab(&db, "job1", "[G] Show Title - 01", series_id, &[1], false)
+            .await
+            .unwrap()
+            .unwrap();
+    grabbed_torrents::stamp_client_content_path(&db, grab_id, &file)
+        .await
+        .unwrap();
+
+    let removed = remove_stamped_source_paths(&db, std::slice::from_ref(&file)).await;
+
+    assert_eq!(removed, vec![std::path::PathBuf::from(&file)]);
+    assert!(category.exists());
 }
 
 /// Live: cancelling a pending grab deletes the torrent from qBittorrent.
@@ -642,6 +673,9 @@ mod episodes_ci {
         async fn test(&self) -> Result<String, String> {
             Ok("stub".into())
         }
+        async fn settings_warning(&self) -> Option<String> {
+            Some("Torrents are removed at a limit.".into())
+        }
         async fn add_torrent(
             &self,
             _u: &str,
@@ -661,6 +695,11 @@ mod episodes_ci {
             &self,
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
             Ok(self.0.clone())
+        }
+        async fn list_all(
+            &self,
+        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
+            self.list_scoped().await
         }
         async fn get_files(
             &self,
@@ -711,50 +750,11 @@ mod episodes_ci {
     struct FailingListClient;
 
     #[async_trait::async_trait]
-    impl crate::services::download_client::DownloadClient for FailingListClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("stub".into())
-        }
-        async fn add_torrent(
-            &self,
-            _u: &str,
-            _h: &str,
-        ) -> Result<crate::services::download_client::AddOutcome, String> {
-            Ok(crate::services::download_client::AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _u: &str,
-            _h: &str,
-            _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-            Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for FailingListClient {
         async fn list_scoped(
             &self,
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
             Err("connection refused".into())
-        }
-        async fn get_files(
-            &self,
-            _h: &str,
-        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -801,51 +801,12 @@ mod episodes_ci {
     struct HangingListClient;
 
     #[async_trait::async_trait]
-    impl crate::services::download_client::DownloadClient for HangingListClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("stub".into())
-        }
-        async fn add_torrent(
-            &self,
-            _u: &str,
-            _h: &str,
-        ) -> Result<crate::services::download_client::AddOutcome, String> {
-            Ok(crate::services::download_client::AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _u: &str,
-            _h: &str,
-            _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-            Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for HangingListClient {
         async fn list_scoped(
             &self,
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             Ok(vec![])
-        }
-        async fn get_files(
-            &self,
-            _h: &str,
-        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -933,6 +894,144 @@ mod episodes_ci {
         assert_eq!(grab_state(&db, grab).await, "removed");
     }
 
+    /// The client's own limits are a possible reason only for a download
+    /// that can have reached them.
+    #[tokio::test]
+    async fn a_removed_download_names_the_clients_limit_only_when_it_can_have_finished() {
+        let hash = "8888888888888888888888888888888888888888";
+        let downloading = crate::services::download_client::DownloadItemState::Downloading;
+        // Deleted by hand at 0 %, 98 % with a second to go, and one that
+        // came and went before the page or a pass looked.
+        for (seen, named) in [
+            (Some((0.0, 1)), false),
+            (Some((0.98, 20)), true),
+            (None, true),
+        ] {
+            let db = in_memory_pool().await;
+            let anilist_id: i64 = 506;
+            let series_id = seed_series(&db, anilist_id, "Gone From Client").await;
+            let grab = stale_pending_grab(&db, series_id, hash).await;
+            grabbed_torrents::set_download_client(&db, grab, Some(1))
+                .await
+                .unwrap();
+            let last_look = seen.map(|(progress, speed)| {
+                let mut item = client_item(hash, progress, downloading, false);
+                item.dlspeed = speed;
+                vec![item]
+            });
+            let state = build_test_app_state(db.clone(), None);
+            for listed in last_look.into_iter().chain([vec![]]) {
+                let client: std::sync::Arc<dyn crate::services::download_client::DownloadClient> =
+                    std::sync::Arc::new(ListingClient(listed));
+                *state.download_clients.write().await =
+                    std::sync::Arc::new(crate::DownloadClientPool {
+                        clients: [(1_i64, client)].into_iter().collect(),
+                        default_torrent_id: Some(1),
+                        default_usenet_id: None,
+                    });
+                let _ = episode_download_progress(State(state.clone()), Path(anilist_id))
+                    .await
+                    .expect("progress must succeed");
+                // The page's next look comes seconds later.
+                sqlx::query("UPDATE grabbed_torrents SET whole_by = whole_by - 5")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(grab_state(&db, grab).await, "removed");
+            let detail: String =
+                sqlx::query_scalar("SELECT detail FROM logs WHERE message LIKE 'Item removed%'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            assert_eq!(detail.contains("at a limit"), named, "{seen:?}: {detail}");
+        }
+    }
+
+    /// The page is left while qBittorrent is asked why the download may be
+    /// gone. The grab has ended by then, so its episode must be free too:
+    /// a tag left at "grabbed" keeps every search off it.
+    #[tokio::test]
+    async fn a_poll_cut_off_after_a_removal_leaves_no_tag_of_the_grab() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        const ASKED: &str = "/api/v2/app/preferences";
+        let qbit = MockServer::start().await;
+        for (verb, at, body, secs) in [
+            ("POST", "/api/v2/auth/login", "Ok.", 0),
+            ("GET", "/api/v2/torrents/info", "[]", 0),
+            ("GET", ASKED, "{}", 60),
+        ] {
+            let answer = ResponseTemplate::new(200)
+                .set_body_string(body)
+                .set_delay(std::time::Duration::from_secs(secs));
+            Mock::given(method(verb))
+                .and(path(at))
+                .respond_with(answer)
+                .mount(&qbit)
+                .await;
+        }
+        let db = in_memory_pool().await;
+        let anilist_id: i64 = 59055;
+        let series_id = seed_series(&db, anilist_id, "Page Left").await;
+        let grab =
+            stale_pending_grab(&db, series_id, "7777777777777777777777777777777777777777").await;
+        sqlx::query("UPDATE grabbed_torrents SET download_client_id = 1 WHERE id = ?")
+            .bind(grab)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::models::episode_tags::record_grab(
+            &db,
+            series_id,
+            1,
+            &crate::services::source::ClassificationResult::unknown(),
+            "pack",
+            "",
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        let client: std::sync::Arc<dyn crate::services::download_client::DownloadClient> =
+            std::sync::Arc::new(
+                crate::services::download_client::qbittorrent::QbitClient::new(
+                    &qbit.uri(),
+                    "admin",
+                    "adminadmin",
+                    "ryokan",
+                ),
+            );
+        let state = build_test_app_state(db.clone(), None);
+        *state.download_clients.write().await = std::sync::Arc::new(crate::DownloadClientPool {
+            clients: [(1_i64, client)].into_iter().collect(),
+            default_torrent_id: Some(1),
+            default_usenet_id: None,
+        });
+
+        let poll = tokio::spawn(episode_download_progress(State(state), Path(anilist_id)));
+        let mut asked = false;
+        for _ in 0..200 {
+            let requests = qbit.received_requests().await.unwrap();
+            asked = requests.iter().any(|r| r.url.path() == ASKED);
+            if asked {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(asked, "the poll never asked qBittorrent");
+        poll.abort();
+
+        assert_eq!(grab_state(&db, grab).await, "removed");
+        let tags: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM episode_quality_tags WHERE series_id = ?")
+                .bind(series_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(tags, 0);
+    }
+
     /// A `ListingClient` that counts its `list_scoped` calls.
     struct CountingClient {
         items: Vec<crate::services::download_client::DownloadItem>,
@@ -940,51 +1039,12 @@ mod episodes_ci {
     }
 
     #[async_trait::async_trait]
-    impl crate::services::download_client::DownloadClient for CountingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("stub".into())
-        }
-        async fn add_torrent(
-            &self,
-            _u: &str,
-            _h: &str,
-        ) -> Result<crate::services::download_client::AddOutcome, String> {
-            Ok(crate::services::download_client::AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _u: &str,
-            _h: &str,
-            _p: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-            Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for CountingClient {
         async fn list_scoped(
             &self,
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
             self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.items.clone())
-        }
-        async fn get_files(
-            &self,
-            _h: &str,
-        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _h: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _h: &str, _df: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(&self, _h: &str, _f: &[usize], _w: bool) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -1047,7 +1107,7 @@ mod episodes_ci {
             &[2],
         )
         .await;
-        crate::models::grabbed_torrents::mark_imported(&db, seeding)
+        crate::test_support::mark_imported(&db, seeding)
             .await
             .unwrap();
         let state = build_test_app_state(db, None);
@@ -1129,7 +1189,7 @@ mod episodes_ci {
         ] {
             let id =
                 crate::test_support::seed_grabbed_torrent(&db, series_id, hash, "pack", eps).await;
-            crate::models::grabbed_torrents::mark_imported(&db, id)
+            crate::test_support::mark_imported(&db, id)
                 .await
                 .expect("mark imported");
         }
@@ -1202,9 +1262,7 @@ mod cancel_pending_sab_e2e {
             .connect(":memory:")
             .await
             .expect("open :memory: SQLite");
-        crate::models::migrations::migrate(&pool)
-            .await
-            .expect("run migrations");
+        crate::test_support::load_schema(&pool).await;
         pool
     }
 

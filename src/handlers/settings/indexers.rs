@@ -3,7 +3,7 @@
 
 use askama::Template;
 use axum::{
-    Form, Json,
+    Form,
     extract::{Path, Query, State},
     http::StatusCode,
     response::{Html, IntoResponse, Redirect, Response},
@@ -156,10 +156,8 @@ async fn render_section(state: &AppState) -> Response {
 // Nyaa is never an `indexers` row: the `Indexer` trait is for torznab /
 // newznab, and the source classifier reads Nyaa's description body
 // directly. Its settings live on `config`. This endpoint is the only
-// writer of those seven columns; every tab form preserves them
-// (`settings_submit`, `settings_general_submit`,
-// `settings_quality_submit`), so a General save can't clobber a Nyaa
-// change made a moment earlier.
+// writer of those seven columns; every tab form preserves them, so a
+// General save can't clobber a Nyaa change made a moment earlier.
 
 /// Modal body for the built-in Nyaa card.
 #[derive(Template)]
@@ -377,6 +375,8 @@ pub struct IndexerUpsertForm {
     /// A checkbox: present means true.
     pub enabled: Option<String>,
     pub is_private_tracker: Option<String>,
+    /// Never skip a torrent's files. A checkbox.
+    pub whole_torrents: Option<String>,
     /// Empty means the default seed rules.
     pub seed_ratio: Option<String>,
     pub seed_time_minutes: Option<String>,
@@ -506,6 +506,7 @@ pub async fn settings_indexers_upsert(
         priority,
         enabled: form.enabled.is_some(),
         is_private_tracker: form.is_private_tracker.is_some(),
+        whole_torrents: form.whole_torrents.is_some(),
         seed_ratio: parse_optional_f64(&form.seed_ratio),
         seed_time_minutes: parse_optional_i64(&form.seed_time_minutes),
         min_seeders,
@@ -626,96 +627,13 @@ pub async fn settings_indexers_delete(
     }
 }
 
-// ── Test RSS feed for indexers ──────────────────────────────────────
-
-/// The indexer-RSS Test request: one empty-`q` `?t=tvsearch` against the
-/// saved row, answering the item count and first title.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct IndexerRssTestForm {
-    pub id: i64,
-}
-
-/// The indexer-RSS Test answer, shaped like the direct feeds' so the
-/// toast shares its renderer.
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct IndexerRssTestResponse {
-    pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub item_count: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_title: Option<String>,
-}
-
-#[utoipa::path(
-    post,
-    path = "/settings/indexers/test-rss",
-    tag = "Settings",
-    summary = "Test-fetch an indexer's RSS endpoint",
-    description = "Fires the same request the next RSS poll would (`?t=tvsearch` with empty `q`, asking for anime plus Movies or XXX when a tracked series needs them, or the indexer's Categories override) against the indexer identified by id and returns a JSON envelope describing the result: item count and first item's title. Used by the Settings → Indexers form's per-row Test RSS button. Indexer protocol kind is already known from the row (torznab/newznab → torrent/usenet) so no protocol detection step is needed here, unlike the direct-feed Test.",
-    responses(
-        (status = 200, description = "Test result envelope", body = IndexerRssTestResponse),
-    ),
-)]
-pub async fn settings_indexers_test_rss(
-    State(state): State<AppState>,
-    Json(form): Json<IndexerRssTestForm>,
-) -> Json<IndexerRssTestResponse> {
-    // The cached indexer, so the test reuses the sync path's client and
-    // cooldown state.
-    let snapshot = state.indexers.read().await.clone();
-    let Some(indexer) = snapshot.iter().find(|i| i.id() == form.id).cloned() else {
-        return Json(IndexerRssTestResponse {
-            ok: false,
-            error: Some(format!(
-                "Indexer id={} not in cache (try Save before Test, or check Enabled)",
-                form.id
-            )),
-            item_count: None,
-            first_title: None,
-        });
-    };
-
-    let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
-    match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
-        Ok(items) => {
-            let count = items.len() as i32;
-            let first_title = items.first().map(|i| i.title.clone());
-            Json(IndexerRssTestResponse {
-                ok: true,
-                error: None,
-                item_count: Some(count),
-                first_title,
-            })
-        }
-        Err(err) => Json(IndexerRssTestResponse {
-            ok: false,
-            error: Some(err),
-            item_count: None,
-            first_title: None,
-        }),
-    }
-}
+/// The Test button's answer for an indexer Ryokan never asks
+/// (`Indexer::is_searched`).
+const NOTHING_TO_SEARCH: &str = "Ryokan doesn't search this indexer. It lists no category for video. To search it anyway, fill in Categories.";
 
 // ── Modal-form GET endpoints ──────────────────────────────────────
 //
-// `/settings/indexers/section` re-renders the whole section; the two
-// form-body endpoints fill `#indexer-modal-body`.
-
-#[utoipa::path(
-    get,
-    path = "/settings/indexers/section",
-    tag = "Settings",
-    summary = "Render the Indexers section partial",
-    description = "Returns the catalog grid + existing-indexer cards + shared modal fragment that lives at #indexer-section on the Indexers tab. Mirrors `/api/download-clients/section`.",
-    responses(
-        (status = 200, description = "HTML fragment"),
-    ),
-)]
-pub async fn settings_indexers_section(State(state): State<AppState>) -> Response {
-    render_section(&state).await
-}
+// They fill `#indexer-modal-body`.
 
 #[utoipa::path(
     get,
@@ -810,10 +728,10 @@ pub struct IndexerStatelessTestForm {
     path = "/api/indexers/test",
     tag = "Settings",
     summary = "Test-fetch a torznab/newznab indexer (stateless)",
-    description = "Stateless variant of `/settings/indexers/test-rss` that accepts form fields instead of an id, so the Add/Edit modal can probe an unsaved row. Builds a transient TorznabIndexer from the supplied URL + API key and runs an empty-q tvsearch against it. Returns the JSON test envelope with item count + first title or the error message. Toast-rendered on the frontend.",
+    description = "Takes the form's fields, so the Add/Edit modal can probe an unsaved row. Runs the search the next RSS poll would against the supplied URL and API key. The `HX-Trigger` header carries the result for a toast: the item count and first title, or the error.",
     request_body = IndexerStatelessTestForm,
     responses(
-        (status = 200, description = "Test result envelope", body = IndexerRssTestResponse),
+        (status = 200, description = "Tested; the result is in `HX-Trigger`"),
     ),
 )]
 pub async fn settings_indexers_test_stateless(
@@ -887,6 +805,9 @@ pub async fn settings_indexers_test_stateless(
         },
     };
 
+    if !indexer.is_searched() {
+        return indexer_test_trigger(false, NOTHING_TO_SEARCH);
+    }
     let categories = crate::services::indexers::rss_categories_for_library(&state.db).await;
     match crate::services::indexers::fetch_indexer_rss(&*indexer, &categories).await {
         Ok(items) => {
@@ -933,7 +854,7 @@ fn indexer_test_trigger(ok: bool, message: &str) -> Response {
 /// cooldown (`services::indexers::cooldown`): negative, so never a saved
 /// row's, and derived from what is tested, so one address's 429 doesn't
 /// block the Test of another.
-fn transient_indexer_id(kind: &str, url: &str) -> i64 {
+pub(crate) fn transient_indexer_id(kind: &str, url: &str) -> i64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (kind, url).hash(&mut hasher);
@@ -943,7 +864,7 @@ fn transient_indexer_id(kind: &str, url: &str) -> i64 {
 /// A transient TorznabIndexer built from the form, like `from_row`, so an
 /// unsaved configuration can be probed. Its id is
 /// [`transient_indexer_id`]; it never goes through the dedup pass.
-fn build_transient_indexer(
+pub(crate) fn build_transient_indexer(
     id: i64,
     kind: &str,
     url: &str,
@@ -958,6 +879,7 @@ fn build_transient_indexer(
         priority: 25,
         enabled: true,
         is_private_tracker: false,
+        whole_torrents: false,
         seed_ratio: None,
         seed_time_minutes: None,
         min_seeders: 0,
@@ -1135,6 +1057,7 @@ mod tests {
                 priority: Some("25".into()),
                 enabled: Some("on".into()),
                 is_private_tracker: None,
+                whole_torrents: None,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: Some("1".into()),
@@ -1377,6 +1300,7 @@ mod tests {
                 priority: Some("25".to_string()),
                 enabled: Some("on".to_string()),
                 is_private_tracker: None,
+                whole_torrents: None,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: Some("1".to_string()),
@@ -1385,6 +1309,24 @@ mod tests {
                 rss_enabled: None,
                 categories: None,
             }
+        }
+
+        /// The "Download whole torrents" box, ticked on an add and unticked
+        /// on an edit.
+        #[tokio::test]
+        async fn the_whole_torrents_box_is_saved() {
+            let db = in_memory_pool().await;
+            let state = build_test_app_state(db.clone(), None);
+            let mut form = upsert_form(None, "Tracker");
+            form.whole_torrents = Some("on".to_string());
+            settings_indexers_upsert(State(state.clone()), HxRequest(false), Form(form)).await;
+            let added = crate::models::indexers::list_all(&db).await.unwrap();
+            assert!(added[0].whole_torrents);
+
+            let form = upsert_form(Some(added[0].id), "Tracker");
+            settings_indexers_upsert(State(state), HxRequest(false), Form(form)).await;
+            let edited = crate::models::indexers::list_all(&db).await.unwrap();
+            assert!(!edited[0].whole_torrents);
         }
 
         #[tokio::test]
@@ -1437,6 +1379,7 @@ mod tests {
                     priority: 25,
                     enabled: true,
                     is_private_tracker: false,
+                    whole_torrents: false,
                     seed_ratio: None,
                     seed_time_minutes: None,
                     min_seeders: 1,
@@ -1476,6 +1419,7 @@ mod tests {
                     priority: 25,
                     enabled: true,
                     is_private_tracker: false,
+                    whole_torrents: false,
                     seed_ratio: None,
                     seed_time_minutes: None,
                     min_seeders: 1,
@@ -1768,6 +1712,7 @@ mod write_only_secret_tests {
                 priority: 25,
                 enabled: true,
                 is_private_tracker: false,
+                whole_torrents: false,
                 seed_ratio: None,
                 seed_time_minutes: None,
                 min_seeders: 1,
@@ -1792,6 +1737,7 @@ mod write_only_secret_tests {
             priority: Some("25".into()),
             enabled: Some("on".into()),
             is_private_tracker: None,
+            whole_torrents: None,
             seed_ratio: None,
             seed_time_minutes: None,
             min_seeders: Some("1".into()),

@@ -1,0 +1,21 @@
+[package]
+name = "ryokan-release-title"
+version = "0.0.0"
+edition = "2024"
+authors = ["John K"]
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+publish = false
+
+[lib]
+name = "release_title"
+
+# Ryokan's own versions of both: one Cargo.lock covers the workspace.
+[dependencies]
+regex-lite = "0.1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+flate2 = "1"
+insta = "1"
+serde_json = { version = "1", features = ["preserve_order"] }

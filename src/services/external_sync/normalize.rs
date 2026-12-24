@@ -16,15 +16,16 @@ use super::types::{NormalizedStatus, SyncEntry};
 /// Completed are `none` (the owner's rule: a show being watched or planned
 /// is wanted whole).
 ///
-/// With `skip_already_watched` on (a per-account opt-in), Watching is
-/// `existing` instead of `all`, so the back catalog of a show the user
-/// is watching elsewhere is not grabbed. Planning is not affected:
-/// nothing of a planned show has been watched.
+/// With `skip_already_watched` on (a per-account opt-in), Watching and
+/// Repeating are `future` instead of `all`: the back catalog of a show the
+/// user is watching elsewhere is not grabbed, and its next episodes still
+/// are. (`existing` would never monitor an episode that isn't on disk.)
+/// Planning is not affected: nothing of a planned show has been watched.
 pub fn monitor_mode_for(status: NormalizedStatus, skip_already_watched: bool) -> MonitorMode {
     match status {
         NormalizedStatus::Watching | NormalizedStatus::Repeating => {
             if skip_already_watched {
-                MonitorMode::Existing
+                MonitorMode::Future
             } else {
                 MonitorMode::All
             }
@@ -64,6 +65,7 @@ pub fn entries_from_anilist(al_entries: Vec<anilist::AniListMediaListEntry>) -> 
             score: e.score,
             updated_at: e.updated_at,
             custom_lists: e.custom_lists,
+            hidden: e.hidden,
         })
         .collect()
 }
@@ -82,6 +84,7 @@ pub fn entries_from_mal(mal_entries: Vec<mal::MalAnimeListEntry>) -> Vec<SyncEnt
             score: e.score,
             updated_at: e.updated_at,
             custom_lists: Vec::new(),
+            hidden: false,
         })
         .collect()
 }

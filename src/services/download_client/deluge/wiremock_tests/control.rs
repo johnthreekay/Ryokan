@@ -6,7 +6,7 @@ use serde_json::json;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use super::fixture::new_fixture;
+use super::fixture::{install_rpc, methods_called, new_fixture};
 use crate::services::download_client::DownloadClient;
 
 const HASH: &str = "aabbcc0011223344";
@@ -34,6 +34,12 @@ async fn pause_sends_list_of_hashes_not_single_hash() {
 #[tokio::test]
 async fn resume_sends_list_of_hashes() {
     let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"state": "Downloading", "is_finished": false}),
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path("/json"))
         .and(body_partial_json(json!({
@@ -51,9 +57,54 @@ async fn resume_sends_list_of_hashes() {
     client.resume(HASH).await.expect("resume");
 }
 
+/// A finished torrent at its stop ratio stays paused whatever it is told,
+/// which is no error.
+#[tokio::test]
+async fn a_resume_that_does_not_take_is_sent_again_and_then_let_be() {
+    let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"state": "Paused", "is_finished": true}),
+    )
+    .await;
+    install_rpc(&server, "core.resume_torrent", json!(null)).await;
+    client.resume(HASH).await.expect("resume");
+    let calls = methods_called(&server).await;
+    let sent = calls.iter().filter(|m| *m == "core.resume_torrent").count();
+    assert_eq!(sent, 3, "{calls:?}");
+}
+
+/// The torrent was told to start, so a Deluge that can't say afterwards
+/// whether it did doesn't fail the grab.
+#[tokio::test]
+async fn a_failed_look_after_a_resume_is_no_failed_resume() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("POST"))
+        .and(path("/json"))
+        .and(body_partial_json(
+            json!({"method": "core.get_torrent_status"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "result": {"state": "Paused", "is_finished": false}, "error": null, "id": 1,
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    super::fixture::install_rpc_error(&server, "core.get_torrent_status", "boom").await;
+    install_rpc(&server, "core.resume_torrent", json!(null)).await;
+    client.resume(HASH).await.expect("resume");
+}
+
 #[tokio::test]
 async fn delete_sends_single_hash_and_delete_data_true() {
     let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"is_finished": true}),
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path("/json"))
         .and(body_partial_json(json!({
@@ -81,6 +132,12 @@ async fn delete_sends_single_hash_and_delete_data_true() {
 #[tokio::test]
 async fn delete_with_delete_data_false_preserves_data_flag() {
     let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "core.get_torrent_status",
+        json!({"is_finished": true}),
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path("/json"))
         .and(body_partial_json(json!({

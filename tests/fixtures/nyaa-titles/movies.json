@@ -209,6 +209,50 @@
         "batch": false
       },
       "verified": "hand"
+    },
+    {
+      "title": "given - The Movie (2020) (BDRip 1920x1080p x265 HEVC OPUS 5.1x2)(Dual Audio)[MICO XD]",
+      "url": "https://nyaa.si/view/2118370",
+      "category": "1_2",
+      "expect": {
+        "group": "MICO XD",
+        "resolution": 1080,
+        "year": 2020,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "an audio layout written 5.1x2 (two 5.1 tracks) is metadata, never the tag 1x2"
+    },
+    {
+      "title": "GANTZ - O (2016) (BDRip 1920x1036p x265 HEVC AAC 5.1x2)(Dual Audio)[MICO XD]",
+      "url": "https://nyaa.si/view/2118431",
+      "expect": {
+        "group": "MICO XD",
+        "year": 2016,
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "an audio layout written 5.1x2 (two 5.1 tracks) is metadata, never the tag 1x2; from the AnimeTosho corpus"
+    },
+    {
+      "title": "Violet.Evergarden.Gaiden.2019.1080..Dual.Audio.BDRip.10.bits.DD.x265-EMBER.mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "EMBER",
+        "ambiguous": null,
+        "resolution": 1080,
+        "year": 2019,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Violet Evergarden Gaiden"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a file name whose height lost its p: between the year and the metadata it is no episode 1080"
     }
   ]
 }

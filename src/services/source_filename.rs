@@ -162,9 +162,17 @@ pub fn classify_filename_parsed(
                 format!("{} + {} → DVD override", token, dvd_height.as_str()),
             )
         } else {
-            // A bare "web" is weaker (0.85) so later layers can overrule it.
-            let conf = if *token == "web" { 0.85 } else { 0.95 };
-            (*mapped_src, conf, format!("keyword: {}", token))
+            // A bare "web" is weaker (0.85) so later layers can overrule it,
+            // and one that may be a word of a name states no source.
+            let bare_web = *token == "web";
+            let conf = if bare_web { 0.85 } else { 0.95 };
+            let detail = if bare_web && !web_is_a_source_tag(clean, parsed.series_title.as_deref())
+            {
+                "title word: web".to_string()
+            } else {
+                format!("keyword: {}", token)
+            };
+            (*mapped_src, conf, detail)
         };
         result
             .evidence
@@ -255,6 +263,33 @@ fn glued_source(word: &str) -> &str {
         }
     }
     word
+}
+
+/// Whether a bare `WEB` is the title's source tag: in brackets or in
+/// capitals, and past the show's name (`Web Ghosts PiPoPa`). An episode
+/// called `Web of Lies` is not one.
+fn web_is_a_source_tag(title: &str, show_name: Option<&str>) -> bool {
+    let is_web = |word: &str| word.eq_ignore_ascii_case("web");
+    let boundary = |c: char| !c.is_ascii_alphabetic();
+    let in_name = show_name
+        .unwrap_or_default()
+        .split(boundary)
+        .filter(|w| is_web(w))
+        .count();
+    let mut depth = 0_i32;
+    let mut tags = Vec::new();
+    for piece in title.split_inclusive(boundary) {
+        let word = piece.trim_end_matches(boundary);
+        if is_web(word) {
+            tags.push(depth > 0 || word == "WEB");
+        }
+        match piece.chars().last() {
+            Some('(' | '[' | '{') => depth += 1,
+            Some(')' | ']' | '}') => depth -= 1,
+            _ => {}
+        }
+    }
+    tags.into_iter().skip(in_name).any(|is_tag| is_tag)
 }
 
 /// Map one title token to a source and confidence.

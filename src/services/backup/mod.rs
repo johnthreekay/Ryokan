@@ -31,7 +31,7 @@ use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use crate::models::config::Config;
+use crate::models::config::{self, Config};
 use crate::services::{artwork, crypto, paths, sanitize};
 
 #[cfg(test)]
@@ -203,6 +203,12 @@ pub fn parse_backup_name(name: &str) -> Option<(BackupKind, i64)> {
     None
 }
 
+/// Whether a file of this name is an archive this module wrote, or is
+/// writing.
+pub(crate) fn is_archive_name(name: &str) -> bool {
+    parse_backup_name(name.strip_suffix(".partial").unwrap_or(name)).is_some()
+}
+
 #[derive(Clone, Debug)]
 pub struct BackupFile {
     pub name: String,
@@ -262,20 +268,33 @@ pub fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<String>, String> {
     Ok(removed)
 }
 
-/// Free bytes on the filesystem holding `path` (the nearest existing
-/// ancestor). `None` when the platform or the path can't answer.
-#[cfg(unix)]
+/// Free bytes on the filesystem holding `path` ([`disk_space`]).
 pub fn free_bytes(path: &Path) -> Option<u64> {
+    disk_space(path).map(|(free, _)| free)
+}
+
+/// Free and total bytes of the filesystem holding `path` (the nearest
+/// existing ancestor). `None` when the platform or the path can't answer,
+/// which some network and FUSE mounts do with a size of zero.
+#[cfg(unix)]
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     let mut probe = path;
     while !probe.exists() {
         probe = probe.parent()?;
     }
     let st = nix::sys::statvfs::statvfs(probe).ok()?;
-    Some(st.blocks_available() as u64 * st.fragment_size() as u64)
+    if st.blocks() == 0 {
+        return None;
+    }
+    let size = st.fragment_size() as u64;
+    Some((
+        st.blocks_available() as u64 * size,
+        st.blocks() as u64 * size,
+    ))
 }
 
 #[cfg(not(unix))]
-pub fn free_bytes(_path: &Path) -> Option<u64> {
+pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -427,6 +446,30 @@ pub async fn create_download(
     .map_err(|e| BackupError::Other(format!("the backup task ended early: {e}")))?
 }
 
+/// `path` with the part of it that exists resolved.
+fn resolve_existing(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path.ancestors()
+        .find_map(|there| {
+            let rest = path.strip_prefix(there).ok()?;
+            Some(fs::canonicalize(there).ok()?.join(rest))
+        })
+        .unwrap_or_else(|| path.clone())
+}
+
+/// Make the folder backups go to, with its parents.
+///
+/// One inside the media root is not made while the root is missing
+/// (`post_processing::may_make_folder`). One elsewhere is: the default is
+/// beside the database, and backups go on while the library is away.
+pub fn make_backup_dir(dir: &Path, media_root: &str) -> Result<(), String> {
+    let root = Path::new(media_root.trim());
+    if resolve_existing(dir).starts_with(resolve_existing(root)) {
+        crate::services::post_processing::may_make_folder(dir, media_root)?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))
+}
+
 async fn create_backup_now(
     db: &SqlitePool,
     paths: &BackupPaths,
@@ -450,9 +493,17 @@ async fn create_backup_now(
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.data_dir.clone());
+    // Settings that can't be read don't stop a backup: the callers then
+    // use the default folder, which is not in the library.
+    let media_root = config::get_config(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .media_root;
     // Made here and nowhere later: a folder removed meanwhile (an
     // abandoned download's) must not come back with the archive in it.
-    fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
+    make_backup_dir(&out_dir, &media_root)?;
 
     // Before the space is measured: a leftover is near full size, and on
     // a tight disk it would refuse every later backup.
@@ -1337,14 +1388,19 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Rename, falling back to copy + remove across filesystems.
+/// Rename to a free name, falling back to copy + remove across filesystems.
+/// A failure leaves nothing there.
 fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    fs::copy(from, to).map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))?;
-    fs::remove_file(from).map_err(|e| format!("remove {}: {e}", from.display()))?;
-    Ok(())
+    let moved = fs::copy(from, to)
+        .map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))
+        .and_then(|_| fs::remove_file(from).map_err(|e| format!("remove {}: {e}", from.display())));
+    if moved.is_err() {
+        let _ = fs::remove_file(to);
+    }
+    moved
 }
 
 fn move_tree(from: &Path, to: &Path) -> Result<(), String> {

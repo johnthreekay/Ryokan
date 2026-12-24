@@ -396,12 +396,15 @@ mod from_search {
 mod lookup {
     use crate::handlers::sonarr_compat::helpers::lookup_by_external_id;
     use crate::models::config::Config;
+    use crate::services::anibridge;
     use crate::test_support::{build_test_app_state, in_memory_pool};
 
     #[tokio::test]
     async fn lookup_returns_stub_when_anibridge_has_no_mapping_for_tvdb_id() {
-        // Tests load no mappings, so the stub comes back and Seerr's add
-        // step can go on to the title search.
+        // The stub comes back, and Seerr's add step can go on to the title
+        // search.
+        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
+        anibridge::seed_external_mappings_for_tests(&[], &[]).await;
         let state = build_test_app_state(in_memory_pool().await, None);
         let cfg = Config::default();
         // 0 is never a TVDB id.

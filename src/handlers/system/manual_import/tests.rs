@@ -124,8 +124,15 @@ mod router_tests {
     use crate::models::config::{Config, save_config};
     use crate::services::anilist::AnimeEntry;
     use crate::services::manual_import::parse::TitleSource;
-    use crate::services::manual_import::{CandidateFile, ExistingSeries, SeriesGroup};
+    use crate::services::manual_import::{
+        CandidateFile, Doubt, ExistingSeries, SeriesGroup, Unticked,
+    };
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+
+    /// By the scan, for the match every session here begins with.
+    fn unticked(why: Doubt) -> Unticked {
+        Unticked { entry: 100, why }
+    }
 
     fn router(state: AppState) -> Router {
         Router::new()
@@ -226,8 +233,10 @@ mod router_tests {
             group: None,
             quality_label: "WEB-1080p".into(),
             selected: true,
+            unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }
@@ -256,6 +265,7 @@ mod router_tests {
             ],
             candidates: vec![entry(100, "Show"), entry(101, "Show Alternative")],
             pick: Some(0),
+            picked_by_hand: false,
             low_confidence: false,
             search_error: None,
             skipped: false,
@@ -821,6 +831,21 @@ mod router_tests {
         assert!(body.contains(none), "{body}");
         let body = body_text(post_form(&app, &bulk, "action=select_all", true).await).await;
         assert!(body.contains(all), "{body}");
+
+        // Ticked with none of its files ticked, a series brings nothing. A
+        // click then unticks the rows: ticking them again would do nothing.
+        let body = body_text(post_form(&app, &row, "action=select_none", true).await).await;
+        assert!(body.contains("<strong>1</strong> of 2 selected"), "{body}");
+        assert!(body.contains(some), "{body}");
+        // The row has a select_none of its own, for its files.
+        let bar = body.split("id=\"import-confirm\"").nth(1).unwrap();
+        assert!(
+            bar.contains("name=\"action\" value=\"select_none\""),
+            "{bar}"
+        );
+        let body = body_text(post_form(&app, &row, "action=toggle_file&file=0", true).await).await;
+        assert!(body.contains("<strong>2</strong> of 2 selected"), "{body}");
+        assert!(body.contains(all), "{body}");
     }
 
     #[tokio::test]
@@ -865,6 +890,47 @@ mod router_tests {
             "summary counts one new series"
         );
         assert!(body.contains("Import 2 files"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_choice_on_one_card_redraws_the_others_of_its_series() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        // The same show under another name, with a copy of episode 1, and a
+        // show of its own.
+        session::update(&state.import_sessions, &id, |s| {
+            let mut other_name = s.groups[0].clone();
+            other_name.parsed_title = "Shou".into();
+            other_name.files = vec![file("Shou - 01.mkv", Some(1))];
+            let mut other_show = other_name.clone();
+            other_show.candidates = vec![entry(200, "Another")];
+            s.groups.extend([other_name, other_show]);
+        });
+        let app = router(state.clone());
+        let uri = format!("/library/import/{id}/group/0");
+        let duplicate = "import-status-duplicate";
+        let beside = "id=\"import-group-1\" hx-swap-oob=\"true\"";
+
+        let (_, page) = get_page(&app, &format!("/library/import?session={id}")).await;
+        assert_eq!(page.matches(duplicate).count(), 1, "{page}");
+        assert!(page.contains("to import, 1 duplicate."), "{page}");
+        assert!(!page.contains(beside), "{page}");
+
+        // The first card's episode 1 is unticked: the second's imports.
+        let answer = body_text(post_form(&app, &uri, "action=toggle_file&file=0", true).await);
+        let answer = answer.await;
+        assert!(answer.contains(beside), "{answer}");
+        assert!(!answer.contains(duplicate), "{answer}");
+        assert!(!answer.contains("id=\"import-group-2\""), "{answer}");
+
+        // The first card changes to another series: the second follows once
+        // more, for the series it was.
+        body_text(post_form(&app, &uri, "action=toggle_file&file=0", true).await).await;
+        let answer = body_text(post_form(&app, &uri, "action=pick&candidate=1", true).await).await;
+        assert!(answer.contains(beside), "{answer}");
+        assert!(!answer.contains(duplicate), "{answer}");
     }
 
     #[tokio::test]
@@ -942,6 +1008,120 @@ mod router_tests {
         // Empty re-search is refused inline without touching AL.
         let body = body_text(post_form(&app, &uri, "action=research&query=+", true).await).await;
         assert!(body.contains("Type a title to search for"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_pick_by_hand_leaves_nothing_to_check() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let app = router(state.clone());
+        for pick in ["action=pick_id&id=101", "action=pick&candidate=1"] {
+            let id = ready_session(&state);
+            // As the scan leaves files that several library series match.
+            session::update(&state.import_sessions, &id, |s| {
+                s.groups[0].pick = None;
+                s.groups[0].search_error = Some("Pick the right one below.".into());
+            });
+            let (_, page) = get_page(&app, &format!("/library/import?session={id}")).await;
+            assert!(page.contains("<strong>1</strong> unmatched"), "{page}");
+            assert!(page.contains("<strong>1</strong> to check"), "{page}");
+
+            let uri = format!("/library/import/{id}/group/0");
+            let body = body_text(post_form(&app, &uri, pick, true).await).await;
+            assert!(body.contains("<strong>1</strong> new"), "{body}");
+            assert!(body.contains("<strong>0</strong> unmatched"), "{body}");
+            assert!(!body.contains("to check"), "{pick}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_series_with_no_file_to_import_does_not_count_as_new() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        let id = ready_session(&state);
+        // As the scan leaves numbers past the end of the season it matched.
+        session::update(&state.import_sessions, &id, |s| {
+            let g = &mut s.groups[0];
+            g.low_confidence = true;
+            for f in &mut g.files {
+                f.selected = false;
+                f.unticked_for = Some(unticked(Doubt::PastTheEnd));
+            }
+        });
+        let app = router(state.clone());
+        let (_, page) = get_page(&app, &format!("/library/import?session={id}")).await;
+        assert!(page.contains("<strong>0</strong> new"), "{page}");
+        assert!(page.contains("<strong>1</strong> skipped"), "{page}");
+        assert!(page.contains("<strong>1</strong> to check"), "{page}");
+
+        // One file ticked, and the import creates the series after all.
+        let uri = format!("/library/import/{id}/group/0");
+        let body = body_text(post_form(&app, &uri, "action=toggle_file&file=0", true).await).await;
+        assert!(body.contains("<strong>1</strong> new"), "{body}");
+        assert!(!body.contains("</strong> skipped"), "{body}");
+    }
+
+    /// A file the scan left out says why. One the user leaves out doesn't.
+    #[tokio::test]
+    async fn an_excluded_file_says_why_unless_the_user_excluded_it() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        for why in [
+            Doubt::PastTheEnd,
+            Doubt::SurerFile,
+            Doubt::WhichSeason,
+            Doubt::Match,
+        ] {
+            let id = ready_session(&state);
+            session::update(&state.import_sessions, &id, |s| {
+                let f = &mut s.groups[0].files[1];
+                f.selected = false;
+                f.unticked_for = Some(unticked(why));
+            });
+            let app = router(state.clone());
+            let (_, body) = get_page(&app, &format!("/library/import?session={id}")).await;
+            assert!(body.contains(why.reason()), "{body}");
+            assert_eq!(body.matches("import-reason").count(), 1, "{body}");
+
+            let uri = format!("/library/import/{id}/group/0");
+            for _ in ["ticked", "unticked"] {
+                let form = "action=toggle_file&file=1";
+                let body = body_text(post_form(&app, &uri, form, true).await).await;
+                assert!(!body.contains("import-reason"), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn another_match_ticks_no_file_the_user_unticked() {
+        let db = in_memory_pool().await;
+        seed_media_root(&db, "/media").await;
+        let state = build_test_app_state(db, None);
+        for by_hand in [
+            &["action=toggle_file&file=1", "action=toggle_file&file=1"][..],
+            &["action=select_none"],
+            &[],
+        ] {
+            let id = ready_session(&state);
+            // As the scan leaves a file of an unsure match.
+            session::update(&state.import_sessions, &id, |s| {
+                let f = &mut s.groups[0].files[1];
+                f.selected = false;
+                f.unticked_for = Some(unticked(Doubt::PastTheEnd));
+            });
+            let app = router(state.clone());
+            let uri = format!("/library/import/{id}/group/0");
+            for action in by_hand {
+                post_form(&app, &uri, action, true).await;
+            }
+            post_form(&app, &uri, "action=pick&candidate=1", true).await;
+            let s = session::get(&state.import_sessions, &id).unwrap();
+            assert_eq!(s.groups[0].pick, Some(1));
+            assert_eq!(s.groups[0].files[1].selected, by_hand.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -1038,6 +1218,7 @@ mod router_tests {
         );
         session::update(&state.import_sessions, &id, |s| {
             s.groups[0].existing = Some(ExistingSeries {
+                episodes: None,
                 id: series_id,
                 anilist_id: 100,
                 title: "Show On Disk".into(),
@@ -1047,6 +1228,7 @@ mod router_tests {
                 season_year: None,
                 folder_name: "Show On Disk".into(),
                 tags,
+                replaces: HashMap::new(),
             });
         });
         let app = router(state);
@@ -1064,6 +1246,68 @@ mod router_tests {
         assert!(body.contains("have BD-1080p"));
         assert!(body.contains("Show On Disk/Season 01/Show - 02.mkv"));
         assert!(body.contains("<strong>1</strong> already in library"));
+    }
+
+    /// A Replace names the file it takes, and says when there is no way back.
+    #[tokio::test]
+    async fn a_replace_names_the_file_that_goes() {
+        let old = "Show - 01 [WEB 480p].mkv";
+        let path = format!("/media/Show On Disk/Season 01/{old}");
+        let title = format!("title=\"{path}\"");
+        for (bin, says) in [
+            ("", "<strong>Deleted for good:</strong> "),
+            ("/bin-for-tests", "To the recycle bin: "),
+        ] {
+            let db = in_memory_pool().await;
+            let cfg = Config {
+                media_root: "/media".into(),
+                recycle_bin_path: bin.into(),
+                ..Config::default()
+            };
+            save_config(&db, &cfg).await.unwrap();
+            let series_id = seed_series(&db, 100, "Show On Disk").await;
+            let state = build_test_app_state(db, None);
+            let id = ready_session(&state);
+            let tag = manual_import::ExistingTag {
+                quality_label: "WEB-480p".into(),
+                release_title: String::new(),
+                state: "completed".into(),
+                manual_override: false,
+                classification: crate::services::source::classify_release_sync(old, None),
+            };
+            session::update(&state.import_sessions, &id, |s| {
+                let better = &mut s.groups[0].files[0];
+                better.file_name = "Show - 01 [BD 1080p].mkv".into();
+                let retires =
+                    manual_import::replace::Replacement::Retires(vec![PathBuf::from(&path)]);
+                let replaces = HashMap::from([(better.path.clone(), retires)]);
+                s.groups[0].existing = Some(ExistingSeries {
+                    episodes: None,
+                    id: series_id,
+                    anilist_id: 100,
+                    title: "Show On Disk".into(),
+                    title_romaji: String::new(),
+                    title_english: String::new(),
+                    title_native: String::new(),
+                    season_year: None,
+                    folder_name: "Show On Disk".into(),
+                    tags: HashMap::from([(1, tag.clone())]),
+                    replaces,
+                });
+            });
+            let app = router(state.clone());
+            let uri = format!("/library/import?session={id}");
+            let (_, body) = get_page(&app, &uri).await;
+            assert!(body.contains(&format!("{says}{old}</span>")), "{body}");
+            assert!(body.contains(&title), "{body}");
+
+            // Left out of the import, it takes nothing.
+            session::update(&state.import_sessions, &id, |s| {
+                s.groups[0].files[0].set_selected(false);
+            });
+            let (_, body) = get_page(&app, &uri).await;
+            assert!(!body.contains(old), "{body}");
+        }
     }
 
     #[tokio::test]
@@ -1106,7 +1350,6 @@ mod import_router_tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use axum::routing::{get, post};
-    use std::sync::LazyLock;
     use tower::ServiceExt;
 
     use super::super::*;
@@ -1114,12 +1357,6 @@ mod import_router_tests {
     use crate::services::anilist::{self, AnimeEntry};
     use crate::services::manual_import::{CandidateFile, SeriesGroup, parse::TitleSource};
     use crate::test_support::{build_test_app_state, in_memory_pool};
-
-    /// Serializes the env-var flip across tests in this module (nextest
-    /// runs one process per test, so this only matters under plain
-    /// `cargo test`).
-    static ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-        LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     fn router(state: AppState) -> Router {
         Router::new()
@@ -1205,8 +1442,10 @@ mod import_router_tests {
                 group: None,
                 quality_label: "Unknown".into(),
                 selected,
+                unticked_for: None,
                 episode_count: 1,
                 special: false,
+                special_by_place: false,
                 source_episode: None,
             });
         }
@@ -1229,6 +1468,7 @@ mod import_router_tests {
             files,
             candidates: vec![entry(100, "Show")],
             pick: Some(0),
+            picked_by_hand: false,
             low_confidence: false,
             search_error: None,
             skipped: false,
@@ -1253,15 +1493,9 @@ mod import_router_tests {
 
     #[tokio::test]
     async fn confirm_runs_the_job_and_page_shows_the_report() {
-        let _gate = ENV_LOCK.lock().await;
         // A closed port for every metadata provider: hydration fails fast
         // and the import carries on as through an outage, offline.
         anilist::reset_state_for_tests();
-        unsafe {
-            std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9");
-            std::env::set_var("JIKAN_API_BASE", "http://127.0.0.1:9");
-            std::env::set_var("RYOKAN_KITSU_API_BASE", "http://127.0.0.1:9");
-        }
         let tmp = tempfile::tempdir().unwrap();
         let media = tmp.path().join("media");
         std::fs::create_dir_all(&media).unwrap();
@@ -1305,11 +1539,6 @@ mod import_router_tests {
         // Ready) and just routes back to the page.
         let resp = post_empty(&app, &format!("/library/import/{id}/confirm"), false).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        unsafe {
-            std::env::remove_var("RYOKAN_ANILIST_API_BASE");
-            std::env::remove_var("JIKAN_API_BASE");
-            std::env::remove_var("RYOKAN_KITSU_API_BASE");
-        }
         anilist::reset_state_for_tests();
     }
 
@@ -1442,6 +1671,27 @@ mod import_router_tests {
                 .cancel
                 .load(std::sync::atomic::Ordering::Relaxed)
         );
+    }
+
+    #[tokio::test]
+    async fn the_failed_page_names_what_failed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let src = tmp.path().join("src");
+        let id = session_with_files(&state, &src, true);
+        let app = router(state.clone());
+        for (status, job) in [
+            (SessionStatus::ScanFailed("Why.".into()), "scan of"),
+            (SessionStatus::ImportFailed("Why.".into()), "import from"),
+        ] {
+            session::update(&state.import_sessions, &id, |s| s.status = status);
+            let body = get_page(&app, &format!("/library/import?session={id}")).await;
+            let said = format!(
+                "The {job} <code>{}</code> failed.</strong> Why.",
+                src.display()
+            );
+            assert!(body.contains(&said), "{said}: {body}");
+        }
     }
 
     #[tokio::test]

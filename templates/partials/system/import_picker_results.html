@@ -20,7 +20,7 @@
     <span class="import-pick-state">Current</span>
 </button>
 {% else %}
-<form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-pick-form">
+<form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-pick-form">
     <input type="hidden" name="action" value="pick_id">
     <input type="hidden" name="id" value="{{ r.id }}">
     <button type="submit" class="import-pick-row" title="Use {{ r.title }} ({{ r.source_label }})">

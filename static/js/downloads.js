@@ -77,7 +77,21 @@ function queueAction(action, failed, body) {
         body: JSON.stringify(body),
     })
         .then(async function (r) {
-            if (r.ok) return;
+            if (r.ok) {
+                const data = await r.json().catch(function () { return {}; });
+                if (data.files_left || data.files_not_found) {
+                    window.ryokanToast({
+                        kind: 'warn',
+                        category: 'download_client',
+                        title: data.files_left
+                            ? 'Removed, but its files are still there'
+                            : 'Removed, but its files were not found',
+                        body: data.files_left || `Looked for ${data.files_not_found}`,
+                        sticky: true,
+                    });
+                }
+                return;
+            }
             const text = (await r.text().catch(function () { return ''; })).trim();
             throw new Error(text && text.charAt(0) !== '<' ? text.slice(0, 400) : 'The download client refused.');
         })
@@ -202,32 +216,72 @@ window.ryokanRegisterPageInit('downloads-queue', {
 // Every grab is in the page, so the box and the state list filter rows in
 // place and update the count ("3 of 28 grabs").
 function filterHistory() {
-    const search = (document.getElementById('history-filter')?.value || '').toLowerCase().trim();
-    const state = document.getElementById('history-state-filter')?.value || 'all';
-    const table = document.getElementById('history-table');
+    filterActivity('history', 'grab');
+}
+
+// In-place filter of a table whose rows carry `data-text` and
+// `data-state`. `noun` is what the count above it counts.
+function filterActivity(kind, noun) {
+    const search = (document.getElementById(kind + '-filter')?.value || '').toLowerCase().trim();
+    const state = document.getElementById(kind + '-state-filter')?.value || 'all';
+    const table = document.getElementById(kind + '-table');
     if (!table) return;
     const rows = table.querySelectorAll('tbody tr');
     let shown = 0;
     rows.forEach(row => {
-        const text = (row.dataset.text || '').toLowerCase();
-        const rowState = row.dataset.state || '';
-        const matchesState = state === 'all' || rowState === state;
-        const matchesSearch = !search || text.includes(search);
+        const matchesState = state === 'all' || (row.dataset.state || '') === state;
+        const matchesSearch = !search || (row.dataset.text || '').toLowerCase().includes(search);
         const show = matchesState && matchesSearch;
         row.style.display = show ? '' : 'none';
         if (show) shown += 1;
     });
     const total = rows.length;
-    const count = document.getElementById('history-count');
+    const count = document.getElementById(kind + '-count');
     if (count) {
-        const noun = total === 1 ? ' grab' : ' grabs';
-        count.textContent = shown === total ? total + noun : shown + ' of ' + total + noun;
+        const nouns = ' ' + noun + (total === 1 ? '' : 's');
+        count.textContent = (shown === total ? '' : shown + ' of ') + total + nouns;
     }
     table.hidden = shown === 0;
-    const none = document.getElementById('history-none');
+    const none = document.getElementById(kind + '-none');
     if (none) none.hidden = shown !== 0;
 }
 
 // ── Blocklist tab ───────────────────────────────────────────────────────
 // Row removal is declarative (`hx-post` + `hx-target="closest tr"`), with
 // the confirm through base.js's htmx:confirm bridge.
+
+// ── RSS tab ─────────────────────────────────────────────────────────────
+
+function filterRss() {
+    filterActivity('rss', 'decision');
+}
+
+function runRssSync(btn) {
+    btn.disabled = true;
+    window.ryokanToast({kind: 'info', title: 'RSS sync running', body: 'Checking the feed for new episodes.'});
+    // Leaving the page ends this request silently (base.js); the sync
+    // runs on detached on the server.
+    fetch('/api/rss/sync', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+    })
+        .then(async r => {
+            const data = await r.json();
+            if (!r.ok) throw new Error(data.message || 'RSS sync failed');
+            setTimeout(() => window.ryokanReportAndReload(btn, {
+                kind: 'success',
+                title: 'RSS sync complete',
+                body: data.message || 'Feed checked.',
+            }), 600);
+        })
+        .catch(err => {
+            window.ryokanToast({
+                kind: 'error',
+                title: 'RSS sync failed',
+                body: err && err.message ? err.message : 'Unknown error',
+            });
+        })
+        .finally(() => {
+            btn.disabled = false;
+        });
+}

@@ -741,7 +741,12 @@ async fn migrate_creates_external_account_tables() {
 #[tokio::test]
 async fn migrate_creates_artwork_cache_tables() {
     let db = fresh_migrated_pool().await;
-    for table in ["artwork_cache", "image_blobs", "image_refs"] {
+    for table in [
+        "artwork_cache",
+        "image_blobs",
+        "image_refs",
+        "library_artwork",
+    ] {
         assert!(
             table_exists(&db, table).await,
             "artwork table `{table}` missing after migrate"
@@ -1279,7 +1284,9 @@ async fn identify_franchise_queries_do_not_scan_provider_caches() {
            (SELECT COUNT(*) FROM provider_relations_cache) AS rel_count, \
            (SELECT COALESCE(MAX(cached_at), '') FROM provider_relations_cache) AS rel_at, \
            (SELECT COUNT(*) FROM provider_metadata_cache) AS meta_count, \
-           (SELECT COALESCE(MAX(cached_at), '') FROM provider_metadata_cache) AS meta_at";
+           (SELECT COALESCE(MAX(cached_at), '') FROM provider_metadata_cache) AS meta_at, \
+           (SELECT COUNT(*) FROM series) AS series_count, \
+           (SELECT COALESCE(MAX(id), 0) FROM series) AS series_newest";
     let relation_rows = "SELECT provider_id, related_provider_id, related_mal_id, relation_type, \
              title_romaji, title_english, title_native, format, episodes, season_year \
              FROM provider_relations_cache \
@@ -1318,7 +1325,13 @@ async fn identify_franchise_queries_do_not_scan_provider_caches() {
 #[tokio::test]
 async fn episode_grab_history_gains_match_provenance_columns() {
     let db = fresh_migrated_pool().await;
-    for col in ["match_kind", "match_phase", "matched_alias", "match_ratio"] {
+    for col in [
+        "match_kind",
+        "match_phase",
+        "matched_alias",
+        "match_ratio",
+        "picked_by_hand",
+    ] {
         let n: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('episode_grab_history') WHERE name = ?",
         )
@@ -1331,6 +1344,35 @@ async fn episode_grab_history_gains_match_provenance_columns() {
     crate::models::migrations::migrate(&db)
         .await
         .expect("second migrate is idempotent");
+}
+
+/// An indexer marked as a private tracker goes on getting whole torrents
+/// after an update, and a second run keeps the user's choice.
+#[tokio::test]
+async fn whole_torrents_is_on_for_the_private_trackers_of_an_existing_install() {
+    let db = fresh_migrated_pool().await;
+    let private = crate::test_support::seed_indexer(&db, false).await;
+    let public = crate::test_support::seed_indexer(&db, false).await;
+    sqlx::query("UPDATE indexers SET is_private_tracker = 1 WHERE id = ?")
+        .bind(private)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE indexers DROP COLUMN whole_torrents")
+        .execute(&db)
+        .await
+        .expect("back to the table of an older version");
+
+    crate::models::migrations::migrate(&db).await.unwrap();
+    let whole = |id| crate::models::indexers::sends_whole_torrents(&db, Some(id));
+    assert_eq!((whole(private).await, whole(public).await), (true, false));
+
+    sqlx::query("UPDATE indexers SET whole_torrents = 1 - whole_torrents")
+        .execute(&db)
+        .await
+        .unwrap();
+    crate::models::migrations::migrate(&db).await.unwrap();
+    assert_eq!((whole(private).await, whole(public).await), (false, true));
 }
 
 /// `write_nfo_files` is on for an existing settings row, and a second run
@@ -1404,6 +1446,8 @@ async fn client_removal_columns_exist_with_defaults() {
     for (table, col) in [
         ("download_clients", "remove_completed"),
         ("download_clients", "remove_failed"),
+        ("download_clients", "remove_misgrabs"),
+        ("download_clients", "deluge_daemon"),
         ("grabbed_torrents", "client_removed_at"),
         ("grabbed_torrents", "import_mode"),
     ] {
@@ -1422,16 +1466,16 @@ async fn client_removal_columns_exist_with_defaults() {
     .await
     .unwrap();
     assert_eq!(default_on, "1", "removal is on by default for a new client");
-    let failed_default_on: String = sqlx::query_scalar(
-        "SELECT dflt_value FROM pragma_table_info('download_clients') WHERE name = 'remove_failed'",
-    )
-    .fetch_one(&db)
-    .await
-    .unwrap();
-    assert_eq!(
-        failed_default_on, "1",
-        "failed-download removal is on by default"
-    );
+    for switch in ["remove_failed", "remove_misgrabs"] {
+        let default_on: String = sqlx::query_scalar(
+            "SELECT dflt_value FROM pragma_table_info('download_clients') WHERE name = ?",
+        )
+        .bind(switch)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(default_on, "1", "{switch} is on by default");
+    }
     crate::models::migrations::migrate(&db)
         .await
         .expect("second migrate is idempotent");
@@ -1571,4 +1615,94 @@ async fn migrate_moves_the_legacy_download_path_onto_the_rows_that_used_it() {
         .unwrap();
     migrate(&db).await.unwrap();
     assert_eq!(client_download_path(&db, "first").await, "");
+}
+
+// ─── schema.sql ──────────────────────────────────────────────────────
+
+const SCHEMA_HEAD: &str = "\
+-- The database a new install has, as `migrate` makes it from nothing.
+-- Written by a test, for the other tests to load (`test_support::load_schema`)
+-- and for reading: the tables in one place, where `mod.rs` has the steps.
+-- After a change to the migrations:
+--   RYOKAN_WRITE_SCHEMA=1 cargo t schema_file
+";
+
+/// A database as the statements that make it: every table and index, and the
+/// rows, without the columns that hold the time of the insert.
+async fn dump(db: &SqlitePool) -> String {
+    let mut out = String::from(SCHEMA_HEAD);
+    let objects: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT type, name, sql FROM sqlite_master \
+         WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
+    )
+    .fetch_all(db)
+    .await
+    .unwrap();
+    for (_, _, sql) in &objects {
+        out.push_str(&format!("\n{sql};\n"));
+    }
+    for (_, table, _) in objects.iter().filter(|(kind, ..)| kind == "table") {
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info(?) \
+             WHERE COALESCE(dflt_value, '') NOT LIKE '%CURRENT_TIMESTAMP%' \
+               AND COALESCE(dflt_value, '') NOT LIKE '%now%'",
+        )
+        .bind(table)
+        .fetch_all(db)
+        .await
+        .unwrap();
+        let quoted: Vec<String> = columns.iter().map(|c| format!("quote({c})")).collect();
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT {} FROM {table} ORDER BY rowid",
+            quoted.join(" || ', ' || ")
+        )))
+        .fetch_all(db)
+        .await
+        .unwrap();
+        if !rows.is_empty() {
+            out.push_str(&format!(
+                "\nINSERT INTO {table} ({}) VALUES\n({});\n",
+                columns.join(", "),
+                rows.join("),\n(")
+            ));
+        }
+    }
+    let ids: Vec<(String, i64)> =
+        sqlx::query_as("SELECT name, seq FROM sqlite_sequence ORDER BY name")
+            .fetch_all(db)
+            .await
+            .unwrap();
+    out.push_str("\nDELETE FROM sqlite_sequence;\n");
+    for (table, last) in ids {
+        out.push_str(&format!(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('{table}', {last});\n"
+        ));
+    }
+    out
+}
+
+/// The tests' databases come from `schema.sql`, so it has to be what the
+/// migrations make, and to load as that.
+#[tokio::test]
+async fn schema_file_is_what_the_migrations_make() {
+    let migrated = SqlitePool::connect(":memory:").await.unwrap();
+    migrate(&migrated).await.unwrap();
+    let made = dump(&migrated).await;
+    if std::env::var_os("RYOKAN_WRITE_SCHEMA").is_some() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/models/migrations/schema.sql"
+        );
+        std::fs::write(path, &made).unwrap();
+        return;
+    }
+    assert!(
+        made == include_str!("schema.sql"),
+        "the migrations changed: RYOKAN_WRITE_SCHEMA=1 cargo t schema_file"
+    );
+    let loaded = crate::test_support::in_memory_pool().await;
+    assert!(
+        dump(&loaded).await == made,
+        "schema.sql does not load as it reads"
+    );
 }

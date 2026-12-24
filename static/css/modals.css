@@ -104,6 +104,22 @@
     display: none;
 }
 
+/* Beside a docked sidebar a dialog stays right of it: toasts stand at the
+   sidebar's foot, over the dialog, and would cover a button there. It is
+   still centered in a window with the room. The search results need all of
+   the width. */
+@media (min-width: 901px) {
+    .modal-backdrop:not(:has(> .modal-ep))::before,
+    .modal-backdrop:not(:has(> .modal-ep))::after {
+        content: "";
+        flex: 1 1 0;
+    }
+    .modal-backdrop:not(:has(> .modal-ep))::before {
+        /* The backdrop's padding is the rest. */
+        min-width: calc(var(--sidebar-w) - 12px);
+    }
+}
+
 @media (max-width: 640px) {
     .modal-backdrop {
         padding: 0;

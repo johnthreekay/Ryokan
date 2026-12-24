@@ -32,6 +32,7 @@ fn series(status: &str) -> series::Series {
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,
+        cumulative_offset_season_prior: None,
         episode_numbering: String::new(),
         monitor_mode_manual_override: false,
         user_score: None,
@@ -41,6 +42,7 @@ fn series(status: &str) -> series::Series {
 
 fn item_with(title: &str, is_batch: bool) -> RssItem {
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),
@@ -50,6 +52,9 @@ fn item_with(title: &str, is_batch: bool) -> RssItem {
         group: String::new(),
         resolution: "1080".to_string(),
         is_batch,
+        categories: Vec::new(),
+        posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     }
 }
@@ -80,6 +85,7 @@ fn bluray_cutoff() -> ClassificationResult {
 fn bluray_policy() -> source::UpgradePolicy {
     source::UpgradePolicy {
         cutoff: bluray_cutoff(),
+        resolution_ceiling: Resolution::R1080p,
         propers: source::ProperPolicy::PreferAndUpgrade,
         format_cutoff_score: 0,
         format_increment: 1,
@@ -96,6 +102,7 @@ fn gate<'a>(policy: &'a source::UpgradePolicy, item: &'a RssItem) -> UpgradeGate
         policy,
         cfs: &[],
         now_secs: 0,
+        incoming_title: &item.title,
         incoming_revision: media::parse_release_revision(&item.title),
         incoming_group: &item.group,
         incoming_cf_score: 0,
@@ -139,6 +146,9 @@ fn web_tag(ep: i32) -> (i32, EpisodeQualityTag) {
             manual_override: false,
             classification_evidence: String::new(),
             classification_attempted_at: None,
+            picked_by_ryokan: false,
+            fell_short: Vec::new(),
+            grabbed_release: true,
         },
     )
 }
@@ -224,6 +234,42 @@ fn upgrades_off_for_the_series_takes_only_missing_episodes() {
 }
 
 #[test]
+fn a_file_ryokan_found_takes_no_score_upgrade() {
+    // Score upgrades on, and a release of the file's own quality that
+    // scores. The library scan's row has the file's name for a title.
+    let policy = source::UpgradePolicy {
+        format_cutoff_score: 10_000,
+        ..bluray_policy()
+    };
+    let incoming = classification(Source::Web, Resolution::R1080p, false, false);
+    let found = series("RELEASING");
+    let disk = vec![disk_file(1, "WEB-1080p")];
+    let item = item_with("[Group] Test Series - 01 (WEB 1080p HEVC)", false);
+    let mut gate = gate(&policy, &item);
+    gate.incoming_cf_score = 300;
+    let decide = |grabbed_release: bool| {
+        let (ep, mut tag) = web_tag(1);
+        tag.release_title = disk[0].filename.clone();
+        tag.grabbed_release = grabbed_release;
+        evaluate_candidate(
+            &found,
+            &item,
+            &incoming,
+            &disk,
+            &HashSet::from([1]),
+            &HashSet::from([1]),
+            &gate,
+            &HashMap::from([(ep, tag)]),
+        )
+    };
+    assert_eq!(
+        decide(false).reject_reason.as_deref(),
+        Some("Episode is already on disk: Existing file has no release record to score")
+    );
+    assert_eq!(decide(true).reject_reason, None);
+}
+
+#[test]
 fn a_private_trackers_item_replaces_nothing_unless_the_series_allows_it() {
     // The series' "Upgrades from private trackers" box off: a missing
     // episode is not an upgrade and is still taken.
@@ -262,6 +308,58 @@ fn a_private_trackers_item_replaces_nothing_unless_the_series_allows_it() {
             .reject_reason
             .is_none()
     );
+}
+
+#[test]
+fn a_file_that_is_unclear_pinned_or_holds_more_is_not_replaced() {
+    // A BluRay for a WEB file, taken when nothing else is known of the
+    // file.
+    let policy = bluray_policy();
+    let incoming = classification(Source::BluRay, Resolution::R1080p, false, false);
+    let found = series("RELEASING");
+    let item = item_with("[Group] Test Series - 01 (BD 1080p)", false);
+    let decide = |last: i32, pinned: bool, unclear: &HashSet<i32>| {
+        let mut file = disk_file(1, "WEB-1080p");
+        file.episode_last = last;
+        let (ep, mut tag) = web_tag(1);
+        tag.manual_override = pinned;
+        evaluate_candidate(
+            &found,
+            &item,
+            &incoming,
+            &[file],
+            &HashSet::from([1]),
+            &HashSet::from([1]),
+            &UpgradeGate {
+                unclear,
+                ..gate(&policy, &item)
+            },
+            &HashMap::from([(ep, tag)]),
+        )
+        .reject_reason
+    };
+
+    assert_eq!(decide(1, false, &NONE_UNCLEAR), None);
+    for (last, pinned, unclear, why) in [
+        (
+            1,
+            false,
+            HashSet::from([1]),
+            "Existing file may not be this series' episode",
+        ),
+        (1, true, HashSet::new(), "Existing file is pinned"),
+        (
+            2,
+            false,
+            HashSet::new(),
+            "Existing file holds episodes this release does not cover",
+        ),
+    ] {
+        assert_eq!(
+            decide(last, pinned, &unclear),
+            Some(format!("Episode is already on disk: {why}"))
+        );
+    }
 }
 
 #[test]

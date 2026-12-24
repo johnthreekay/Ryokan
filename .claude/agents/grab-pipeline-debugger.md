@@ -11,7 +11,7 @@ The authoritative description of every stage is in the `AGENTS.md` files. The ro
 
 ## The pipeline
 
-**1. Something writes a grab row** (`grabbed_torrents::record_grab`, `src/models/grabbed_torrents/mod.rs`). Callers, each with its own title gate and client resolution:
+**1. Something sends a release and writes its grab row**, through `src/services/grab_send.rs` (`Grab::begin`, `Begun::send`, `Sent::record`, `Recorded::finish`). The row is written before the client is asked, except for a hashless grab, the Search page and the picker. Callers, each with its own title gate and client resolution:
 
 | Entry point | Where |
 |---|---|
@@ -23,16 +23,16 @@ The authoritative description of every stage is in the `AGENTS.md` files. The ro
 | Misgrab Restore (re-add + whitelist by hash) | `src/handlers/library/misgrabs.rs` |
 | Auto-expand sibling routes for a pack | `src/services/auto_expand.rs` (`grabbed_torrent_series` rows, per-sibling tag backfill) |
 
-The grab stamps `download_client_id` (routing back to the same client later), `source_url`, `episode_numbers`, `is_batch`, and match provenance (`match_kind` / `match_phase` on `episode_grab_history`). Client choice: `AppState::client_for_indexer_with_id` (indexer pin → per-protocol default), `client_for_nyaa` (config pin → torrent default), `resolve_grab_client` (stamped id → `SABnzbd_nzo_` hash-shape heuristic → torrent default) in `src/lib.rs`.
+The grab stamps `download_client_id` (routing back to the same client later), `source_url`, `episode_numbers`, `is_batch`, and match provenance (`match_kind` / `match_phase` on `episode_grab_history`). Client choice: `AppState::client_for_grab` (the client already downloading the release → the source's pin → per-protocol default) and `resolve_grab_client` (stamped id → a usenet client for a SABnzbd id → torrent default) in `src/lib.rs`. A client that is turned off is never swapped for the default.
 
 **2. Misgrab verification** (`src/services/misgrab/`). `grabbed_torrents.verification` is written once: NULL → `verified` / `misgrab` / `unverifiable` / `whitelisted`. Three writers race for it: the grab-time wait in `auto_expand::expand_from_files`, the import path (`import_torrent` judges an unjudged grab before importing), and the `misgrab_sweep` task (60s). A `misgrab` verdict means `remediate`: client delete unless seed rules apply, `mark_failed_by_hash_with_reason("misgrab")` (the failed row is the blocklist entry), a re-search gated by `RESEARCH_LOOP_BREAKER` (3 per series per 24h), or flag-and-hold when `config.misgrab_auto_remove` is off. `get_all_pending` excludes misgrab rows, so post-processing never sees one.
 
-**3. Post-processing** (`src/services/post_processing/mod.rs::run_once`, under `POST_PROC_LOCK`). Per pending grab: resolve the client, `list_scoped`, match by hash, `import_torrent`:
+**3. Post-processing** (`src/services/post_processing/mod.rs::run_once`, under `POST_PROC_LOCK`). `listings.rs` lists each client once and finds each grab's download (`Found::Here` / `Unknown` / `Gone`; the series page's poll and Cancel ask it too). One found is imported (`import_torrent`, stages in `import/`):
    - file list from the client (`get_files`), or a walk of the save path when the client returns nothing (SAB history);
    - reject unsafe path fragments; wait until every wanted video is complete (`NotReady`);
    - batch preflight `validate_batch_episode_map` (every file resolved to its episode span before any mutation; version and single-vs-range ranking; the whole pack fails only on a true tie);
    - per file: episode span from the name (`media::parse_episode_span`, offsets from routes or `cumulative_prior_episodes`), the `grab_claims_episode` stranger guard, the destination name from `services::naming`, existing files by span overlap, the same-episodes refusal, place-then-swap for upgrades (#202: `.<name>.ryokan-new`), `recycle::recycle` for the old file, one tag + history row per held episode, the NFO;
-   - outcome `Imported` / `PartiallyImported` / `AllFailed` / `NotReady`. `AllFailed` → `mark_failed` (blocklist). `NotReady` for longer than `config.import_stall_hours` (24 by default, measured from `completed_seen_at`, quiet for `IMPORT_STALL_BOOT_GRACE_SECS` after boot) → failed with `failure_reason = 'import_stalled'`.
+   - outcome `Imported` / `PartiallyImported` / `AllFailed` / `NotReady`. `AllFailed` → `grab_end::end` with `End::Failed` (blocklist). Every grab that ends without an import ends in `src/services/grab_end.rs`: its own row, and the episode rows it wrote. `NotReady` for longer than `config.import_stall_hours` (24 by default, measured from `completed_seen_at`, quiet for `IMPORT_STALL_BOOT_GRACE_SECS` after boot) → failed with `failure_reason = 'import_stalled'`.
 
 **4. Client cleanup** (`src/services/post_processing/client_cleanup.rs`). `remove_after_import` on `Imported` when the client row has `remove_completed` (usenet jobs and move-mode torrents leave the client at once, `client_removed_at` stamped); `sweep_finished_seeds` after every tick (5-min throttle, `SEED_SWEEP_LOCK`) removes torrents whose `DownloadItem::seeding_done` rule says so. Rules per client are in `download_client/AGENTS.md`.
 
@@ -46,7 +46,7 @@ The grab stamps `download_client_id` (routing back to the same client later), `s
 | `grab_sweep::SWEEP_INTERVAL` | 60s | `src/services/grab_sweep.rs` (worst-case auto-commit ~2 min) |
 | `misgrab::SWEEP_INTERVAL` / `MIN_AGE_SECS` / `METADATA_GRACE` | 60s / 20s / 15 min | `src/services/misgrab/mod.rs` |
 | `RESEARCH_LOOP_BREAKER` | 3 per series per 24h | `src/services/misgrab/mod.rs` |
-| `config.import_stall_hours` / `IMPORT_STALL_BOOT_GRACE_SECS` | 24h / 15 min | Settings → General; `src/services/post_processing/mod.rs` |
+| `config.import_stall_hours` / `IMPORT_STALL_BOOT_GRACE_SECS` | 24h / 15 min | Settings → Media Library; `src/services/post_processing/mod.rs` |
 | `ORPHAN_MIN_AGE` | 2h | `src/services/post_processing/temp_sweep.rs` |
 | Seed sweep throttle | 5 min | `src/services/post_processing/client_cleanup.rs` |
 | qBit metadata wait (picker / auto-expand) | 10s / 180s | `download_client::wait_for_files`; `handlers::library::search` |
@@ -57,9 +57,9 @@ Start at the most likely cause and grep down. The `logs` table (System → Logs)
 
 **"I hit Grab and nothing showed up in the client."** (1) `DownloadClient` log rows: the impl logs every `add_torrent*` outcome. (2) qBit returns `200 Ok.` before it fetches the `.torrent` URL; a server-side fetch failure only shows in qBit's own log. (3) SAB answers `nzo_ids: []` on duplicates and on real failures alike; the impl matches the queue by URL, so an encoding difference makes it report an error. (4) The indexer's client pin points at a deleted client and the protocol default is missing → `"Download client not configured"`. (5) Container networking: `localhost` inside a container is the container.
 
-**"The download was removed and the release is in the Blocklist."** Misgrab remediation. Check the row: `verification = 'misgrab'`, `misgrab_action` (`removed` / `removed_no_delete` / `flagged`), `failure_reason = 'misgrab'`; the `VerificationDetail` JSON says which file names failed the alias match. System → Misgrabs has Restore (whitelists the hash across rows, re-adds) and Dismiss. A false verdict is a bug in `misgrab/verdict.rs`; the rules (own and sibling aliases, 60% distinctive tokens, "title signal" needs two Latin-lettered content tokens) are in AGENTS.md. Don't recommend loosening them; a false misgrab deletes a correct download.
+**"The download was removed and the release is in the Blocklist."** Misgrab remediation. Check the row: `verification = 'misgrab'`, `misgrab_action` (`removed` / `removed_no_delete` / `flagged`), `failure_reason = 'misgrab'`; the `VerificationDetail` JSON says which file names failed the alias match. Activity → Misgrabs has Restore (whitelists the hash across rows, re-adds) and Dismiss. A false verdict is a bug in `misgrab/verdict.rs`; the rules (own and sibling aliases, 60% distinctive tokens, "title signal" needs two Latin-lettered content tokens) are in AGENTS.md. Don't recommend loosening them; a false misgrab deletes a correct download.
 
-**"The series page says Importing forever" / "grab failed with import_stalled".** The import is `NotReady` every tick: `PostProcess` debug rows "Wanted video files are not ready" name the reason. Usual causes: the download path is not mounted on Ryokan's host view (`per_client_download_path` translation), SAB's complete dir is not translated, or the release is all extras (NCOP / PV) that parse to no episode. After `import_stall_hours` the grab fails with `import_stalled` and an `ImportFailed` notification.
+**"The series page says Importing forever" / "grab failed with import_stalled".** The import is `NotReady` every tick: `PostProcess` debug rows "Wanted video files are not ready" name the reason. Usual causes: the download path is not mounted on Ryokan's host view (the client row's Download path, `post_processing::client_paths`), SAB's complete dir is not translated, or the release is all extras (NCOP / PV) that parse to no episode. After `import_stall_hours` the grab fails with `import_stalled` and an `ImportFailed` notification.
 
 **"Grab vanished / stale-removed after 60s in the picker."** The modal heartbeat lapsed (tab closed) and `grab_sweep` auto-committed with every file wanted; designed. For SAB through the picker: `grabbed_torrents.hash` may be the pre-add BT-style hash rather than `SABnzbd_nzo_…` (the "v1 picker-path limitation" in the sabnzbd module docstring); post-processing then never matches the job.
 
@@ -83,9 +83,10 @@ Start at the most likely cause and grep down. The `logs` table (System → Logs)
 |---|---|
 | grab row state, blocklist, verification | `src/models/grabbed_torrents/mod.rs` (`record_grab`, `get_all_pending`, `stamp_verification`, `mark_failed_*`, `whitelist_by_hash`) |
 | picker / auto-commit | `src/handlers/grab.rs`, `src/services/grab_sweep.rs`, `src/services/grab_commit.rs` |
-| client resolution | `src/lib.rs` (`client_for_indexer_with_id`, `client_for_nyaa`, `resolve_grab_client`) |
+| client resolution | `src/lib.rs` (`client_for_grab`, `client_for_source`, `resolve_grab_client`) |
 | misgrab verdict + remediation | `src/services/misgrab/verdict.rs`, `src/services/misgrab/mod.rs` |
-| import loop, preflight, stall timer | `src/services/post_processing/mod.rs` (`import_torrent`, `validate_batch_episode_map`, `escalate_if_stalled`) |
+| one download's import, stage by stage | `src/services/post_processing/import/` (`import_torrent`) |
+| import tick, preflight, stall timer | `src/services/post_processing/mod.rs` (`run_once`, `validate_batch_episode_map`, `escalate_if_stalled`) |
 | library scan / reclassify | `src/services/post_processing/state.rs`, `src/handlers/library/crud/mod.rs` |
 | client cleanup | `src/services/post_processing/client_cleanup.rs` |
 | recycle bin | `src/services/recycle/`, `src/handlers/library/recycle.rs` |

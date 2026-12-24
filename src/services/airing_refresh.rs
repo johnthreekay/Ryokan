@@ -377,14 +377,11 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn pool() -> SqlitePool {
-        crate::test_support::in_memory_pool().await
-    }
+    use crate::test_support::in_memory_pool;
 
     #[tokio::test]
     async fn refresh_with_empty_library_runs_prune_and_returns_empty_summary() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let summary = refresh_all(&pool).await.unwrap();
         assert_eq!(summary.series_scanned, 0);
         assert_eq!(summary.airings_upserted, 0);
@@ -426,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_for_negative_id_series_is_noop() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         sqlx::query("INSERT INTO series (anilist_id, title, monitor_mode) VALUES (?, ?, 'all')")
             .bind(-12345_i64)
             .bind("MAL-only")
@@ -478,7 +475,7 @@ mod tests {
     /// A slot outside the window asked about stays.
     #[tokio::test]
     async fn a_slot_anilist_dropped_is_removed() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let series = two_series(&pool).await;
         let (a, b) = (series[0], series[1]);
         let now = 1_800_000_000;
@@ -529,7 +526,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_or_empty_answer_removes_nothing() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let series = two_series(&pool).await;
         let now = 1_800_000_000;
         for s in &series {
@@ -628,7 +625,7 @@ mod tests {
     /// and the entry agrees, so future slots go. Aired ones stay.
     #[tokio::test]
     async fn the_last_slots_of_a_series_go_when_its_entry_names_no_next_episode() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let show = two_series(&pool).await[0];
         let now = crate::services::datetime::now_unix();
         stamp(&pool, show, now, &[(5, -7), (6, 3), (7, 10)]).await;
@@ -641,7 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_episode_that_never_aired_loses_its_slot() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let show = two_series(&pool).await[0];
         let now = crate::services::datetime::now_unix();
         stamp(&pool, show, now, &[(1, 0)]).await;
@@ -666,7 +663,7 @@ mod tests {
     /// another provider's, or is not cached.
     #[tokio::test]
     async fn an_empty_answer_the_entry_does_not_bear_out_removes_nothing() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let show = two_series(&pool).await[0];
         let now = crate::services::datetime::now_unix();
         let slots = [(6, now + 3 * DAY), (7, now + 10 * DAY)];

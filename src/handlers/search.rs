@@ -1,7 +1,7 @@
 use askama::Template;
 use axum::{
     extract::{Query, State},
-    response::{Html, IntoResponse, Json, Response},
+    response::{Html, Json},
 };
 use serde::Deserialize;
 
@@ -657,6 +657,10 @@ pub struct GrabForm {
     /// its client pin. `None` is Nyaa, which routes through the Nyaa pin.
     #[serde(default)]
     indexer_id: Option<i64>,
+    /// When the release was posted, as the listing gives it (`2026-11-30
+    /// 12:34`). It can tell which episode a season number means.
+    #[serde(default)]
+    posted: Option<String>,
 }
 
 /// The search options, with the scoring preferences from config.
@@ -882,12 +886,19 @@ pub async fn search_page_api(
     responses(
         (status = 200, description = "Torrent added", body = serde_json::Value),
         (status = 400, description = "qBittorrent not configured"),
-        (status = 500, description = "Failed to add torrent"),
+        (status = 500, description = "Failed to add the torrent, or the database did not take the grab"),
     ),
 )]
 pub async fn grab_release(
     State(state): State<AppState>,
     Json(form): Json<GrabForm>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    super::grab::outlive_request(send_release(state, form)).await
+}
+
+async fn send_release(
+    state: AppState,
+    form: GrabForm,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     // A supplied hash has to be a real one (qBittorrent reads `all` as
     // every torrent); see `download_client::normalize_info_hash`.
@@ -898,30 +909,17 @@ pub async fn grab_release(
             "info_hash must be a 40- or 64-character hex info-hash".to_string(),
         ))?,
     };
-    // The indexer's pin, else (no `indexer_id` means Nyaa) the Nyaa pin,
-    // else the default.
-    let resolved = if form.indexer_id.is_some() {
-        state.client_for_indexer_with_id(form.indexer_id).await
-    } else {
-        let cfg = crate::models::config::get_config(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        state
-            .client_for_nyaa_with_id(cfg.nyaa_download_client_id)
-            .await
-    };
-    let (client, dispatch_client_id) = resolved.ok_or((
-        axum::http::StatusCode::BAD_REQUEST,
-        "Download client not configured".to_string(),
-    ))?;
-
     let info_hash = if !form_hash.is_empty() {
         form_hash
     } else {
         crate::services::nyaa::extract_hash(&form.url)
     };
+    // The client downloading it already, else the indexer's pin, else (no
+    // `indexer_id` means Nyaa) the Nyaa pin, else the default.
+    let (client, dispatch_client_id) = state
+        .client_for_pick(&info_hash, form.indexer_id)
+        .await
+        .map_err(|why| (axum::http::StatusCode::BAD_REQUEST, why))?;
     // Not `AheadGrab`, deliberately: the series is only resolved below,
     // which can add one to the library, and that must not happen for a
     // release the client then refuses.
@@ -958,12 +956,35 @@ pub async fn grab_release(
     // nzo_id), never the pre-add hash, or a SAB grab never imports.
     let title = form.title.clone().unwrap_or_default();
     let is_batch = form.is_batch.unwrap_or(false);
+    let posted = form
+        .posted
+        .as_deref()
+        .and_then(|day| crate::services::datetime::parse_date(day.get(..10)?));
     let hash = canonical_id.clone();
+    // Not an OK: the download runs with nothing to import it. Sent again, the
+    // release is found in the client and only recorded.
+    let not_saved = |e: String| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "The download started, but Ryokan could not save the grab. Grab it again. ({e})"
+            ),
+        )
+    };
     let mut link_outcome: Option<crate::services::library_link::LibraryLinkOutcome> = None;
     if !title.is_empty() && !hash.is_empty() {
-        let outcome =
-            crate::services::library_link::resolve_or_add_series_for_grab(&state, &title, is_batch)
-                .await;
+        let being_added =
+            crate::services::library_link::wait_for_named_adds(&state.db, &title).await;
+        let outcome = crate::services::library_link::resolve_or_add_series_for_grab(
+            &state,
+            &title,
+            is_batch,
+            crate::services::library_link::ReleaseFiles::InClient {
+                client: &*client,
+                hash: &hash,
+            },
+        )
+        .await;
 
         // Only the three linked outcomes record a grab. The rest are
         // logged.
@@ -984,6 +1005,19 @@ pub async fn grab_release(
                     &outcome,
                     crate::services::library_link::LibraryLinkOutcome::AutoAdded { .. }
                 );
+                let being_added = being_added.contains(&series.id);
+                let read_later = being_added
+                    && !crate::services::grab_commit::is_its_one_episode(series, episode_numbers);
+                let mut episode_numbers = episode_numbers.clone();
+                if read_later {
+                    episode_numbers.clear();
+                } else if episode_numbers.is_empty() && !is_batch {
+                    episode_numbers = crate::services::grab_commit::episodes_by_day(
+                        &state.db, series, &title, posted,
+                    )
+                    .await;
+                }
+                let episode_numbers = &episode_numbers[..];
                 let grab_id = crate::models::grabbed_torrents::record_grab(
                     &state.db,
                     &hash,
@@ -993,13 +1027,16 @@ pub async fn grab_release(
                     is_batch,
                 )
                 .await
-                .ok()
-                .flatten();
+                .map_err(|e| not_saved(e.to_string()))?;
                 // Misgrab guardrails: keep the URL so Restore can re-add a removed grab.
                 if let Some(gid) = grab_id {
                     let _ =
                         crate::models::grabbed_torrents::set_source_url(&state.db, gid, &form.url)
                             .await;
+                    if let Some(day) = posted {
+                        let _ =
+                            crate::models::grabbed_torrents::set_posted(&state.db, gid, day).await;
+                    }
                 }
                 if let Some(gid) = grab_id {
                     let _ = crate::models::grabbed_torrents::set_download_client(
@@ -1052,6 +1089,22 @@ pub async fn grab_release(
                     )
                     .await;
                 }
+                if read_later && let Some(grab_id) = grab_id {
+                    let grab = crate::services::library_add::HeldGrab {
+                        grab_id,
+                        picked: None,
+                        joined: false,
+                        tags: crate::services::auto_expand::AutoExpandGrabContext {
+                            classification: classification.clone(),
+                            release_group: String::new(),
+                            size_bytes: 0,
+                        },
+                    };
+                    crate::services::library_add::read_episodes_when_known(
+                        &state.db, series.id, grab,
+                    )
+                    .await;
+                }
 
                 let action = if was_added {
                     "auto-added series and linked"
@@ -1072,59 +1125,32 @@ pub async fn grab_release(
                 )
                 .await;
 
-                // A batch gets auto-expand once the client lists its files
-                // (up to 180 s, hence the spawn). Not for a MAL-only series
-                // (negative id): there is no AniList graph to walk.
-                if is_batch
-                    && series.anilist_id > 0
+                // `Show [BD]` doesn't read as a pack and may be one. Not a
+                // pack of a series whose place in its franchise is not known
+                // yet: the import splits it.
+                if (is_batch || episode_numbers.is_empty())
+                    && !being_added
                     && let Some(grab_id) = grab_id
+                    && client.protocol() == "torrent"
+                    && crate::models::grabbed_torrents::owe_split(&state.db, grab_id)
+                        .await
+                        .is_ok()
                 {
-                    let db_expand = state.db.clone();
-                    let client_expand = client.clone();
-                    let hash_expand = hash.clone();
-                    let title_expand = title.clone();
-                    let series_id_expand = series.id;
-                    let provider_id_expand = series.anilist_id;
-                    let ep_list_expand = episode_numbers.clone();
-                    let classification_expand = classification.clone();
-                    tokio::spawn(async move {
-                        let detail = match crate::models::metadata_cache::get_by_provider_id(
-                            &db_expand,
-                            provider_id_expand,
-                        )
-                        .await
-                        {
-                            Ok(Some(row)) => row.detail,
-                            _ => return,
-                        };
-                        let files = match crate::services::download_client::wait_for_files(
-                            &*client_expand,
-                            &hash_expand,
-                            std::time::Duration::from_secs(180),
-                        )
-                        .await
-                        {
-                            Ok(files) => files,
-                            Err(_) => return,
-                        };
-                        let filenames: Vec<String> = files.into_iter().map(|f| f.name).collect();
-                        let ctx = crate::services::auto_expand::AutoExpandGrabContext {
-                            classification: classification_expand,
+                    crate::services::auto_expand::split_pack_when_listed(
+                        &state.db,
+                        &client,
+                        &hash,
+                        None,
+                        series.id,
+                        episode_numbers,
+                        grab_id,
+                        &title,
+                        crate::services::auto_expand::AutoExpandGrabContext {
+                            classification: classification.clone(),
                             release_group: String::new(),
                             size_bytes: 0,
-                        };
-                        crate::services::auto_expand::expand_from_files(
-                            &db_expand,
-                            &filenames,
-                            &detail,
-                            series_id_expand,
-                            &ep_list_expand,
-                            grab_id,
-                            &title_expand,
-                            &ctx,
-                        )
-                        .await;
-                    });
+                        },
+                    );
                 }
             }
             crate::services::library_link::LibraryLinkOutcome::AmbiguousMatch {
@@ -1171,8 +1197,12 @@ pub async fn grab_release(
                 )
                 .await;
             }
-            // The resolver has logged the failure with its reason.
-            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. } => {}
+            crate::services::library_link::LibraryLinkOutcome::SeriesNotSaved { error } => {
+                return Err(not_saved(error.clone()));
+            }
+            // The resolver has logged these with the reason.
+            crate::services::library_link::LibraryLinkOutcome::HoldsMore { .. }
+            | crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. } => {}
             crate::services::library_link::LibraryLinkOutcome::NoMatch { parsed_title } => {
                 logger::info(
                     &state.db,
@@ -1225,6 +1255,7 @@ pub async fn grab_release(
             al_title,
             ..
         })
+        | Some(crate::services::library_link::LibraryLinkOutcome::HoldsMore { al_title })
         | Some(crate::services::library_link::LibraryLinkOutcome::AutoAddDisabled {
             al_title,
             ..
@@ -1234,18 +1265,18 @@ pub async fn grab_release(
             ..
         }) => Some(al_title.clone()),
         Some(
-            crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. }
+            crate::services::library_link::LibraryLinkOutcome::SeriesNotSaved { .. }
+            | crate::services::library_link::LibraryLinkOutcome::SearchFailed { .. }
             | crate::services::library_link::LibraryLinkOutcome::NoMatch { .. },
         )
         | None => None,
     };
     let detail = match &link_outcome {
         Some(crate::services::library_link::LibraryLinkOutcome::AmbiguousMatch {
-            parsed_title,
             al_title,
+            ..
         }) => Some(format!(
-            "Parsed \"{}\" matched AL \"{}\" but tokens did not overlap",
-            parsed_title, al_title
+            "The closest match, \"{al_title}\", may be a different series"
         )),
         Some(crate::services::library_link::LibraryLinkOutcome::AutoAddDisabled {
             al_title,
@@ -1279,43 +1310,6 @@ pub async fn grab_release(
     })))
 }
 
-/// Set on `/api/torrents` when some, but not all, download clients
-/// failed to list: the percent-encoded notice the Downloads page shows
-/// above the rows that did load.
-pub const QUEUE_WARNING_HEADER: &str = "x-ryokan-queue-warning";
-
-#[utoipa::path(
-    get,
-    path = "/api/torrents",
-    tag = "Downloads",
-    summary = "List active torrents",
-    description = "Returns the queue of every configured download client. When one client fails and another answers, the list holds what answered and the `X-Ryokan-Queue-Warning` response header carries a percent-encoded notice naming the client that failed. When no client answers the response is 502 with that notice as its body: an empty list would read as an empty queue.",
-    responses(
-        (status = 200, description = "Torrent list", body = Vec<crate::services::download_client::DownloadItem>),
-        (status = 400, description = "Download client not configured"),
-        (status = 502, description = "No download client could be reached"),
-    ),
-)]
-pub async fn get_torrents(State(state): State<AppState>) -> Response {
-    // The queue tab's own loader, so the page and its poll agree.
-    let loaded = crate::handlers::downloads::load_queue(&state).await;
-    if loaded.nothing_loaded {
-        let status = if state.download_clients.read().await.clients.is_empty() {
-            axum::http::StatusCode::BAD_REQUEST
-        } else {
-            axum::http::StatusCode::BAD_GATEWAY
-        };
-        return (status, loaded.error).into_response();
-    }
-    let mut response = Json(loaded.items).into_response();
-    if !loaded.error.is_empty()
-        && let Ok(value) = axum::http::HeaderValue::from_str(&urlencoding::encode(&loaded.error))
-    {
-        response.headers_mut().insert(QUEUE_WARNING_HEADER, value);
-    }
-    response
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1336,6 +1330,7 @@ mod tests {
                     info_hash: Some(bad.clone()),
                     is_batch: None,
                     indexer_id: None,
+                    posted: None,
                 }),
             )
             .await;
@@ -1359,6 +1354,7 @@ mod page_tests {
 
     fn result(title: &str, score: i32) -> nyaa::SearchResult {
         nyaa::SearchResult {
+            usenet: None,
             match_provenance: None,
             title: title.to_string(),
             link: "https://nyaa.si/view/1".to_string(),

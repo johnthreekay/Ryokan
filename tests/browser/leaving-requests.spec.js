@@ -175,11 +175,8 @@ test('view_recycle_bin_pressed_while_the_grid_is_redrawn_leaves_no_error_toast',
   await page.locator('#bulk-delete-confirm-btn').click();
   await page.locator('#ryokan-toast-stack button', { hasText: 'View recycle bin' }).click();
   await page.waitForURL('**/library/recycle');
-  // The fixture app does not mount the recycle page, so the stored
-  // toasts are read on the next page that has the shell.
   redraws = false;
-  await page.goto('/wanted');
-  await expectNoFailureOn(page, '#wanted-list');
+  await expectNoFailureOn(page, '#recycle-page');
 });
 
 // A navigation that started and didn't happen (a 204). Firefox has ended

@@ -13,8 +13,14 @@
 //!    selection, or every file, and deletes the row. It never deletes the
 //!    torrent: the user pressed Grab, so they want the release.
 //!
+//! In both the row outlives a grab whose own row could not be written: it is
+//! all that says the running torrent is a grab ([`note_started`]).
+//!
 //! Only `handlers::grab::grab_cancel` and the sweep's "metadata never
 //! arrived" fallback delete the torrent itself.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
 
 use sqlx::{FromRow, SqlitePool};
 
@@ -24,6 +30,12 @@ use sqlx::{FromRow, SqlitePool};
 /// leaves room for two slowed beats to go missing. With the 1-minute sweep
 /// tick, a gone browser's preview commits about 3.5 minutes later at worst.
 pub const HEARTBEAT_TTL_SECS: i64 = 150;
+
+/// Previews whose torrent runs, by id, with the files it was started with.
+///
+/// In memory, since it matters when the database takes no write. Lost in a
+/// restart, the sweep starts the torrent over with the same files.
+static STARTED: LazyLock<Mutex<HashMap<String, Vec<usize>>>> = LazyLock::new(Default::default);
 
 #[derive(Debug, Clone, FromRow)]
 // Not every loaded column has a reader outside tests.
@@ -273,6 +285,31 @@ pub async fn bump_heartbeat(db: &SqlitePool, preview_id: &str) -> Result<bool, S
     Ok(result.rows_affected() > 0)
 }
 
+/// The client took `wanted` and runs the torrent: until the row is gone, a
+/// sweep that finds it has only the grab to record.
+pub fn note_started(preview_id: &str, wanted: &[usize]) {
+    STARTED
+        .lock()
+        .unwrap()
+        .insert(preview_id.to_string(), wanted.to_vec());
+}
+
+/// Whether the torrent was started with exactly these files. A picker opened
+/// on the preview since may have left others.
+pub fn was_started(preview_id: &str, wanted: &[usize]) -> bool {
+    STARTED
+        .lock()
+        .unwrap()
+        .get(preview_id)
+        .is_some_and(|files| files == wanted)
+}
+
+/// The torrent is taken out of the client: a sweep that still finds the row
+/// has no running torrent to record a grab for.
+pub fn forget_started(preview_id: &str) {
+    STARTED.lock().unwrap().remove(preview_id);
+}
+
 /// Drop the row, once the confirm, cancel or sweep outcome has landed.
 pub async fn delete(db: &SqlitePool, preview_id: &str) -> Result<(), String> {
     sqlx::query("DELETE FROM pending_grabs WHERE preview_id = ?")
@@ -280,6 +317,7 @@ pub async fn delete(db: &SqlitePool, preview_id: &str) -> Result<(), String> {
         .execute(db)
         .await
         .map_err(|e| format!("failed to delete pending grab: {}", e))?;
+    forget_started(preview_id);
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-// System > Misgrabs. Restore and Dismiss are plain hx-post rows: success
+// Activity > Misgrabs. Restore and Dismiss are plain hx-post rows: success
 // is an empty 200 that swaps the row away, with the outcome in an
 // HX-Trigger event that one listener toasts (and shows the empty state
 // once the table drains). A failure comes back with HX-Reswap: none, so

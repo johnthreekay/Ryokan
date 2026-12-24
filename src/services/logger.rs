@@ -1,7 +1,11 @@
 use sqlx::SqlitePool;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 use crate::models::log::{self, LogCategory, LogLevel};
+use crate::process_wide::ProcessWide;
 
 /// Minimum `LogLevel::severity()` written to the `logs` table (default
 /// Info, 2). The console is filtered by `RUST_LOG` alone.
@@ -61,15 +65,14 @@ pub async fn info(db: &SqlitePool, category: LogCategory, message: &str, detail:
     log(db, LogLevel::Info, category, message, detail).await;
 }
 
+/// When each key of [`first_in_window`] was last let through.
+static SEEN: ProcessWide<Mutex<HashMap<String, Instant>>> = ProcessWide::new(Default::default);
+
 /// True the first time `key` is seen in each `window`. For log lines an
 /// unauthenticated client can repeat in a loop (a wrong scoped API key, a
 /// throttled login), each of which would otherwise be a database row.
 /// Past 4096 keys the expired ones are dropped, then all of them.
 pub fn first_in_window(key: &str, window: std::time::Duration) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
-    use std::time::Instant;
-    static SEEN: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
     let mut seen = SEEN.lock().unwrap();
     let now = Instant::now();
     if seen.len() > 4096 {
@@ -85,6 +88,11 @@ pub fn first_in_window(key: &str, window: std::time::Duration) -> bool {
             true
         }
     }
+}
+
+#[cfg(feature = "test-support")]
+pub fn clear_windows_for_tests() {
+    SEEN.lock().unwrap().clear();
 }
 
 pub async fn warn(db: &SqlitePool, category: LogCategory, message: &str, detail: &str) {

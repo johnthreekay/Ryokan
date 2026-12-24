@@ -1,13 +1,23 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, RwLock};
 
+use crate::process_wide::ProcessWide;
+use crate::services::numbering::TagSeason;
+
+mod season_request;
+pub use season_request::{
+    AskedEpisodes, EpisodePart, RequestedEntry, RequestedSeasons, SeasonNumbers,
+    entries_of_seasons, season_numbers,
+};
+
 /// The zstd copy of the JSON (1.7 MB against 9.4 MB; it changes almost
 /// daily). `v3` is the schema `parse_bytes` reads.
-const MAPPINGS_URL_DEFAULT: &str =
-    "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.json.zst";
+const MAPPINGS_URL_DEFAULT: &str = crate::services::provider_address(
+    "https://github.com/anibridge/anibridge-mappings/releases/download/v3/mappings.json.zst",
+);
 
 /// The download URL, overridable by `RYOKAN_ANIBRIDGE_MAPPINGS_URL`.
 /// Re-read on every call so tests can flip it per fixture.
@@ -115,13 +125,13 @@ fn read_disk_cache_unconditional() -> Option<Vec<u8>> {
 }
 
 /// The loaded mappings. Downloads are serialized by `DOWNLOAD_LOCK`.
-static CACHE: LazyLock<RwLock<Option<CacheState>>> = LazyLock::new(|| RwLock::new(None));
+static CACHE: ProcessWide<RwLock<Option<CacheState>>> = ProcessWide::new(|| RwLock::new(None));
 
 /// Set by a process that loads the mappings ([`expect_mappings`]). There,
 /// tables not in yet mean "unknown", not "unmapped"
 /// ([`tvdb_placements_if_loaded`]). A process that never loads them (a
 /// test, a one-shot command) has none to wait for.
-static EXPECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EXPECTED: ProcessWide<std::sync::atomic::AtomicBool> = ProcessWide::new(Default::default);
 
 /// Say that this process loads the mappings. Called before the load and
 /// the background tasks start.
@@ -133,8 +143,8 @@ static DOWNLOAD_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// When the last download failed, cleared by the next success. With no
 /// usable copy every shim request calls `ensure_loaded`; this keeps that to
 /// one attempt a minute.
-static LAST_FAILED_DOWNLOAD: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
+static LAST_FAILED_DOWNLOAD: ProcessWide<std::sync::Mutex<Option<std::time::Instant>>> =
+    ProcessWide::new(Default::default);
 const DOWNLOAD_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 fn download_failed_recently() -> bool {
@@ -175,13 +185,14 @@ pub struct AnimeIds {
 struct MappingCache {
     /// (TMDB show ID, season) → entries. Season 0 is the show's Specials.
     tmdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
-    /// TMDB movie ID → entries, lowest AniList id first. TMDB numbers
+    /// TMDB movie ID → the entries that are that film ([`settle_films`]),
+    /// lowest AniList id first. TMDB numbers
     /// movies and shows separately (`tmdb_movie:128` is Princess Mononoke,
     /// `tmdb_show:128` some series), so this is its own table and the
     /// Radarr shim's only one.
     tmdb_movie_to_anime: HashMap<i64, Vec<AnimeIds>>,
-    /// AniList ID → TMDB movie ID, the lowest when the mappings pair
-    /// the entry with several.
+    /// AniList ID → TMDB movie ID: one the entry's own record names, the
+    /// lowest of several.
     anilist_to_tmdb_movie: HashMap<i64, i64>,
     /// MAL ID → TMDB movie ID, the same for MAL-only rows.
     mal_to_tmdb_movie: HashMap<i64, i64>,
@@ -189,13 +200,16 @@ struct MappingCache {
     tvdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
     anilist_to_tmdb: HashMap<i64, i64>,
     mal_to_tmdb: HashMap<i64, i64>,
-    /// MAL ID → AniList ID, from entries that pair both. Lets the
-    /// watch-list sync file a MAL list entry under its AniList id rather
-    /// than the negative MAL sentinel.
+    /// MAL ID → AniList ID ([`IdPairs`]). Lets the watch-list sync file a
+    /// MAL list entry under its AniList id rather than the negative MAL
+    /// sentinel.
     mal_to_anilist: HashMap<i64, i64>,
     /// Episode-level TMDB season ↔ AniList spans, composed at load time
     /// from the entries' range maps.
     tmdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
+    /// The same for TVDB's seasons, which is how Sonarr numbers a library.
+    /// The spans' `tmdb_*` fields hold TVDB's numbers.
+    tvdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
     /// AniList ID → (TVDB show ID, TVDB season): what the Sonarr shim
     /// reports as a series' `tvdbId`. Seerr resolves every series the
     /// shim lists by TVDB id, so a TMDB id there named another show.
@@ -209,17 +223,25 @@ struct MappingCache {
     /// AniDB anime ID → every AniList entry paired with it, ascending.
     /// AniDB and AniList split shows differently, so it is a set.
     anidb_to_anilist: HashMap<i64, Vec<i64>>,
+    /// AniList ID → the episode count AniList gives an entry whose
+    /// episode 0 it counts ([`CacheBuilder::leave_out_episode_zero`]).
+    counted_with_zero: HashMap<i64, i32>,
+    /// Which seasons of a show hold which episodes of an entry, on TMDB
+    /// and TVDB: what a request for a season is answered from.
+    seasons: season_request::SeasonIndex,
 }
 
 /// Where an AniList entry sits on TVDB: show, season, and the offset
 /// from the entry's episode numbers to the season's (`episode_offset`
-/// 1: AniList episode 1 is `s06e02`). The offset is `None` when the
-/// mappings name the season without a usable episode range.
+/// 1: AniList episode 1 is `s06e02`). `last` is the last of the season's
+/// episodes it holds, `None` when the mappings don't know its end. Both are
+/// `None` when they name the season without a usable episode range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TvdbPlacement {
     pub tvdb_id: i64,
     pub season: i32,
     pub episode_offset: Option<i32>,
+    pub last: Option<i32>,
 }
 
 /// Record `tvdb` for `id`, keeping the first one seen unless that one
@@ -251,6 +273,12 @@ pub struct EpisodeSpan {
 }
 
 impl EpisodeSpan {
+    /// Whether the mappings give the run no end (`"41-"`) and no other
+    /// entry's follows it.
+    pub fn is_open(&self) -> bool {
+        self.tmdb_end - self.tmdb_start > 10_000
+    }
+
     /// AniList episode for TMDB episode `ep`, when this span covers it.
     pub fn anilist_episode(&self, ep: i32) -> Option<i32> {
         (self.tmdb_start..=self.tmdb_end)
@@ -343,6 +371,16 @@ pub async fn ensure_loaded() -> bool {
         return true;
     }
     false
+}
+
+/// Wait for the mappings in a process that loads them ([`expect_mappings`]).
+/// For work that starts with the process and stores what it reads through
+/// them: tables not in yet correct nothing, and look the same as tables with
+/// nothing to correct. A load that fails is not waited for again.
+pub async fn wait_if_expected() {
+    if EXPECTED.load(std::sync::atomic::Ordering::Relaxed) {
+        ensure_loaded().await;
+    }
 }
 
 /// Parse on a blocking thread: about 0.3 s of CPU on the real file.
@@ -493,6 +531,15 @@ pub async fn tmdb_episode_spans(tmdb_id: i64, season: i32) -> Vec<EpisodeSpan> {
         .unwrap_or_default()
 }
 
+/// [`tmdb_episode_spans`] for one TVDB season.
+pub async fn tvdb_episode_spans(tvdb_id: i64, season: i32) -> Vec<EpisodeSpan> {
+    let cache = CACHE.read().await;
+    cache
+        .as_ref()
+        .and_then(|c| c.data.tvdb_episode_spans.get(&(tvdb_id, season)).cloned())
+        .unwrap_or_default()
+}
+
 /// Every TVDB season an AniList entry sits in, with its episode offset
 /// there when known. Empty when the entry isn't in the mappings.
 pub async fn tvdb_placements(anilist_id: i64) -> Vec<TvdbPlacement> {
@@ -550,6 +597,45 @@ pub async fn season_at_offset(anilist_id: i64, offset: i32) -> Option<Option<i32
             })
             .map(|p| p.season),
     )
+}
+
+/// The TVDB season `anilist_id` starts part-way into: the one the mappings
+/// place it `offset` episodes into, else the only one they place it in.
+/// `Some(None)` when that is the season's own start, or with several to
+/// choose from. `None` when the mappings aren't loaded.
+pub async fn tag_season(anilist_id: i64, offset: i32) -> Option<Option<TagSeason>> {
+    let cache = CACHE.read().await;
+    let data = &cache.as_ref()?.data;
+    let placed: Vec<TvdbPlacement> = data
+        .anilist_tvdb_placements
+        .get(&anilist_id)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.season > 0)
+        .copied()
+        .collect();
+    let at_the_offset = placed.iter().find(|p| p.episode_offset == Some(offset));
+    let only = match placed.as_slice() {
+        [only] => Some(only),
+        _ => None,
+    };
+    Some(at_the_offset.or(only).and_then(|p| {
+        Some(TagSeason {
+            season: p.season,
+            prior: p.episode_offset.filter(|prior| *prior > 0)?,
+        })
+    }))
+}
+
+/// The entries whose episode 0 AniList counts, each with that count: one
+/// more than the numbers its releases, MAL and TVDB give it. Empty while
+/// the mappings are not loaded.
+pub async fn counted_with_zero() -> HashMap<i64, i32> {
+    let cache = CACHE.read().await;
+    cache
+        .as_ref()
+        .map(|c| c.data.counted_with_zero.clone())
+        .unwrap_or_default()
 }
 
 /// The AniList entries the mappings pair AniDB anime `aid` with,
@@ -739,12 +825,21 @@ pub async fn seed_mal_to_anilist_for_tests(pairs: &[(i64, i64)]) {
     *w = Some(CacheState { data });
 }
 
-/// Test-only: drop the cache, and forget a failed download so the next
-/// `ensure_loaded` tries again.
+/// Test-only: replace the cache with what `json` builds, in the mappings
+/// file's own shape.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_mappings_for_tests(json: &str) {
+    let data = parse_bytes(json.as_bytes()).expect("mappings JSON");
+    *CACHE.write().await = Some(CacheState { data });
+}
+
+/// Test-only: drop the cache, expect no load, and forget a failed download
+/// so the next `ensure_loaded` tries again.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn clear_cache_for_tests() {
     let mut w = CACHE.write().await;
     *w = None;
+    EXPECTED.store(false, std::sync::atomic::Ordering::Relaxed);
     note_download(true);
 }
 
@@ -894,30 +989,119 @@ pub async fn seed_tmdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64
     *w = Some(CacheState { data });
 }
 
-/// Serializes tests that replace the process-wide cache under plain
-/// `cargo test` (threads, not nextest's processes). Hold it from the seed
-/// to the last read.
+/// Test-only: add the MAL ids of seeded entries, each `(mal_id,
+/// anilist_id)`, with the TMDB show the entry has. Like
+/// [`seed_tmdb_movies_for_tests`] it adds to whatever is seeded.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_mal_ids_for_tests(pairs: &[(i64, i64)]) {
+    let mut w = CACHE.write().await;
+    let data = &mut w
+        .get_or_insert_with(|| CacheState {
+            data: MappingCache::default(),
+        })
+        .data;
+    for &(mal, al) in pairs {
+        data.mal_to_anilist.insert(mal, al);
+        if let Some(&show) = data.anilist_to_tmdb.get(&al) {
+            data.mal_to_tmdb.insert(mal, show);
+        }
+    }
+}
+
+/// Test-only: add TVDB episode spans, each `(tvdb_id, season, tvdb_start,
+/// tvdb_end, anilist_id, anilist_start)`, to what is seeded already.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn add_tvdb_episode_spans_for_tests(spans: &[(i64, i32, i32, i32, i64, i32)]) {
+    let mut w = CACHE.write().await;
+    let data = &mut w
+        .get_or_insert_with(|| CacheState {
+            data: MappingCache::default(),
+        })
+        .data;
+    for &(tvdb_id, season, start, end, anilist_id, anilist_start) in spans {
+        note_tvdb(&mut data.anilist_to_tvdb, anilist_id, (tvdb_id, season));
+        let placements = data.anilist_tvdb_placements.entry(anilist_id).or_default();
+        placements.push(TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: Some(start - anilist_start),
+            last: Some(end),
+        });
+        let of_season = data
+            .tvdb_episode_spans
+            .entry((tvdb_id, season))
+            .or_default();
+        of_season.push(EpisodeSpan {
+            tmdb_start: start,
+            tmdb_end: end,
+            anilist_id,
+            anilist_start,
+        });
+        of_season.sort_by_key(|s| s.tmdb_start);
+    }
+}
+
+/// Serializes the integration tests that replace the process-wide cache under
+/// plain `cargo test` (threads, not nextest's processes). Hold it from the
+/// seed to the last read. A unit test has a cache of its own.
 #[cfg(any(test, feature = "test-support"))]
 pub static TEST_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Test-only: replace the cache with TVDB placements, each `(anilist_id,
-/// tvdb_id, season, episode_offset)`, and nothing else.
+/// tvdb_id, season, episode_offset)`, the TVDB id table that agrees with
+/// them, and nothing else. Where they end is not known.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn seed_tvdb_placements_for_tests(placements: &[(i64, i64, i32, Option<i32>)]) {
+    seed_placements(placements.iter().map(|&(id, tvdb_id, season, offset)| {
+        let placement = TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: offset,
+            last: None,
+        };
+        (id, placement)
+    }))
+    .await;
+}
+
+/// The same for entries that hold all of `first..=last` of the season,
+/// each `(anilist_id, tvdb_id, season, first, last)`.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_tvdb_ranges_for_tests(ranges: &[(i64, i64, i32, i32, i32)]) {
+    seed_placements(ranges.iter().map(|&(id, tvdb_id, season, first, last)| {
+        let placement = TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: Some(first - 1),
+            last: Some(last),
+        };
+        (id, placement)
+    }))
+    .await;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn seed_placements(placements: impl Iterator<Item = (i64, TvdbPlacement)>) {
     let mut anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>> = HashMap::new();
-    for &(anilist_id, tvdb_id, season, episode_offset) in placements {
+    let mut tvdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>> = HashMap::new();
+    for (anilist_id, placement) in placements {
+        let entries = tvdb_to_anime
+            .entry((placement.tvdb_id, placement.season))
+            .or_default();
+        if !entries.iter().any(|e| e.anilist_id == Some(anilist_id)) {
+            entries.push(AnimeIds {
+                anilist_id: Some(anilist_id),
+                mal_id: None,
+            });
+        }
         anilist_tvdb_placements
             .entry(anilist_id)
             .or_default()
-            .push(TvdbPlacement {
-                tvdb_id,
-                season,
-                episode_offset,
-            });
+            .push(placement);
     }
     let data = MappingCache {
         tmdb_to_anime: HashMap::new(),
-        tvdb_to_anime: HashMap::new(),
+        tvdb_to_anime,
         anilist_to_tmdb: HashMap::new(),
         mal_to_tmdb: HashMap::new(),
         mal_to_anilist: HashMap::new(),
@@ -1214,26 +1398,261 @@ async fn download_parse_and_persist(tables_loaded: bool) -> Result<Download, Str
 ///   "tmdb_show:45790:s1" → { "anilist:14719": {...}, "tvdb_show:262954:s1": {...} }
 ///   "anilist:14719"       → { "tmdb_show:45790:s1": {...}, "tvdb_show:262954:s1": {...} }
 ///
-/// Every entry pairs its show ids with its AniList / MAL ids, whichever
-/// side is the key. Entries are added in file order, which the first-seen
-/// rules depend on.
+/// Every record ties its show ids to the AniList / MAL ids it names,
+/// whichever side is the key. Records are added in file order, which the
+/// first-seen rules depend on.
+///
+/// An entry here is one number: its AniList id, or `-mal_id` for a MAL id.
+/// Which MAL ids are an AniList entry's is only known once every record is
+/// in, so `finish` pairs them.
 #[derive(Default)]
 struct CacheBuilder {
-    tmdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
-    tvdb_to_anime: HashMap<(i64, i32), Vec<AnimeIds>>,
+    tmdb_to_anime: HashMap<(i64, i32), Vec<i64>>,
+    tvdb_to_anime: HashMap<(i64, i32), Vec<(i64, Standing)>>,
     anilist_to_tmdb: HashMap<i64, i64>,
     mal_to_tmdb: HashMap<i64, i64>,
-    mal_to_anilist: HashMap<i64, i64>,
+    // (MAL, AniList), by the kind of record that says so: see `IdPairs`.
+    own_pairs: HashSet<(i64, i64)>,
+    season_pairs: HashSet<(i64, i64)>,
+    lone_pairs: HashSet<(i64, i64)>,
+    // (TVDB show, MAL id): see `mal_ids_on_own_episodes`.
+    mal_specials: HashSet<(i64, i64)>,
+    // (MAL, AniList) where the MAL entry is the AniList entry's episode 1
+    // alone: for a season, an episode 0 that AniList counts.
+    mal_first_episodes: HashSet<(i64, i64)>,
     tmdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
+    tvdb_episode_spans: HashMap<(i64, i32), Vec<EpisodeSpan>>,
     anilist_to_tvdb: HashMap<i64, (i64, i32)>,
     mal_to_tvdb: HashMap<i64, (i64, i32)>,
     anilist_tvdb_placements: HashMap<i64, Vec<TvdbPlacement>>,
     // Seasons an entry is named in, for placements no span covers.
     anilist_tvdb_seasons: HashMap<i64, Vec<(i64, i32)>>,
+    // Entries whose episode 2 is a TVDB season's first, each with the
+    // show, the season and the season's number of its last episode.
+    anilist_from_second: Vec<(i64, i64, i32, i32)>,
     anidb_to_anilist: HashMap<i64, Vec<i64>>,
-    tmdb_movie_to_anime: HashMap<i64, Vec<AnimeIds>>,
+    tmdb_movie_to_anime: HashMap<i64, Vec<i64>>,
     anilist_to_tmdb_movie: HashMap<i64, i64>,
     mal_to_tmdb_movie: HashMap<i64, i64>,
+    // `(movie, entry)` for each movie an entry's own record names, the
+    // entry as its AniList id or `-mal_id`.
+    own_films: HashSet<(i64, i64)>,
+    seasons: season_request::SeasonIndex,
+}
+
+/// What a record that names an entry and a TVDB season says about the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Standing {
+    /// Nothing: a TMDB season that spans several TVDB seasons names every
+    /// entry beside each of them.
+    Beside,
+    /// The entry's AniDB, MAL or film record puts it there. Counts for an
+    /// entry the show's own records place nowhere.
+    Related,
+    /// The entry belongs there.
+    Placed,
+}
+
+impl Standing {
+    fn of(source_key: &str, entry: i64, season: i32) -> Self {
+        // A request carries TMDB's season numbers or TVDB's, depending on
+        // Seerr's settings, and doesn't say which. So a TMDB season's
+        // entries stand under the TVDB season of the same number: season 1
+        // is every cour TMDB merged into it, season 2 only its own.
+        if let Some((_, tmdb_season)) = parse_show_id(source_key, "tmdb_show") {
+            return if tmdb_season == season {
+                Self::Placed
+            } else {
+                Self::Beside
+            };
+        }
+        let own = parse_show_id(source_key, "tvdb_show").is_some()
+            || parse_provider_id(source_key, "anilist") == Some(entry)
+            || parse_provider_id(source_key, "mal") == Some(-entry);
+        if own { Self::Placed } else { Self::Related }
+    }
+}
+
+/// Which MAL and AniList ids are the same entry.
+///
+/// A show's record lists several of both in no matching order, so ids are
+/// never paired by their position. An entry's own record (`anilist:<id>` or
+/// `mal:<id>`) says which are one, except where a TVDB season's record puts
+/// one of the two on the same episodes as another entry: the file has some
+/// neighboring cours swapped, and a wrong pair adds the wrong series. Such
+/// a MAL id is left unpaired, also from any other entry its records name,
+/// and is filed as a MAL-only entry. Ids no own record pairs are one where
+/// a record names just the two of them.
+#[derive(Default)]
+struct IdPairs {
+    mal_to_anilist: HashMap<i64, i64>,
+    anilist_to_mal: HashMap<i64, i64>,
+    /// MAL ids that belong to an AniList entry, the unpaired ones included.
+    not_mal_only: HashSet<i64>,
+}
+
+impl IdPairs {
+    fn new(
+        own: HashSet<(i64, i64)>,
+        season: HashSet<(i64, i64)>,
+        lone: HashSet<(i64, i64)>,
+    ) -> Self {
+        let (own_mal, own_anilist): (HashSet<i64>, HashSet<i64>) = own.iter().copied().unzip();
+        let (odd_mal, odd_anilist): (HashSet<i64>, HashSet<i64>) =
+            season.difference(&own).copied().unzip();
+        // Dropping only the contradicted pair would leave a MAL id that
+        // names two entries with the other one, as if it were sure.
+        let unsure_mal: HashSet<i64> = own
+            .iter()
+            .filter(|(mal, al)| odd_mal.contains(mal) || odd_anilist.contains(al))
+            .map(|(mal, _)| *mal)
+            .collect();
+        let lone: Vec<(i64, i64)> = lone
+            .into_iter()
+            .filter(|(mal, al)| !own_mal.contains(mal) && !own_anilist.contains(al))
+            .collect();
+        let mut pairs: Vec<(i64, i64)> = own
+            .into_iter()
+            .filter(|(mal, _)| !unsure_mal.contains(mal))
+            .chain(lone.iter().copied().filter(|(mal, al)| {
+                let naming_either = lone.iter().filter(|(m, a)| m == mal || a == al);
+                naming_either.count() == 1
+            }))
+            .collect();
+        // One entry on one side can be several on the other (a split MAL
+        // entry, a special AniList keeps in its season): the lowest id, the
+        // main entry, answers.
+        pairs.sort_unstable();
+        let mut ids = Self {
+            not_mal_only: own_mal,
+            ..Self::default()
+        };
+        for (mal, al) in pairs {
+            ids.not_mal_only.insert(mal);
+            ids.mal_to_anilist.entry(mal).or_insert(al);
+            ids.anilist_to_mal.entry(al).or_insert(mal);
+        }
+        ids
+    }
+
+    /// Whether an entry is a series of its own, not the MAL id of an
+    /// AniList entry.
+    fn stands_alone(&self, entry: i64) -> bool {
+        entry > 0 || !self.not_mal_only.contains(&-entry)
+    }
+
+    /// The entries of a film or a TMDB season, a MAL id as the AniList
+    /// entry it belongs to.
+    fn entries(&self, listed: Vec<i64>) -> Vec<AnimeIds> {
+        let mut entries: Vec<i64> = Vec::new();
+        for entry in listed {
+            let entry = match self.mal_to_anilist.get(&-entry) {
+                Some(al) => *al,
+                None if self.stands_alone(entry) => entry,
+                None => continue,
+            };
+            if !entries.contains(&entry) {
+                entries.push(entry);
+            }
+        }
+        entries.into_iter().map(|e| self.ids(e)).collect()
+    }
+
+    fn ids(&self, entry: i64) -> AnimeIds {
+        if entry > 0 {
+            AnimeIds {
+                anilist_id: Some(entry),
+                mal_id: self.anilist_to_mal.get(&entry).copied(),
+            }
+        } else {
+            AnimeIds {
+                anilist_id: None,
+                mal_id: Some(-entry),
+            }
+        }
+    }
+
+    /// The entries of each TVDB season, out of every entry a record names
+    /// beside it. A season none is placed in keeps them all, so that a
+    /// request for it doesn't fall back to a title search.
+    fn tvdb_seasons(
+        &self,
+        listed: HashMap<(i64, i32), Vec<(i64, Standing)>>,
+        mal_specials: &HashSet<(i64, i64)>,
+    ) -> HashMap<(i64, i32), Vec<AnimeIds>> {
+        let in_show: HashSet<(i64, i64)> = listed
+            .iter()
+            .flat_map(|((show, _), entries)| entries.iter().map(move |e| (*show, e)))
+            .filter(|(_, (_, standing))| *standing == Standing::Placed)
+            .map(|(show, (entry, _))| (show, *entry))
+            .collect();
+        let mut seasons = HashMap::new();
+        for ((show, season), mut entries) in listed {
+            entries.retain(|(entry, _)| self.stands_alone(*entry));
+            let belongs = |(entry, standing): &(i64, Standing)| match standing {
+                Standing::Placed => true,
+                Standing::Related => !in_show.contains(&(show, *entry)),
+                Standing::Beside => false,
+            };
+            if entries.iter().any(belongs) {
+                entries.retain(belongs);
+            }
+            // Beside an AniList entry, a MAL id nothing pairs is most likely
+            // that same show, and would be added a second time. Not among
+            // the Specials when it has episodes to itself: MAL lists many
+            // shorts and bonus episodes that AniList doesn't.
+            if entries.iter().any(|(entry, _)| *entry > 0) {
+                entries.retain(|(entry, _)| {
+                    *entry > 0 || (season == 0 && mal_specials.contains(&(show, -entry)))
+                });
+            }
+            if !entries.is_empty() {
+                let ids = entries.iter().map(|(entry, _)| self.ids(*entry)).collect();
+                seasons.insert((show, season), ids);
+            }
+        }
+        seasons
+    }
+}
+
+/// The (MAL, AniList) pairs a TVDB season's record puts on the same
+/// episodes, each the only one of its kind there.
+fn pairs_on_same_episodes(targets: &serde_json::Map<String, serde_json::Value>) -> Vec<(i64, i64)> {
+    let on = |provider: &str, episodes: &serde_json::Value| -> Option<i64> {
+        let mut ids = targets
+            .iter()
+            .filter(|(_, other)| *other == episodes)
+            .filter_map(|(key, _)| parse_provider_id(key, provider));
+        ids.next().filter(|_| ids.next().is_none())
+    };
+    targets
+        .iter()
+        .filter(|(key, _)| parse_provider_id(key, "mal").is_some())
+        .filter_map(|(_, episodes)| Some((on("mal", episodes)?, on("anilist", episodes)?)))
+        .collect()
+}
+
+/// The MAL ids a TVDB season's record puts on episodes it puts no AniList
+/// entry on. One without an episode there is not among them: it could be
+/// any of the entries.
+fn mal_ids_on_own_episodes(targets: &serde_json::Map<String, serde_json::Value>) -> Vec<i64> {
+    let ranges = |provider: &str| -> Vec<(i64, Vec<(i32, i32)>)> {
+        targets
+            .iter()
+            .filter_map(|(key, episodes)| {
+                let id = parse_provider_id(key, provider)?;
+                let on = episodes.as_object()?.keys();
+                Some((id, on.filter_map(|r| parse_episode_range(r)).collect()))
+            })
+            .collect()
+    };
+    let taken: Vec<(i32, i32)> = ranges("anilist").into_iter().flat_map(|(_, r)| r).collect();
+    let free = |(first, last): &(i32, i32)| !taken.iter().any(|(a, b)| a <= last && first <= b);
+    ranges("mal")
+        .into_iter()
+        .filter(|(_, on)| !on.is_empty() && on.iter().all(free))
+        .map(|(mal, _)| mal)
+        .collect()
 }
 
 impl CacheBuilder {
@@ -1248,18 +1667,27 @@ impl CacheBuilder {
             tvdb_to_anime,
             anilist_to_tmdb,
             mal_to_tmdb,
-            mal_to_anilist,
+            own_pairs,
+            season_pairs,
+            lone_pairs,
+            mal_specials,
+            mal_first_episodes,
             tmdb_episode_spans,
+            tvdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
             anilist_tvdb_placements,
             anilist_tvdb_seasons,
+            anilist_from_second,
             anidb_to_anilist,
             tmdb_movie_to_anime,
             anilist_to_tmdb_movie,
             mal_to_tmdb_movie,
+            own_films,
+            seasons,
         } = self;
 
+        seasons.add(source_key, target_obj);
         for (season, (tmdb, span)) in compose_episode_spans(source_key, target_obj, "tmdb_show") {
             tmdb_episode_spans
                 .entry((tmdb, season))
@@ -1272,11 +1700,25 @@ impl CacheBuilder {
                 tvdb_id,
                 season,
                 episode_offset: Some(span.tmdb_start - span.anilist_start),
+                last: (!span.is_open()).then_some(span.tmdb_end),
             };
             let list = anilist_tvdb_placements.entry(span.anilist_id).or_default();
-            if !list.contains(&placement) {
-                list.push(placement);
+            // One placement an offset: the sources can differ in how far
+            // they say it goes.
+            match list.iter_mut().find(|p| {
+                (p.tvdb_id, p.season, p.episode_offset)
+                    == (tvdb_id, season, placement.episode_offset)
+            }) {
+                Some(known) => known.last = known.last.zip(placement.last).map(|(a, b)| a.max(b)),
+                None => list.push(placement),
             }
+            if season > 0 && span.tmdb_start == 1 && span.anilist_start == 2 {
+                anilist_from_second.push((span.anilist_id, tvdb_id, season, span.tmdb_end));
+            }
+            tvdb_episode_spans
+                .entry((tvdb_id, season))
+                .or_default()
+                .push(span);
         }
 
         let all_keys: Vec<&str> = std::iter::once(source_key)
@@ -1340,116 +1782,224 @@ impl CacheBuilder {
                     seasons.push(pair);
                 }
             }
+            let is_first_episode = |episodes: &serde_json::Value| {
+                let ranges = episodes.as_object();
+                ranges.is_some_and(|r| r.keys().map(String::as_str).eq(["1"]))
+            };
+            let firsts = target_obj.iter().filter(|(_, e)| is_first_episode(e));
+            mal_first_episodes.extend(
+                firsts
+                    .filter_map(|(key, _)| parse_provider_id(key, "mal"))
+                    .map(|mal| (mal, al)),
+            );
         }
 
-        // Pair AniList and MAL ids by position.
-        let max_len = anilist_ids.len().max(mal_ids.len());
-        let anime_entries: Vec<AnimeIds> = (0..max_len)
-            .map(|i| AnimeIds {
-                anilist_id: anilist_ids.get(i).copied(),
-                mal_id: mal_ids.get(i).copied(),
-            })
-            .collect();
-
-        // Here, not in the show loops: some entries pair AniList and MAL
-        // without naming a show.
-        for ids in &anime_entries {
-            if let (Some(al), Some(m)) = (ids.anilist_id, ids.mal_id) {
-                mal_to_anilist.insert(m, al);
+        let own_record = ["anilist", "mal"]
+            .iter()
+            .any(|provider| parse_provider_id(source_key, provider).is_some());
+        if own_record {
+            for &mal in &mal_ids {
+                own_pairs.extend(anilist_ids.iter().map(|al| (mal, *al)));
+            }
+        } else if let ([al], [mal]) = (anilist_ids.as_slice(), mal_ids.as_slice()) {
+            lone_pairs.insert((*mal, *al));
+        }
+        if let Some((show, season)) = parse_show_id(source_key, "tvdb_show") {
+            season_pairs.extend(pairs_on_same_episodes(target_obj));
+            if season == 0 {
+                let alone = mal_ids_on_own_episodes(target_obj);
+                mal_specials.extend(alone.into_iter().map(|mal| (show, mal)));
             }
         }
+
+        let entries: Vec<i64> = anilist_ids
+            .iter()
+            .copied()
+            .chain(mal_ids.iter().map(|mal| -mal))
+            .collect();
 
         // Index by each TMDB movie, from the movie's own record or an
         // entry's own only. A show season's record (`tvdb_show:N:s0`)
         // lists every special of the show beside every movie of the
         // franchise, and pairing those would hand one film's id to all.
-        let pairs_movies = ["tmdb_movie", "anilist", "mal"]
-            .iter()
-            .any(|provider| parse_provider_id(source_key, provider).is_some());
-        if pairs_movies {
+        let own = parse_provider_id(source_key, "anilist")
+            .or_else(|| parse_provider_id(source_key, "mal").map(|mal| -mal));
+        if let Some(own) = own {
+            own_films.extend(tmdb_movie_ids.iter().map(|movie| (*movie, own)));
+        }
+        if own_record || parse_provider_id(source_key, "tmdb_movie").is_some() {
             for &movie in &tmdb_movie_ids {
-                let entry = tmdb_movie_to_anime.entry(movie).or_default();
-                for ids in &anime_entries {
-                    if let Some(al) = ids.anilist_id {
-                        let known = anilist_to_tmdb_movie.entry(al).or_insert(movie);
-                        *known = (*known).min(movie);
-                    }
-                    if let Some(m) = ids.mal_id {
-                        let known = mal_to_tmdb_movie.entry(m).or_insert(movie);
-                        *known = (*known).min(movie);
-                    }
-                    let listed = match (ids.anilist_id, ids.mal_id) {
-                        (Some(al), _) => entry.iter().any(|e| e.anilist_id == Some(al)),
-                        (None, mal) => entry.iter().any(|e| e.mal_id == mal),
+                let listed = tmdb_movie_to_anime.entry(movie).or_default();
+                for &entry in &entries {
+                    let (map, id) = if entry > 0 {
+                        (&mut *anilist_to_tmdb_movie, entry)
+                    } else {
+                        (&mut *mal_to_tmdb_movie, -entry)
                     };
-                    if !listed {
-                        entry.push(ids.clone());
+                    let known = map.entry(id).or_insert(movie);
+                    *known = (*known).min(movie);
+                    if !listed.contains(&entry) {
+                        listed.push(entry);
                     }
                 }
             }
         }
 
         for &(tmdb_id, season) in &tmdb_ids {
-            let entry = tmdb_to_anime.entry((tmdb_id, season)).or_default();
-            for ids in &anime_entries {
-                if let Some(al) = ids.anilist_id {
-                    if entry.iter().any(|e| e.anilist_id == Some(al)) {
-                        continue;
-                    }
-                    anilist_to_tmdb.insert(al, tmdb_id);
+            let listed = tmdb_to_anime.entry((tmdb_id, season)).or_default();
+            for &entry in &entries {
+                if listed.contains(&entry) {
+                    continue;
                 }
-                if let Some(m) = ids.mal_id {
-                    mal_to_tmdb.insert(m, tmdb_id);
+                listed.push(entry);
+                if entry > 0 {
+                    anilist_to_tmdb.insert(entry, tmdb_id);
+                } else {
+                    mal_to_tmdb.insert(-entry, tmdb_id);
                 }
-                entry.push(ids.clone());
             }
         }
 
         for &(tvdb_id, season) in &tvdb_ids {
-            let entry = tvdb_to_anime.entry((tvdb_id, season)).or_default();
-            for ids in &anime_entries {
-                if let Some(al) = ids.anilist_id {
-                    note_tvdb(anilist_to_tvdb, al, (tvdb_id, season));
+            let listed = tvdb_to_anime.entry((tvdb_id, season)).or_default();
+            for &entry in &entries {
+                if entry > 0 {
+                    note_tvdb(anilist_to_tvdb, entry, (tvdb_id, season));
+                } else {
+                    note_tvdb(mal_to_tvdb, -entry, (tvdb_id, season));
                 }
-                if let Some(m) = ids.mal_id {
-                    note_tvdb(mal_to_tvdb, m, (tvdb_id, season));
+                let standing = Standing::of(source_key, entry, season);
+                match listed.iter_mut().find(|(known, _)| *known == entry) {
+                    Some((_, known)) => *known = standing.max(*known),
+                    None => listed.push((entry, standing)),
                 }
-                if let Some(al) = ids.anilist_id {
-                    if entry.iter().any(|e| e.anilist_id == Some(al)) {
-                        continue;
-                    }
-                } else if let Some(m) = ids.mal_id
-                    && entry.iter().any(|e| e.mal_id == Some(m))
-                {
-                    continue;
-                }
-                entry.push(ids.clone());
             }
         }
     }
 
-    /// The sorting and dedup that need every entry.
-    fn finish(self) -> MappingCache {
+    /// Number an entry from its episode 1 when AniList counts an episode 0
+    /// before it (Mushoku Tensei II: 13 episodes, released as `S2 - 00` to
+    /// `S2 - 12`), and name the count that includes it.
+    ///
+    /// Only where another entry follows right behind in the same TVDB
+    /// season: there AniList's last number is the next entry's first
+    /// release (`S2 - 13`). MAL, TVDB and every release leave the episode
+    /// 0 out, so all of Ryokan does.
+    ///
+    /// The episode 0 is then no part of the entry: MAL's entry for it is a
+    /// series of its own, and under the show's Specials it takes the
+    /// season's place.
+    fn leave_out_episode_zero(&mut self) -> HashMap<i64, i32> {
+        let mut counted = HashMap::new();
+        let placed = |al: i64| self.anilist_tvdb_placements.get(&al).into_iter().flatten();
+        for &(al, tvdb_id, season, last) in &self.anilist_from_second {
+            let in_one_season = placed(al).filter(|p| p.season > 0).count() == 1;
+            let next = (tvdb_id, season, Some(last));
+            let followed = self
+                .tvdb_to_anime
+                .get(&(tvdb_id, season))
+                .into_iter()
+                .flatten()
+                .map(|(entry, _)| *entry)
+                .any(|other| {
+                    other != al
+                        && placed(other).any(|p| (p.tvdb_id, p.season, p.episode_offset) == next)
+                });
+            if in_one_season && followed {
+                counted.insert(al, last + 1);
+            }
+        }
+        for al in counted.keys() {
+            for placement in self.anilist_tvdb_placements.entry(*al).or_default() {
+                placement.episode_offset = placement.episode_offset.map(|o| o + 1);
+            }
+        }
+        for pair in &self.mal_first_episodes {
+            let (mal, al) = *pair;
+            if !counted.contains_key(&al) {
+                continue;
+            }
+            self.own_pairs.remove(pair);
+            self.season_pairs.remove(pair);
+            self.lone_pairs.remove(pair);
+            let placed = self.anilist_tvdb_placements.get(&al).into_iter().flatten();
+            let shows = placed.filter(|p| p.season == 0).map(|p| p.tvdb_id);
+            self.mal_specials.extend(shows.map(|show| (show, mal)));
+        }
+        for spans in self
+            .tmdb_episode_spans
+            .values_mut()
+            .chain(self.tvdb_episode_spans.values_mut())
+        {
+            for span in spans
+                .iter_mut()
+                .filter(|s| counted.contains_key(&s.anilist_id))
+            {
+                if span.anilist_start == 1 {
+                    span.tmdb_start += 1;
+                } else {
+                    span.anilist_start -= 1;
+                }
+            }
+            spans.retain(|s| s.tmdb_start <= s.tmdb_end);
+        }
+        self.seasons.leave_out_episode_zero(counted.keys().copied());
+        for ((_, season), listed) in &mut self.tvdb_to_anime {
+            if *season == 0 {
+                listed.retain(|(entry, _)| {
+                    !counted.contains_key(entry) || self.seasons.has_specials(*entry)
+                });
+            }
+        }
+        counted
+    }
+
+    /// The renumbering, sorting and dedup that need every entry.
+    fn finish(mut self) -> MappingCache {
+        let counted_with_zero = self.leave_out_episode_zero();
         let CacheBuilder {
             tmdb_to_anime,
             tvdb_to_anime,
             anilist_to_tmdb,
             mal_to_tmdb,
-            mal_to_anilist,
+            own_pairs,
+            season_pairs,
+            lone_pairs,
+            mal_specials,
+            mal_first_episodes: _,
             mut tmdb_episode_spans,
+            mut tvdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
             mut anilist_tvdb_placements,
             anilist_tvdb_seasons,
+            anilist_from_second: _,
             mut anidb_to_anilist,
-            mut tmdb_movie_to_anime,
-            anilist_to_tmdb_movie,
-            mal_to_tmdb_movie,
+            tmdb_movie_to_anime,
+            mut anilist_to_tmdb_movie,
+            mut mal_to_tmdb_movie,
+            own_films,
+            seasons,
         } = self;
 
-        for v in tmdb_episode_spans.values_mut() {
+        let pairs = IdPairs::new(own_pairs, season_pairs, lone_pairs);
+        let tvdb_to_anime = pairs.tvdb_seasons(tvdb_to_anime, &mal_specials);
+        let tmdb_to_anime = tmdb_to_anime
+            .into_iter()
+            .map(|(season, listed)| (season, pairs.entries(listed)))
+            .collect();
+        let mut tmdb_movie_to_anime: HashMap<i64, Vec<AnimeIds>> = tmdb_movie_to_anime
+            .into_iter()
+            .map(|(movie, listed)| (movie, pairs.entries(listed)))
+            .collect();
+
+        for v in tmdb_episode_spans
+            .values_mut()
+            .chain(tvdb_episode_spans.values_mut())
+        {
             v.sort_by_key(|s| (s.tmdb_start, s.anilist_id));
             v.dedup();
+            end_open_spans(v);
         }
         // A season named without a usable range (`"7,12-13"`) is a placement
         // at an unknown episode.
@@ -1464,6 +2014,7 @@ impl CacheBuilder {
                         tvdb_id,
                         season,
                         episode_offset: None,
+                        last: None,
                     });
                 }
             }
@@ -1475,6 +2026,12 @@ impl CacheBuilder {
         for v in anidb_to_anilist.values_mut() {
             v.sort_unstable();
         }
+        settle_films(
+            &mut tmdb_movie_to_anime,
+            &mut anilist_to_tmdb_movie,
+            &mut mal_to_tmdb_movie,
+            &own_films,
+        );
         // The Radarr shim adds the first entry of a movie.
         for v in tmdb_movie_to_anime.values_mut() {
             v.sort_by_key(|ids| (ids.anilist_id.unwrap_or(i64::MAX), ids.mal_id));
@@ -1488,12 +2045,85 @@ impl CacheBuilder {
             tvdb_to_anime,
             anilist_to_tmdb,
             mal_to_tmdb,
-            mal_to_anilist,
+            mal_to_anilist: pairs.mal_to_anilist,
             tmdb_episode_spans,
+            tvdb_episode_spans,
             anilist_to_tvdb,
             mal_to_tvdb,
             anilist_tvdb_placements,
             anidb_to_anilist,
+            counted_with_zero,
+            seasons: seasons.finish(),
+        }
+    }
+}
+
+/// Takes out of each movie the AniList entries that only contain it.
+///
+/// A movie's record lists every entry with the film in it, a two-in-one
+/// release included: The End of Evangelion's (18491) lists Death & Rebirth
+/// (AniList 31) beside the film's own entry (32). The entry's own record
+/// says which film it is, so once one AniList entry names the movie there,
+/// the ones that don't are dropped. A movie no entry's record names keeps
+/// its whole list.
+///
+/// The same for an entry's movie: one its own record names, else one that
+/// still lists it, the lowest id of several.
+fn settle_films(
+    movie_to_anime: &mut HashMap<i64, Vec<AnimeIds>>,
+    anilist_to_movie: &mut HashMap<i64, i64>,
+    mal_to_movie: &mut HashMap<i64, i64>,
+    own_films: &HashSet<(i64, i64)>,
+) {
+    fn note(table: &mut HashMap<i64, i64>, id: i64, movie: i64) {
+        let known = table.entry(id).or_insert(movie);
+        *known = (*known).min(movie);
+    }
+    anilist_to_movie.clear();
+    for (movie, entries) in movie_to_anime.iter_mut() {
+        let is_own = |al: i64| own_films.contains(&(*movie, al));
+        if entries.iter().filter_map(|ids| ids.anilist_id).any(is_own) {
+            entries.retain(|ids| ids.anilist_id.is_none_or(is_own));
+        }
+        for al in entries.iter().filter_map(|ids| ids.anilist_id) {
+            note(anilist_to_movie, al, *movie);
+        }
+    }
+    let mut own: HashMap<i64, i64> = HashMap::new();
+    for (movie, entry) in own_films {
+        note(&mut own, *entry, *movie);
+    }
+    for (entry, movie) in own {
+        if entry > 0 {
+            anilist_to_movie.insert(entry, movie);
+        } else {
+            mal_to_movie.insert(-entry, movie);
+        }
+    }
+}
+
+/// Settles the open spans (`"41-"`) of one season, `spans` being sorted by
+/// start. The mappings leave the newest cour open and often give its range
+/// in a second record too: the closed copy says nothing more and goes. An
+/// open span ends where another entry's begins.
+fn end_open_spans(spans: &mut Vec<EpisodeSpan>) {
+    let all = spans.clone();
+    spans.retain(|s| {
+        s.is_open()
+            || !all.iter().any(|o| {
+                o.is_open()
+                    && (o.anilist_id, o.tmdb_start, o.anilist_start)
+                        == (s.anilist_id, s.tmdb_start, s.anilist_start)
+            })
+    });
+    for s in spans.iter_mut().filter(|s| s.is_open()) {
+        let next = all
+            .iter()
+            .filter(|o| o.anilist_id != s.anilist_id && o.tmdb_start > s.tmdb_start)
+            .map(|o| o.tmdb_start)
+            .min();
+        if let Some(next) = next {
+            s.tmdb_end = next - 1;
         }
     }
 }
@@ -1534,11 +2164,16 @@ impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
     }
 }
 
-/// `"62-77"` → `(62, 77)`; `"5"` → `(5, 5)`. `None` for anything else
-/// (the mappings use plain ranges only).
+/// The end of a range with none: an identity pivot's, or that of an entry
+/// whose last episode the mappings don't know (`"41-"`).
+const OPEN_END: i32 = i32::MAX / 2;
+
+/// `"62-77"` → `(62, 77)`; `"5"` → `(5, 5)`; `"41-"` → `(41, OPEN_END)`.
+/// `None` for anything else.
 fn parse_episode_range(s: &str) -> Option<(i32, i32)> {
     let s = s.trim();
     let (a, b) = match s.split_once('-') {
+        Some((a, b)) if b.trim().is_empty() => (a.trim().parse::<i32>().ok()?, OPEN_END),
         Some((a, b)) => (a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?),
         None => {
             let n = s.parse::<i32>().ok()?;
@@ -1575,7 +2210,9 @@ fn range_pairs(value: &serde_json::Value) -> Vec<(i32, i32, i32)> {
 /// source key's numbering is the pivot: an `anidb:` or `mal:` entry maps
 /// pivot→anilist and pivot→show separately and the two compose over their
 /// overlap. An `anilist:` entry's pivot is AniList's numbering, a show
-/// entry's that season's.
+/// entry's that season's. A pair of open ranges (`{"1-": "41-"}`, an entry
+/// whose end isn't known yet) says where the entry starts and gives an open
+/// span ([`EpisodeSpan::is_open`]).
 fn compose_episode_spans(
     source_key: &str,
     targets: &serde_json::Map<String, serde_json::Value>,
@@ -1583,17 +2220,16 @@ fn compose_episode_spans(
 ) -> Vec<(i32, (i64, EpisodeSpan))> {
     // Identity pivots are unbounded on their own side; the other
     // side's declared ranges bound the overlap.
-    const OPEN: i32 = i32::MAX / 2;
     // pivot → anilist: (pivot_start, pivot_end, anilist_id, anilist_start)
     let mut to_anilist: Vec<(i32, i32, i64, i32)> = Vec::new();
     // pivot → tmdb: (pivot_start, pivot_end, tmdb_id, season, tmdb_start)
     let mut to_tmdb: Vec<(i32, i32, i64, i32, i32)> = Vec::new();
 
     if let Some(al) = parse_provider_id(source_key, "anilist") {
-        to_anilist.push((1, OPEN, al, 1));
+        to_anilist.push((1, OPEN_END, al, 1));
     }
     if let Some((tmdb, season)) = parse_show_id(source_key, show_prefix) {
-        to_tmdb.push((1, OPEN, tmdb, season, 1));
+        to_tmdb.push((1, OPEN_END, tmdb, season, 1));
     }
     for (key, value) in targets {
         if let Some(al) = parse_provider_id(key, "anilist") {
@@ -1612,9 +2248,7 @@ fn compose_episode_spans(
         for &(b1, b2, tmdb, season, tmdb_start) in &to_tmdb {
             let lo = a1.max(b1);
             let hi = a2.min(b2);
-            if lo > hi || hi - lo > 10_000 {
-                // Two open pivots (no ranges on either side) carry no
-                // episode information; skip rather than invent one.
+            if lo > hi {
                 continue;
             }
             out.push((
@@ -1668,6 +2302,7 @@ mod tests {
                 tvdb_id: 70,
                 season: 2,
                 episode_offset: Some(0),
+                last: Some(12),
             }],
         );
         for expected in [false, true] {
@@ -1928,7 +2563,8 @@ mod tests {
         // depend on record order.
         let raw = json!({
             "tmdb_movie:54270": {"anilist:32": {}, "anilist:31": {}},
-            "anilist:32": {"tmdb_movie:54270": {}, "tmdb_movie:18491": {}}
+            "anilist:32": {"tmdb_movie:54270": {}, "tmdb_movie:18491": {}},
+            "anilist:31": {"tmdb_movie:54270": {}}
         });
         let cache = parse_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
         let ids: Vec<Option<i64>> = cache.tmdb_movie_to_anime[&54270]
@@ -1937,6 +2573,77 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![Some(31), Some(32)]);
         assert_eq!(cache.anilist_to_tmdb_movie.get(&32), Some(&18491));
+    }
+
+    /// Records of the real mappings (2026-12-20), cut to the ids the movie
+    /// tables read.
+    #[test]
+    fn a_movie_is_the_entry_whose_own_record_names_it() {
+        // 18491 is The End of Evangelion, AniList 32. AniList 31 (Death &
+        // Rebirth) has part of the film in it. 1201387 is AniList 171099;
+        // 165253 shares its MAL entry.
+        let raw = json!({
+            "anilist:31": {
+                "mal:31": {"1": "1"},
+                "tmdb_movie:21832": {"1": "1"},
+                "tmdb_movie:54270": {"1": "1"},
+                "tmdb_movie:857862": {"1": "1"}
+            },
+            "anilist:32": {
+                "mal:32": {"1": "1"},
+                "tmdb_movie:18491": {"1": "1"},
+                "tmdb_movie:54270": {"1": "1"}
+            },
+            "anilist:165253": {"mal:55357": {"1": "1"}, "tmdb_movie:1129610": {"1": "1"}},
+            "anilist:171099": {"tmdb_movie:1201387": {"1": "1"}},
+            "mal:31": {
+                "anilist:31": {"1": "1"},
+                "tmdb_movie:21832": {"1": "1"},
+                "tmdb_movie:54270": {"1": "1"},
+                "tmdb_movie:857862": {"1": "1"}
+            },
+            "mal:55357": {
+                "anilist:165253": {"1": "1"},
+                "tmdb_movie:1129610": {"1": "1"},
+                "tmdb_movie:1201387": {"2": "1"}
+            },
+            "tmdb_movie:18491": {
+                "anidb:202:R": {"1": "1"},
+                "anilist:31": {"1": "1|0"},
+                "anilist:32": {"1": "1"},
+                "imdb_movie:tt0169858": {"1": "1"},
+                "mal:31": {"1": "1|0"},
+                "mal:32": {"1": "1"},
+                "tmdb_show:890:s0": {"1": "1"},
+                "tvdb_movie:2036": {"1": "1"},
+                "tvdb_show:70350:s0": {"1": "1"}
+            },
+            "tmdb_movie:1201387": {"anilist:171099": {"1": "1"}, "mal:55357": {"1": "2"}},
+            // Named by no entry's own record: every entry listed stays.
+            "anilist:1047": {"mal:1047": {"1": "1"}, "tmdb_movie:1658826": {"1": "1"}},
+            "tmdb_movie:10840": {"anilist:1047": {"1": "1"}}
+        });
+        let cache = parse_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        let ids = |movie: i64| -> Vec<i64> {
+            cache.tmdb_movie_to_anime[&movie]
+                .iter()
+                .filter_map(|e| e.anilist_id)
+                .collect()
+        };
+        assert_eq!(ids(18491), [32]);
+        assert_eq!(ids(21832), [31]);
+        assert_eq!(ids(54270), [31, 32], "both records name the double bill");
+        assert_eq!(ids(1201387), [171099]);
+        assert_eq!(ids(1129610), [165253]);
+        assert_eq!(ids(10840), [1047]);
+        // And back: the film an entry is reported as.
+        let film = |al: i64| cache.anilist_to_tmdb_movie.get(&al).copied();
+        assert_eq!(film(31), Some(21832));
+        assert_eq!(film(32), Some(18491));
+        assert_eq!(film(171099), Some(1201387));
+        assert_eq!(film(165253), Some(1129610));
+        assert_eq!(film(1047), Some(1658826));
+        assert_eq!(cache.mal_to_tmdb_movie.get(&31), Some(&21832));
     }
 
     #[test]
@@ -2027,6 +2734,167 @@ mod tests {
         assert_eq!(cache.mal_to_anilist.get(&67890), Some(&12345));
     }
 
+    /// Records copied from the mappings file (2026-12-20), in its order.
+    const REAL_RECORDS: &str = include_str!("../../tests/fixtures/anibridge_records.json");
+
+    /// The AniList ids of a TVDB season, and `-mal_id` for a MAL-only entry.
+    fn season(cache: &MappingCache, tvdb_id: i64, season: i32) -> Vec<i64> {
+        lookup_show(&cache.tvdb_to_anime, tvdb_id, Some(season))
+            .iter()
+            .map(|e| e.anilist_id.or(e.mal_id.map(|m| -m)).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_mal_id_is_the_entry_its_own_record_names() {
+        let cache = parse_bytes(REAL_RECORDS.as_bytes()).unwrap();
+        // Saint Seiya's TMDB record names its MAL id beside the Hades OVA's
+        // AniList id (1253), and Monogatari's Specials list ten entries.
+        for (mal, anilist) in [(1254, 1254), (1253, 1253), (15689, 15689), (17074, 17074)] {
+            assert_eq!(cache.mal_to_anilist.get(&mal), Some(&anilist), "MAL {mal}");
+        }
+        // The End of Evangelion: its own records don't pair the ids, its
+        // AniDB record names just these two.
+        assert_eq!(cache.mal_to_anilist.get(&32), Some(&32));
+    }
+
+    #[test]
+    fn a_mal_id_two_records_put_in_different_places_is_left_unpaired() {
+        let cache = parse_bytes(REAL_RECORDS.as_bytes()).unwrap();
+        // Golden Kamuy's first season (MAL 36028): its own record says the
+        // second season's AniList entry, TVDB's first season the first's.
+        assert_eq!(cache.mal_to_anilist.get(&36028), None);
+        assert_eq!(cache.mal_to_anilist.get(&37989), Some(&102977));
+        // Kono Oto Tomare's two cours (AniList 103302 is MAL 38080, 108891
+        // is 38889) are swapped in their own records.
+        assert_eq!(cache.mal_to_anilist.get(&38080), None);
+        assert_eq!(cache.mal_to_anilist.get(&38889), None);
+    }
+
+    #[test]
+    fn a_mal_id_with_one_contradicted_entry_does_not_answer_with_the_other() {
+        let cache = parse_bytes(REAL_RECORDS.as_bytes()).unwrap();
+        // Space Dandy (MAL 20057 is AniList 20057): its own record names the
+        // second season (20666) too, and TVDB's record contradicts only the
+        // right one.
+        assert_eq!(cache.mal_to_anilist.get(&20057), None);
+        assert_eq!(cache.mal_to_anilist.get(&23327), None);
+        // Neither season carries the other's MAL id, and no MAL-only copy
+        // stands beside them.
+        assert_eq!(season(&cache, 272849, 1), [20057, 20666]);
+        let ids = lookup_show(&cache.tvdb_to_anime, 272849, Some(1));
+        assert!(ids.iter().all(|e| e.mal_id.is_none()), "{ids:?}");
+    }
+
+    #[test]
+    fn a_mal_entry_anilist_splits_answers_with_the_first_part() {
+        let raw = json!({
+            "anilist:901": {"mal:70": {"1-12": "1-12"}},
+            "anilist:902": {"mal:70": {"1-12": "13-24"}},
+            "mal:70": {"anilist:901": {"1-12": "1-12"}, "anilist:902": {"13-24": "1-12"}}
+        });
+        let cache = build_cache(&raw);
+        assert_eq!(cache.mal_to_anilist.get(&70), Some(&901));
+    }
+
+    #[test]
+    fn a_tvdb_season_holds_its_own_entries_only() {
+        let cache = parse_bytes(REAL_RECORDS.as_bytes()).unwrap();
+        // TMDB keeps all of Jujutsu Kaisen as season 1, whose record names
+        // the three entries beside TVDB's three seasons.
+        assert_eq!(season(&cache, 377543, 2), [145064]);
+        assert_eq!(season(&cache, 377543, 3), [172463]);
+        // Season 1 may be TMDB's, which is all of them.
+        assert_eq!(season(&cache, 377543, 1), [113415, 145064, 172463]);
+        // Golden Kamuy: neither the other season nor a MAL id of these two.
+        assert_eq!(season(&cache, 338455, 1), [99699]);
+        assert_eq!(season(&cache, 338455, 2), [102977]);
+        // An entry carries its own MAL id, or none.
+        let ids = |tvdb_id, season| lookup_show(&cache.tvdb_to_anime, tvdb_id, Some(season));
+        assert_eq!(ids(377543, 2)[0].mal_id, Some(51009));
+        assert_eq!(ids(338455, 2)[0].mal_id, Some(37989));
+        assert_eq!(ids(338455, 1)[0].mal_id, None);
+    }
+
+    #[test]
+    fn a_tvdb_season_keeps_what_only_other_records_place_there() {
+        let cache = parse_bytes(REAL_RECORDS.as_bytes()).unwrap();
+        // Kono Oto Tomare's second cour (AniList 108891): only its AniDB
+        // record names the season.
+        assert_eq!(season(&cache, 358181, 1), [103302, 108891]);
+
+        let raw = json!({
+            // The show's own records place AniList 1 in season 1, so what
+            // AniDB says of season 2 doesn't count.
+            "anidb:9:R": {"anilist:1": {}, "tvdb_show:80:s1": {}, "tvdb_show:80:s2": {}},
+            "anilist:1": {"tvdb_show:80:s1": {}},
+            "anilist:2": {"tvdb_show:80:s2": {}},
+            // Only a TMDB season of another number names TVDB's season 3.
+            "tmdb_show:70:s1": {"anilist:3": {}, "tvdb_show:80:s3": {}}
+        });
+        let cache = build_cache(&raw);
+        assert_eq!(season(&cache, 80, 1), [1]);
+        assert_eq!(season(&cache, 80, 2), [2]);
+        assert_eq!(season(&cache, 80, 3), [3], "no title search for it");
+    }
+
+    #[test]
+    fn a_mal_only_entry_is_not_listed_beside_an_anilist_entry() {
+        let raw = json!({
+            "mal:71": {"tvdb_show:81:s1": {}, "tvdb_show:81:s2": {}},
+            "anilist:5": {"tvdb_show:81:s2": {}}
+        });
+        let cache = build_cache(&raw);
+        assert_eq!(season(&cache, 81, 1), [-71]);
+        assert_eq!(season(&cache, 81, 2), [5]);
+    }
+
+    #[test]
+    fn the_specials_keep_what_only_mal_lists() {
+        let cache = parse_bytes(REAL_RECORDS.as_bytes()).unwrap();
+        let specials = |tvdb_id| {
+            let mut entries = season(&cache, tvdb_id, 0);
+            entries.sort_unstable();
+            entries
+        };
+        // Tensei Shitara Slime Datta Ken: AniList has no entry for the five
+        // MAL ids, each on a special of its own.
+        assert_eq!(
+            specials(352408),
+            [
+                -59493, -58592, -49318, -45753, -39607, 106509, 108511, 139498, 161802
+            ]
+        );
+        // Re:Zero: two of those, but not MAL 42364, which is AniList 120700,
+        // nor 38414, on the same special as 100049.
+        assert_eq!(
+            specials(305089),
+            [-41590, -39921, 21780, 21891, 100049, 120700, 128306, 182417]
+        );
+    }
+
+    #[test]
+    fn a_mal_only_special_needs_an_episode_to_itself() {
+        let raw = json!({
+            "mal:74": {"tvdb_show:82:s0": {}},
+            "tvdb_show:82:s0": {
+                "anilist:6": {"1-4": "1-4"},
+                "mal:72": {"2": "1"},
+                "mal:73": {"5": "1"},
+                "mal:75": {"4-5": "1-2"}
+            },
+            // A regular season's is the show itself, numbered differently.
+            "tvdb_show:82:s1": {
+                "anilist:7": {"1-12": "1-12"},
+                "mal:73": {"13": "1"},
+                "mal:76": {"14": "1"}
+            }
+        });
+        let cache = build_cache(&raw);
+        assert_eq!(season(&cache, 82, 0), [6, -73]);
+        assert_eq!(season(&cache, 82, 1), [7]);
+    }
+
     #[test]
     fn parse_bytes_skips_mal_to_anilist_when_pair_incomplete() {
         let mal_only = json!({
@@ -2057,19 +2925,17 @@ mod tests {
         assert!(cache.tmdb_to_anime.contains_key(&(700, 1)));
     }
 
-    // Disk-cache helpers. These set env vars without `ENV_LOCK`, relying
-    // on nextest's one process per test.
-
     use std::time::SystemTime;
 
-    /// Point `RYOKAN_ANIBRIDGE_CACHE_DIR` at a fresh tempdir, kept alive by
-    /// the returned handle.
-    fn anibridge_cache_tmpdir() -> tempfile::TempDir {
+    /// Point `RYOKAN_ANIBRIDGE_CACHE_DIR` at a fresh tempdir while both are
+    /// held.
+    fn anibridge_cache_tmpdir() -> (tempfile::TempDir, tokio::sync::MutexGuard<'static, ()>) {
+        let guard = super::ENV_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().expect("tempdir");
         unsafe {
             std::env::set_var("RYOKAN_ANIBRIDGE_CACHE_DIR", tmp.path());
         }
-        tmp
+        (tmp, guard)
     }
 
     #[test]
@@ -2079,7 +2945,7 @@ mod tests {
 
     #[test]
     fn cache_file_path_uses_env_var_override_when_set() {
-        let tmp = anibridge_cache_tmpdir();
+        let (tmp, _guard) = anibridge_cache_tmpdir();
         let path = cache_file_path();
         assert_eq!(path, tmp.path().join("mappings.json"));
     }
@@ -2755,6 +3621,25 @@ mod episode_span_tests {
         assert_eq!(cache.anidb_to_anilist.get(&102), None);
     }
 
+    /// Two sources that place an entry at the same episode are one
+    /// placement, to the last episode either gives it.
+    #[test]
+    fn a_placement_two_sources_give_is_one() {
+        let cache = build_cache(&json!({
+            "anilist:7": {"tvdb_show:70:s2": {"1-10": "13-22"}},
+            "mal:8": {"anilist:7": {"1-12": "1-12"}, "tvdb_show:70:s2": {"1-12": "13-24"}}
+        }));
+        assert_eq!(
+            cache.anilist_tvdb_placements[&7],
+            [TvdbPlacement {
+                tvdb_id: 70,
+                season: 2,
+                episode_offset: Some(12),
+                last: Some(24),
+            }]
+        );
+    }
+
     #[test]
     fn tvdb_placements_carry_each_entrys_episode_offset() {
         // The real shapes: Steel Ball Run's second entry is s06e02-e12, an
@@ -2793,7 +3678,8 @@ mod episode_span_tests {
             [TvdbPlacement {
                 tvdb_id: 262954,
                 season: 6,
-                episode_offset: Some(1)
+                episode_offset: Some(1),
+                last: Some(12)
             }]
         );
         assert_eq!(
@@ -2801,7 +3687,8 @@ mod episode_span_tests {
             [TvdbPlacement {
                 tvdb_id: 81797,
                 season: 2,
-                episode_offset: Some(-61)
+                episode_offset: Some(-61),
+                last: Some(16)
             }]
         );
         assert_eq!(
@@ -2809,16 +3696,57 @@ mod episode_span_tests {
             [TvdbPlacement {
                 tvdb_id: 267440,
                 season: 0,
-                episode_offset: None
+                episode_offset: None,
+                last: None
             }]
         );
-        let placed = |season| TvdbPlacement {
+        let placed = |season, last| TvdbPlacement {
             tvdb_id: 377543,
             season,
             episode_offset: Some(0),
+            last: Some(last),
         };
-        assert_eq!(placements(113415), [placed(1)]);
-        assert_eq!(placements(145064), [placed(2)]);
+        assert_eq!(placements(113415), [placed(1, 24)]);
+        assert_eq!(placements(145064), [placed(2, 23)]);
+
+        // The ranges themselves, by TVDB season.
+        let on_tvdb =
+            |show, season, ep| map_tmdb_episode(cache.tvdb_episode_spans.get(&(show, season))?, ep);
+        assert_eq!(on_tvdb(262954, 6, 2), Some((210482, 1)));
+        assert_eq!(on_tvdb(81797, 2, 1), Some((69, 62)));
+        assert_eq!(on_tvdb(377543, 2, 23), Some((145064, 23)));
+        assert_eq!(on_tvdb(377543, 2, 24), None);
+        assert_eq!(on_tvdb(267440, 0, 7), None);
+    }
+
+    /// An entry whose last episode the mappings don't know yet has open
+    /// ranges on both sides. TVDB places it at its offset.
+    #[test]
+    fn an_open_range_places_an_entry_on_tvdb() {
+        let data = json!({
+            "anilist:185874": {
+                "tmdb_show:30984:s2": {"1-": "41-"},
+                "tvdb_show:74796:s17": {"1-": "41-"}
+            },
+            "tvdb_show:355774:s4": {
+                "anilist:199221": {"25-": "1-"}
+            }
+        });
+        let cache = build_cache(&data);
+        let placed = |tvdb_id, season, offset| TvdbPlacement {
+            tvdb_id,
+            season,
+            episode_offset: Some(offset),
+            last: None,
+        };
+        assert_eq!(
+            cache.anilist_tvdb_placements.get(&185874),
+            Some(&vec![placed(74796, 17, 40)])
+        );
+        assert_eq!(
+            cache.anilist_tvdb_placements.get(&199221),
+            Some(&vec![placed(355774, 4, 24)])
+        );
     }
 
     #[test]
@@ -2849,6 +3777,101 @@ mod episode_span_tests {
         assert_eq!(map_tmdb_episode(&s3, 12), Some((1001, 12)));
     }
 
+    /// The mappings' records for Mushoku Tensei II, which AniList counts
+    /// with its episode 0, and Part 2, which follows it in TVDB's season 2.
+    fn counted_with_an_episode_zero() -> serde_json::Value {
+        json!({
+            "anilist:146065": {
+                "mal:51179": {"2-13": "1-12"},
+                "mal:55818": {"1": "1"},
+                "tmdb_show:94664:s0": {"1": "2"},
+                "tmdb_show:94664:s2": {"2-13": "1-12"},
+                "tvdb_show:371310:s0": {"1": "2"},
+                "tvdb_show:371310:s2": {"2-13": "1-12"}
+            },
+            "anilist:166873": {
+                "mal:55888": {"1-12": "1-12"},
+                "tmdb_show:94664:s2": {"1-12": "13-24"},
+                "tvdb_show:371310:s2": {"1-12": "13-24"}
+            },
+            "tvdb_show:371310:s2": {
+                "anilist:146065": {"1-12": "2-13"},
+                "anilist:166873": {"13-24": "1-12"}
+            }
+        })
+    }
+
+    #[test]
+    fn an_entry_counted_with_its_episode_zero_is_numbered_from_one() {
+        let cache = build_cache(&counted_with_an_episode_zero());
+        assert_eq!(cache.counted_with_zero, HashMap::from([(146065, 13)]));
+        let offset = |al: i64, season| {
+            cache.anilist_tvdb_placements[&al]
+                .iter()
+                .find(|p| p.season == season)
+                .and_then(|p| p.episode_offset)
+        };
+        assert_eq!(offset(146065, 2), Some(0));
+        assert_eq!(offset(166873, 2), Some(12));
+        // TMDB's season 2 reads the same way, its last episode included.
+        let s2 = spans(&cache, 94664, 2);
+        assert_eq!(map_tmdb_episode(&s2, 1), Some((146065, 1)));
+        assert_eq!(map_tmdb_episode(&s2, 12), Some((146065, 12)));
+        assert_eq!(map_tmdb_episode(&s2, 13), Some((166873, 1)));
+        // The episode 0 is a special with no number of the entry's.
+        assert_eq!(map_tmdb_episode(&spans(&cache, 94664, 0), 2), None);
+        // Nor TVDB's.
+        let s2 = &cache.tvdb_episode_spans[&(371310, 2)];
+        assert_eq!(map_tmdb_episode(s2, 1), Some((146065, 1)));
+        assert_eq!(map_tmdb_episode(s2, 12), Some((146065, 12)));
+        let specials = &cache.tvdb_episode_spans[&(371310, 0)];
+        assert_eq!(map_tmdb_episode(specials, 2), None);
+    }
+
+    #[test]
+    fn an_episode_zero_left_out_of_its_entry_is_mals_alone() {
+        // Every record of the shows below, as the mappings have them.
+        let records = include_bytes!("../../tests/fixtures/anibridge_episode_zero.json");
+        let cache = parse_bytes(records).unwrap();
+        let anilist = |mal: i64| cache.mal_to_anilist.get(&mal).copied();
+        for (episode_zero, season, entry) in [
+            (55818, 51179, 146065),
+            (27821, 22297, 19603),
+            (33558, 30911, 21221),
+            (36524, 32271, 21555),
+        ] {
+            assert_eq!(anilist(episode_zero), None, "MAL {episode_zero}");
+            assert_eq!(anilist(season), Some(entry), "MAL {season}");
+        }
+        // Counted where no entry follows, it is the entry's episode 1.
+        for (episode_zero, entry) in [
+            (22031, 1167),
+            (10152, 9656),
+            (37719, 97767),
+            (50094, 134623),
+            (53934, 157693),
+            (59162, 162796),
+            (58920, 177697),
+            (62359, 195153),
+        ] {
+            assert_eq!(anilist(episode_zero), Some(entry), "MAL {episode_zero}");
+        }
+    }
+
+    #[test]
+    fn an_episode_zero_is_left_in_when_no_entry_follows_it() {
+        // Nothing takes the last number, so nothing says it is not the
+        // entry's.
+        let mut data = counted_with_an_episode_zero();
+        let data = data.as_object_mut().unwrap();
+        data.remove("anilist:166873");
+        data.remove("tvdb_show:371310:s2");
+        let cache = build_cache(&json!(data));
+        assert!(cache.counted_with_zero.is_empty());
+        let s2 = spans(&cache, 94664, 2);
+        assert_eq!(map_tmdb_episode(&s2, 12), Some((146065, 13)));
+    }
+
     #[test]
     fn anilist_and_tmdb_keyed_entries_use_their_own_numbering_as_pivot() {
         let data = json!({
@@ -2877,6 +3900,11 @@ mod episode_span_tests {
     fn single_episode_and_malformed_ranges() {
         assert_eq!(parse_episode_range("5"), Some((5, 5)));
         assert_eq!(parse_episode_range("62-77"), Some((62, 77)));
+        assert_eq!(parse_episode_range("41-"), Some((41, OPEN_END)));
+        assert_eq!(parse_episode_range("-41"), None);
+        assert_eq!(parse_episode_range("0-"), None);
+        assert_eq!(parse_episode_range("-"), None);
+        assert_eq!(parse_episode_range("1|0"), None);
         assert_eq!(parse_episode_range("0"), None);
         assert_eq!(parse_episode_range("7-3"), None);
         assert_eq!(parse_episode_range("x"), None);
@@ -2893,6 +3921,67 @@ mod episode_span_tests {
             Some((821, 1))
         );
         assert!(spans(&cache, 40424, 9).is_empty());
+    }
+
+    /// The mappings leave a show's newest cour open (`"41-"`). Records of
+    /// the real file (2026-12-20): TMDB season 2 of Bleach is the four cours
+    /// of Thousand-Year Blood War, One Piece's season 23 is still running.
+    #[test]
+    fn an_open_ended_range_maps_the_newest_cour() {
+        let raw = r#"{
+            "anilist:21": {"tmdb_show:37854:s23": {"1156-": "1156-"}},
+            "anilist:185874": {"mal:60636": {"1-": "1-"}, "tmdb_show:30984:s2": {"1-": "41-"}, "tvdb_show:74796:s17": {"1-": "41-"}},
+            "tmdb_show:30984:s2": {"anidb:15449:R": {"1-13": "1-13"}, "anidb:17765:R": {"14-26": "1-13"}, "anidb:18220:R": {"27-40": "1-14"}, "anidb:19079:R": {"41-50": "1-10"}, "anilist:116674": {"1-13": "1-13"}, "anilist:159322": {"14-26": "1-13"}, "anilist:169755": {"27-40": "1-14"}, "anilist:185874": {"41-": "1-"}, "mal:41467": {"1-13": "1-13"}, "mal:53998": {"14-26": "1-13"}, "mal:56784": {"27-40": "1-14"}, "mal:60636": {"41-50": "1-10"}, "tvdb_show:74796:s17": {"1-50": "1-50"}}
+        }"#;
+        let cache = parse_bytes(raw.as_bytes()).unwrap();
+        let s2 = spans(&cache, 30984, 2);
+        for (ep, at) in [
+            (1, (116674, 1)),
+            (14, (159322, 1)),
+            (27, (169755, 1)),
+            (40, (169755, 14)),
+            (41, (185874, 1)),
+            (50, (185874, 10)),
+        ] {
+            assert_eq!(map_tmdb_episode(&s2, ep), Some(at), "S02E{ep}");
+        }
+        assert_eq!(s2.iter().filter(|s| s.is_open()).count(), 1);
+        assert_eq!(
+            map_tmdb_episode(&spans(&cache, 37854, 23), 1181),
+            Some((21, 1181))
+        );
+        assert_eq!(
+            cache.anilist_tvdb_placements[&185874],
+            [TvdbPlacement {
+                tvdb_id: 74796,
+                season: 17,
+                episode_offset: Some(40),
+                last: None,
+            }]
+        );
+    }
+
+    /// `tmdb_show:60761:s4`: the airing cour is open, and the next one is
+    /// already listed after it. A closed copy of the open range adds nothing.
+    #[test]
+    fn an_open_span_ends_where_the_next_entry_begins() {
+        let span = |start: i32, end: i32, id: i64| EpisodeSpan {
+            tmdb_start: start,
+            tmdb_end: end,
+            anilist_id: id,
+            anilist_start: 1,
+        };
+        let mut spans = vec![
+            span(1, OPEN_END, 177634),
+            span(1, 13, 177634),
+            span(14, 25, 213658),
+        ];
+        end_open_spans(&mut spans);
+        assert_eq!(spans, [span(1, 13, 177634), span(14, 25, 213658)]);
+        // Nothing follows: it stays open.
+        let mut spans = vec![span(1, 12, 5), span(13, OPEN_END, 6)];
+        end_open_spans(&mut spans);
+        assert_eq!(spans, [span(1, 12, 5), span(13, OPEN_END, 6)]);
     }
 
     /// Ryokan numbers an entry from 1; TMDB may have it in a later

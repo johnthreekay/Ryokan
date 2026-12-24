@@ -208,3 +208,60 @@ async fn a_client_with_no_category_takes_a_release_held_under_any() {
     let outcome = client.add_torrent(MAGNET, HASH).await.expect("add");
     assert_eq!(outcome, AddOutcome::AlreadyPresent);
 }
+
+/// qBittorrent can be set to add torrents stopped, and nothing starts a
+/// grab later. `stopped` is qBittorrent 5's name for it, `paused` the
+/// older one.
+#[tokio::test]
+async fn every_add_asks_for_a_running_torrent() {
+    let (server, client) = new_fixture().await;
+    Mock::given(method("POST"))
+        .and(path("/api/v2/torrents/add"))
+        .and(body_string_contains("stopped=false"))
+        .and(body_string_contains("paused=false"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+        .expect(1)
+        .mount(&server)
+        .await;
+    client.add_torrent(MAGNET, HASH).await.expect("add");
+}
+
+/// qBittorrent answers such an add with a success and drops the category,
+/// so it is refused before anything is sent, on every way to add.
+#[tokio::test]
+async fn a_category_qbittorrent_drops_refuses_every_add() {
+    use crate::services::download_client::qbittorrent::category_error;
+    for category in ["Anime/", "/anime", "a//b", "an\\ime"] {
+        // One server for the four: with nothing sent the test never waits,
+        // and a dozen servers in a row hang in wiremock's drop.
+        let (server, client) = super::fixture::new_with_category(category).await;
+        let mut pick = |_: &[String]| Some(vec![0usize]);
+        let answers = [
+            client.add_torrent(MAGNET, HASH).await.err(),
+            client.add_torrent_returning_id(MAGNET, HASH).await.err(),
+            client.add_torrent_paused(MAGNET, HASH).await.err(),
+            client
+                .add_torrent_with_file_filter(MAGNET, HASH, &mut pick)
+                .await
+                .err(),
+        ];
+        for err in answers {
+            let err = err.unwrap_or_else(|| panic!("{category} was sent"));
+            assert_eq!(err, category_error(category).unwrap());
+            assert!(!crate::services::upgrade::client_unreachable(&err));
+            assert!(!crate::services::download_client::is_link_error(&err));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    for category in ["tv/anime", ""] {
+        let (server, client) = super::fixture::new_with_category(category).await;
+        Mock::given(method("POST"))
+            .and(path("/api/v2/torrents/add"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Ok."))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let added = client.add_torrent(MAGNET, HASH).await;
+        assert_eq!(added, Ok(AddOutcome::Added), "{category}");
+    }
+}

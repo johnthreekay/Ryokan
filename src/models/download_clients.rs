@@ -30,6 +30,14 @@ pub struct DownloadClientRow {
     /// the client for a look; the grab still fails and blocklists.
     /// Set through `set_remove_failed`.
     pub remove_failed: bool,
+    /// Whether the misgrab sweep deletes a wrong usenet download from the
+    /// client, files included. A torrent client has no such switch. Set
+    /// through `set_remove_misgrabs`.
+    pub remove_misgrabs: bool,
+    /// The daemon a Deluge client last used, by its id in the web UI's
+    /// Connection Manager. Empty when it isn't known. Written by the client
+    /// itself through `set_deluge_daemon`, never by the form.
+    pub deluge_daemon: String,
 }
 
 pub struct DownloadClientForm<'a> {
@@ -46,7 +54,7 @@ pub struct DownloadClientForm<'a> {
 
 const SELECT_COLS: &str = "id, name, kind, url, username, password, label, \
                            download_path, enabled, is_default, remove_completed, \
-                           remove_failed";
+                           remove_failed, remove_misgrabs, deluge_daemon";
 
 /// `torrent` or `usenet` for a client kind. Duplicates
 /// `services::download_client::protocol_for_client_kind` so models don't
@@ -86,6 +94,11 @@ fn map_row(r: sqlx::sqlite::SqliteRow) -> DownloadClientRow {
             .try_get::<i64, _>("remove_failed")
             .map(|v| v != 0)
             .unwrap_or(true),
+        remove_misgrabs: r
+            .try_get::<i64, _>("remove_misgrabs")
+            .map(|v| v != 0)
+            .unwrap_or(true),
+        deluge_daemon: r.try_get("deluge_daemon").unwrap_or_default(),
     }
 }
 
@@ -188,9 +201,22 @@ pub async fn update(
     form: DownloadClientForm<'_>,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    // The row first: one deleted in another tab is `RowNotFound` and
-    // nothing is written. Clearing the other defaults first would leave
-    // the protocol with none.
+    // A client changed from torrents to usenet, or back, is another
+    // program: what was sent to the old one is not in it, and its list
+    // would mark those grabs removed. Their stamps go as in [`delete`].
+    sqlx::query(
+        "UPDATE grabbed_torrents
+         SET download_client_id = NULL, client_deleted_at = CURRENT_TIMESTAMP
+         WHERE download_client_id = ?1 AND EXISTS (
+             SELECT 1 FROM download_clients WHERE id = ?1 AND (kind = 'sabnzbd') != ?2)",
+    )
+    .bind(id)
+    .bind(protocol_for_kind(form.kind) == Some("usenet"))
+    .execute(&mut *tx)
+    .await?;
+    // The row before the defaults: one deleted in another tab is
+    // `RowNotFound` and nothing is written. Clearing the other defaults
+    // first would leave the protocol with none.
     let updated = sqlx::query(
         "UPDATE download_clients
          SET name = ?, kind = ?, url = ?, username = ?, password = ?, label = ?,
@@ -247,11 +273,37 @@ pub async fn set_remove_failed(db: &SqlitePool, id: i64, on: bool) -> Result<(),
     Ok(())
 }
 
+/// SABnzbd's "Remove wrong downloads" switch.
+pub async fn set_remove_misgrabs(db: &SqlitePool, id: i64, on: bool) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE download_clients SET remove_misgrabs = ?, updated_at = strftime('%s','now') \
+         WHERE id = ?",
+    )
+    .bind(if on { 1_i64 } else { 0_i64 })
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The daemon a Deluge client uses ([`DownloadClientRow::deluge_daemon`]).
+pub async fn set_deluge_daemon(db: &SqlitePool, id: i64, daemon: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE download_clients SET deluge_daemon = ?1 WHERE id = ?2 AND deluge_daemon != ?1",
+    )
+    .bind(daemon)
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// Delete the row and, in the same transaction, NULL every pin naming
 /// it: `indexers`, `config.nyaa_download_client_id` and
 /// `grabbed_torrents`. A grab stamped with a client that no longer
-/// exists would stay pending forever; with no stamp, post-processing
-/// falls back to the default and can mark it removed.
+/// exists would stay pending forever. With no stamp, post-processing
+/// asks every client that could hold it, and an hour after the delete
+/// it can mark the grab removed.
 ///
 /// A deleted default is replaced by the lowest-id survivor of its
 /// protocol, so grabs don't fail until someone picks a new one.
@@ -260,7 +312,7 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     // deferred one that has read is refused the write lock at once in
     // WAL mode when another connection wrote meanwhile ("database is
     // locked", with no wait for the busy timeout); taking the write
-    // lock up front waits its turn instead. `set_default` is the same.
+    // lock up front waits its turn instead.
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
     // Read before deleting: whether to promote, and in which protocol.
     // None (a parallel delete won) skips promotion.
@@ -280,7 +332,9 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "UPDATE grabbed_torrents SET download_client_id = NULL WHERE download_client_id = ?",
+        "UPDATE grabbed_torrents
+         SET download_client_id = NULL, client_deleted_at = CURRENT_TIMESTAMP
+         WHERE download_client_id = ?",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -316,31 +370,6 @@ pub async fn delete(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
             }
         }
     }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Make `id` the default of its protocol, clearing that protocol's
-/// other default. The other protocol's default is untouched. Idempotent.
-pub async fn set_default(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
-    // `BEGIN IMMEDIATE`, as in `delete`: a read comes before the writes.
-    let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
-    // A missing row (concurrent delete) changes nothing.
-    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM download_clients WHERE id = ?")
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?;
-    let Some(kind) = kind else {
-        tx.commit().await?;
-        return Ok(());
-    };
-    clear_other_defaults_in_protocol(&mut tx, &kind, Some(id)).await?;
-    sqlx::query(
-        "UPDATE download_clients SET is_default = 1, updated_at = strftime('%s','now') WHERE id = ?",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -433,28 +462,6 @@ mod tests {
 
         let default_row = get_default(&db).await.unwrap().unwrap();
         assert_eq!(default_row.id, second);
-    }
-
-    #[tokio::test]
-    async fn set_default_is_idempotent_and_unique() {
-        let db = in_memory_pool().await;
-        let a = insert(&db, form("A", "qbittorrent", "http://a"))
-            .await
-            .unwrap();
-        let b = insert(&db, form("B", "deluge", "http://b")).await.unwrap();
-
-        set_default(&db, a).await.unwrap();
-        set_default(&db, a).await.unwrap();
-        let default_row = get_default(&db).await.unwrap().unwrap();
-        assert_eq!(default_row.id, a);
-
-        set_default(&db, b).await.unwrap();
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM download_clients WHERE is_default = 1")
-                .fetch_one(&db)
-                .await
-                .unwrap();
-        assert_eq!(count, 1);
     }
 
     #[tokio::test]
@@ -607,6 +614,24 @@ mod tests {
         assert_eq!(row.username, "u");
         assert_eq!(row.password, "p");
         assert_eq!(row.label, "ryokan");
+    }
+
+    /// The client writes it, so a save of the form leaves it.
+    #[tokio::test]
+    async fn a_save_keeps_the_deluge_daemon() {
+        let db = in_memory_pool().await;
+        let id = insert(&db, form("Deluge", "deluge", "http://1"))
+            .await
+            .unwrap();
+        let daemon = || async { get_by_id(&db, id).await.unwrap().unwrap().deluge_daemon };
+        assert_eq!(daemon().await, "");
+        set_deluge_daemon(&db, id, "4352a0b7").await.unwrap();
+        update(&db, id, form("Renamed", "deluge", "http://1"))
+            .await
+            .unwrap();
+        assert_eq!(daemon().await, "4352a0b7");
+        set_deluge_daemon(&db, id, "").await.unwrap();
+        assert_eq!(daemon().await, "");
     }
 
     #[tokio::test]
@@ -830,32 +855,29 @@ mod tests {
             .connect_with(options)
             .await
             .expect("open the database file");
-        crate::models::migrations::migrate(&pool)
-            .await
-            .expect("run migrations");
+        crate::test_support::load_schema(&pool).await;
         pool
     }
 
-    /// Concurrent Set default and Delete calls must wait for each other
-    /// rather than fail "database is locked" (see `BEGIN IMMEDIATE`).
+    /// Concurrent saves and deletes must wait for each other rather than
+    /// fail "database is locked" (see `BEGIN IMMEDIATE`).
     #[tokio::test]
-    async fn set_default_and_delete_wait_for_other_writers() {
+    async fn saves_and_deletes_wait_for_other_writers() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
         let db = wal_pool(tmp.path()).await;
-        let mut ids = Vec::new();
-        for n in 0..8 {
-            let name = format!("client {n}");
-            let url = format!("http://{n}");
-            ids.push(insert(&db, form(&name, "qbittorrent", &url)).await.unwrap());
-        }
-
         let mut tasks = Vec::new();
-        for id in ids.clone() {
+        for n in 0..8 {
             let db = db.clone();
-            tasks.push(tokio::spawn(async move { set_default(&db, id).await }));
+            tasks.push(tokio::spawn(async move {
+                let (name, url) = (format!("client {n}"), format!("http://{n}"));
+                let mut client = form(&name, "qbittorrent", &url);
+                client.is_default = true;
+                insert(&db, client).await
+            }));
         }
+        let mut ids = Vec::new();
         for task in tasks {
-            task.await.unwrap().expect("set_default waits for its turn");
+            ids.push(task.await.unwrap().expect("a save waits for its turn"));
         }
         let defaults: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM download_clients WHERE is_default = 1")

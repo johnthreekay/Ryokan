@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 
 use crate::AppState;
 use crate::services::notifications::{
-    NotificationEvent, TestSendResult, discord, script, store, webhook,
+    NotificationEvent, TestSendResult, discord, kodi, script, store, webhook,
 };
 
 /// What the Send test button gets back: what a receiver answered, or
@@ -34,7 +34,7 @@ const SCRIPT_TEST_OUTPUT_CHARS: usize = 500;
 /// event to this provider only, bypassing the per-event matrix (Health is
 /// off by default). A custom script is run once with
 /// `ryokan_eventtype=Test`, as Sonarr tests its own, and answers
-/// `{"exit_code", "output"}`.
+/// `{"exit_code", "output"}`. A Kodi box is asked for its version.
 ///
 /// - 200 + `{"status", "body"}` when the request reached the receiver,
 ///   whatever status it answered.
@@ -161,6 +161,15 @@ pub async fn test_provider(
                     )
                 })
         }
+        kodi::KIND => kodi::send_test(&row.config_json)
+            .await
+            .map(|r| Json(TestOutcome::Receiver(r)))
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(serde_json::json!({"error": e})),
+                )
+            }),
         "script" => {
             let config: script::ScriptConfig =
                 serde_json::from_str(&row.config_json).map_err(|e| {
@@ -249,6 +258,47 @@ mod tests {
             serde_json::to_value(&failed).unwrap(),
             serde_json::json!({"exit_code": 2, "output": "no such codec"})
         );
+    }
+
+    #[tokio::test]
+    async fn a_kodi_answers_its_test_with_its_version() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+        let server = MockServer::start().await;
+        let version = serde_json::json!({
+            "id": 1, "jsonrpc": "2.0",
+            "result": {"version": {"major": 13, "minor": 5, "patch": 0}},
+        });
+        Mock::given(matchers::path("/jsonrpc"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(version))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let db = crate::test_support::in_memory_pool().await;
+        sqlx::query(
+            "INSERT INTO notification_providers (id, name, kind, enabled, config_json) \
+             VALUES (1, 'tv', 'kodi', 1, ?)",
+        )
+        .bind(format!(
+            r#"{{"host":"127.0.0.1","port":{}}}"#,
+            server.address().port()
+        ))
+        .execute(&db)
+        .await
+        .unwrap();
+        let state = crate::test_support::build_test_app_state(db, None);
+        crate::services::notifications::rebuild_notification_providers_cache(
+            &state.notification_providers,
+            &state.db,
+        )
+        .await;
+        let answer = test_provider(State(state.clone()), Path(1)).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&answer.0).unwrap(),
+            serde_json::json!({"status": 200, "body": "JSON-RPC 13.5.0"})
+        );
+        let (status, error) = test_provider(State(state), Path(1)).await.unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(error.0["error"].as_str().unwrap().contains("URL base"));
     }
 
     #[test]

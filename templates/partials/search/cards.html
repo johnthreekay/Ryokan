@@ -2,7 +2,7 @@
     and hides the table below the phone breakpoint. Rendered wherever rows.html
     is. -#}
 {% for r in results %}
-<div class="result-card {% if r.is_batch %}is-batch{% endif %} {% if r.is_trusted %}is-trusted{% endif %}"{% if let Some(mark) = self.grab_mark(r) %} data-grab-state="{{ mark.state }}"{% endif %} data-name="{{ r.title }}" data-size-human="{{ r.size }}" data-seeders="{{ r.seeders }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
+<div class="result-card {% if r.is_batch %}is-batch{% endif %} {% if r.is_trusted %}is-trusted{% endif %}"{% if let Some(mark) = self.grab_mark(r) %} data-grab-state="{{ mark.state }}"{% endif %} data-name="{{ r.title }}" data-size-human="{{ r.size }}" data-date="{{ r.upload_date }}" data-seeders="{{ r.seeders }}" data-info-hash="{{ r.info_hash }}" data-group="{{ r.group }}"{% if let Some(idx) = r.indexer_id %} data-indexer-id="{{ idx }}"{% endif %}>
     <div class="result-card-header">
         <span class="score-badge {% if r.score >= 60 %}score-high{% else if r.score >= 30 %}score-mid{% else %}score-low{% endif %}">{{ r.score }}</span>
         <a class="result-card-title" href="{{ r.safe_link() }}" target="_blank" rel="noopener">{{ r.title }}</a>

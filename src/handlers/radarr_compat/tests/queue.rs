@@ -12,8 +12,8 @@ use crate::handlers::arr_queue::test_client::{QueueClient, item};
 use crate::services::anibridge;
 use crate::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
 use crate::test_support::{
-    build_test_app_state, in_memory_pool, radarr_router_with_movie, seed_grabbed_torrent,
-    seed_radarr_enabled, seed_series,
+    build_test_app_state, in_memory_pool, radarr_router, seed_grabbed_torrent, seed_radarr_enabled,
+    seed_series,
 };
 
 const KEY: &str = "test-radarr-key-01234567";
@@ -46,7 +46,7 @@ fn client(items: Option<Vec<DownloadItem>>) -> Option<Arc<dyn DownloadClient>> {
 async fn an_empty_queue_is_still_the_paging_envelope() {
     let db = in_memory_pool().await;
     seed_radarr_enabled(&db, KEY).await;
-    let app = radarr_router_with_movie(build_test_app_state(db, None));
+    let app = radarr_router(build_test_app_state(db, None));
     let body = get_json(app, "/radarr/api/v3/queue").await;
     insta::assert_json_snapshot!("radarr_queue_empty", body);
 }
@@ -71,7 +71,7 @@ async fn a_download_is_one_record_in_radarrs_shape() {
         0.4,
         DownloadItemState::Paused,
     );
-    let app = radarr_router_with_movie(build_test_app_state(db, client(Some(vec![paused]))));
+    let app = radarr_router(build_test_app_state(db, client(Some(vec![paused]))));
 
     let body = get_json(app, "/radarr/api/v3/queue").await;
     assert_eq!(body["records"][0]["movieId"], movie);
@@ -95,7 +95,7 @@ async fn rows_that_are_one_tmdb_movie_share_a_download() {
     let unrelated = seed_series(&db, 300, "Series").await;
     seed_grabbed_torrent(&db, part_two, HASH, "[Group] Film Part 2", &[1, 2]).await;
     let downloading = item(HASH, "x", 0.5, DownloadItemState::Downloading);
-    let app = radarr_router_with_movie(build_test_app_state(db, client(Some(vec![downloading]))));
+    let app = radarr_router(build_test_app_state(db, client(Some(vec![downloading]))));
 
     let body = get_json(app, "/radarr/api/v3/queue").await;
     let movies: Vec<i64> = body["records"]

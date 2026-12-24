@@ -9,7 +9,7 @@
 # own unmutated baseline, so the test timeout derives from the runner's
 # real test time.
 #
-# `release_title/rules.rs` (about 850 mutants) stays out: it would push
+# `release-title/src/rules.rs` (about 850 mutants) stays out: it would push
 # every shard past the cap, and the corpus snapshot test already fails
 # on any change to a title's reading.
 
@@ -56,7 +56,7 @@ jobs:
           # Apart from rust.yml's cache. Shared across shards.
           key: mutants-weekly
 
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest,cargo-mutants
 
@@ -66,10 +66,18 @@ jobs:
       # runs. Anything else fails the shard so its numbers aren't
       # trusted: 1 is a usage error, 4 means the unmutated tests failed
       # and nothing was tested.
+      #
+      # `--workspace`: from the root, cargo-mutants mutates only the root
+      # package without it. `--test-workspace=true`: by default a mutant
+      # is tested by its own package alone. The parser's package has no
+      # `test-support` feature, so each of its mutants would fail to build
+      # and count as unviable.
       - name: Run cargo-mutants shard ${{ matrix.shard }}/${{ env.SHARDS }}
         run: |
           set +e
           cargo mutants \
+            --workspace \
+            --test-workspace=true \
             --jobs 2 \
             --test-tool nextest \
             --features test-support \
@@ -81,8 +89,8 @@ jobs:
             --file 'src/handlers/library/crud/mod.rs' \
             --file 'src/services/anibridge.rs' \
             --file 'src/services/metadata_sync.rs' \
-            --file 'src/services/release_title/mod.rs' \
-            --file 'src/services/release_title/anchors.rs'
+            --file 'crates/release-title/src/lib.rs' \
+            --file 'crates/release-title/src/anchors.rs'
           code=$?
           echo "cargo-mutants exit code: $code"
           case "$code" in

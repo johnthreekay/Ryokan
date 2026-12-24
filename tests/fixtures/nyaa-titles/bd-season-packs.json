@@ -274,6 +274,7 @@
         "seasons": [
           4
         ],
+        "final_season": true,
         "resolution": 1080
       },
       "verified": "hand"
@@ -387,6 +388,116 @@
       },
       "verified": "hand",
       "note": "Italian Stagione / Parte; a one-word last bracket is the group"
+    },
+    {
+      "title": "Fullmetal Alchemist Brotherhood 1-64 [Multi-Audio][7][Multi-Subs][22][BDrip HEVC 10bits]",
+      "url": "https://nyaa.si/view/1280244",
+      "expect": {
+        "group": null,
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 64
+        }
+      },
+      "verified": "hand",
+      "note": "the bracketed 7 and 22 count the audio and subtitle tracks; the range in the title is what it holds (64 files)"
+    },
+    {
+      "title": "[HorribleSubs] Parasyte - the maxim 1-24 [1080] (Unofficial Batch)",
+      "url": "https://nyaa.si/view/1428869",
+      "expect": {
+        "group": "HorribleSubs",
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 24
+        },
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a picture height without its p, beside a batch note (24 files)"
+    },
+    {
+      "title": "[FreakCrSuBuS] Minami Kamakura Koukou Joshi Jitensha-bu [1080][Multisub]",
+      "url": "https://nyaa.si/view/990734",
+      "expect": {
+        "group": "FreakCrSuBuS",
+        "batch": false,
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a picture height without its p, beside a metadata bracket; the 13-file pack says nothing of what it holds"
+    },
+    {
+      "title": "Kimi ni Todoke - From Me to You - S1-2 [1080][Dual-Audio][Multi-Subs][KiChiDo]",
+      "url": "https://nyaa.si/view/1923937",
+      "expect": {
+        "group": "KiChiDo",
+        "batch": true,
+        "seasons": [
+          1,
+          2
+        ],
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a two-season pack; 1080 is the picture height (40 files)"
+    },
+    {
+      "title": "Michiko and Hatchin S01 (hchcsen fixed E21) (BDRip 1080p x264 Hi10P FLAC) (Dual Audio) [Angelic]",
+      "url": null,
+      "expect": {
+        "group": "Angelic",
+        "batch": true,
+        "seasons": [
+          1
+        ],
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "the note says which episode of the season was mended (22 files)"
+    },
+    {
+      "title": "[OTR] Kubikiri Cycle ~Aoiro Savant to Zaregoto Tsukai~ 01 - 08 (BDRip 1080p x265 10bit AAC)",
+      "url": "https://nyaa.si/view/973546",
+      "expect": {
+        "group": "OTR",
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 8
+        },
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a zero-padded number after a closing ~ opens a range (8 files)"
+    },
+    {
+      "title": "Dead Dead Demons Dededede Destruction (Series + Episode 0) [BD 1080p HEVC 10-bit AAC] (Dual Audio) [Multi Subs]",
+      "url": "https://nyaa.si/view/1914374",
+      "expect": {
+        "group": null,
+        "batch": true,
+        "includes_specials": true,
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "the whole series and an extra episode 0 (21 files)"
+    },
+    {
+      "title": "[Buddy Waters] Zaregoto 01 - The Beheading Cycle 01-08 END (Corrected ep 7)",
+      "url": "https://nyaa.si/view/964280",
+      "expect": {
+        "group": "Buddy Waters",
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 8
+        }
+      },
+      "verified": "hand",
+      "note": "the corrected episode is one of the range's (8 files)"
     }
   ]
 }

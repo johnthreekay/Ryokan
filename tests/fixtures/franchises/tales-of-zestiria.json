@@ -1,0 +1,99 @@
+{
+  "name": "tales-of-zestiria",
+  "roots": [
+    21221
+  ],
+  "nodes": [
+    {
+      "id": 20730,
+      "mal_id": 24459,
+      "title_romaji": "Tales of Zestiria: Doushi no Yoake",
+      "title_english": "Tales of Zestiria: Dawn of the Shepherd",
+      "title_native": "テイルズ オブ ゼスティリア ～導師の夜明け～",
+      "synonyms": [],
+      "format": "SPECIAL",
+      "episodes": 1,
+      "season_year": 2014,
+      "end_year": 2014
+    },
+    {
+      "id": 21221,
+      "mal_id": 30911,
+      "title_romaji": "Tales of Zestiria the Cross",
+      "title_english": "Tales of Zestiria the X",
+      "title_native": "テイルズ オブ ゼスティリア ザ クロス",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 12,
+      "counted_with_zero": 13,
+      "season_year": 2016,
+      "end_year": 2016
+    },
+    {
+      "id": 97645,
+      "mal_id": 34086,
+      "title_romaji": "Tales of Zestiria the Cross 2",
+      "title_english": "Tales of Zestiria the X Season 2",
+      "title_native": "テイルズ オブ ゼスティリア ザ クロス 2",
+      "synonyms": [],
+      "format": "TV",
+      "episodes": 13,
+      "season_year": 2017,
+      "end_year": 2017
+    }
+  ],
+  "edges": [
+    {
+      "from": 20730,
+      "to": 21221,
+      "relation": "ALTERNATIVE"
+    },
+    {
+      "from": 21221,
+      "to": 20730,
+      "relation": "ALTERNATIVE"
+    },
+    {
+      "from": 21221,
+      "to": 97645,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 97645,
+      "to": 21221,
+      "relation": "PREQUEL"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 20730,
+      "tvdb_id": 311014,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 21221,
+      "tvdb_id": 311014,
+      "season": 0,
+      "episode_offset": 2
+    },
+    {
+      "id": 21221,
+      "tvdb_id": 311014,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 97645,
+      "tvdb_id": 311014,
+      "season": 1,
+      "episode_offset": 12
+    }
+  ],
+  "offsets": [
+    {
+      "id": 97645,
+      "episodes": 12
+    }
+  ]
+}

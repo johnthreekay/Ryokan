@@ -7,18 +7,24 @@ FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5
 WORKDIR /app
 
 # Build dependencies from the manifests alone so the layer caches.
-# `--locked` fails rather than resolve past Cargo.lock.
+# `--locked` fails rather than resolve past Cargo.lock. A workspace member
+# needs its manifest and a stub too, or cargo refuses to load the root.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo 'fn main() {}' > src/main.rs
+COPY crates/release-title/Cargo.toml crates/release-title/
+RUN mkdir -p src crates/release-title/src \
+    && echo 'fn main() {}' > src/main.rs \
+    && touch crates/release-title/src/lib.rs
 RUN cargo build --release --locked
 
 # static/ is needed at compile time too: include_str! embeds
 # default_custom_formats.json and anime-relations.txt. The runtime stage
-# copies it again for ServeDir.
+# copies it again for ServeDir. The `touch` makes the real files newer
+# than the stubs: COPY keeps their times, and cargo compares those.
+COPY crates/ crates/
 COPY src/ src/
 COPY templates/ templates/
 COPY static/ static/
-RUN touch src/main.rs && cargo build --release --locked
+RUN touch src/main.rs crates/release-title/src/lib.rs && cargo build --release --locked
 
 # ffprobe built from source for services::source_ffprobe: Debian's ffmpeg
 # package adds ~470 MB, this is ~4 MB static. It has only what that module

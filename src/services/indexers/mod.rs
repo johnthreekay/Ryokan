@@ -19,17 +19,21 @@
 //! - Anime is category `5070`. Some indexers mis-tag it (`5999`), so a
 //!   release's categories are not trusted to say it is anime.
 //! - Rate limits come from Prowlarr/Jackett as `429 Retry-After`, per
-//!   indexer: see [`cooldown`].
+//!   indexer: see [`cooldown`]. Requests are paced per indexer so that one
+//!   is rarely earned: see [`pacing`].
 //! - Search with `t=tvsearch&cat=5070&q=<title>`. `season` / `ep` don't
 //!   fit: anime trackers put absolute episode numbers in titles.
 
 pub mod cooldown;
+pub mod pacing;
 pub mod torznab;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
+
+use crate::services::health;
 
 /// Standard torznab category id for anime.
 pub const TORZNAB_CAT_ANIME: i32 = 5070;
@@ -41,18 +45,22 @@ pub const TORZNAB_CAT_MOVIES: i32 = 2000;
 /// here, so an adult title asking only for TV/Anime finds nothing.
 pub const TORZNAB_CAT_XXX: i32 = 6000;
 
-/// Every category id an indexer reports in its caps, parents and
+/// Every category id an indexer reports in its stored caps, parents and
 /// children flattened. Empty when the caps have not been probed yet.
 pub fn known_category_ids(caps_json: &str) -> Vec<i32> {
+    serde_json::from_str::<IndexerCaps>(caps_json)
+        .map(|caps| caps_category_ids(&caps))
+        .unwrap_or_default()
+}
+
+/// [`known_category_ids`] of a caps answer.
+pub fn caps_category_ids(caps: &IndexerCaps) -> Vec<i32> {
     fn walk(cats: &[CategoryCap], out: &mut Vec<i32>) {
         for c in cats {
             out.push(c.id);
             walk(&c.subcategories, out);
         }
     }
-    let Ok(caps) = serde_json::from_str::<IndexerCaps>(caps_json) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
     walk(&caps.categories, &mut out);
     out.sort_unstable();
@@ -89,11 +97,12 @@ pub fn reported_categories(caps_json: &str) -> Vec<ReportedCategory> {
         .collect()
 }
 
-/// The categories to send one indexer: the requested ones it reports,
-/// or when it reports none of them, its own top-level categories. A
-/// tracker listing only XXX (sukebei) or only Movies (YTS) would
-/// otherwise answer every anime request with nothing. With no caps
-/// cached the request goes out as asked.
+/// The categories to send one indexer: the requested ones it reports, or
+/// when it reports none of them, the ones it does have that can hold
+/// video ([`video_categories`]). A tracker listing only XXX (sukebei) or
+/// only Movies (YTS) would otherwise answer every anime request with
+/// nothing. Empty for an indexer with nothing to ask for (music, books,
+/// games). With no caps cached the request goes out as asked.
 pub fn resolve_request_categories(requested: &[i32], known: &[i32]) -> Vec<i32> {
     if known.is_empty() {
         return requested.to_vec();
@@ -103,7 +112,7 @@ pub fn resolve_request_categories(requested: &[i32], known: &[i32]) -> Vec<i32> 
     // indexer that lists TV lists anime), and a request for a parent by
     // any of its children.
     let supports = |cat: i32| -> bool {
-        let standard = cat < 100_000;
+        let standard = cat < CUSTOM_CATEGORIES;
         let parent = cat - cat % 1000;
         known.iter().any(|k| {
             *k == cat
@@ -115,15 +124,59 @@ pub fn resolve_request_categories(requested: &[i32], known: &[i32]) -> Vec<i32> 
     if !supported.is_empty() {
         return supported;
     }
-    let mut parents: Vec<i32> = known
+    video_categories(known)
+}
+
+/// Ids from here on are an indexer's own, with no standard meaning.
+const CUSTOM_CATEGORIES: i32 = 100_000;
+
+/// The categories of an indexer that can hold video: Movies, TV and XXX,
+/// top-level ones when it lists them.
+///
+/// Other counts only for an indexer that sorts nothing (TorrentKitty and
+/// the DHT indexes file every upload there). One that lists Audio, Books
+/// or PC beside it has said its uploads are not video. Custom ids count
+/// only when there is no standard one to go by.
+fn video_categories(known: &[i32]) -> Vec<i32> {
+    let standard: Vec<i32> = known
         .iter()
         .copied()
-        .filter(|k| *k < 100_000 && k % 1000 == 0)
+        .filter(|k| *k < CUSTOM_CATEGORIES)
         .collect();
-    if parents.is_empty() {
-        parents = known.to_vec();
+    if standard.is_empty() {
+        return known.to_vec();
     }
-    parents
+    let mut kept: Vec<i32> = standard
+        .iter()
+        .copied()
+        .filter(|k| matches!(k / 1000, 2 | 5 | 6))
+        .collect();
+    if kept.is_empty() && standard.iter().all(|k| matches!(k / 1000, 0 | 8)) {
+        kept = standard;
+    }
+    let parents: Vec<i32> = kept.iter().copied().filter(|k| k % 1000 == 0).collect();
+    if parents.is_empty() { kept } else { parents }
+}
+
+/// Whether an automatic grab may take a release `filed` under these
+/// categories for a series searched for under `asked`
+/// ([`search_categories`]). Titles alone can't tell: a manga volume, a
+/// soundtrack and an adult parody are all named after the show.
+///
+/// Refused when nothing it is filed under is video (Console, Audio, PC,
+/// Books), and when the only video is XXX and the series is not adult.
+/// One category that fits is enough, and a release with no category, or
+/// with custom ids alone, is not judged.
+pub fn filed_for_series(filed: &[i32], asked: &[i32]) -> bool {
+    let mut standard = filed.iter().filter(|c| **c < CUSTOM_CATEGORIES).peekable();
+    standard.peek().is_none()
+        || standard.any(|c| match c / 1000 {
+            1 | 4 | 7 => false,
+            // 3020 is music video, the one child of Audio that is video.
+            3 => c / 10 == 302,
+            6 => asked.contains(&TORZNAB_CAT_XXX),
+            _ => true,
+        })
 }
 
 /// The categories a search for a series asks an indexer for. A parent
@@ -225,17 +278,27 @@ pub struct Release {
     /// Download URL. From Prowlarr, a proxy URL carrying the API key
     /// that goes stale when Prowlarr restarts: don't cache it.
     pub link: String,
-    /// Magnet URI when the indexer surfaces one, else empty.
+    /// Magnet URI when the indexer surfaces one, else empty. Always
+    /// empty for a newznab row, as `info_hash` is.
     pub magnet: String,
-    /// Unix timestamp of `<pubDate>`. 0 when missing/unparseable.
+    /// Whether it is an NZB (a newznab row's), not a torrent.
+    #[serde(default)]
+    pub usenet: bool,
+    /// Unix timestamp of `<pubDate>`, or of a usenet item's `usenetdate`.
+    /// 0 when missing/unparseable.
     pub publish_date: i64,
     pub size_bytes: u64,
-    pub seeders: i32,
+    /// `None` when the indexer reports no count, which is not a count of 0:
+    /// Prowlarr and Jackett leave the attribute out for a tracker whose
+    /// listing has none.
+    pub seeders: Option<i32>,
     pub leechers: i32,
     /// Lowercase hex. Empty when the indexer omits it (some private
-    /// trackers, every newznab one).
+    /// trackers) and for every newznab row, even when the item names the
+    /// torrent it mirrors.
     pub info_hash: String,
-    /// May hold indexer-specific ids, and may be empty.
+    /// What it is filed under, custom ids included; the ones asked for
+    /// when the indexer names none. See [`filed_for_series`].
     pub categories: Vec<i32>,
     /// `1.0` full count, `0.0` freeleech. Private trackers only.
     pub download_volume_factor: Option<f32>,
@@ -296,24 +359,41 @@ pub trait Indexer: Send + Sync {
         "torznab"
     }
 
+    /// False for an indexer that lists no category that can hold video
+    /// and has no Categories of its own set: [`search`](Self::search)
+    /// then answers with nothing and sends no request.
+    fn is_searched(&self) -> bool {
+        true
+    }
+
     /// Fetch `t=caps`. The caller stores the result with
     /// [`crate::models::indexers::update_caps`].
     async fn caps(&self) -> Result<IndexerCaps, String>;
 
     /// Search for `query`. Impls must read `<error>` bodies on a 200,
-    /// honor 429 `Retry-After`, drop releases below the row's
-    /// `min_seeders`, and stamp each [`Release`] with the indexer's id,
-    /// priority and name.
+    /// honor 429 `Retry-After`, wait for their [`pacing::turn`], drop
+    /// releases below the row's `min_seeders`, and stamp each [`Release`]
+    /// with the indexer's id, priority and name.
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String>;
+
+    /// [`search`](Self::search), with how many items the indexer answered
+    /// with, the ones dropped here included.
+    async fn search_counted(&self, query: &SearchQuery) -> Result<(Vec<Release>, usize), String> {
+        let releases = self.search(query).await?;
+        let answered = releases.len();
+        Ok((releases, answered))
+    }
 }
 
 /// One indexer's result from [`fan_out_search`], so one failure doesn't
 /// sink the others' results.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IndexerSearchOutcome {
     pub indexer_id: i64,
     pub indexer_name: String,
     pub result: Result<Vec<Release>, String>,
+    /// See [`Indexer::search_counted`]. 0 for a failed search.
+    pub answered: usize,
 }
 
 /// Collapses one release reported by several indexers into one, keyed
@@ -387,8 +467,9 @@ pub async fn rebuild_cache(db: &sqlx::SqlitePool) -> crate::IndexerCache {
         .collect();
 
     // Probe caps for rows with none, detached so a slow indexer can't
-    // block startup or a settings save. A failure waits for the next
-    // rebuild.
+    // block startup or a settings save. The probing client is the one in
+    // the list, so it asks for the categories it learns from its next
+    // search on. A failure waits for the next rebuild.
     for (row, client) in &pairs {
         if !row.caps_json.is_empty() {
             continue;
@@ -484,7 +565,8 @@ pub fn search_failures_since(since: Instant, indexers: &[Arc<dyn Indexer>]) -> V
         .collect()
 }
 
-/// Search every indexer concurrently, each under its own timeout.
+/// Search every indexer concurrently, each under its own timeout and
+/// [`pacing`].
 /// Failures come back per indexer and are recorded for
 /// [`search_failures_since`].
 pub async fn fan_out_search(
@@ -493,13 +575,24 @@ pub async fn fan_out_search(
 ) -> Vec<IndexerSearchOutcome> {
     use futures_util::future::join_all;
     let futures = indexers.iter().map(|idx| async move {
+        let (result, answered) = match idx.search_counted(query).await {
+            Ok((releases, answered)) => (Ok(releases), answered),
+            Err(e) => (Err(e), 0),
+        };
         IndexerSearchOutcome {
             indexer_id: idx.id(),
             indexer_name: idx.name().to_string(),
-            result: idx.search(query).await,
+            result,
+            answered,
         }
     });
     let outcomes = join_all(futures).await;
+    for outcome in &outcomes {
+        tell_health(
+            health::outcomes::Service::Indexer(outcome.indexer_id),
+            outcome.result.as_ref().err(),
+        );
+    }
     let failed: Vec<(i64, &String)> = outcomes
         .iter()
         .filter_map(|o| o.result.as_ref().err().map(|e| (o.indexer_id, e)))
@@ -514,7 +607,27 @@ pub async fn fan_out_search(
     outcomes
 }
 
+/// Whether a source answered, for System, Health. A cooldown Ryokan keeps
+/// says nothing about it.
+pub fn tell_health(source: health::outcomes::Service, error: Option<&String>) {
+    match error {
+        None => health::outcomes::worked(source),
+        Some(error) if error.starts_with("Indexer rate-limited") => {}
+        Some(error) => health::outcomes::failed(source, error),
+    }
+}
+
 impl Release {
+    fn usenet_post(&self) -> Option<crate::models::grabbed_torrents::UsenetPost> {
+        self.usenet
+            .then(|| crate::models::grabbed_torrents::UsenetPost {
+                indexer_id: Some(self.indexer_id),
+                guid: self.guid.clone(),
+                posted_at: self.publish_date,
+                size_bytes: i64::try_from(self.size_bytes).unwrap_or(0),
+            })
+    }
+
     /// This release as an RSS item. `RssSource::Indexer` carries the id
     /// and `kind` (the row's `torznab` / `newznab`) so the grab routes
     /// through the indexer's client pin and the protocol check.
@@ -540,11 +653,18 @@ impl Release {
             group,
             resolution,
             is_batch,
+            categories: self.categories.clone(),
+            posted: Some(self.publish_date)
+                .filter(|at| *at > 0)
+                .and_then(crate::services::datetime::from_unix)
+                .map(|at| at.date()),
+            size_bytes: i64::try_from(self.size_bytes).unwrap_or(0),
             source: crate::services::rss::RssSource::Indexer {
                 id: self.indexer_id,
                 name: indexer_name.to_string(),
                 kind: indexer_kind.to_string(),
             },
+            usenet: self.usenet_post(),
         }
     }
 
@@ -557,6 +677,7 @@ impl Release {
             resolution,
             is_batch,
         } = crate::services::release_title::release_fields(&self.title);
+        let usenet = self.usenet_post();
         let indexer_id = self.indexer_id;
         let indexer_name = self.indexer_name;
         crate::services::nyaa::SearchResult {
@@ -567,7 +688,7 @@ impl Release {
             torrent: self.link,
             size: format_bytes_human(self.size_bytes),
             size_bytes: self.size_bytes as i64,
-            seeders: self.seeders,
+            seeders: self.seeders.unwrap_or(0),
             leechers: self.leechers,
             downloads: 0,
             group,
@@ -587,6 +708,7 @@ impl Release {
             // Becomes `grabbed_torrents.indexer_id` at grab time.
             indexer_id: Some(indexer_id),
             indexer_name,
+            usenet,
         }
     }
 }
@@ -672,9 +794,10 @@ mod tests {
             guid: guid.to_string(),
             link: String::new(),
             magnet: String::new(),
+            usenet: false,
             publish_date: 0,
             size_bytes: 1_000_000_000,
-            seeders,
+            seeders: Some(seeders),
             leechers: 0,
             info_hash: info_hash.to_string(),
             categories: vec![TORZNAB_CAT_ANIME],
@@ -787,7 +910,7 @@ mod tests {
         let out = dedup_for_auto_search(input);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].info_hash, "abc123");
-        assert_eq!(out[0].seeders, 10);
+        assert_eq!(out[0].seeders, Some(10));
     }
 
     #[test]
@@ -810,7 +933,7 @@ mod tests {
         ];
         let out = dedup_for_auto_search(input);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].seeders, 42, "max seeders across reporters");
+        assert_eq!(out[0].seeders, Some(42), "max seeders across reporters");
     }
 
     #[test]
@@ -896,8 +1019,7 @@ mod tests {
         // clients against the rows: the caps probe writes by row id.
         use crate::models::indexers::{IndexerForm, KIND_TORZNAB, insert};
 
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
 
         let mk = |name: &str, url: &str, priority: i32| IndexerForm {
             name: Box::leak(name.to_string().into_boxed_str()),
@@ -907,6 +1029,7 @@ mod tests {
             priority,
             enabled: true,
             is_private_tracker: false,
+            whole_torrents: false,
             seed_ratio: None,
             seed_time_minutes: None,
             min_seeders: 0,
@@ -933,6 +1056,99 @@ mod tests {
             !snapshot.iter().any(|c| c.id() == _b_id),
             "B's id must not survive — its client was never instantiated"
         );
+    }
+}
+
+#[cfg(test)]
+mod caps_probe_tests {
+    use super::*;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const NO_RELEASES: &str = r#"<rss version="2.0"><channel/></rss>"#;
+
+    /// An indexer saved with no caps is asked for what its caps say from
+    /// the moment they are read, with no restart and no second save:
+    /// sukebei behind Prowlarr answers `cat=5070` with nothing.
+    #[tokio::test]
+    async fn a_new_indexers_categories_are_used_once_its_caps_are_read() {
+        use crate::models::indexers as model;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "caps"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<caps><categories><category id="6000" name="XXX"/><category id="125996" name="Adult Anime"/></categories></caps>"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("t", "tvsearch"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(NO_RELEASES))
+            .mount(&server)
+            .await;
+        let db = crate::test_support::in_memory_pool().await;
+        let cache: crate::IndexerCache = Default::default();
+        let id = model::insert(
+            &db,
+            model::IndexerForm {
+                name: "Sukebei",
+                kind: model::KIND_TORZNAB,
+                url: &format!("{}/api", server.uri()),
+                api_key: "k",
+                priority: 25,
+                enabled: true,
+                is_private_tracker: false,
+                whole_torrents: false,
+                seed_ratio: None,
+                seed_time_minutes: None,
+                min_seeders: 1,
+                request_timeout_secs: None,
+                download_client_id: None,
+                rss_enabled: false,
+                categories: "",
+            },
+        )
+        .await
+        .unwrap();
+        refresh_cache_in_place(&cache, &db).await;
+
+        let stored = async {
+            loop {
+                let row = model::get_by_id(&db, id).await.unwrap().unwrap();
+                if !row.caps_json.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), stored)
+            .await
+            .expect("the probe stores the caps");
+
+        let indexers = cache.read().await.clone();
+        fan_out_search(
+            &indexers,
+            &SearchQuery {
+                q: "Show".to_string(),
+                categories: vec![TORZNAB_CAT_ANIME],
+                ..Default::default()
+            },
+        )
+        .await;
+        let asked: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| {
+                let mut pairs = r.url.query_pairs();
+                pairs
+                    .find(|(name, _)| name == "cat")
+                    .map(|(_, cats)| cats.into_owned())
+            })
+            .collect();
+        assert_eq!(asked, ["6000"]);
     }
 }
 
@@ -968,6 +1184,49 @@ mod search_categories_tests {
             resolve_request_categories(&[5070], &[100001, 100002]),
             vec![100001, 100002]
         );
+    }
+
+    #[test]
+    fn the_fallback_asks_only_for_what_can_be_video() {
+        // Nipponsei: music.
+        assert!(resolve_request_categories(&[5070], &[3000, 3040, 100001]).is_empty());
+        // EBookBay: books.
+        assert!(resolve_request_categories(&[5070, 2000], &[7000, 7030]).is_empty());
+        assert!(resolve_request_categories(&[5070], &[1000, 4000, 4050]).is_empty());
+        assert_eq!(
+            resolve_request_categories(&[5070], &[2000, 2040, 3000, 7000]),
+            vec![2000]
+        );
+        // Children alone.
+        assert_eq!(
+            resolve_request_categories(&[5070], &[2040, 2045, 3040]),
+            vec![2040, 2045]
+        );
+        // Everything under Other: an indexer that sorts nothing. Beside
+        // another category, Other is what is left over.
+        assert_eq!(resolve_request_categories(&[5070], &[8000]), vec![8000]);
+        assert!(resolve_request_categories(&[5070], &[7000, 8000]).is_empty());
+    }
+
+    #[test]
+    fn filed_for_series_refuses_what_is_no_video_and_adult_uploads_for_the_rest() {
+        let tv = search_categories("TV", false);
+        let adult = search_categories("OVA", true);
+        for filed in [&[5070][..], &[5000], &[2040], &[8010], &[3020]] {
+            assert!(filed_for_series(filed, &tv), "{filed:?}");
+        }
+        for filed in [&[3000][..], &[3040], &[7000, 7030], &[4000], &[1000]] {
+            assert!(!filed_for_series(filed, &tv), "{filed:?}");
+            assert!(!filed_for_series(filed, &adult), "{filed:?}");
+        }
+        assert!(!filed_for_series(&[6000, 125996], &tv));
+        assert!(filed_for_series(&[6000, 125996], &adult));
+        // One that fits is enough.
+        assert!(filed_for_series(&[5070, 6000], &tv));
+        assert!(filed_for_series(&[3040, 5070], &tv));
+        // Nothing to go by.
+        assert!(filed_for_series(&[], &tv));
+        assert!(filed_for_series(&[140679], &tv));
     }
 
     #[test]

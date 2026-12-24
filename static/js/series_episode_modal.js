@@ -311,7 +311,7 @@ function markEpisodeFailed(historyId, epNum, btn) {
                     kind: 'warn',
                     category: 'auto_search',
                     title: `No replacement for episode ${epNum}`,
-                    body: 'No other release was found.',
+                    body: (Array.isArray(data.skipped) && data.skipped[0]) || 'No other release was found.',
                 });
             }
             reloadGrabHistory(epNum);
@@ -328,6 +328,18 @@ function markEpisodeFailed(historyId, epNum, btn) {
             // A grab that ended meanwhile loses its button.
             reloadGrabHistory(epNum);
         });
+    });
+}
+
+// For a delete or restore whose request a reverse proxy gave up on: it goes
+// on in Ryokan (`ryokanProxyTimeout`).
+function stillAtIt(title, what) {
+    window.ryokanToast({
+        kind: 'warn',
+        category: 'library',
+        title: title,
+        body: `The connection timed out. Ryokan is still ${what} the file. Reload in a few minutes.`,
+        sticky: true,
     });
 }
 
@@ -366,40 +378,57 @@ if (!window.__ryokanSeriesListeners) {
             ? `Episodes ${held[0]}-${held[held.length - 1]}`
             : (epNum ? `Episode ${epNum}` : '');
         // When the file went to the recycle bin, the toast offers Undo
-        // (restore in place) and stays longer.
+        // (restore in place) and stays longer. One that says a download is
+        // still in its client stays until it is closed, as after a series
+        // is removed.
         const entryId = detail.recycle_entry_id;
+        const left = !!detail.download_left;
         window.ryokanToast({
-            kind: 'success',
+            kind: left ? 'warn' : 'success',
             category: 'library',
-            title: label
-                ? (entryId ? `${label} moved to the recycle bin` : `${label} deleted`)
-                : 'Episode deleted',
+            title: left
+                ? `${label || 'Episode'} deleted, but not everything was cleaned up`
+                : label
+                    ? (entryId ? `${label} moved to the recycle bin` : `${label} deleted`)
+                    : 'Episode deleted',
             body: detail.message || 'File removed from disk.',
-            duration: entryId ? 10000 : 4000,
+            duration: left ? 0 : (entryId ? 10000 : 4000),
             action: entryId ? {
                 label: 'Undo',
                 onClick: function (handle) {
+                    // The answer gets a toast of its own: this one can have
+                    // closed long before it comes.
+                    const answered = function (toast) {
+                        handle.dismiss();
+                        window.ryokanToast(Object.assign({ category: 'library' }, toast));
+                    };
                     fetch('/api/library/recycle/' + encodeURIComponent(entryId) + '/restore', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                     })
                         .then(function (r) {
+                            if (window.ryokanProxyTimeout(r)) return { timedOut: true };
                             return r.json().catch(function () { return { ok: false, message: 'HTTP ' + r.status }; });
                         })
                         .then(function (res) {
-                            if (res && res.ok) {
-                                handle.update({
+                            if (res && res.timedOut) {
+                                handle.dismiss();
+                                stillAtIt('Still restoring', 'restoring');
+                            } else if (res && res.ok) {
+                                answered({
                                     kind: 'success',
                                     title: label ? `${label} restored` : 'Restored',
                                     body: res.message || 'The file is back where it was.',
                                 });
                                 if (epNum) refreshEpisodeRows({ force: true });
+                                // The recycle bin can be the page on screen by now.
+                                document.dispatchEvent(new CustomEvent('ryokan-recycle-restored'));
                             } else {
-                                handle.update({ kind: 'error', title: 'Restore failed', body: (res && res.message) || 'Unknown error' });
+                                answered({ kind: 'error', title: 'Restore failed', body: (res && res.message) || 'Unknown error' });
                             }
                         })
                         .catch(function (e) {
-                            handle.update({ kind: 'error', title: 'Restore failed', body: (e && e.message) || 'Network error' });
+                            answered({ kind: 'error', title: 'Restore failed', body: (e && e.message) || 'Network error' });
                         });
                 },
             } : undefined,
@@ -408,6 +437,17 @@ if (!window.__ryokanSeriesListeners) {
     document.body.addEventListener('ryokan-episode-deleted', episodeDeleted);
     document.addEventListener('ryokan-episode-deleted', function (ev) {
         if (ev.target === document) episodeDeleted(ev);
+    });
+    // The answer never came, so there is no trigger. Asked by the source
+    // element and not the event's target, which is `document` once the
+    // button has left the page. `preventDefault()` keeps base.js from
+    // calling it a failure.
+    document.addEventListener('htmx:response:error', function (ev) {
+        const ctx = (ev.detail && ev.detail.ctx) || {};
+        if (!ctx.sourceElement || ctx.sourceElement.id !== 'btn-delete-file') return;
+        if (!ctx.response || !window.ryokanProxyTimeout(ctx.response)) return;
+        ev.preventDefault();
+        stillAtIt('Still deleting', 'deleting');
     });
 }
 
@@ -454,6 +494,18 @@ function canceledToast(epNum, data, holds) {
     }
     const what = data.cancelled > 1 ? `${data.cancelled} downloads were`
         : (holds && holds.whole_download_needed ? 'The pack was' : 'The download was');
+    const filesLeft = data.files_left || [];
+    const notFound = data.files_not_found || [];
+    if (filesLeft.length || notFound.length) {
+        return {
+            kind: 'warn',
+            category: 'library',
+            title: `Episode ${epNum} canceled, but the downloaded files `
+                + (filesLeft.length ? 'are still there' : 'were not found'),
+            body: filesLeft[0] || `Looked for ${notFound[0]}`,
+            sticky: true,
+        };
+    }
     return {
         kind: 'success',
         category: 'library',

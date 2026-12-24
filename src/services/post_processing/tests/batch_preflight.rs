@@ -485,11 +485,19 @@ fn special_of_a_tv_series_is_set_aside_instead_of_colliding() {
             0,
             "pack/Specials/[Group] Show - 01 (BD 1080p).mkv".to_string(),
         ),
+        (3, 42, None, 0, "pack/[Group] Show - S01OVA.mkv".to_string()),
+        (
+            4,
+            42,
+            None,
+            0,
+            "pack/[Group] Show - S01SP01.mkv".to_string(),
+        ),
     ];
     let plan = validate_batch_episode_map(&files2, &tv).unwrap();
     let mut specials: Vec<usize> = plan.specials.iter().copied().collect();
     specials.sort_unstable();
-    assert_eq!(specials, vec![1, 2]);
+    assert_eq!(specials, vec![1, 2, 3, 4]);
     assert_eq!(plan.slots.len(), 1);
 
     let err = validate_batch_episode_map(&files[..2], &HashSet::new()).unwrap_err();
@@ -557,12 +565,13 @@ fn grab_episode_list_becomes_a_span_only_when_contiguous_and_short() {
     assert_eq!((span.first, span.last), (5, 6));
     let span = span_from_grab_episodes(&[6, 5]).unwrap();
     assert_eq!((span.first, span.last), (5, 6));
-    // A gap is not a span: the first episode alone.
-    let span = span_from_grab_episodes(&[5, 7]).unwrap();
-    assert_eq!((span.first, span.last), (5, 5));
-    // Longer than one cour is a pack, not a file.
-    let span = span_from_grab_episodes(&(1..=13).collect::<Vec<_>>()).unwrap();
-    assert_eq!((span.first, span.last), (1, 1));
+    // A gap, or a run longer than one file holds, is a pack's list: it
+    // says nothing about which episode one file is.
+    assert!(span_from_grab_episodes(&[5, 7]).is_none());
+    assert!(span_from_grab_episodes(&(1..=13).collect::<Vec<_>>()).is_none());
+    assert!(span_from_grab_episodes(&(1..=7).collect::<Vec<_>>()).is_none());
+    let span = span_from_grab_episodes(&(1..=6).collect::<Vec<_>>()).unwrap();
+    assert_eq!((span.first, span.last), (1, 6));
     assert_eq!(
         span_from_grab_episodes(&[9]).map(|s| (s.first, s.last)),
         Some((9, 9))
@@ -655,9 +664,12 @@ fn a_split_part_pack_skips_the_earlier_part_and_imports_the_rest() {
 /// from 1st STAGE. A tag of another season counts within it.
 #[test]
 fn a_split_part_reads_its_tvdb_season_tags_absolute() {
-    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource, TagSeason};
     let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-        .with_tag_season(Some(6));
+        .with_tag_season(Some(TagSeason {
+            season: 6,
+            prior: 1,
+        }));
     let files: Vec<(usize, i64, Option<i32>, Numbering, String)> = (1..=12)
         .map(|n| {
             (
@@ -691,10 +703,13 @@ fn a_split_part_reads_its_tvdb_season_tags_absolute() {
 /// parent's.
 #[test]
 fn a_split_parts_own_route_reads_tags_like_its_coverage() {
-    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
+    use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource, TagSeason};
     use crate::services::post_processing::route_offset_for;
     let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-        .with_tag_season(Some(6));
+        .with_tag_season(Some(TagSeason {
+            season: 6,
+            prior: 1,
+        }));
     assert_eq!(route_offset_for(Some((7, 1)), 7, sbr), None);
     assert_eq!(route_offset_for(Some((8, 3)), 7, sbr), Some(3));
     assert_eq!(route_offset_for(None, 7, sbr), None);
@@ -717,6 +732,106 @@ fn a_split_parts_own_route_reads_tags_like_its_coverage() {
     assert_eq!(slot(0), Some(5));
     assert_eq!(slot(1), Some(6));
     assert_eq!(slot(2), Some(8));
+}
+
+/// The parent's route has one offset for a pack of several TVDB seasons of
+/// one entry, and each season its own. A season that can't be read has none,
+/// routed or not.
+#[test]
+fn a_later_seasons_tag_is_read_by_its_season_and_not_the_route() {
+    use crate::services::numbering::{Numbering, SeasonReading};
+    let read = Numbering::relative()
+        .with_release_season(2, SeasonReading::From(-32))
+        .and_then(|n| n.with_release_season(3, SeasonReading::From(-53)))
+        .and_then(|n| n.with_release_season(4, SeasonReading::Unknown))
+        .unwrap();
+    for route in [Some(0), None] {
+        let files: Vec<(usize, i64, Option<i32>, Numbering, String)> =
+            ["S01E32", "S02E01", "S03E02", "S04E05", "- 09"]
+                .iter()
+                .enumerate()
+                .map(|(i, tag)| (i, 7, route, read, format!("[Group] Show Title {tag}.mkv")))
+                .collect();
+        let plan = validate_batch_episode_map(&files, &HashSet::new()).expect("plans");
+        let slots: Vec<_> = (0..5)
+            .map(|i| plan.slots.get(&i).map(|r| r.episode))
+            .collect();
+        assert_eq!(slots, [Some(32), Some(33), Some(55), None, Some(9)]);
+        assert_eq!(plan.skipped.keys().collect::<Vec<_>>(), [&3]);
+    }
+}
+
+/// Leaving out a season that can't be read takes nothing that its files would
+/// have failed: two seasons with an episode 1 each are refused as before,
+/// whatever route the parent has. Without a number in common the rest lands.
+#[test]
+fn a_season_left_out_does_not_let_the_rest_of_a_refused_pack_in() {
+    use crate::services::numbering::{Numbering, SeasonReading};
+    let read = Numbering::relative()
+        .with_release_season(2, SeasonReading::From(-32))
+        .and_then(|n| n.with_release_season(3, SeasonReading::Unknown))
+        .unwrap();
+    for (tags, lands) in [
+        (&["S01E01", "S02E02", "S03E01"][..], false),
+        (&["S01E01", "S02E01", "S03E05"], false),
+        (&["- 01", "S02E02", "S03E01"], false),
+        (&["S01E01", "S02E02", "S03E05"], true),
+        (&["S01E01", "S02E01"], true),
+    ] {
+        for route in [None, Some(-32), Some(0)] {
+            let files: Vec<(usize, i64, Option<i32>, Numbering, String)> = tags
+                .iter()
+                .enumerate()
+                .map(|(i, tag)| {
+                    let route = route.filter(|route| *route == 0 || tag.starts_with("S02"));
+                    (i, 7, route, read, format!("[Group] Show Title {tag}.mkv"))
+                })
+                .collect();
+            let plan = validate_batch_episode_map(&files, &HashSet::new());
+            assert_eq!(plan.is_ok(), lands, "{tags:?} {route:?}");
+        }
+    }
+}
+
+/// A season of another entry takes no slot in either reading of the pack, so
+/// its `S01E01` is no second file for the series' `S02E14`. Nor is it one that
+/// can't be read, whatever was made of its tags.
+#[test]
+fn another_entrys_season_never_refuses_a_pack() {
+    use crate::services::numbering::{Numbering, OtherSeasons, SeasonReading, TagSeason};
+    let a_later_part = Numbering::relative().with_tag_season(Some(TagSeason {
+        season: 2,
+        prior: 13,
+    }));
+    let one_entry = Numbering::relative().with_release_season(2, SeasonReading::From(-32));
+    for (read, others, tags, slots) in [
+        (
+            a_later_part,
+            1,
+            ["S01E01", "S02E14", "S03E05"],
+            [None, Some(1), None],
+        ),
+        (
+            one_entry.unwrap(),
+            3,
+            ["S01E01", "S02E01", "S03E05"],
+            [Some(1), Some(33), None],
+        ),
+    ] {
+        let mut read = read.with_release_season(3, SeasonReading::Unknown).unwrap();
+        read.other_seasons = OtherSeasons::all([others]);
+        let files: Vec<(usize, i64, Option<i32>, Numbering, String)> = tags
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| (i, 7, None, read, format!("[Group] Show Title {tag}.mkv")))
+            .collect();
+        let plan = validate_batch_episode_map(&files, &HashSet::new()).expect("plans");
+        assert_eq!(
+            [0, 1, 2].map(|i| plan.slots.get(&i).map(|r| r.episode)),
+            slots,
+            "{tags:?}"
+        );
+    }
 }
 
 /// Only the videos the loop will import are probed ahead of it: not a
@@ -829,7 +944,7 @@ fn plan_with(
 fn count(episode_count: i32) -> PackSeries {
     PackSeries {
         episode_count,
-        first_season_only: false,
+        ..PackSeries::default()
     }
 }
 
@@ -914,12 +1029,13 @@ fn a_later_seasons_tag_is_no_episode_of_a_first_season() {
     let first_season = PackSeries {
         episode_count: 24,
         first_season_only: true,
+        ..PackSeries::default()
     };
     let files = vec![
         tagged(0, "[Judas] Kaiji - S02E01.mkv"),
         tagged(1, "[Judas] Kaiji - S02E02.mkv"),
     ];
-    let plan = plan_with(&files, first_season).unwrap();
+    let plan = plan_with(&files, first_season.clone()).unwrap();
     assert!(plan.slots.is_empty(), "{:?}", plan.slots);
     assert_eq!(plan.skipped.len(), 2);
 
@@ -996,4 +1112,461 @@ fn an_extra_with_a_glued_number_is_no_special_either() {
         .collect();
     let plan = plan_with(&files, count(28)).unwrap();
     assert_eq!(plan.specials, HashSet::from([0, 1, 2, 3]));
+}
+
+fn in_folder(idx: usize, folder: &str, n: i32) -> PackFile {
+    let name = format!("[Group][Show Title][{n:02}][1080P].mkv");
+    let path = if folder.is_empty() {
+        format!("Pack/{name}")
+    } else {
+        format!("Pack/{folder}/{name}")
+    };
+    (idx, MOB, None, Numbering::relative(), path)
+}
+
+fn volume(lo: i32, hi: i32) -> PackSeries {
+    PackSeries {
+        episode_count: 28,
+        release_span: Some((lo, hi)),
+        ..PackSeries::default()
+    }
+}
+
+/// A volume pack titled `21-24` with the disc's mini-anime `09` and `10`
+/// in a folder of their own: the shorts take no slot of the series.
+#[test]
+fn a_volume_packs_other_work_in_its_own_folder_takes_no_slot() {
+    let files = vec![
+        in_folder(0, "Mini", 9),
+        in_folder(1, "Mini", 10),
+        in_folder(2, "", 21),
+        in_folder(3, "", 22),
+        in_folder(4, "", 23),
+        in_folder(5, "", 24),
+    ];
+    let plan = plan_with(&files, volume(21, 24)).unwrap();
+    for (file, ep) in [(2, 21), (3, 22), (4, 23), (5, 24)] {
+        assert_eq!(episode_of(&plan, file), Some(ep), "file {file}");
+    }
+    for file in [0, 1] {
+        assert_eq!(episode_of(&plan, file), None, "file {file}");
+        assert!(plan.skipped.contains_key(&file), "file {file}");
+    }
+
+    // The same pack's episodes split over disc folders: still apart.
+    let files = vec![
+        in_folder(0, "Mini", 9),
+        in_folder(1, "Disc 1", 21),
+        in_folder(2, "Disc 2", 23),
+    ];
+    let plan = plan_with(&files, volume(21, 24)).unwrap();
+    assert_eq!(episode_of(&plan, 0), None);
+    assert_eq!(episode_of(&plan, 1), Some(21));
+    assert_eq!(episode_of(&plan, 2), Some(23));
+}
+
+/// A file numbered past the title's run beside its episodes (a disc's
+/// unaired `13` after `01-12`) is the pack's own and still lands, as does
+/// every file of a pack whose title names no episode.
+#[test]
+fn a_file_outside_the_titles_run_beside_its_episodes_still_lands() {
+    let files = vec![
+        in_folder(0, "", 11),
+        in_folder(1, "", 12),
+        in_folder(2, "", 13),
+    ];
+    let plan = plan_with(&files, volume(1, 12)).unwrap();
+    assert_eq!(episode_of(&plan, 2), Some(13));
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+
+    let files = vec![in_folder(0, "Mini", 9), in_folder(1, "", 21)];
+    let mut untitled = volume(0, 0);
+    untitled.release_span = None;
+    let plan = plan_with(&files, untitled).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(9));
+    assert_eq!(episode_of(&plan, 1), Some(21));
+
+    // No file inside the run at all: nothing to set the others apart from.
+    let files = vec![in_folder(0, "Season 2", 1), in_folder(1, "Season 2", 2)];
+    let plan = plan_with(&files, volume(13, 24)).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(1));
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+}
+
+/// The first season's names, episode count and place, as the import knows
+/// them.
+fn plan_for_a_first_season(
+    paths: &[&str],
+    names: &[&str],
+    episode_count: i32,
+) -> Result<crate::services::post_processing::BatchPlan, String> {
+    let files: Vec<PackFile> = paths
+        .iter()
+        .enumerate()
+        .map(|(idx, path)| tagged(idx, path))
+        .collect();
+    validate_batch_episode_map_with_anchors(
+        &files,
+        &HashSet::from([MOB]),
+        &[(MOB, SeriesAnchors::new(names))].into_iter().collect(),
+        &[(
+            MOB,
+            PackSeries {
+                episode_count,
+                first_season_only: true,
+                ..PackSeries::default()
+            },
+        )]
+        .into_iter()
+        .collect(),
+    )
+}
+
+/// `[ShafinKun] Mob Psycho 100 Complete [S01-S03 + OVA]` as it lies on disk,
+/// grabbed for the first season: each season counts from 1, and the shorts
+/// are tagged as a first season's.
+#[test]
+fn a_complete_packs_other_seasons_and_shorts_take_no_slot_of_the_first() {
+    let mut paths: Vec<String> = Vec::new();
+    for n in 1..=12 {
+        paths.push(format!(
+            "Mob Psycho 100 (Season 1) [2016]/[ShafinKun] Mob Psycho 100 - {n:02} 720p BD Dual Audio HEVC.mkv"
+        ));
+    }
+    for n in 1..=13 {
+        paths.push(format!(
+            "Mob Psycho 100 (Season 2) [2019]/[ShafinKun] Mob Psycho 100 S2 - {n:02} 720p Dual Audio x265.mkv"
+        ));
+    }
+    for n in 1..=12 {
+        paths.push(format!(
+            "Mob Psycho 100 (Season 3) [2022]/[ShafinKun] Mob Psycho 100 III - {n} 720p Dual Audio.mkv"
+        ));
+    }
+    for n in [1, 2, 4, 5, 6] {
+        paths.push(format!(
+            "Mob Psycho Mini (2016)/[Judas] Mob Psycho Mini - S01E{n:02}.mkv"
+        ));
+    }
+    paths.push("OVA (2019)/[Judas] Mob Psycho 100 - OVA.mkv".to_string());
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+
+    let plan = plan_for_a_first_season(&paths, &["Mob Psycho 100"], 12).unwrap();
+    for n in 1..=12 {
+        assert_eq!(episode_of(&plan, n - 1), Some(n as i32), "{}", paths[n - 1]);
+    }
+    assert_eq!(plan.slots.len(), 12);
+    assert_eq!(plan.skipped.len(), 13 + 12 + 5);
+    assert_eq!(plan.specials, HashSet::from([42]));
+}
+
+/// `Overlord S1-S3 (UnOfficial Batch) - [HorribleSubs]`: the season stands
+/// in the name as a numeral.
+#[test]
+fn seasons_told_by_a_numeral_take_no_slot_of_the_first() {
+    let paths = [
+        "Season 01/[HorribleSubs] OverLord - 01 [1080p].mkv",
+        "Season 01/[HorribleSubs] OverLord - 02 [1080p].mkv",
+        "Season 02/[HorribleSubs] Overlord II - 01 [1080p].mkv",
+        "Season 02/[HorribleSubs] Overlord II - 02 [1080p].mkv",
+        "Season 03/[HorribleSubs] Overlord III - 01 [1080p].mkv",
+        "Season 03/[HorribleSubs] Overlord III - 14 [1080p].mkv",
+    ];
+    let plan = plan_for_a_first_season(&paths, &["Overlord"], 13).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(1));
+    assert_eq!(episode_of(&plan, 1), Some(2));
+    assert_eq!(plan.slots.len(), 2);
+    assert_eq!(plan.skipped.len(), 4);
+}
+
+/// What the two rules must not reach: a pack that cannot be told apart
+/// still fails before anything is changed, and an entry of two seasons
+/// keeps both.
+#[test]
+fn a_pack_whose_files_cannot_be_told_apart_still_fails_whole() {
+    // Two files of one name and number, in two folders.
+    let paths = [
+        "A/[Group] Show Title - 01 [1080p].mkv",
+        "B/[Group] Show Title - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+    // Another name in the same folder.
+    let paths = [
+        "[Group] Show Title - 01 [1080p].mkv",
+        "[Group] Show Title - 02 [1080p].mkv",
+        "[Group] Show Title Mini - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+    // The series under a name its titles don't list: the few files that say
+    // the listed one are not taken for it.
+    let paths = [
+        "[Group] Sho Taitoru - 01 [1080p].mkv",
+        "[Group] Sho Taitoru - 02 [1080p].mkv",
+        "TV/[Group] Show Title - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+    // Two later seasons, with nothing of the first.
+    let paths = [
+        "Season 2/[Group] Show Title - 01 [1080p].mkv",
+        "Season 3/[Group] Show Title - 01 [1080p].mkv",
+    ];
+    assert!(plan_for_a_first_season(&paths, &["Show Title"], 12).is_err());
+
+    let paths = [
+        "Season 1/[Group] Show Title - 12 [1080p].mkv",
+        "Season 2/[Group] Show Title - 13 [1080p].mkv",
+        "Season 2/[Group] Show Title - 24 [1080p].mkv",
+    ];
+    let plan = plan_for_a_first_season(&paths, &["Show Title"], 24).unwrap();
+    assert_eq!(episode_of(&plan, 1), Some(13));
+    assert_eq!(episode_of(&plan, 2), Some(24));
+}
+
+/// A series that may be a later season keeps failing on such a pack: the
+/// files that say no season can be the first season's.
+#[test]
+fn a_complete_pack_for_a_later_season_still_fails_whole() {
+    let files = vec![
+        tagged(0, "[Group] Show Title - 01 [1080p].mkv"),
+        tagged(1, "[Group] Show Title S2 - 01 [1080p].mkv"),
+    ];
+    assert!(plan_with(&files, count(13)).is_err());
+}
+
+/// The plan for a pack of `names` grabbed for the TV series `show`.
+fn plan_for_show(
+    show: &str,
+    names: &[&str],
+) -> Result<crate::services::post_processing::BatchPlan, String> {
+    let files: Vec<PackFile> = names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (idx, MOB, None, 0.into(), name.to_string()))
+        .collect();
+    validate_batch_episode_map_with_anchors(
+        &files,
+        &HashSet::from([MOB]),
+        &[(MOB, SeriesAnchors::new(&[show]))].into_iter().collect(),
+        &Default::default(),
+    )
+}
+
+/// Real disc packs whose extras are numbered from 1 beside the episodes. An
+/// extra read as an episode ties with the real one, which fails the whole
+/// pack and blocklists the release.
+#[test]
+fn a_disc_packs_numbered_extras_take_no_episode() {
+    // The show, its episodes, and what the pack holds beside them.
+    let packs: &[(&str, &[&str], &[&str])] = &[
+        (
+            "2.5 Dimensional Seduction",
+            &[
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - 01 [BD x265 10bit Dual Audio AC3][CF1401CD].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - 02 [BD x265 10bit Dual Audio AC3][E1179BCC].mkv",
+            ],
+            &[
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Clean Closing 1 [BD x265 10bit AC3][3E7BA672].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Clean Closing 2 [BD x265 10bit AC3][0FBD989E].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Clean Opening 1 [BD x265 10bit AC3][AED2BA09].mkv",
+                "[RUBaDUB][1080p] 2.5 Dimensional Seduction - Menu 1 [BD x265 10bit AC3][60205F89].mkv",
+            ],
+        ),
+        (
+            "City Hunter 2",
+            &[
+                "[RUBaDUB][1080p] City Hunter 2 - 17 [BD x265 10bit SUB AC3][0B986E9D].mkv",
+                "[RUBaDUB][1080p] City Hunter 2 - 18 [BD x265 10bit SUB AC3][61BA425B].mkv",
+            ],
+            &[
+                "[RUBaDUB][1080p] City Hunter 2 - 18 Storyboards [BD x265 10bit SUB AC3][36DD8911].mkv",
+            ],
+        ),
+        (
+            "SK8 the Infinity",
+            &[
+                "[Commie] SK8 the Infinity - 01 [BD 720p AAC] [A10DC668].mkv",
+                "[Commie] SK8 the Infinity - 02 [BD 720p AAC] [E122E209].mkv",
+            ],
+            &[
+                "[Commie] SK8 the Infinity - Episode 1 Preview [BD 720p AAC] [7ED71CEE].mkv",
+                "[Commie] SK8 the Infinity - Eyecatch 1 [BD 720p AAC] [1B14C9F6].mkv",
+                "[Commie] SK8 the Infinity - Eyecatch 2 [BD 720p AAC] [427500F6].mkv",
+            ],
+        ),
+        (
+            "Togainu no Chi",
+            &["[izu & MiraiAnime] Togainu no Chi - 01 (DVD) [123C5597].mkv"],
+            &[
+                "[izu & MiraiAnime] Togainu no Chi - NCOP (DVD) [D2F50860].mkv",
+                "[izu & MiraiAnime] Togainu no Chi - Promotion Video 1 (DVD) [7037EB45].mkv",
+            ],
+        ),
+        (
+            "Yandere Dark Elf",
+            &[
+                "[RUBaDUB][1080p] Yandere Dark Elf - 01 [BD x265 10bit Dual Audio AC3][A7ADA000].mkv",
+            ],
+            &[
+                "[RUBaDUB][1080p] Yandere Dark Elf - Actor Interview 01 [BD x265 10bit Sub AC3][0E37E910].mkv",
+                "[RUBaDUB][1080p] Yandere Dark Elf - Omake Short 01 [BD x265 10bit Sub AC3][0B398985].mkv",
+            ],
+        ),
+        (
+            "RWBY Hyousetsu Teikoku",
+            &["[IrizaRaws] RWBY Hyousetsu Teikoku - 03 (BDRip 1920x1080 x264 10bit FLAC).mkv"],
+            &[
+                "NC Ver/[IrizaRaws] RWBY Hyousetsu Teikoku - 03 NC Ver (BDRip 1920x1080 x264 10bit FLAC).mkv",
+            ],
+        ),
+    ];
+    for (show, episodes, extras) in packs {
+        // The extras first: the order in the torrent must not matter.
+        let names: Vec<&str> = extras.iter().chain(*episodes).copied().collect();
+        let plan = plan_for_show(show, &names).unwrap_or_else(|e| panic!("{show}: {e}"));
+        let landed: HashSet<&str> = plan.slots.keys().map(|idx| names[*idx]).collect();
+        assert_eq!(landed, episodes.iter().copied().collect(), "{show}");
+        assert!(
+            plan.superseded.is_empty() && plan.specials.is_empty(),
+            "{show}"
+        );
+    }
+}
+
+/// The shorts in a real pack's `SP/` or `Special/` count on their own: `07`
+/// there is not the show's 7, nor is `01` its missing episode 1.
+#[test]
+fn a_packs_folder_of_shorts_takes_no_episode() {
+    let packs: &[(&str, &str, &[&str])] = &[
+        (
+            "Kusuriya no Hitorigoto",
+            "[Beatrice-Raws] Kusuriya no Hitorigoto 07 [BDRip 1920x1080 HEVC TrueHD].mkv",
+            &[
+                "SP/[Beatrice-Raws] Maomao no Hitorigoto 01 [BDRip 1920x1080 HEVC TrueHD].mkv",
+                "SP/[Beatrice-Raws] Maomao no Hitorigoto 07 [BDRip 1920x1080 HEVC TrueHD].mkv",
+            ],
+        ),
+        (
+            "Toaru Majutsu no Index",
+            "(Hi10)_To_Aru_Majutsu_no_Index_-_01_(BD_720p).mkv",
+            &["Special/(Hi10)_To_Aru_Majutsu_no_Index-tan_-_01_(480p)_(Eclipse).mkv"],
+        ),
+        (
+            "Fate/Zero",
+            "(Hi10)_Fate_Zero_-_01_(BD_720p)_(Baal).mkv",
+            &[
+                "Special/(Hi10)_Fate_Zero_Einzbern_Consultation_Room_Special_-_01_(BD_720p)_(UTW)_(FB5081A4).mkv",
+            ],
+        ),
+    ];
+    for (show, episode, shorts) in packs {
+        let names: Vec<&str> = shorts.iter().chain([episode]).copied().collect();
+        let plan = plan_for_show(show, &names).unwrap_or_else(|e| panic!("{show}: {e}"));
+        let landed: Vec<usize> = plan.slots.keys().copied().collect();
+        assert_eq!(landed, [shorts.len()], "{show}");
+        // Left behind and named in the log, not deleted with a finished pack.
+        assert_eq!(plan.skipped.len(), shorts.len(), "{show}");
+    }
+    // One whose name says it is a special is filed as one.
+    let plan = plan_for_show(
+        "Show Name",
+        &[
+            "[Group] Show Name - 01 [BD 1080p].mkv",
+            "SP/[Group] Show Name - OVA 01 [BD 1080p].mkv",
+        ],
+    )
+    .unwrap();
+    assert_eq!(plan.slots.keys().collect::<Vec<_>>(), [&0]);
+    assert_eq!(plan.specials, HashSet::from([1]));
+}
+
+/// A volume's extras have no episode of the same number beside them, so no
+/// tie keeps them from being filed as the season's first episodes.
+#[test]
+fn a_volumes_numbered_extras_are_not_the_first_episodes() {
+    let plan = plan_for_show(
+        "Yandere Dark Elf",
+        &[
+            "[RUBaDUB][1080p] Yandere Dark Elf - 11 [BD x265 10bit Dual Audio AC3].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - 12 [BD x265 10bit Dual Audio AC3].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - Omake Short 01 [BD x265 10bit Sub AC3][0B398985].mkv",
+            "[RUBaDUB][1080p] Yandere Dark Elf - Clean Closing 1 [BD x265 10bit AC3].mkv",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        plan.slots.keys().copied().collect::<HashSet<_>>(),
+        HashSet::from([0, 1])
+    );
+}
+
+/// `Movie 01` in a season's pack is no episode 1 and no extra either. It is
+/// `skipped`, which keeps the download.
+#[test]
+fn a_numbered_film_packed_with_its_season_is_left_and_not_dropped() {
+    let packs: &[(&str, &[&str], &[&str])] = &[
+        (
+            "Steins;Gate",
+            &[
+                "[Judas] Steins;Gate - S01E01.mkv",
+                "[Judas] Steins;Gate - S01E02.mkv",
+            ],
+            &["[Judas] Steins;Gate - Movie 01 - Load Region of Deja Vu.mkv"],
+        ),
+        (
+            "Natsume's Book of Friends",
+            &[
+                "S01/S01E01 - The Cat and the Book of Friends.mkv",
+                "S01/S01E02 - The Dew God's Small Shrine.mkv",
+            ],
+            &[
+                "Movie 1 - Ephemeral Bond.mkv",
+                "Movie 2 - The Waking Rock and the Strange Visitor.mkv",
+            ],
+        ),
+        (
+            "Show Name",
+            &["[Group] Show Name - 01.mkv"],
+            &["[Group] Show Name Movies 01.mkv"],
+        ),
+    ];
+    for (show, episodes, films) in packs {
+        let names: Vec<&str> = films.iter().chain(*episodes).copied().collect();
+        let plan = plan_for_show(show, &names).unwrap_or_else(|e| panic!("{show}: {e}"));
+        let landed: HashSet<&str> = plan.slots.keys().map(|idx| names[*idx]).collect();
+        assert_eq!(landed, episodes.iter().copied().collect(), "{show}");
+        let left: HashSet<&str> = plan.skipped.keys().map(|idx| names[*idx]).collect();
+        assert_eq!(left, films.iter().copied().collect(), "{show}");
+    }
+
+    // A film's own extras are extras, and an episode about one is an episode.
+    let plan = plan_for_show(
+        "Show Name",
+        &[
+            "[Group] Show Name - Movie 01 PV.mkv",
+            "[Group] Show Name The Movie - Trailer 1.mkv",
+            "[Group] Show Name - NCOP (Movie Version).mkv",
+            "Extras/[Group] Show Name Movie Greeting.mkv",
+            "[Group] Show Name - 07 - Movie Night.mkv",
+        ],
+    )
+    .unwrap();
+    assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+    assert_eq!(episode_of(&plan, 4), Some(7));
+}
+
+/// A label in an episode's own title, or in the show's name, is none.
+#[test]
+fn an_episode_titled_like_an_extra_still_lands() {
+    let names = [
+        "[Group] Show Name - 04 Storyboards [BD 1080p].mkv",
+        "[Group] Show Name - 05 - The Interview [BD 1080p].mkv",
+        "[Group] Show Name - 06 - Closing Time [BD 1080p].mkv",
+        "Show Name - S01E07 - Omake 1.mkv",
+    ];
+    let plan = plan_for_show("Show Name", &names).unwrap();
+    let landed: Vec<Option<i32>> = (0..names.len()).map(|i| episode_of(&plan, i)).collect();
+    assert_eq!(landed, [Some(4), Some(5), Some(6), Some(7)]);
+
+    let plan = plan_for_show("Love Live!", &["[Group] Love Live! 05 [BD 1080p].mkv"]).unwrap();
+    assert_eq!(episode_of(&plan, 0), Some(5));
 }

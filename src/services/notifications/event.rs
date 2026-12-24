@@ -9,6 +9,19 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+/// What a media player needs to find the changed series in a library of
+/// its own. Not part of any receiver's contract, so never serialized.
+#[derive(Debug, Clone, Default)]
+pub struct LibraryChange {
+    /// `series.anilist_id`: a MyAnimeList-only series' is `-mal_id`.
+    pub anilist_id: i64,
+    /// Every title the series has. The one in its `tvshow.nfo` is among
+    /// them.
+    pub titles: Vec<String>,
+    /// A file left the library: deleted, or replaced by an upgrade.
+    pub file_gone: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", content = "data")]
 pub enum NotificationEvent {
@@ -26,16 +39,25 @@ pub enum NotificationEvent {
     },
     /// Per imported file. `quality_tag` is read from
     /// `episode_quality_tags` for the resolved episode.
+    ///
+    /// `special` is an OVA or special filed in the Specials folder.
+    /// `episode_number` is then the special's own (`S00E01` is 1) and says
+    /// nothing about the series' episode of that number, and `quality_tag`
+    /// is empty, since none is recorded.
     Imported {
         series_id: i64,
         series_title: String,
         episode_number: i32,
+        special: bool,
         source_path: String,
         dest_path: String,
         quality_tag: String,
+        #[serde(skip)]
+        change: LibraryChange,
     },
     /// Per file that failed to import or was skipped by a precondition
-    /// check. `episode_number` is None when the file name didn't parse.
+    /// check. `episode_number` is None when the file name didn't parse,
+    /// and for a special, whose number is not an episode's.
     ImportFailed {
         series_id: i64,
         series_title: String,
@@ -45,8 +67,8 @@ pub enum NotificationEvent {
     },
     /// Misgrab guardrails: the files inside a grab named a different
     /// series. `action` is what the sweep did: `removed`,
-    /// `removed_no_delete` (seed rules kept the torrent), or `flagged`
-    /// (auto-remove is off).
+    /// `removed_no_delete` (blocklisted, but still in the client), or
+    /// `flagged` (auto-remove is off).
     Misgrabbed {
         series_id: i64,
         series_title: String,
@@ -55,7 +77,20 @@ pub enum NotificationEvent {
         files: Vec<String>,
         action: String,
     },
+    /// Files were deleted from the library: one episode's, or a whole
+    /// series'. `episode_number` is the first episode the file held, and
+    /// None for a series. `path` is the file, or the series folder.
+    /// Not raised for the file an upgrade replaces (that is `Imported`).
+    Deleted {
+        series_id: i64,
+        series_title: String,
+        episode_number: Option<i32>,
+        path: String,
+        #[serde(skip)]
+        change: LibraryChange,
+    },
     /// A classification was written with `needs_review = true`.
+    /// `confidence` is a percent.
     ClassifierNeedsReview {
         series_id: i64,
         series_title: String,
@@ -75,6 +110,18 @@ pub enum NotificationEvent {
     /// Watch-list sync lost its authorization (with the sticky
     /// `last_sync_auth_failed` flag). `provider` is `"anilist"` or `"mal"`.
     ExternalSyncReLinkRequired { provider: String },
+    /// System, Health lists a new problem. `check` names the check that
+    /// found it, `level` is `warning` or `error`. A problem with an event
+    /// of its own (`IndexerDown`, `DownloadClientUnreachable`,
+    /// `ExternalSyncReLinkRequired`) is not sent as this one too.
+    HealthIssue {
+        check: String,
+        level: String,
+        message: String,
+    },
+    /// The problem is gone, one with an event of its own included.
+    /// `message` is what the problem said.
+    HealthRestored { check: String, message: String },
     /// Used by Send test. Not fired by any production path.
     Health { kind: String, message: String },
 }
@@ -89,11 +136,23 @@ impl NotificationEvent {
             NotificationEvent::Imported { .. } => "Imported",
             NotificationEvent::ImportFailed { .. } => "ImportFailed",
             NotificationEvent::Misgrabbed { .. } => "Misgrabbed",
+            NotificationEvent::Deleted { .. } => "Deleted",
             NotificationEvent::ClassifierNeedsReview { .. } => "ClassifierNeedsReview",
             NotificationEvent::IndexerDown { .. } => "IndexerDown",
             NotificationEvent::DownloadClientUnreachable { .. } => "DownloadClientUnreachable",
             NotificationEvent::ExternalSyncReLinkRequired { .. } => "ExternalSyncReLinkRequired",
+            NotificationEvent::HealthIssue { .. } => "HealthIssue",
+            NotificationEvent::HealthRestored { .. } => "HealthRestored",
             NotificationEvent::Health { .. } => "Health",
+        }
+    }
+
+    /// What it changed in the library's files, if it did.
+    pub fn library_change(&self) -> Option<&LibraryChange> {
+        match self {
+            NotificationEvent::Imported { change, .. }
+            | NotificationEvent::Deleted { change, .. } => Some(change),
+            _ => None,
         }
     }
 }
@@ -105,10 +164,13 @@ pub const ALL_EVENT_KINDS: &[&str] = &[
     "Imported",
     "ImportFailed",
     "Misgrabbed",
+    "Deleted",
     "ClassifierNeedsReview",
     "IndexerDown",
     "DownloadClientUnreachable",
     "ExternalSyncReLinkRequired",
+    "HealthIssue",
+    "HealthRestored",
     "Health",
 ];
 
@@ -146,9 +208,11 @@ mod tests {
                 series_id: 0,
                 series_title: String::new(),
                 episode_number: 0,
+                special: false,
                 source_path: String::new(),
                 dest_path: String::new(),
                 quality_tag: String::new(),
+                change: Default::default(),
             }
             .kind(),
             NotificationEvent::Misgrabbed {
@@ -158,6 +222,14 @@ mod tests {
                 hash: "h".into(),
                 files: vec![],
                 action: "removed".into(),
+            }
+            .kind(),
+            NotificationEvent::Deleted {
+                series_id: 0,
+                series_title: String::new(),
+                episode_number: None,
+                path: String::new(),
+                change: Default::default(),
             }
             .kind(),
             NotificationEvent::ImportFailed {
@@ -190,6 +262,17 @@ mod tests {
                 provider: String::new(),
             }
             .kind(),
+            NotificationEvent::HealthIssue {
+                check: String::new(),
+                level: String::new(),
+                message: String::new(),
+            }
+            .kind(),
+            NotificationEvent::HealthRestored {
+                check: String::new(),
+                message: String::new(),
+            }
+            .kind(),
             NotificationEvent::Health {
                 kind: String::new(),
                 message: String::new(),
@@ -217,6 +300,46 @@ mod tests {
                 "{k:?} default-on but not in ALL_EVENT_KINDS"
             );
         }
+    }
+
+    /// The players' part stays out of the JSON a webhook posts.
+    #[test]
+    fn a_library_change_is_not_serialized() {
+        let fields = |event: NotificationEvent| {
+            let json = serde_json::to_value(&event).unwrap();
+            let data = json["data"].as_object().unwrap();
+            data.keys().cloned().collect::<Vec<_>>().join(" ")
+        };
+        let change = LibraryChange {
+            anilist_id: 1,
+            titles: vec!["Kanon".into()],
+            file_gone: true,
+        };
+        let imported = NotificationEvent::Imported {
+            series_id: 1,
+            series_title: "Kanon".into(),
+            episode_number: 1,
+            special: false,
+            source_path: String::new(),
+            dest_path: String::new(),
+            quality_tag: String::new(),
+            change: change.clone(),
+        };
+        assert_eq!(
+            fields(imported),
+            "series_id series_title episode_number special source_path dest_path quality_tag"
+        );
+        let deleted = NotificationEvent::Deleted {
+            series_id: 1,
+            series_title: "Kanon".into(),
+            episode_number: None,
+            path: String::new(),
+            change,
+        };
+        assert_eq!(
+            fields(deleted),
+            "series_id series_title episode_number path"
+        );
     }
 
     #[test]

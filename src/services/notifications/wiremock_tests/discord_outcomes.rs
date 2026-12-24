@@ -1,9 +1,10 @@
 //! Discord send outcomes: 204, 429 with and without Retry-After, and
 //! error bodies truncated.
 
-use crate::services::notifications::NotificationProvider;
 use crate::services::notifications::discord::DiscordProvider;
+use crate::services::notifications::{NotificationProvider, SendError};
 use sqlx::SqlitePool;
+use std::time::Duration;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -57,12 +58,41 @@ async fn discord_429_includes_retry_after_in_error_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("429 must surface as Err");
+        .expect_err("429 must surface as Err")
+        .to_string();
     assert!(err.contains("429"), "got: {err}");
     assert!(
         err.contains("retry-after=2"),
         "Retry-After must be parsed and surfaced; got: {err}"
     );
+}
+
+/// Both times as a real webhook answered them.
+#[tokio::test]
+async fn discord_429_takes_the_time_in_the_body_over_the_header() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/webhooks/123/abc"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "1755")
+                .set_body_string(
+                    r#"{"message": "You are being rate limited.", "retry_after": 0.3, "global": false}"#,
+                ),
+        )
+        .mount(&server)
+        .await;
+    let provider = make_provider(&server).await;
+    match provider.send(&sample_event()).await {
+        Err(SendError::RateLimited {
+            retry_after,
+            reason,
+        }) => {
+            assert_eq!(retry_after, Some(Duration::from_millis(300)));
+            assert!(reason.contains("retry-after=0.3s"), "got: {reason}");
+        }
+        other => panic!("a 429 is a rate limit, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -79,14 +109,15 @@ async fn discord_429_without_retry_after_still_returns_err() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("429 must surface as Err");
+        .expect_err("429 must surface as Err")
+        .to_string();
     assert!(err.contains("429"), "got: {err}");
 }
 
 #[tokio::test]
 async fn discord_429_with_infinity_retry_after_does_not_panic() {
-    // `Duration::from_secs_f64(INFINITY)` panics; the value must be
-    // filtered out.
+    // `Duration::from_secs_f64(INFINITY)` panics; the value reads as none
+    // given.
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/webhooks/123/abc"))
@@ -101,10 +132,10 @@ async fn discord_429_with_infinity_retry_after_does_not_panic() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("429 still surfaces as Err on Infinity retry-after");
+        .expect_err("429 still surfaces as Err on Infinity retry-after")
+        .to_string();
     assert!(err.contains("429"), "got: {err}");
-    // Falls back to the 1-second default per `parse_retry_after`.
-    assert!(err.contains("retry-after=1s"), "got: {err}");
+    assert!(err.contains("retry-after=not given"), "got: {err}");
 }
 
 #[tokio::test]
@@ -119,7 +150,8 @@ async fn discord_5xx_returns_err_with_status_in_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("5xx must surface as Err");
+        .expect_err("5xx must surface as Err")
+        .to_string();
     assert!(err.contains("503"), "got: {err}");
     assert!(err.contains("upstream down"), "got: {err}");
 }
@@ -138,7 +170,8 @@ async fn discord_4xx_with_huge_body_truncates_in_error_message() {
     let err = provider
         .send(&sample_event())
         .await
-        .expect_err("4xx must surface as Err");
+        .expect_err("4xx must surface as Err")
+        .to_string();
     assert!(
         err.len() < 1_000,
         "error must be truncated; got {} chars",

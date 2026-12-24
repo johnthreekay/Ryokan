@@ -1,4 +1,4 @@
-//! Live preview for Settings → General → File naming. Rendered by the
+//! Live preview for Settings → Media Library → File naming. Rendered by the
 //! same `services::naming` functions the save validates with, so there is
 //! no JS copy of the rules to drift.
 
@@ -65,7 +65,7 @@ pub async fn naming_preview(
         };
         fields.insert(input_name.to_string(), entry);
     }
-    let (path, warning) = naming_path_preview(&media_root, &parts);
+    let (path, warning) = naming_path_preview(&media_root, &parts, &req.episode_file_format);
     Json(serde_json::json!({
         "ok": true,
         "fields": fields,

@@ -95,6 +95,11 @@ pub fn format_date(date: Date) -> String {
     date.format(DATE).expect(FORMATS)
 }
 
+/// The first second of a UTC day, as Unix seconds.
+pub fn day_start(day: Date) -> i64 {
+    day.midnight().as_utc().unix_timestamp()
+}
+
 /// A SQLite `CURRENT_TIMESTAMP` value (`YYYY-MM-DD HH:MM:SS`, UTC) as
 /// an instant.
 pub fn parse_sqlite(text: &str) -> Option<UtcDateTime> {
@@ -120,6 +125,13 @@ pub fn rfc3339(at: UtcDateTime) -> String {
     at.format(&Rfc3339).unwrap_or_default()
 }
 
+/// An RFC 3339 instant with any offset, as another program writes one
+/// (`2026-08-05T09:03:07.000Z`).
+pub fn parse_rfc3339(text: &str) -> Option<UtcDateTime> {
+    let at = time::OffsetDateTime::parse(text, &Rfc3339).ok()?;
+    Some(at.to_utc())
+}
+
 /// An RFC 2822 date (an RSS `pubDate`, `Wed, 05 Aug 2026 09:03:07
 /// -0000`) as `2026-08-05 09:03` in UTC: the upload time of a Nyaa
 /// search read from its RSS, written as the results page writes it.
@@ -127,6 +139,14 @@ pub fn rfc3339(at: UtcDateTime) -> String {
 pub fn rfc2822_minute(text: &str) -> Option<String> {
     let at = time::OffsetDateTime::parse(text.trim(), &Rfc2822).ok()?;
     at.to_utc().format(MINUTE).ok()
+}
+
+/// The UTC day of an RFC 2822 date, a feed item's `pubDate`. `None` when
+/// the text does not parse, and for the first day of 1970: a feed with no
+/// date for an item can write zero seconds.
+pub fn rfc2822_day(text: &str) -> Option<Date> {
+    let at = time::OffsetDateTime::parse(text.trim(), &Rfc2822).ok()?;
+    Some(at.to_utc().date()).filter(|day| *day > UtcDateTime::UNIX_EPOCH.date())
 }
 
 /// Stored seconds as `2026-08-05 09:03 UTC`.
@@ -198,6 +218,20 @@ mod tests {
         assert_eq!(format_date(date!(2026 - 12 - 31)), "2026-12-31");
         assert_eq!(parse_date("2026-08-05"), Some(date!(2026 - 08 - 05)));
         assert_eq!(parse_date(&format_date(AT.date())), Some(AT.date()));
+    }
+
+    #[test]
+    fn an_instant_another_program_wrote_reads_at_any_offset() {
+        for text in [
+            "2026-08-05T09:03:07Z",
+            "2026-08-05T09:03:07.000Z",
+            "2026-08-05T11:03:07+02:00",
+        ] {
+            assert_eq!(parse_rfc3339(text), Some(AT), "{text}");
+        }
+        assert_eq!(parse_rfc3339("2026-08-05"), None);
+        assert_eq!(from_unix(day_start(AT.date())).unwrap().date(), AT.date());
+        assert_eq!(day_start(AT.date()) % 86_400, 0);
     }
 
     #[test]
@@ -298,6 +332,21 @@ mod tests {
         );
         for bad in ["", "2026-08-05 09:03", "Wed, 32 Aug 2026 09:03:07 -0000"] {
             assert_eq!(rfc2822_minute(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_rss_pub_date_reads_as_its_utc_day() {
+        let day = Some(date!(2026 - 08 - 05));
+        assert_eq!(rfc2822_day("Wed, 05 Aug 2026 09:03:07 -0000"), day);
+        assert_eq!(rfc2822_day(" Tue, 04 Aug 2026 23:33:07 -0930 "), day);
+        for none in [
+            "",
+            "2026-08-05 09:03",
+            "Wed, 32 Aug 2026 09:03:07 -0000",
+            "Thu, 01 Jan 1970 00:00:00 +0000",
+        ] {
+            assert_eq!(rfc2822_day(none), None, "{none:?}");
         }
     }
 

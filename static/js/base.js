@@ -402,10 +402,11 @@ function bindModalKeys(kind, handler) {
     // The stack never covers anything. Docked in the sidebar, its room is
     // what is left under the last entry, and the sidebar ends where the
     // stack begins (`--toast-area`, topbar.css). If that is less than
-    // `TOAST_FLOOR` (two cards), the stack takes that much anyway and the
-    // entries scroll. Floating, the stylesheet sizes it, hung under the
-    // page toolbar's current height (`--toolbar-now`, modals.css; a phone
-    // toolbar can wrap). Overflow scrolls, newest in view.
+    // `TOAST_FLOOR` (two short cards) or the tallest card up to half the
+    // window, the stack takes that much anyway and the entries scroll.
+    // Floating, the stylesheet sizes it, hung under the page toolbar's
+    // current height (`--toolbar-now`, modals.css; a phone toolbar can
+    // wrap). Overflow scrolls, newest in view.
     const TOAST_FLOOR = 150;
 
     function isDocked() {
@@ -427,7 +428,16 @@ function bindModalKeys(kind, handler) {
         const top = nav.getBoundingClientRect().top;
         const end = last ? last.getBoundingClientRect().bottom - top + nav.scrollTop : 0;
         const under = parseFloat(getComputedStyle(nav).paddingBottom) || 0;
-        const limit = Math.max(Math.floor(window.innerHeight - top - end - under), TOAST_FLOOR);
+        const box = getComputedStyle(stack);
+        let card = 0;
+        stack.querySelectorAll('.ryokan-toast').forEach(function (el) { card = Math.max(card, el.offsetHeight); });
+        const whole = Math.ceil(card + parseFloat(box.paddingTop) + parseFloat(box.paddingBottom)
+            + parseFloat(box.borderTopWidth));
+        const limit = Math.max(
+            Math.floor(window.innerHeight - top - end - under),
+            TOAST_FLOOR,
+            Math.min(whole, Math.floor(window.innerHeight / 2))
+        );
         stack.style.maxHeight = limit + 'px';
     }
 
@@ -1180,6 +1190,19 @@ function bindModalKeys(kind, handler) {
         }
     };
 
+    // Reports a run a button started and reloads to show its results. A
+    // run can take minutes and outlive a boosted navigation, so the reload
+    // is only for a button whose page is still showing: elsewhere it would
+    // drop whatever was typed there.
+    window.ryokanReportAndReload = function (btn, toast) {
+        if (!btn.isConnected) {
+            window.ryokanToast(toast);
+            return;
+        }
+        window.ryokanQueueToast(toast);
+        window.location.reload();
+    };
+
     try {
         const raw = sessionStorage.getItem(KEY);
         if (raw) {
@@ -1194,6 +1217,13 @@ function bindModalKeys(kind, handler) {
         try { sessionStorage.removeItem(KEY); } catch (_) {}
     }
 })();
+
+// A reverse proxy stopped waiting for the answer (504, or Cloudflare's 524).
+// A delete or a restore goes on in Ryokan all the same, so its caller says
+// that and not that it failed.
+window.ryokanProxyTimeout = function (response) {
+    return response.status === 504 || response.status === 524;
+};
 
 // Sticky progress toast backed by /api/progress/{id}. The caller mints a
 // `progressId`, passes it to the trigger endpoint, and hands it here; the
@@ -1404,6 +1434,25 @@ if (!window.__ryokanHtmxFailuresBound) {
         ryokanReportHtmxFailure(ev, 'hx-on::error', function () {
             return 'The request did not complete.';
         });
+    });
+}
+
+// A button that `hx-disable` disables while its request is out loses the
+// keyboard focus. It gets it back, unless it went elsewhere meanwhile.
+if (!window.__ryokanDisabledFocusBound) {
+    window.__ryokanDisabledFocusBound = true;
+    document.addEventListener('htmx:before:request', function (ev) {
+        var ctx = ev.detail.ctx;
+        var focused = document.activeElement;
+        if ((ctx.disabledElements || []).includes(focused)) ctx.ryokanFocus = focused;
+    });
+    document.addEventListener('htmx:finally:request', function (ev) {
+        var button = ev.detail.ctx.ryokanFocus;
+        if (!button) return;
+        // htmx enables it right after this event.
+        setTimeout(function () {
+            if (document.activeElement === document.body && !button.disabled) button.focus({ preventScroll: true });
+        }, 0);
     });
 }
 
@@ -2160,6 +2209,33 @@ window.ryokanCopy = function (text, btn) {
         setOpen(false);
         evt.preventDefault();
     });
+
+    // A navigation brings a new sidebar, scrolled to its top. On a window
+    // too short for its entries it stays where it was, with the open entry
+    // in view. A `scroll` doesn't bubble, so it is caught on the way down.
+    let place = 0;
+    let placed = null;
+    document.addEventListener('scroll', function (evt) {
+        if (evt.target === sidebarEl()) place = evt.target.scrollTop;
+    }, { capture: true, passive: true });
+    function keepPlace() {
+        const bar = sidebarEl();
+        if (!bar || bar === placed) return;
+        placed = bar;
+        // Toasts take their room off the sidebar's height.
+        if (window.__ryokanSizeToasts) window.__ryokanSizeToasts();
+        bar.scrollTop = place;
+        const open = bar.querySelector('.side-link.active');
+        if (!open) return;
+        const box = bar.getBoundingClientRect();
+        const row = open.getBoundingClientRect();
+        const room = row.height;
+        if (row.bottom + room > box.bottom) bar.scrollTop += row.bottom + room - box.bottom;
+        else if (row.top - room < box.top) bar.scrollTop -= box.top + room - row.top;
+    }
+    document.addEventListener('htmx:after:swap', keepPlace);
+    if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', keepPlace);
+    else keepPlace();
 
     // "/" focuses the top bar search (as on GitHub and the *arr apps),
     // except while typing in a field.

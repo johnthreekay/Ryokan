@@ -221,6 +221,110 @@ test('the_match_search_opens_in_the_row_and_closes_like_a_menu', async ({ page, 
   await expect(row(page, 1)).toHaveClass(/import-group-nomatch/);
 });
 
+test('the_choices_of_a_match_show_their_whole_names', async ({ page, app }) => {
+  // Two seasons of one show, alike up to their last words.
+  const names = [
+    "STEEL BALL RUN JoJo's Bizarre Adventure 1st STAGE",
+    "STEEL BALL RUN JoJo's Bizarre Adventure 2nd - 3rd STAGE",
+  ];
+  const card = row(page, 0);
+  const expectWhole = async (where) => {
+    await expect(card.locator('.import-pick-row')).toHaveCount(2);
+    const lines = await card.locator('.import-pick-row').evaluateAll(
+      (rows, texts) =>
+        rows.map((el, i) => {
+          const title = el.querySelector('.import-pick-title');
+          title.textContent = texts[i];
+          const line = el.getBoundingClientRect();
+          const inside = (part) => {
+            const box = part.getBoundingClientRect();
+            return box.right <= line.right && box.bottom <= line.bottom;
+          };
+          return {
+            cut: title.scrollWidth > title.clientWidth,
+            roomy: title.clientWidth > line.width / 2,
+            inside: [...el.children].every(inside),
+          };
+        }),
+      names,
+    );
+    const whole = { cut: false, roomy: true, inside: true };
+    expect(lines, where).toEqual([whole, whole]);
+  };
+
+  for (const width of [390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    await openReview(page, app);
+    // A long title puts the magnifier near the row's right edge.
+    await card.locator('.import-match-title a').evaluate((el, text) => {
+      el.textContent = text;
+    }, names[1]);
+    await card.locator('details.import-picker-pop > summary').click();
+    await expectWhole(`the search behind the magnifier at ${width}px`);
+    await expect
+      .poll(() =>
+        card.locator('.import-picker-body').evaluate((el) => {
+          const panel = el.getBoundingClientRect();
+          const around = el.closest('.import-group').getBoundingClientRect();
+          return panel.left >= around.left && panel.right <= around.right;
+        }),
+      )
+      .toBe(true);
+
+    await card.getByRole('button', { name: 'None of these' }).click();
+    await expect(card).toHaveClass(/import-group-nomatch/);
+    await expectWhole(`the open search at ${width}px`);
+  }
+});
+
+test('a_full_list_of_choices_keeps_the_current_match_whole', async ({ page, app }) => {
+  // One AniList search. Six choices are more than the list shows at once.
+  const names = [
+    ['BLEACH: Thousand-Year Blood War', 'BLEACH: Sennen Kessen-hen'],
+    ['BLEACH: Thousand-Year Blood War - The Separation', 'BLEACH: Sennen Kessen-hen - Ketsubetsu-tan'],
+    ['BLEACH: Thousand-Year Blood War - The Conflict', 'BLEACH: Sennen Kessen-hen - Soukoku-tan'],
+    ['Bleach the Movie: Memories of Nobody', 'BLEACH: MEMORIES OF NOBODY'],
+    ['Bleach the Movie: Fade to Black', 'BLEACH: Fade to Black - Kimi no Na wo Yobu'],
+    ['Bleach: Hell Verse', 'BLEACH: Jigoku-hen'],
+  ];
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openReview(page, app);
+  const card = row(page, 0);
+  await card.locator('details.import-picker-pop > summary').click();
+  const list = card.locator('.import-picker-results');
+  await expect(list).toBeVisible();
+  await expect(list.locator('.import-pick-row').first()).toHaveClass(/import-picker-current/);
+
+  const measured = await list.evaluate((el, texts) => {
+    const form = el.querySelector('form');
+    while (el.querySelectorAll('.import-pick-row').length < texts.length) {
+      el.append(form.cloneNode(true));
+    }
+    const rows = [...el.querySelectorAll('.import-pick-row')];
+    rows.forEach((line, i) => {
+      line.querySelector('.import-pick-title').textContent = texts[i][0];
+      let sub = line.querySelector('.import-pick-sub');
+      if (!sub) {
+        sub = document.createElement('span');
+        sub.className = 'import-pick-sub';
+        line.querySelector('.import-pick-text').append(sub);
+      }
+      sub.textContent = texts[i][1];
+    });
+    return {
+      scrolls: el.scrollHeight > el.clientHeight,
+      whole: rows.map((line) => {
+        const around = line.getBoundingClientRect();
+        return [...line.children].every((part) => {
+          const box = part.getBoundingClientRect();
+          return box.top >= around.top && box.bottom <= around.bottom;
+        });
+      }),
+    };
+  }, names);
+  expect(measured).toEqual({ scrolls: true, whole: names.map(() => true) });
+});
+
 test('the_pick_lists_are_the_apps_own_dropdown', async ({ page, app }) => {
   await openReview(page, app);
   // No <select>: each menu row is a button that posts its choice.
@@ -270,4 +374,109 @@ test('the_pick_lists_are_the_apps_own_dropdown', async ({ page, app }) => {
   const rowMenu = await rowList.locator('.dropdown-menu').boundingBox();
   const rowTrigger = await rowList.locator('summary').boundingBox();
   expect(rowMenu.y).toBeGreaterThanOrEqual(rowTrigger.y + rowTrigger.height);
+});
+
+const importButton = (page) => page.locator('#import-confirm .import-bar-go button');
+
+// Holds the first change's answer, which the server has already made, until
+// `open` is called. `sent` counts the changes that left the page.
+async function holdFirstAnswer(page) {
+  let open;
+  const opened = new Promise((resolve) => (open = resolve));
+  const held = { sent: 0, open };
+  await page.route(/\/library\/import\/[^/]+\/(group\/\d+|bulk)$/, async (route) => {
+    held.sent += 1;
+    const first = held.sent === 1;
+    const response = await route.fetch();
+    if (first) await opened;
+    await route.fulfill({ response });
+  });
+  return held;
+}
+
+// Every answer carries the whole bar. Drawn out of order, an older one left
+// the count from before the last change, in the question before the import too.
+test('quick_changes_end_on_the_right_count', async ({ page, app }) => {
+  await openReview(page, app);
+  await expect(importButton(page)).toContainText('Import 3 files');
+  const held = await holdFirstAnswer(page);
+  await page.locator('#import-pick-1').click();
+  await page.locator('#import-pick-0').click();
+  await expect.poll(() => held.sent).toBe(1);
+  held.open();
+  await expect(importButton(page)).toContainText('Import 0 files');
+  await expect(row(page, 0)).toHaveClass(/import-group-skipped/);
+  await expect(row(page, 1)).toHaveClass(/import-group-skipped/);
+  expect(held.sent).toBe(2);
+});
+
+// The second change's form is gone when its turn comes: the first answer
+// replaced the row it is in.
+test('two_quick_changes_to_one_row_both_count', async ({ page, app }) => {
+  await openReview(page, app);
+  await files(page, 0).locator('summary').click();
+  const held = await holdFirstAnswer(page);
+  const ticks = files(page, 0).locator('tbody input[type="checkbox"]');
+  await ticks.nth(0).click();
+  await ticks.nth(1).click();
+  await expect.poll(() => held.sent).toBe(1);
+  held.open();
+  await expect(importButton(page)).toContainText('Import 1 file ');
+  await expect(files(page, 0).locator('input[type="checkbox"]:checked')).toHaveCount(0);
+
+  // A box pressed twice is as it was.
+  await page.locator('#import-pick-1').click();
+  await page.locator('#import-pick-1').click();
+  await expect.poll(() => held.sent).toBe(4);
+  await expect(importButton(page)).toContainText('Import 1 file ');
+  await expect(page.locator('#import-pick-1')).toBeChecked();
+});
+
+test('import_asks_once_the_changes_are_in', async ({ page, app }) => {
+  await openReview(page, app);
+  const held = await holdFirstAnswer(page);
+  await page.locator('#import-pick-1').click();
+  await importButton(page).click();
+  const question = page.locator('#ryokan-confirm-body');
+  await page.waitForTimeout(300);
+  await expect(question).toBeHidden();
+  held.open();
+  await expect(question).toContainText('2 files will be hardlinked');
+});
+
+// The box stayed as clicked, while the preview and the bar still had it.
+test('a_change_that_failed_is_taken_back', async ({ page, app }) => {
+  await openReview(page, app);
+  await page.route('**/library/import/*/group/*', (route) => route.abort());
+  await page.route('**/library/import/*/bulk', (route) => route.fulfill({ status: 502, body: 'Bad Gateway' }));
+  const toasts = page.locator('#ryokan-toast-stack .ryokan-toast');
+  await files(page, 0).locator('summary').click();
+  const tick = files(page, 0).locator('tbody input[type="checkbox"]').first();
+  await tick.click();
+  await expect(toasts).toHaveCount(1);
+  await expect(tick).toBeChecked();
+  await page.locator('#import-pick-1').click();
+  await expect(page.locator('#import-pick-1')).toBeChecked();
+  await page.locator('#import-select-all').click();
+  await expectBox(page, 'all');
+  await expect(importButton(page)).toContainText('Import 3 files');
+
+  // The next one is not held up by it.
+  await page.unrouteAll();
+  await page.locator('#import-pick-1').click();
+  await expect(importButton(page)).toContainText('Import 2 files');
+});
+
+test('a_ticked_file_keeps_the_focus', async ({ page, app }) => {
+  await openReview(page, app);
+  await files(page, 0).locator('summary').click();
+  const tick = files(page, 0).locator('tbody input[type="checkbox"]').first();
+  await tick.focus();
+  await page.keyboard.press('Space');
+  await expect(importButton(page)).toContainText('Import 2 files');
+  await expect(tick).not.toBeChecked();
+  await expect(tick).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(importButton(page)).toContainText('Import 3 files');
+  await expect(tick).toBeFocused();
 });

@@ -111,6 +111,14 @@ function performRemoveSeries(dbId) {
         })
     })
     .then(async r => {
+        if (window.ryokanProxyTimeout(r)) {
+            window.ryokanAlert({
+                title: 'Still removing',
+                body: 'The connection timed out. Ryokan is still removing the series.',
+            });
+            setBusyButton(btn, false);
+            return null;
+        }
         // JSON either way: the cleanup summary, or {ok:false, stage,
         // message}. A malformed body still yields a message.
         let data = {};
@@ -122,14 +130,23 @@ function performRemoveSeries(dbId) {
         return data;
     })
     .then(data => {
+        if (!data) return;
         // The series is gone either way. What the cleanup left behind (a
         // folder shared with another series, a folder that couldn't be
         // deleted, a download the client wouldn't drop) is toasted on the
         // library page (one queued toast, as the queue holds one).
         const leftovers = [];
-        const folderFailed = !!data && (data.folder === 'error' || data.folder === 'refused');
+        const folderPartly = !!data && (data.folder === 'recycled_partly' || data.folder === 'removed_partly');
+        const folderFailed = folderPartly || (!!data && (data.folder === 'error' || data.folder === 'refused'));
         if (data && data.folder === 'shared') {
             leftovers.push(`The files were left in place because ${data.folder_detail || 'another series'} uses the same folder.`);
+        } else if (folderPartly) {
+            const went = data.folder === 'recycled_partly'
+                ? 'The series folder is in the recycle bin, but part of it could not be removed from the library'
+                : 'Part of the series folder could not be deleted';
+            leftovers.push(`${went}: ${data.folder_detail || 'unknown error'}.`);
+        } else if (data && data.folder === 'kept') {
+            leftovers.push(`The series folder was kept: ${data.folder_detail}.`);
         } else if (folderFailed) {
             leftovers.push(`The series folder was not deleted: ${data.folder_detail || 'unknown error'}. Its files are still on disk.`);
         }

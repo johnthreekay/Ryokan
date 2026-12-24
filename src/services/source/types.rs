@@ -1,7 +1,7 @@
 //! The source pipeline's primitive types, re-exported from
 //! `services::source`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 // ───────────────────────────────────────────────────────────────────────────
 // Source
@@ -10,7 +10,7 @@ use serde::Serialize;
 /// Source of a release, independent of resolution. `rank()` orders
 /// `Unknown < Tv < Hdtv < Dvd < Web < BluRay`: BD encodes are the anime
 /// community's reference, WEB a notch below.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Source {
     Unknown,
     Tv,
@@ -62,7 +62,10 @@ impl Source {
 
 /// The two kinds of `Source::Web` Sonarr's quality definitions separate:
 /// WebDl (the platform's own file, no re-encode) and WebRip (captured and
-/// re-encoded). `Unknown` is a bare "WEB" tag and ranks below both.
+/// re-encoded). `Unknown` is a title that says neither, which is not a third
+/// quality: SubsPlease's Crunchyroll rips carry no token at all. The kind is
+/// for Custom Formats, labels and scoring, never for
+/// [`ClassificationResult::rank`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum WebKind {
     #[default]
@@ -72,15 +75,6 @@ pub enum WebKind {
 }
 
 impl WebKind {
-    /// WebDl > WebRip > Unknown, for `ClassificationResult::rank`.
-    pub fn rank(self) -> u8 {
-        match self {
-            WebKind::Unknown => 0,
-            WebKind::WebRip => 1,
-            WebKind::WebDl => 2,
-        }
-    }
-
     /// Stored and label string. Empty for `Unknown`, so a bare-WEB label gets
     /// no suffix.
     pub fn as_str(self) -> &'static str {
@@ -197,7 +191,7 @@ impl Resolution {
 /// Which layer produced a piece of evidence. The per-origin cap and rule
 /// 1's tie-break key off it. Serialized as the lowercase name, the form
 /// stored in `episode_quality_tags.classification_evidence`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Origin {
     Filename,
@@ -238,7 +232,7 @@ impl std::fmt::Display for Origin {
 /// temporal inference at most 0.75 (a tie-breaker), and ffprobe and the
 /// directory walk as measurements that can veto (rule 5). Raising a weak
 /// layer's values lets it override stronger signals.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SourceEvidence {
     pub source: Source,
     /// Evidence mass in the per-source sum, not a probability (see the type's
@@ -248,6 +242,11 @@ pub struct SourceEvidence {
     pub detail: String,
 }
 
+/// From this confidence up a release's page states the source: a `Source:`
+/// line or a disc's name. A word anywhere in the text is less: web releases'
+/// pages link to the group's "blu-ray encodes".
+const PAGE_STATES: f32 = 0.80;
+
 impl SourceEvidence {
     pub fn new(source: Source, confidence: f32, origin: Origin, detail: impl Into<String>) -> Self {
         Self {
@@ -255,6 +254,24 @@ impl SourceEvidence {
             confidence: confidence.clamp(0.0, 1.0),
             origin,
             detail: detail.into(),
+        }
+    }
+
+    /// Whether this only says what a release is likely to be: the show's
+    /// dates, a lossy audio codec (BluRay encodes carry AAC and DDP too), a
+    /// group whose row says it is not always so, or a word on its page. A
+    /// source token in the title, a `Source:` line on the page, a disc folder
+    /// and lossless audio say more.
+    pub fn is_guess(&self) -> bool {
+        match self.origin {
+            Origin::Temporal => true,
+            Origin::Ffprobe => self.source == Source::Web,
+            Origin::Filename => {
+                self.source == Source::Web && self.detail.starts_with("web audio (")
+            }
+            Origin::Group => self.confidence < super::STRONG_THRESHOLD,
+            Origin::Description => self.confidence < PAGE_STATES,
+            Origin::Dir => false,
         }
     }
 }
@@ -338,15 +355,51 @@ impl ClassificationResult {
         }
     }
 
+    /// What a stored [`Self::label`] says. WebDl comes back without its kind,
+    /// which the label leaves out.
+    pub fn from_label(label: &str) -> Self {
+        let (quality, tier) = label.split_once(' ').unwrap_or((label, ""));
+        let (source, resolution) = quality.rsplit_once('-').unwrap_or((quality, quality));
+        Self {
+            source: Source::from_str(source),
+            resolution: Resolution::from_str(resolution),
+            is_remux: tier == "Remux",
+            web_kind: WebKind::from_str(source),
+            is_bdmv: tier == "RAW",
+            ..Self::unknown()
+        }
+    }
+
     /// Ranking tuple, higher is better. Resolution leads, so Web-1080p beats
-    /// BluRay-720p. Then source, BluRay tier (plain < Remux < BDMV) and web kind.
-    pub fn rank(&self) -> (u8, u8, u8, u8) {
+    /// BluRay-720p. Then source and BluRay tier (plain < Remux < BDMV).
+    ///
+    /// Every web release of one resolution is the same quality, as in Sonarr's
+    /// "WEB 1080p" group. The web kind only says which token the title happened
+    /// to carry, so ranking on it would replace each episode with another
+    /// group's copy of the same stream. Custom Formats decide between them.
+    pub fn rank(&self) -> (u8, u8, u8) {
         (
             self.resolution.rank(),
             self.source.rank(),
             self.bluray_tier(),
-            self.web_kind.rank(),
         )
+    }
+
+    /// Whether nothing states the source: it is `Unknown`, or every piece of
+    /// evidence for it is a guess ([`SourceEvidence::is_guess`]). One guess
+    /// alone comes out of the aggregator at confidence 1.0 with no review
+    /// flag, so neither of those tells. A source with no evidence for it (set
+    /// by hand, or stored before evidence was) is taken as stated.
+    pub fn source_is_a_guess(&self) -> bool {
+        if self.source == Source::Unknown {
+            return true;
+        }
+        let mut evidence = self
+            .evidence
+            .iter()
+            .filter(|e| e.source == self.source)
+            .peekable();
+        evidence.peek().is_some() && evidence.all(SourceEvidence::is_guess)
     }
 
     /// 0 plain encode, 1 Remux, 2 BDMV. BDMV wins when both flags are set.
@@ -367,8 +420,8 @@ impl ClassificationResult {
     ///
     /// WebDl renders as bare `WEB`: showing `WEBDL-1080p` only when the title
     /// happened to carry the token confused more than it told. WEBRip stays
-    /// visible as the lower tier. `web_kind` is still kept for Custom Format
-    /// matching and ranking.
+    /// visible because it names a re-encode. `web_kind` is still kept for
+    /// Custom Format matching and scoring.
     pub fn label(&self) -> String {
         let source_label: String = match self.source {
             Source::Unknown => String::new(),
@@ -404,6 +457,82 @@ impl ClassificationResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Guesses ───────────────────────────────────────────────────────
+
+    #[test]
+    fn a_source_is_stated_once_one_piece_of_evidence_is_more_than_a_guess() {
+        let ev = SourceEvidence::new;
+        let read = |evidence: Vec<SourceEvidence>| super::super::aggregate(&evidence);
+        let guesses = [
+            ev(Source::Web, 0.75, Origin::Filename, "web audio (aac)"),
+            ev(Source::Web, 0.85, Origin::Group, "group table: EMBER"),
+            ev(
+                Source::Web,
+                0.75,
+                Origin::Temporal,
+                "airing + single episode",
+            ),
+            ev(
+                Source::Web,
+                0.80,
+                Origin::Ffprobe,
+                "E-AC-3 / DD+ audio codec",
+            ),
+            ev(Source::Web, 0.70, Origin::Description, "keyword: web-dl"),
+        ];
+        assert!(read(guesses.to_vec()).source_is_a_guess());
+        for stated in [
+            ev(Source::Web, 0.85, Origin::Filename, "keyword: web"),
+            ev(Source::Web, 0.90, Origin::Filename, "platform tag: cr"),
+            ev(Source::Web, 0.95, Origin::Group, "group table: SubsPlease"),
+            ev(Source::Web, 0.85, Origin::Description, "source: web-dl"),
+        ] {
+            let detail = stated.detail.clone();
+            let evidence = guesses.iter().cloned().chain([stated]).collect();
+            assert!(!read(evidence).source_is_a_guess(), "{detail}");
+        }
+        // Evidence for another source states nothing about this one.
+        let bd = read(vec![
+            ev(
+                Source::BluRay,
+                0.65,
+                Origin::Temporal,
+                "finished 1+ year ago + batch",
+            ),
+            ev(Source::Dvd, 0.40, Origin::Description, "keyword: dvd"),
+        ]);
+        assert_eq!(bd.source, Source::BluRay);
+        assert!(bd.source_is_a_guess());
+        assert!(ClassificationResult::unknown().source_is_a_guess());
+    }
+
+    #[test]
+    fn evidence_reads_back_from_its_stored_form() {
+        let evidence = vec![SourceEvidence::new(
+            Source::Web,
+            0.85,
+            Origin::Ffprobe,
+            "AAC audio without lossless track",
+        )];
+        let stored = serde_json::to_string(&evidence).unwrap();
+        let read = |evidence: &str| {
+            super::super::classification_from_stored_full(
+                "Web",
+                "1080p",
+                false,
+                false,
+                WebKind::Unknown,
+                1.0,
+                false,
+                evidence,
+            )
+        };
+        assert_eq!(read(&stored).evidence, evidence);
+        assert!(read(&stored).source_is_a_guess());
+        // A row written before evidence was stored.
+        assert!(!read("").source_is_a_guess());
+    }
 
     // ── Source ────────────────────────────────────────────────────────
 
@@ -451,12 +580,6 @@ mod tests {
     }
 
     // ── WebKind ───────────────────────────────────────────────────────
-
-    #[test]
-    fn web_kind_rank_webdl_beats_webrip_beats_unknown() {
-        assert!(WebKind::WebDl.rank() > WebKind::WebRip.rank());
-        assert!(WebKind::WebRip.rank() > WebKind::Unknown.rank());
-    }
 
     #[test]
     fn web_kind_from_str_accepts_canonical_and_punctuated() {
@@ -589,6 +712,45 @@ mod tests {
     }
 
     #[test]
+    fn a_label_reads_back_as_what_it_was_made_from() {
+        use Resolution::*;
+        for source in [
+            Source::Unknown,
+            Source::Tv,
+            Source::Hdtv,
+            Source::Dvd,
+            Source::Web,
+            Source::BluRay,
+        ] {
+            for resolution in [Unknown, R480p, R576p, R720p, R1080p, R2160p] {
+                for (remux, bdmv) in [(false, false), (true, false), (false, true)] {
+                    if source != Source::BluRay && (remux || bdmv) {
+                        continue;
+                    }
+                    let made = cr(source, resolution, remux, bdmv);
+                    let read = ClassificationResult::from_label(&made.label());
+                    assert_eq!(
+                        (read.source, read.resolution, read.is_remux, read.is_bdmv),
+                        (source, resolution, remux, bdmv),
+                        "{}",
+                        made.label()
+                    );
+                }
+            }
+        }
+        let rip = ClassificationResult::from_label("WEBRip-1080p");
+        assert_eq!((rip.source, rip.web_kind), (Source::Web, WebKind::WebRip));
+        for nothing in ["", "Unknown", "SDTV", "[G] Show - 01"] {
+            let read = ClassificationResult::from_label(nothing);
+            assert_eq!(
+                (read.source, read.resolution),
+                (Source::Unknown, Unknown),
+                "{nothing}"
+            );
+        }
+    }
+
+    #[test]
     fn label_collapses_webdl_to_bare_web() {
         // WebDl renders as bare WEB; WebRip stays distinct.
         let mut webdl = cr(Source::Web, Resolution::R1080p, false, false);
@@ -659,16 +821,15 @@ mod tests {
     }
 
     #[test]
-    fn rank_web_kind_breaks_ties() {
-        // WebDl (2) > WebRip (1) > Unknown (0). So a `WEBRip` file on disk is
-        // never upgraded by a same-resolution bare-WEB release.
+    fn rank_ignores_the_web_kind() {
+        // One quality, so none of the three is an upgrade of another.
         let mut webdl = cr(Source::Web, Resolution::R1080p, false, false);
         webdl.web_kind = WebKind::WebDl;
         let mut webrip = cr(Source::Web, Resolution::R1080p, false, false);
         webrip.web_kind = WebKind::WebRip;
-        let webunknown = cr(Source::Web, Resolution::R1080p, false, false);
-        assert!(webdl.rank() > webrip.rank());
-        assert!(webrip.rank() > webunknown.rank());
+        let untagged = cr(Source::Web, Resolution::R1080p, false, false);
+        assert_eq!(webdl.rank(), webrip.rank());
+        assert_eq!(webrip.rank(), untagged.rank());
     }
 
     // ── SourceEvidence::new clamps confidence to 0..=1 ───────────────

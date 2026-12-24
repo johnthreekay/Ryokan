@@ -54,6 +54,26 @@ async fn list_scoped_filters_by_label_client_side() {
 }
 
 #[tokio::test]
+async fn list_all_lists_every_label_and_none() {
+    let (server, client) = new_fixture().await;
+    install_rpc(
+        &server,
+        "torrent-get",
+        json!({
+            "torrents": [
+                torrent("ryokan-hash", "Ours", &["ryokan-test"], 6, 1.0),
+                torrent("other-hash", "Theirs", &["something-else"], 4, 0.5),
+                torrent("unlabeled", "By hand", &[], 6, 1.0),
+            ]
+        }),
+    )
+    .await;
+    let items = client.list_all().await.expect("list_all");
+    let names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(names, ["Ours", "Theirs", "By hand"]);
+}
+
+#[tokio::test]
 async fn list_scoped_includes_torrents_with_our_label_among_multiple_labels() {
     // A torrent may carry several labels; ours being any of them is enough.
     let (server, client) = new_fixture().await;

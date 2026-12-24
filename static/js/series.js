@@ -78,6 +78,32 @@ function syncEpisodeFooter() {
     footer.hidden = Array.from(footer.children).every(btn => btn.style.display === 'none');
 }
 
+// The episodes in the file `row` shows, its own included. A two-episode
+// file is on both rows, and a delete takes it for both.
+function episodesOfFile(rows, row) {
+    const file = (r) => r.querySelector('.ep-col-file')?.getAttribute('title') || '';
+    const name = file(row);
+    return Array.from(rows)
+        .filter((r) => r === row || (name && file(r) === name))
+        .map((r) => parseInt(r.querySelector('.ep-col-num')?.textContent.trim(), 10))
+        .filter((n) => !Number.isNaN(n))
+        .sort((a, b) => a - b);
+}
+
+function deleteFileBody(epNum, episodes, recycleOn) {
+    const restore = ' You can restore it from the Recycle Bin page until it is purged.';
+    if (episodes.length > 1) {
+        const names = `${episodes.slice(0, -1).join(', ')} and ${episodes[episodes.length - 1]}`;
+        return `Episodes ${names} are in one file. `
+            + (recycleOn
+                ? 'Move it to the recycle bin with all of them?' + restore
+                : 'Delete it from disk with all of them? This cannot be undone.');
+    }
+    return recycleOn
+        ? `Move the file for Episode ${epNum} to the recycle bin?` + restore
+        : `Delete the file for Episode ${epNum} from disk? This cannot be undone.`;
+}
+
 // The modal's Delete File button follows the row's `ep-row-have` class,
 // rerun after every row patch so a download that lands while the modal is
 // open shows the button. Its hx-post URL and confirm text are per episode,
@@ -90,11 +116,13 @@ function syncDeleteFileButton(epNum) {
     const deleteBtn = document.getElementById('btn-delete-file');
     if (!deleteBtn) return;
     let onDisk = false;
+    let episodes = [];
     const rows = document.querySelectorAll('.episode-table tbody tr');
     for (const row of rows) {
         const numCell = row.querySelector('.ep-col-num');
         if (!numCell || parseInt(numCell.textContent.trim()) !== epNum) continue;
         onDisk = row.classList.contains('ep-row-have');
+        episodes = episodesOfFile(rows, row);
         break;
     }
     deleteBtn.style.display = onDisk ? '' : 'none';
@@ -107,9 +135,7 @@ function syncDeleteFileButton(epNum) {
         const recycleOn = SD.recycleEnabled === 'true';
         deleteBtn.setAttribute(
             'data-ryokan-confirm-body',
-            recycleOn
-                ? `Move the file for Episode ${epNum} to the recycle bin? You can restore it from the Recycle Bin page until it is purged.`
-                : `Delete the file for Episode ${epNum} from disk? This cannot be undone.`,
+            deleteFileBody(epNum, episodes, recycleOn),
         );
         deleteBtn.setAttribute(
             'data-ryokan-confirm-yes',
@@ -324,7 +350,8 @@ function setStatusCell(cell, state) {
 // to the user both mean the client isn't moving it.
 function clientStateLabel(item) {
     const kind = item.state_kind || '';
-    if (kind === 'errored') return { key: 'error', text: 'Error' };
+    if (kind === 'errored' || kind === 'not-fetched') return { key: 'error', text: 'Error' };
+    if (kind === 'warning') return { key: 'warning', text: 'Warning' };
     if (kind === 'paused' || kind === 'paused-complete' || item.seeding_done) return { key: 'paused', text: 'Paused' };
     if (kind.startsWith('seeding') || kind === 'checking-seed') return { key: 'seeding', text: 'Seeding' };
     if (kind === 'downloading-stalled') return { key: 'stalled', text: 'Stalled' };
@@ -645,8 +672,11 @@ function pollDownloadProgress() {
                         qualityCell.dataset.originalHtml = qualityCell.innerHTML;
                     }
                     const kind = item.state_kind || '';
-                    const isComplete = kind.startsWith('seeding') || kind === 'paused-complete'
-                        || kind === 'checking-seed' || item.progress >= 1.0;
+                    // SABnzbd reports a job it had no room to unpack at
+                    // 100%: downloaded, and not on its way in.
+                    const warned = kind === 'warning';
+                    const isComplete = !warned && (kind.startsWith('seeding') || kind === 'paused-complete'
+                        || kind === 'checking-seed' || item.progress >= 1.0);
                     if (isComplete) {
                         if (window.POST_PROCESSING_ENABLED) {
                             // Finished, not yet imported: a full bar
@@ -663,8 +693,8 @@ function pollDownloadProgress() {
                         const pct = (item.progress * 100).toFixed(1);
                         // A paused download says so on its bar.
                         const paused = kind === 'paused';
-                        const text = paused ? 'Paused at ' + pct + '%' : pct + '%';
-                        setQualityHtml(qualityCell, `<div class="dl-progress-wrap${paused ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`);
+                        const text = warned ? 'Warning' : paused ? 'Paused at ' + pct + '%' : pct + '%';
+                        setQualityHtml(qualityCell, `<div class="dl-progress-wrap${paused || warned ? ' dl-progress-paused' : ''}"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:${pct}%"></div></div><span class="dl-progress-text">${text}</span></div>`);
                     }
                 } else if (showingProgress) {
                     // The download left the answer: fetch fresh state.

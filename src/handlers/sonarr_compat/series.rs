@@ -3,24 +3,27 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde_json;
 
 use crate::AppState;
 use crate::handlers::arr_shared::LookupQuery;
+use crate::handlers::arr_system;
+use crate::handlers::arr_title_match::{self, Found, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
-use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
+use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service, rss};
 
 use super::helpers::{
     build_sonarr_series_from_search, build_sonarr_series_from_tracked, cached_detail_for,
-    lookup_by_external_id, shim_ids,
+    library_row, library_rows, lookup_by_external_id, shim_ids,
 };
 use super::types::{AddSeriesBody, CommandBody, SonarrSeries, UpdateSeriesBody};
 
 pub async fn series_lookup(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<LookupQuery>,
 ) -> Result<Json<Vec<SonarrSeries>>, (StatusCode, String)> {
     anibridge::ensure_loaded().await;
@@ -36,6 +39,21 @@ pub async fn series_lookup(
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid ID".to_string()))?;
 
         return lookup_by_external_id(&state, &cfg, tvdb_id).await;
+    }
+
+    if let Some(title) = params.library_title(&headers)? {
+        let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        let named = rss::series_named_by(&state.db, title)
+            .await
+            .map_err(db_error)?;
+        let row = match named {
+            Some((series, _)) => library_row(&state.db, series.id).await.map_err(db_error)?,
+            None => None,
+        };
+        return Ok(Json(match row {
+            Some(row) => vec![row.resource(&state.db, &cfg).await],
+            None => vec![],
+        }));
     }
 
     // Title search on AniList.
@@ -87,26 +105,18 @@ pub async fn list_series(
     State(state): State<AppState>,
     Query(query): Query<SeriesListQuery>,
 ) -> Result<Json<Vec<SonarrSeries>>, (StatusCode, String)> {
-    anibridge::ensure_loaded().await;
     let cfg = config::get_config(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
-
-    let tracked = series::get_all(&state.db)
+    let rows = library_rows(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let stored = series::all_tvdb_ids(&state.db).await.unwrap_or_default();
     let mut results = Vec::new();
-    for s in &tracked {
-        let ids = shim_ids(stored.get(&s.id).copied(), s.anilist_id, s.mal_id).await;
-        if query.tvdb_id.is_some_and(|want| want != ids.tvdb_id) {
-            continue;
+    for row in &rows {
+        if query.tvdb_id.is_none_or(|want| want == row.ids.tvdb_id) {
+            results.push(row.resource(&state.db, &cfg).await);
         }
-        let detail = cached_detail_for(&state.db, s.id).await;
-        results
-            .push(build_sonarr_series_from_tracked(&state.db, s, detail.as_ref(), ids, &cfg).await);
     }
 
     Ok(Json(results))
@@ -117,23 +127,23 @@ pub async fn get_series(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<SonarrSeries>, (StatusCode, String)> {
-    anibridge::ensure_loaded().await;
     let cfg = config::get_config(&state.db)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
-
-    let s = series::get_by_id(&state.db, id)
+    let row = library_row(&state.db, id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "Series not found".to_string()))?;
+    Ok(Json(row.resource(&state.db, &cfg).await))
+}
 
-    let stored = series::tvdb_ids(&state.db, s.id).await.ok().flatten();
-    let ids = shim_ids(stored, s.anilist_id, s.mal_id).await;
-    let detail = cached_detail_for(&state.db, s.id).await;
-    Ok(Json(
-        build_sonarr_series_from_tracked(&state.db, &s, detail.as_ref(), ids, &cfg).await,
-    ))
+/// What a request's seasons ask for of one entry.
+#[derive(Clone)]
+struct AskedFor {
+    /// The lowest of them.
+    season: i32,
+    episodes: anibridge::AskedEpisodes,
 }
 
 /// The entries an add that names no season resolves to: every regular
@@ -159,9 +169,42 @@ async fn whole_show_entries(tvdb_id: i64) -> Vec<anibridge::AnimeIds> {
 
 /// POST /api/v3/series: add a series. Seerr's `tvdbId` is a real TVDB id,
 /// mapped to AniList / MAL through anibridge.
+///
+/// Seerr waits 10 seconds, and a request of many entries takes longer on a
+/// slow AniList. It is finished without Seerr then, and a Retry finds every
+/// series of it.
 pub async fn add_series(
     State(state): State<AppState>,
     Json(body): Json<AddSeriesBody>,
+) -> Result<Json<SonarrSeries>, (StatusCode, String)> {
+    crate::handlers::grab::outlive_request(add_requested(state, body)).await
+}
+
+/// Monitor of a series what the request names of it: each requested season,
+/// and each cour of a season TMDB keeps as one. Of a series that is several
+/// seasons only the requested ones' episodes. A series here before the
+/// request keeps its mode and episodes (`monitoring::apply_request`).
+async fn monitor_as_asked(
+    state: &AppState,
+    body: &AddSeriesBody,
+    requested_seasons: &[i32],
+    series_id: i64,
+    created: bool,
+    asked: Option<&AskedFor>,
+) {
+    let _ = if requested_seasons.is_empty() {
+        let monitored = body.monitored.unwrap_or(true);
+        monitoring_service::apply_request(&state.db, series_id, created, monitored, false).await
+    } else {
+        // Found by title: nothing says what of it the seasons are.
+        let asked = asked.map_or(&anibridge::AskedEpisodes::Unknown, |asked| &asked.episodes);
+        monitoring_service::apply_season_request(&state.db, series_id, created, asked).await
+    };
+}
+
+async fn add_requested(
+    state: AppState,
+    body: AddSeriesBody,
 ) -> Result<Json<SonarrSeries>, (StatusCode, String)> {
     let tvdb_id = body.tvdb_id.unwrap_or(0);
 
@@ -199,33 +242,78 @@ pub async fn add_series(
     // Without the mappings the id is unknown, not unmapped: 503, never the
     // title-search fallback below.
     anibridge::require_loaded().await?;
+
+    // Seerr marks the requested seasons in the list the lookup gave it, so
+    // one the list lacks arrives as seasons with none monitored. That names
+    // a season Ryokan can't place, not the whole show. Refused, Seerr marks
+    // the request failed.
+    let lists_seasons = body.seasons.as_ref().is_some_and(|s| !s.is_empty());
+    if lists_seasons && requested_seasons.is_empty() && body.monitored != Some(false) {
+        let listed: Vec<i32> = body
+            .seasons
+            .iter()
+            .flatten()
+            .map(|s| s.season_number)
+            .collect();
+        let title = match body.title.as_deref() {
+            Some(title) if !title.is_empty() => title.to_string(),
+            _ => format!("TVDB {tvdb_id}"),
+        };
+        logger::warn(
+            &state.db,
+            LogCategory::Library,
+            &format!(
+                "Seerr add: nothing added for {title}. The requested season is not one Ryokan knows for this show."
+            ),
+            &format!("tvdb_id={tvdb_id}, known seasons={listed:?}. Add the season from Add New."),
+        )
+        .await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "The requested season is not one Ryokan knows for this show, so nothing was added. Add it from Add New in Ryokan.".to_string(),
+        ));
+    }
+
     // No TMDB fallback: one that equals some anime's TMDB id would add the
     // wrong show. An unmapped id goes to the title search below.
     //
     // Each entry keeps the season it was found under, the lowest when one
-    // entry spans several (TVDB cuts long runners into seasons).
+    // entry spans several (long runners are cut into seasons), and which of
+    // its episodes the requested ones hold.
     let mut anime_ids: Vec<anibridge::AnimeIds> = Vec::new();
-    let mut season_of: Vec<Option<i32>> = Vec::new();
+    let mut season_of: Vec<Option<AskedFor>> = Vec::new();
     if requested_seasons.is_empty() {
         anime_ids = whole_show_entries(tvdb_id).await;
         season_of = vec![None; anime_ids.len()];
     } else {
-        let mut unmapped: Vec<i32> = Vec::new();
-        for season in &requested_seasons {
-            let entries = anibridge::lookup_by_tvdb(tvdb_id, Some(*season)).await;
-            if entries.is_empty() {
-                unmapped.push(*season);
-            }
-            for ids in entries {
-                let listed = anime_ids.iter().any(|known| match ids.anilist_id {
-                    Some(al) => known.anilist_id == Some(al),
-                    None => known.anilist_id.is_none() && known.mal_id == ids.mal_id,
-                });
-                if !listed {
-                    anime_ids.push(ids);
-                    season_of.push(Some(*season));
-                }
-            }
+        let numbers = config::get_sonarr_season_numbers(&state.db).await;
+        let anibridge::RequestedSeasons {
+            entries,
+            unmapped,
+            read_as_tvdb,
+        } = anibridge::entries_of_seasons(tvdb_id, &requested_seasons, numbers).await;
+        for entry in entries {
+            anime_ids.push(entry.ids);
+            season_of.push(Some(AskedFor {
+                season: entry.season,
+                episodes: entry.episodes,
+            }));
+        }
+        if !read_as_tvdb.is_empty() {
+            logger::warn(
+                &state.db,
+                LogCategory::Library,
+                &format!(
+                    "Seerr add: TMDB has no season {} of TVDB {tvdb_id}, so TheTVDB's was added",
+                    read_as_tvdb
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                "If Seerr takes its series metadata from TheTVDB, set Season numbers to TheTVDB in Settings → Connections.",
+            )
+            .await;
         }
         // A season the mappings lack is skipped when others resolved, with
         // a log line, since Seerr keeps showing it as requested. When none
@@ -252,10 +340,10 @@ pub async fn add_series(
     // "season 1" can cover several AniList entries. Sorted by AniList id
     // (assigned in creation order) so the earliest cour is the one returned
     // to Seerr; every sibling is still added.
-    let mut paired: Vec<(anibridge::AnimeIds, Option<i32>)> =
+    let mut paired: Vec<(anibridge::AnimeIds, Option<AskedFor>)> =
         anime_ids.into_iter().zip(season_of).collect();
     paired.sort_by_key(|(a, _)| a.anilist_id.unwrap_or(i64::MAX));
-    let (anime_ids, season_of): (Vec<anibridge::AnimeIds>, Vec<Option<i32>>) =
+    let (anime_ids, season_of): (Vec<anibridge::AnimeIds>, Vec<Option<AskedFor>>) =
         paired.into_iter().unzip();
 
     tracing::info!(
@@ -295,8 +383,8 @@ pub async fn add_series(
     // The rows monitoring and search apply to: the existing siblings, or
     // each missing entry fetched and upserted below.
     let mut processed: Vec<series::Series> = Vec::new();
-    // The season each processed row was requested under, by row id.
-    let mut row_season: std::collections::HashMap<i64, i32> = std::collections::HashMap::new();
+    // What of each processed row was requested, by row id.
+    let mut row_season: std::collections::HashMap<i64, AskedFor> = std::collections::HashMap::new();
     // The rows this request created. Only these take the request's
     // monitoring as it stands and get the post-add setup.
     let mut created_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
@@ -310,7 +398,7 @@ pub async fn add_series(
         for (row, season) in existing_siblings.iter().zip(&season_of) {
             if let Some(row) = row {
                 if let Some(season) = season {
-                    row_season.insert(row.id, *season);
+                    row_season.insert(row.id, season.clone());
                 }
                 processed.push(row.clone());
             }
@@ -371,7 +459,7 @@ pub async fn add_series(
             // Already in the library (a partial fan-out): no fetch.
             if let Some(row) = existing {
                 if let Some(season) = season {
-                    row_season.insert(row.id, *season);
+                    row_season.insert(row.id, season.clone());
                 }
                 processed.push(row);
                 continue;
@@ -441,7 +529,7 @@ pub async fn add_series(
             } else {
                 &detail.title_romaji
             };
-            let (id, created) = series::upsert(
+            let (id, created) = crate::services::library_add::upsert_series(
                 &state.db,
                 series::SeriesCore {
                     anilist_id: detail.id,
@@ -469,16 +557,21 @@ pub async fn add_series(
                     "Series not found after insert".to_string(),
                 ))?;
             if let Some(season) = season {
-                row_season.insert(s.id, *season);
+                row_season.insert(s.id, season.clone());
             }
+            // With its row, not after the last one: a request cut off in
+            // between leaves this one done, and the next sees a series that
+            // was here before.
             if created {
                 created_ids.insert(s.id);
+                let asked = season.as_ref();
+                monitor_as_asked(&state, &body, &requested_seasons, s.id, true, asked).await;
             }
             processed.push(s);
             newly_added += 1;
         }
     } else {
-        // No mapping: AniList title search, one entry only.
+        // No mapping: the AniList entry of that title, if there is one.
         let search_title = body.title.as_deref().unwrap_or("");
         if search_title.is_empty() {
             return Err((
@@ -492,16 +585,27 @@ pub async fn add_series(
             search_title
         );
 
-        let results = anilist::search_anime(search_title)
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+        // Seerr's word that it is no anime. A live-action remake has the
+        // anime's own title.
+        let other_type = body
+            .series_type
+            .as_deref()
+            .filter(|kind| !kind.is_empty() && !kind.eq_ignore_ascii_case("anime"));
+        let found = match other_type {
+            Some(kind) => Found::Nothing(format!("Seerr sent it as a {kind} series, not as anime")),
+            None => arr_title_match::find(search_title, Wanted::Series { tvdb_id })
+                .await
+                .map_err(|e| (StatusCode::BAD_GATEWAY, e))?,
+        };
+        let best = match found {
+            Found::Entry(id) => id,
+            Found::Nothing(why) => {
+                let id = format!("tvdb_id={tvdb_id}");
+                return Err(arr_title_match::refuse(&state.db, search_title, &id, &why).await);
+            }
+        };
 
-        let best = results.first().ok_or((
-            StatusCode::NOT_FOUND,
-            format!("No AniList results for '{}'", search_title),
-        ))?;
-
-        let detail = anilist::get_anime_detail(best.id)
+        let detail = anilist::get_anime_detail(best)
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
 
@@ -510,7 +614,7 @@ pub async fn add_series(
         } else {
             &detail.title_romaji
         };
-        let (id, created) = series::upsert(
+        let (id, created) = crate::services::library_add::upsert_series(
             &state.db,
             series::SeriesCore {
                 anilist_id: detail.id,
@@ -531,6 +635,7 @@ pub async fn add_series(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         if created {
             created_ids.insert(id);
+            monitor_as_asked(&state, &body, &requested_seasons, id, true, None).await;
         } else {
             found_by_title = Some(id);
         }
@@ -565,7 +670,8 @@ pub async fn add_series(
             _ => None,
         };
         for s in processed.iter().filter(|s| Some(s.id) != found_by_title) {
-            let season = match row_season.get(&s.id).copied().or(only_requested) {
+            let asked = row_season.get(&s.id).map(|asked| asked.season);
+            let season = match asked.or(only_requested) {
                 Some(season) => season,
                 None => anibridge::resolve_tvdb(s.anilist_id, s.mal_id)
                     .await
@@ -577,24 +683,9 @@ pub async fn add_series(
         }
     }
 
-    // Monitoring from the request, on every series of it: each requested
-    // season, and each cour of a season TMDB keeps as one. A series here
-    // before the request keeps its mode and episodes
-    // (`monitoring::apply_request`).
-    let should_monitor = if requested_seasons.is_empty() {
-        body.monitored.unwrap_or(true)
-    } else {
-        true
-    };
-    for s in &processed {
-        let _ = monitoring_service::apply_request(
-            &state.db,
-            s.id,
-            created_ids.contains(&s.id),
-            should_monitor,
-            false,
-        )
-        .await;
+    for s in processed.iter().filter(|s| !created_ids.contains(&s.id)) {
+        let asked = row_season.get(&s.id);
+        monitor_as_asked(&state, &body, &requested_seasons, s.id, false, asked).await;
     }
 
     // What an Add New add starts (metadata, air dates, classify scan), so a
@@ -650,17 +741,8 @@ pub async fn add_series(
             // A new series is searched once its metadata is in: what is
             // monitored and what has aired is only known then.
             if let Some(hydrated) = hydrating.remove(&s.id) {
-                let state = state.clone();
-                let id = s.id;
-                tokio::spawn(async move {
-                    let _ = hydrated.await;
-                    super::super::library::search::queue_shim_search(
-                        state,
-                        id,
-                        std::time::Duration::ZERO,
-                    )
-                    .await;
-                });
+                let owed = series::OwedSearch::Requested;
+                super::super::library::crud::follow_new_series(&state, s.id, owed, hydrated).await;
                 continue;
             }
             super::super::library::search::queue_shim_search(
@@ -729,29 +811,28 @@ pub async fn update_series(
     ))
 }
 
-/// POST /api/v3/command. Seerr sends SeriesSearch.
+/// POST /api/v3/command. Seerr sends `SeriesSearch`, and Bazarr
+/// `RescanSeries` when it has saved a subtitle.
 pub async fn execute_command(
     State(state): State<AppState>,
     Json(body): Json<CommandBody>,
 ) -> Json<serde_json::Value> {
     let name = body.name.unwrap_or_default();
 
-    if name == "SeriesSearch"
-        && let Some(series_id) = body.series_id
-    {
-        super::super::library::search::queue_shim_search(
-            state.clone(),
-            series_id,
-            std::time::Duration::ZERO,
-        )
-        .await;
+    if let Some(series_id) = body.series_id {
+        match name.as_str() {
+            "SeriesSearch" => {
+                super::super::library::search::queue_shim_search(
+                    state.clone(),
+                    series_id,
+                    std::time::Duration::ZERO,
+                )
+                .await;
+            }
+            "RescanSeries" => arr_system::rescan(&state, series_id),
+            _ => {}
+        }
     }
 
-    Json(serde_json::json!({
-        "id": 1,
-        "name": name,
-        "commandName": name,
-        "status": "queued",
-        "queued": crate::services::datetime::rfc3339(crate::services::datetime::now()),
-    }))
+    Json(arr_system::queued_command(&name))
 }

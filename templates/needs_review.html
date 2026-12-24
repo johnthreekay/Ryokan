@@ -1,0 +1,109 @@
+{% extends "base.html" %}
+
+{% block title %} - Needs Review{% endblock %}
+
+{% block content %}
+<div class="page-toolbar">
+    <h2>Needs Review</h2>
+</div>
+
+<div class="subpage">
+<div class="rss-panel">
+    <div class="cf-section">
+        {# Always rendered: JS reveals it when a bulk apply empties the
+           table, where a reload would cut off the success toast. #}
+        <div class="logs-empty" id="review-empty-state" {% if !review_entries.is_empty() %}hidden{% endif %}>
+            <p>No episodes currently flagged for review.</p>
+            <p class="form-hint">Episodes land here when Ryokan is unsure of a file's source or resolution.</p>
+        </div>
+        {% if !review_entries.is_empty() %}
+        {# Always visible: rows start selected. #}
+        <div id="review-bulk-bar" class="review-bulk-bar">
+            <span class="review-bulk-count"><span id="review-bulk-count-n">0</span> selected</span>
+            <select id="review-bulk-source" class="folder-select">
+                <option value="bluray_bdmv">BD-RAW</option>
+                <option value="bluray_remux">BD-Remux</option>
+                <option value="bluray" selected>BD</option>
+                <option value="web">WEB</option>
+                <option value="webrip">WEBRIP</option>
+                <option value="dvd">DVD</option>
+                <option value="hdtv">HDTV</option>
+                <option value="tv">TV</option>
+            </select>
+            <select id="review-bulk-resolution" class="folder-select">
+                <option value="2160p">2160p</option>
+                <option value="1080p" selected>1080p</option>
+                <option value="720p">720p</option>
+                <option value="576p">576p</option>
+                <option value="480p">480p</option>
+            </select>
+            <button type="button" class="btn btn-primary" id="review-bulk-apply">Apply to selected</button>
+            <button type="button" class="btn btn-secondary" id="review-bulk-clear">Clear selection</button>
+        </div>
+        <div class="review-list">
+            <table class="review-table table-stacks">
+                <thead>
+                    <tr>
+                        <th class="review-col-select">
+                            <label class="checkbox-row" style="margin:0;display:inline-flex">
+                                <input type="checkbox" id="review-select-all" aria-label="Select all" checked>
+                                <span class="stack-caption">Select all</span>
+                            </label>
+                        </th>
+                        <th>Series</th>
+                        <th>Episode</th>
+                        <th>Current tag</th>
+                        <th>Release</th>
+                        <th class="review-col-confidence">Confidence</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for entry in review_entries %}
+                    <tr data-series-id="{{ entry.series_id }}" data-episode="{{ entry.episode_number }}"
+                        data-current-source="{{ entry.source }}" data-current-resolution="{{ entry.resolution }}"
+                        data-current-is-remux="{{ entry.is_remux }}" data-current-is-bdmv="{{ entry.is_bdmv }}"
+                        data-current-web-kind="{{ entry.web_kind }}">
+                        <td class="review-col-select">
+                            <label class="checkbox-row" style="margin:0;display:inline-flex">
+                                <input type="checkbox" class="review-row-check" aria-label="Select row" checked>
+                            </label>
+                        </td>
+                        <td class="stack-first">
+                            <a href="/series/{{ entry.series_id }}" class="review-series-link" style="display:flex;align-items:center;gap:10px;text-decoration:none;color:inherit">
+                                {% if !entry.cover_url.is_empty() %}
+                                <img src="{{ entry.cover_url }}" alt="" loading="lazy" style="width:32px;height:46px;object-fit:cover;border-radius:var(--radius-sm)">
+                                {% endif %}
+                                {# base.css shows the variant matching
+                                   html[data-title-language]. #}
+                                <p class="title-switcher" style="margin:0">
+                                    <span class="title-option" data-title-lang="english">{% if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else %}{{ entry.series_title }}{% endif %}</span>
+                                    <span class="title-option" data-title-lang="romaji">{% if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else %}{{ entry.series_title }}{% endif %}</span>
+                                    <span class="title-option" data-title-lang="native">{% if !entry.series_title_native.is_empty() %}{{ entry.series_title_native }}{% else if !entry.series_title_romaji.is_empty() %}{{ entry.series_title_romaji }}{% else if !entry.series_title_english.is_empty() %}{{ entry.series_title_english }}{% else %}{{ entry.series_title }}{% endif %}</span>
+                                </p>
+                            </a>
+                        </td>
+                        <td data-label="Episode">{{ entry.episode_number }}</td>
+                        <td>
+                            <span class="tag tag-quality">{{ entry.quality_tag }}</span>
+                        </td>
+                        <td class="review-col-release stack-line" title="{{ entry.release_title }}">
+                            {{ entry.release_title }}
+                            {% if !entry.release_group.is_empty() %}
+                            <span class="form-hint">{{ entry.release_group }}</span>
+                            {% endif %}
+                        </td>
+                        <td class="review-col-confidence" data-label="Confidence">
+                            {{ "{:.0}%"|format(entry.classification_confidence * 100.0) }}
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+    </div>
+</div>
+</div>
+{% endblock %}
+
+{% block page_js %}<script src="/static/js/needs_review.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

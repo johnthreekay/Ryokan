@@ -2,7 +2,7 @@
 //! own `reqwest::Client`, so the row's timeout applies, and shares no
 //! state with the others.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::Client;
@@ -10,7 +10,7 @@ use reqwest::Client;
 use super::super::{
     DEFAULT_REQUEST_TIMEOUT_SECS, Indexer, IndexerCaps, Release, SearchQuery, TORZNAB_CAT_ANIME,
 };
-use super::parser::{TorznabError, parse_caps_response, parse_search_response};
+use super::parser::{TorznabError, item_count, parse_caps_response, parse_search_response};
 use crate::models::indexers as model;
 
 /// [`Indexer`] for any torznab / newznab endpoint (Prowlarr, Jackett, a
@@ -30,8 +30,9 @@ pub struct TorznabIndexer {
     min_seeders: i32,
     /// The `download_clients` pin; `None` uses the default.
     download_client_id: Option<i64>,
-    /// Category ids from the cached caps probe, empty until probed.
-    known_categories: Vec<i32>,
+    /// Category ids from the stored caps, else from this client's own
+    /// [`caps`](Indexer::caps) answer. Empty until either.
+    known_categories: RwLock<Vec<i32>>,
     /// The user's per-indexer override; sent as written when set.
     configured_categories: Vec<i32>,
     http: Client,
@@ -63,7 +64,7 @@ impl TorznabIndexer {
             is_private_tracker: row.is_private_tracker,
             min_seeders: row.min_seeders,
             download_client_id: row.download_client_id,
-            known_categories: super::super::known_category_ids(&row.caps_json),
+            known_categories: RwLock::new(super::super::known_category_ids(&row.caps_json)),
             configured_categories: row.category_list(),
             http,
         })
@@ -87,17 +88,26 @@ impl TorznabIndexer {
         url
     }
 
-    /// GET the body, read up to `cap` bytes. Refuses while the
-    /// indexer's 429 cooldown runs, stamps a new one on a 429, and turns
-    /// a non-200 into an error. `<error>` bodies on a 200 are the
-    /// parser's.
-    async fn fetch(&self, url: &str, cap: usize) -> Result<String, String> {
-        if let Some(remaining) = super::super::cooldown::remaining(self.id) {
-            return Err(format!(
+    /// The refusal of a request while the indexer's 429 cooldown runs.
+    fn not_cooling_down(&self) -> Result<(), String> {
+        match super::super::cooldown::remaining(self.id) {
+            Some(remaining) => Err(format!(
                 "Indexer rate-limited (cooldown {}s remaining)",
                 remaining.as_secs()
-            ));
+            )),
+            None => Ok(()),
         }
+    }
+
+    /// GET the body, read up to `cap` bytes, in the indexer's turn
+    /// (`pacing`). Refuses while the indexer's 429 cooldown runs, stamps a
+    /// new one on a 429, and turns a non-200 into an error. `<error>`
+    /// bodies on a 200 are the parser's.
+    async fn fetch(&self, url: &str, cap: usize) -> Result<String, String> {
+        self.not_cooling_down()?;
+        let _turn = super::super::pacing::turn(self.id).await;
+        // A request ahead of this one may have earned a 429 meanwhile.
+        self.not_cooling_down()?;
         let resp = self
             .http
             .get(url)
@@ -140,16 +150,17 @@ impl TorznabIndexer {
         Ok(String::from_utf8_lossy(&body).into_owned())
     }
 
-    /// Drop releases below `min_seeders`. Never on a newznab row: Usenet
-    /// items read as 0 seeders and a blank field saves as 1, so any floor
-    /// would drop them all (the dialog hides the field for newznab).
+    /// Drop releases known to have fewer than `min_seeders`. One whose
+    /// count the indexer doesn't report is kept, as Sonarr does: a blank
+    /// field saves as 1, and such an indexer would look empty. Never on a
+    /// newznab row (the dialog hides the field for newznab).
     fn apply_min_seeders(&self, releases: Vec<Release>) -> Vec<Release> {
         if self.min_seeders <= 0 || self.kind == crate::models::indexers::KIND_NEWZNAB {
             return releases;
         }
         releases
             .into_iter()
-            .filter(|r| r.seeders >= self.min_seeders)
+            .filter(|r| r.seeders.is_none_or(|n| n >= self.min_seeders))
             .collect()
     }
 }
@@ -174,16 +185,31 @@ impl Indexer for TorznabIndexer {
     fn download_client_id(&self) -> Option<i64> {
         self.download_client_id
     }
+    fn is_searched(&self) -> bool {
+        // Whatever is asked for: the fallback alone can come up empty.
+        !self.configured_categories.is_empty()
+            || !super::super::resolve_request_categories(
+                &[TORZNAB_CAT_ANIME],
+                &self.known_categories.read().unwrap(),
+            )
+            .is_empty()
+    }
 
     async fn caps(&self) -> Result<IndexerCaps, String> {
         let url = self.build_url("caps", &[]);
         let body = self.fetch(&url, CAPS_BODY_CAP).await?;
-        tokio::task::spawn_blocking(move || parse_caps_response(&body))
+        let caps = tokio::task::spawn_blocking(move || parse_caps_response(&body))
             .await
-            .map_err(|e| format!("indexer caps parse failed: {e}"))?
+            .map_err(|e| format!("indexer caps parse failed: {e}"))??;
+        *self.known_categories.write().unwrap() = super::super::caps_category_ids(&caps);
+        Ok(caps)
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<Release>, String> {
+        Ok(self.search_counted(query).await?.0)
+    }
+
+    async fn search_counted(&self, query: &SearchQuery) -> Result<(Vec<Release>, usize), String> {
         let mut params: Vec<(&str, String)> = Vec::new();
         if !query.q.is_empty() {
             params.push(("q", query.q.clone()));
@@ -194,7 +220,10 @@ impl Indexer for TorznabIndexer {
             query.categories.clone()
         };
         let cats = if self.configured_categories.is_empty() {
-            super::super::resolve_request_categories(&requested, &self.known_categories)
+            super::super::resolve_request_categories(
+                &requested,
+                &self.known_categories.read().unwrap(),
+            )
         } else {
             self.configured_categories.clone()
         };
@@ -205,6 +234,11 @@ impl Indexer for TorznabIndexer {
                 cats,
                 requested
             );
+        }
+        // Nothing it lists can hold video (`resolve_request_categories`).
+        // An answer with no releases, not a failed search.
+        if cats.is_empty() {
+            return Ok((Vec::new(), 0));
         }
         let cat_csv = cats
             .iter()
@@ -222,16 +256,25 @@ impl Indexer for TorznabIndexer {
         let url = self.build_url("tvsearch", &params);
         let body = self.fetch(&url, SEARCH_BODY_CAP).await?;
         // A full page is ~15 ms of parsing in a release build.
-        let (id, priority, name) = (self.id, self.priority, self.name.clone());
-        let parsed =
-            tokio::task::spawn_blocking(move || parse_search_response(&body, id, priority, &name))
-                .await
-                .map_err(|e| format!("indexer response parse failed: {e}"))??;
-        let releases = match parsed {
+        let (id, priority) = (self.id, self.priority);
+        let (name, kind) = (self.name.clone(), self.kind.clone());
+        let (parsed, answered) = tokio::task::spawn_blocking(move || {
+            parse_search_response(&body, &kind, id, priority, &name)
+                .map(|parsed| (parsed, item_count(&body)))
+        })
+        .await
+        .map_err(|e| format!("indexer response parse failed: {e}"))??;
+        let mut releases = match parsed {
             Ok(rs) => rs,
             Err(e) => return Err(format_torznab_error(&e)),
         };
-        Ok(self.apply_min_seeders(releases))
+        // An item that names no category is under one that was asked for.
+        for release in &mut releases {
+            if release.categories.is_empty() {
+                release.categories.clone_from(&cats);
+            }
+        }
+        Ok((self.apply_min_seeders(releases), answered))
     }
 }
 
@@ -316,6 +359,7 @@ mod tests {
             priority: 25,
             enabled: true,
             is_private_tracker: false,
+            whole_torrents: false,
             seed_ratio: None,
             seed_time_minutes: None,
             min_seeders: 1,
@@ -411,12 +455,12 @@ mod tests {
         ];
         let filtered = idx.apply_min_seeders(releases);
         assert_eq!(filtered.len(), 2);
-        assert!(filtered.iter().all(|r| r.seeders >= 5));
+        assert!(filtered.iter().all(|r| r.seeders >= Some(5)));
     }
 
     #[test]
     fn apply_min_seeders_leaves_usenet_alone() {
-        // A newznab item has no seeders to count (it parses as 0), and
+        // A newznab item has no seeders to count, whatever it says, and
         // the floor a blank field saves is 1.
         let mut row = sample_row();
         row.kind = crate::models::indexers::KIND_NEWZNAB.to_string();
@@ -430,7 +474,7 @@ mod tests {
         let idx = TorznabIndexer::from_row(&row).unwrap();
         let kept = idx.apply_min_seeders(vec![sample_release(0), sample_release(3)]);
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].seeders, 3);
+        assert_eq!(kept[0].seeders, Some(3));
     }
 
     #[test]
@@ -445,6 +489,7 @@ mod tests {
 
     fn sample_release(seeders: i32) -> Release {
         Release {
+            usenet: false,
             indexer_id: 7,
             indexer_priority: 25,
             indexer_name: "TestIndexer".to_string(),
@@ -454,7 +499,7 @@ mod tests {
             magnet: String::new(),
             publish_date: 0,
             size_bytes: 0,
-            seeders,
+            seeders: Some(seeders),
             leechers: 0,
             info_hash: String::new(),
             categories: Vec::new(),

@@ -6,9 +6,11 @@ use std::path::Path;
 // `release_title::file_mode`; these re-exports keep its call sites.
 pub use crate::services::release_title::file_mode::{
     EpisodeSpan, MAX_FILE_SPAN, ReleaseRevision, has_special_marker, is_special_release,
-    parse_episode_number, parse_episode_span, parse_episode_span_for, parse_file_path,
-    parse_file_path_for, parse_release_revision, parse_release_version, path_names_extras,
+    is_special_release_for, names_a_commentary, parse_episode_number, parse_episode_span,
+    parse_episode_span_for, parse_file_path, parse_file_path_for, parse_release_revision,
+    parse_release_version, parse_special_span_for, path_names_extras, path_names_side_specials,
 };
+pub(crate) use crate::services::release_title::file_mode::{library_span, parse_library_name};
 
 /// A string made safe as a folder name: unsafe characters replaced, leading
 /// and trailing dots and whitespace trimmed.
@@ -49,6 +51,8 @@ pub struct EpisodeFile {
     pub filename: String,
     pub episode_number: i32,
     pub episode_last: i32,
+    /// The season its `SxxEyy` tag names, else the one its folder names
+    /// ([`folder_names_season`]).
     pub season_number: Option<i32>,
     pub quality: String,
     pub size_bytes: u64,
@@ -57,8 +61,8 @@ pub struct EpisodeFile {
     /// The upgrade policy's RSS revision window reads it as the file's
     /// age.
     pub modified_secs: Option<i64>,
-    /// The file is in a Specials folder or numbered `S00Exx`, so its
-    /// number is no episode of the series. Decided by place and season
+    /// The file is in a Specials or `Season 00` folder or numbered
+    /// `S00Exx`, so its number is no episode of the series. Decided by place and season
     /// only, never a name marker: an OVA-format series' `OVA 01` files are
     /// its episodes. `scan_series_folder` drops these;
     /// `scan_series_folder_split` lists them.
@@ -81,6 +85,37 @@ impl EpisodeFile {
         self.episodes().contains(&episode)
     }
 
+    /// The file is marked as the commentary of its episode. Beside another
+    /// file of the episode it is not the one that stands for it, and alone
+    /// it is the episode as any other file is.
+    pub fn is_commentary(&self) -> bool {
+        names_a_commentary(self.filename.rsplit('/').next().unwrap_or(&self.filename))
+    }
+
+    /// The season the file's own name gives in an `SxxEyy` tag.
+    pub fn tag_season(&self) -> Option<i32> {
+        let base = self
+            .filename
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.filename)
+            .to_lowercase();
+        cached_reading(&base, read_file_name).and_then(|(span, ..)| span.season)
+    }
+
+    /// The file the scan of a series folder reads at `rel`, a path below
+    /// it, from the names alone.
+    pub fn at(rel: &str) -> Option<Self> {
+        let (folders, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let dir = folders
+            .split('/')
+            .filter(|folder| !folder.is_empty())
+            .fold(ScanDir::ROOT, |dir, folder| {
+                dir.child(std::ffi::OsStr::new(folder))
+            });
+        parse_episode_file(std::ffi::OsStr::new(name), &dir, || None)
+    }
+
     /// The file's span as parsed from its name.
     pub fn span(&self) -> EpisodeSpan {
         EpisodeSpan {
@@ -88,6 +123,7 @@ impl EpisodeFile {
             first: self.episode_number,
             last: self.episode_last,
             special: self.is_special,
+            marked_season: None,
         }
     }
 }
@@ -151,35 +187,84 @@ fn scan_split(
     folder_name: &str,
     stat_files: bool,
 ) -> (Vec<EpisodeFile>, Vec<EpisodeFile>) {
+    let scan = scan_videos(media_root, folder_name, stat_files);
+    (scan.episodes, scan.specials)
+}
+
+/// Every video in a series folder, for a reader that has to know what
+/// else is there ([`scan_series_videos`]).
+#[derive(Debug, Clone, Default)]
+pub struct FolderScan {
+    pub episodes: Vec<EpisodeFile>,
+    pub specials: Vec<EpisodeFile>,
+    /// The videos no page lists: the ones that are no episode by their
+    /// name or place (`Show - OVA.mkv`, `Extras/`), numbered 0, and the
+    /// ones in a container the library doesn't take (`S02E01.m2ts`).
+    pub others: Vec<EpisodeFile>,
+    /// Every folder was listed down to the last, or there is no folder.
+    /// Without it there may be videos this scan does not know of.
+    pub read_whole: bool,
+}
+
+impl FolderScan {
+    /// The scan of a folder that is not there.
+    fn nothing() -> Self {
+        Self {
+            read_whole: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// [`scan_series_folder`] with the specials and the videos it leaves out.
+pub async fn scan_series_videos(media_root: &str, folder_name: &str) -> FolderScan {
+    if media_root.is_empty() || folder_name.is_empty() {
+        return FolderScan::nothing();
+    }
+    let media_root = media_root.to_string();
+    let folder_name = folder_name.to_string();
+    tokio::task::spawn_blocking(move || scan_videos(&media_root, &folder_name, true))
+        .await
+        .unwrap_or_default()
+}
+
+fn scan_videos(media_root: &str, folder_name: &str, stat_files: bool) -> FolderScan {
     if !usable_folder_name(folder_name) {
-        return (Vec::new(), Vec::new());
+        return FolderScan::default();
     }
     let series_path = Path::new(media_root).join(folder_name);
-    let Some(meta) = std::fs::metadata(&series_path).ok().filter(|m| m.is_dir()) else {
-        return (Vec::new(), Vec::new());
+    let meta = match std::fs::metadata(&series_path) {
+        Ok(meta) if meta.is_dir() => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FolderScan::nothing(),
+        _ => return FolderScan::default(),
     };
 
-    let mut files = Vec::new();
+    let mut found = Found::default();
     scan_dir_recursive(
         &series_path,
         &meta,
         &ScanDir::ROOT,
         stat_files,
-        &mut files,
+        &mut found,
         0,
         &mut HashSet::new(),
     );
-    let (specials, mut files): (Vec<EpisodeFile>, Vec<EpisodeFile>) =
-        files.into_iter().partition(|f| f.is_special);
+    let (specials, mut episodes): (Vec<EpisodeFile>, Vec<EpisodeFile>) =
+        found.files.into_iter().partition(|f| f.is_special);
 
-    files.sort_by(|a, b| {
+    episodes.sort_by(|a, b| {
         a.season_number
             .unwrap_or(0)
             .cmp(&b.season_number.unwrap_or(0))
             .then(a.episode_number.cmp(&b.episode_number))
     });
 
-    (files, specials)
+    FolderScan {
+        episodes,
+        specials,
+        others: found.others,
+        read_whole: !found.missed,
+    }
 }
 
 /// List top-level directories in the media root.
@@ -230,14 +315,16 @@ fn dir_key(dir: &Path, _meta: &std::fs::Metadata) -> Option<DirKey> {
 }
 
 /// The folder a scan is reading, as its files see it: its path below the
-/// series folder (`/`-joined, empty at the top), and whether it is or sits
-/// in an extras or specials folder, decided once per folder. `rel` is
-/// `None` below a folder whose name is not UTF-8: its files go by their
-/// own names and count as neither.
+/// series folder (`/`-joined, empty at the top), whether it is or sits in
+/// an extras or specials folder, and the season a folder names
+/// ([`folder_names_season`]), decided once per folder. `rel` is `None`
+/// below a folder whose name is not UTF-8: its files go by their own names
+/// and count as none of these.
 struct ScanDir {
     rel: Option<String>,
     extras: bool,
     specials: bool,
+    season: Option<i32>,
 }
 
 impl ScanDir {
@@ -245,6 +332,7 @@ impl ScanDir {
         rel: Some(String::new()),
         extras: false,
         specials: false,
+        season: None,
     };
 
     fn child(&self, name: &std::ffi::OsStr) -> ScanDir {
@@ -258,14 +346,78 @@ impl ScanDir {
                 // `path_names_extras` reads every segment but the last.
                 extras: self.extras || path_names_extras(&format!("{name}/")),
                 specials: self.specials || name.eq_ignore_ascii_case("specials"),
+                // The Sonarr / Plex / Jellyfin layout: `Season 2/Show -
+                // 05.mkv` is season 2's, `Season 00/` holds specials.
+                season: folder_names_season(name).or(self.season),
             },
             _ => ScanDir {
                 rel: None,
                 extras: false,
                 specials: false,
+                season: None,
             },
         }
     }
+}
+
+/// What the scan has found so far.
+#[derive(Default)]
+struct Found {
+    files: Vec<EpisodeFile>,
+    others: Vec<EpisodeFile>,
+    /// Something could not be read, or lies past [`MAX_SCAN_DEPTH`].
+    missed: bool,
+}
+
+impl Found {
+    /// The video `name` of the folder `at`. `stat` runs at most once.
+    /// Finder metadata ([`is_apple_double`]) is no video.
+    fn video(
+        &mut self,
+        name: &std::ffi::OsStr,
+        at: &ScanDir,
+        stat: impl Fn() -> Option<std::fs::Metadata>,
+    ) {
+        if is_apple_double(name) {
+            return;
+        }
+        match parse_episode_file(name, at, &stat) {
+            Some(ep) if is_library_file(Path::new(name)) => self.files.push(ep),
+            Some(ep) => self.others.push(ep),
+            None => {
+                let span = EpisodeSpan::single(None, 0);
+                let ep = episode_file(&name.to_string_lossy(), at, span, String::new(), stat());
+                self.others.push(ep);
+            }
+        }
+    }
+}
+
+/// The season a folder inside a series' folder names: a plain `Season 2`,
+/// or one with more around it, as packs ship them (`K-ON! Season 2
+/// (2010)`, `S02 - Startdust Crusaders`, `Overlord II`), read the way a
+/// release title is. A part alone (`Part 2`) is no season, and a folder
+/// of several (`S1-S3`) names none. Neither does `Season 0` beside a
+/// show's name: fans call the 1998 Yu-Gi-Oh! that (`Yu-Gi-Oh! [Season 0]`),
+/// and its episodes are no specials.
+pub(crate) fn folder_names_season(name: &str) -> Option<i32> {
+    crate::services::manual_import::parse::folder_season(name).or_else(|| {
+        let parsed = crate::services::release_title::parse(name);
+        parsed
+            .season_hint()
+            .filter(|_| !parsed.seasons.hint_only)
+            .filter(|season| *season != 0 || !names_season_zero(name))
+    })
+}
+
+/// `Season 0` in words, with nothing that calls it specials. `S00` and
+/// `Season 00` are how files are numbered and mean them.
+fn names_season_zero(name: &str) -> bool {
+    static RE: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+        regex_lite::Regex::new(r"\bseason[\s._-]*0\b").expect("RE compiles")
+    });
+    let name = name.to_lowercase();
+    RE.is_match(&name) && !name.contains("special")
 }
 
 /// Symlinked folders are followed (a season linked in from another drive
@@ -281,14 +433,16 @@ fn scan_dir_recursive(
     meta: &std::fs::Metadata,
     at: &ScanDir,
     stat_files: bool,
-    files: &mut Vec<EpisodeFile>,
+    found: &mut Found,
     depth: usize,
     visited: &mut HashSet<DirKey>,
 ) {
     if depth > MAX_SCAN_DEPTH {
+        found.missed = true;
         return;
     }
     let Some(key) = dir_key(dir, meta) else {
+        found.missed = true;
         return;
     };
     if !visited.insert(key) {
@@ -296,21 +450,27 @@ fn scan_dir_recursive(
     }
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(_) => {
+            found.missed = true;
+            return;
+        }
     };
 
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            found.missed = true;
+            continue;
+        };
         let name = entry.file_name();
         match entry.file_type() {
-            Ok(t) if t.is_dir() => {
-                if depth < MAX_SCAN_DEPTH
-                    && let Ok(sub) = entry.metadata()
-                {
+            Ok(t) if t.is_dir() => match entry.metadata() {
+                Ok(sub) if depth < MAX_SCAN_DEPTH => {
                     let path = entry.path();
                     let child = at.child(&name);
-                    scan_dir_recursive(&path, &sub, &child, stat_files, files, depth + 1, visited);
+                    scan_dir_recursive(&path, &sub, &child, stat_files, found, depth + 1, visited);
                 }
-            }
+                _ => found.missed = true,
+            },
             // Anything else but a symlink is a file, stat'ed relative to
             // the open folder and only once its name reads as an episode.
             Ok(t) if !t.is_symlink() => {
@@ -321,10 +481,8 @@ fn scan_dir_recursive(
                         None
                     }
                 };
-                if is_library_file(Path::new(&name))
-                    && let Some(ep) = parse_episode_file(&name, at, stat)
-                {
-                    files.push(ep);
+                if is_video_file(Path::new(&name)) {
+                    found.video(&name, at, stat);
                 }
             }
             // A symlink (or a type readdir could not tell) is followed:
@@ -342,18 +500,21 @@ fn scan_dir_recursive(
                                 &sub,
                                 &child,
                                 stat_files,
-                                files,
+                                found,
                                 depth + 1,
                                 visited,
                             );
+                        } else {
+                            found.missed = true;
                         }
                     }
                     target => {
-                        if is_library_file(Path::new(&name))
-                            && let Some(ep) =
-                                parse_episode_file(&name, at, || target.filter(|_| stat_files))
-                        {
-                            files.push(ep);
+                        if is_video_file(Path::new(&name)) {
+                            found.video(&name, at, || target.clone().filter(|_| stat_files));
+                        } else if target.is_none() {
+                            // A link that leads nowhere may be a season on
+                            // a mount that dropped.
+                            found.missed = true;
                         }
                     }
                 }
@@ -362,18 +523,43 @@ fn scan_dir_recursive(
     }
 }
 
+/// The Finder metadata macOS writes beside each file on a share or an exFAT
+/// disk: `._Show - 01.mkv`, a few KB under the video's name and extension.
+pub(crate) fn is_apple_double(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
+}
+
 /// A file the scan counts as an episode: a video, or a `.strm` stub
 /// standing in for one.
-fn is_library_file(path: &Path) -> bool {
+pub(crate) fn is_library_file(path: &Path) -> bool {
+    has_extension(
+        path,
+        &[
+            "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "strm",
+        ],
+    )
+}
+
+/// A video in any container, the ones the library doesn't take included:
+/// a disc image, a Blu-ray's `.m2ts`, an old `.ogm`. It is no episode on
+/// the pages, but it is one to whoever put it there, so a delete has to
+/// know of it.
+pub fn is_video_file(path: &Path) -> bool {
+    is_library_file(path)
+        || has_extension(
+            path,
+            &[
+                "3gp", "asf", "divx", "dv", "dvr-ms", "evo", "f4v", "img", "iso", "m2t", "m2ts",
+                "m2v", "mk3d", "mov", "mpe", "mpeg", "mpg", "mts", "nrg", "ogm", "ogv", "qt", "rm",
+                "rmvb", "tp", "trp", "vob", "wtv", "xvid",
+            ],
+        )
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            [
-                "mkv", "mp4", "avi", "wmv", "flv", "webm", "m4v", "ts", "strm",
-            ]
-            .iter()
-            .any(|v| ext.eq_ignore_ascii_case(v))
-        })
+        .is_some_and(|ext| extensions.iter().any(|v| ext.eq_ignore_ascii_case(v)))
 }
 
 /// True for a `.strm` stub: a small text file holding a stream URL, which
@@ -389,8 +575,9 @@ pub fn is_stream_stub(name: &str) -> bool {
 }
 
 /// What a library scan reads off a file's lower-cased name (and nothing
-/// else): its span and its quality label.
-type FileNameReading = Option<(EpisodeSpan, String)>;
+/// else): its span, its quality label, and whether the series' names settle
+/// the span ([`read_by_names`]).
+type FileNameReading = Option<(EpisodeSpan, String, bool)>;
 
 /// Scan readings by lower-cased file name, so library-wide pages don't
 /// parse every file on every view. The name is the whole input of
@@ -404,8 +591,36 @@ static READING_CACHE: std::sync::LazyLock<
 const READING_CACHE_CAP: usize = 65_536;
 
 fn read_file_name(lower: &str) -> FileNameReading {
-    let span = parse_episode_span(lower)?;
-    Some((span, parse_quality(lower)))
+    let (span, names_settle_it) = parse_library_name(lower)?;
+    Some((span, parse_quality(lower), names_settle_it))
+}
+
+/// Whether the scan read one of two numbers off this file's name, which the
+/// series' names tell apart (`One Piece 151 - 100 Million Man!`).
+pub(crate) fn names_settle(file: &EpisodeFile) -> bool {
+    cached_reading(&base_name(&file.filename), read_file_name).is_some_and(|(.., settle)| settle)
+}
+
+/// Reads those files' episodes again with the series' names.
+pub(crate) fn read_by_names(
+    files: &mut [EpisodeFile],
+    anchors: &crate::services::release_title::SeriesAnchors,
+) {
+    for file in files.iter_mut().filter(|f| names_settle(f)) {
+        if let Some(span) = library_span(&base_name(&file.filename), anchors) {
+            file.episode_number = span.first;
+            file.episode_last = span.last;
+        }
+    }
+}
+
+/// The scanned file's own name, lower-cased, as the scan read it.
+fn base_name(filename: &str) -> String {
+    filename
+        .rsplit('/')
+        .next()
+        .unwrap_or(filename)
+        .to_lowercase()
 }
 
 /// `read(lower)`, memoized in [`READING_CACHE`]. The parser runs outside
@@ -424,6 +639,11 @@ fn cached_reading(lower: &str, read: impl FnOnce(&str) -> FileNameReading) -> Fi
     reading
 }
 
+/// What a scanned file's own name reads as, its folders aside.
+pub(crate) fn file_name_span(filename: &str) -> Option<EpisodeSpan> {
+    cached_reading(&base_name(filename), read_file_name).map(|(span, ..)| span)
+}
+
 /// One file of the folder `at`, named `name`. `stat` gives its metadata
 /// (or `None`, for a names-only scan) and runs only for a file that
 /// reads as an episode.
@@ -440,9 +660,18 @@ fn parse_episode_file(
         return None;
     }
 
-    let (span, quality) = cached_reading(&lower, read_file_name)?;
+    let (span, quality, _) = cached_reading(&lower, read_file_name)?;
+    Some(episode_file(basename, at, span, quality, stat()))
+}
 
-    let metadata = stat();
+/// The file `basename` of the folder `at`, holding `span`.
+fn episode_file(
+    basename: &str,
+    at: &ScanDir,
+    span: EpisodeSpan,
+    quality: String,
+    metadata: Option<std::fs::Metadata>,
+) -> EpisodeFile {
     let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
     // A `.strm` stub's size says nothing about the episode ("0 MiB" reads
     // like a broken file).
@@ -462,18 +691,20 @@ fn parse_episode_file(
         _ => basename.to_string(),
     };
 
-    let is_special = span.season == Some(0) || at.specials;
-    Some(EpisodeFile {
+    // A tag in the name wins over the folder's season.
+    let season = span.season.or(at.season);
+    let is_special = season == Some(0) || at.specials;
+    EpisodeFile {
         filename,
         episode_number: span.first,
         episode_last: span.last,
-        season_number: span.season,
+        season_number: season,
         quality,
         size_bytes,
         size_display,
         modified_secs,
         is_special,
-    })
+    }
 }
 
 /// True when a path inside a download or series folder has a `Specials`
@@ -577,7 +808,7 @@ fn parse_quality(lower: &str) -> String {
     }
 }
 
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();
     }
@@ -643,7 +874,7 @@ mod scan_tests {
             if relative.is_some_and(path_names_extras) {
                 return None;
             }
-            let (span, quality) = cached_reading(&lower, read_file_name)?;
+            let (span, quality, _) = cached_reading(&lower, read_file_name)?;
             let metadata = std::fs::metadata(path).ok();
             let size_bytes = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
             let size_display = if is_stream_stub(&basename) {
@@ -656,12 +887,19 @@ mod scan_tests {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_secs() as i64);
             let filename = relative.unwrap_or(&basename).to_string();
-            let is_special = span.season == Some(0) || path_names_specials(Path::new(&filename));
+            let folder_season = Path::new(&filename).parent().and_then(|dirs| {
+                dirs.components()
+                    .filter_map(|c| c.as_os_str().to_str())
+                    .filter_map(folder_names_season)
+                    .next_back()
+            });
+            let season = span.season.or(folder_season);
+            let is_special = season == Some(0) || path_names_specials(Path::new(&filename));
             Some(EpisodeFile {
                 filename,
                 episode_number: span.first,
                 episode_last: span.last,
-                season_number: span.season,
+                season_number: season,
                 quality,
                 size_bytes,
                 size_display,
@@ -738,6 +976,11 @@ mod scan_tests {
             ("Season 01/Extras/Show - 10.mkv", 10),
             ("Season 01/Specials/Show - 03.mkv", 3300),
             ("Season 02/Show - S02E01.mkv", 2100),
+            ("Season 2/Show - 05.mkv", 2500),
+            ("Season 00/Show - 06.mkv", 600),
+            ("Show Season 2 (2010)/Show - 22.mkv", 2200),
+            ("Show Season 2 (2010)/Disc 1/Show - 23.mkv", 2300),
+            ("Season 0 (Specials)/Show - 24.mkv", 2400),
             ("Extras/Show - 11.mkv", 10),
             ("Extras/Show - OVA 01.mkv", 10),
             ("BD Disc 1 Extras/Show - 12.mkv", 10),
@@ -767,6 +1010,64 @@ mod scan_tests {
         put(&show.join("Extras\\Show - 20.mkv"), 10);
         put(&show.join("Season 02").join("x\\Show - 21.mkv"), 2121);
         (tmp, root.to_str().unwrap().to_string())
+    }
+
+    /// A Mac writes `._<name>` beside each file it copies to a share, and
+    /// deleting the video from another machine leaves it behind.
+    #[tokio::test]
+    async fn finder_metadata_is_no_file_of_the_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let show = tmp.path().join("Show");
+        put(&show.join("Season 01/Show - S01E01.mkv"), 1000);
+        for name in [
+            "._Show - 03.mkv",
+            "Season 01/._Show - S01E01.mkv",
+            "Season 01/._Show - S01E02.mkv",
+            "Specials/._Show - S00E01.mkv",
+            "._Show - Movie.mkv",
+        ] {
+            put(&show.join(name), 4096);
+        }
+        let scan = scan_series_videos(tmp.path().to_str().unwrap(), "Show").await;
+        let names = |files: &[EpisodeFile]| -> Vec<String> {
+            files.iter().map(|f| f.filename.clone()).collect()
+        };
+        assert_eq!(names(&scan.episodes), ["Season 01/Show - S01E01.mkv"]);
+        assert_eq!(names(&scan.specials), Vec::<String>::new());
+        assert_eq!(names(&scan.others), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn the_videos_no_page_lists_are_told_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let show = tmp.path().join("Show");
+        for (rel, size) in [
+            ("Show - 01.mkv", 1000),
+            ("Season 02/Show - S02E05.M2TS", 2000),
+            ("Season 02/Show - NCOP.mkv", 300),
+            ("Season 02/disc.iso", 400),
+            ("Extras/Show - 11.mkv", 50),
+            ("Season 02/Show - S02E05.nfo", 10),
+        ] {
+            put(&show.join(rel), size);
+        }
+
+        let scan = scan_series_videos(tmp.path().to_str().unwrap(), "Show").await;
+
+        assert!(scan.read_whole && scan.specials.is_empty());
+        assert_eq!(scan.episodes.len(), 1);
+        let row = |name: &str, number, season, size| -> Row {
+            (name.to_string(), number, number, season, false, size)
+        };
+        assert_eq!(
+            rows(&scan.others),
+            [
+                row("Extras/Show - 11.mkv", 0, None, 50),
+                row("Season 02/Show - NCOP.mkv", 0, Some(2), 300),
+                row("Season 02/Show - S02E05.M2TS", 5, Some(2), 2000),
+                row("Season 02/disc.iso", 0, Some(2), 400),
+            ]
+        );
     }
 
     #[test]
@@ -813,7 +1114,25 @@ mod scan_tests {
                 30,
             ),
             row("Season 02/Show - S02E01.mkv", 1, 1, Some(2), false, 2100),
-            row("Season 02/x\\Show - 21.mkv", 21, 21, None, false, 2121),
+            // The folder names the season when the name does not.
+            row("Season 2/Show - 05.mkv", 5, 5, Some(2), false, 2500),
+            row("Season 02/x\\Show - 21.mkv", 21, 21, Some(2), false, 2121),
+            row(
+                "Show Season 2 (2010)/Show - 22.mkv",
+                22,
+                22,
+                Some(2),
+                false,
+                2200,
+            ),
+            row(
+                "Show Season 2 (2010)/Disc 1/Show - 23.mkv",
+                23,
+                23,
+                Some(2),
+                false,
+                2300,
+            ),
             row("Season 03/Show - S03E01.mkv", 1, 1, Some(3), false, 3100),
             row("Show - 01.mkv", 1, 1, None, false, 1000),
             row("Show - 02.MP4", 2, 2, None, false, 2000),
@@ -833,9 +1152,18 @@ mod scan_tests {
                 &format!("{s1}/Specials/Show - 03.mkv"),
                 3,
                 3,
-                None,
+                Some(1),
                 true,
                 3300,
+            ),
+            row("Season 00/Show - 06.mkv", 6, 6, Some(0), true, 600),
+            row(
+                "Season 0 (Specials)/Show - 24.mkv",
+                24,
+                24,
+                Some(0),
+                true,
+                2400,
             ),
             row("SPECIALS/Nested/Show - 04.mkv", 4, 4, None, true, 400),
             row("Show - S00E05.mkv", 5, 5, Some(0), true, 500),
@@ -846,6 +1174,52 @@ mod scan_tests {
         assert_eq!(rows(&specials), want);
         let stub = episodes.iter().find(|f| f.filename.ends_with(".strm"));
         assert_eq!(stub.unwrap().size_display, "Stream link");
+    }
+
+    /// Folder names from the file lists of real packs
+    /// (`tests/fixtures/animetosho-corpus`, and `[ShafinKun] K-On!`).
+    #[test]
+    fn a_folder_names_its_season_among_other_words() {
+        for (name, season) in [
+            ("Season 2", 2),
+            ("S02", 2),
+            ("K-ON! Season 1 (2009)", 1),
+            ("K-ON! Season 2 (2010)", 2),
+            ("Mob Psycho 100 (Season 3) [2022]", 3),
+            ("Shinryaku! Ika Musume S2", 2),
+            ("(Hi10) To Aru Majutsu no Index II (BD_720p)", 2),
+            ("Love Live! School Idol Project 2nd Season", 2),
+            ("Season 02 - Against All Rules [JAP only]", 2),
+            ("S03 - Diamond wa Kudakenai", 3),
+            ("Re.Zero S2 Pt. 2", 2),
+            ("Saison 01", 1),
+            ("Season 0 (Specials)", 0),
+            (
+                "[GapMoe] No Game No Life S00 (2014) (1080p BluRay HEVC Dual-Audio FLAC 2.0)",
+                0,
+            ),
+        ] {
+            assert_eq!(folder_names_season(name), Some(season), "{name}");
+        }
+        for name in [
+            "K-On!!",
+            "(Hi10) To Aru Majutsu no Index (BD_720p)",
+            "Mob Psycho Mini (2016)",
+            "Steins;Gate 0",
+            "Persona 4 The Animation",
+            "The Seven Deadly Sins (2014)",
+            "Fullmetal Alchemist Brotherhood (1280x720 HEVC BluRay)[Dual Audio]",
+            "BDRip 1080p (2021)",
+            "DVD 576p (2003)",
+            "Partie 03",
+            "Vol 6",
+            "Disc 2",
+            "Pokemon Episodes 083-118",
+            "Show S1-S3",
+            "Yu☆Gi☆Oh! [Season 0] [1998]",
+        ] {
+            assert_eq!(folder_names_season(name), None, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -892,7 +1266,7 @@ mod scan_tests {
             format!("{linked:?}"),
             format!("{:?}", reference_scan(&root, "Linked"))
         );
-        assert_eq!(linked.0.len(), 13);
+        assert_eq!(linked.0.len(), 16);
         for name in ["Plain.mkv", "Nothing", ".", ""] {
             let (episodes, specials) = scan_series_folder_split(&root, name);
             assert!(episodes.is_empty() && specials.is_empty(), "{name}");
@@ -1334,12 +1708,21 @@ mod tests {
         );
     }
 
-    // ── Special / SP marker (no SxxExx, out-of-scope) ────────────────
+    // ── A special's tag with its season ──────────────────────────────
 
     #[test]
-    fn s03sp_special_marker_returns_none() {
-        // `S01SP01` is a special: never mapped to a numbered slot.
-        assert_eq!(parse("[Judas] Seitsu - S01SP01.mkv"), None);
+    fn a_special_tagged_with_its_season_is_a_special() {
+        for (name, number) in [
+            ("[Judas] Seitsu - S01SP01.mkv", 1),
+            ("[Judas] Clannad - S02OVA02.mkv", 2),
+        ] {
+            let span = super::parse_episode_span(&name.to_lowercase()).unwrap();
+            assert_eq!((span.season, span.first), (None, number), "{name}");
+            assert!(span.special, "{name}");
+        }
+        let unnumbered = "[Judas] Sora no Otoshimono - S01OVA.mkv".to_lowercase();
+        assert_eq!(super::parse_episode_span(&unnumbered), None);
+        assert!(super::has_special_marker(&unnumbered));
     }
 
     // ── Underscore-delimited filenames (normalization) ───────────────
@@ -1471,7 +1854,7 @@ mod tests {
         assert_eq!(runs.get(), 1, "the second call is a cache hit");
         assert_eq!(first, second);
         assert_eq!(first, read_file_name(name));
-        let (span, quality) = first.expect("an episode name");
+        let (span, quality, _) = first.expect("an episode name");
         assert_eq!((span.first, span.last), (5, 5));
         assert_eq!(quality, read_file_name(name).unwrap().1);
     }
@@ -1502,7 +1885,7 @@ mod tests {
                 "{name}"
             );
         }
-        let read = |n: &str| read_file_name(n).map(|(s, q)| (s.season, s.first, s.last, q));
+        let read = |n: &str| read_file_name(n).map(|(s, q, _)| (s.season, s.first, s.last, q));
         let readings: Vec<_> = names[..5].iter().map(|n| read(n)).collect();
         for (i, a) in readings.iter().enumerate() {
             for b in &readings[i + 1..] {
@@ -1997,6 +2380,18 @@ mod tests {
         );
     }
 
+    /// A name ending in its own number, a bracketed year, then the episode
+    /// and nothing else (a real BD rip's files, and the way many kept
+    /// libraries are named): the episode is the number after the year.
+    #[test]
+    fn the_number_after_a_bracketed_year_ending_the_name_is_the_episode() {
+        assert_eq!(span("Cyborg 009 (1979) 31.mkv"), Some((None, 31, 31)));
+        assert_eq!(span("Golgo 13 (2008) 14.mkv"), Some((None, 14, 14)));
+        assert_eq!(span("Golgo_13_(2008)_14.mkv"), Some((None, 14, 14)));
+        assert_eq!(span("Eyeshield 21 (2005) 001.mkv"), Some((None, 1, 1)));
+        assert_eq!(span("Kaiju No. 8 (2024) 01.mkv"), Some((None, 1, 1)));
+    }
+
     #[test]
     fn glued_and_titled_dash_shapes() {
         assert_eq!(
@@ -2153,6 +2548,7 @@ mod tests {
             first: 5,
             last: 6,
             special: false,
+            marked_season: None,
         };
         assert!(s.is_multi());
         assert_eq!(s.count(), 2);

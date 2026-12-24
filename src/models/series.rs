@@ -58,10 +58,14 @@ pub struct Series {
     /// (`numbering::OffsetSource::as_str`, empty when unrecorded). Written
     /// with the offset by [`update_cumulative_prior_episodes`] only.
     pub cumulative_offset_source: String,
-    /// The TVDB season a split offset was confirmed in
-    /// (`numbering::Numbering::tag_season`): its tags (`S06E07`) count on
-    /// from the earlier parts. `None` for every other source.
+    /// The TVDB season the entry starts part-way into, whose tags count on
+    /// from the entries before it there. Read through
+    /// [`Series::tag_season`].
     pub cumulative_offset_season: Option<i32>,
+    /// How many of that season's episodes come before the entry. `None`
+    /// in a row written before the column: as many as
+    /// `cumulative_prior_episodes`.
+    pub cumulative_offset_season_prior: Option<i32>,
     /// The user's episode numbering choice
     /// (`numbering::NumberingSetting::as_str`, empty for automatic).
     pub episode_numbering: String,
@@ -89,12 +93,28 @@ impl Series {
     /// never through `cumulative_prior_episodes` alone.
     pub fn numbering(&self) -> crate::services::numbering::Numbering {
         use crate::services::numbering::{Numbering, NumberingSetting, OffsetSource};
-        Numbering::resolve(
+        let setting = NumberingSetting::from_str(&self.episode_numbering);
+        let numbering = Numbering::resolve(
             self.cumulative_prior_episodes,
             OffsetSource::from_str(&self.cumulative_offset_source),
-            NumberingSetting::from_str(&self.episode_numbering),
+            setting,
         )
-        .with_tag_season(self.cumulative_offset_season)
+        .with_own_count(self.episodes);
+        // Releases that number the entry from 1 tag it from 1 too.
+        if setting == NumberingSetting::AniList {
+            return numbering;
+        }
+        numbering.with_tag_season(self.tag_season())
+    }
+
+    /// The TVDB season on record that the entry starts part-way into,
+    /// whatever numbering the user chose.
+    pub fn tag_season(&self) -> Option<crate::services::numbering::TagSeason> {
+        let season = self.cumulative_offset_season.filter(|n| *n > 0)?;
+        let prior = self
+            .cumulative_offset_season_prior
+            .unwrap_or(self.cumulative_prior_episodes);
+        (prior > 0).then_some(crate::services::numbering::TagSeason { season, prior })
     }
 
     /// The "You: X" badge in the account's `score_format`, or `None` when
@@ -150,6 +170,10 @@ fn map_series_row(row: sqlx::sqlite::SqliteRow) -> Series {
             .try_get::<Option<i32>, _>("cumulative_offset_season")
             .ok()
             .flatten(),
+        cumulative_offset_season_prior: row
+            .try_get::<Option<i32>, _>("cumulative_offset_season_prior")
+            .ok()
+            .flatten(),
         episode_numbering: row.try_get("episode_numbering").unwrap_or_default(),
         monitor_mode_manual_override: row
             .try_get::<i64, _>("monitor_mode_manual_override")
@@ -163,12 +187,116 @@ fn map_series_row(row: sqlx::sqlite::SqliteRow) -> Series {
 /// Get all tracked series, ordered by most recently added.
 pub async fn get_all(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series ORDER BY added_at DESC",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, cumulative_offset_season_prior, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series ORDER BY added_at DESC",
     )
     .fetch_all(db)
     .await?;
 
     Ok(rows.into_iter().map(map_series_row).collect())
+}
+
+/// How the background work of an add stands (`series.hydration_pending`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hydration {
+    Done = 0,
+    /// Not done, and a release of the series waits for it.
+    Awaited = 1,
+    /// Not done, for a series a grab added. The grab was read without it, and
+    /// its import waits for nothing.
+    BesideGrab = 2,
+}
+
+/// Record that the background work of an add has started for a series, or
+/// that it is done. A stop in between leaves it recorded, which is what
+/// `services::library_add::resume_hydration` reads at the next start.
+pub async fn set_hydration(
+    db: &SqlitePool,
+    id: i64,
+    hydration: Hydration,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE series SET hydration_pending = ? WHERE id = ?")
+        .bind(hydration as i32)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The series whose background work after an add was started and not done,
+/// oldest add first.
+pub async fn with_hydration_pending(
+    db: &SqlitePool,
+) -> Result<Vec<(Series, Hydration)>, sqlx::Error> {
+    let pending: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT id, hydration_pending FROM series WHERE hydration_pending != 0 ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut rows = Vec::with_capacity(pending.len());
+    for (id, stored) in pending {
+        let hydration = if stored == Hydration::BesideGrab as i32 {
+            Hydration::BesideGrab
+        } else {
+            Hydration::Awaited
+        };
+        rows.extend(get_by_id(db, id).await?.map(|row| (row, hydration)));
+    }
+    Ok(rows)
+}
+
+/// The search that follows an add once its metadata is in
+/// (`series.owed_search`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwedSearch {
+    /// Add New's, where the settings want one.
+    Chosen = 1,
+    /// The same, after the watch lists have set the mode.
+    ChosenBySync = 2,
+    /// The one Seerr asked for.
+    Requested = 3,
+}
+
+/// Record the search an add still owes, or that it has begun (`None`).
+pub async fn set_owed_search(
+    db: &SqlitePool,
+    id: i64,
+    owed: Option<OwedSearch>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE series SET owed_search = ? WHERE id = ?")
+        .bind(owed.map_or(0, |owed| owed as i32))
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The searches adds still owe, oldest add first.
+pub async fn owed_searches(db: &SqlitePool) -> Result<Vec<(i64, OwedSearch)>, sqlx::Error> {
+    let rows: Vec<(i64, i32)> =
+        sqlx::query_as("SELECT id, owed_search FROM series WHERE owed_search != 0 ORDER BY id")
+            .fetch_all(db)
+            .await?;
+    let owed = |stored| match stored {
+        2 => OwedSearch::ChosenBySync,
+        3 => OwedSearch::Requested,
+        _ => OwedSearch::Chosen,
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(id, stored)| (id, owed(stored)))
+        .collect())
+}
+
+/// The series added in the last `secs` seconds whose metadata has been asked
+/// for ([`set_hydration`]) and is not cached.
+pub async fn added_without_metadata(db: &SqlitePool, secs: u64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM series WHERE hydration_pending != 0 AND added_at > datetime('now', ?) \
+         AND id NOT IN (SELECT series_id FROM series_metadata_cache)",
+    )
+    .bind(format!("-{secs} seconds"))
+    .fetch_all(db)
+    .await
 }
 
 /// Every series id in the order the upgrade search walks them, with
@@ -206,7 +334,7 @@ pub async fn restore_upgrade_checked(
 
 pub async fn get_by_id(db: &SqlitePool, id: i64) -> Result<Option<Series>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE id = ?",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, cumulative_offset_season_prior, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(db)
@@ -220,7 +348,7 @@ pub async fn get_by_anilist_id(
     anilist_id: i64,
 ) -> Result<Option<Series>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id = ?",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, cumulative_offset_season_prior, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id = ?",
     )
     .bind(anilist_id)
     .fetch_optional(db)
@@ -239,7 +367,7 @@ pub async fn get_by_anilist_ids(
     }
     let placeholders = vec!["?"; anilist_ids.len()].join(",");
     let sql = format!(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id IN ({placeholders})"
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, cumulative_offset_season_prior, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE anilist_id IN ({placeholders})"
     );
     let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for id in anilist_ids {
@@ -268,7 +396,7 @@ pub async fn get_all_by_mal_id(db: &SqlitePool, mal_id: i64) -> Result<Vec<Serie
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? ORDER BY id",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, cumulative_offset_season_prior, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? ORDER BY id",
     )
     .bind(mal_id)
     .fetch_all(db)
@@ -295,8 +423,10 @@ pub async fn other_anilist_entry_on_mal_id(
 /// The library row an entry `(anilist_id, mal_id)` names through its MAL
 /// id. For a real AniList id only a MAL-fallback row (negative sentinel)
 /// counts: another positive AniList id under the same MAL id is a
-/// different series. A MAL-fallback entry (`anilist_id <= 0`) matches any
-/// row of its MAL entry.
+/// different series. Nor does the fallback row of an entry AniList is known
+/// to split (`mal_entry_titles::is_split`): it holds every part, so it is
+/// none of them. A MAL-fallback entry (`anilist_id <= 0`) matches any row of
+/// its MAL entry.
 pub async fn get_by_mal_id_for_entry(
     db: &SqlitePool,
     anilist_id: i64,
@@ -306,12 +436,15 @@ pub async fn get_by_mal_id_for_entry(
         return Ok(None);
     }
     let row = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? AND (? <= 0 OR anilist_id < 0) ORDER BY id LIMIT 1",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, cumulative_offset_season_prior, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id = ? AND (? <= 0 OR anilist_id < 0) ORDER BY id LIMIT 1",
     )
     .bind(mal_id)
     .bind(anilist_id)
     .fetch_optional(db)
     .await?;
+    if anilist_id > 0 && row.is_some() && super::mal_entry_titles::is_split(db, mal_id).await {
+        return Ok(None);
+    }
 
     Ok(row.map(map_series_row))
 }
@@ -423,6 +556,10 @@ static UPSERT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// for a series already tracked under its AniList id returns that row
 /// untouched, since MAL metadata would overwrite AniList's. Two AniList
 /// entries that share a MAL id stay two series.
+///
+/// Asks no provider. A caller adding an AniList entry goes through
+/// `library_add::upsert_series`, which first finds out whether AniList split
+/// the MAL entry of a row this would promote.
 ///
 /// Holds [`UPSERT_LOCK`] throughout. Interleaved, two adds of one AniList
 /// id fail the second insert on `UNIQUE(anilist_id)`, and same-titled
@@ -625,8 +762,8 @@ pub async fn remove_listing_live_grabs(
     db: &SqlitePool,
     id: i64,
 ) -> Result<Vec<crate::models::grabbed_torrents::DepartedGrab>, sqlx::Error> {
-    let _closed = crate::models::grabbed_torrents::close_series_gate(id).await;
-    crate::models::grabbed_torrents::hand_shared_grabs_to_siblings(db, id).await?;
+    let _closed = crate::models::grabbed_torrents::close_series_gate(db, id).await;
+    crate::models::grabbed_torrents::hand_shared_grabs_to_siblings(db, id, None).await?;
 
     sqlx::query("DELETE FROM series_metadata_cache WHERE series_id = ?")
         .bind(id)
@@ -665,7 +802,7 @@ pub async fn remove_listing_live_grabs(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    crate::models::grabbed_torrents::forget_series_gate(id);
+    crate::models::grabbed_torrents::forget_series_gate(db, id);
     Ok(departed)
 }
 
@@ -743,7 +880,7 @@ pub async fn refresh_core_metadata(
 
 pub async fn get_unreconciled_fallbacks(db: &SqlitePool) -> Result<Vec<Series>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id IS NOT NULL AND anilist_id < 0 ORDER BY added_at DESC",
+        "SELECT id, anilist_id, mal_id, title, title_romaji, title_english, title_native, cover_url, format, status, episodes, season_year, end_year, folder_name, monitor_mode, allow_upgrades, allow_pt_upgrades, custom_query_tokens, restrict_to_uploader, alternate_titles, only_groups, cumulative_prior_episodes, cumulative_offset_source, cumulative_offset_season, cumulative_offset_season_prior, episode_numbering, monitor_mode_manual_override, user_score, is_adult, added_at FROM series WHERE mal_id IS NOT NULL AND anilist_id < 0 ORDER BY added_at DESC",
     )
     .fetch_all(db)
     .await?;
@@ -756,8 +893,28 @@ pub async fn update_monitor_mode(
     id: i64,
     monitor_mode: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE series SET monitor_mode = ? WHERE id = ?")
+    sqlx::query("UPDATE series SET monitor_mode = ?, monitored_by_part = 0 WHERE id = ?")
         .bind(monitor_mode)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Whether the series' monitor rows are a season request's, covering part
+/// of it. Every write of the mode ends that: the rows are the mode's then.
+pub async fn is_monitored_by_part(db: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>("SELECT monitored_by_part FROM series WHERE id = ?")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map(|flag| flag.unwrap_or(false))
+}
+
+/// Record that the rows just written are a season request's
+/// ([`is_monitored_by_part`]).
+pub async fn set_monitored_by_part(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE series SET monitored_by_part = 1 WHERE id = ?")
         .bind(id)
         .execute(db)
         .await?;
@@ -802,7 +959,7 @@ pub async fn update_monitor_mode_with_override(
     flag: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE series SET monitor_mode = ?, monitor_mode_manual_override = ? WHERE id = ?",
+        "UPDATE series SET monitor_mode = ?, monitor_mode_manual_override = ?, monitored_by_part = 0 WHERE id = ?",
     )
     .bind(monitor_mode)
     .bind(if flag { 1_i64 } else { 0_i64 })
@@ -910,24 +1067,26 @@ pub async fn update_allow_pt_upgrades(
 /// it (not a MAL / Kitsu fallback whose relations the walk never saw). It
 /// turns `cumulative_offset_known` on and never off, so
 /// `{episode.absolute}` renders only once the season chain is real.
-/// `tag_season` is stored as `cumulative_offset_season`.
+/// `tag_season` is stored as `cumulative_offset_season` and
+/// `cumulative_offset_season_prior`.
 pub async fn update_cumulative_prior_episodes(
     db: &SqlitePool,
     id: i64,
     offset: i32,
     source: crate::services::numbering::OffsetSource,
-    tag_season: Option<i32>,
+    tag_season: Option<crate::services::numbering::TagSeason>,
     known: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE series SET cumulative_prior_episodes = ?, cumulative_offset_source = ?, \
-         cumulative_offset_season = ?, \
+         cumulative_offset_season = ?, cumulative_offset_season_prior = ?, \
          cumulative_offset_known = CASE WHEN ? THEN 1 ELSE cumulative_offset_known END \
          WHERE id = ?",
     )
     .bind(offset)
     .bind(source.as_str())
-    .bind(tag_season)
+    .bind(tag_season.map(|tag| tag.season))
+    .bind(tag_season.map(|tag| tag.prior))
     .bind(known)
     .bind(id)
     .execute(db)
@@ -1117,8 +1276,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_series_sharing_another_ones_title_gets_its_own_folder() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let core = |anilist_id, year| SeriesCore {
             anilist_id,
             mal_id: None,
@@ -1168,7 +1326,7 @@ mod tests {
             .connect_with(options)
             .await
             .unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        crate::test_support::load_schema(&db).await;
         (db, dir)
     }
 
@@ -1239,8 +1397,7 @@ mod tests {
     #[tokio::test]
     async fn anilist_entries_sharing_a_mal_id_stay_two_series() {
         // Steel Ball Run's stages are two AniList entries on MAL 61469.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (first, created) = upsert(&db, core_ids(190327, Some(61469), "1st STAGE"))
             .await
             .unwrap();
@@ -1276,8 +1433,7 @@ mod tests {
     /// reaches the id column.
     #[tokio::test]
     async fn a_refresh_writes_the_detail_and_never_the_id() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (id, _) = upsert(&db, core_ids(-61469, Some(61469), "STEEL BALL RUN"))
             .await
             .unwrap();
@@ -1301,8 +1457,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_mal_fallback_row_is_promoted_to_its_anilist_id() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let (fallback, _) = upsert(&db, core_ids(-61469, Some(61469), "STEEL BALL RUN"))
             .await
             .unwrap();
@@ -1323,8 +1478,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_regenerated_folder_skips_other_rows_but_not_its_own() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let other = crate::test_support::seed_series(&db, 1, "Unknown Series").await;
         let own = crate::test_support::seed_series(&db, 2, "Own").await;
         update_folder(&db, own, "..").await.unwrap();
@@ -1352,10 +1506,7 @@ mod tests {
     /// and their `series_title`.
     #[tokio::test]
     async fn remove_succeeds_when_rss_seen_rows_reference_series() {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("full migrate");
+        let db = crate::test_support::in_memory_pool().await;
 
         let series_id: i64 =
             sqlx::query_scalar("INSERT INTO series (anilist_id, title) VALUES (?, ?) RETURNING id")
@@ -1407,10 +1558,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_is_adult_round_trips_through_the_row() {
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("full migrate");
+        let db = crate::test_support::in_memory_pool().await;
         let id: i64 =
             sqlx::query_scalar("INSERT INTO series (anilist_id, title) VALUES (?, ?) RETURNING id")
                 .bind(21521_i64)
@@ -1446,7 +1594,7 @@ mod tests {
 #[cfg(test)]
 mod absolute_offset_tests {
     use super::*;
-    use crate::services::numbering::{NumberingSetting, OffsetSource, Reading};
+    use crate::services::numbering::{NumberingSetting, OffsetSource, Reading, TagSeason};
     use crate::test_support::{in_memory_pool, seed_series};
 
     #[tokio::test]
@@ -1484,13 +1632,16 @@ mod absolute_offset_tests {
         let row = get_by_id(&db, id).await.unwrap().unwrap();
         assert_eq!(row.numbering().reading, Reading::Relative);
 
-        update_cumulative_prior_episodes(&db, id, 1, OffsetSource::Split, Some(6), true)
+        let sixth = TagSeason {
+            season: 6,
+            prior: 1,
+        };
+        update_cumulative_prior_episodes(&db, id, 1, OffsetSource::Split, Some(sixth), true)
             .await
             .unwrap();
         let row = get_by_id(&db, id).await.unwrap().unwrap();
         assert_eq!(row.cumulative_offset_source, "split");
-        assert_eq!(row.cumulative_offset_season, Some(6));
-        assert_eq!(row.numbering().tag_season, Some(6));
+        assert_eq!(row.numbering().tag_season, Some(sixth));
         assert_eq!(row.numbering().offset, 1);
         assert_eq!(row.numbering().reading, Reading::Absolute);
 
@@ -1500,12 +1651,14 @@ mod absolute_offset_tests {
         let row = get_by_id(&db, id).await.unwrap().unwrap();
         assert_eq!(row.episode_numbering, "anilist");
         assert_eq!(row.numbering().reading, Reading::Relative);
+        assert_eq!(row.numbering().tag_season, None);
+        assert_eq!(row.tag_season(), Some(sixth));
 
         // Every read carries the new columns too.
         let all = get_all(&db).await.unwrap();
         assert_eq!(all[0].episode_numbering, "anilist");
         assert_eq!(all[0].cumulative_offset_source, "split");
-        assert_eq!(all[0].cumulative_offset_season, Some(6));
+        assert_eq!(all[0].tag_season(), Some(sixth));
         for row in [
             get_by_anilist_id(&db, 210482).await.unwrap().unwrap(),
             get_by_anilist_ids(&db, &[210482])

@@ -28,7 +28,10 @@ pub fn env_nonblank(var: &str) -> Option<String> {
 
 /// The data directory: `RYOKAN_DATA_DIR`, else [`DATA_DIR_DEFAULT`].
 pub fn data_dir() -> PathBuf {
-    resolve_data_dir(env_nonblank("RYOKAN_DATA_DIR"))
+    let set = env_nonblank("RYOKAN_DATA_DIR");
+    #[cfg(any(test, feature = "test-support"))]
+    let set = set.or_else(crate::test_support::data_dir);
+    resolve_data_dir(set)
 }
 
 fn resolve_data_dir(raw: Option<String>) -> PathBuf {
@@ -48,8 +51,8 @@ pub fn default_db_path() -> PathBuf {
 }
 
 /// The live database path: the file part of `DATABASE_URL` when it is
-/// a plain `sqlite://<path>` URL (query string stripped), else
-/// [`default_db_path`].
+/// a plain `sqlite://<path>` URL (query string stripped, percent-decoded
+/// as sqlx decodes it), else [`default_db_path`].
 pub fn live_db_path() -> PathBuf {
     resolve_live_db_path(database_url().as_deref(), &data_dir())
 }
@@ -62,7 +65,11 @@ fn resolve_live_db_path(database_url: Option<&str>, data_dir: &Path) -> PathBuf 
             .unwrap_or(url);
         let path_part = without_scheme.split('?').next().unwrap_or(without_scheme);
         if !path_part.is_empty() {
-            return PathBuf::from(path_part);
+            // A path that is not UTF-8 once decoded is one sqlx refuses.
+            return match urlencoding::decode(path_part) {
+                Ok(decoded) => PathBuf::from(decoded.into_owned()),
+                Err(_) => PathBuf::from(path_part),
+            };
         }
     }
     data_dir.join(DB_FILE_NAME)
@@ -143,6 +150,32 @@ mod tests {
             PathBuf::from("/config/ryokan.db"),
             "a URL with no file part falls back to the data dir"
         );
+    }
+
+    /// A restore renames this path into place, so one sqlx does not open
+    /// leaves the old database running.
+    #[test]
+    fn live_db_path_is_the_file_sqlx_opens() {
+        use std::str::FromStr;
+        for (url, file) in [
+            (
+                "sqlite:///srv/my%20data/ryokan.db?mode=rwc",
+                "/srv/my data/ryokan.db",
+            ),
+            ("sqlite:///srv/my data/ryokan.db", "/srv/my data/ryokan.db"),
+            ("sqlite:///srv/100%25/ryokan.db", "/srv/100%/ryokan.db"),
+            ("sqlite:///srv/100%/ryokan.db", "/srv/100%/ryokan.db"),
+            ("sqlite:/srv/a+b%3F%23.db", "/srv/a+b?#.db"),
+            ("sqlite:///srv/%E6%97%85%E9%A4%A8.db", "/srv/旅館.db"),
+        ] {
+            assert_eq!(
+                resolve_live_db_path(Some(url), Path::new("/config")),
+                PathBuf::from(file),
+                "{url}"
+            );
+            let opened = sqlx::sqlite::SqliteConnectOptions::from_str(url).unwrap();
+            assert_eq!(opened.get_filename(), Path::new(file), "{url}");
+        }
     }
 
     #[test]

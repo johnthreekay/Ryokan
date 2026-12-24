@@ -1,10 +1,18 @@
 {% extends "base.html" %}
 
-{% block title %} - {% if tab == "history" %}History{% else if tab == "blocklist" %}Blocklist{% else %}Queue{% endif %}{% endblock %}
+{% block title %} - {{ crate::handlers::downloads::section_name(tab.as_str()) }}{% endblock %}
 
 {% block content %}
 <div class="page-toolbar">
-    <h2>{% if tab == "history" %}History{% else if tab == "blocklist" %}Blocklist{% else %}Queue{% endif %}</h2>
+    <h2>{{ crate::handlers::downloads::section_name(tab.as_str()) }}</h2>
+    {% if tab == "rss" %}
+    <div class="page-toolbar-end">
+        <button type="button" class="btn btn-flat btn-sm" onclick="runRssSync(this)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+            <span>Sync RSS Now</span>
+        </button>
+    </div>
+    {% endif %}
 </div>
 
 {# The Search page's `.results-table` recipe (static/AGENTS.md). Under
@@ -124,6 +132,12 @@
 {% endif %}
 <div class="empty-state blocklist-empty"><p>No blocked downloads.</p></div>
 
+{% else if tab == "misgrabs" %}
+{% include "partials/downloads/misgrabs.html" %}
+
+{% else if tab == "rss" %}
+{% include "partials/downloads/rss.html" %}
+
 {% endif %}
 </div>{# /.subpage #}
 {% endblock %}
@@ -133,6 +147,9 @@
 <a href="/downloads?tab=queue" class="side-link{% if tab == "queue" %} active{% endif %}"{% if tab == "queue" %} aria-current="page"{% endif %}>Queue</a>
 <a href="/downloads?tab=history" class="side-link{% if tab == "history" %} active{% endif %}"{% if tab == "history" %} aria-current="page"{% endif %}>History</a>
 <a href="/downloads?tab=blocklist" class="side-link{% if tab == "blocklist" %} active{% endif %}"{% if tab == "blocklist" %} aria-current="page"{% endif %}>Blocklist{% if !blocklist.is_empty() %}<span class="side-count">{{ blocklist.len() }}</span>{% endif %}</a>
+<a href="/downloads?tab=misgrabs" class="side-link{% if tab == "misgrabs" %} active{% endif %}"{% if tab == "misgrabs" %} aria-current="page"{% endif %}>Misgrabs</a>
+<a href="/downloads?tab=rss" class="side-link{% if tab == "rss" %} active{% endif %}"{% if tab == "rss" %} aria-current="page"{% endif %}>RSS</a>
 {% endblock %}
 
-{% block page_js %}<script src="/static/js/downloads.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}
+{% block page_js %}{% if tab == "misgrabs" %}<script src="/static/js/misgrabs.js?v={{ crate::asset_version() }}" defer></script>{% endif %}
+<script src="/static/js/downloads.js?v={{ crate::asset_version() }}" defer></script>{% endblock %}

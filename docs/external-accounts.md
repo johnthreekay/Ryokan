@@ -25,7 +25,9 @@ A MAL link renews itself until you remove Ryokan from your MAL apps or change yo
 
 Ryokan checks the linked account every 30 minutes. You can change that with **Sync interval (minutes)**, down to a minimum of 15.
 
-Tick the lists you want synced (Watching, Plan to Watch, Paused, Dropped, Completed) and press **Save**. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. It notices anime you removed about once a week.
+Tick the lists you want synced (Watching, Plan to Watch, Paused, Dropped, Completed) and press **Save**. On each check, Ryokan adds series that are new on those lists and updates monitoring for series whose status changed. It notices anime you removed about once a week. If a series couldn't be added, for example because MyAnimeList was too busy to answer, later checks try it again.
+
+On AniList you can hide an anime from your status lists and keep it on a custom list only. If that series is already in your library, the sync keeps following its status. If it isn't, the sync doesn't add it until you stop hiding it.
 
 **Sync now** runs a check immediately.
 
@@ -38,7 +40,7 @@ A synced series is monitored by its status on your list:
 | Watching, Plan to Watch | All Episodes |
 | Paused, Dropped, Completed | None |
 
-With **Skip already-watched episodes** on, a series you're Watching is set to Existing Episodes instead, so its earlier episodes aren't downloaded.
+With **Skip already-watched episodes** on, a series you're Watching is set to Future Episodes instead. The episodes that have already aired aren't downloaded, and new ones are as they come out.
 
 If you pick a mode yourself under **Episode monitoring**, Ryokan keeps it and the sync leaves that series alone. When that's the case, the menu shows **pinned** beside the episode count. To have the series follow your list again, pick **Sync from AniList** (or **MyAnimeList**) in the same menu, and Ryokan reads your list straight away.
 
@@ -67,4 +69,4 @@ You can only link one account at a time. While it's linked, the series page show
 
 ---
 
-*Page last edited: 2026-12-17.*
+*Page last edited: 2026-12-23.*

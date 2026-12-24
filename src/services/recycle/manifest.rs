@@ -12,6 +12,9 @@ pub enum RecycleKind {
     Episode,
     /// An entire series folder moved as one unit.
     SeriesFolder,
+    /// What is left of a season folder once its episodes were deleted from a
+    /// series folder that stays: season.nfo, artwork, trickplay images.
+    SeasonFolder,
 }
 
 impl RecycleKind {
@@ -19,6 +22,7 @@ impl RecycleKind {
         match self {
             RecycleKind::Episode => "episode",
             RecycleKind::SeriesFolder => "series_folder",
+            RecycleKind::SeasonFolder => "season_folder",
         }
     }
 }
@@ -39,6 +43,16 @@ pub struct RecycleManifest {
     pub size_bytes: u64,
     /// Basenames inside the entry directory, main file last.
     pub files: Vec<String>,
+    /// Which of `files` are symlinks, stored as links. Restore takes no
+    /// other link for the entry's own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    /// The release an episode file came from, as the grab history had it. By
+    /// the time of a restore the history names every release that was ever
+    /// under the file's name. `None` for a file it doesn't name, and in an
+    /// entry an older version made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
 }
 
 pub const MANIFEST_FILE: &str = "manifest.json";

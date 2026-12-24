@@ -919,6 +919,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
+    // List entries whose merge failed, for the next delta sync to retry
+    // (`external_sync::cursor::FailedEntries` as JSON).
+    sqlx::query(
+        "ALTER TABLE external_accounts ADD COLUMN sync_failed_entries TEXT NOT NULL DEFAULT ''",
+    )
+    .execute(db)
+    .await
+    .ok();
+
     sqlx::query(
         r#"
         CREATE TABLE IF NOT EXISTS series_metadata_cache (
@@ -1023,6 +1032,23 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
 
     // Provider artwork never had a library series as its parent.
     crate::models::artwork_cache::detach_provider_refs(db).await?;
+
+    // The images Ryokan put into each series' folder, by content, so an
+    // import tells its own `poster.jpg` from somebody else's.
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS library_artwork (
+            series_id INTEGER NOT NULL,
+            image_kind TEXT NOT NULL,
+            blob_hash TEXT NOT NULL,
+            PRIMARY KEY (series_id, image_kind, blob_hash),
+            FOREIGN KEY (series_id) REFERENCES series(id) ON DELETE CASCADE
+        )
+        "#,
+    )
+    .execute(db)
+    .await?;
+    crate::models::artwork_cache::note_library_artwork_from_refs(db).await?;
 
     // The latest grabbed release for each episode.
     sqlx::query(
@@ -1421,6 +1447,7 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
 
     // Must run after the episode_quality_tags columns above exist.
     group_source_map::reconcile_episode_seed_drift(db).await?;
+    group_source_map::reset_overruled_group_verdicts(db).await?;
 
     // Floor for a candidate's summed Custom Format score. i32::MIN means no
     // floor.
@@ -1817,6 +1844,15 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .await
     .ok();
 
+    // Set while the client does not have those rules yet. Post-processing
+    // sets them once it lists the download (`post_processing::seed_rules`).
+    sqlx::query(
+        "ALTER TABLE grabbed_torrents ADD COLUMN seed_rules_owed INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
+
     // JSON array of the paths (Ryokan's view) an import took its files
     // from. Episode and series deletes clean them up when SAB's
     // `del_files=1` misses them: SAB can report the parent complete dir
@@ -2107,14 +2143,34 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // What Prowlarr sent with an indexer it added and Ryokan has no setting
+    // for, as JSON, so the shim can answer it back.
+    sqlx::query("ALTER TABLE indexers ADD COLUMN synced_settings TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+    // Never skip a torrent's files. On for the private trackers there are when
+    // the column is added: their packs were downloaded whole until then.
+    if let Ok(mut tx) = db.begin().await
+        && sqlx::query("ALTER TABLE indexers ADD COLUMN whole_torrents INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+        && sqlx::query("UPDATE indexers SET whole_torrents = is_private_tracker")
+            .execute(&mut *tx)
+            .await
+            .is_ok()
+    {
+        tx.commit().await?;
+    }
 
     // RENAME keeps every column, the download_client_id FK included.
     sqlx::query("ALTER TABLE rss_feeds RENAME TO direct_rss_feeds")
         .execute(db)
         .await
         .ok();
-    // `detected_protocol` is set by the Test button; once set, a client
-    // pin must match it.
+    // `detected_protocol` is set by a sync. Once set, a client pin must
+    // match it.
     sqlx::query("ALTER TABLE direct_rss_feeds ADD COLUMN request_timeout_secs INTEGER")
         .execute(db)
         .await
@@ -2356,6 +2412,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         "ALTER TABLE episode_grab_history ADD COLUMN match_phase TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE episode_grab_history ADD COLUMN matched_alias TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE episode_grab_history ADD COLUMN match_ratio REAL NOT NULL DEFAULT 0",
+        // A file Library Import filed under the match a person picked.
+        "ALTER TABLE episode_grab_history ADD COLUMN picked_by_hand INTEGER NOT NULL DEFAULT 0",
+        // `episode_tags::FileRecord::written_by`. Rows that are there already
+        // stay empty: nothing says who wrote them.
+        "ALTER TABLE episode_grab_history ADD COLUMN written_by TEXT NOT NULL DEFAULT ''",
     ] {
         sqlx::query(sql).execute(db).await.ok();
     }
@@ -2374,11 +2435,40 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         "ALTER TABLE grabbed_torrents ADD COLUMN reviewed_at TEXT",
         "ALTER TABLE grabbed_torrents ADD COLUMN source_url TEXT NOT NULL DEFAULT ''",
         "CREATE INDEX IF NOT EXISTS idx_grabbed_torrents_verification ON grabbed_torrents (verification) WHERE verification IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_grabbed_torrents_name ON grabbed_torrents (torrent_name)",
         "CREATE INDEX IF NOT EXISTS idx_grabbed_torrents_failed_name ON grabbed_torrents (series_id, torrent_name) WHERE state = 'failed'",
         "ALTER TABLE config ADD COLUMN misgrab_auto_remove INTEGER NOT NULL DEFAULT 1",
     ] {
         sqlx::query(sql).execute(db).await.ok();
     }
+
+    // `client_name`: what the download client lists a usenet job as, to
+    // know it by when it runs again under a new id.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN client_name TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+
+    // `usenet_post`: which post of its release a usenet grab took (JSON,
+    // `grabbed_torrents::UsenetPost`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN usenet_post TEXT NOT NULL DEFAULT ''")
+        .execute(db)
+        .await
+        .ok();
+
+    // `whole_by`: when the grab's download would be whole, from its last
+    // look in the client (`grabbed_torrents::set_whole_by`). NULL: no list
+    // had it yet.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN whole_by INTEGER")
+        .execute(db)
+        .await
+        .ok();
+
+    // Every start: a release blocklisted only while its replacement was
+    // searched for, when a restart cut that search.
+    crate::models::grabbed_torrents::unblock_not_fetched(db, None)
+        .await
+        .ok();
 
     // `completed_seen_at`: the first tick that saw the client report the
     // grab complete, so the stall timer measures the stuck time, not the
@@ -2549,6 +2639,10 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // Sonarr's "Remove Failed Downloads": delete a download the client
         // reports failed, files included, before the re-search.
         "ALTER TABLE download_clients ADD COLUMN remove_failed INTEGER NOT NULL DEFAULT 1",
+        // SABnzbd: delete a misgrab's finished job, files included.
+        "ALTER TABLE download_clients ADD COLUMN remove_misgrabs INTEGER NOT NULL DEFAULT 1",
+        // The daemon of Deluge's Connection Manager this client uses.
+        "ALTER TABLE download_clients ADD COLUMN deluge_daemon TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE grabbed_torrents ADD COLUMN client_removed_at TEXT",
         // The file-operation mode a grab was imported under, so the
         // sweep's move-mode rule never applies to a row imported by
@@ -2560,15 +2654,21 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         // `services::numbering`.
         "ALTER TABLE series ADD COLUMN cumulative_offset_source TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE series ADD COLUMN episode_numbering TEXT NOT NULL DEFAULT ''",
-        // The TVDB season a split offset was confirmed in. Its tags
-        // (`S06E07`) count on from the earlier parts.
+        // The TVDB season the entry starts part-way into, and how many of
+        // its episodes come before the entry (NULL: as many as
+        // `cumulative_prior_episodes`). Its tags (`S06E07`) count on.
         "ALTER TABLE series ADD COLUMN cumulative_offset_season INTEGER",
-        // Monitor rows a mode wrote before it was known how far the series
-        // had aired, decided again later (`monitoring::settle_provisional`).
+        "ALTER TABLE series ADD COLUMN cumulative_offset_season_prior INTEGER",
+        // Monitor rows a mode wrote without knowing enough, decided again
+        // later (`monitoring::settle_provisional`): why, as bits
+        // (`monitoring::AIRED_UNKNOWN`, `SEASON_UNKNOWN`).
         "ALTER TABLE episode_monitor_state ADD COLUMN provisional INTEGER NOT NULL DEFAULT 0",
         // Under Future Episodes, how many episodes had aired when the
         // mode was applied (`monitoring::future_after`). NULL: not known.
         "ALTER TABLE series ADD COLUMN future_after INTEGER",
+        // Not 0 while the background work of an add is not done
+        // (`series::Hydration`).
+        "ALTER TABLE series ADD COLUMN hydration_pending INTEGER NOT NULL DEFAULT 0",
     ] {
         sqlx::query(sql).execute(db).await.ok();
     }
@@ -2612,6 +2712,11 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
+    // The search an add has not begun yet (`series::OwedSearch`).
+    sqlx::query("ALTER TABLE series ADD COLUMN owed_search INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
     // When the upgrade search last started on a series (unix seconds;
     // NULL = never). Its pass starts with the least recently checked.
     sqlx::query("ALTER TABLE series ADD COLUMN upgrade_checked_at INTEGER")
@@ -2621,6 +2726,17 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     // The Search page's order when the URL names none: a
     // `handlers::search::SearchSort` slug.
     sqlx::query("ALTER TABLE config ADD COLUMN search_default_sort TEXT NOT NULL DEFAULT 'score'")
+        .execute(db)
+        .await
+        .ok();
+    // Whose season numbers Seerr sends (`anibridge::SeasonNumbers`).
+    sqlx::query("ALTER TABLE config ADD COLUMN sonarr_season_numbers TEXT NOT NULL DEFAULT 'tmdb'")
+        .execute(db)
+        .await
+        .ok();
+    // The series' monitor rows are a season request's and cover part of
+    // it (`monitoring::apply_season_request`).
+    sqlx::query("ALTER TABLE series ADD COLUMN monitored_by_part INTEGER NOT NULL DEFAULT 0")
         .execute(db)
         .await
         .ok();
@@ -2644,10 +2760,25 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .execute(db)
         .await
         .ok();
-    // Whether Ryokan picked the release itself
-    // (`grabbed_torrents::mark_automatic`). Such a grab replaces a file
-    // only when it is an upgrade over it. 0 is a person's pick.
+    // Who chose the release (`grabbed_torrents::ChosenBy`). 1 is Ryokan
+    // itself: such a grab replaces a file only when it is an upgrade over
+    // it. 0 is a person's pick. 2 and 3 are ones a search made for a
+    // person, for one episode or for the missing ones in a pack.
     sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN automatic INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
+    // The upgrade settings an automatic grab was chosen under
+    // (`source::upgrade_settings_fingerprint`). NULL is not known: an
+    // older row, a person's pick, or one found for a single episode.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN upgrade_settings TEXT")
+        .execute(db)
+        .await
+        .ok();
+    // The best resolution the files had of an upgrade the import refused
+    // (`grabbed_torrents::upgrades_that_fell_short`). NULL for every other
+    // grab, and when no file's could be read.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN measured_resolution TEXT")
         .execute(db)
         .await
         .ok();
@@ -2661,6 +2792,85 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(db)
     .await
     .ok();
+    // The client did not have the pack's file list when it was grabbed,
+    // so it is still to be narrowed to the series' files
+    // (`services::grab_narrowing`).
+    sqlx::query(
+        "ALTER TABLE grabbed_torrents ADD COLUMN narrowing_owed INTEGER NOT NULL DEFAULT 0",
+    )
+    .execute(db)
+    .await
+    .ok();
+    // When the grab's client entry was deleted. The user may be adding it
+    // again (`grabbed_torrents::may_get_its_client_back`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN client_deleted_at TEXT")
+        .execute(db)
+        .await
+        .ok();
+    // The folder last taken for the library (`services::library_root`).
+    for column in [
+        "library_root_path TEXT NOT NULL DEFAULT ''",
+        "library_root_inode INTEGER NOT NULL DEFAULT 0",
+        "library_root_entries INTEGER NOT NULL DEFAULT 0",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE config ADD COLUMN {column}"
+        )))
+        .execute(db)
+        .await
+        .ok();
+    }
+    // A person chose among the pack's files in the picker
+    // (`grabbed_torrents::mark_files_picked`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN files_picked INTEGER NOT NULL DEFAULT 0")
+        .execute(db)
+        .await
+        .ok();
+    // The files ticked in the picker, as a JSON list of the client's
+    // indices, and when the client was last told them
+    // (`grabbed_torrents::set_picked_files`). An empty list: a person has
+    // unticked them all in the client since (`drop_pick`).
+    for column in ["picked_files TEXT", "picked_sent_at TEXT"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE grabbed_torrents ADD COLUMN {column}"
+        )))
+        .execute(db)
+        .await
+        .ok();
+    }
+    // The files of the download that are this grab's, as a JSON list of the
+    // client's indices, when an earlier grab of the torrent took others
+    // (`services::grab_narrowing`). NULL: every wanted file.
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN own_files TEXT")
+        .execute(db)
+        .await
+        .ok();
+    // The day the release was posted (`YYYY-MM-DD`), where the grab knew it
+    // (`grabbed_torrents::set_posted`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN posted TEXT")
+        .execute(db)
+        .await
+        .ok();
+
+    // When the client last listed the download under Ryokan's category or
+    // label (`grabbed_torrents::label_seen`). NULL: not since the grab.
+    // Empty: it was taken off there (`label_taken_off`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN label_seen_at TEXT")
+        .execute(db)
+        .await
+        .ok();
+    // When the import pass that found the download failed in its client
+    // began (`grabbed_torrents::stamp_failed_in`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN failed_in_pass TEXT")
+        .execute(db)
+        .await
+        .ok();
+    // What the library had taken of a download when it would take no more
+    // (`grabbed_torrents::FiledInPart`).
+    sqlx::query("ALTER TABLE grabbed_torrents ADD COLUMN filed_in_part TEXT")
+        .execute(db)
+        .await
+        .ok();
     // RSS used to refuse every group off a non-empty Preferred Group list.
     // Turn the switch on once where there is a list, so RSS keeps
     // filtering.
@@ -2693,6 +2903,9 @@ pub async fn migrate(db: &SqlitePool) -> Result<(), sqlx::Error> {
     // Rows earlier versions left wrong when a grab ended. A failure
     // here is retried on the next start.
     crate::models::episode_tags::repair_tags_of_ended_grabs(db)
+        .await
+        .ok();
+    crate::models::episode_tags::restore_overwritten_file_tags(db)
         .await
         .ok();
     crate::models::episode_tags::repair_tags_with_no_grab(db)

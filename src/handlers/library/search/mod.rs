@@ -70,7 +70,7 @@ mod shim_search_queue_tests {
 
 pub use auto_search::{
     __path_auto_search_episode, __path_auto_search_series, AutoSearchQuery, auto_search_episode,
-    auto_search_series, run_auto_search_targets, run_replacement_search,
+    auto_search_series, run_replacement_search,
 };
 pub(crate) use auto_search::{SearchScope, search_series, series_still_in_library};
 pub use grab::{
@@ -86,6 +86,16 @@ pub use interactive::{
 /// Series with a shim-started search queued or running.
 static SHIM_SEARCHES_QUEUED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<i64>>> =
     std::sync::LazyLock::new(Default::default);
+/// The series in [`SHIM_SEARCHES_QUEUED`].
+pub(crate) fn shim_searches() -> Vec<i64> {
+    SHIM_SEARCHES_QUEUED
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect()
+}
+
 /// How many shim-started searches run at once.
 static SHIM_SEARCH_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 /// Most shim searches queued or running; past it a request is dropped.
@@ -222,8 +232,9 @@ struct SearchResultRow {
 /// A MAL id is not a series identity: AniList splits some MAL entries in
 /// two, so two rows can share one. As in `series::get_by_mal_id_for_entry`,
 /// an AniList result matches its AniList id, and its MAL id only in a row
-/// added through the MAL fallback (`by_mal_fallback`). A MAL result matches
-/// any row holding its MAL id (`by_mal`).
+/// added through the MAL fallback (`by_mal_fallback`), unless AniList is
+/// known to split that MAL entry. Two of the results on one MAL id say so
+/// too. A MAL result matches any row holding its MAL id (`by_mal`).
 #[derive(Default)]
 pub(crate) struct LibraryIds {
     by_anilist: std::collections::HashMap<i64, i64>,
@@ -232,15 +243,24 @@ pub(crate) struct LibraryIds {
 }
 
 impl LibraryIds {
-    pub(crate) async fn load(db: &sqlx::SqlitePool) -> Self {
+    pub(crate) async fn load(db: &sqlx::SqlitePool, results: &[anilist::AnimeEntry]) -> Self {
         let mut ids = Self::default();
+        let known = crate::models::mal_entry_titles::all(db).await;
+        let is_split = |mal: i64| {
+            let on_it = |r: &&anilist::AnimeEntry| r.id > 0 && r.id_mal == Some(mal);
+            let mut parts = results.iter().filter(on_it).map(|r| r.id);
+            known.contains_key(&mal)
+                || parts
+                    .next()
+                    .is_some_and(|first| parts.any(|id| id != first))
+        };
         for s in crate::models::series::get_all(db).await.unwrap_or_default() {
             if s.anilist_id > 0 {
                 ids.by_anilist.insert(s.anilist_id, s.id);
             }
             if let Some(mal) = s.mal_id {
                 ids.by_mal.insert(mal, s.id);
-                if s.anilist_id <= 0 {
+                if s.anilist_id <= 0 && !is_split(mal) {
                     ids.by_mal_fallback.insert(mal, s.id);
                 }
             }
@@ -460,7 +480,7 @@ pub async fn anilist_search(
             Some(lang @ ("english" | "romaji" | "native")) => lang.to_string(),
             _ => crate::models::config::get_title_language(&state.db).await,
         };
-        let library = LibraryIds::load(&state.db).await;
+        let library = LibraryIds::load(&state.db, &results).await;
         let partial = build_search_results_partial(results, &lang, &library);
         let html = partial
             .render()

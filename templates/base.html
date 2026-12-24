@@ -309,10 +309,11 @@
         </div>
         <div class="side-group">
             <span class="side-heading">Anime</span>
-            <a href="/" class="side-link{% if page == "library" %} active{% else if page == "library_add" || page == "library_import" || page == "library_recycle" %} active-parent{% endif %}"{% if page == "library" %} aria-current="page"{% endif %}>Library</a>
-            {% if page == "library" || page == "library_add" || page == "library_import" || page == "library_recycle" %}
+            <a href="/" class="side-link{% if page == "library" %} active{% else if page == "library_add" || page == "library_import" || page == "library_review" || page == "library_recycle" %} active-parent{% endif %}"{% if page == "library" %} aria-current="page"{% endif %}>Library</a>
+            {% if page == "library" || page == "library_add" || page == "library_import" || page == "library_review" || page == "library_recycle" %}
             <a href="/library/add" class="side-link side-sub{% if page == "library_add" %} active{% endif %}"{% if page == "library_add" %} aria-current="page"{% endif %}>Add New</a>
             <a href="/library/import" class="side-link side-sub{% if page == "library_import" %} active{% endif %}"{% if page == "library_import" %} aria-current="page"{% endif %}>Library Import</a>
+            <a href="/library/needs-review" class="side-link side-sub{% if page == "library_review" %} active{% endif %}"{% if page == "library_review" %} aria-current="page"{% endif %}>Needs Review</a>
             <a href="/library/recycle" class="side-link side-sub{% if page == "library_recycle" %} active{% endif %}"{% if page == "library_recycle" %} aria-current="page"{% endif %}>Recycle Bin{% block nav_recycle_count %}{% endblock %}</a>
             {% endif %}
             <a href="/calendar" class="side-link{% if page == "calendar" %} active{% endif %}"{% if page == "calendar" %} aria-current="page"{% endif %}>Calendar</a>
@@ -326,12 +327,18 @@
             <a href="/downloads?tab=queue" class="side-link">Queue</a>
             <a href="/downloads?tab=history" class="side-link">History</a>
             <a href="/downloads?tab=blocklist" class="side-link">Blocklist</a>
+            <a href="/downloads?tab=misgrabs" class="side-link">Misgrabs</a>
+            <a href="/downloads?tab=rss" class="side-link">RSS</a>
             {% endblock %}
         </div>
         <div class="side-group side-group-rule">
             <a href="/settings" class="side-link{% if page == "settings" %} active-parent{% endif %}">Settings</a>
             {% block nav_settings_sub %}{% endblock %}
-            <a href="/system" class="side-link{% if page == "system" %} active-parent{% endif %}">System</a>
+            <a href="/system" class="side-link{% if page == "system" %} active-parent{% endif %}">System
+                {#- While System is open, the number on its Health entry
+                    stands for the mark. -#}
+                {%- let (unwell, badly) = crate::services::health::count() -%}
+                {%- if unwell > 0 && page != "system" %}<span class="side-mark{% if badly %} side-mark-error{% endif %}" role="img" title="{{ unwell }} problem{% if unwell != 1 %}s{% endif %}" aria-label="{{ unwell }} problem{% if unwell != 1 %}s{% endif %}"></span>{% endif %}</a>
             {% block nav_system_sub %}{% endblock %}
         </div>
     </nav>

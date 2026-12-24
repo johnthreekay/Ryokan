@@ -33,6 +33,8 @@ Sometimes Ryokan can't tell how far a series has aired. This happens when you ad
 
 Once the air dates arrive, those episodes follow the mode as usual. Episodes you set by hand are left alone.
 
+With **Future Episodes**, Ryokan doesn't download those episodes by itself while it can't tell, because some of them may have aired before you picked the mode. If the air dates never arrive, pick **Missing Episodes** or **All Episodes** instead, or choose single episodes yourself: click an episode's bookmark off and on again.
+
 ### Future Seasons
 
 On AniList, each new season is a separate entry linked to the previous one as its sequel. A series set to **Future Seasons** watches for those.
@@ -45,7 +47,7 @@ On AniList, each new season is a separate entry linked to the previous one as it
 
 ## Quality Cutoff Unmet
 
-This page lists episodes you have at a quality below your cutoff (Settings → Quality & Releases), along with the quality of the current file. Only series that allow upgrades show up here. The daily upgrade search works through the same list.
+This page lists episodes you have at a quality below your cutoff (Settings → Quality), along with the quality of the current file. A 2160p WEB file can be on it too, when your cutoff is a 1080p BluRay and Ryokan picked that file itself. Only series that allow upgrades show up here. The daily upgrade search works through the same list.
 
 ## Searching
 
@@ -66,7 +68,7 @@ Use the **Search for** menu at the top of the window to choose what's listed:
 
 Press **Grab** on the release you want.
 
-Grabbing a batch opens the file picker with only your missing episodes ticked. If you're missing two episodes of a twelve-episode pack, only those two files download unless you tick more.
+Grabbing a batch opens the file picker with only your missing episodes ticked. If you're missing two episodes of a twelve-episode pack, only those two files download unless you tick more. For a film that comes in a pack with its series, the film's own file is the one ticked.
 
 Nothing is grabbed until you press **Confirm**. Closing the picker or leaving the page cancels the grab.
 
@@ -78,4 +80,4 @@ Ryokan doesn't search for missing episodes on a schedule. RSS picks up new episo
 
 ---
 
-*Page last edited: 2026-12-18.*
+*Page last edited: 2026-12-23.*

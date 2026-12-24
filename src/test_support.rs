@@ -4,9 +4,10 @@
 //!
 //! No helper touches the network or spawns a daemon.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::routing::get;
 use sqlx::SqlitePool;
@@ -15,19 +16,231 @@ use tokio::sync::RwLock;
 use crate::AppState;
 use crate::handlers;
 use crate::services::custom_formats::CompiledCfCache;
-use crate::services::download_client::DownloadClient;
+use crate::services::download_client::{
+    AddOutcome, DownloadClient, DownloadFile, DownloadItem, SeedRules, SelectiveOutcome,
+};
+use crate::services::notifications::{NotificationEvent, NotificationProvider, SendError};
 use crate::services::progress::ProgressRegistry;
 
-/// A fresh, isolated in-memory pool with the production migrations applied.
+/// Folders nothing can be removed from, as a media server that runs as
+/// root leaves in a library. Writable again on drop, so a temp dir can go.
+pub struct LockedFolders(Vec<std::path::PathBuf>);
+
+impl LockedFolders {
+    /// `None` when they refuse nothing (root ignores the mode): the caller
+    /// passes without running.
+    pub fn new(folders: &[&std::path::Path]) -> Option<Self> {
+        let locked = Self(folders.iter().map(|f| f.to_path_buf()).collect());
+        locked.set_mode(0o555);
+        let refused = std::fs::write(locked.0.first()?.join("probe"), b"").is_err();
+        refused.then_some(locked)
+    }
+
+    fn set_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        for folder in &self.0 {
+            let _ = std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode));
+        }
+    }
+}
+
+impl Drop for LockedFolders {
+    fn drop(&mut self) {
+        self.set_mode(0o755);
+    }
+}
+
+/// Set once a test has a database: a server built with `test-support` keeps
+/// its state where any other does.
+static IN_A_TEST: AtomicBool = AtomicBool::new(cfg!(test));
+
+/// The data directory of this test process, gone when it ends. The default
+/// one is the checkout's `data/`, where a developer's own instance lives.
+pub(crate) fn data_dir() -> Option<String> {
+    static DIR: LazyLock<String> = LazyLock::new(|| {
+        extern "C" fn remove() {
+            let _ = std::fs::remove_dir_all(&*DIR);
+        }
+        // SAFETY: `remove` takes nothing and cannot unwind.
+        unsafe { nix::libc::atexit(remove) };
+        let dir = std::env::temp_dir().join(format!("ryokan-test-data-{}", std::process::id()));
+        // A killed process with this id may have left one.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.to_string_lossy().into_owned()
+    });
+    IN_A_TEST.load(Ordering::Relaxed).then(|| DIR.clone())
+}
+
+/// A fresh, isolated in-memory database, as a new install has it.
 pub async fn in_memory_pool() -> SqlitePool {
     let pool = SqlitePool::connect(":memory:")
         .await
         .expect("open :memory: SQLite");
-    crate::models::migrations::migrate(&pool)
-        .await
-        .expect("run migrations");
+    load_schema(&pool).await;
     pool
 }
+
+/// Make an empty database what the migrations would, in one call: running
+/// them takes a test 130 ms, and thousands of tests want a database. A test
+/// in `models::migrations` holds the file to what they make.
+pub async fn load_schema(db: &SqlitePool) {
+    IN_A_TEST.store(true, Ordering::Relaxed);
+    sqlx::raw_sql(include_str!("models/migrations/schema.sql"))
+        .execute(db)
+        .await
+        .expect("load the schema");
+}
+
+/// A migrated database in a file in `dir`, which one connection can lock for
+/// the others (`BEGIN IMMEDIATE`). A write waits only a moment for the lock.
+pub async fn lockable_pool(dir: &std::path::Path) -> SqlitePool {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(dir.join("ryokan.db"))
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Off)
+        .busy_timeout(std::time::Duration::from_millis(50));
+    let db = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .expect("open a SQLite file");
+    load_schema(&db).await;
+    db
+}
+
+/// A [`DownloadClient`] with only what a test is about written out. The rest
+/// is a client that takes every add, lists nothing and agrees to everything,
+/// but can't say what else it holds, as [`DownloadClient::list_all`]'s
+/// default can't.
+///
+/// A fake that needs one of the methods not here implements
+/// [`DownloadClient`] itself.
+#[async_trait]
+pub trait FakeClient: Send + Sync {
+    async fn test(&self) -> Result<String, String> {
+        Ok("fake".to_string())
+    }
+    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
+        Ok(AddOutcome::Added)
+    }
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        let outcome = self.add_torrent(url, hash).await?;
+        Ok((outcome, hash.to_string()))
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        url: &str,
+        hash: &str,
+        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        self.add_torrent(url, hash).await?;
+        Ok(SelectiveOutcome::FullDownload)
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        Ok(Vec::new())
+    }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        Err("this client lists only Ryokan's downloads".to_string())
+    }
+    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
+        Ok(Vec::new())
+    }
+    async fn pause(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn resume(&self, _hash: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_file_wanted(
+        &self,
+        _hash: &str,
+        _files: &[usize],
+        _wanted: bool,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    async fn set_seed_rules(&self, _hash: &str, _rules: SeedRules) -> Result<(), String> {
+        Ok(())
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        "QBittorrent"
+    }
+    fn protocol(&self) -> &'static str {
+        "torrent"
+    }
+}
+
+#[async_trait]
+impl<T: FakeClient> DownloadClient for T {
+    async fn test(&self) -> Result<String, String> {
+        FakeClient::test(self).await
+    }
+    async fn add_torrent(&self, url: &str, hash: &str) -> Result<AddOutcome, String> {
+        FakeClient::add_torrent(self, url, hash).await
+    }
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
+        FakeClient::add_torrent_returning_id(self, url, hash).await
+    }
+    async fn add_torrent_with_file_filter(
+        &self,
+        url: &str,
+        hash: &str,
+        pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
+    ) -> Result<SelectiveOutcome, String> {
+        FakeClient::add_torrent_with_file_filter(self, url, hash, pick).await
+    }
+    async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
+        FakeClient::list_scoped(self).await
+    }
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        FakeClient::list_all(self).await
+    }
+    async fn get_files(&self, hash: &str) -> Result<Vec<DownloadFile>, String> {
+        FakeClient::get_files(self, hash).await
+    }
+    async fn pause(&self, hash: &str) -> Result<(), String> {
+        FakeClient::pause(self, hash).await
+    }
+    async fn resume(&self, hash: &str) -> Result<(), String> {
+        FakeClient::resume(self, hash).await
+    }
+    async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
+        FakeClient::delete(self, hash, delete_files).await
+    }
+    async fn set_file_wanted(
+        &self,
+        hash: &str,
+        files: &[usize],
+        wanted: bool,
+    ) -> Result<(), String> {
+        FakeClient::set_file_wanted(self, hash, files, wanted).await
+    }
+    async fn set_seed_rules(&self, hash: &str, rules: SeedRules) -> Result<(), String> {
+        FakeClient::set_seed_rules(self, hash, rules).await
+    }
+    fn sonarr_impl_name(&self) -> &'static str {
+        FakeClient::sonarr_impl_name(self)
+    }
+    fn protocol(&self) -> &'static str {
+        FakeClient::protocol(self)
+    }
+}
+
+/// A client that takes every add and lists nothing.
+pub struct IdleClient;
+impl FakeClient for IdleClient {}
 
 /// An `AppState` for handler tests over `db`. `download_client`, when
 /// given, is client 1 and the torrent default. No media server, Custom
@@ -74,6 +287,89 @@ pub fn build_test_app_state(
     }
 }
 
+/// The events [`record_notifications`]' provider was sent.
+pub struct RecordedEvents(Arc<std::sync::Mutex<Vec<NotificationEvent>>>);
+
+impl RecordedEvents {
+    /// Every event so far, once there are at least `count` and time for
+    /// one too many has passed. After ten seconds, whatever there is, so
+    /// the caller's assertion names what came. A dispatch is a spawned
+    /// task, so an event arrives after the call that raised it.
+    pub async fn wait_for(&self, count: usize) -> Vec<NotificationEvent> {
+        for _ in 0..500 {
+            if self.0.lock().unwrap().len() >= count {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Gives `state` one notification provider with every event ticked, and
+/// returns what it is sent.
+pub async fn record_notifications(state: &AppState) -> RecordedEvents {
+    struct Recorder {
+        id: i64,
+        seen: Arc<std::sync::Mutex<Vec<NotificationEvent>>>,
+    }
+    #[async_trait::async_trait]
+    impl NotificationProvider for Recorder {
+        fn id(&self) -> i64 {
+            self.id
+        }
+        fn name(&self) -> &str {
+            "recorder"
+        }
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
+            self.seen.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO notification_providers (name, kind, enabled, config_json)
+         VALUES ('recorder', 'test', 1, '{}') RETURNING id",
+    )
+    .fetch_one(&state.db)
+    .await
+    .expect("seed notification provider");
+    for kind in crate::services::notifications::ALL_EVENT_KINDS {
+        sqlx::query(
+            "INSERT INTO notification_settings (provider_id, event_kind, enabled)
+             VALUES (?, ?, 1)",
+        )
+        .bind(id)
+        .bind(*kind)
+        .execute(&state.db)
+        .await
+        .expect("tick notification event");
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    *state.notification_providers.write().await = Arc::new(vec![Arc::new(Recorder {
+        id,
+        seen: seen.clone(),
+    })]);
+    RecordedEvents(seen)
+}
+
+/// A torznab indexer, with or without its torrents always whole.
+pub async fn seed_indexer(db: &SqlitePool, whole_torrents: bool) -> i64 {
+    sqlx::query("INSERT INTO indexers (name, kind, url, whole_torrents) VALUES (?, ?, ?, ?)")
+        .bind("Tracker")
+        .bind(crate::models::indexers::KIND_TORZNAB)
+        .bind("http://prowlarr.test/1/api")
+        .bind(whole_torrents)
+        .execute(db)
+        .await
+        .expect("seed indexer")
+        .last_insert_rowid()
+}
+
 /// Seed one `series` row with the minimum columns and return its id.
 pub async fn seed_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
     sqlx::query(
@@ -92,6 +388,281 @@ pub async fn seed_series(db: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
         .fetch_one(db)
         .await
         .expect("fetch seeded series id")
+}
+
+/// A TV sequel for [`seed_sequel`], with the TV entry before it.
+pub struct Sequel {
+    pub anilist_id: i64,
+    pub romaji: &'static str,
+    pub english: &'static str,
+    pub episodes: i32,
+    pub prequel_id: i64,
+    pub prequel_romaji: &'static str,
+    pub prequel_english: &'static str,
+    pub prequel_episodes: i32,
+}
+
+/// More episodes of its own than the entry before it has: most of its
+/// numbers can be read both ways.
+pub const NARUTO_SHIPPUDEN: Sequel = Sequel {
+    anilist_id: 1735,
+    romaji: "NARUTO: Shippuuden",
+    english: "Naruto: Shippuden",
+    episodes: 500,
+    prequel_id: 20,
+    prequel_romaji: "NARUTO",
+    prequel_english: "Naruto",
+    prequel_episodes: 220,
+};
+
+/// Its titles give the season as a bare number, and it is longer than the
+/// season before it: `S2 - 14` is its own episode 14 or, counted on, its 2.
+pub const THE_OUTCAST_2: Sequel = Sequel {
+    anilist_id: 98574,
+    romaji: "Yi Ren Zhi Xia 2",
+    english: "Hitori no Shita - The Outcast 2",
+    episodes: 24,
+    prequel_id: 21840,
+    prequel_romaji: "Yi Ren Zhi Xia",
+    prequel_english: "Hitori no Shita - The Outcast",
+    prequel_episodes: 12,
+};
+
+/// Named apart from the entry before it by a part marker alone, and longer
+/// than it. Releases number the show through, so `13` to `24` are its first
+/// twelve episodes and fit its own count of 26 too.
+pub const STONE_OCEAN_2: Sequel = Sequel {
+    anilist_id: 146722,
+    romaji: "JoJo no Kimyou na Bouken: Stone Ocean Part 2",
+    english: "JoJo's Bizarre Adventure: STONE OCEAN Part 2",
+    episodes: 26,
+    prequel_id: 131942,
+    prequel_romaji: "JoJo no Kimyou na Bouken: Stone Ocean",
+    prequel_english: "JoJo's Bizarre Adventure: STONE OCEAN",
+    prequel_episodes: 12,
+};
+
+/// Ten episodes after the show's 49. TVDB keeps them in one season with the
+/// entry before, so a group's `S3` is `38` to `59`, both parts. The entry
+/// before stands in for the whole show here.
+pub const TITAN_3_PART_2: Sequel = Sequel {
+    anilist_id: 104578,
+    romaji: "Shingeki no Kyojin Season 3 Part 2",
+    english: "Attack on Titan Season 3 Part 2",
+    episodes: 10,
+    prequel_id: 99147,
+    prequel_romaji: "Shingeki no Kyojin Season 3",
+    prequel_english: "Attack on Titan Season 3",
+    prequel_episodes: 49,
+};
+
+/// A finished TV entry's AniList detail, with its names and count.
+pub fn finished_detail(
+    id: i64,
+    romaji: &str,
+    english: &str,
+    episodes: i32,
+) -> crate::services::anilist::AnimeDetail {
+    crate::services::anilist::AnimeDetail {
+        is_adult: false,
+        id,
+        id_mal: None,
+        title_romaji: romaji.to_string(),
+        title_english: english.to_string(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        banner_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: Some(episodes),
+        duration: Some(23),
+        season: String::new(),
+        season_year: Some(2007),
+        end_year: Some(2017),
+        description: String::new(),
+        genres: Vec::new(),
+        average_score: None,
+        average_score_display: None,
+        score_is_ten_point: false,
+        score_class: String::new(),
+        next_airing_episode: None,
+        next_airing_at: None,
+        synonyms: Vec::new(),
+        streaming_episodes: Vec::new(),
+        relations: Vec::new(),
+    }
+}
+
+/// Every word of the first season's name is in the second's.
+pub const YOUJO_SENKI_2: Sequel = Sequel {
+    anilist_id: 135865,
+    romaji: "Youjo Senki II",
+    english: "Saga of Tanya the Evil Season 2",
+    episodes: 12,
+    prequel_id: 21613,
+    prequel_romaji: "Youjo Senki",
+    prequel_english: "Saga of Tanya the Evil",
+    prequel_episodes: 12,
+};
+
+/// Cache the AniList detail of the library row `series_id` as the metadata
+/// sync leaves it, with `(id, romaji, english, episodes)` as its TV sequel,
+/// which is cached too and not in the library.
+pub async fn cache_sequel(db: &SqlitePool, series_id: i64, next: (i64, &str, &str, i32)) {
+    let row = crate::models::series::get_by_id(db, series_id)
+        .await
+        .expect("read the series row")
+        .expect("the series row");
+    let sequel = finished_detail(next.0, next.1, next.2, next.3);
+    let mut own = finished_detail(
+        row.anilist_id,
+        &row.title_romaji,
+        &row.title_english,
+        row.episodes.unwrap_or(12),
+    );
+    own.relations = vec![crate::services::anilist::RelatedEntry {
+        id: sequel.id,
+        id_mal: None,
+        title_romaji: sequel.title_romaji.clone(),
+        title_english: sequel.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: sequel.episodes,
+        relation_type: "SEQUEL".to_string(),
+        season_year: None,
+        media_type: "ANIME".to_string(),
+    }];
+    crate::models::local_metadata::replace_relations_for_provider(db, own.id, &own)
+        .await
+        .expect("cache the relations");
+    crate::models::metadata_cache::upsert_provider(db, sequel.id, None, &sequel)
+        .await
+        .expect("cache the sequel's detail");
+    crate::models::metadata_cache::upsert(db, series_id, own.id, None, &own)
+        .await
+        .expect("cache the series' detail");
+}
+
+/// Seed `sequel` as the metadata sync leaves it: its detail cached, the
+/// offset from the PREQUEL walk and the prequel in the provider caches.
+/// Returns its id.
+pub async fn seed_sequel(db: &SqlitePool, sequel: &Sequel) -> i64 {
+    let id = seed_series(db, sequel.anilist_id, sequel.english).await;
+    make_sequel(db, id, sequel).await;
+    id
+}
+
+/// Make the library row `id` the series [`seed_sequel`] seeds, in the
+/// folder it has.
+pub async fn make_sequel(db: &SqlitePool, id: i64, sequel: &Sequel) {
+    sqlx::query(
+        "UPDATE series SET anilist_id = ?, title = ?, title_romaji = ?, title_english = ?, \
+         format = 'TV', episodes = ?, cumulative_prior_episodes = ?, \
+         cumulative_offset_source = 'walk' WHERE id = ?",
+    )
+    .bind(sequel.anilist_id)
+    .bind(sequel.english)
+    .bind(sequel.romaji)
+    .bind(sequel.english)
+    .bind(sequel.episodes)
+    .bind(sequel.prequel_episodes)
+    .bind(id)
+    .execute(db)
+    .await
+    .expect("seed the sequel's row");
+    sqlx::query(
+        "INSERT INTO provider_relations_cache \
+         (provider_id, related_provider_id, episodes, format, relation_type, media_type) \
+         VALUES (?, ?, ?, 'TV', 'PREQUEL', 'ANIME')",
+    )
+    .bind(sequel.anilist_id)
+    .bind(sequel.prequel_id)
+    .bind(sequel.prequel_episodes)
+    .execute(db)
+    .await
+    .expect("seed the prequel relation");
+    let prequel = finished_detail(
+        sequel.prequel_id,
+        sequel.prequel_romaji,
+        sequel.prequel_english,
+        sequel.prequel_episodes,
+    );
+    crate::models::metadata_cache::upsert_provider(db, sequel.prequel_id, None, &prequel)
+        .await
+        .expect("cache the prequel's detail");
+    let detail = finished_detail(
+        sequel.anilist_id,
+        sequel.romaji,
+        sequel.english,
+        sequel.episodes,
+    );
+    crate::models::metadata_cache::upsert(db, id, sequel.anilist_id, None, &detail)
+        .await
+        .expect("cache the sequel's detail");
+}
+
+/// A finished torrent as a client lists it, for a mock's `list_scoped`:
+/// Ryokan deletes a torrent only while its client lists it.
+pub fn seeding_item(hash: &str) -> crate::services::download_client::DownloadItem {
+    crate::services::download_client::DownloadItem {
+        hash: hash.to_string(),
+        name: format!("torrent-{hash}"),
+        size: 1_000,
+        progress: 1.0,
+        dlspeed: 0,
+        state: "seeding".to_string(),
+        category: "anime".to_string(),
+        eta: 0,
+        save_path: String::new(),
+        content_path: String::new(),
+        state_kind: crate::services::download_client::DownloadItemState::Seeding,
+        seeding_done: false,
+    }
+}
+
+/// Make the library row `series_id` K-ON! as the metadata sync leaves it,
+/// in the folder `K-ON!`, with its second season K-ON!! in the provider
+/// caches and not in the library. Only a mark tells the two names apart.
+pub async fn make_k_on(db: &SqlitePool, series_id: i64) {
+    sqlx::query(
+        "UPDATE series SET anilist_id = 5680, title = 'K-ON!', title_romaji = 'K-ON!', \
+         title_english = 'K-ON!', folder_name = 'K-ON!', format = 'TV', episodes = 13, \
+         cumulative_offset_known = 1 WHERE id = ?",
+    )
+    .bind(series_id)
+    .execute(db)
+    .await
+    .expect("make the row K-ON!");
+    let second = finished_detail(7791, "K-ON!!", "K-ON! Season 2", 26);
+    let mut first = finished_detail(5680, "K-ON!", "K-ON!", 13);
+    first.relations = vec![crate::services::anilist::RelatedEntry {
+        id: second.id,
+        id_mal: None,
+        title_romaji: second.title_romaji.clone(),
+        title_english: second.title_english.clone(),
+        title_native: String::new(),
+        cover_url: String::new(),
+        format: "TV".to_string(),
+        status: "FINISHED".to_string(),
+        status_display: "Finished".to_string(),
+        episodes: second.episodes,
+        relation_type: "SEQUEL".to_string(),
+        season_year: Some(2010),
+        media_type: "ANIME".to_string(),
+    }];
+    crate::models::local_metadata::replace_relations_for_provider(db, first.id, &first)
+        .await
+        .expect("cache K-ON!'s relations");
+    crate::models::metadata_cache::upsert_provider(db, second.id, None, &second)
+        .await
+        .expect("cache K-ON!!'s detail");
+    crate::models::metadata_cache::upsert(db, series_id, first.id, None, &first)
+        .await
+        .expect("cache K-ON!'s detail");
 }
 
 /// Seed one `pending` `grabbed_torrents` row and return its id. An empty
@@ -126,6 +697,39 @@ pub async fn seed_grabbed_torrent(
     .await
     .expect("seed grabbed_torrent")
     .last_insert_rowid()
+}
+
+/// Set a grab to imported with no import mode, as a row from before that
+/// column has it. The import itself writes `mark_imported_as`.
+pub async fn mark_imported(db: &SqlitePool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE grabbed_torrents SET state = 'imported', imported_at = CURRENT_TIMESTAMP \
+          WHERE id = ? AND state = 'pending'",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn stamp_import_mode(db: &SqlitePool, id: i64, mode: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET import_mode = ? WHERE id = ?")
+        .bind(mode)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// Put a grab on the blocklist whatever state it is in. An empty `reason`
+/// is an import failure.
+pub async fn mark_failed(db: &SqlitePool, id: i64, reason: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE grabbed_torrents SET state = 'failed', failure_reason = ? WHERE id = ?")
+        .bind(reason)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 /// Count `grabbed_torrents` rows for a series.
@@ -559,7 +1163,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/__test/connection-test-fixture",
                 get(connection_test_fixture),
             )
-            .route("/__test/progress-toast-fixture", get(progress_toast_fixture))
+            .route(
+                "/__test/progress-toast-fixture",
+                get(progress_toast_fixture),
+            )
             .route("/__test/progress-emit", post(progress_seed_events))
             .route("/__test/hx-on-fixture", get(hx_on_fixture))
             .route("/__test/hx-on-reject", post(hx_on_reject))
@@ -615,7 +1222,6 @@ window.addEventListener('DOMContentLoaded', function () {
                 "/downloads/queue",
                 get(crate::handlers::downloads::downloads_queue),
             )
-            .route("/api/torrents", get(crate::handlers::search::get_torrents))
             .route(
                 "/api/downloads/pause",
                 post(crate::handlers::downloads::api_pause_torrent),
@@ -642,10 +1248,7 @@ window.addEventListener('DOMContentLoaded', function () {
             )
             // The real Settings page, so the tests render the real
             // templates.
-            .route(
-                "/settings",
-                get(crate::handlers::settings::settings_page),
-            )
+            .route("/settings", get(crate::handlers::settings::settings_page))
             // The top-level pages, for the boosted-navigation tests.
             .route("/", get(crate::handlers::library::pages::index))
             // First-run library step
@@ -662,6 +1265,16 @@ window.addEventListener('DOMContentLoaded', function () {
             .route(
                 "/library/add",
                 get(crate::handlers::library::shell::add_page),
+            )
+            // The recycle bin page, over a bin the test fills itself
+            // (`tests/browser/recycle.spec.js`).
+            .route(
+                "/library/recycle",
+                get(crate::handlers::library::recycle::page),
+            )
+            .route(
+                "/library/needs-review",
+                get(crate::handlers::library::pages::needs_review_page),
             )
             // Library Import's start form and its folder picker
             // (`tests/browser/import-browse.spec.js`).
@@ -717,6 +1330,27 @@ window.addEventListener('DOMContentLoaded', function () {
                 get(crate::handlers::system::system_page)
                     .post(crate::handlers::system::debug_settings_submit),
             )
+            .route(
+                "/system/backup/settings",
+                post(crate::handlers::system::backup::settings_submit),
+            )
+            .route(
+                "/system/health/check",
+                post(crate::handlers::system::health_check_form),
+            )
+            // The notification dialogs (`notification-kinds.spec.js`).
+            .route(
+                "/settings/notifications/upsert",
+                post(crate::handlers::settings::notifications::notifications_upsert),
+            )
+            .route(
+                "/settings/notifications/{id}/edit-form",
+                get(crate::handlers::settings::notifications::notifications_edit_form),
+            )
+            .route(
+                "/settings/notifications/add-form",
+                get(crate::handlers::settings::notifications::notifications_add_form),
+            )
             // Inside the protected layer, as in `main.rs`: the auth
             // middleware reads the cookie before logout clears it.
             .route("/logout", post(crate::handlers::auth::logout))
@@ -724,6 +1358,22 @@ window.addEventListener('DOMContentLoaded', function () {
             .route(
                 "/settings/general",
                 post(crate::handlers::settings::settings_general_submit),
+            )
+            .route(
+                "/settings/library",
+                post(crate::handlers::settings::library::submit),
+            )
+            .route(
+                "/settings/library/media-root/accept",
+                post(crate::handlers::settings::library::accept_media_root),
+            )
+            .route(
+                "/settings/grabbing",
+                post(crate::handlers::settings::grabbing::submit),
+            )
+            .route(
+                "/settings/groups/preferences",
+                post(crate::handlers::settings::release_groups::submit),
             )
             .route(
                 "/settings/quality",
@@ -742,16 +1392,14 @@ window.addEventListener('DOMContentLoaded', function () {
                 post(crate::handlers::settings::indexers::settings_indexers_upsert),
             )
             .route(
-                "/settings/indexers/section",
-                axum::routing::get(crate::handlers::settings::indexers::settings_indexers_section),
-            )
-            .route(
                 "/settings/indexers/add-form",
                 axum::routing::get(crate::handlers::settings::indexers::settings_indexers_add_form),
             )
             .route(
                 "/settings/indexers/{id}/edit-form",
-                axum::routing::get(crate::handlers::settings::indexers::settings_indexers_edit_form),
+                axum::routing::get(
+                    crate::handlers::settings::indexers::settings_indexers_edit_form,
+                ),
             )
             // The Settings dialogs' endpoints (`settings-modals.spec.js`).
             // A missing route is an empty 404, which Firefox renders as
@@ -788,10 +1436,6 @@ window.addEventListener('DOMContentLoaded', function () {
             .route(
                 "/settings/download-clients/delete",
                 post(crate::handlers::settings::download_clients::settings_download_clients_delete),
-            )
-            .route(
-                "/settings/download-clients/set-default",
-                post(crate::handlers::settings::download_clients::settings_download_clients_set_default),
             )
             .route(
                 "/settings/custom-formats/delete",
@@ -945,8 +1589,10 @@ window.addEventListener('DOMContentLoaded', function () {
                 group: None,
                 quality_label: "WEB-1080p".into(),
                 selected: true,
+                unticked_for: None,
                 episode_count: 1,
                 special: false,
+                special_by_place: false,
                 source_episode: None,
             }
         }
@@ -961,6 +1607,7 @@ window.addEventListener('DOMContentLoaded', function () {
                 files: (1..=files).map(|n| file(show, n)).collect(),
                 pick: (!candidates.is_empty()).then_some(0),
                 candidates,
+                picked_by_hand: false,
                 low_confidence: false,
                 search_error: None,
                 skipped: false,
@@ -1001,12 +1648,14 @@ pub use e2e::episode_series as e2e_episode_series;
 #[cfg(feature = "browser-e2e")]
 pub use e2e::import_review_session as e2e_import_review_session;
 
-/// Save a default config with the Sonarr shim on and `api_key` as its key.
+/// Turn the Sonarr shim on, with `api_key` as its key. The rest of the
+/// saved config stays.
 pub async fn seed_sonarr_enabled(db: &SqlitePool, api_key: &str) {
+    let saved = crate::models::config::get_config(db).await.unwrap();
     let cfg = crate::models::config::Config {
         sonarr_enabled: true,
         sonarr_api_key: api_key.to_string(),
-        ..crate::models::config::Config::default()
+        ..saved.unwrap_or_default()
     };
     crate::models::config::save_config(db, &cfg)
         .await
@@ -1015,10 +1664,11 @@ pub async fn seed_sonarr_enabled(db: &SqlitePool, api_key: &str) {
 
 /// [`seed_sonarr_enabled`] for the Radarr shim.
 pub async fn seed_radarr_enabled(db: &SqlitePool, api_key: &str) {
+    let saved = crate::models::config::get_config(db).await.unwrap();
     let cfg = crate::models::config::Config {
         radarr_enabled: true,
         radarr_api_key: api_key.to_string(),
-        ..crate::models::config::Config::default()
+        ..saved.unwrap_or_default()
     };
     crate::models::config::save_config(db, &cfg)
         .await
@@ -1047,43 +1697,44 @@ pub fn autobrr_webhook_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// A minimal Sonarr shim router: the system-tier `/api/v3/*` endpoints
-/// behind the real `require_api_key`.
+/// The Sonarr shim, behind the real `require_api_key`.
 pub fn sonarr_router(state: AppState) -> Router {
-    use axum::middleware;
+    with_test_peer(handlers::sonarr_compat::routes(state.clone()).with_state(state))
+}
 
-    let routes = Router::new()
-        .route(
-            "/api/v3/system/status",
-            get(handlers::sonarr_compat::system_status),
-        )
-        .route(
-            "/api/v3/qualityprofile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/qualityProfile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/rootfolder",
-            get(handlers::sonarr_compat::root_folders),
-        )
-        .route(
-            "/api/v3/languageprofile",
-            get(handlers::sonarr_compat::language_profiles),
-        )
-        .route("/api/v3/tag", get(handlers::sonarr_compat::list_tags))
-        .route(
-            "/api/v3/downloadclient",
-            get(handlers::sonarr_compat::list_download_clients),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::sonarr_compat::require_api_key,
-        ));
+/// The Radarr shim, under its `/radarr` prefix.
+pub fn radarr_router(state: AppState) -> Router {
+    with_test_peer(handlers::radarr_compat::routes(state.clone()).with_state(state))
+}
 
-    with_test_peer(Router::new().merge(routes).with_state(state))
+/// Ask a shim as one of the tools does: the answer's status, headers and
+/// body (`Null` when it isn't JSON).
+pub async fn ask_shim(
+    app: &Router,
+    key: &str,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> (
+    axum::http::StatusCode,
+    axum::http::HeaderMap,
+    serde_json::Value,
+) {
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("x-api-key", key);
+    if body.is_some() {
+        request = request.header("content-type", "application/json");
+    }
+    let body = body.map(|b| b.to_string()).unwrap_or_default();
+    let request = request.body(axum::body::Body::from(body)).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (head, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (head.status, head.headers, json)
 }
 
 /// Give a test router its own client address, as the real server's TCP
@@ -1102,162 +1753,4 @@ fn with_test_peer(router: Router) -> Router {
     router.layer(axum::Extension(axum::extract::ConnectInfo(
         SocketAddr::from((ip, 40000)),
     )))
-}
-
-/// [`sonarr_router`] plus the series and command routes. Separate so the
-/// system-tier tests need no anibridge state.
-pub fn sonarr_router_with_series(state: AppState) -> Router {
-    use axum::middleware;
-    use axum::routing::{post, put};
-
-    let routes = Router::new()
-        .route(
-            "/api/v3/system/status",
-            get(handlers::sonarr_compat::system_status),
-        )
-        .route(
-            "/api/v3/qualityprofile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/qualityProfile",
-            get(handlers::sonarr_compat::quality_profiles),
-        )
-        .route(
-            "/api/v3/rootfolder",
-            get(handlers::sonarr_compat::root_folders),
-        )
-        .route(
-            "/api/v3/languageprofile",
-            get(handlers::sonarr_compat::language_profiles),
-        )
-        .route("/api/v3/tag", get(handlers::sonarr_compat::list_tags))
-        .route(
-            "/api/v3/downloadclient",
-            get(handlers::sonarr_compat::list_download_clients),
-        )
-        .route(
-            "/api/v3/series",
-            get(handlers::sonarr_compat::list_series).post(handlers::sonarr_compat::add_series),
-        )
-        .route(
-            "/api/v3/series/lookup",
-            get(handlers::sonarr_compat::series_lookup),
-        )
-        .route(
-            "/api/v3/series/{id}",
-            get(handlers::sonarr_compat::get_series),
-        )
-        .route(
-            "/api/v3/series",
-            put(handlers::sonarr_compat::update_series),
-        )
-        .route(
-            "/api/v3/command",
-            post(handlers::sonarr_compat::execute_command),
-        )
-        .route("/api/v3/queue", get(handlers::sonarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::sonarr_compat::require_api_key,
-        ));
-
-    with_test_peer(Router::new().merge(routes).with_state(state))
-}
-
-/// [`sonarr_router`] for the Radarr shim, under the production
-/// `/radarr/api/v3/*` prefix.
-pub fn radarr_router(state: AppState) -> Router {
-    use axum::middleware;
-
-    let routes = Router::new()
-        .route(
-            "/radarr/api/v3/system/status",
-            get(handlers::radarr_compat::system_status),
-        )
-        .route(
-            "/radarr/api/v3/qualityprofile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/qualityProfile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/rootfolder",
-            get(handlers::radarr_compat::root_folders),
-        )
-        .route(
-            "/radarr/api/v3/tag",
-            get(handlers::radarr_compat::list_tags),
-        )
-        .route(
-            "/radarr/api/v3/downloadclient",
-            get(handlers::radarr_compat::list_download_clients),
-        )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::radarr_compat::require_api_key,
-        ));
-
-    with_test_peer(Router::new().merge(routes).with_state(state))
-}
-
-/// [`radarr_router`] plus the movie and command routes.
-pub fn radarr_router_with_movie(state: AppState) -> Router {
-    use axum::middleware;
-    use axum::routing::{post, put};
-
-    let routes = Router::new()
-        .route(
-            "/radarr/api/v3/system/status",
-            get(handlers::radarr_compat::system_status),
-        )
-        .route(
-            "/radarr/api/v3/qualityprofile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/qualityProfile",
-            get(handlers::radarr_compat::quality_profiles),
-        )
-        .route(
-            "/radarr/api/v3/rootfolder",
-            get(handlers::radarr_compat::root_folders),
-        )
-        .route(
-            "/radarr/api/v3/tag",
-            get(handlers::radarr_compat::list_tags),
-        )
-        .route(
-            "/radarr/api/v3/downloadclient",
-            get(handlers::radarr_compat::list_download_clients),
-        )
-        .route(
-            "/radarr/api/v3/movie",
-            get(handlers::radarr_compat::list_movies).post(handlers::radarr_compat::add_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie/lookup",
-            get(handlers::radarr_compat::movie_lookup),
-        )
-        .route(
-            "/radarr/api/v3/movie/{id}",
-            get(handlers::radarr_compat::get_movie),
-        )
-        .route(
-            "/radarr/api/v3/movie",
-            put(handlers::radarr_compat::update_movie),
-        )
-        .route(
-            "/radarr/api/v3/command",
-            post(handlers::radarr_compat::execute_command),
-        )
-        .route("/radarr/api/v3/queue", get(handlers::radarr_compat::queue))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            handlers::radarr_compat::require_api_key,
-        ));
-
-    with_test_peer(Router::new().merge(routes).with_state(state))
 }

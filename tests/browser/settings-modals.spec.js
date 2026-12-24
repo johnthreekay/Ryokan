@@ -3,6 +3,8 @@
 // attribute breaks them while handler tests pass. Checks of server-rendered
 // output alone belong in `tests/htmx_settings_modal_handlers.rs`.
 
+import http from 'node:http';
+
 import { test, expect, exec, assertHtmxLoaded } from './harness.js';
 
 // Clicking an indexer card loads its edit form into the modal, filled with
@@ -130,11 +132,13 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secretLabel).toHaveText('Password');
   await expect(secret).toHaveAttribute('type', 'password');
   await expect(username).toBeVisible();
-  // Only SABnzbd reports failed downloads, so the box shows for it alone,
-  // but it stays ticked and is saved so.
+  // Two boxes are SABnzbd's alone. Hidden, they stay ticked and are saved so.
   const removeFailed = form.locator('input[name="remove_failed"]');
-  await expect(removeFailed).toBeHidden();
-  await expect(removeFailed).toBeChecked();
+  const removeMisgrabs = form.locator('input[name="remove_misgrabs"]');
+  for (const box of [removeFailed, removeMisgrabs]) {
+    await expect(box).toBeHidden();
+    await expect(box).toBeChecked();
+  }
   await expect(form.locator('[data-dc-label-label]')).toHaveText('Category');
   // An empty hint takes no room. Checked by `display`: Playwright counts
   // an empty inline element as hidden whatever the stylesheet says.
@@ -149,6 +153,7 @@ test('download_client_form_follows_its_kind', async ({ page }) => {
   await expect(secret).toHaveAttribute('type', 'text');
   await expect(username).toBeHidden();
   await expect(removeFailed).toBeVisible();
+  await expect(removeMisgrabs).toBeVisible();
   await expect(form.locator('[data-dc-url-hint]')).toContainText('SABnzbd');
   await expect(form.locator('[data-dc-password-hint]')).toContainText('Security');
   await expect(form).not.toContainText('undefined');
@@ -222,16 +227,148 @@ test('provider_dialogs_are_rows', async ({ page }) => {
   // A name is written as it is, not as a caption in capitals.
   expect(wide.capitals).toBe('none');
 
-  // SABnzbd's form has one more, and it lines up with the others.
+  // SABnzbd's form has two more, and they line up with the others.
   await page.locator('#dc-modal-body select[name="kind"]').selectOption('sabnzbd');
   const usenet = await rows();
-  expect(usenet.ticks.length).toBe(4);
+  expect(usenet.ticks.length).toBe(5);
   expect(usenet.ticks.every((t) => t.beside && t.right === usenet.edge)).toBe(true);
 
   await page.setViewportSize({ width: 375, height: 800 });
   const narrow = await rows();
   expect(narrow.fields.every((f) => f.over), 'on a phone each name goes over its field').toBe(true);
   expect(narrow.ticks.every((t) => t.beside), 'a tick box stays beside its name').toBe(true);
+});
+
+// A qBittorrent that answers Test. `limits` are its seeding limits.
+async function fakeQbittorrent(limits) {
+  const answers = {
+    '/api/v2/auth/login': 'Ok.',
+    '/api/v2/app/version': 'v5.3.0',
+    '/api/v2/app/preferences': JSON.stringify(limits),
+  };
+  const server = http.createServer((request, response) => {
+    const answer = answers[request.url];
+    response.writeHead(answer ? 200 : 404).end(answer || '');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { url: `http://127.0.0.1:${server.address().port}`, close: () => server.close() };
+}
+
+// A Test answer that asks for a setting to be changed is 40 words long: it
+// stays until it is closed or the form is tested again, whole at the foot of a
+// full sidebar. A plain answer goes by itself.
+test('a_client_test_warning_stays_and_is_whole', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.clock.install();
+  await page.goto('/settings?tab=downloads');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openDcAddModal();');
+  const form = page.locator('#dc-modal-body form');
+  const toast = page.locator('#ryokan-toast-stack .ryokan-toast');
+  const press = async (qbit) => {
+    await form.locator('input[name="url"]').fill(qbit.url);
+    await page.locator('#dc-modal').getByRole('button', { name: 'Test', exact: true }).click();
+    await expect(toast.locator('.ryokan-toast-body')).toContainText('Connected: v5.3.0');
+  };
+
+  const removes = await fakeQbittorrent({ max_ratio_enabled: true, max_ratio: 0, max_ratio_act: 3 });
+  const stops = await fakeQbittorrent({ max_ratio_enabled: true, max_ratio: 0, max_ratio_act: 0 });
+  try {
+    await press(removes);
+    await expect(toast).toContainText('set it to stop them instead.');
+    await expect(toast).toHaveClass(/ryokan-toast-warn/);
+    await page.clock.fastForward(60_000);
+    await expect(toast).toBeVisible();
+    const seen = await page.evaluate(() => {
+      const stack = document.getElementById('ryokan-toast-stack');
+      const card = stack.querySelector('.ryokan-toast').getBoundingClientRect();
+      return {
+        above: stack.getBoundingClientRect().top - card.top,
+        below: card.bottom - window.innerHeight,
+        cut: stack.classList.contains('is-cut') && stack.scrollHeight > stack.clientHeight + 1,
+      };
+    });
+    expect(seen.above, 'the card starts inside the stack').toBeLessThanOrEqual(0);
+    expect(seen.below, 'and ends inside the window').toBeLessThanOrEqual(0);
+    expect(seen.cut).toBe(false);
+    // The same answer is counted, another one takes its place.
+    await press(removes);
+    await expect(toast.locator('.ryokan-toast-count')).toBeVisible();
+    await press(stops);
+    await page.clock.fastForward(1_000);
+    await expect(toast).toHaveCount(1);
+    await expect(toast).toHaveClass(/ryokan-toast-success/);
+    await page.clock.fastForward(5_000);
+    await expect(toast).toHaveCount(0);
+  } finally {
+    removes.close();
+    stops.close();
+  }
+});
+
+// The dialog brings a new form each time it opens, and an error stays until it
+// is closed: an indexer's old answer stood beside its new one.
+test('an_indexer_tested_again_after_reopening_shows_one_answer', async ({ app, page }) => {
+  const alpha = await app.seed('indexer', { name: 'Alpha', api_key: 'k' });
+  const beta = await app.seed('indexer', { name: 'Beta', api_key: 'k' });
+  let answer;
+  await page.route('**/api/indexers/test', (route) =>
+    route.fulfill({
+      status: 200,
+      headers: { 'HX-Trigger': JSON.stringify({ 'ryokan-indexer-test-result': answer }) },
+      body: '',
+    }),
+  );
+  await page.goto('/settings?tab=indexers');
+  await assertHtmxLoaded(page);
+  const testIt = async (id, ok, message) => {
+    answer = { ok, message };
+    await page.locator(`[data-indexer-id="${id}"]`).first().click();
+    const dialog = page.locator('#indexer-modal');
+    await expect(dialog.locator('input[name="id"]')).toHaveValue(String(id));
+    await dialog.getByRole('button', { name: 'Test', exact: true }).click();
+    await expect(page.locator('#ryokan-toast-stack')).toContainText(message);
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+  };
+  const toasts = page.locator('#ryokan-toast-stack .ryokan-toast');
+  await testIt(alpha, false, 'Alpha refused the key.');
+  await testIt(alpha, false, 'Alpha did not answer.');
+  await expect(toasts).toHaveCount(1);
+  // Another indexer's answer is its own.
+  await testIt(beta, false, 'Beta did not answer.');
+  await expect(page.locator('#ryokan-toast-stack')).toContainText('Alpha did not answer.');
+  await testIt(alpha, true, 'Alpha answered.');
+  await expect(page.locator('#ryokan-toast-stack')).not.toContainText('Alpha did not answer.');
+  await expect(page.locator('#ryokan-toast-stack')).toContainText('Beta did not answer.');
+});
+
+// Toasts stand at the docked sidebar's foot, over a dialog. In a window too
+// narrow for a centered dialog to clear the sidebar, they covered its Test.
+test('a_dialog_keeps_clear_of_the_toasts', async ({ page }) => {
+  await page.goto('/settings?tab=downloads');
+  await assertHtmxLoaded(page);
+  await exec(page, 'openDcAddModal();');
+  await page.locator('#dc-modal-body form').waitFor();
+  await exec(
+    page,
+    `for (const n of [1, 2]) {
+       window.ryokanToast({ kind: 'error', title: 'Connection failed ' + n, body: 'No answer', log: false });
+     }`,
+  );
+  const toasts = page.locator('#ryokan-toast-stack');
+  await expect(toasts.locator('.ryokan-toast')).toHaveCount(2);
+  for (const width of [901, 1000, 1100, 1280, 1600]) {
+    await page.setViewportSize({ width, height: 800 });
+    const [dialog, backdrop, stack] = await Promise.all(
+      ['#dc-modal .modal', '#dc-modal', '#ryokan-toast-stack'].map((s) => page.locator(s).boundingBox()),
+    );
+    expect(dialog.x, `${width}`).toBeGreaterThanOrEqual(stack.x + stack.width);
+    expect(dialog.x + dialog.width, `${width}`).toBeLessThan(backdrop.width - 23);
+    if (width === 1600) {
+      expect(dialog.x + dialog.width / 2, 'centered where there is room').toBeCloseTo(backdrop.width / 2, 0);
+    }
+  }
 });
 
 // The indexer form by type: the API key hint and URL placeholder follow
@@ -258,11 +395,14 @@ test('indexer_form_copy_follows_its_kind', async ({ page }) => {
   await expect(torrentOnly).toHaveCount(4);
   await expect(seeders).toBeVisible();
   await expect(form.locator('input[name="is_private_tracker"]')).toBeVisible();
+  await expect(form.locator('input[name="whole_torrents"]')).toBeVisible();
 
   await kind.selectOption('newznab');
   await expect(hint).toContainText('its address');
   await expect(url).toHaveAttribute('placeholder', 'https://nzb.indexer.example/api');
-  for (const name of ['min_seeders', 'seed_ratio', 'seed_time_minutes', 'is_private_tracker']) {
+  for (const name of [
+    'min_seeders', 'seed_ratio', 'seed_time_minutes', 'is_private_tracker', 'whole_torrents',
+  ]) {
     await expect(form.locator(`input[name="${name}"]`), `${name} is a torrent's`).toBeHidden();
   }
   // What stays is what a usenet indexer has too.

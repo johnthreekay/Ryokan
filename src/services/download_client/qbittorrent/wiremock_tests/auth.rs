@@ -19,6 +19,32 @@ async fn test_returns_the_version_body() {
     assert_eq!(version, "v5.1.4");
 }
 
+/// A category qBittorrent drops is a warning beside the version. The
+/// client can be reached, so it is no error.
+#[tokio::test]
+async fn test_warns_of_a_category_qbittorrent_drops() {
+    use crate::services::download_client::split_test_warnings;
+    for (category, warns) in [
+        ("Anime/", true),
+        ("/anime", true),
+        ("a//b", true),
+        ("an\\ime", true),
+        ("tv/anime", false),
+        ("", false),
+    ] {
+        let (server, client) = super::fixture::new_with_category(category).await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("v5.3.0"))
+            .mount(&server)
+            .await;
+        let answer = client.test().await.expect("reachable");
+        let (version, warning) = split_test_warnings(&answer);
+        assert_eq!(version, "v5.3.0", "{category}");
+        assert_eq!(warning.is_some(), warns, "{category}: {answer}");
+    }
+}
+
 /// A server whose login and version endpoints answer as given.
 async fn server_answering(
     login: ResponseTemplate,
@@ -133,4 +159,50 @@ async fn protected_endpoint_403_triggers_reauth_then_retries_request() {
         result.is_ok(),
         "list_scoped should recover from a single 403 via re-auth: {result:?}"
     );
+}
+
+/// Which seeding limits can take a finished torrent before the import:
+/// those that remove it, at any ratio or within a day.
+#[tokio::test]
+async fn a_seeding_limit_that_removes_torrents_is_warned_about() {
+    let limits = |ratio: bool, minutes: Option<i64>, idle: Option<i64>, action: i64| {
+        serde_json::json!({
+            "max_ratio_enabled": ratio, "max_ratio": if ratio { 0 } else { -1 },
+            "max_seeding_time_enabled": minutes.is_some(),
+            "max_seeding_time": minutes.unwrap_or(-1),
+            "max_inactive_seeding_time_enabled": idle.is_some(),
+            "max_inactive_seeding_time": idle.unwrap_or(-1),
+            "max_ratio_act": action,
+        })
+    };
+    for (preferences, warns) in [
+        (limits(true, None, None, 3), true),
+        (limits(true, None, None, 1), true),
+        (limits(false, Some(0), None, 1), true),
+        (limits(false, None, Some(30), 3), true),
+        // Stopped, or super seeding.
+        (limits(true, None, None, 0), false),
+        (limits(true, None, None, 2), false),
+        // No limit, whatever the action.
+        (limits(false, None, None, 3), false),
+        // A week of seeding outlasts the import.
+        (limits(false, Some(10_080), None, 3), false),
+        // Not qBittorrent's preferences.
+        (serde_json::json!([]), false),
+    ] {
+        let (server, client) = super::fixture::new_fixture().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/app/preferences"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&preferences))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            client.settings_warning().await.is_some(),
+            warns,
+            "{preferences}"
+        );
+    }
+    // No answer to go by.
+    let (_server, client) = super::fixture::new_fixture().await;
+    assert_eq!(client.settings_warning().await, None);
 }

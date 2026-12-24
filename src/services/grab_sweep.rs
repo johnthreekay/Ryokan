@@ -6,7 +6,9 @@
 //! last posted selection (every file when none was posted), resumes the
 //! torrent, and records the grab like Confirm would. Best effort: a failure is
 //! logged and the row is deleted anyway, since a row left behind would match
-//! the in-flight dedup on every re-grab of the release.
+//! the in-flight dedup on every re-grab of the release. Except when the
+//! torrent runs and the database did not take its grab: the row stays, and the
+//! next pass records it.
 
 use std::time::Duration;
 
@@ -17,13 +19,23 @@ use crate::models::pending_grabs;
 /// about three and a half minutes.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
-/// One sweep pass. Returns how many rows it processed (committed or
+/// One sweep pass. Returns how many rows it finished (committed or
 /// dropped).
 pub async fn sweep_once(state: &AppState) -> Result<usize, String> {
     let expired = pending_grabs::list_expired(&state.db).await?;
-    let count = expired.len();
+    let mut count = 0;
     for row in expired {
-        auto_commit_row(state, &row).await;
+        if let Err(e) = auto_commit_row(state, &row).await {
+            tracing::warn!(
+                target: "ryokan::services::grab_sweep",
+                preview_id = %row.preview_id,
+                info_hash = %row.info_hash,
+                error = %e,
+                "the torrent runs but its grab could not be recorded; will retry on next tick"
+            );
+            continue;
+        }
+        count += 1;
         if let Err(e) = pending_grabs::delete(&state.db, &row.preview_id).await {
             tracing::warn!(
                 target: "ryokan::services::grab_sweep",
@@ -38,8 +50,9 @@ pub async fn sweep_once(state: &AppState) -> Result<usize, String> {
 }
 
 /// Best effort: failures are logged and swallowed so the caller deletes
-/// the row regardless.
-async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
+/// the row regardless. `Err` is the one it keeps the row for: the torrent
+/// was started and its grab is still to be recorded.
+async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) -> Result<(), String> {
     // A row that errored was already reported to the picker; the user decides
     // about that torrent on the Downloads page.
     if !row.error_message.is_empty() {
@@ -49,7 +62,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             info_hash = %row.info_hash,
             "evicted errored pending grab without auto-commit"
         );
-        return;
+        return Ok(());
     }
 
     // No metadata, no file list: leave the torrent as it is. Normal for a tab
@@ -61,7 +74,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             info_hash = %row.info_hash,
             "evicted pending grab without file list; no auto-commit possible"
         );
-        return;
+        return Ok(());
     }
 
     // The client the preview added the torrent to (stamped id, else the
@@ -79,7 +92,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             stamped_client_id = ?row.download_client_id,
             "download client not available; can't auto-commit expired pending grab"
         );
-        return;
+        return Ok(());
     };
 
     // An empty posted selection (the picker disables Confirm then) is a
@@ -103,7 +116,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             we_added_torrent = %row.we_added_torrent,
             "cancelled abandoned pending grab; the picker's last selection was empty"
         );
-        return;
+        return Ok(());
     }
 
     let files: Vec<crate::handlers::grab::PreviewFile> =
@@ -116,7 +129,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             info_hash = %row.info_hash,
             "pending grab had an empty file_list_json array; skipping auto-commit"
         );
-        return;
+        return Ok(());
     }
 
     // Ask whose download the release is by now
@@ -143,7 +156,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             info_hash = %row.info_hash,
             "abandoned pending grab not committed; the release is downloading for another series"
         );
-        return;
+        return Ok(());
     }
     let joins = held_by.is_some();
 
@@ -161,24 +174,32 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         Some(v) => v.clone(),
         None => (0..file_count).collect(),
     };
-    if let Some(sel) = selection.as_ref().filter(|_| !joins) {
-        let chosen: std::collections::HashSet<usize> = sel.iter().copied().collect();
-        let unwanted: Vec<usize> = (0..file_count).filter(|i| !chosen.contains(i)).collect();
-        if !unwanted.is_empty()
-            && let Err(e) = client
-                .set_file_wanted(&row.info_hash, &unwanted, false)
-                .await
-        {
-            tracing::warn!(
-                target: "ryokan::services::grab_sweep",
-                preview_id = %row.preview_id,
-                info_hash = %row.info_hash,
-                error = %e,
-                "auto-commit set_file_wanted(selection, false) failed; the unticked files may download too"
-            );
-        }
+    // Started on an earlier pass that could not record it. The client is left
+    // alone: the torrent may have been paused in it since, or other files
+    // chosen.
+    let started = pending_grabs::was_started(&row.preview_id, &wanted);
+    let (downloaded, skipped) =
+        crate::services::grab_commit::files_to_download(&state.db, row, &wanted, file_count).await;
+    if !joins
+        && !started
+        && !skipped.is_empty()
+        && let Err(e) = client
+            .set_file_wanted(&row.info_hash, &skipped, false)
+            .await
+    {
+        tracing::warn!(
+            target: "ryokan::services::grab_sweep",
+            preview_id = %row.preview_id,
+            info_hash = %row.info_hash,
+            error = %e,
+            "auto-commit set_file_wanted(selection, false) failed; the unticked files may download too"
+        );
     }
-    if let Err(e) = client.set_file_wanted(&row.info_hash, &wanted, true).await {
+    if !started
+        && let Err(e) = client
+            .set_file_wanted(&row.info_hash, &downloaded, true)
+            .await
+    {
         // No resume. qBit's paused add leaves every file at priority 0, so
         // resuming after this failure would run a torrent that downloads nothing,
         // and the row is about to go, so nothing would retry. (Deluge, Transmission
@@ -190,10 +211,10 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             error = %e,
             "auto-commit set_file_wanted(all=true) failed; skipping resume — user can recover from the Downloads page"
         );
-        return;
+        return Ok(());
     }
 
-    if let Err(e) = client.resume(&row.info_hash).await {
+    if !started && let Err(e) = client.resume(&row.info_hash).await {
         tracing::warn!(
             target: "ryokan::services::grab_sweep",
             preview_id = %row.preview_id,
@@ -201,8 +222,24 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
             error = %e,
             "auto-commit resume failed; torrent may remain paused"
         );
-        return;
+        return Ok(());
     }
+    // As Confirm does, for a torrent the preview found in the client.
+    if !started
+        && !row.we_added_torrent
+        && let Err(e) = client.take_over(&row.info_hash).await
+    {
+        tracing::warn!(
+            target: "ryokan::services::grab_sweep",
+            preview_id = %row.preview_id,
+            info_hash = %row.info_hash,
+            error = %e,
+            "auto-commit could not take the torrent over; no grab is recorded for it"
+        );
+        return Ok(());
+    }
+
+    pending_grabs::note_started(&row.preview_id, &wanted);
 
     // Library attribution for the files taken, as on the confirm path
     // (`selected_file_names` keeps the list in the client's order).
@@ -224,7 +261,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         &release_title,
         is_batch,
     )
-    .await;
+    .await?;
 
     tracing::info!(
         target: "ryokan::services::grab_sweep",
@@ -234,6 +271,7 @@ async fn auto_commit_row(state: &AppState, row: &pending_grabs::PendingGrab) {
         wanted_count = %wanted_count,
         "auto-committed abandoned pending grab; torrent is now downloading with the picker's selection"
     );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -243,7 +281,7 @@ mod tests {
     use crate::services::download_client::{
         AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
     };
-    use crate::test_support::{build_test_app_state, in_memory_pool};
+    use crate::test_support::{build_test_app_state, in_memory_pool, lockable_pool};
     use async_trait::async_trait;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -255,6 +293,7 @@ mod tests {
     struct RecordingClient {
         set_wanted_calls: Mutex<Vec<(String, Vec<usize>, bool)>>,
         resume_calls: Mutex<Vec<String>>,
+        take_over_calls: Mutex<Vec<String>>,
         delete_calls: Mutex<Vec<(String, bool)>>,
         set_wanted_fails: bool,
     }
@@ -286,6 +325,10 @@ mod tests {
         }
         async fn resume(&self, hash: &str) -> Result<(), String> {
             self.resume_calls.lock().unwrap().push(hash.to_string());
+            Ok(())
+        }
+        async fn take_over(&self, hash: &str) -> Result<(), String> {
+            self.take_over_calls.lock().unwrap().push(hash.to_string());
             Ok(())
         }
         async fn delete(&self, hash: &str, delete_files: bool) -> Result<(), String> {
@@ -532,6 +575,48 @@ mod tests {
         );
     }
 
+    /// The walkaway takes over a torrent that was in the client before the
+    /// picker opened, as Confirm does, and not one whose selection was empty.
+    #[tokio::test]
+    async fn sweep_takes_over_a_torrent_the_preview_did_not_add() {
+        for (we_added, selection, taken) in [(false, "[0]", 1), (true, "[0]", 0), (false, "[]", 0)]
+        {
+            let db = in_memory_pool().await;
+            pending_grabs::create(
+                &db,
+                "held",
+                "hash-held",
+                "rtorrent",
+                None,
+                None,
+                "{}",
+                we_added,
+                None,
+            )
+            .await
+            .unwrap();
+            pending_grabs::set_file_list(&db, "held", "[{\"name\":\"a.mkv\",\"size\":1}]")
+                .await
+                .unwrap();
+            pending_grabs::set_wanted_indices(&db, "held", selection)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE pending_grabs SET heartbeat_at = ?")
+                .bind(now_unix() - HEARTBEAT_TTL_SECS - 5)
+                .execute(&db)
+                .await
+                .unwrap();
+            let client = Arc::new(RecordingClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+            assert_eq!(sweep_once(&state).await.unwrap(), 1);
+            assert_eq!(
+                client.take_over_calls.lock().unwrap().len(),
+                taken,
+                "we_added={we_added} selection={selection}"
+            );
+        }
+    }
+
     /// The release became a grab's download while the picker was open. The
     /// walkaway asks whose it is before asking the client, as Confirm does:
     /// another series' download is left exactly as it is, and this series' own
@@ -556,7 +641,7 @@ mod tests {
             .unwrap();
             pending_grabs::create(
                 &db,
-                "picked",
+                "picked-held",
                 "hash-held",
                 "qbittorrent",
                 None,
@@ -569,12 +654,12 @@ mod tests {
             .unwrap();
             pending_grabs::set_file_list(
                 &db,
-                "picked",
+                "picked-held",
                 "[{\"name\":\"a.mkv\",\"size\":1},{\"name\":\"b.mkv\",\"size\":2},{\"name\":\"c.mkv\",\"size\":3}]",
             )
             .await
             .unwrap();
-            pending_grabs::set_wanted_indices(&db, "picked", "[1]")
+            pending_grabs::set_wanted_indices(&db, "picked-held", "[1]")
                 .await
                 .unwrap();
             sqlx::query("UPDATE pending_grabs SET heartbeat_at = ?")
@@ -603,14 +688,19 @@ mod tests {
                 assert_eq!(episodes, "[1]");
             }
             assert!(client.delete_calls.lock().unwrap().is_empty());
-            assert!(pending_grabs::get(&db, "picked").await.unwrap().is_none());
+            assert!(
+                pending_grabs::get(&db, "picked-held")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
     #[tokio::test]
     async fn sweep_cancels_an_abandoned_grab_whose_last_selection_was_empty() {
         // The picker posted `[]`: a cancel, which deletes the torrent this preview
-        // added and drops the row.
+        // added, leaves its files, and drops the row.
         let db = in_memory_pool().await;
         pending_grabs::create(
             &db,
@@ -642,8 +732,8 @@ mod tests {
         assert_eq!(sweep_once(&state).await.unwrap(), 1);
         assert_eq!(
             client.delete_calls.lock().unwrap().clone(),
-            vec![("hash-empty".to_string(), true)],
-            "the torrent this preview added is deleted with its data"
+            vec![("hash-empty".to_string(), false)],
+            "the torrent this preview added goes, the download folder stays"
         );
         assert!(client.set_wanted_calls.lock().unwrap().is_empty());
         assert!(client.resume_calls.lock().unwrap().is_empty());
@@ -843,5 +933,159 @@ mod tests {
         let count = sweep_once(&state).await.unwrap();
         assert_eq!(count, 1);
         assert!(pending_grabs::get(&db, "errored").await.unwrap().is_none());
+    }
+
+    /// A walkaway from a three-file pack with two files ticked. Returns the
+    /// series.
+    async fn walkaway(db: &sqlx::SqlitePool, preview_id: &str) -> i64 {
+        let series = crate::test_support::seed_series(db, 305, "Pack Series").await;
+        pending_grabs::create(
+            db,
+            preview_id,
+            "hash-pack",
+            "transmission",
+            None,
+            Some(series),
+            r#"{"title":"[Group] Pack Series - 01-03 [1080p]","is_batch":true}"#,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let files = [1, 2, 3].map(|n| {
+            let name = format!("[Group] Pack Series - {n:02} [1080p].mkv");
+            serde_json::json!({"name": name, "size": 1})
+        });
+        pending_grabs::set_file_list(db, preview_id, &serde_json::json!(files).to_string())
+            .await
+            .unwrap();
+        pending_grabs::set_wanted_indices(db, preview_id, "[0,1]")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pending_grabs SET heartbeat_at = 0")
+            .execute(db)
+            .await
+            .unwrap();
+        series
+    }
+
+    /// The database refuses every new grab, and only that.
+    async fn refuse_grabs(db: &sqlx::SqlitePool) {
+        sqlx::query(
+            "CREATE TRIGGER busy BEFORE INSERT ON grabbed_torrents \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn take_grabs(db: &sqlx::SqlitePool) {
+        sqlx::query("DROP TRIGGER busy").execute(db).await.unwrap();
+    }
+
+    async fn grabs(db: &sqlx::SqlitePool) -> Vec<(i64, String, String)> {
+        sqlx::query_as("SELECT series_id, state, episode_numbers FROM grabbed_torrents")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    /// The database was busy when the grab of a started torrent was to be
+    /// recorded. The next pass records it, and asks nothing of the client: the
+    /// torrent runs. Busy for that one write, and for the whole pass.
+    #[tokio::test]
+    async fn a_grab_a_busy_database_refused_is_recorded_on_the_next_pass() {
+        for whole_pass in [false, true] {
+            let id = format!("busy-{whole_pass}");
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = if whole_pass {
+                lockable_pool(dir.path()).await
+            } else {
+                in_memory_pool().await
+            };
+            let series = walkaway(&db, &id).await;
+            let client = Arc::new(RecordingClient::default());
+            let state = build_test_app_state(db.clone(), Some(client.clone()));
+
+            if whole_pass {
+                let writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+                assert_eq!(sweep_once(&state).await, Ok(0));
+                writer.rollback().await.unwrap();
+            } else {
+                refuse_grabs(&db).await;
+                assert_eq!(sweep_once(&state).await, Ok(0));
+                take_grabs(&db).await;
+            }
+            assert_eq!(grabs(&db).await, [], "{id}");
+            assert!(
+                pending_grabs::get(&db, &id).await.unwrap().is_some(),
+                "{id}: nothing else says that the running torrent is a grab"
+            );
+            assert_eq!(*client.resume_calls.lock().unwrap(), ["hash-pack"]);
+            let chosen = client.set_wanted_calls.lock().unwrap().clone();
+
+            assert_eq!(sweep_once(&state).await, Ok(1), "{id}");
+            assert_eq!(
+                grabs(&db).await,
+                [(series, "pending".to_string(), "[1,2]".to_string())],
+                "{id}"
+            );
+            assert!(pending_grabs::get(&db, &id).await.unwrap().is_none());
+            assert_eq!(
+                *client.resume_calls.lock().unwrap(),
+                ["hash-pack"],
+                "{id}: started once"
+            );
+            assert_eq!(*client.set_wanted_calls.lock().unwrap(), chosen, "{id}");
+        }
+    }
+
+    /// The picker was opened on the release again in between and left with
+    /// another file ticked: that one is what downloads and what is recorded.
+    #[tokio::test]
+    async fn a_selection_changed_since_the_refused_grab_reaches_the_client() {
+        let db = in_memory_pool().await;
+        let series = walkaway(&db, "repicked").await;
+        let client = Arc::new(RecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client.clone()));
+        refuse_grabs(&db).await;
+        assert_eq!(sweep_once(&state).await, Ok(0));
+        take_grabs(&db).await;
+        client.set_wanted_calls.lock().unwrap().clear();
+
+        pending_grabs::set_wanted_indices(&db, "repicked", "[2]")
+            .await
+            .unwrap();
+        assert_eq!(sweep_once(&state).await, Ok(1));
+        assert_eq!(
+            *client.set_wanted_calls.lock().unwrap(),
+            [
+                ("hash-pack".to_string(), vec![0, 1], false),
+                ("hash-pack".to_string(), vec![2], true),
+            ]
+        );
+        assert_eq!(
+            grabs(&db).await,
+            [(series, "pending".to_string(), "[3]".to_string())]
+        );
+    }
+
+    /// A grab that can never be recorded does not keep its preview, which
+    /// would hold the release's next grab up.
+    #[tokio::test]
+    async fn a_grab_for_a_series_that_is_gone_is_not_tried_again() {
+        let db = in_memory_pool().await;
+        walkaway(&db, "orphan").await;
+        sqlx::query("DELETE FROM series")
+            .execute(&db)
+            .await
+            .unwrap();
+        let client = Arc::new(RecordingClient::default());
+        let state = build_test_app_state(db.clone(), Some(client));
+
+        assert_eq!(sweep_once(&state).await, Ok(1));
+        assert_eq!(grabs(&db).await, []);
+        assert!(pending_grabs::get(&db, "orphan").await.unwrap().is_none());
     }
 }

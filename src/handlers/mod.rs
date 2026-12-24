@@ -19,8 +19,12 @@ pub mod wanted;
 
 pub mod api_keys;
 pub mod arr_auth;
+pub mod arr_files;
+pub mod arr_history;
 pub mod arr_queue;
 pub mod arr_shared;
+pub mod arr_system;
+mod arr_title_match;
 pub mod media;
 pub mod radarr_compat;
 pub mod scoped_auth;

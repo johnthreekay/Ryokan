@@ -5,7 +5,7 @@
 //! browser variants were flaky in Firefox.
 
 use axum::body::to_bytes;
-use axum::extract::{Form, State};
+use axum::extract::{Form, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 
@@ -14,8 +14,10 @@ use ryokan::handlers::settings::download_clients::{
     settings_download_clients_add_form, settings_download_clients_edit_form,
 };
 use ryokan::handlers::settings::indexers::{
-    IndexerStatelessTestForm, settings_indexers_edit_form, settings_indexers_test_stateless,
+    AddFormQuery, IndexerStatelessTestForm, settings_indexers_add_form,
+    settings_indexers_edit_form, settings_indexers_test_stateless,
 };
+use ryokan::handlers::settings::notifications::notifications_add_form;
 use ryokan::models::download_clients::{DownloadClientForm, insert as insert_dc};
 use ryokan::test_support::{build_test_app_state, in_memory_pool};
 
@@ -196,4 +198,49 @@ async fn indexer_edit_form_unknown_id_returns_200_with_error_partial() {
         html.contains("no longer exists") || html.contains("Failed to load"),
         "modal-error partial must explain the failure visibly; got: {html}"
     );
+}
+
+/// A second click on Add while the first is out waits in htmx's queue and
+/// is sent after it, saving a second row, so the button is off until the
+/// answer is in.
+#[tokio::test]
+async fn an_add_dialogs_button_is_off_while_its_save_is_out() {
+    let state = build_test_app_state(in_memory_pool().await, None);
+    let forms = [
+        (
+            "/settings/notifications/upsert",
+            notifications_add_form(State(state.clone())).await,
+        ),
+        (
+            "/settings/download-clients/upsert",
+            settings_download_clients_add_form(State(state.clone())).await,
+        ),
+        (
+            "/settings/indexers/upsert",
+            settings_indexers_add_form(State(state), Query(AddFormQuery { template: None })).await,
+        ),
+    ];
+    for (action, resp) in forms {
+        let body = to_bytes(resp.into_body(), 256 * 1024).await.unwrap();
+        assert_turns_its_button_off(std::str::from_utf8(&body).unwrap(), action);
+    }
+    // Drawn with its page, not fetched.
+    assert_turns_its_button_off(
+        include_str!("../templates/partials/settings/indexers.html"),
+        "/settings/direct-rss-feeds/upsert",
+    );
+}
+
+fn assert_turns_its_button_off(html: &str, action: &str) {
+    let form = html
+        .split("<form ")
+        .find(|form| form.contains(&format!("action=\"{action}\"")))
+        .unwrap_or_else(|| panic!("no form for {action}"));
+    let (tag, rest) = form.split_once('>').unwrap();
+    assert!(
+        tag.contains("hx-disable=\"find button[type=submit]\""),
+        "{action}: {tag}"
+    );
+    let inside = rest.split("</form>").next().unwrap();
+    assert!(inside.contains("<button type=\"submit\""), "{action}");
 }

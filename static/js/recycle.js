@@ -43,10 +43,50 @@ function recycleSetRowBusy(id, busy) {
     row.querySelectorAll('button').forEach(function (b) { b.disabled = busy; });
 }
 
+// What the whole bin holds, kept on the Empty button: a filter hides rows,
+// and Empty deletes those too.
+function recycleBinTotals() {
+    var btn = document.getElementById('recycle-empty-btn');
+    return {
+        entries: (btn && Number(btn.dataset.binEntries)) || 0,
+        bytes: (btn && Number(btn.dataset.binBytes)) || 0
+    };
+}
+
+function recycleSetBinTotals(entries, bytes) {
+    var btn = document.getElementById('recycle-empty-btn');
+    if (!btn) return;
+    btn.dataset.binEntries = String(Math.max(0, entries));
+    btn.dataset.binBytes = String(Math.max(0, bytes));
+}
+
+function recycleFailed(title, res) {
+    if (window.ryokanProxyTimeout(res)) {
+        recycleToast('warn', 'Still working on it', 'The connection timed out. Reload in a few minutes.');
+    } else {
+        recycleToast('error', title, (res.body && res.body.message) || ('HTTP ' + res.status));
+    }
+}
+
+// Part of the bin could not be deleted. What is still listed has to be read
+// again, so the page reloads and the toast is shown on the new one.
+function recycleReloadWithLeft(body) {
+    window.ryokanQueueToast({
+        kind: 'warn',
+        title: 'Not everything could be deleted',
+        body: body.message,
+        category: 'library',
+        sticky: true
+    });
+    window.location.reload();
+}
+
 // Drop a row (and its date section once empty), then recount.
 function recycleRemoveRow(id) {
     var row = document.getElementById('recycle-' + id);
     if (row) {
+        var bin = recycleBinTotals();
+        recycleSetBinTotals(bin.entries - 1, bin.bytes - (Number(row.getAttribute('data-bytes')) || 0));
         var section = row.closest('.recycle-group');
         row.remove();
         if (section && !section.querySelector('tbody tr')) section.remove();
@@ -60,21 +100,44 @@ function recycleRefreshSummary() {
     var bytes = 0;
     rows.forEach(function (r) { bytes += Number(r.getAttribute('data-bytes')) || 0; });
     var countEl = document.getElementById('recycle-total-entries');
+    var nounEl = document.getElementById('recycle-total-noun');
     var sizeEl = document.getElementById('recycle-total-size');
     if (countEl) countEl.textContent = String(count);
+    if (nounEl) nounEl.textContent = count === 1 ? 'item' : 'items';
     if (sizeEl) sizeEl.textContent = recycleHumanBytes(bytes);
     var emptyBtn = document.getElementById('recycle-empty-btn');
-    if (emptyBtn) emptyBtn.disabled = count === 0;
+    var binIsEmpty = recycleBinTotals().entries === 0;
+    if (emptyBtn) emptyBtn.disabled = binIsEmpty;
     if (count === 0) {
         var groups = document.getElementById('recycle-groups');
         if (!document.getElementById('recycle-empty-state') && groups) {
             var empty = document.createElement('div');
             empty.className = 'empty-state';
             empty.id = 'recycle-empty-state';
-            empty.innerHTML = '<p>The recycle bin is empty.</p>';
+            empty.innerHTML = binIsEmpty
+                ? '<p>The recycle bin is empty.</p>'
+                : '<p>Nothing matches these filters.</p>';
             groups.parentNode.insertBefore(empty, groups);
         }
     }
+}
+
+// Undo on a delete's toast, which stays while another page opens, restores
+// an item without this page's buttons. Drawn again, since the item can be one
+// the filter hides, which the totals count all the same.
+if (!window.__ryokanRecycleRestoredBound) {
+    window.__ryokanRecycleRestoredBound = true;
+    document.addEventListener('ryokan-recycle-restored', function () {
+        var list = document.getElementById('recycle-page');
+        if (!window.htmx || !list) return;
+        window.htmx.ajax('GET', window.location.pathname + window.location.search, {
+            source: list,
+            target: list,
+            select: '#recycle-page',
+            selectOOB: '#recycle-empty-btn',
+            swap: 'outerHTML'
+        });
+    });
 }
 
 function recycleRestore(id) {
@@ -87,7 +150,7 @@ function recycleRestore(id) {
                 recycleToast('success', 'Restored', res.body.message || 'Restored');
                 recycleRemoveRow(id);
             } else {
-                recycleToast('error', 'Restore failed', (res.body && res.body.message) || ('HTTP ' + res.status));
+                recycleFailed('Restore failed', res);
                 recycleSetRowBusy(id, false);
             }
         })
@@ -114,11 +177,13 @@ function recycleDeleteNow(id) {
         recycleSetRowBusy(id, true);
         return recyclePost('/api/library/recycle/' + encodeURIComponent(id) + '/purge')
             .then(function (res) {
-                if (res.body && res.body.ok) {
+                if (res.body && res.body.ok && res.body.left) {
+                    recycleReloadWithLeft(res.body);
+                } else if (res.body && res.body.ok) {
                     recycleToast('success', 'Deleted', res.body.message || 'Deleted permanently');
                     recycleRemoveRow(id);
                 } else {
-                    recycleToast('error', 'Delete failed', (res.body && res.body.message) || ('HTTP ' + res.status));
+                    recycleFailed('Delete failed', res);
                     recycleSetRowBusy(id, false);
                 }
             })
@@ -139,13 +204,13 @@ function recycleSetEmptyLabel(btn, text) {
 
 function recycleEmpty(btn) {
     if (recycleInFlight || !window.ryokanConfirm) return;
-    var countEl = document.getElementById('recycle-total-entries');
-    var sizeEl = document.getElementById('recycle-total-size');
-    var count = countEl ? countEl.textContent : '';
-    var size = sizeEl ? sizeEl.textContent : '';
+    var bin = recycleBinTotals();
+    var hidden = bin.entries - document.querySelectorAll('#recycle-groups tbody tr').length;
     window.ryokanConfirm({
         title: 'Empty recycle bin?',
-        body: 'Permanently delete every recycled item (' + count + ' item' + (count === '1' ? '' : 's') + ', ' + size + '). This cannot be undone.',
+        body: 'Permanently delete every recycled item (' + bin.entries + ' item' + (bin.entries === 1 ? '' : 's') + ', ' + recycleHumanBytes(bin.bytes) + ')'
+            + (hidden > 0 ? ', including ' + hidden + ' hidden item' + (hidden === 1 ? '' : 's') : '')
+            + '. This cannot be undone.',
         yesLabel: 'Empty recycle bin',
         noLabel: 'Cancel',
         danger: true
@@ -155,12 +220,15 @@ function recycleEmpty(btn) {
         if (btn) { btn.disabled = true; recycleSetEmptyLabel(btn, 'Emptying...'); }
         return recyclePost('/api/library/recycle/empty')
             .then(function (res) {
-                if (res.body && res.body.ok) {
+                if (res.body && res.body.ok && res.body.left) {
+                    recycleReloadWithLeft(res.body);
+                } else if (res.body && res.body.ok) {
                     recycleToast('success', 'Recycle bin emptied', res.body.message || '');
                     document.querySelectorAll('#recycle-groups .recycle-group').forEach(function (s) { s.remove(); });
+                    recycleSetBinTotals(0, 0);
                     recycleRefreshSummary();
                 } else {
-                    recycleToast('error', 'Empty failed', (res.body && res.body.message) || ('HTTP ' + res.status));
+                    recycleFailed('Empty failed', res);
                 }
             })
             .catch(function (e) {

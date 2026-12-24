@@ -673,3 +673,137 @@ async fn a_list_cut_short_by_a_failed_page_is_served_but_not_cached() {
     }
     jikan::reset_state_for_tests().await;
 }
+
+// ── episode cache: what a failed fetch falls back on ──────────────
+
+/// `seed_episode_cache`, last written past the TTL.
+async fn seed_expired_episode_cache(db: &sqlx::SqlitePool, mal_id: i64, count: i32) {
+    seed_episode_cache(db, mal_id, count).await;
+    sqlx::query("UPDATE episode_cache SET cached_at = datetime('now', '-8 days') WHERE mal_id = ?")
+        .bind(mal_id)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
+/// Episodes 1 to `count` as one page of Tenrai's list.
+fn episode_page(count: i32, title: &str) -> ResponseTemplate {
+    let page: Vec<serde_json::Value> = (1..=count)
+        .map(|n| json!({ "mal_id": n, "title": format!("{title} {n}"), "aired": null }))
+        .collect();
+    ResponseTemplate::new(200).set_body_json(json!({ "data": page }))
+}
+
+#[tokio::test]
+async fn a_failed_fetch_serves_the_last_list_however_old() {
+    // Past its TTL the list is asked for again, and only an answer may
+    // replace it. A later page that fails leaves the pages before it new
+    // and the rest as they were.
+    let _gate = ENV_LOCK.lock().await;
+    jikan::reset_state_for_tests().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/anime/4385/episodes"))
+        .and(query_param("page", "1"))
+        .respond_with(episode_page(100, "Fresh"))
+        .mount(&mock)
+        .await;
+    // Everything else: page 2, and every page of the other two.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    seed_expired_episode_cache(&db, 4385, 150).await;
+    seed_expired_episode_cache(&db, 4386, 150).await;
+    sqlx::query(
+        "INSERT INTO episode_cache (mal_id, episode_number, title, aired, cached_at) \
+         VALUES (4387, 0, '__RYOKAN_EMPTY__', '', datetime('now', '-8 days'))",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+
+    for (mal_id, first) in [(4385, "Fresh 1"), (4386, "Cached 1")] {
+        let detail = detail_with(mal_id, 150, "FINISHED");
+        let (eps, answered) = jikan::fetch_episode_list_for_detail(&db, &detail).await;
+        assert!(!answered, "{mal_id}");
+        assert_eq!(eps.len(), 150, "{mal_id}");
+        assert_eq!(eps[&1].title, first);
+        assert_eq!(eps[&150].title, "Cached 150");
+        assert_eq!(jikan::fetch_episode_titles(&db, mal_id).await.len(), 150);
+        assert_eq!(
+            episode_cache_rows(&db, mal_id).await[0].1,
+            "Cached 1",
+            "the cut-short list is not stored"
+        );
+    }
+    // "MAL lists none" is no list to fall back on.
+    let (eps, answered) =
+        jikan::fetch_episode_list_for_detail(&db, &detail_with(4387, 12, "FINISHED")).await;
+    assert!(eps.is_empty() && !answered);
+
+    unsafe {
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    jikan::reset_state_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_sequel_that_fails_does_not_cost_the_list_its_later_episodes() {
+    // AniList's 24 episodes are two MAL entries of 12. The first answers,
+    // then either the request for its sequel or the sequel's own list
+    // fails. Stored as it stood, the first twelve would be a finished
+    // entry's whole list for seven days.
+    let _gate = ENV_LOCK.lock().await;
+    for relations_answer in [false, true] {
+        jikan::reset_state_for_tests().await;
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/anime/4388/episodes"))
+            .respond_with(episode_page(12, "Fresh"))
+            .mount(&mock)
+            .await;
+        if relations_answer {
+            Mock::given(method("GET"))
+                .and(path("/anime/4388/relations"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": [{
+                    "relation": "Sequel",
+                    "entry": [{ "mal_id": 4389, "type": "anime", "name": "Part 2", "url": "" }]
+                }] })))
+                .mount(&mock)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&mock)
+            .await;
+        unsafe {
+            std::env::set_var("JIKAN_API_BASE", mock.uri());
+        }
+        let detail = detail_with(4388, 24, "FINISHED");
+
+        let db = in_memory_pool().await;
+        seed_expired_episode_cache(&db, 4388, 24).await;
+        let (eps, answered) = jikan::fetch_episode_list_for_detail(&db, &detail).await;
+        assert!(!answered);
+        assert_eq!(eps.len(), 24);
+        assert_eq!(eps[&12].title, "Fresh 12");
+        assert_eq!(eps[&24].title, "Cached 24");
+        assert_eq!(episode_cache_rows(&db, 4388).await.len(), 24);
+
+        // With no longer list to lose, the first entry's is stored.
+        let db = in_memory_pool().await;
+        let (eps, _) = jikan::fetch_episode_list_for_detail(&db, &detail).await;
+        assert_eq!(eps.len(), 12);
+        assert_eq!(episode_cache_rows(&db, 4388).await.len(), 12);
+    }
+
+    unsafe {
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    jikan::reset_state_for_tests().await;
+}

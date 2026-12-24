@@ -5,6 +5,8 @@
 use axum::{Json, http::StatusCode};
 
 use crate::AppState;
+use crate::handlers::arr_files::series_path;
+use crate::handlers::arr_shared::{self, alternate_titles};
 use crate::models::{config, metadata_cache, series};
 use crate::services::{anibridge, anilist, media, own_season};
 
@@ -47,6 +49,7 @@ pub(super) async fn cached_detail_for(
 }
 
 /// The ids the shim reports for one series.
+#[derive(Clone, Copy)]
 pub(super) struct ShimIds {
     pub tvdb_id: i64,
     pub tvdb_season: i32,
@@ -79,6 +82,77 @@ pub(super) async fn shim_ids(
     }
 }
 
+/// A library row and the ids every route of the shim reports it by.
+pub(super) struct LibraryRow {
+    pub series: series::Series,
+    pub ids: ShimIds,
+}
+
+impl LibraryRow {
+    async fn of(series: series::Series, stored: Option<(i64, i32)>) -> Self {
+        let ids = shim_ids(stored, series.anilist_id, series.mal_id).await;
+        Self { series, ids }
+    }
+
+    /// As `/series` lists it.
+    pub(super) async fn resource(
+        &self,
+        db: &sqlx::SqlitePool,
+        cfg: &config::Config,
+    ) -> SonarrSeries {
+        let detail = cached_detail_for(db, self.series.id).await;
+        build_sonarr_series_from_tracked(db, &self.series, detail.as_ref(), self.ids, cfg).await
+    }
+}
+
+pub(super) async fn library_rows(db: &sqlx::SqlitePool) -> Result<Vec<LibraryRow>, sqlx::Error> {
+    // Without the mappings a row with no stored TVDB id has none.
+    anibridge::ensure_loaded().await;
+    let stored = series::all_tvdb_ids(db).await.unwrap_or_default();
+    let mut rows = Vec::new();
+    for series in series::get_all(db).await? {
+        let ids = stored.get(&series.id).copied();
+        rows.push(LibraryRow::of(series, ids).await);
+    }
+    Ok(rows)
+}
+
+pub(super) async fn library_row(
+    db: &sqlx::SqlitePool,
+    id: i64,
+) -> Result<Option<LibraryRow>, sqlx::Error> {
+    anibridge::ensure_loaded().await;
+    let Some(series) = series::get_by_id(db, id).await? else {
+        return Ok(None);
+    };
+    let stored = series::tvdb_ids(db, id).await.ok().flatten();
+    Ok(Some(LibraryRow::of(series, stored).await))
+}
+
+fn title_of(s: &series::Series) -> &str {
+    if s.title.is_empty() {
+        &s.title_romaji
+    } else {
+        &s.title
+    }
+}
+
+/// The page of a library row. Seerr and the dashboards link a series as
+/// `<address>/series/<titleSlug>`, which is where Ryokan has it.
+fn title_slug(row_id: i64) -> String {
+    row_id.to_string()
+}
+
+fn poster_images(row_id: i64, cover_url: &str) -> Vec<SonarrImage> {
+    let poster = arr_shared::poster(row_id, cover_url);
+    let image = |(url, remote_url)| SonarrImage {
+        cover_type: "poster".to_string(),
+        url,
+        remote_url,
+    };
+    poster.map(image).into_iter().collect()
+}
+
 /// Look up anime by TVDB id through the anibridge TVDB index. There is no
 /// TMDB fallback: a TVDB id equal to some anime's TMDB id would add the
 /// wrong show.
@@ -94,6 +168,7 @@ pub(super) async fn lookup_by_external_id(
     anibridge::require_loaded().await?;
 
     let season_entries = anibridge::lookup_tvdb_seasons(tvdb_id).await;
+    let season_numbers = anibridge::season_numbers(tvdb_id).await;
 
     if season_entries.is_empty() {
         tracing::warn!(
@@ -127,16 +202,13 @@ pub(super) async fn lookup_by_external_id(
         .map(|d| d.cover_url.clone())
         .unwrap_or_default();
 
-    // Build a seasons array — one season per anibridge entry. Season 0
-    // is the show's Specials and is listed as such, as Sonarr does.
+    // Seerr requests a season by sending this list back with it marked, so
+    // a season TMDB numbers and TVDB doesn't has to be in it. Season 0 is
+    // the show's Specials and is listed as such, as Sonarr does.
     let mut seasons = Vec::new();
-    for (season_num, _ids) in &season_entries {
-        let sn = *season_num;
-        if seasons.iter().any(|s: &SonarrSeason| s.season_number == sn) {
-            continue;
-        }
+    for season_number in season_numbers {
         seasons.push(SonarrSeason {
-            season_number: sn,
+            season_number,
             monitored: false,
             statistics: SonarrSeasonStats {
                 episode_file_count: 0,
@@ -165,15 +237,13 @@ pub(super) async fn lookup_by_external_id(
             ..Default::default()
         },
     );
-    let path = if cfg.media_root.is_empty() {
-        format!("/media/{folder}")
-    } else {
-        format!("{}/{folder}", cfg.media_root)
-    };
+    let path = series_path(cfg, &folder);
 
     let result = SonarrSeries {
         id: 0,
         title: show_title.clone(),
+        alternate_titles: Vec::new(),
+        ended: false,
         sort_title: show_title.to_lowercase(),
         status: show_detail
             .as_ref()
@@ -185,6 +255,7 @@ pub(super) async fn lookup_by_external_id(
         images: vec![SonarrImage {
             cover_type: "poster".to_string(),
             url: show_cover.clone(),
+            remote_url: show_cover.clone(),
         }],
         remote_poster: show_cover,
         seasons,
@@ -206,7 +277,6 @@ pub(super) async fn lookup_by_external_id(
         clean_title: show_title
             .to_lowercase()
             .replace(|c: char| !c.is_alphanumeric(), ""),
-        imdb_id: String::new(),
         title_slug: format!("ryokan-tvdb-{}", tvdb_id),
         certification: String::new(),
         genres: vec!["Anime".to_string()],
@@ -272,17 +342,13 @@ pub(super) async fn build_sonarr_series_from_search(
         )
     });
 
-    let on_disk = if is_in_library {
+    let (on_disk, size_on_disk) = if is_in_library {
         episodes_on_disk(db, cfg, internal_id, &folder_name, total_eps).await
     } else {
-        0
+        (0, 0)
     };
 
-    let path = if cfg.media_root.is_empty() {
-        format!("/media/{}", folder_name)
-    } else {
-        format!("{}/{}", cfg.media_root, folder_name)
-    };
+    let path = series_path(cfg, &folder_name);
 
     let monitored = db_series
         .map(|s| s.monitor_mode_enum().monitors_own_episodes())
@@ -291,7 +357,9 @@ pub(super) async fn build_sonarr_series_from_search(
     SonarrSeries {
         id: internal_id,
         title: title.to_string(),
+        alternate_titles: Vec::new(),
         sort_title: title.to_lowercase(),
+        ended: has_ended(&r.status),
         status: map_status(&r.status),
         overview: String::new(),
         network: String::new(),
@@ -299,6 +367,7 @@ pub(super) async fn build_sonarr_series_from_search(
         images: vec![SonarrImage {
             cover_type: "poster".to_string(),
             url: r.cover_url.clone(),
+            remote_url: r.cover_url.clone(),
         }],
         remote_poster: r.cover_url.clone(),
         seasons: vec![SonarrSeason {
@@ -308,7 +377,7 @@ pub(super) async fn build_sonarr_series_from_search(
                 episode_file_count: on_disk,
                 episode_count: total_eps,
                 total_episode_count: total_eps,
-                size_on_disk: 0,
+                size_on_disk,
                 percent_of_episodes: if total_eps > 0 {
                     (on_disk as f64 / total_eps as f64) * 100.0
                 } else {
@@ -333,8 +402,10 @@ pub(super) async fn build_sonarr_series_from_search(
         clean_title: title
             .to_lowercase()
             .replace(|c: char| !c.is_alphanumeric(), ""),
-        imdb_id: String::new(),
-        title_slug: format!("ryokan-{}", r.id),
+        title_slug: match db_series {
+            Some(s) => title_slug(s.id),
+            None => format!("ryokan-{}", r.id),
+        },
         certification: String::new(),
         genres: vec!["Anime".to_string()],
         tags: vec![],
@@ -347,7 +418,7 @@ pub(super) async fn build_sonarr_series_from_search(
             episode_file_count: on_disk,
             episode_count: total_eps,
             total_episode_count: total_eps,
-            size_on_disk: 0,
+            size_on_disk,
             percent_of_episodes: if total_eps > 0 {
                 (on_disk as f64 / total_eps as f64) * 100.0
             } else {
@@ -361,20 +432,23 @@ pub(super) async fn build_sonarr_series_from_search(
 /// counts them: each episode once, a multi-episode file for each it holds,
 /// no other season's file (`services::own_season`), nothing past the count.
 /// Seerr compares this with the episode count to call a season available.
+/// With it, the bytes of those files.
 async fn episodes_on_disk(
     db: &sqlx::SqlitePool,
     cfg: &config::Config,
     series_id: i64,
     folder_name: &str,
     total_eps: i32,
-) -> i32 {
+) -> (i32, i64) {
     let files = media::scan_series_folder(&cfg.media_root, folder_name).await;
-    own_season::read_files(db, series_id, i64::from(total_eps), files)
-        .await
+    let read = own_season::read_files(db, series_id, i64::from(total_eps), files).await;
+    let episodes = read
         .shown_episodes()
         .into_iter()
         .filter(|ep| total_eps <= 0 || *ep <= total_eps)
-        .count() as i32
+        .count() as i32;
+    let bytes: u64 = read.shown().map(|file| file.size_bytes).sum();
+    (episodes, i64::try_from(bytes).unwrap_or(0))
 }
 
 pub(super) async fn build_sonarr_series_from_tracked(
@@ -385,33 +459,22 @@ pub(super) async fn build_sonarr_series_from_tracked(
     cfg: &config::Config,
 ) -> SonarrSeries {
     let total_eps = s.episodes.unwrap_or(0).max(0);
-    let on_disk = episodes_on_disk(db, cfg, s.id, &s.folder_name, total_eps).await;
+    let (on_disk, size_on_disk) = episodes_on_disk(db, cfg, s.id, &s.folder_name, total_eps).await;
     let monitored = s.monitor_mode_enum().monitors_own_episodes();
-
-    let path = if cfg.media_root.is_empty() {
-        format!("/media/{}", s.folder_name)
-    } else {
-        format!("{}/{}", cfg.media_root, s.folder_name)
-    };
-
-    let title = if !s.title.is_empty() {
-        &s.title
-    } else {
-        &s.title_romaji
-    };
+    let path = series_path(cfg, &s.folder_name);
+    let title = title_of(s);
 
     SonarrSeries {
         id: s.id,
         title: title.to_string(),
+        alternate_titles: alternate_titles(title, s, detail),
         sort_title: title.to_lowercase(),
+        ended: has_ended(&s.status),
         status: map_status(&s.status),
         overview: String::new(),
         network: String::new(),
         air_time: String::new(),
-        images: vec![SonarrImage {
-            cover_type: "poster".to_string(),
-            url: s.cover_url.clone(),
-        }],
+        images: poster_images(s.id, &s.cover_url),
         remote_poster: s.cover_url.clone(),
         seasons: vec![SonarrSeason {
             season_number: ids.tvdb_season,
@@ -420,7 +483,7 @@ pub(super) async fn build_sonarr_series_from_tracked(
                 episode_file_count: on_disk,
                 episode_count: total_eps,
                 total_episode_count: total_eps,
-                size_on_disk: 0,
+                size_on_disk,
                 percent_of_episodes: if total_eps > 0 {
                     (on_disk as f64 / total_eps as f64) * 100.0
                 } else {
@@ -445,8 +508,7 @@ pub(super) async fn build_sonarr_series_from_tracked(
         clean_title: title
             .to_lowercase()
             .replace(|c: char| !c.is_alphanumeric(), ""),
-        imdb_id: String::new(),
-        title_slug: format!("ryokan-{}", s.anilist_id),
+        title_slug: title_slug(s.id),
         certification: String::new(),
         genres: vec!["Anime".to_string()],
         tags: vec![],
@@ -459,7 +521,7 @@ pub(super) async fn build_sonarr_series_from_tracked(
             episode_file_count: on_disk,
             episode_count: total_eps,
             total_episode_count: total_eps,
-            size_on_disk: 0,
+            size_on_disk,
             percent_of_episodes: if total_eps > 0 {
                 (on_disk as f64 / total_eps as f64) * 100.0
             } else {
@@ -467,6 +529,10 @@ pub(super) async fn build_sonarr_series_from_tracked(
             },
         },
     }
+}
+
+fn has_ended(anilist_status: &str) -> bool {
+    map_status(anilist_status) == "ended"
 }
 
 pub(super) fn map_status(anilist_status: &str) -> String {
@@ -480,15 +546,13 @@ pub(super) fn map_status(anilist_status: &str) -> String {
 /// A minimal series for a TVDB id the mappings don't have, so Seerr goes on
 /// to the add step, which falls back to an AniList title search.
 pub(super) fn build_stub_series(tvdb_id: i64, cfg: &config::Config) -> SonarrSeries {
-    let path = if cfg.media_root.is_empty() {
-        "/media/Unknown".to_string()
-    } else {
-        format!("{}/Unknown", cfg.media_root)
-    };
+    let path = series_path(cfg, "Unknown");
 
     SonarrSeries {
         id: 0,
         title: format!("TVDB:{}", tvdb_id),
+        alternate_titles: Vec::new(),
+        ended: false,
         sort_title: format!("tvdb:{}", tvdb_id),
         status: "continuing".to_string(),
         overview: String::new(),
@@ -522,7 +586,6 @@ pub(super) fn build_stub_series(tvdb_id: i64, cfg: &config::Config) -> SonarrSer
         first_aired: String::new(),
         series_type: "anime".to_string(),
         clean_title: String::new(),
-        imdb_id: String::new(),
         title_slug: format!("tvdb-{}", tvdb_id),
         certification: String::new(),
         genres: vec!["Anime".to_string()],

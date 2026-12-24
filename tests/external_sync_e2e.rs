@@ -305,7 +305,7 @@ async fn watch_list_sync_flips_auth_failed_on_400_invalid_token_response() {
 async fn watch_list_sync_emits_relink_notification_only_on_false_to_true_transition() {
     let _gate = ENV_LOCK.lock().await;
     use async_trait::async_trait;
-    use ryokan::services::notifications::{NotificationEvent, NotificationProvider};
+    use ryokan::services::notifications::{NotificationEvent, NotificationProvider, SendError};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -325,7 +325,7 @@ async fn watch_list_sync_emits_relink_notification_only_on_false_to_true_transit
         fn kind(&self) -> &'static str {
             "test"
         }
-        async fn send(&self, _event: &NotificationEvent) -> Result<(), String> {
+        async fn send(&self, _event: &NotificationEvent) -> Result<(), SendError> {
             self.sent.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -557,4 +557,391 @@ async fn watch_list_sync_clears_auth_failed_flag_on_successful_tick() {
         std::env::remove_var("RYOKAN_ANILIST_API_BASE");
     }
     anilist::reset_state_for_tests();
+}
+
+/// One list entry of [`mount_watch_list`]: `(AniList id, updatedAt)`.
+type Listed = (i64, i64);
+
+/// A Watching list of `listed`, and a detail batch that answers with the
+/// `known` ids only.
+async fn mount_watch_list(mock: &MockServer, listed: &[Listed], known: &[i64]) {
+    mock.reset().await;
+    let entries: Vec<serde_json::Value> = listed
+        .iter()
+        .map(|(id, updated_at)| {
+            json!({
+                "mediaId": id,
+                "status": "CURRENT",
+                "progress": 0,
+                "score": 0,
+                "updatedAt": updated_at,
+                "notes": "",
+                "customLists": {}
+            })
+        })
+        .collect();
+    let mut list = media_list_collection_response();
+    list["data"]["MediaListCollection"]["lists"][0]["entries"] = json!(entries);
+    let media: Vec<serde_json::Value> = known
+        .iter()
+        .map(|id| {
+            let mut node = page_media_response()["data"]["Page"]["media"][0].clone();
+            node["id"] = json!(id);
+            node["idMal"] = json!(null);
+            node["title"]["romaji"] = json!(format!("Entry {id}"));
+            node["title"]["english"] = json!(format!("Entry {id}"));
+            node["coverImage"] = json!({ "large": null, "extraLarge": null });
+            node["bannerImage"] = json!(null);
+            node
+        })
+        .collect();
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("MediaListCollection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(list))
+        .mount(mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Page(perPage"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "data": { "Page": { "media": media } } })),
+        )
+        .mount(mock)
+        .await;
+}
+
+/// An entry that failed is tried again by the next delta pass, though the
+/// cursor has moved past it. The entries that didn't fail stay behind the
+/// cursor: a series removed from the library in between is not added again
+/// by the retry.
+#[tokio::test]
+async fn a_failed_entry_is_retried_by_the_next_delta_pass_and_nothing_else_is() {
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    let mock = MockServer::start().await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    external_accounts::link(
+        &db,
+        LinkRequest {
+            provider: PROVIDER_ANILIST.to_string(),
+            provider_user_id: "42".to_string(),
+            username: "e2e_user".to_string(),
+            access_token: "fake-al-access-token".to_string(),
+            refresh_token: String::new(),
+            access_token_expires_at: None,
+            score_format: "POINT_10".to_string(),
+        },
+    )
+    .await
+    .expect("seed external account");
+
+    const FAILS: i64 = 999;
+    const FINE: i64 = 1000;
+    let listed = [(FAILS, 1_700_000_000), (FINE, 1_700_000_500)];
+    mount_watch_list(&mock, &listed, &[FINE]).await;
+    let first = external_sync::tick_once(&state).await.expect("first pass");
+    assert!(
+        first.contains("created 1") && first.contains("failed 1"),
+        "{first}"
+    );
+    let stamped = external_accounts::get_current(&db)
+        .await
+        .unwrap()
+        .unwrap()
+        .list_last_synced_at;
+    assert!(
+        stamped.is_some_and(|t| t > 1_700_000_500),
+        "Settings shows this as the last sync"
+    );
+
+    let fine = series::get_by_anilist_id(&db, FINE).await.unwrap().unwrap();
+    series::remove(&db, fine.id).await.expect("remove series");
+
+    mount_watch_list(&mock, &listed, &[FAILS, FINE]).await;
+    anilist::reset_state_for_tests();
+    let second = external_sync::tick_once(&state).await.expect("second pass");
+    let retried = series::get_by_anilist_id(&db, FAILS).await.unwrap();
+    let removed = series::get_by_anilist_id(&db, FINE).await.unwrap();
+    let third = external_sync::tick_once(&state).await.expect("third pass");
+    let unchanged = series::get_by_anilist_id(&db, FAILS).await.unwrap();
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    assert!(
+        retried.is_some(),
+        "the entry that failed was not retried; first: {first}; second: {second}"
+    );
+    assert!(second.contains("[delta]"), "{second}");
+    assert!(removed.is_none(), "added a removed series again: {second}");
+    assert!(third.contains("kept 0"), "retried once it is in: {third}");
+    assert_eq!(
+        unchanged.map(|row| row.monitor_mode).as_deref(),
+        Some(MonitorMode::All.as_str()),
+        "read as taken off the list: {third}"
+    );
+}
+
+/// A Plan to Watch entry the AniList mappings don't have yet is added from
+/// MAL data. When the MAL provider throttles that, the next delta pass
+/// tries the entry again. `tick_once` can't run a MAL list here (its address
+/// is fixed), so this drives the steps it takes.
+#[tokio::test]
+async fn a_mal_entry_the_provider_throttled_is_added_by_the_next_delta_pass() {
+    use external_sync::{FailedEntries, NormalizedStatus, SyncEntry};
+    let _gate = ENV_LOCK.lock().await;
+    ryokan::services::jikan::reset_state_for_tests().await;
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).set_body_string("Too Many Requests"))
+        .mount(&mock)
+        .await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", "http://127.0.0.1:9");
+        std::env::set_var("RYOKAN_KITSU_API_BASE", "http://127.0.0.1:9");
+        std::env::set_var("JIKAN_API_BASE", mock.uri());
+    }
+
+    const MAL_ID: i64 = 7_930_001;
+    let list = || {
+        vec![SyncEntry {
+            provider: external_accounts::PROVIDER_MAL.to_string(),
+            provider_media_id: MAL_ID,
+            anilist_id: -MAL_ID,
+            status: NormalizedStatus::Planning,
+            progress: 0,
+            score: 0.0,
+            updated_at: 1_700_000_000,
+            custom_lists: Vec::new(),
+            hidden: false,
+        }]
+    };
+    let listed = std::collections::HashSet::from([MAL_ID]);
+    let prefs = external_accounts::ImportPreferences {
+        import_watching: true,
+        import_planning: true,
+        import_paused: false,
+        import_dropped: false,
+        import_completed: false,
+        skip_already_watched: false,
+    };
+    let db = in_memory_pool().await;
+    let first_at = 1_700_000_600;
+    let mut failed = FailedEntries::default();
+    let first = external_sync::merge_jikan_fallback_entries(&db, &list(), &prefs, None).await;
+    failed.record_pass(&listed, &list(), &first, first_at);
+
+    mock.reset().await;
+    ryokan::services::jikan::reset_state_for_tests().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/anime/{MAL_ID}/full")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": {
+            "mal_id": MAL_ID,
+            "title": "Announced Show",
+            "type": "TV",
+            "status": "Not yet aired",
+            "relations": []
+        } })))
+        .mount(&mock)
+        .await;
+    let next_at = first_at + 900;
+    let kept = external_sync::drop_entries_before_cursor(list(), Some(first_at), &failed, next_at);
+    let second = external_sync::merge_jikan_fallback_entries(&db, &kept, &prefs, None).await;
+    failed.record_pass(&listed, &kept, &second, next_at);
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+        std::env::remove_var("RYOKAN_KITSU_API_BASE");
+        std::env::remove_var("JIKAN_API_BASE");
+    }
+    ryokan::services::jikan::reset_state_for_tests().await;
+    assert_eq!((first.created, first.failed.len()), (0, 1), "{first:?}");
+    assert_eq!((second.created, second.failed.len()), (1, 0), "{second:?}");
+    assert_eq!(failed, FailedEntries::default(), "it is in: nothing left");
+}
+
+/// Updated after every pass a test runs, so a delta keeps the entry.
+const JUST_EDITED: i64 = 4_000_000_000;
+
+/// The entry of [`media_list_collection_response`] with `status`, filed in
+/// the custom list "Airing". With "Hide from status lists" ticked, AniList
+/// returns it in that list's bucket alone.
+fn list_with_a_custom_list(status: &str, hidden: bool) -> serde_json::Value {
+    let entry = json!({
+        "mediaId": 999,
+        "status": status,
+        "progress": 5,
+        "score": 8.5,
+        "updatedAt": JUST_EDITED,
+        "notes": "",
+        "customLists": { "Airing": true }
+    });
+    let mut list = media_list_collection_response();
+    list["data"]["MediaListCollection"]["lists"] = json!([
+        { "name": "Airing", "isCustomList": true, "entries": [entry] },
+        {
+            "name": "Watching",
+            "isCustomList": false,
+            "entries": if hidden { json!([]) } else { json!([entry]) }
+        },
+    ]);
+    list
+}
+
+/// Has `mock` serve `list` as the user's list from here on.
+async fn serve_list(mock: &MockServer, list: serde_json::Value) {
+    mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("MediaListCollection"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(list))
+        .mount(mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Page(perPage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page_media_response()))
+        .mount(mock)
+        .await;
+    anilist::reset_state_for_tests();
+}
+
+async fn link_anilist(db: &sqlx::SqlitePool) {
+    external_accounts::link(
+        db,
+        LinkRequest {
+            provider: PROVIDER_ANILIST.to_string(),
+            provider_user_id: "42".to_string(),
+            username: "e2e_user".to_string(),
+            access_token: "fake-al-access-token".to_string(),
+            refresh_token: String::new(),
+            access_token_expires_at: None,
+            score_format: "POINT_10".to_string(),
+        },
+    )
+    .await
+    .expect("seed external account");
+}
+
+/// The monitor mode of the series of AniList id 999, `None` when it isn't
+/// in the library.
+async fn mode_of_999(db: &sqlx::SqlitePool) -> Option<String> {
+    series::get_by_anilist_id(db, 999)
+        .await
+        .unwrap()
+        .map(|row| row.monitor_mode)
+}
+
+/// A series in the library whose entry the user hides from the status lists
+/// follows the entry as before. Only taking it off the list is a removal.
+#[tokio::test]
+async fn hiding_an_entry_from_the_status_lists_is_not_a_removal() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    link_anilist(&db).await;
+    let all = Some(MonitorMode::All.as_str().to_string());
+    let none = Some(MonitorMode::None.as_str().to_string());
+
+    serve_list(&mock, media_list_collection_response()).await;
+    external_sync::tick_once(&state).await.expect("first sync");
+    let added = mode_of_999(&db).await;
+
+    // "Sync now", a full pass: the one that looks for removals.
+    serve_list(&mock, list_with_a_custom_list("CURRENT", true)).await;
+    let hidden = external_sync::tick_once_or_busy(&state).await.unwrap();
+    let while_hidden = mode_of_999(&db).await;
+
+    serve_list(&mock, list_with_a_custom_list("DROPPED", true)).await;
+    let dropped = external_sync::tick_once(&state).await.unwrap();
+    let after_drop = mode_of_999(&db).await;
+
+    serve_list(&mock, list_with_a_custom_list("CURRENT", true)).await;
+    external_sync::tick_once(&state).await.unwrap();
+    let watched_again = mode_of_999(&db).await;
+
+    let mut gone = list_with_a_custom_list("CURRENT", true);
+    gone["data"]["MediaListCollection"]["lists"][0]["entries"] = json!([]);
+    serve_list(&mock, gone).await;
+    let removed = external_sync::tick_once_or_busy(&state).await.unwrap();
+    let after_removal = mode_of_999(&db).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    assert_eq!(added, all);
+    assert_eq!(while_hidden, all, "{hidden}");
+    assert!(hidden.contains("removed-from-list 0"), "{hidden}");
+    assert!(hidden.contains("hidden 0"), "none was left out: {hidden}");
+    assert!(dropped.contains("[delta]"), "{dropped}");
+    assert_eq!(after_drop, none, "{dropped}");
+    assert_eq!(watched_again, all);
+    assert_eq!(after_removal, none, "{removed}");
+}
+
+/// An entry hidden from the status lists never adds its series, whatever
+/// starts the pass. Shown again, it is added like a new one.
+#[tokio::test]
+async fn an_entry_hidden_from_the_status_lists_adds_nothing_until_it_is_shown() {
+    let _gate = ENV_LOCK.lock().await;
+    let mock = MockServer::start().await;
+    unsafe {
+        std::env::set_var("RYOKAN_ANILIST_API_BASE", mock.uri());
+    }
+    let db = in_memory_pool().await;
+    let state = build_test_app_state(db.clone(), None);
+    link_anilist(&db).await;
+
+    serve_list(&mock, list_with_a_custom_list("CURRENT", true)).await;
+    let first = external_sync::tick_once(&state).await.expect("first sync");
+    let delta = external_sync::tick_once(&state).await.expect("delta");
+    let full = external_sync::tick_once_or_busy(&state)
+        .await
+        .expect("sync now");
+    external_sync::sync_after_choice(&state).await;
+    let while_hidden = mode_of_999(&db).await;
+    let logged: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM logs WHERE message LIKE '%1 hidden from the status lists%'",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+
+    serve_list(&mock, list_with_a_custom_list("CURRENT", false)).await;
+    let shown = external_sync::tick_once(&state).await.expect("delta");
+    let once_shown = mode_of_999(&db).await;
+
+    unsafe {
+        std::env::remove_var("RYOKAN_ANILIST_API_BASE");
+    }
+    anilist::reset_state_for_tests();
+    for (pass, kind) in [
+        (&first, "[full-resync]"),
+        (&delta, "[delta]"),
+        (&full, "[full-resync]"),
+    ] {
+        assert!(pass.contains(kind), "{pass}");
+        assert!(pass.contains("created 0"), "{pass}");
+        assert!(pass.contains("hidden 1"), "{pass}");
+    }
+    assert_eq!(while_hidden, None);
+    assert_eq!(logged, 4, "one line a pass says how many were left out");
+    assert!(shown.contains("[delta]"), "{shown}");
+    assert_eq!(
+        once_shown,
+        Some(MonitorMode::All.as_str().to_string()),
+        "{shown}"
+    );
 }

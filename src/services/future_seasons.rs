@@ -16,7 +16,8 @@
 //!
 //! What is added:
 //!
-//! - Only entries not finished (announced or airing). A season that ended
+//! - Only entries not finished (announced or airing) by either cached copy of
+//!   the status: the relation edge's or the entry's own. A season that ended
 //!   before anyone looked was left out on purpose, or predates the choice; the
 //!   walk still passes through it.
 //! - Any anime format: a film can be a SEQUEL with the next season hanging off
@@ -232,12 +233,15 @@ async fn walk_chain(db: &SqlitePool, root: &series::Series, excluded: &Exclusion
                 continue;
             }
             queue.push_back(Node::Provider(edge.id));
-            // The edge's status is as of its owner's last fetch; the entry's own
-            // cached detail, when present, is at least as new.
+            // The edge's status is as of its owner's last fetch, the entry's own
+            // cached detail as of its own, and either can be the older one. A
+            // status only moves toward finished, so "finished" wins from either.
             if let Ok(Some(cached)) = metadata_cache::get_by_provider_id(db, edge.id).await
                 && !cached.detail.status.trim().is_empty()
             {
-                edge.status = cached.detail.status;
+                if edge.status.trim().is_empty() || not_finished(&edge.status) {
+                    edge.status = cached.detail.status;
+                }
                 if edge.episodes.is_none() {
                     edge.episodes = cached.detail.episodes;
                 }
@@ -623,6 +627,66 @@ mod tests {
         assert!(found_ids(&db, s1).await.is_empty());
     }
 
+    /// Season 2 (finished, not in the library) was fetched just now and says
+    /// season 3 has ended. Season 3's own copy is four days old, from when
+    /// it was still airing.
+    #[tokio::test]
+    async fn a_finished_edge_wins_over_the_entrys_older_copy() {
+        let db = crate::test_support::in_memory_pool().await;
+        let s1 = crate::test_support::seed_series(&db, 100, "Season 1").await;
+        series_edge(&db, s1, sequel(200, "FINISHED")).await;
+        provider_edge(&db, 200, sequel(300, "FINISHED")).await;
+        // A season after it is still found.
+        provider_edge(&db, 300, sequel(400, "NOT_YET_RELEASED")).await;
+        metadata_cache::upsert_provider(&db, 300, None, &cached_detail(300, "RELEASING"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE provider_metadata_cache SET cached_at = datetime('now', '-4 days') \
+             WHERE provider_id = 300",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(found_ids(&db, s1).await, [400]);
+    }
+
+    /// A sequel added while both copies still said it was airing, and that
+    /// its own metadata then shows to have ended: Future Episodes has
+    /// nothing ahead to monitor.
+    #[tokio::test]
+    async fn an_added_sequel_that_turns_out_finished_monitors_nothing() {
+        let state = crate::test_support::build_test_app_state(
+            crate::test_support::in_memory_pool().await,
+            None,
+        );
+        let db = &state.db;
+        let s1 = crate::test_support::seed_series(db, 100, "Season 1").await;
+        series_edge(db, s1, sequel(300, "RELEASING")).await;
+        set_mode(db, s1, MonitorMode::FutureSeasons).await;
+        assert_eq!(check_series_with(&state, s1, no_hydration).await, 1);
+        let added = series::get_by_anilist_id(db, 300).await.unwrap().unwrap();
+        let rows = crate::models::monitoring::state_counts(db, added.id)
+            .await
+            .unwrap();
+        assert_eq!(rows, (12, 12), "guessed until the metadata is in");
+
+        // What the hydration writes, and the pass it ends with.
+        sqlx::query("UPDATE series SET status = 'FINISHED' WHERE id = ?")
+            .bind(added.id)
+            .execute(db)
+            .await
+            .unwrap();
+        let added = series::get_by_id(db, added.id).await.unwrap().unwrap();
+        monitoring::ensure_series_monitoring_rows(db, &added)
+            .await
+            .unwrap();
+        let rows = crate::models::monitoring::state_counts(db, added.id)
+            .await
+            .unwrap();
+        assert_eq!(rows, (12, 0));
+    }
+
     #[tokio::test]
     async fn a_passed_through_entry_is_asked_about_when_its_copy_is_missing_or_a_day_old() {
         // Season 1 (Future Seasons) -> season 2, finished and not in the
@@ -659,6 +723,32 @@ mod tests {
             .unwrap();
         let excluded = sync_exclusions::load_set(&db).await;
         assert_eq!(stale_chain_entries(&db, &root, &excluded).await, [200, 300]);
+    }
+
+    /// Added while AniList was down, the sequel is a MAL row. The check gives
+    /// it its AniList id and leaves the mode its owner chose.
+    #[tokio::test]
+    async fn a_sequel_in_the_library_as_a_mal_row_keeps_its_mode() {
+        let state = crate::test_support::build_test_app_state(
+            crate::test_support::in_memory_pool().await,
+            None,
+        );
+        let db = &state.db;
+        let s1 = crate::test_support::seed_series(db, 100, "Season 1").await;
+        series_edge(db, s1, sequel(200, "NOT_YET_RELEASED")).await;
+        let mal_row = crate::test_support::seed_series(db, -100_200, "Season 2").await;
+        sqlx::query("UPDATE series SET mal_id = 100200 WHERE id = ?")
+            .bind(mal_row)
+            .execute(db)
+            .await
+            .unwrap();
+        set_mode(db, mal_row, MonitorMode::All).await;
+        set_mode(db, s1, MonitorMode::FutureSeasons).await;
+
+        assert_eq!(check_series_with(&state, s1, no_hydration).await, 0);
+
+        let row = series::get_by_id(db, mal_row).await.unwrap().unwrap();
+        assert_eq!((row.anilist_id, row.monitor_mode.as_str()), (200, "all"));
     }
 
     #[tokio::test]

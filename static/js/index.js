@@ -412,7 +412,7 @@ function confirmBulkMonitor() {
     .then(function (r) { return r.json(); })
     .then(function (outcome) {
         if (shown()) window.ryokanModal.close('bulk-monitor-modal');
-        renderBulkOutcome(outcome, 'Monitor mode updated');
+        renderBulkOutcome(outcome, 'Monitor mode updated', 'Bulk update failed');
         // Redraw: a card's bar and the Monitored filters depend on the
         // mode. Not after a failure: the failed series stay selected, and
         // a new grid would drop the selection.
@@ -433,7 +433,7 @@ function confirmBulkMonitor() {
 // toast. All succeeded: the mode ends. All failed: mode and selection
 // stay for a retry. Partial: only the failed ids stay selected. The
 // caller closes its own dialog (`bulkDialogShown`).
-function renderBulkOutcome(outcome, verb, action) {
+function renderBulkOutcome(outcome, verb, failed, action) {
     var ok = (outcome.succeeded || []).length;
     var bad = (outcome.failed || []).length;
     if (!window.ryokanToast) return;
@@ -445,7 +445,7 @@ function renderBulkOutcome(outcome, verb, action) {
         var first = outcome.failed[0];
         var summary = bad + ' failed';
         if (first) summary += '; ' + (first.reason || 'unknown error');
-        window.ryokanToast({ kind: 'error', title: verb + ' failed', body: summary, log: true });
+        window.ryokanToast({ kind: 'error', title: failed, body: summary, log: true });
     } else {
         var failedSet = new Set(outcome.failed.map(function (f) { return f.series_id; }));
         var stillSelected = new Set();
@@ -464,7 +464,8 @@ function renderBulkOutcome(outcome, verb, action) {
             title: verb,
             body: ok + ' succeeded, ' + bad + ' failed (selection still shows the failures)',
             log: true,
-            duration: 6000
+            duration: 6000,
+            action: action
         });
     }
 }
@@ -625,25 +626,29 @@ function confirmBulkDelete() {
             add_exclusion: choice.remove && !!(document.getElementById('bulk-delete-exclude') || {}).checked
         })
     })
-    .then(function (r) { return r.json(); })
+    .then(function (r) { return window.ryokanProxyTimeout(r) ? null : r.json(); })
     .then(function (outcome) {
         if (shown()) window.ryokanModal.close('bulk-delete-modal');
-        if (!choice.remove) {
-            // Files only: every series stays, so no card goes. Redraw for
-            // the bars (now missing episodes) unless something failed,
-            // which keeps the failed ones selected.
-            renderBulkOutcome(outcome, 'Files deleted', action);
-            if (!(outcome.failed || []).length) refreshLibraryGrid();
+        if (!outcome) {
+            if (window.ryokanToast) {
+                window.ryokanToast({
+                    kind: 'warn',
+                    title: 'Still deleting',
+                    body: 'The connection timed out. Ryokan is still deleting. Reload in a few minutes.',
+                    category: 'library',
+                    sticky: true
+                });
+            }
             return;
         }
-        // Drop removed cards directly. A failure flagged `removed` is
-        // gone too (only its files or a download were left behind): its
-        // card goes and a toast of its own says what stayed.
+        // A failure flagged `removed` or `files_deleted` was carried out
+        // (only a file or a download was left behind): it counts as done,
+        // and a toast of its own says what stayed.
         var gone = (outcome.succeeded || []).slice();
         var leftovers = [];
         var stillThere = [];
         (outcome.failed || []).forEach(function (f) {
-            if (f && f.removed) {
+            if (f && (f.removed || f.files_deleted)) {
                 gone.push(f.series_id);
                 leftovers.push(f);
             } else {
@@ -651,24 +656,29 @@ function confirmBulkDelete() {
             }
         });
         outcome = { succeeded: gone, failed: stillThere };
-        gone.forEach(function (id) {
-            var card = document.getElementById('series-' + id);
-            if (card) card.remove();
-        });
+        // Drop removed cards directly. Files only: every series stays.
+        if (choice.remove) {
+            gone.forEach(function (id) {
+                var card = document.getElementById('series-' + id);
+                if (card) card.remove();
+            });
+        }
+        var done = choice.remove ? 'Removed from library' : 'Files deleted';
         if (leftovers.length && window.ryokanToast) {
             var more = leftovers.length > 1 ? ' (and ' + (leftovers.length - 1) + ' more series)' : '';
             window.ryokanToast({
                 kind: 'warn',
-                title: 'Removed, but not everything was cleaned up',
+                title: (choice.remove ? 'Removed' : 'Files deleted') + ', but not everything was cleaned up',
                 body: (leftovers[0].reason || 'files were left behind') + more,
                 category: 'library',
                 sticky: true,
                 log: true
             });
         }
-        renderBulkOutcome(outcome, 'Removed from library', action);
+        renderBulkOutcome(outcome, done, choice.remove ? 'Remove failed' : 'Delete files failed', action);
         // Redraw, or removing every card leaves an empty grid without its
-        // "library is empty" / "No series match" line.
+        // "library is empty" / "No series match" line. After a files-only
+        // delete the bars change: its episodes are missing now.
         if (!stillThere.length) refreshLibraryGrid();
     })
     .catch(function (e) {

@@ -23,14 +23,12 @@ const EXPECTED_REDIRECTS: &[(&str, usize)] = &[
     // `login_page`, `setup_page`, `setup_submit` (success and lost race):
     // unauthenticated pages, never reached via boost.
     ("src/handlers/auth/mod.rs", 4),
-    // `needs_review_page`: 308 for the moved /library/review URL, non-HTMX arm.
-    ("src/handlers/library/pages/mod.rs", 1),
     // Blocklist row removal, `!is_htmx` arm.
     ("src/handlers/downloads.rs", 1),
     // CF deletes, `!is_htmx` arms.
     ("src/handlers/settings/custom_formats.rs", 2),
-    // Download client save, delete, set-default and delete error, `!is_htmx` arms.
-    ("src/handlers/settings/download_clients.rs", 4),
+    // Download client save, delete and delete error, `!is_htmx` arms.
+    ("src/handlers/settings/download_clients.rs", 3),
     // Indexers, `!is_htmx` arms.
     ("src/handlers/settings/indexers.rs", 3),
     // Group delete, `!is_htmx` arms.

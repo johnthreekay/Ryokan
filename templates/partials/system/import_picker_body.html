@@ -29,7 +29,7 @@
         {% endif %}
     </div>
     {% if g.pick.is_some() %}
-    <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" class="import-inline-form import-picker-none">
+    <form method="post" action="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-post="/library/import/{{ session_id }}/group/{{ g.idx }}" hx-target="#import-group-{{ g.idx }}" hx-swap="outerHTML" hx-sync="#import-review:queue all" class="import-inline-form import-picker-none">
         <input type="hidden" name="action" value="unpick">
         <button type="submit" class="btn btn-ghost btn-sm">None of these</button>
     </form>

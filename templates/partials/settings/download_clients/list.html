@@ -41,7 +41,12 @@
                     <span class="dc-status-pill dc-status-pill-disabled">Disabled</span>
                     {% else if let Some(cached) = cached_status.get(&row.id) %}
                         {% if let Some(version) = cached.version.as_ref() %}
+                        {% let (version, warning) = crate::services::download_client::split_test_warnings(version) %}
+                        {% if let Some(warning) = warning %}
+                        <span class="dc-status-pill dc-status-pill-warn" title="{{ warning }}">{{ crate::handlers::settings::download_clients::kind_label(row.kind.as_str()) }} {{ version }}: warning</span>
+                        {% else %}
                         <span class="dc-status-pill dc-status-pill-ok" title="Connected">{{ crate::handlers::settings::download_clients::kind_label(row.kind.as_str()) }} {{ version }}</span>
+                        {% endif %}
                         {% else %}
                         <span class="dc-status-pill dc-status-pill-err" title="{{ cached.error }}">Unreachable</span>
                         {% endif %}

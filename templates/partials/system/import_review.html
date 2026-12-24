@@ -4,8 +4,8 @@
    rows. #}
 {% if cross_fs_warning %}
 <div class="alert alert-warn" role="status">
-    <strong>The source folder and your media root are on different filesystems.</strong>
-    Hardlinks cannot cross filesystems, so the import will <strong>copy</strong> instead, using about {{ write_size }} of extra space. Choose <strong>Move</strong> in the bar below if you want the source space freed.
+    <strong>The source folder and your media root are on different filesystems or Docker mounts.</strong>
+    Hardlinks cannot go from one to the other, so the import will <strong>copy</strong> instead, using about {{ write_size }} of extra space. Choose <strong>Move</strong> in the bar below if you want the source space freed.
 </div>
 {% endif %}
 

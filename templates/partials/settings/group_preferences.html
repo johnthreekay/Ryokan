@@ -1,0 +1,16 @@
+{% import "ui.html" as ui %}
+        {% call ui::card("Group preferences") %}
+            <div class="form-row">
+                {% call ui::field("Preferred groups", for_id = "preferred_groups", field_hint = "Comma separated. The first scores highest.") %}
+                    <input type="text" name="preferred_groups" id="preferred_groups" value="{{ config.preferred_groups }}" placeholder="SubsPlease, Erai-raws, Judas">
+                {% endcall %}
+                {% call ui::field("Blocked groups", for_id = "blocked_groups", field_hint = "Comma separated. Never grabbed automatically, still listed in interactive search.") %}
+                    <input type="text" name="blocked_groups" id="blocked_groups" value="{{ config.blocked_groups }}" placeholder="EMBER, ASW, randomgroup">
+                {% endcall %}
+            </div>
+            <div class="setting-rows">
+                {% call ui::setting_row("Only grab from preferred groups", "For every automatic grab. Interactive search still lists the other groups.") %}
+                    <input type="checkbox" name="strict_preferred_groups" id="strict_preferred_groups" value="1" {% if config.strict_preferred_groups %}checked{% endif %}>
+                {% endcall %}
+            </div>
+        {% endcall %}

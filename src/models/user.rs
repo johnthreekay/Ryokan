@@ -154,8 +154,7 @@ mod tests {
 
     #[tokio::test]
     async fn reset_all_wipes_users_and_sessions() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
 
         create_user(&db, "admin", "hunter2")
             .await
@@ -186,8 +185,7 @@ mod tests {
     /// Refused once any account exists, whatever the username.
     #[tokio::test]
     async fn create_first_user_only_inserts_into_empty_table() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
 
         let first = create_first_user(&db, "admin", "hunter2")
             .await

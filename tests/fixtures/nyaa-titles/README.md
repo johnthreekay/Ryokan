@@ -37,7 +37,7 @@ that review added, was written from the title, and carries a `note`.
 | `scene-dotted` | Scene-style names with a trailing `-GROUP` |
 | `specials-ova` | `S00Exx`, `OVA 01`, `- OVA`, `+ OVAs`, trailing `OVA` / `Specials` |
 | `extras` | NCOP/NCED, creditless, previews, trailers |
-| `half-recap` | `- 13.5`, `_12.5_`, `ep 13.5` |
+| `half-recap` | `- 13.5`, `_12.5_`, `ep 13.5`, `_Ep12.5_`, and packs that only mention one |
 | `revisions` | `v2`, `[v2]`, `V2`, `REPACK`, Title Case "Proper" |
 | `ru-eu` | `[TV-1] [04 of 12]`, `Temporada`, `Saison`, `Saisons 1/2/3`, `Epi 1 - 4`, `Partie 2` |
 | `pipe-dual-titles` | `Title \| Alt \| Season 2` |
@@ -67,6 +67,7 @@ record it).
 | `episodes` | the episode claim: a list, or `{first, last}` for a range; `null` means not checked. A special, extra or half episode names no slot, so `release_episodes()` is empty for those even when a claim exists | none |
 | `ambiguous` | a bare number after the title that only series context can place (`null` = none) | not checked |
 | `special`, `includes_specials`, `extra`, `half_episode` | flags | false |
+| `final_season` | the title says `The Final Season` / `最终季`, a season with no number | false |
 | `version` | release revision (`v2`, uppercase `REPACK` / `PROPER`) | 1 |
 | `resolution` | vertical resolution | not checked |
 | `year` | year token | not checked |

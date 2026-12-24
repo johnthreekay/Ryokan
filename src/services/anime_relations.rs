@@ -220,17 +220,25 @@ impl Offset {
     }
 }
 
-/// Destination id to offset.
+/// Destination id to its rules, the largest offset first.
 #[derive(Debug, Default)]
 pub struct Index {
-    by_anilist: HashMap<i64, Offset>,
-    by_mal: HashMap<i64, Offset>,
+    by_anilist: HashMap<i64, Vec<Offset>>,
+    by_mal: HashMap<i64, Vec<Offset>>,
+    /// AniList id to the numbers its releases go on with that are another
+    /// entry's: the next part's, or an OVA's.
+    elsewhere: HashMap<i64, Vec<EpisodeRange>>,
 }
 
 impl Index {
     pub fn build(rules: &[Rule]) -> Index {
         let mut index = Index::default();
         for rule in rules {
+            if let Some(al) = rule.src.anilist
+                && rule.dst.anilist != Some(al)
+            {
+                index.elsewhere.entry(al).or_default().push(rule.src_range);
+            }
             if rule.dst_range.start != 1 {
                 continue;
             }
@@ -244,27 +252,18 @@ impl Index {
                 dst_end: rule.dst_range.end,
             };
             if let Some(al) = rule.dst.anilist {
-                index
-                    .by_anilist
-                    .entry(al)
-                    .and_modify(|o| {
-                        if offset.episodes > o.episodes {
-                            *o = offset;
-                        }
-                    })
-                    .or_insert(offset);
+                index.by_anilist.entry(al).or_default().push(offset);
             }
             if let Some(mal) = rule.dst.mal {
-                index
-                    .by_mal
-                    .entry(mal)
-                    .and_modify(|o| {
-                        if offset.episodes > o.episodes {
-                            *o = offset;
-                        }
-                    })
-                    .or_insert(offset);
+                index.by_mal.entry(mal).or_default().push(offset);
             }
+        }
+        for rules in index
+            .by_anilist
+            .values_mut()
+            .chain(index.by_mal.values_mut())
+        {
+            rules.sort_by_key(|o| std::cmp::Reverse(o.episodes));
         }
         index
     }
@@ -272,15 +271,34 @@ impl Index {
     /// By AniList id, then MAL id. A negative `anilist_id` (the `-mal_id`
     /// sentinel) doubles as the MAL id when the row carries none.
     pub fn lookup(&self, anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
+        self.lookup_all(anilist_id, mal_id).first().copied()
+    }
+
+    /// Every rule [`Index::lookup`] picks from.
+    pub fn lookup_all(&self, anilist_id: i64, mal_id: Option<i64>) -> &[Offset] {
         if anilist_id > 0
-            && let Some(o) = self.by_anilist.get(&anilist_id)
+            && let Some(rules) = self.by_anilist.get(&anilist_id)
         {
-            return Some(*o);
+            return rules;
         }
         let mal = mal_id
             .filter(|m| *m > 0)
             .or_else(|| (anilist_id < 0).then_some(-anilist_id));
-        mal.and_then(|m| self.by_mal.get(&m).copied())
+        mal.and_then(|m| self.by_mal.get(&m))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The numbers under an entry's name that the rules give to another
+    /// entry (`Hataraku Maou-sama!! 13` is the next part's episode 1).
+    /// None when a rule gives the entry itself `offset`: its own absolute
+    /// numbers may lie in another rule's range (Attack on Titan's Final
+    /// Season is `60-75`, and a rule sends its `17-75` to Part 2).
+    pub fn elsewhere(&self, anilist_id: i64, offset: i32) -> &[EpisodeRange] {
+        let own = self.by_anilist.get(&anilist_id);
+        if own.is_some_and(|own| own.iter().any(|rule| rule.episodes == offset)) {
+            return &[];
+        }
+        self.elsewhere.get(&anilist_id).map_or(&[], Vec::as_slice)
     }
 
     pub fn len(&self) -> usize {
@@ -298,6 +316,18 @@ static INDEX: LazyLock<Index> = LazyLock::new(|| Index::build(&parse(RULES_TEXT)
 /// The rule offset whose destination is this entry, if any.
 pub fn offset_for(anilist_id: i64, mal_id: Option<i64>) -> Option<Offset> {
     INDEX.lookup(anilist_id, mal_id)
+}
+
+/// Every rule whose destination is this entry, the largest offset first:
+/// an entry two others come before has one from each (`Durarara!!x2
+/// Ketsu` counts on from Shou by 24 episodes).
+pub fn offsets_for(anilist_id: i64, mal_id: Option<i64>) -> &'static [Offset] {
+    INDEX.lookup_all(anilist_id, mal_id)
+}
+
+/// [`Index::elsewhere`] of the compiled-in rules.
+pub fn numbers_elsewhere(anilist_id: i64, offset: i32) -> &'static [EpisodeRange] {
+    INDEX.elsewhere(anilist_id, offset)
 }
 
 /// [`offset_for`], less a rule that describes another entry than AniList's
@@ -388,12 +418,25 @@ impl OffsetSource {
         }
     }
 
-    /// The TVDB season whose tags count in the offset's numbering, stored
-    /// as `series.cumulative_offset_season`: a split's, else none.
-    pub fn tag_season(&self) -> Option<i32> {
+    /// The TVDB season whose tags count on from the entries before this
+    /// one, stored with the offset (`series::Series::tag_season`): a
+    /// split's, else the mappings' (`anibridge::tag_season`). While those
+    /// are not loaded `row` keeps what it has, so a refresh in the first
+    /// seconds after a start does not undo it.
+    pub async fn tag_season_to_store(
+        &self,
+        row: &crate::models::series::Series,
+        anilist_id: i64,
+        offset: i32,
+    ) -> Option<numbering::TagSeason> {
         match self {
-            OffsetSource::Split { tvdb_season } => Some(*tvdb_season),
-            OffsetSource::Rule(_) | OffsetSource::Walk => None,
+            OffsetSource::Split { tvdb_season } => Some(numbering::TagSeason {
+                season: *tvdb_season,
+                prior: offset,
+            }),
+            OffsetSource::Rule(_) | OffsetSource::Walk => anibridge::tag_season(anilist_id, offset)
+                .await
+                .unwrap_or_else(|| row.tag_season()),
         }
     }
 }
@@ -494,6 +537,20 @@ mod tests {
 
     fn rule(line: &str) -> Rule {
         parse_rule(line).unwrap_or_else(|| panic!("rule should parse: {line}"))
+    }
+
+    #[test]
+    fn numbers_a_rule_gives_another_entry() {
+        let range = |start, end| EpisodeRange {
+            start,
+            end: Some(end),
+        };
+        // A second part, and OVAs a disc release numbers on.
+        assert_eq!(numbers_elsewhere(130_592, 13), [range(13, 24)]);
+        assert_eq!(numbers_elsewhere(20_448, 13), [range(14, 19)]);
+        // `60-75` is a rule's own answer for the Final Season.
+        assert!(numbers_elsewhere(110_277, 59).is_empty());
+        assert!(numbers_elsewhere(195_516, 48).is_empty());
     }
 
     #[test]
@@ -798,7 +855,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("migrate");
+        crate::test_support::load_schema(&db).await;
         db
     }
 

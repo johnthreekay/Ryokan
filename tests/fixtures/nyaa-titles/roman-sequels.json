@@ -531,6 +531,56 @@
       },
       "verified": "hand",
       "note": "A Roman numeral followed by more title text is part of the name"
+    },
+    {
+      "title": "[JIGGYSUBS] Lupin III - Part 6 - ep08  PG-13 subs the way they were meant to be",
+      "url": "https://nyaa.si/view/1512928",
+      "expect": {
+        "group": "JIGGYSUBS",
+        "batch": false,
+        "seasons": [
+          6
+        ],
+        "episodes": [
+          8
+        ]
+      },
+      "verified": "hand",
+      "note": "Past an episode mark a dash's number is title text: PG-13 is no episode 13"
+    },
+    {
+      "title": "[OtakuSubs] Shingeki no Kyojin S3 - P2 E05",
+      "url": "https://nyaa.si/view/1146765",
+      "expect": {
+        "group": "OtakuSubs",
+        "seasons": [
+          3
+        ],
+        "season_part": 2,
+        "episodes": [
+          5
+        ],
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "P2 across a dash from the season is its part: season 3 Part 2's episode 5, not Part 1's"
+    },
+    {
+      "title": "[NC-Raws] Re：从零开始的异世界生活 第二季 Part2 / Re Zero kara Hajimeru Isekai Seikatsu S02 - 10",
+      "url": "https://nyaa.si/view/1355135",
+      "expect": {
+        "group": "NC-Raws",
+        "seasons": [
+          2
+        ],
+        "season_part": 2,
+        "episodes": [
+          10
+        ],
+        "batch": false
+      },
+      "verified": "hand",
+      "note": "Part2 written as one word"
     }
   ]
 }

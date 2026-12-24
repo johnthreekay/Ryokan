@@ -21,7 +21,7 @@
 {% if media_root.is_empty() %}
 <div class="alert alert-warn" role="status">
     <strong>No media root set.</strong>
-    Imported files are placed under your media root. Set the <a href="/settings?tab=general#media_root">media root path</a> first.
+    Imported files are placed under your media root. Set the <a href="/settings?tab=library#media_root">media root path</a> first.
 </div>
 {% endif %}
 {% if !error.is_empty() %}
@@ -225,7 +225,7 @@
 {% else if step == "failed" %}
 <h3 class="import-title">Import an existing library</h3>
 <div class="alert alert-error" role="alert">
-    <strong>The scan of <code>{{ root }}</code> failed.</strong> {{ failed_message }}
+    <strong>The {{ failed_job }} <code>{{ root }}</code> failed.</strong> {{ failed_message }}
 </div>
 <a href="/library/import" class="btn btn-primary">Start over</a>
 

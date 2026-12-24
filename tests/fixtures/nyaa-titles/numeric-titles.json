@@ -1047,6 +1047,268 @@
       },
       "verified": "hand",
       "note": "A padded number after the title, before the episode's own words, is the episode once the series is known"
+    },
+    {
+      "title": "[Yousei-raws] R-15 [BDrip 1920x1080 x264 FLAC]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Yousei-raws",
+        "ambiguous": null,
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "R-15"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "a letter, a hyphen and a number is the show's name, not its episode 15 (AnimeTosho 641220)"
+    },
+    {
+      "title": "[Doki] R-15 - 07 (1280x720 Hi10P BD AAC) [B1ABCC5D].mkv",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Doki",
+        "episodes": [
+          7
+        ],
+        "resolution": 720,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "R-15"
+        ],
+        "episodes": [
+          7
+        ]
+      },
+      "verified": "hand",
+      "note": "the dash number, not the one in the name"
+    },
+    {
+      "title": "[sandoe41] Easygoing Territory Defense S-01 (BDRip 1080p x265 10bit-HEVC FLAC)",
+      "url": "https://nyaa.si/view/2158182",
+      "expect": {
+        "group": "sandoe41",
+        "seasons": [
+          1
+        ],
+        "ambiguous": null,
+        "resolution": 1080,
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "Easygoing Territory Defense"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "S-01 is the season: the disc pack was grabbed as episode 1"
+    },
+    {
+      "title": "[AnimeKayo] Cyborg 009 Call of Justice S-1 720p HEVC Multiple Audio+Subs",
+      "url": "https://nyaa.si/view/1064511",
+      "expect": {
+        "group": "AnimeKayo",
+        "seasons": [
+          1
+        ],
+        "resolution": 720,
+        "batch": true
+      },
+      "verified": "hand",
+      "note": "S-1, the unpadded form"
+    },
+    {
+      "title": "My.Hero.Academia.S04.P2.CRF-16.1080p.Blu-Ray.10-Bit.Dual-Audio.TrueHD.x265-iAHD",
+      "url": "https://nyaa.si/view/1345999",
+      "expect": {
+        "group": "iAHD",
+        "seasons": [
+          4
+        ],
+        "season_part": 2,
+        "ambiguous": null,
+        "resolution": 1080,
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "My Hero Academia"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "an encoder setting glued to its number is metadata: twelve files, not episode 16"
+    },
+    {
+      "title": "[Rodododgy] Digimon Adventure 02 - 28 (BD 720p) [Dual Audio] FIX",
+      "url": "https://nyaa.si/view/2070667",
+      "category": "1_2",
+      "expect": {
+        "group": "Rodododgy",
+        "episodes": {
+          "first": 2,
+          "last": 28
+        },
+        "batch": true,
+        "resolution": 720
+      },
+      "series": {
+        "aliases": [
+          "Digimon Adventure 02"
+        ],
+        "episodes": [
+          28
+        ]
+      },
+      "verified": "hand",
+      "note": "the 02 ends the show's name, which only the series can say: the title alone reads as the range 2-28"
+    },
+    {
+      "title": "[FTF] Toriko 021 - 040 [720p x264 AAC MP4]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "FTF",
+        "episodes": {
+          "first": 21,
+          "last": 40
+        },
+        "batch": true,
+        "resolution": 720
+      },
+      "series": {
+        "aliases": [
+          "Toriko"
+        ],
+        "episodes": {
+          "first": 21,
+          "last": 40
+        }
+      },
+      "verified": "hand",
+      "note": "a pack can start past episode 1 and say nothing but its range"
+    },
+    {
+      "title": "[Shippuden.co.il] Naruto 051 - 100",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Shippuden.co.il",
+        "episodes": {
+          "first": 51,
+          "last": 100
+        },
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "NARUTO"
+        ],
+        "episodes": {
+          "first": 51,
+          "last": 100
+        }
+      },
+      "verified": "hand",
+      "note": "a pack, not its last episode"
+    },
+    {
+      "title": "[Thunder] No Game No Life 07 - 12 [720p] [En Sub]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Thunder",
+        "episodes": {
+          "first": 7,
+          "last": 12
+        },
+        "batch": true,
+        "resolution": 720
+      },
+      "series": {
+        "aliases": [
+          "No Game No Life"
+        ],
+        "episodes": {
+          "first": 7,
+          "last": 12
+        }
+      },
+      "verified": "hand",
+      "note": "the second half of a season"
+    },
+    {
+      "title": "[Aoi] Code Geass 05 - 08 [BD]",
+      "url": null,
+      "category": null,
+      "expect": {
+        "group": "Aoi",
+        "episodes": {
+          "first": 5,
+          "last": 8
+        },
+        "batch": true
+      },
+      "series": {
+        "aliases": [
+          "Code Geass"
+        ],
+        "episodes": {
+          "first": 5,
+          "last": 8
+        }
+      },
+      "verified": "hand",
+      "note": "the 05 is the range's first episode, no season"
+    },
+    {
+      "title": "[OZC]Mobile Suit Gundam 0083 Stardust Memory BD Box E13 [1080p] (Blu-ray Dual Audio)",
+      "url": "https://nyaa.si/view/827424",
+      "category": "1_2",
+      "expect": {
+        "group": "OZC",
+        "episodes": [
+          13
+        ],
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "Mobile Suit Gundam 0083: Stardust Memory"
+        ],
+        "episodes": [
+          13
+        ]
+      },
+      "verified": "hand",
+      "note": "the subtitle after 0083 is part of the name"
+    },
+    {
+      "title": "[SubsPlease] Burn the Witch - #0.8 (1080p) [6CE13449].mkv",
+      "url": "https://nyaa.si/view/1761885",
+      "category": "1_2",
+      "expect": {
+        "group": "SubsPlease",
+        "resolution": 1080,
+        "batch": false
+      },
+      "series": {
+        "aliases": [
+          "BURN THE WITCH #0.8"
+        ],
+        "episodes": []
+      },
+      "verified": "hand",
+      "note": "the special is numbered 0.8: no episode 8"
     }
   ]
 }

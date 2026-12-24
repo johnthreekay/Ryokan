@@ -38,6 +38,15 @@ pub fn preferred_group_bonus(group: &str, preferred_groups: &[String]) -> i32 {
     -40
 }
 
+/// Whether a release of `size_bytes` can't hold one episode of `minutes`:
+/// less than about 64 kbit/s, which the sound alone takes. A preview, or
+/// subtitles without the video. An unknown size (0) or length is no answer.
+pub fn too_small_for_an_episode(size_bytes: i64, minutes: Option<i32>) -> bool {
+    const BYTES_PER_MINUTE: i64 = 512 * 1024;
+    size_bytes > 0
+        && minutes.is_some_and(|minutes| size_bytes < i64::from(minutes) * BYTES_PER_MINUTE)
+}
+
 /// Split a comma-separated group list, trimmed, empty entries dropped.
 pub fn parse_group_list(value: &str) -> Vec<String> {
     value
@@ -270,5 +279,17 @@ mod tests {
         let aliases = vec!["A".to_string(), "B".to_string()];
         assert_eq!(batch_probe_queries(&aliases).len(), 6);
         assert_eq!(bd_probe_queries(&aliases).len(), 8);
+    }
+
+    #[test]
+    fn a_release_smaller_than_an_episodes_sound_is_too_small() {
+        const MIB: i64 = 1024 * 1024;
+        assert!(too_small_for_an_episode(5 * MIB, Some(24)));
+        assert!(!too_small_for_an_episode(12 * MIB, Some(24)));
+        // A short's whole episode is as small.
+        assert!(!too_small_for_an_episode(5 * MIB, Some(1)));
+        // Nothing to go by.
+        assert!(!too_small_for_an_episode(0, Some(24)));
+        assert!(!too_small_for_an_episode(5 * MIB, None));
     }
 }

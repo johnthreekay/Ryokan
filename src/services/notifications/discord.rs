@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use std::time::Duration;
 
-use super::{NotificationEvent, NotificationProvider, TestSendResult, truncate};
+use super::{
+    NotificationEvent, NotificationProvider, SendError, TestSendResult, retry_after, truncate,
+};
 use crate::services::notifications::webhook::WEBHOOK_HTTP_CLIENT;
 
 /// Discord's embed limits
@@ -40,7 +42,7 @@ const RESPONSE_BODY_LOG_CAP: usize = 256;
 // Embed colors as Discord's decimal RGB, matching its UI palette. A
 // change here is a wire-shape change.
 const COLOR_GRABBED_OR_IMPORTED: u32 = 5_763_719; // #57F287 success green
-const COLOR_HEALTH: u32 = 5_793_266; // #5865F2 blurple, Discord's brand color
+const COLOR_HEALTH: u32 = 5_793_266; // #5865F2 blurple, Discord's brand color, for the neutral ones
 const COLOR_NEEDS_REVIEW: u32 = 16_705_372; // #FEE75C warning yellow
 const COLOR_FAILURE: u32 = 15_548_997; // #ED4245 danger red
 
@@ -126,7 +128,11 @@ impl NotificationProvider for DiscordProvider {
         "discord"
     }
 
-    async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
+    fn receiver(&self) -> Option<&str> {
+        Some(&self.webhook_url)
+    }
+
+    async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
         let cover_url = resolve_cover_url(event, &self.db).await;
         let payload = build_payload(event, cover_url.as_deref());
         post_payload(&self.webhook_url, &payload).await.map(|_| ())
@@ -141,7 +147,9 @@ pub async fn send_test(
 ) -> Result<TestSendResult, String> {
     let cover_url = resolve_cover_url(event, &provider.db).await;
     let payload = build_payload(event, cover_url.as_deref());
-    post_payload(&provider.webhook_url, &payload).await
+    post_payload(&provider.webhook_url, &payload)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// `series.cover_url` for events that carry a `series_id`. `None` on any
@@ -152,7 +160,8 @@ async fn resolve_cover_url(event: &NotificationEvent, db: &SqlitePool) -> Option
         | NotificationEvent::Imported { series_id, .. }
         | NotificationEvent::ClassifierNeedsReview { series_id, .. } => Some(*series_id),
         NotificationEvent::ImportFailed { series_id, .. }
-        | NotificationEvent::Misgrabbed { series_id, .. } => Some(*series_id),
+        | NotificationEvent::Misgrabbed { series_id, .. }
+        | NotificationEvent::Deleted { series_id, .. } => Some(*series_id),
         _ => None,
     };
     let id = series_id?;
@@ -165,7 +174,7 @@ async fn resolve_cover_url(event: &NotificationEvent, db: &SqlitePool) -> Option
         .filter(|s| !s.is_empty())
 }
 
-async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResult, String> {
+async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResult, SendError> {
     let response = match WEBHOOK_HTTP_CLIENT
         .post(webhook_url)
         .json(payload)
@@ -174,21 +183,27 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
     {
         Ok(r) => r,
         Err(e) if e.is_timeout() => {
-            return Err("Discord POST timed out".into());
+            return Err("Discord POST timed out".to_string().into());
         }
-        Err(e) => return Err(format!("Discord POST failed: {}", e.without_url())),
+        Err(e) => return Err(format!("Discord POST failed: {}", e.without_url()).into()),
     };
     let status = response.status();
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         // Discord allows 5 requests per 2 s per webhook, plus a global
-        // limit. No retry: the event is logged and dropped.
-        let retry_after = parse_retry_after(&response);
+        // limit.
+        let header = retry_after(&response);
         let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Discord 429 (retry-after={}s): {}",
-            retry_after.as_secs(),
-            truncate(&body, RESPONSE_BODY_LOG_CAP)
-        ));
+        let retry_after = body_retry_after(&body).or(header);
+        let asked = retry_after.map_or("not given".to_string(), |wait| {
+            format!("{}s", wait.as_secs_f64())
+        });
+        return Err(SendError::RateLimited {
+            retry_after,
+            reason: format!(
+                "Discord 429 (retry-after={asked}): {}",
+                truncate(&body, RESPONSE_BODY_LOG_CAP)
+            ),
+        });
     }
     let status_u16 = status.as_u16();
     let body = response.text().await.unwrap_or_default();
@@ -202,22 +217,18 @@ async fn post_payload(webhook_url: &str, payload: &Value) -> Result<TestSendResu
             "Discord {}: {}",
             status_u16,
             truncate(&body, RESPONSE_BODY_LOG_CAP)
-        ))
+        )
+        .into())
     }
 }
 
-/// The `Retry-After` header in seconds (may be fractional), else 1 s.
-///
-/// The `is_finite` filter matters: `Duration::from_secs_f64` panics on
-/// infinity and NaN, which a receiver can send.
-fn parse_retry_after(resp: &reqwest::Response) -> Duration {
-    resp.headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|secs| secs.is_finite())
-        .map(|secs| Duration::from_secs_f64(secs.max(0.0)))
-        .unwrap_or(Duration::from_secs(1))
+/// The time a 429's body names, in seconds, until the next message is
+/// taken. It goes before the `Retry-After` header, which on a webhook has
+/// been seen counting milliseconds, and until the whole limit is back:
+/// 1755 beside a body of 0.3.
+fn body_retry_after(body: &str) -> Option<Duration> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    Duration::try_from_secs_f64(body.get("retry_after")?.as_f64()?).ok()
 }
 
 /// Build the Discord webhook JSON envelope for a `NotificationEvent`.
@@ -257,6 +268,12 @@ fn title_for(event: &NotificationEvent) -> String {
         NotificationEvent::Imported {
             series_title,
             episode_number,
+            special: true,
+            ..
+        } => format!("Imported: {series_title} Special {episode_number}"),
+        NotificationEvent::Imported {
+            series_title,
+            episode_number,
             ..
         } => format!("Imported: {series_title} E{:02}", episode_number),
         NotificationEvent::ImportFailed {
@@ -278,6 +295,14 @@ fn title_for(event: &NotificationEvent) -> String {
                 format!("Misgrab removed: {series_title}")
             }
         }
+        NotificationEvent::Deleted {
+            series_title,
+            episode_number,
+            ..
+        } => match episode_number {
+            Some(n) => format!("Deleted: {series_title} E{n:02}"),
+            None => format!("Deleted: {series_title}"),
+        },
         NotificationEvent::ClassifierNeedsReview {
             series_title,
             episode_number,
@@ -292,6 +317,8 @@ fn title_for(event: &NotificationEvent) -> String {
         NotificationEvent::ExternalSyncReLinkRequired { provider } => {
             format!("Re-link required: {provider}")
         }
+        NotificationEvent::HealthIssue { .. } => "Health issue".to_string(),
+        NotificationEvent::HealthRestored { .. } => "Health issue resolved".to_string(),
         NotificationEvent::Health { message, .. } => message.clone(),
     }
 }
@@ -307,7 +334,10 @@ fn color_for(event: &NotificationEvent) -> u32 {
         | NotificationEvent::IndexerDown { .. }
         | NotificationEvent::DownloadClientUnreachable { .. }
         | NotificationEvent::ExternalSyncReLinkRequired { .. } => COLOR_FAILURE,
-        NotificationEvent::Health { .. } => COLOR_HEALTH,
+        NotificationEvent::HealthIssue { level, .. } if level == "warning" => COLOR_NEEDS_REVIEW,
+        NotificationEvent::HealthIssue { .. } => COLOR_FAILURE,
+        NotificationEvent::HealthRestored { .. } => COLOR_GRABBED_OR_IMPORTED,
+        NotificationEvent::Deleted { .. } | NotificationEvent::Health { .. } => COLOR_HEALTH,
     }
 }
 
@@ -337,11 +367,16 @@ fn fields_for(event: &NotificationEvent) -> Vec<Value> {
             dest_path,
             quality_tag,
             ..
-        } => vec![
-            field("Quality", &code_wrap(quality_tag), true),
-            field("From", &code_wrap(source_path), false),
-            field("To", &code_wrap(dest_path), false),
-        ],
+        } => {
+            let mut fs = Vec::new();
+            // Discord refuses a whole message over one empty field.
+            if !quality_tag.is_empty() {
+                fs.push(field("Quality", &code_wrap(quality_tag), true));
+            }
+            fs.push(field("From", &code_wrap(source_path), false));
+            fs.push(field("To", &code_wrap(dest_path), false));
+            fs
+        }
         NotificationEvent::ImportFailed {
             source_path,
             reason,
@@ -368,6 +403,9 @@ fn fields_for(event: &NotificationEvent) -> Vec<Value> {
             ),
             field("Action", action, true),
         ],
+        NotificationEvent::Deleted { path, .. } => {
+            vec![field("Path", &code_wrap(path), false)]
+        }
         NotificationEvent::ClassifierNeedsReview {
             confidence,
             verdict_summary,
@@ -382,6 +420,10 @@ fn fields_for(event: &NotificationEvent) -> Vec<Value> {
         }
         NotificationEvent::ExternalSyncReLinkRequired { provider } => {
             vec![field("Provider", &code_wrap(provider), true)]
+        }
+        NotificationEvent::HealthIssue { message, .. }
+        | NotificationEvent::HealthRestored { message, .. } => {
+            vec![field("Problem", message, false)]
         }
         NotificationEvent::Health { kind, .. } => vec![field("Kind", &code_wrap(kind), true)],
     }
@@ -471,6 +513,25 @@ mod tests {
     }
 
     #[test]
+    fn a_special_is_named_one_and_sends_no_empty_field() {
+        let event = NotificationEvent::Imported {
+            series_id: 1,
+            series_title: "Mob Psycho 100 II".into(),
+            episode_number: 1,
+            special: true,
+            source_path: "/downloads/ova.mkv".into(),
+            dest_path: "/media/Mob Psycho 100 II/Specials/ova.mkv".into(),
+            quality_tag: String::new(),
+            change: Default::default(),
+        };
+        let embed = &build_payload(&event, None)["embeds"][0];
+        assert_eq!(embed["title"], "Imported: Mob Psycho 100 II Special 1");
+        for field in embed["fields"].as_array().unwrap() {
+            assert_ne!(field["value"], "", "{field}");
+        }
+    }
+
+    #[test]
     fn build_payload_includes_thumbnail_when_cover_url_provided() {
         let p = build_payload(&grabbed(), Some("https://s4.anilist.co/cover.jpg"));
         assert_eq!(
@@ -512,6 +573,22 @@ mod tests {
                 "allowed_mentions.parse must be [] for {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_delete_names_the_episode_or_the_series_alone() {
+        let deleted = |episode_number| NotificationEvent::Deleted {
+            series_id: 1,
+            series_title: "Frieren".into(),
+            episode_number,
+            path: "/media/Frieren".into(),
+            change: Default::default(),
+        };
+        let embed = &build_payload(&deleted(Some(5)), None)["embeds"][0];
+        assert_eq!(embed["title"], "Deleted: Frieren E05");
+        assert_eq!(embed["fields"][0]["value"], "`/media/Frieren`");
+        let embed = &build_payload(&deleted(None), None)["embeds"][0];
+        assert_eq!(embed["title"], "Deleted: Frieren");
     }
 
     #[test]

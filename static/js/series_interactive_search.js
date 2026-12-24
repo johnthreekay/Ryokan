@@ -127,7 +127,7 @@ function grabInteractiveResult(epNum, btn) {
         window.openGrabPicker(url, {
             title: result.title || '',
             size: result.size || '',
-            seeders: Number(result.seeders) || 0,
+            seeders: result.seeders,
             group: result.group || '',
             infoHash: result.info_hash || '',
             indexerId: result.indexer_id != null ? result.indexer_id : null,
@@ -160,6 +160,7 @@ function grabInteractiveResult(epNum, btn) {
             info_hash: result.info_hash,
             size_bytes: result.size_bytes || 0,
             indexer_id: result.indexer_id ?? null,
+            usenet: result.usenet ?? null,
             match_provenance: result.match_provenance ?? null
         })
     })
@@ -177,7 +178,9 @@ function grabInteractiveResult(epNum, btn) {
         window.ryokanToast({
             kind: 'success',
             category: 'grab',
-            title: `Episode ${epNum} queued`,
+            title: data.already_in
+                ? `Episode ${epNum}: already downloading in ${data.already_in}`
+                : `Episode ${epNum} queued`,
             body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
         // Rows and dialog are this series' only while its page shows.
@@ -238,7 +241,7 @@ function grabInteractiveBatchResult(btn) {
         window.openGrabPicker(url, {
             title: result.title || '',
             size: result.size || '',
-            seeders: Number(result.seeders) || 0,
+            seeders: result.seeders,
             group: result.group || '',
             infoHash: result.info_hash || '',
             indexerId: result.indexer_id != null ? result.indexer_id : null,
@@ -268,6 +271,7 @@ function grabInteractiveBatchResult(btn) {
             info_hash: result.info_hash,
             size_bytes: result.size_bytes || 0,
             indexer_id: result.indexer_id ?? null,
+            usenet: result.usenet ?? null,
             match_provenance: result.match_provenance ?? null,
             unnumbered
         })
@@ -278,12 +282,16 @@ function grabInteractiveBatchResult(btn) {
         if (!r.ok) {
             throw new Error(text && text.trim().length > 0 ? text : 'Grab failed');
         }
+        let data = {};
+        try { data = JSON.parse(text); } catch (_) {}
         btn.textContent = 'Sent';
         btn.classList.add('btn-success');
         window.ryokanToast({
             kind: 'success',
             category: 'grab',
-            title: 'Batch queued',
+            title: data.already_in
+                ? `Batch already downloading in ${data.already_in}`
+                : 'Batch queued',
             body: result.title + (result.group ? ' (' + result.group + ')' : ''),
         });
         if (seriesPage() !== page) return;

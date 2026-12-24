@@ -731,8 +731,7 @@ mod tests {
 
     #[tokio::test]
     async fn anilist_start_redirects_to_authorize_url() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
 
         let redirect = anilist_start(State(app_state.clone()), axum::http::HeaderMap::new()).await;
@@ -774,8 +773,7 @@ mod tests {
     #[tokio::test]
     async fn mal_start_redirects_with_plain_pkce_challenge() {
         // MAL rejects S256: the method must be `plain`.
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let state = crate::test_support::build_test_app_state(db, None);
 
         let redirect = mal_start(State(state.clone()), axum::http::HeaderMap::new()).await;
@@ -809,8 +807,7 @@ mod tests {
     #[tokio::test]
     async fn anilist_submit_rejects_state_mismatch() {
         // A mismatched state is a 400 before any call to AniList.
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
 
         oauth_state::stash(
@@ -872,8 +869,7 @@ mod tests {
 
     #[tokio::test]
     async fn anilist_submit_rejects_empty_token_or_state() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
 
         for (token, state) in [("", "abc"), ("abc", ""), ("   ", "abc"), ("abc", "   ")] {
@@ -895,8 +891,7 @@ mod tests {
     #[tokio::test]
     async fn anilist_submit_rejects_when_no_pending_authorization() {
         // No /start: 400 "no pending".
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
 
         let result = anilist_submit(
@@ -917,8 +912,7 @@ mod tests {
 
     #[tokio::test]
     async fn mal_submit_rejects_empty_inputs() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
 
         let result = mal_submit(
@@ -939,8 +933,7 @@ mod tests {
     async fn mal_submit_rejects_state_mismatch_before_token_exchange() {
         // A mismatched state is a 400 before MAL's token endpoint is
         // called, or a CSRF could exchange a victim's code.
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
 
         oauth_state::stash(
@@ -971,8 +964,7 @@ mod tests {
     #[tokio::test]
     async fn unlink_drops_linked_row_and_emits_provider_in_response() {
         // Unlink answers the provider name for the toast.
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db.clone(), None);
 
         external_accounts::link(
@@ -1006,8 +998,7 @@ mod tests {
     #[tokio::test]
     async fn unlink_returns_already_unlinked_when_no_account() {
         // Nothing linked is still a success, not a 500.
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
         let resp = unlink(State(app_state)).await.into_response();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
@@ -1023,8 +1014,7 @@ mod tests {
     async fn sync_now_returns_json_body_when_no_account_linked() {
         // The error is JSON: the toast parses it, and a plain-text body
         // left it spinning.
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let app_state = crate::test_support::build_test_app_state(db, None);
 
         let result = sync_now(

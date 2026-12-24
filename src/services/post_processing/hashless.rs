@@ -47,7 +47,7 @@ pub(super) async fn look_for(
     if let Some(item) = named_like(grab, listed, &live)
         && adopt(state, grab, &item.hash).await
     {
-        return Hashless::Is(item.hash.to_lowercase());
+        return Hashless::Is(item.hash.clone());
     }
     if from_torrent_client
         && let Some(hash) = hash_of_its_link(grab).await

@@ -15,6 +15,14 @@
 //! queue is process-wide because provider objects are rebuilt on every
 //! settings save, and a queue inside one would drop its waiting runs.
 //!
+//! What the queue costs:
+//! An import no longer waits for the script, so the episode's next
+//! release could take the path a script is still working on, and the
+//! script would then put its output over the new file, or delete it as
+//! "the original". So a run claims the file it is for ([`Claim`]) until
+//! it has ended, and an importer leaves a claimed file alone
+//! ([`at_work_on`]).
+//!
 //! Guards:
 //! On by default, as in Sonarr. `RYOKAN_CUSTOM_SCRIPTS=0` turns the kind
 //! off ([`enabled`]). Otherwise the path must be absolute, a regular
@@ -30,9 +38,10 @@
 //! download folder Ryokan was never told about passes. What keeps a
 //! stranger out is the login, as in Sonarr.
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -41,7 +50,7 @@ use sqlx::SqlitePool;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 
-use super::{NotificationEvent, NotificationProvider};
+use super::{NotificationEvent, NotificationProvider, SendError};
 use crate::models::log::LogCategory;
 use crate::services::logger;
 use crate::services::shutdown::{self, Shutdown};
@@ -76,9 +85,9 @@ const KILL_GRACE: Duration = Duration::from_secs(1);
 /// One environment value's size. Linux refuses to start a program with
 /// a single value over 128 KiB, and a misgrab's file list can be long.
 const ENV_VALUE_MAX_BYTES: usize = 32 * 1024;
-/// After the script exits: how long its output pipes are read for. A
-/// script that leaves a background job holding stdout would otherwise
-/// keep the run open until that job ends.
+/// After the script exits: how long the run waits for the end of its
+/// output. A script that leaves a background job holding stdout would
+/// otherwise keep the run open until that job ends.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Sonarr's `SystemFolders` for Linux and macOS: no script path equal
@@ -473,9 +482,13 @@ async fn run_with_grace(
     }
 
     let started = Instant::now();
-    let mut child = spawn_child(&mut command)
-        .await
-        .map_err(|e| format!("couldn't start {}: {}", path.display(), spawn_reason(&e)))?;
+    let mut child = match spawn_child(&mut command).await {
+        Ok(child) => child,
+        Err(e) => {
+            let reason = spawn_reason(path, &e).await;
+            return Err(format!("couldn't start {}: {reason}", path.display()));
+        }
+    };
     let group = child.id();
     let stdout = Tail::capture(child.stdout.take());
     let stderr = Tail::capture(child.stderr.take());
@@ -540,11 +553,44 @@ async fn spawn_child(
     }
 }
 
-fn spawn_reason(e: &std::io::Error) -> String {
+/// Why the script did not start. The system answers a first line that
+/// names a missing program with the "no such file" of a missing script,
+/// so that line is looked at before the script is called missing.
+async fn spawn_reason(path: &Path, e: &std::io::Error) -> String {
     if e.raw_os_error() == Some(nix::errno::Errno::ENOEXEC as i32) {
         return "it isn't a program the system can run. A script needs a first line such as #!/bin/sh".to_string();
     }
+    if e.kind() == std::io::ErrorKind::NotFound
+        && let Some(program) = first_line_program(path).await
+    {
+        // Saved on Windows, `#!/bin/sh` asks for a program `/bin/sh\r`.
+        return if program.ends_with('\r') {
+            "the file has Windows line endings. Save it with Unix line endings (LF), or run dos2unix on it".to_string()
+        } else {
+            format!(
+                "its first line asks for {program}, and there is no such program. In Docker, the program has to be inside the container"
+            )
+        };
+    }
     io_reason(e)
+}
+
+/// The program a script's `#!` line names, as the system reads it: up to
+/// the first space or tab, with a `\r` kept. `None` without such a line.
+async fn first_line_program(path: &Path) -> Option<String> {
+    // As much of the line as Linux reads.
+    const FIRST_LINE_MAX: u64 = 256;
+    let mut head = Vec::new();
+    let file = tokio::fs::File::open(path).await.ok()?;
+    file.take(FIRST_LINE_MAX)
+        .read_to_end(&mut head)
+        .await
+        .ok()?;
+    let line = head.strip_prefix(b"#!")?.split(|b| *b == b'\n').next()?;
+    let line = String::from_utf8_lossy(line);
+    line.split([' ', '\t'])
+        .find(|word| !word.is_empty())
+        .map(str::to_string)
 }
 
 /// Signal the script's process group. Best effort: by the time the
@@ -625,13 +671,12 @@ impl Tail {
     }
 
     /// What was kept, once the stream closes or [`DRAIN_GRACE`] passes.
+    ///
+    /// Past the grace the reader goes on by itself until the stream
+    /// closes: a job the script left behind still writes to it, and with
+    /// nobody reading, its next line would end it (SIGPIPE).
     async fn finish(mut self) -> String {
-        if tokio::time::timeout(DRAIN_GRACE, &mut self.reader)
-            .await
-            .is_err()
-        {
-            self.reader.abort();
-        }
+        let _ = tokio::time::timeout(DRAIN_GRACE, &mut self.reader).await;
         let kept = self.kept.lock().unwrap();
         let text = String::from_utf8_lossy(&kept.0);
         let text = text.trim();
@@ -641,6 +686,64 @@ impl Tail {
             text.to_string()
         }
     }
+}
+
+// ── The files runs are at work on ──────────────────────────────────────────
+
+/// A library file and the (first) episode it holds.
+struct LibraryFile {
+    path: PathBuf,
+    episode: i32,
+}
+
+/// The files with a live [`Claim`].
+static AT_WORK: StdMutex<Vec<Weak<LibraryFile>>> = StdMutex::new(Vec::new());
+
+/// A run's claim on the library file it was queued for. It ends when it
+/// is dropped, so a run that never starts lets go of its file too.
+pub struct Claim {
+    _file: Arc<LibraryFile>,
+}
+
+/// Claim the file an `Imported` event is about. `None` for the other
+/// events, which name no library file, and for a special: no import
+/// replaces one, and its number would hold up the episode of that number.
+pub(crate) fn claim(event: &NotificationEvent) -> Option<Claim> {
+    let NotificationEvent::Imported {
+        dest_path,
+        episode_number,
+        special: false,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let file = Arc::new(LibraryFile {
+        path: PathBuf::from(dest_path),
+        episode: *episode_number,
+    });
+    let mut at_work = AT_WORK.lock().unwrap();
+    at_work.retain(|file| file.strong_count() > 0);
+    at_work.push(Arc::downgrade(&file));
+    Some(Claim { _file: file })
+}
+
+/// The file in `series_folder` that a script is queued or running for and
+/// that holds one of `episodes`. Nothing may be placed for those episodes
+/// meanwhile.
+///
+/// By episode, not by path: a script may have replaced the file with one
+/// of another container by now, and the next release's name can differ.
+/// The first episode of a file is enough, since only a release covering
+/// the whole file replaces it.
+pub(crate) fn at_work_on(series_folder: &Path, episodes: RangeInclusive<i32>) -> Option<PathBuf> {
+    AT_WORK
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|file| episodes.contains(&file.episode) && file.path.starts_with(series_folder))
+        .map(|file| file.path.clone())
 }
 
 // ── The queue ──────────────────────────────────────────────────────────────
@@ -654,6 +757,8 @@ pub struct Job {
     pub provider_name: String,
     pub event_kind: &'static str,
     pub env: Vec<(String, String)>,
+    /// Held until the run has ended or is dropped.
+    pub claim: Option<Claim>,
 }
 
 /// The process-wide queue's sender. `None` until the first run is
@@ -893,14 +998,20 @@ impl NotificationProvider for ScriptProvider {
     }
 
     /// Queues the run and returns; the worker logs how it ended.
-    async fn send(&self, event: &NotificationEvent) -> Result<(), String> {
+    fn queues(&self, _event: &NotificationEvent) -> bool {
+        true
+    }
+
+    async fn send(&self, event: &NotificationEvent) -> Result<(), SendError> {
         self.runner.submit(Job {
             db: self.db.clone(),
             provider_id: self.id,
             provider_name: self.name.clone(),
             event_kind: event.kind(),
             env: event_env(event),
-        })
+            claim: claim(event),
+        })?;
+        Ok(())
     }
 }
 
@@ -946,9 +1057,11 @@ mod tests {
             series_id: 7,
             series_title: "Sousou no Frieren".into(),
             episode_number: 3,
+            special: false,
             source_path: "/downloads/[G] Frieren - 03.mkv".into(),
             dest_path: "/media/Frieren/Season 01/Frieren - S01E03.mkv".into(),
             quality_tag: "WEB-DL 1080p".into(),
+            change: Default::default(),
         }
     }
 
@@ -1084,6 +1197,17 @@ mod tests {
         let err = validate_path(in_bin.to_str().unwrap(), &policy).unwrap_err();
         assert!(err.contains("inside the recycle bin"), "{err}");
 
+        // Named through a link in the settings, the library is still the
+        // folder the script is in.
+        let link = dir.path().join("media-link");
+        std::os::unix::fs::symlink(&library, &link).unwrap();
+        let linked = PathPolicy {
+            media_root: link.to_str().unwrap().into(),
+            ..Default::default()
+        };
+        let err = validate_path(in_library.to_str().unwrap(), &linked).unwrap_err();
+        assert!(err.contains("inside the media library"), "{err}");
+
         // A sibling folder whose name merely starts the same is fine.
         let beside = dir.path().join("media-scripts");
         std::fs::create_dir_all(&beside).unwrap();
@@ -1107,7 +1231,8 @@ mod tests {
             "/media/Frieren/Season 01/Frieren - S01E03.mkv"
         );
         assert_eq!(env["ryokan_quality_tag"], "WEB-DL 1080p");
-        assert_eq!(env.len(), 7);
+        assert_eq!(env["ryokan_special"], "false");
+        assert_eq!(env.len(), 8);
     }
 
     #[test]
@@ -1213,6 +1338,30 @@ echo "to stderr" >&2"#,
     }
 
     #[tokio::test]
+    async fn a_background_job_goes_on_writing_after_the_script_has_exited() {
+        // The hand-off of a long encode or upload: it prints its progress
+        // long after the run is over.
+        let dir = tempfile::tempdir().unwrap();
+        let finished = dir.path().join("finished");
+        let script = write_script(
+            dir.path(),
+            "handoff.sh",
+            &format!(
+                "(sleep 3; echo '50%'; echo '100%' >&2; echo done > '{}') &\necho queued",
+                finished.display()
+            ),
+            0o755,
+        );
+        let output = run(&script, &test_env(), Duration::from_secs(20))
+            .await
+            .unwrap();
+        assert!(output.succeeded(), "{output:?}");
+        assert_eq!(output.stdout, "queued");
+        assert!(!finished.exists(), "the run does not wait for the job");
+        assert_eq!(wait_for_line(&finished).await, "done\n");
+    }
+
+    #[tokio::test]
     async fn only_the_end_of_a_long_output_is_kept() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_script(
@@ -1242,6 +1391,42 @@ echo "to stderr" >&2"#,
             // fails on its first word.
             Ok(output) => assert!(!output.succeeded(), "{output:?}"),
         }
+    }
+
+    /// The save accepts these files: they are there and executable. The
+    /// system's "no such file" is about the program on their first line.
+    #[tokio::test]
+    async fn a_script_whose_first_line_names_no_program_says_what_is_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body, says) in [
+            (
+                "crlf.sh",
+                "#!/bin/sh\r\necho hi\r\n",
+                "the file has Windows line endings",
+            ),
+            (
+                "post.py",
+                "#! /opt/no-such-dir/python3 -u\nprint(1)\n",
+                "its first line asks for /opt/no-such-dir/python3,",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            validate_path(path.to_str().unwrap(), &PathPolicy::default()).unwrap();
+            let err = run(&path, &test_env(), Duration::from_secs(5))
+                .await
+                .expect_err("the program can't start");
+            assert!(err.contains(says), "{name}: {err}");
+            assert!(!err.contains("no such file"), "{name}: {err}");
+        }
+
+        // A script that went away since the check is what is missing.
+        let gone = dir.path().join("gone.sh");
+        let err = run(&gone, &test_env(), Duration::from_secs(5))
+            .await
+            .expect_err("nothing to run");
+        assert!(err.ends_with("no such file"), "{err}");
     }
 
     // ── the queue and the provider ──
@@ -1275,6 +1460,7 @@ echo "to stderr" >&2"#,
             provider_name: "post".into(),
             event_kind: "Imported",
             env,
+            claim: None,
         }
     }
 
@@ -1322,6 +1508,114 @@ echo "to stderr" >&2"#,
             }
         }
         assert!(refused.expect("no room").contains("queue is full"));
+    }
+
+    /// An import's event for episode 3 of a show under `library`.
+    fn imported_into(library: &Path) -> NotificationEvent {
+        let file = library.join("Frieren/Season 01/Frieren - S01E03.mkv");
+        NotificationEvent::Imported {
+            series_id: 7,
+            series_title: "Sousou no Frieren".into(),
+            episode_number: 3,
+            special: false,
+            source_path: String::new(),
+            dest_path: file.display().to_string(),
+            quality_tag: String::new(),
+            change: Default::default(),
+        }
+    }
+
+    async fn wait_until_let_go(folder: &Path) {
+        for _ in 0..500 {
+            if at_work_on(folder, 3..=3).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the claim outlived its run");
+    }
+
+    #[test]
+    fn a_claim_covers_its_episode_in_its_own_folder() {
+        let library = tempfile::tempdir().unwrap();
+        let show = library.path().join("Frieren");
+        let held = claim(&imported_into(library.path())).unwrap();
+        assert!(at_work_on(&show, 3..=3).is_some());
+        assert!(at_work_on(&show, 1..=12).is_some(), "a file over episode 3");
+        assert!(at_work_on(&show, 4..=4).is_none());
+        assert!(at_work_on(&library.path().join("Frieren 2"), 3..=3).is_none());
+        assert!(at_work_on(&library.path().join("Frier"), 3..=3).is_none());
+        drop(held);
+        assert!(at_work_on(&show, 3..=3).is_none());
+        assert!(
+            claim(&NotificationEvent::Health {
+                kind: String::new(),
+                message: String::new(),
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_special_makes_no_claim_on_the_episode_of_its_number() {
+        let mut event = imported_into(Path::new("/media"));
+        if let NotificationEvent::Imported { special, .. } = &mut event {
+            *special = true;
+        }
+        assert!(claim(&event).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_run_claims_its_file_while_it_waits_and_works() {
+        let db = in_memory_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Frieren");
+        let script = write_script(
+            dir.path(),
+            "slow.sh",
+            "echo run >> runs\nwhile [ ! -e go ]; do sleep 0.05; done",
+            0o755,
+        );
+        save_provider(&db, 1, &script).await;
+        let config = serde_json::json!({"path": script.to_str().unwrap()}).to_string();
+        let runner = Runner::start(1);
+        let provider = ScriptProvider::from_row(1, "post".into(), &config, db.clone())
+            .unwrap()
+            .with_runner(runner.clone());
+
+        // Another episode's run is under way; this one only waits.
+        runner.submit(job(&db, 1, vec![])).unwrap();
+        wait_for_line(&dir.path().join("runs")).await;
+        provider.send(&imported_into(dir.path())).await.unwrap();
+        assert!(at_work_on(&show, 3..=3).is_some(), "waiting");
+        std::fs::write(dir.path().join("go"), b"").unwrap();
+        wait_until_let_go(&show).await;
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("runs")).unwrap(),
+            "run\nrun\n",
+            "let go once its own run had ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_that_never_starts_lets_go_of_its_file() {
+        let db = in_memory_pool().await;
+        let dir = tempfile::tempdir().unwrap();
+        let show = dir.path().join("Frieren");
+        // No such provider: dropped when it comes up.
+        let runner = Runner::start(1);
+        let mut dropped = job(&db, 1, vec![]);
+        dropped.claim = claim(&imported_into(dir.path()));
+        runner.submit(dropped).unwrap();
+        wait_until_let_go(&show).await;
+
+        // No room in the queue: dropped at once. The worker cannot take a
+        // run before this test gives way.
+        runner.submit(job(&db, 1, vec![])).unwrap();
+        let mut refused = job(&db, 1, vec![]);
+        refused.claim = claim(&imported_into(dir.path()));
+        assert!(runner.submit(refused).is_err());
+        assert!(at_work_on(&show, 3..=3).is_none());
     }
 
     #[tokio::test]
@@ -1646,7 +1940,11 @@ echo "to stderr" >&2"#,
             .unwrap();
         }
 
-        for refused in [&single, &inside] {
+        // A link of the user's own to a downloaded file is that file.
+        let link = dir.path().join("link.sh");
+        std::os::unix::fs::symlink(&single, &link).unwrap();
+
+        for refused in [&single, &inside, &link] {
             let err = check_path(&db, refused.to_str().unwrap())
                 .await
                 .unwrap_err();

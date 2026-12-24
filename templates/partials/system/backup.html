@@ -36,45 +36,12 @@
                 <button type="submit" class="btn btn-secondary">Save to backup folder</button>
             </form>
         </div>
-        <p class="form-hint">Scheduled backups: {{ b.schedule }}, newest {{ b.retention }} kept in <code>{{ b.backup_dir }}</code>{% if let Some(free) = b.free_space %} ({{ free }} free){% endif %}. Change this under <a href="/settings?tab=general#backup_schedule">Scheduled backups</a>.</p>
-        {% if b.files.is_empty() %}
-        <div class="logs-empty">No backups in the folder yet.</div>
-        {% else %}
-        <div class="rss-table-wrap">
-            <table class="rss-table backup-table table-stacks">
-                <thead>
-                    <tr>
-                        <th>File</th>
-                        <th>Made</th>
-                        <th>Size</th>
-                        <th></th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for f in b.files %}
-                    <tr>
-                        <td class="stack-first">
-                            <div>{{ f.name }}</div>
-                            {% if f.pre_restore %}<div class="rss-release-meta">Taken automatically before a restore. Never pruned.</div>{% endif %}
-                        </td>
-                        <td data-label="Made"><span class="task-time">{{ f.when }}</span></td>
-                        <td>{{ f.size }}</td>
-                        <td class="backup-row-actions stack-last">
-                            <a class="btn btn-secondary btn-sm" href="/api/backup/files/{{ f.name }}" hx-boost="false">Download</a>
-                            <form method="post" action="/api/backup/files/{{ f.name }}/delete" class="inline-form"
-                                  data-ryokan-confirm-title="Delete this backup?"
-                                  data-ryokan-confirm-body="{{ f.name }} is removed from the backup folder. This cannot be undone."
-                                  data-ryokan-confirm-yes="Delete">
-                                <button type="submit" class="btn btn-secondary btn-sm">Delete</button>
-                            </form>
-                        </td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-        {% endif %}
     {% endcall %}
+
+    {% let settings_saved = "" %}
+    {% let settings_warning = "" %}
+    {% let settings_refused = "" %}
+{%~ include "partials/system/backup_settings.html" ~%}
 
     {% call ui::card("Restore") %}
         <p class="form-hint">From this or an older Ryokan. The current state is backed up first, and the restore is applied on the next restart.</p>

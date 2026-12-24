@@ -1,6 +1,36 @@
 /* The System pages: Logs, RSS, Tasks, Needs Review, Notifications,
    Backup, Misgrabs. */
 
+/* ── Health ───────────────────────────────────────────────────── */
+.health-issue {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 8px;
+    padding-right: 8px;
+}
+
+.health-message {
+    flex: 1;
+    min-width: 0;
+}
+
+/* The row stays as tall as its text. */
+.health-issue .icon-btn {
+    flex: none;
+    margin-block: -12px;
+    color: var(--text-dim);
+}
+
+.health-issue .icon-btn:hover {
+    color: var(--text-bright);
+}
+
+/* Check Now, while it runs. */
+.is-checking svg {
+    animation: spin 0.8s linear infinite;
+}
+
 /* ── Logs ─────────────────────────────────────────────────────────
    Shaped like the Search page (`.search-bar`, `.results-table`). Only
    this form's layout and the log's columns are here. */
@@ -156,60 +186,12 @@
     --tag-color: var(--text-dim);
 }
 
-.rss-stat-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 16px;
-    padding: 6px 0;
-    border-bottom: 1px solid color-mix(in srgb, var(--text-bright) 4%, transparent);
-}
-
-.rss-stat-row span {
-    color: var(--text-dim);
-}
-
-.rss-stat-row strong {
-    color: var(--text);
-    text-align: right;
-}
-
-.rss-reason-cell {
-    /* A soft floor: the reason wraps rather than widening the table
-     * past the window, but a short one doesn't squeeze to a word per
-     * line. */
-    min-width: 200px;
-}
-
-.rss-reason-text {
-    white-space: pre-wrap;
-    word-break: break-word;
-    line-height: 1.45;
-}
-
-/* Long release titles wrap instead of widening the table. */
-#rss-decision-table td:nth-child(3) {
-    word-break: break-word;
-    max-width: 360px;
-}
-
 .rss-release-meta {
     margin-top: 4px;
     color: var(--text-dim);
     font-size: 12px;
 }
 
-.rss-decision-grabbed {
-    --tag-color: var(--green);
-}
-
-.rss-decision-rejected,
-.rss-decision-error {
-    --tag-color: var(--red);
-}
-
-.rss-decision-skipped {
-    --tag-color: var(--blue);
-}
 
 /* Task table. Widths include padding (fixed layout); the result takes
    the rest. The rules query the page column (`.tasks-page`), not the
@@ -471,7 +453,7 @@
     --tag-color: var(--text-dim);
 }
 
-/* Kind badge (webhook, Discord, script): a faint tint, so it reads as
+/* Kind badge (webhook, Discord, script, Kodi): a faint tint, so it reads as
    a tag. Alert colors are for the status pill. */
 .notif-kind-pill {
     flex-shrink: 0;
@@ -484,6 +466,9 @@
 }
 .notif-kind-pill-script {
     --tag-color: var(--orange);
+}
+.notif-kind-pill-kodi {
+    --tag-color: var(--lavender);
 }
 
 /* The corner delete button. Test lives in the edit dialog. */
@@ -591,67 +576,10 @@
     max-width: 100%;
 }
 
-/* Misgrabs. Fixed layout (the template's colgroup), so a file list or
-   long name wraps in its column instead of pushing the actions off the
-   card. */
-.misgrab-table {
-    table-layout: fixed;
-}
-/* Too narrow for six fixed shares: natural widths, and the wrap
-   scrolls sideways. */
-@media (max-width: 1200px) {
-    .misgrab-table {
-        table-layout: auto;
-        min-width: 760px;
-    }
-    .misgrab-table .dl-torrent-name {
-        max-width: 320px;
-    }
-}
-.misgrab-table th,
-.misgrab-when {
-    white-space: nowrap;
-}
-.misgrab-table .dl-torrent-name {
-    max-width: none;
-}
-.misgrab-files summary {
-    cursor: pointer;
-    color: var(--accent);
-    user-select: none;
-}
-.misgrab-files summary:hover {
-    color: var(--accent-hover);
-}
-.misgrab-files ul {
-    margin: 6px 0 0;
-    padding-left: 18px;
-    color: var(--text-dim);
-    font-size: 12px;
-    line-height: 1.45;
-    overflow-wrap: anywhere;
-}
-.misgrab-files li + li {
-    margin-top: 4px;
-}
-/* Buttons wrap when the column is narrow. `contents` on the
-   confirm-bridge forms makes the buttons the flex items. */
-.misgrab-actions-wrap {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-}
-.misgrab-actions .inline-form {
-    display: contents;
-}
-
 /* Logs on a phone: each entry is a card. Must come after the desktop
    rules and after pages/search.css: these selectors have the same
    specificity as the table rules they undo. */
 @media (max-width: 640px) {
-    .rss-reason-cell {
-        min-width: 0;
-    }
     .log-table,
     .log-table tbody {
         display: block;

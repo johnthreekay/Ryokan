@@ -18,6 +18,7 @@ use crate::AppState;
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
 use crate::services::logger;
+use crate::services::shutdown::{self, Shutdown};
 
 /// Per-series outcome of a bulk monitor or delete.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -35,6 +36,10 @@ pub struct BulkFailure {
     /// than keep it selected for a retry.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// Bulk delete that keeps the series: its files went, all or in part,
+    /// and `reason` says what was left behind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_deleted: bool,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -80,6 +85,7 @@ pub async fn bulk_monitor(
                 series_id: *series_id,
                 reason,
                 removed: false,
+                files_deleted: false,
             }),
         }
     }
@@ -330,11 +336,16 @@ pub async fn bulk_delete(
     State(state): State<AppState>,
     Json(req): Json<BulkDeleteRequest>,
 ) -> Json<BulkOutcome> {
+    let deleting = delete_all(state, req, shutdown::global());
+    Json(shutdown::to_the_end("deleting series", deleting).await)
+}
+
+async fn delete_all(state: AppState, req: BulkDeleteRequest, stop: &Shutdown) -> BulkOutcome {
     if req.series_ids.is_empty() || !(req.remove_series || req.delete_files) {
-        return Json(BulkOutcome {
+        return BulkOutcome {
             succeeded: vec![],
             failed: vec![],
-        });
+        };
     }
 
     let (media_root, recycle_bin_path): (Option<String>, String) = if req.delete_files {
@@ -359,6 +370,16 @@ pub async fn bulk_delete(
     let mut succeeded = Vec::with_capacity(series_ids.len());
     let mut failed = Vec::new();
     for series_id in &series_ids {
+        // The series under way was finished. The rest stay as they are.
+        if stop.requested() {
+            failed.push(BulkFailure {
+                series_id: *series_id,
+                reason: "Ryokan is shutting down".to_string(),
+                removed: false,
+                files_deleted: false,
+            });
+            continue;
+        }
         // Read before the row goes, written only after it is gone.
         let exclusion = if req.add_exclusion && req.remove_series {
             super::crud::sync_exclusion_snapshot(&state.db, *series_id).await
@@ -397,13 +418,17 @@ pub async fn bulk_delete(
                     series_id: *series_id,
                     reason: failure.reason,
                     removed: failure.removed,
+                    files_deleted: failure.files_deleted,
                 })
             }
         }
     }
 
     let failed_ids: Vec<i64> = failed.iter().map(|f| f.series_id).collect();
-    let leftovers = failed.iter().filter(|f| f.removed).count();
+    let leftovers = failed
+        .iter()
+        .filter(|f| f.removed || f.files_deleted)
+        .count();
     logger::info(
         &state.db,
         LogCategory::Library,
@@ -413,20 +438,21 @@ pub async fn bulk_delete(
             failed.len()
         ),
         &format!(
-            "action=delete remove_series={} delete_files={} failed_ids={:?} removed_with_leftovers={}",
+            "action=delete remove_series={} delete_files={} failed_ids={:?} deleted_with_leftovers={}",
             req.remove_series, req.delete_files, failed_ids, leftovers
         ),
     )
     .await;
 
-    Json(BulkOutcome { succeeded, failed })
+    BulkOutcome { succeeded, failed }
 }
 
 /// Why a series sits in `BulkOutcome.failed` after a bulk delete, and
-/// whether its row went anyway (`BulkFailure.removed`).
+/// whether its row or its files went anyway (`BulkFailure`'s flags).
 struct DeleteFailure {
     reason: String,
     removed: bool,
+    files_deleted: bool,
 }
 
 impl DeleteFailure {
@@ -435,6 +461,7 @@ impl DeleteFailure {
         Self {
             reason,
             removed: false,
+            files_deleted: false,
         }
     }
 }
@@ -454,6 +481,21 @@ async fn delete_one_series_files(
         .await
         .map_err(|e| DeleteFailure::kept(format!("lookup: {e}")))?
         .ok_or_else(|| DeleteFailure::kept("Series not found".to_string()))?;
+    let scan = || {
+        crate::services::media::scan_series_folder(
+            media_root.unwrap_or_default(),
+            &tracked.folder_name,
+        )
+    };
+    // Read while all of it is there: which episode an absolute number is
+    // depends on the files beside it.
+    let before = crate::services::own_season::read_files(
+        &state.db,
+        series_id,
+        i64::from(tracked.episodes.unwrap_or(0)),
+        scan().await,
+    )
+    .await;
     let report = super::cleanup::cleanup_series_files_keeping_series(
         state,
         series_id,
@@ -465,12 +507,26 @@ async fn delete_one_series_files(
     .await
     .map_err(DeleteFailure::kept)?;
 
-    // The tags go only when the folder did. A kept folder (shared, refused
-    // by the path guard, failed delete) still holds the files.
-    if matches!(report.folder_status, "recycled" | "removed" | "missing") {
+    // The tags go only when the files did. A folder left alone (shared,
+    // refused by the path guard, failed delete) still holds them, and one
+    // that is gone in part can hold some.
+    let partly = matches!(report.folder_status, "recycled_partly" | "removed_partly");
+    let files_deleted = partly || report.own_files_gone();
+    if files_deleted {
+        // Tags are keyed by the series' own numbers, which a split part's
+        // file names don't use, and a merged season's file is not its own.
+        let still_there = if partly {
+            before.episodes_left(&scan().await)
+        } else {
+            Default::default()
+        };
         let tagged: Vec<i32> = crate::models::episode_tags::get_for_series(&state.db, series_id)
             .await
-            .map(|tags| tags.into_keys().collect())
+            .map(|tags| {
+                tags.into_keys()
+                    .filter(|episode| !still_there.contains(episode))
+                    .collect()
+            })
             .map_err(|e| DeleteFailure::kept(format!("read episode tags: {e}")))?;
         if let Err(e) =
             crate::models::episode_tags::clear_tags_for_removal(&state.db, series_id, &tagged).await
@@ -488,10 +544,16 @@ async fn delete_one_series_files(
             }
         }
     }
-    if report.is_clean() {
+    // A folder kept for other seasons' videos is no failure here: the
+    // series stays, and everything of its own is gone.
+    if report.is_clean() || (report.torrent_failures.is_empty() && report.own_files_gone()) {
         Ok(())
     } else {
-        Err(DeleteFailure::kept(report.partial_failure_reason()))
+        Err(DeleteFailure {
+            reason: report.partial_failure_reason(),
+            removed: false,
+            files_deleted,
+        })
     }
 }
 
@@ -542,6 +604,7 @@ async fn delete_one_series(
             return Err(DeleteFailure {
                 reason,
                 removed: true,
+                files_deleted: false,
             });
         }
     }
@@ -851,6 +914,175 @@ mod tests {
         assert_eq!(exclusions, 0);
     }
 
+    /// A files-only bulk delete of a series folder whose `stuck` file sits in
+    /// a folder that can't be changed, with the bin on another mount: `went`
+    /// goes to the bin and `stuck` stays. Every episode in `tagged` has a
+    /// tag and a history row that says imported.
+    struct PartialDelete {
+        folder: &'static str,
+        /// `SET` list for the series row.
+        series: &'static str,
+        went: &'static str,
+        stuck: &'static str,
+        tagged: &'static [i32],
+    }
+
+    impl PartialDelete {
+        /// The reason shown, the episodes still tagged, and the ones whose
+        /// history still says imported. `None` where the machine has no
+        /// second filesystem or the test runs as root.
+        async fn run(self) -> Option<(String, Vec<i32>, Vec<i32>)> {
+            use std::os::unix::fs::MetadataExt;
+            let tmp = tempfile::TempDir::new().unwrap();
+            let bin = tempfile::TempDir::new_in("/dev/shm").ok()?;
+            let device = |dir: &tempfile::TempDir| std::fs::metadata(dir.path()).unwrap().dev();
+            if device(&bin) == device(&tmp) {
+                return None;
+            }
+            let media_root = tmp.path().join("media");
+            let went = media_root.join(self.folder).join(self.went);
+            let stuck = media_root.join(self.folder).join(self.stuck);
+            for file in [&went, &stuck] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"video").unwrap();
+            }
+            let _locked = crate::test_support::LockedFolders::new(&[stuck.parent().unwrap()])?;
+
+            let pool = in_memory_pool().await;
+            let id = crate::test_support::seed_series(&pool, 1001, self.folder).await;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE series SET {} WHERE id = {id}",
+                self.series
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+            for episode in self.tagged {
+                for sql in [
+                    "INSERT INTO episode_quality_tags (series_id, episode_number, quality_tag, state) \
+                     VALUES (?, ?, 'WEB-1080p', 'completed')",
+                    "INSERT INTO episode_grab_history (series_id, episode_number, quality_tag, state) \
+                     VALUES (?, ?, 'WEB-1080p', 'completed')",
+                ] {
+                    sqlx::query(sql)
+                        .bind(id)
+                        .bind(episode)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+            }
+            let cfg = crate::models::config::Config {
+                media_root: media_root.to_str().unwrap().to_string(),
+                recycle_bin_path: bin.path().to_str().unwrap().to_string(),
+                ..Default::default()
+            };
+            crate::models::config::save_config(&pool, &cfg)
+                .await
+                .unwrap();
+            let state = crate::test_support::build_test_app_state(pool.clone(), None);
+
+            let Json(outcome) = bulk_delete(
+                axum::extract::State(state),
+                Json(BulkDeleteRequest {
+                    series_ids: vec![id],
+                    delete_files: true,
+                    remove_series: false,
+                    add_exclusion: false,
+                }),
+            )
+            .await;
+
+            assert!(outcome.succeeded.is_empty());
+            assert!(outcome.failed[0].files_deleted);
+            assert!(!went.exists());
+            assert!(stuck.is_file());
+            let episodes = async |sql: &'static str| -> Vec<i32> {
+                sqlx::query_scalar(sql)
+                    .bind(id)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap()
+            };
+            Some((
+                outcome.failed[0].reason.clone(),
+                episodes("SELECT episode_number FROM episode_quality_tags WHERE series_id = ?")
+                    .await,
+                episodes(
+                    "SELECT episode_number FROM episode_grab_history \
+                     WHERE series_id = ? AND state = 'completed'",
+                )
+                .await,
+            ))
+        }
+    }
+
+    /// The episodes that went read as missing, and one that could not be
+    /// deleted is still on disk and keeps its tag.
+    #[tokio::test]
+    async fn bulk_delete_files_only_keeps_the_tags_of_files_that_stayed() {
+        let Some((reason, tagged, imported)) = (PartialDelete {
+            folder: "Show",
+            series: "episodes = 12",
+            went: "Show - S01E01.mkv",
+            stuck: "Season 01/Show - S01E02.mkv",
+            tagged: &[1, 2],
+        })
+        .run()
+        .await
+        else {
+            return;
+        };
+        assert!(reason.contains("in the recycle bin"), "{reason}");
+        assert!(reason.contains("Show - S01E02.mkv"), "{reason}");
+        assert_eq!(tagged, vec![2]);
+        assert_eq!(imported, vec![2]);
+    }
+
+    /// A stop waits for the series being deleted, not for the whole
+    /// selection.
+    #[tokio::test]
+    async fn a_bulk_delete_takes_no_further_series_once_ryokan_stops() {
+        let pool = in_memory_pool().await;
+        let id = insert_series(&pool, 1001, "Show").await;
+        let state = crate::test_support::build_test_app_state(pool.clone(), None);
+        let stop = Shutdown::new();
+        stop.request();
+        let req = BulkDeleteRequest {
+            series_ids: vec![id],
+            delete_files: false,
+            remove_series: true,
+            add_exclusion: false,
+        };
+
+        let outcome = delete_all(state, req, &stop).await;
+
+        assert!(outcome.succeeded.is_empty());
+        assert_eq!(outcome.failed[0].reason, "Ryokan is shutting down");
+        assert!(series::get_by_id(&pool, id).await.unwrap().is_some());
+    }
+
+    /// The second part of a season counts on in its file names: `S06E07` is
+    /// its episode 6, the number its tag is under.
+    #[tokio::test]
+    async fn bulk_delete_files_only_reads_a_split_parts_files_by_its_own_numbers() {
+        let Some((_, tagged, imported)) = (PartialDelete {
+            folder: "Steel Ball Run 2nd - 3rd STAGE",
+            series: "episodes = 12, cumulative_prior_episodes = 1, \
+                     cumulative_offset_source = 'split', cumulative_offset_season = 6",
+            went: "Steel Ball Run - S06E08.mkv",
+            stuck: "Season 06/Steel Ball Run - S06E07.mkv",
+            tagged: &[6, 7],
+        })
+        .run()
+        .await
+        else {
+            return;
+        };
+        assert_eq!(tagged, vec![6]);
+        assert_eq!(imported, vec![6]);
+    }
+
     /// The answer comes at once and the outcome is the terminal progress
     /// event. A missing series is a failure with a reason, an empty list
     /// is refused, and a second job while one runs is turned away.
@@ -1060,62 +1292,25 @@ mod tests {
     /// (a private tracker's ratio rules).
     #[tokio::test]
     async fn bulk_delete_honors_seed_rules() {
-        use crate::services::download_client::{
-            AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-        };
+        use crate::services::download_client::{DownloadClient, DownloadItem};
         use async_trait::async_trait;
         use std::sync::{Arc, Mutex};
 
         #[derive(Default)]
         struct RecordingClient {
+            held: Vec<&'static str>,
             deletes: Mutex<Vec<String>>,
         }
 
         #[async_trait]
-        impl DownloadClient for RecordingClient {
-            async fn test(&self) -> Result<String, String> {
-                Ok("mock".into())
-            }
-            async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-                Ok(AddOutcome::Added)
-            }
-            async fn add_torrent_with_file_filter(
-                &self,
-                _url: &str,
-                _hash: &str,
-                _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-            ) -> Result<SelectiveOutcome, String> {
-                Ok(SelectiveOutcome::FullDownload)
-            }
+        impl crate::test_support::FakeClient for RecordingClient {
             async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-                Ok(vec![])
-            }
-            async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-                Ok(vec![])
-            }
-            async fn pause(&self, _hash: &str) -> Result<(), String> {
-                Ok(())
-            }
-            async fn resume(&self, _hash: &str) -> Result<(), String> {
-                Ok(())
+                let item = |hash: &&str| crate::test_support::seeding_item(hash);
+                Ok(self.held.iter().map(item).collect())
             }
             async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
                 self.deletes.lock().unwrap().push(hash.to_string());
                 Ok(())
-            }
-            async fn set_file_wanted(
-                &self,
-                _hash: &str,
-                _files: &[usize],
-                _wanted: bool,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-            fn sonarr_impl_name(&self) -> &'static str {
-                "QBittorrent"
-            }
-            fn protocol(&self) -> &'static str {
-                "torrent"
             }
         }
 
@@ -1145,7 +1340,10 @@ mod tests {
             .await
             .unwrap();
 
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = Arc::new(RecordingClient {
+            held: vec![kept_hash, removed_hash],
+            ..Default::default()
+        });
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = crate::test_support::build_test_app_state(pool.clone(), Some(client));
 

@@ -113,6 +113,7 @@ function grabRelease(url, btn) {
     if (row) {
         if (row.dataset.name) payload.title = row.dataset.name;
         if (row.dataset.infoHash) payload.info_hash = row.dataset.infoHash;
+        if (row.dataset.date) payload.posted = row.dataset.date;
         payload.is_batch = isBatch;
         // The result's indexer, for per-indexer client routing (the
         // server falls back to the Nyaa pin).
@@ -203,6 +204,13 @@ function grabLinkToast(link_status, series_title, detail, bare) {
             kind: 'warn',
             title: 'Grabbed (no library link)',
             body: detail || 'AniList match was ambiguous.',
+            category: 'grab',
+        });
+    } else if (link_status === 'holds_more') {
+        window.ryokanToast({
+            kind: 'warn',
+            title: 'Grabbed (no library link)',
+            body: 'The closest match, ' + series_title + ', has only one episode. This download will not be imported.',
             category: 'grab',
         });
     } else if (link_status === 'detail_fetch_failed') {

@@ -56,13 +56,16 @@ nav:
     - Build from source: from-source.md
   - Guides:
     - Configuration: configuration.md
-    - Configuration (cont.): system.md
+    - Notifications: notifications.md
+    - System: system.md
     - How releases are scored: scoring.md
     - Calendar: calendar.md
     - Themes: themes.md
     - Wanted: wanted.md
+    - Activity: activity.md
     - Importing an existing library: manual-import.md
     - Download clients: download-clients.md
+    - Other tools: other-tools.md
     - External accounts: external-accounts.md
   - Troubleshooting: troubleshooting.md
   - FAQ: faq.md

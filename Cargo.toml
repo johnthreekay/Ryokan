@@ -1,6 +1,6 @@
 [package]
 name = "ryokan"
-version = "2.5.3"
+version = "2.6.0"
 edition = "2024"
 authors = ["John K"]
 license = "GPL-3.0-or-later"
@@ -8,6 +8,16 @@ rust-version = "1.95"
 # `cargo run` means the server. The other binary, the browser tests'
 # fixture host, needs a feature to build.
 default-run = "ryokan"
+
+[workspace]
+members = ["crates/release-title"]
+# What a command with no `-p` or `--workspace` covers (`cargo t`, `cargo
+# test`): without this, the root package alone.
+default-members = [".", "crates/release-title"]
+# A checkout nested under this one (`.claude/worktrees/...`) from before
+# the workspace has no `[workspace]` of its own, so cargo would take it
+# for a stray member of this one and refuse to build it.
+exclude = [".claude/worktrees"]
 
 [features]
 # Makes `test_support` public so integration tests under `tests/` share the
@@ -99,6 +109,11 @@ path = "tests/library_add_by_id_e2e.rs"
 required-features = ["test-support"]
 
 [[test]]
+name = "pack_narrowing_e2e"
+path = "tests/pack_narrowing_e2e.rs"
+required-features = ["test-support"]
+
+[[test]]
 name = "metadata_sync_e2e"
 path = "tests/metadata_sync_e2e.rs"
 required-features = ["test-support"]
@@ -126,6 +141,11 @@ required-features = ["test-support"]
 [[test]]
 name = "rss_sync_blocklist_e2e"
 path = "tests/rss_sync_blocklist_e2e.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "rss_sync_year_e2e"
+path = "tests/rss_sync_year_e2e.rs"
 required-features = ["test-support"]
 
 [[test]]
@@ -186,6 +206,10 @@ path = "tests/browser/host.rs"
 required-features = ["browser-e2e"]
 
 [dependencies]
+# The release title and file name parser, a crate of its own so it builds
+# and tests alone. Re-exported as `services::release_title`.
+ryokan-release-title = { path = "crates/release-title" }
+
 # Web framework + async runtime
 axum = { version = "0.8", features = ["macros"] }
 # `HxRequest` extractor: handlers answer a full page or a fragment by the
@@ -326,6 +350,17 @@ proptest = "1"
 # at 0 for fast incremental builds.
 [profile.test.package."*"]
 opt-level = 1
+
+# `*` leaves out workspace members. The corpus tests run the parser over
+# every vendored title, and it rarely changes.
+[profile.test.package.ryokan-release-title]
+opt-level = 2
+
+# File and line numbers in backtraces, no variables for a debugger
+# (`CARGO_PROFILE_TEST_DEBUG=full` brings them back). With full debug info
+# a test binary is 500 MB or more, and an edit links all of them again.
+[profile.test]
+debug = "line-tables-only"
 
 # The same for `cargo run` and `cargo build`: at opt-level 0 brotli takes
 # half a second on a 6 MB series page.

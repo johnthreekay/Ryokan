@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use askama::Template;
 use axum::{
     extract::{Path, Query, State},
-    response::{Html, IntoResponse},
+    response::Html,
 };
 use sqlx::SqlitePool;
 
@@ -19,6 +19,7 @@ use crate::services::{
     anilist, artwork, jikan, kitsu, logger, media, monitoring as monitoring_service, own_season,
 };
 
+use super::cleanup::FolderPlan;
 use super::reconcile::{populate_series_cover_urls, resolve_series_context_with};
 use super::{Episode, ErrorTemplate, IndexTemplate, RelationCard, RelationGroup, SeriesTemplate};
 
@@ -443,25 +444,39 @@ pub async fn index(
     Html(template.render().unwrap_or_default())
 }
 
-/// `/library/review` is now a System tab (`/system?tab=review`); this
-/// keeps old links working. HTMX callers get `HX-Redirect`, because a
-/// boosted click follows a 3xx inside `fetch` and would leave the old URL
-/// in the address bar over the new page. Other callers get a 308.
-pub async fn needs_review_page(
-    req: axum::http::Request<axum::body::Body>,
-) -> axum::response::Response {
-    let is_htmx = req
-        .headers()
-        .get("HX-Request")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    if is_htmx {
-        crate::handlers::responses::htmx_aware_redirect(true, "/system?tab=review")
-    } else {
-        // A 308, not the helper's 303, so caches treat it as permanent.
-        axum::response::Redirect::permanent("/system?tab=review").into_response()
-    }
+#[derive(Template)]
+#[template(path = "needs_review.html")]
+struct NeedsReviewTemplate {
+    page: String,
+    review_entries: Vec<crate::models::episode_tags::NeedsReviewEntry>,
+    title_language: String,
+}
+
+/// `GET /library/needs-review`: the episodes whose source or resolution
+/// Ryokan is unsure of. Not `/library/review`: older versions answered
+/// that with a permanent redirect to System, which browsers remember.
+pub async fn needs_review_page(State(state): State<AppState>) -> Html<String> {
+    let mut review_entries = crate::models::episode_tags::get_needs_review(&state.db)
+        .await
+        .unwrap_or_default();
+    super::reconcile::populate_series_cover_urls(
+        &state.db,
+        &mut review_entries,
+        |e| e.series_id,
+        |entry, url| entry.cover_url = url,
+    )
+    .await;
+    let title_language = crate::models::config::get_config(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| "english".to_string(), |c| c.title_language);
+    let template = NeedsReviewTemplate {
+        page: "library_review".to_string(),
+        review_entries,
+        title_language,
+    };
+    Html(template.render().unwrap_or_default())
 }
 
 pub async fn series_detail(
@@ -723,7 +738,7 @@ pub async fn series_detail(
         refresh_fut,
     );
     let (metadata_refreshed_at, metadata_is_stale) = refresh_meta;
-    let (episodes, on_disk_count, downloaded_count, size_display, monitored_count) = episodes_out;
+    let (episodes, removal, downloaded_count, size_display, monitored_count) = episodes_out;
     // An entry outside the library caches its art on page views, not on
     // every refresh whose relation tree holds it. Every view starts the
     // task: `cache_image` asks the host only for a changed URL or once
@@ -798,6 +813,7 @@ pub async fn series_detail(
                 s.cumulative_prior_episodes,
                 OffsetSource::from_str(&s.cumulative_offset_source),
                 NumberingSetting::from_str(&s.episode_numbering),
+                s.tag_season(),
             )
         })
         .unwrap_or_default();
@@ -843,7 +859,7 @@ pub async fn series_detail(
         media_root,
         episodes,
         ep_total,
-        on_disk_count,
+        removal,
         downloaded_count,
         size_display,
         title_language,
@@ -903,9 +919,10 @@ where
     missing > JIKAN_MAL_LAG_TOLERANCE
 }
 
-/// The file shown for each episode `1..=ep_count`: the first file in scan
-/// order that holds it. A multi-episode file fills every row of its span.
-/// Built once so the page doesn't scan every file per episode.
+/// The file shown for each episode `1..=ep_count`: the first of
+/// `disk_files` that holds it (`own_season::surest_first`). A multi-episode
+/// file fills every row of its span. Built once so the page doesn't scan
+/// every file per episode.
 fn disk_files_by_episode(
     disk_files: &[media::EpisodeFile],
     ep_count: i32,
@@ -931,7 +948,8 @@ fn pinned_label(
         .map(|t| t.quality_tag.clone())
 }
 
-/// The episode list for one series (no chain walk). `media_root` and
+/// The episode list for one series (no chain walk), and what deleting its
+/// files would take, read from the same folder scan. `media_root` and
 /// `force_kitsu_fallback` come from the caller's config read.
 pub(super) async fn build_episodes(
     db: &SqlitePool,
@@ -940,15 +958,22 @@ pub(super) async fn build_episodes(
     folder_name: &str,
     media_root: &str,
     force_kitsu_fallback: bool,
-) -> (Vec<Episode>, i32, i32, String, i32) {
+) -> (Vec<Episode>, FolderPlan, i32, String, i32) {
     let ep_count = detail.effective_episode_count();
     // Independent reads, run concurrently: the folder scan, the cached
     // episode map, and for a library series the monitored set, the tags
     // and the aired count.
     let disk_files_fut = async move {
-        let files = media::scan_series_folder(media_root, folder_name).await;
-        let read = own_season::read_files(db, db_id.unwrap_or(0), i64::from(ep_count), files).await;
-        read.shown().cloned().collect::<Vec<_>>()
+        let scan = media::scan_series_videos(media_root, folder_name).await;
+        let files = scan.episodes.clone();
+        let removal = match db_id {
+            Some(id) => FolderPlan::read(db, id, scan).await,
+            None => FolderPlan::default(),
+        };
+        let series_id = db_id.unwrap_or(0);
+        let read = own_season::read_files(db, series_id, i64::from(ep_count), files).await;
+        let read = own_season::surest_first(db, series_id, read).await;
+        (read.shown().cloned().collect::<Vec<_>>(), removal)
     };
 
     let detail_id = detail.id;
@@ -1002,12 +1027,22 @@ pub(super) async fn build_episodes(
         }
     };
 
-    let (disk_files, mut cached_eps, monitored_lookup, quality_tags, aired_count) = tokio::join!(
+    let slots_fut = async move {
+        match db_id {
+            Some(id) => crate::models::episode_airings::slots_of(db, id)
+                .await
+                .unwrap_or_default(),
+            None => HashMap::new(),
+        }
+    };
+
+    let ((disk_files, removal), mut cached_eps, monitored_lookup, quality_tags, aired_count, slots) = tokio::join!(
         disk_files_fut,
         cached_eps_fut,
         monitored_fut,
         quality_tags_fut,
         aired_count_fut,
+        slots_fut,
     );
     let cached_matches_force =
         !force_kitsu_fallback || cached_eps.values().any(|ep| ep.source == "kitsu");
@@ -1072,7 +1107,6 @@ pub(super) async fn build_episodes(
     let is_tracked = db_id.is_some();
 
     let mut episodes = Vec::with_capacity(ep_count.max(0) as usize);
-    let mut on_disk_count = 0i32;
     let mut downloaded_count = 0i32;
     let mut total_size: u64 = 0;
     // A multi-episode file counts its size once.
@@ -1107,13 +1141,10 @@ pub(super) async fn build_episodes(
             None => (false, String::new(), String::new(), 0i64, String::new()),
         };
 
-        if on_disk {
-            on_disk_count += 1;
-            if let Some(f) = disk_match
-                && sized_files.insert(f.filename.clone())
-            {
-                total_size += f.size_bytes;
-            }
+        if let Some(f) = disk_match
+            && sized_files.insert(f.filename.clone())
+        {
+            total_size += f.size_bytes;
         }
 
         let use_series_fallback = ep_count <= 1;
@@ -1233,6 +1264,17 @@ pub(super) async fn build_episodes(
                 }
             };
 
+        // A provider lists an episode once it has aired, the schedule before.
+        let ep_aired = if ep_aired.is_empty() {
+            slots
+                .get(&ep_num)
+                .and_then(|&at| crate::services::datetime::from_unix(at))
+                .map(|at| crate::services::datetime::format_date(at.date()))
+                .unwrap_or_default()
+        } else {
+            ep_aired
+        };
+
         let monitored = monitored_lookup.contains(&ep_num);
         if monitored {
             monitored_count += 1;
@@ -1333,7 +1375,6 @@ pub(super) async fn build_episodes(
                 continue;
             }
 
-            on_disk_count += 1;
             downloaded_count += 1;
             if sized_files.insert(f.filename.clone()) {
                 total_size += f.size_bytes;
@@ -1444,7 +1485,7 @@ pub(super) async fn build_episodes(
     let size_display = format_size(total_size);
     (
         episodes,
-        on_disk_count,
+        removal,
         downloaded_count,
         size_display,
         monitored_count,
@@ -1888,4 +1929,4 @@ fn format_size(bytes: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -33,7 +33,7 @@ use crate::handlers::library::reconcile::populate_series_cover_urls;
 use crate::models::log::LogCategory;
 use crate::models::{config, episode_tags, local_metadata, monitoring, series};
 use crate::services::own_season::SeriesFiles;
-use crate::services::source::{self, Resolution};
+use crate::services::source;
 use crate::services::{
     auto_search, logger, media, monitoring as monitoring_service, naming, own_season, progress,
     upgrade,
@@ -168,9 +168,7 @@ fn build_cutoff_rows(
     tags_by_series: &HashMap<i64, HashMap<i32, episode_tags::EpisodeQualityTag>>,
     downloading: &HashMap<i64, HashSet<i32>>,
 ) -> Vec<WantedRow> {
-    let (cutoff_source, cutoff_is_remux, cutoff_is_bdmv) =
-        source::parse_cutoff_source(&cfg.cutoff_source);
-    let cutoff_resolution = Resolution::from_str(&cfg.cutoff_resolution);
+    let policy = source::UpgradePolicy::from_config(cfg);
     let empty = HashMap::new();
     let mut rows = Vec::new();
     for s in library {
@@ -188,15 +186,7 @@ fn build_cutoff_rows(
             .flat_map(|f| f.episodes())
             .filter(|ep| !on_its_way.is_some_and(|d| d.contains(ep)))
             .collect();
-        let targets = auto_search::build_upgrade_targets(
-            files,
-            &on_disk,
-            cutoff_source,
-            cutoff_resolution,
-            cutoff_is_remux,
-            cutoff_is_bdmv,
-            tags,
-        );
+        let targets = auto_search::build_upgrade_targets(files, &on_disk, &policy, tags);
         let slots: Vec<WantedSlot> = targets
             .into_iter()
             .filter_map(|(t, existing)| match t {
@@ -317,7 +307,7 @@ async fn rows_for(
         let (aired, tag_rows, monitored) = tokio::join!(
             local_metadata::aired_episode_counts(&state.db),
             episode_tags::active_states_all_series(&state.db),
-            monitoring::get_monitored_all_series(&state.db),
+            monitoring::get_grabbable_all_series(&state.db),
         );
         let (aired, mut tag_rows, monitored) = (
             aired.unwrap_or_default(),
@@ -329,7 +319,7 @@ async fn rows_for(
         let monitored = if gained == 0 {
             monitored
         } else {
-            monitoring::get_monitored_all_series(&state.db)
+            monitoring::get_grabbable_all_series(&state.db)
                 .await
                 .unwrap_or(monitored)
         };
@@ -344,6 +334,15 @@ async fn rows_for(
             &cfg.title_language,
         )
     }
+}
+
+/// The whole Missing tab, for the Sonarr shim.
+pub(crate) async fn missing(
+    state: &AppState,
+    cfg: &config::Config,
+) -> Result<Vec<WantedRow>, sqlx::Error> {
+    let library = series::get_all(&state.db).await?;
+    Ok(rows_for(state, cfg, &library, "missing").await)
 }
 
 /// `rows_for` for one series, from per-series queries: the search menu
@@ -377,7 +376,7 @@ async fn rows_for_series(
         let _ = monitoring_service::ensure_series_monitoring_rows(&state.db, series).await;
         let (aired, monitored_eps) = tokio::join!(
             local_metadata::aired_episode_count(&state.db, series.id),
-            monitoring::get_monitored_episode_numbers(&state.db, series.id),
+            monitoring::get_grabbable_episode_numbers(&state.db, series.id),
         );
         // In the map only when something counts for the series, as in
         // the library-wide one.
@@ -675,7 +674,7 @@ pub async fn search(
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            let routes = upgrade::grab_routes(&state, &cfg).await;
+            let routes = upgrade::grab_routes(&state, &cfg).await.unwrap_or_default();
             // The check can wait up to 15 s on a client that does not
             // answer: say so rather than leave the toast blank.
             if let Some(h) = &handle
@@ -869,6 +868,7 @@ mod tests {
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,
+            cumulative_offset_season_prior: None,
             episode_numbering: String::new(),
             monitor_mode_manual_override: false,
             user_score: None,

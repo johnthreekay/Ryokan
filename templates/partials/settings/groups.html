@@ -1,4 +1,6 @@
 {% import "ui.html" as ui %}
+    {# The map's own flash, outside the form below: settings_form.js reads an
+       error beside a form as that form's refused save. #}
     {% if let Some(msg) = message %}
     <div data-ryokan-toast="success" data-ryokan-toast-title="Release Groups" hidden>{{ msg }}</div>
     {% endif %}
@@ -6,10 +8,18 @@
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Release Groups">{{ err }}</div>
     {% endif %}
 
-    {# A `ui::card` (a div), not a fieldset: Firefox paints rows scrolling under
+    {% let preferences_saved = "" %}
+    {% let preferences_refused = "" %}
+{%~ include "partials/settings/group_preferences_form.html" ~%}
+
+    {# A div, not a fieldset: Firefox paints rows scrolling under
        a sticky table header over the band when the scroll box sits inside a
        fieldset, and this tab holds the one scrolling table on Settings. #}
-    {% call ui::card("Release Group Source Map") %}
+    <div class="cf-section">
+        <div class="cf-section-header">
+            <h3>Release Group Source Map</h3>
+            <button type="button" class="btn btn-secondary btn-sm" data-modal-open="group-edit-modal">Add Group</button>
+        </div>
         <p class="form-hint">The source each release group usually releases, for files whose names do not say.</p>
 
         {% if !suggestions.is_empty() %}
@@ -58,7 +68,7 @@
         {% endif %}
 
         {# A row is edited from its pencil, which opens the dialog below with
-           its values; the toolbar's Add Group opens it empty. #}
+           its values; Add Group opens it empty. #}
         <div class="settings-label">Current entries ({{ groups.len() }})</div>
         <div class="rss-table-wrap group-table-wrap">
         <table class="rss-table group-source-table">
@@ -104,7 +114,7 @@
             </tbody>
         </table>
         </div>
-    {% endcall %}
+    </div>
 
     {# settings.js fills this dialog on open, from the row's `data-group-*` or
        empty. A group's name is its key, so an edit shows it but can't change

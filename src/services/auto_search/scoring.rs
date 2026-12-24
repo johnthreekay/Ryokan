@@ -12,6 +12,7 @@ use crate::services::scoring::ScoreComponent;
 use crate::services::seadex;
 use crate::services::source::{self, ClassificationResult, Resolution, Source};
 
+use super::aliases::holds_name;
 use super::{
     IdentityVerdict, MatchKind, SearchTarget, distinctive_overlap_ratio, normalize_title, token_set,
 };
@@ -248,7 +249,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
             let normalized_alias = normalize_title(alias);
             if normalized_alias.is_empty() {
                 0.0
-            } else if normalized_title.contains(&normalized_alias) {
+            } else if holds_name(&normalized_title, &normalized_alias) {
                 1.0
             } else {
                 // The title gate's ratio, so the two agree.
@@ -301,7 +302,7 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
 
     // Season mismatch, by the gate's own `season_allowed` rule.
     let release = release_title::parse(&result.title);
-    if !numbering.season_allowed(&release, expected_season) {
+    if !numbering.season_allowed(&release, expected_season, anchors) {
         add(
             &mut parts,
             "Season mismatch",
@@ -338,15 +339,16 @@ pub(super) fn rescore_for_auto_search_with_breakdown(
             // The number the series' numbering reads as the target: a
             // split part's `- 06` is its episode 5. The detail names the
             // number it was released as.
-            let reading = numbering.for_tag(crate::services::numbering::season_tag(&release));
             // A pack's run may reach back into an earlier part, as the
             // gate reads it (`pack_episode_match`).
-            let matched = if result.is_batch && parsed.len() > 2 {
-                reading.pack_accepts(&parsed, *ep)
-            } else {
-                reading.accepts(&parsed, *ep)
-            };
-            if matched {
+            let matched = numbering.for_release(&release, &parsed).filter(|reading| {
+                if result.is_batch && parsed.len() > 2 {
+                    reading.pack_accepts(&parsed, *ep)
+                } else {
+                    reading.accepts(&parsed, *ep)
+                }
+            });
+            if let Some(reading) = matched {
                 let detail = match reading.reading {
                     crate::services::numbering::Reading::Absolute => {
                         format!(
@@ -627,9 +629,12 @@ mod tests {
     /// as a Season Mismatch. A tag of any other season still is.
     #[test]
     fn rescore_does_not_dock_the_split_seasons_tag() {
-        use crate::services::numbering::{NumberingSetting, OffsetSource};
+        use crate::services::numbering::{NumberingSetting, OffsetSource, TagSeason};
         let sbr = Numbering::resolve(1, OffsetSource::Split, NumberingSetting::Automatic)
-            .with_tag_season(Some(6));
+            .with_tag_season(Some(TagSeason {
+                season: 6,
+                prior: 1,
+            }));
         let c = cls(Source::Web, Resolution::R1080p);
         let labels = |title: &str, numbering: Numbering| -> Vec<String> {
             let mut r = candidate(title, "h1");

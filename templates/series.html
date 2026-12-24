@@ -222,7 +222,7 @@
     <div class="season-header">
         <div class="season-header-left">
             <h3 class="season-title">Episodes</h3>
-            {# `downloaded_count`, not `on_disk_count`, so the count moves
+            {# `downloaded_count`, not the files on disk, so the count moves
                when the client finishes even with post-processing off. #}
             {% if ep_total > 0 %}
             <span class="season-badge {% if downloaded_count >= ep_total %}season-badge-complete{% else if downloaded_count > 0 %}season-badge-partial{% else %}season-badge-missing{% endif %}">
@@ -696,10 +696,20 @@
             </div>
             <div class="remove-series-files-detail" id="remove-series-files-detail" hidden>
                 <ul class="remove-series-consequences">
-                    {% if on_disk_count > 0 %}
-                    <li>The series folder and its <strong>{{ on_disk_count }} episode file{% if on_disk_count != 1 %}s{% endif %}</strong>{% if !size_display.is_empty() %} (<strong>{{ size_display }}</strong>){% endif %} {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
+                    {%- let removed_files = removal.files.len() %}
+                    {%- let removed_size = removal.size_display() %}
+                    {%- let removed_how -%}{% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}{%- endlet %}
+                    {# A folder that holds other seasons too stays, less
+                       this series' own files (`FolderPlan`). #}
+                    {% if !removal.whole %}
+                    {% if removed_files > 0 %}
+                    <li>Its <strong>{{ removed_files }} episode file{% if removed_files != 1 %}s{% endif %}</strong>{% if !removed_size.is_empty() %} (<strong>{{ removed_size }}</strong>){% endif %} {{ removed_how }}.</li>
+                    {% endif %}
+                    <li>The series folder stays: {{ removal.kept_because() }}.</li>
+                    {% else if removed_files > 0 || removal.others > 0 %}
+                    <li>The series folder and its <strong>{% if removed_files > 0 %}{{ removed_files }} episode file{% if removed_files != 1 %}s{% endif %}{% if removal.others > 0 %} and {{ removal.others }} other video{% if removal.others != 1 %}s{% endif %}{% endif %}{% else %}{{ removal.others }} video{% if removal.others != 1 %}s{% endif %}{% endif %}</strong>{% if !removed_size.is_empty() %} (<strong>{{ removed_size }}</strong>){% endif %} {{ removed_how }}.</li>
                     {% else %}
-                    <li>The series folder {% if recycle_enabled %}will move to the recycle bin{% else %}will be deleted from disk{% endif %}.</li>
+                    <li>The series folder {{ removed_how }}.</li>
                     {% endif %}
                     <li>Every torrent for this series will be removed from <strong>the download client</strong>.</li>
                     <li>Imported episodes will be gone from your <strong>media server</strong>.</li>

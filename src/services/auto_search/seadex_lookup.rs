@@ -614,8 +614,7 @@ mod tests {
 
     #[tokio::test]
     async fn seadex_persist_round_trips_through_warm() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
 
         let anilist_id = 990_000_001;
         let mut hashes = HashSet::new();
@@ -639,8 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn seadex_warm_drops_expired_persisted_rows() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
 
         let anilist_id = 990_000_002;
         let stale_cached_at = std::time::SystemTime::now()
@@ -679,8 +677,7 @@ mod tests {
 
     #[tokio::test]
     async fn rss_hashes_come_from_either_cache_without_a_request() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let from_search = 990_000_101;
         let from_rss = 990_000_102;
         seadex_cache_put(
@@ -715,8 +712,7 @@ mod tests {
 
     #[tokio::test]
     async fn rss_hashes_are_empty_when_the_gate_is_off() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let id = 990_000_103;
         seadex_hash_cache_put(
             id,
@@ -739,8 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn seadex_error_cache_is_in_memory_only() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
 
         let anilist_id = 990_000_003;
         seadex_cache_put_error(anilist_id);
@@ -771,8 +766,7 @@ mod tests {
     async fn a_payload_missing_a_curated_candidate_is_not_kept_for_a_day() {
         // A failed view page (here a non-Nyaa link, which fails with no
         // request) leaves its pick out: short TTL, not persisted.
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let anilist_id = 990_000_005;
         let before = Instant::now();
 

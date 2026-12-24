@@ -5,9 +5,10 @@
 //! controls change the group and project again. The only disk access is
 //! the destination-collision check on existing folders.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::{CandidateFile, ImportSession, SeriesGroup};
+use super::replace::Replacement;
+use super::{CandidateFile, ExistingSeries, ExistingTag, ImportSession, SeriesGroup};
 use crate::services::library_link::pick_title;
 use crate::services::recycle::human_bytes;
 use crate::services::{media, naming, post_processing, source};
@@ -48,6 +49,10 @@ impl GroupKind {
 pub enum FileStatus {
     /// Would be imported.
     Import,
+    /// Would be imported, and nothing replaced, though the tags have a
+    /// lower quality for the episode: no file there is known to be the
+    /// episode ([`Replacement::Adds`]).
+    ImportBeside,
     /// Ryokan already has this episode at equal or better quality.
     AlreadyPresent,
     /// A grab for this episode is in flight.
@@ -67,20 +72,21 @@ pub enum FileStatus {
     /// An untagged file already sits at the destination. Never overwritten:
     /// that would bypass the recycle bin.
     AlreadyOnDisk,
-    /// The name marks a special (`OVA 01`) of a TV series: it goes to
-    /// the Specials folder as `S00Exx`, with no episode row.
+    /// A special of the series ([`CandidateFile::is_special_of`]): it goes
+    /// to the Specials folder under its own name, with no episode row.
     Special,
     /// Another file in this group lands on the same destination name.
     DuplicateName,
-    /// Another file in this group holds the same episode and is the
-    /// one the import takes (the better copy, else the first).
+    /// Another file, of this group or of another for the same series, holds
+    /// the same episode and is the one the import takes
+    /// ([`episode_losers`]).
     DuplicateEpisode,
 }
 
 impl FileStatus {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Import => "import",
+            Self::Import | Self::ImportBeside => "import",
             Self::AlreadyPresent => "present",
             Self::Downloading => "downloading",
             Self::WouldReplace => "replace",
@@ -97,7 +103,7 @@ impl FileStatus {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Import => "Import",
+            Self::Import | Self::ImportBeside => "Import",
             Self::AlreadyPresent => "Already have",
             Self::Downloading => "Downloading",
             Self::WouldReplace => "Replace",
@@ -115,7 +121,10 @@ impl FileStatus {
 
     /// Counts toward "will be written".
     pub fn writes(self) -> bool {
-        matches!(self, Self::Import | Self::WouldReplace | Self::Special)
+        matches!(
+            self,
+            Self::Import | Self::ImportBeside | Self::WouldReplace | Self::Special
+        )
     }
 }
 
@@ -129,17 +138,54 @@ pub struct FileView {
     /// `was E18` when the file was renumbered, else empty.
     pub episode_note: String,
     pub quality_label: String,
-    /// What Ryokan already holds, for the Replace and Already-have rows.
+    /// What Ryokan already holds, for the Replace and Already-have rows
+    /// and for an Import that leaves a file beside the new one.
     pub existing_quality: String,
     pub status: FileStatus,
     pub status_class: &'static str,
     pub status_label: &'static str,
+    /// Why Ryokan leaves the file out, empty for one the user excluded.
+    pub reason: &'static str,
     /// Destination under the media root, empty when nothing is written.
     pub dest: String,
+    /// The library's files a Replace takes away ([`super::replace`]).
+    pub removes: Vec<RemovedFile>,
     pub selected: bool,
     pub size: String,
     pub size_bytes: u64,
     pub title_from_folder: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemovedFile {
+    pub name: String,
+    pub path: String,
+}
+
+impl RemovedFile {
+    fn new(path: &std::path::Path) -> Self {
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+impl FileView {
+    /// `have WEB-1080p`, or `keeps WEB-1080p` where the import leaves that
+    /// file beside the new one. Empty when the library has none.
+    pub fn existing_label(&self) -> String {
+        if self.existing_quality.is_empty() {
+            return String::new();
+        }
+        let verb = if self.status == FileStatus::ImportBeside {
+            "keeps"
+        } else {
+            "have"
+        };
+        format!("{verb} {}", self.existing_quality)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -151,11 +197,12 @@ pub struct GroupCounts {
     pub pinned: usize,
     pub no_episode: usize,
     pub deselected: usize,
-    /// Specials of a TV entry, bound for the Specials folder.
+    /// Specials, bound for the Specials folder.
     pub special: usize,
     /// Untagged file already at the destination, left alone.
     pub on_disk: usize,
-    /// Second file in the group with the same destination name.
+    /// Files left out for another copy of their episode or another file
+    /// with the same destination name.
     pub duplicate: usize,
     /// Bytes across the files that would be written.
     pub write_bytes: u64,
@@ -197,6 +244,15 @@ pub struct ProjectionContext<'a> {
     /// The episode-file template, for a file renamed on import
     /// ([`import_file_name`]).
     pub episode_file_format: &'a str,
+}
+
+impl ProjectionContext<'_> {
+    /// Whether a tracked series has the folder `name`, in any case.
+    fn owns_folder(&self, name: &str) -> bool {
+        self.owned_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(name))
+    }
 }
 
 /// The folder name `series::upsert` would generate for an entry: the
@@ -282,41 +338,30 @@ pub fn import_file_name(
     naming::episode_file(episode_file_format, &ctx).file_name
 }
 
-/// A folder name that collides with nothing: the plain name when free (or
-/// owned by a series row, which is a merge), else ` (2)`, ` (3)`, ...
-/// Returns whether a suffix was needed.
+/// The folder of a series that has none yet: the plain name when no folder
+/// on disk and no other series has it, else ` (2)`, ` (3)`, ... Another
+/// series' folder is never free, since two series in one folder read each
+/// other's files. Returns whether a suffix was needed.
 pub fn unique_folder_name(base: &str, ctx: &ProjectionContext<'_>) -> (String, bool) {
-    let taken = |name: &str| ctx.disk_folders.contains(name) && !ctx.owned_folders.contains(name);
-    if !taken(base) {
-        return (base.to_string(), false);
-    }
-    for n in 2..1000 {
-        let candidate = format!("{base} ({n})");
-        if !taken(&candidate) {
-            return (candidate, true);
-        }
-    }
-    (format!("{base} ({})", ctx.disk_folders.len() + 2), true)
+    let name = crate::models::series::unique_folder_among(base.to_string(), None, |n| {
+        ctx.disk_folders.contains(n) || ctx.owns_folder(n)
+    });
+    let suffixed = name != base;
+    (name, suffixed)
 }
 
 /// The folder a new series' files land in, picked as the import picks it:
 /// `series::upsert`'s name no other row has (`base (year)`, `base (2)`,
 /// ...), then [`unique_folder_name`] around a stranger folder on disk.
-/// [`unique_folder_name`] alone would treat another row's folder as a
-/// merge target. Returns whether either step suffixed.
+/// Returns whether either step suffixed.
 fn new_series_folder_name(
     entry: &crate::services::anilist::AnimeEntry,
     ctx: &ProjectionContext<'_>,
 ) -> (String, bool) {
     let base = default_folder_name(entry, ctx);
-    let owned: HashSet<String> = ctx
-        .owned_folders
-        .iter()
-        .map(|f| f.to_ascii_lowercase())
-        .collect();
     let row_name =
         crate::models::series::unique_folder_among(base.clone(), entry.season_year, |n| {
-            owned.contains(&n.to_ascii_lowercase())
+            ctx.owns_folder(n)
         });
     let (folder, disk_suffixed) = unique_folder_name(&row_name, ctx);
     let suffixed = disk_suffixed || row_name != base;
@@ -341,31 +386,65 @@ fn dest_for(media_root: &str, folder: &str, season_folder: &str, file_name: &str
     format!("{folder}/{season_folder}/{file_name}")
 }
 
-/// The files of a group that hold an episode another of its files is
-/// taken for, so two copies of one episode (720p and 1080p, `05` and
-/// `05v2`) don't both import. The better copy wins (quality, then
-/// revision), else the first; a file loses when any episode it holds is
-/// taken by one it does not beat.
-fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
-    let mut holder: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
-    let mut losers: HashSet<usize> = HashSet::new();
-    for (idx, f) in group.files.iter().enumerate() {
-        let Some(first) = f.episode else {
+/// The series a group's files go to, by AniList id: the library row's, else
+/// the match's. Two folders of one show (its English name and its Japanese
+/// one) are two groups of one series. `None` for a group that imports
+/// nothing.
+pub fn series_of(group: &SeriesGroup) -> Option<i64> {
+    let picked = group.picked().filter(|_| !group.skipped)?;
+    Some(group.existing.as_ref().map_or(picked.id, |e| e.anilist_id))
+}
+
+/// Per group, the files that hold an episode another file is taken for, so
+/// two copies of one episode (720p and 1080p, `05` and `05v2`) don't both
+/// import, in one group or in two for the same series. The better copy wins
+/// (quality, then revision), then one whose own name gives the number over
+/// one renumbered to it, then the larger file, since a cut-down clip carries
+/// the episode's name and quality, else the first; a file loses when any
+/// episode it holds is taken by one it does not beat.
+pub fn episode_losers(groups: &[SeriesGroup]) -> Vec<HashSet<usize>> {
+    let mut candidates: Vec<(i64, usize, usize)> = Vec::new();
+    for (g, group) in groups.iter().enumerate() {
+        let (Some(series), Some(entry)) = (series_of(group), group.picked()) else {
             continue;
         };
-        if !f.selected || (f.special && tv) {
-            continue;
-        }
-        let span = first..first + f.episode_count.max(1);
-        let rivals: HashSet<usize> = span
-            .clone()
-            .filter_map(|n| holder.get(&n).copied())
+        candidates.extend(
+            group
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.selected && !f.is_special_of(entry))
+                .map(|(idx, _)| (series, g, idx)),
+        );
+    }
+    candidates.sort_by_key(|(_, g, idx)| groups[*g].files[*idx].source_episode.is_some());
+
+    let mut holder: HashMap<(i64, i32), (usize, usize)> = HashMap::new();
+    let mut losers: Vec<HashSet<usize>> = vec![HashSet::new(); groups.len()];
+    for (series, g, idx) in candidates {
+        let f = &groups[g].files[idx];
+        let rivals: HashSet<(usize, usize)> = f
+            .episodes()
+            .filter_map(|n| holder.get(&(series, n)).copied())
             .collect();
-        let incoming = source::classify_release_sync(&f.file_name, None);
-        let beats_all = rivals.iter().all(|rival| {
-            let held = &group.files[*rival];
+        let beats_all = rivals.iter().all(|(rival_group, rival)| {
+            let held = &groups[*rival_group].files[*rival];
             let held_class = source::classify_release_sync(&held.file_name, None);
-            source::is_valid_upgrade(&held_class, &incoming)
+            let incoming = source::classify_release_sync(&f.file_name, None);
+            // Only between two copies of the same episodes: a file of two is
+            // larger than either alone.
+            let larger_copy = held.episodes() == f.episodes()
+                && held.source_episode.is_some() == f.source_episode.is_some()
+                && held_class.rank() == incoming.rank()
+                && f.size_bytes > held.size_bytes
+                && !source::upgrade_policy::is_revision_upgrade(
+                    &incoming,
+                    &f.file_name,
+                    &held_class,
+                    &held.file_name,
+                );
+            larger_copy
+                || source::is_valid_upgrade(&held_class, &incoming)
                 || source::upgrade_policy::is_revision_upgrade(
                     &held_class,
                     &held.file_name,
@@ -374,19 +453,157 @@ fn episode_losers(group: &SeriesGroup, tv: bool) -> HashSet<usize> {
                 )
         });
         if !beats_all {
-            losers.insert(idx);
+            losers[g].insert(idx);
             continue;
         }
-        holder.retain(|_, held| !rivals.contains(held));
-        losers.extend(rivals);
-        for n in span {
-            holder.insert(n, idx);
+        if !rivals.is_empty() {
+            holder.retain(|_, held| !rivals.contains(held));
+        }
+        for (rival_group, rival) in rivals {
+            losers[rival_group].insert(rival);
+        }
+        for n in f.episodes() {
+            holder.insert((series, n), (g, idx));
         }
     }
     losers
 }
 
+/// What the library's tags say about importing one numbered file, with the
+/// quality it holds for the file's episodes (empty when it holds none).
+///
+/// Every episode the file holds is asked about: a Replace retires the
+/// library's file of each, so the new one has to beat them all.
+fn episode_status(f: &CandidateFile, existing: Option<&ExistingSeries>) -> (FileStatus, String) {
+    let tags: Vec<&ExistingTag> = existing
+        .map(|e| f.episodes().filter_map(|n| e.tags.get(&n)).collect())
+        .unwrap_or_default();
+    // A failed or cleared tag holds no file.
+    let on_disk: Vec<&ExistingTag> = tags
+        .iter()
+        .copied()
+        .filter(|t| t.state == "completed")
+        .collect();
+    let status = if tags.iter().any(|t| t.manual_override) {
+        FileStatus::Pinned
+    } else if tags.iter().any(|t| t.state == "grabbed") {
+        FileStatus::Downloading
+    } else if on_disk.is_empty() {
+        FileStatus::Import
+    } else {
+        let incoming = source::classify_release_sync(&f.file_name, None);
+        // Quality, or the same quality in a newer revision. No group rule:
+        // the user reviews the preview.
+        let beats = |t: &ExistingTag| {
+            source::is_valid_upgrade(&t.classification, &incoming)
+                || source::upgrade_policy::is_revision_upgrade(
+                    &t.classification,
+                    &t.release_title,
+                    &incoming,
+                    &f.file_name,
+                )
+        };
+        if on_disk.iter().all(|t| beats(t)) {
+            FileStatus::WouldReplace
+        } else {
+            FileStatus::AlreadyPresent
+        }
+    };
+    let mut held: Vec<&str> = Vec::new();
+    for t in if on_disk.is_empty() { &tags } else { &on_disk } {
+        if !held.contains(&t.quality_label.as_str()) {
+            held.push(&t.quality_label);
+        }
+    }
+    (status, held.join(", "))
+}
+
+/// The status of a file the tags say is better than the library's, once the
+/// files on disk have been asked ([`super::replace`]).
+fn settle_replace(replacement: &Replacement, held: &mut String) -> FileStatus {
+    match replacement {
+        Replacement::Retires(_) => FileStatus::WouldReplace,
+        Replacement::Adds { keeps_old } => {
+            if !keeps_old {
+                held.clear();
+            }
+            FileStatus::ImportBeside
+        }
+        Replacement::SameFile => FileStatus::AlreadyPresent,
+        Replacement::HoldsMore(episodes) => {
+            held.push_str(&format!(" as {episodes}"));
+            FileStatus::AlreadyPresent
+        }
+        Replacement::NotJudged(episodes) => {
+            held.push_str(&format!(", {episodes} not classified yet"));
+            FileStatus::AlreadyPresent
+        }
+    }
+}
+
+/// Whether the tags say `f` is better than what the library has for its
+/// episodes.
+pub(super) fn would_replace(f: &CandidateFile, existing: Option<&ExistingSeries>) -> bool {
+    f.episode.is_some() && episode_status(f, existing).0 == FileStatus::WouldReplace
+}
+
+/// Every group's projection, for a whole review.
+///
+/// As the import goes group by group, a new series' folder is another
+/// series' for the groups after it, and a second group of the same series
+/// shares it.
+pub fn project_groups(groups: &[SeriesGroup], ctx: &ProjectionContext<'_>) -> Vec<GroupView> {
+    let mut owned = ctx.owned_folders.clone();
+    let mut given: HashMap<i64, String> = HashMap::new();
+    groups
+        .iter()
+        .zip(&episode_losers(groups))
+        .map(|(g, losers)| {
+            let series = series_of(g);
+            if let Some(own) = series.and_then(|id| given.get(&id)) {
+                owned.remove(own);
+            }
+            let ctx = ProjectionContext {
+                owned_folders: &owned,
+                ..*ctx
+            };
+            let view = project_group_among(g, losers, &ctx);
+            if let Some(id) = series
+                && view.kind == GroupKind::New
+                && view.counts.writes() > 0
+            {
+                given.insert(id, view.folder_name.clone());
+            }
+            if let Some(own) = series.and_then(|id| given.get(&id)) {
+                owned.insert(own.clone());
+            }
+            view
+        })
+        .collect()
+}
+
+/// The order a group's files land in: by episode. An old library file can be
+/// numbered from the parts before the series, so a second part's episode 12
+/// gets the name its old episode 1 has, and lands once that one is replaced.
+pub(super) fn landing_order(files: &[CandidateFile]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..files.len()).collect();
+    order.sort_by_key(|at| files[*at].episode);
+    order
+}
+
+/// One group's projection when it is the only one.
+#[cfg(test)]
 pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupView {
+    project_groups(std::slice::from_ref(group), ctx).remove(0)
+}
+
+/// One group's projection. `losers` is its entry of [`episode_losers`] over
+/// the whole session.
+pub fn project_group_among(
+    group: &SeriesGroup,
+    losers: &HashSet<usize>,
+    ctx: &ProjectionContext<'_>,
+) -> GroupView {
     let picked = group.picked();
     let kind = if group.skipped {
         GroupKind::Skipped
@@ -411,18 +628,20 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
     // Destination-keyed: a special goes to the Specials folder and an
     // episode to the season folder, and one name is free in each.
     let mut names_taken: HashSet<(&str, String)> = HashSet::new();
-    let losers = episode_losers(
-        group,
-        picked.is_some_and(|e| media::is_tv_format(&e.format)),
-    );
+    // What the rows so far replace: names that are free by the time the
+    // rows after them land.
+    let mut freed: HashSet<&std::path::Path> = HashSet::new();
     let series_names = group_names(group);
     let mut counts = GroupCounts::default();
-    let files = group
-        .files
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| {
+    let mut files: Vec<FileView> = landing_order(&group.files)
+        .into_iter()
+        .map(|idx| {
+            let f = &group.files[idx];
             let mut existing_quality = String::new();
+            let replacement = group
+                .existing
+                .as_ref()
+                .and_then(|e| e.replaces.get(&f.path));
             let mut status = match kind {
                 GroupKind::Skipped => FileStatus::Skipped,
                 GroupKind::NoMatch => FileStatus::Unmatched,
@@ -431,52 +650,18 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                         FileStatus::Deselected
                     } else if f.episode.is_none() {
                         FileStatus::NoEpisodeNumber
-                    } else if f.special && picked.is_some_and(|e| media::is_tv_format(&e.format)) {
-                        // A TV entry's special: no tag lookup or replace
-                        // decision, it goes to the Specials folder.
+                    } else if picked.is_some_and(|e| f.is_special_of(e)) {
+                        // No tag lookup or replace decision, it goes to the
+                        // Specials folder.
                         FileStatus::Special
                     } else {
-                        let first = f.episode.unwrap_or_default();
-                        let tags = group.existing.as_ref().map(|e| &e.tags);
-                        // A pin on any episode the file holds pins it.
-                        let pinned = tags.is_some_and(|tags| {
-                            (first..first + f.episode_count.max(1))
-                                .any(|n| tags.get(&n).is_some_and(|t| t.manual_override))
-                        });
-                        let tag = tags.and_then(|tags| tags.get(&first));
-                        match tag {
-                            None if pinned => FileStatus::Pinned,
-                            None => FileStatus::Import,
-                            Some(t) => {
-                                existing_quality = t.quality_label.clone();
-                                if pinned {
-                                    FileStatus::Pinned
-                                } else if t.state == "grabbed" {
-                                    FileStatus::Downloading
-                                } else if t.state != "completed" {
-                                    // A failed / cleared tag holds no
-                                    // file; import as new.
-                                    FileStatus::Import
-                                } else {
-                                    let incoming =
-                                        source::classify_release_sync(&f.file_name, None);
-                                    // Quality, or the same quality in a
-                                    // newer revision. No group rule: the
-                                    // user reviews the preview.
-                                    if source::is_valid_upgrade(&t.classification, &incoming)
-                                        || source::upgrade_policy::is_revision_upgrade(
-                                            &t.classification,
-                                            &t.release_title,
-                                            &incoming,
-                                            &f.file_name,
-                                        )
-                                    {
-                                        FileStatus::WouldReplace
-                                    } else {
-                                        FileStatus::AlreadyPresent
-                                    }
-                                }
+                        let (status, held) = episode_status(f, group.existing.as_ref());
+                        existing_quality = held;
+                        match replacement {
+                            Some(r) if status == FileStatus::WouldReplace => {
+                                settle_replace(r, &mut existing_quality)
                             }
+                            _ => status,
                         }
                     }
                 }
@@ -492,25 +677,45 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
             } else {
                 import_file_name(f, &series_names, ctx.title_pref, ctx.episode_file_format)
             };
-            if matches!(status, FileStatus::Import | FileStatus::Special) && folder_on_disk {
+            // A file the Replace retires is gone when the new one lands.
+            let retired: &[std::path::PathBuf] = match replacement {
+                Some(Replacement::Retires(old)) => old,
+                _ => &[],
+            };
+            let may_be_taken = match status {
+                FileStatus::WouldReplace => !retired.is_empty(),
+                _ => status.writes(),
+            };
+            if may_be_taken && folder_on_disk {
                 let dest = std::path::Path::new(ctx.media_root)
                     .join(&folder_name)
                     .join(dest_sub)
                     .join(&dest_name);
-                if dest.exists() && !post_processing::files_share_inode(&f.path, &dest) {
+                if post_processing::name_is_taken(&dest)
+                    && !post_processing::files_share_inode(&f.path, &dest)
+                    && !freed.contains(dest.as_path())
+                    && !retired
+                        .iter()
+                        .any(|old| *old == dest || post_processing::files_share_inode(old, &dest))
+                {
                     status = FileStatus::AlreadyOnDisk;
                 }
             }
-            if status.writes() && !names_taken.insert((dest_sub, dest_name.clone())) {
-                status = FileStatus::DuplicateName;
-            } else if status.writes() && status != FileStatus::Special && losers.contains(&idx) {
+            // The losing copy is settled first: it can carry the winner's
+            // name, and must not take it.
+            if status.writes() && status != FileStatus::Special && losers.contains(&idx) {
                 status = FileStatus::DuplicateEpisode;
+            } else if status.writes() && !names_taken.insert((dest_sub, dest_name.clone())) {
+                status = FileStatus::DuplicateName;
             }
             match status {
-                FileStatus::Import => counts.import += 1,
+                FileStatus::Import | FileStatus::ImportBeside => counts.import += 1,
                 FileStatus::AlreadyPresent => counts.present += 1,
                 FileStatus::Downloading => counts.downloading += 1,
-                FileStatus::WouldReplace => counts.replace += 1,
+                FileStatus::WouldReplace => {
+                    counts.replace += 1;
+                    freed.extend(retired.iter().map(|old| old.as_path()));
+                }
                 FileStatus::Pinned => counts.pinned += 1,
                 FileStatus::NoEpisodeNumber => counts.no_episode += 1,
                 FileStatus::Deselected => counts.deselected += 1,
@@ -548,7 +753,17 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
                 status,
                 status_class: status.as_str(),
                 status_label: status.label(),
+                reason: match status {
+                    FileStatus::Deselected => f.unticked_for.map_or("", |u| u.why.reason()),
+                    FileStatus::DuplicateEpisode => "Another copy is used.",
+                    _ => "",
+                },
                 dest,
+                removes: retired
+                    .iter()
+                    .filter(|_| status == FileStatus::WouldReplace)
+                    .map(|old| RemovedFile::new(old))
+                    .collect(),
                 selected: f.selected,
                 size: human_bytes(f.size_bytes),
                 size_bytes: f.size_bytes,
@@ -556,6 +771,7 @@ pub fn project_group(group: &SeriesGroup, ctx: &ProjectionContext<'_>) -> GroupV
             }
         })
         .collect();
+    files.sort_by_key(|view| view.idx);
 
     GroupView {
         kind,
@@ -580,9 +796,11 @@ pub fn entry_title<'a>(entry: &'a crate::services::anilist::AnimeEntry, pref: &s
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionSummary {
     pub groups: usize,
+    /// Series the import would create.
     pub new_series: usize,
     pub merge: usize,
     pub no_match: usize,
+    /// Unticked series, and new ones with no file to import.
     pub skipped: usize,
     pub files: usize,
     pub writes: usize,
@@ -605,6 +823,8 @@ pub fn summarize(session: &ImportSession, views: &[GroupView]) -> SessionSummary
     };
     for (g, v) in session.groups.iter().zip(views) {
         match v.kind {
+            // The import creates no series it has no file for.
+            GroupKind::New if v.counts.writes() == 0 => s.skipped += 1,
             GroupKind::New => s.new_series += 1,
             GroupKind::Merge => s.merge += 1,
             GroupKind::NoMatch => s.no_match += 1,
@@ -626,9 +846,7 @@ pub fn summarize(session: &ImportSession, views: &[GroupView]) -> SessionSummary
 mod tests {
     use super::*;
     use crate::services::anilist::AnimeEntry;
-    use crate::services::manual_import::{
-        CandidateFile, ExistingSeries, ExistingTag, parse::TitleSource,
-    };
+    use crate::services::manual_import::{CandidateFile, ExistingSeries, parse::TitleSource};
     use crate::services::source::{ClassificationResult, Resolution, Source};
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -665,8 +883,10 @@ mod tests {
             group: None,
             quality_label: source::classify_release_sync(name, None).label(),
             selected: true,
+            unticked_for: None,
             episode_count: 1,
             special: false,
+            special_by_place: false,
             source_episode: None,
         }
     }
@@ -716,6 +936,7 @@ mod tests {
             files,
             candidates,
             pick,
+            picked_by_hand: false,
             low_confidence: false,
             search_error: None,
             skipped: false,
@@ -784,7 +1005,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_collision_suffixes_unless_owned() {
+    fn folder_collision_suffixes() {
         let mut disk = HashSet::new();
         disk.insert("Show".to_string());
         let owned = HashSet::new();
@@ -792,11 +1013,161 @@ mod tests {
         assert_eq!(name, "Show (2)");
         assert!(collided);
 
-        let mut owned = HashSet::new();
-        owned.insert("Show".to_string());
+        // Another series' folder is no freer than a stranger's, whether it
+        // is on disk yet or not.
+        let owned: HashSet<String> = ["show (2)".to_string()].into_iter().collect();
         let (name, collided) = unique_folder_name("Show", &ctx(&owned, &disk));
-        assert_eq!(name, "Show");
+        assert_eq!(name, "Show (3)");
+        assert!(collided);
+
+        let (name, collided) = unique_folder_name("Other", &ctx(&owned, &disk));
+        assert_eq!(name, "Other");
         assert!(!collided);
+
+        // The suffix fits a name that is as long as a name can be.
+        let long = "n".repeat(naming::MAX_COMPONENT_BYTES);
+        let disk: HashSet<String> = [long.clone()].into_iter().collect();
+        let (name, _) = unique_folder_name(&long, &ctx(&owned, &disk));
+        assert!(name.ends_with(" (2)"), "{name}");
+        assert!(name.len() <= naming::MAX_COMPONENT_BYTES, "{name}");
+    }
+
+    /// Two series called Dororo in English and a stranger's `Dororo` in the
+    /// media root: the review gives each a folder of its own, as the import
+    /// does. A second folder of the first one is the same series.
+    #[test]
+    fn new_series_of_one_review_do_not_share_a_folder() {
+        let owned = HashSet::new();
+        let disk: HashSet<String> = ["Dororo".to_string()].into_iter().collect();
+        let of = |name: &str, episode: i32, id: i64, year: i32| {
+            let mut e = entry(id, "Dororo", "Dororo");
+            e.season_year = Some(year);
+            group(vec![file(name, Some(episode))], vec![e], Some(0))
+        };
+        let groups = [
+            of("Dororo - 01.mkv", 1, 101347, 2019),
+            of("Dororo (1969) - 01.mkv", 1, 5760, 1969),
+            of("Dororo - 02.mkv", 2, 101347, 2019),
+        ];
+        let views = project_groups(&groups, &ctx(&owned, &disk));
+        let folders: Vec<&str> = views.iter().map(|v| v.folder_name.as_str()).collect();
+        assert_eq!(folders, vec!["Dororo (2)", "Dororo (3)", "Dororo (2)"]);
+
+        // A group that writes nothing takes no folder.
+        let mut left_out = groups.clone();
+        left_out[0].files[0].selected = false;
+        left_out[2].files[0].selected = false;
+        let views = project_groups(&left_out, &ctx(&owned, &disk));
+        assert_eq!(views[1].folder_name, "Dororo (2)");
+    }
+
+    /// A Replace takes the library's file of every episode the new file
+    /// holds, so each of them is judged.
+    #[test]
+    fn a_file_of_two_episodes_is_judged_against_both() {
+        let tag = |release: &str, state: &str| {
+            let classification = source::classify_release_sync(release, None);
+            ExistingTag {
+                quality_label: classification.label(),
+                release_title: release.into(),
+                state: state.into(),
+                manual_override: false,
+                classification,
+            }
+        };
+        let dvd = "[Group] Bleach - 014 [DVD 480p].mkv";
+        let remux = "[Group] Bleach - 015 [BD 1080p Remux].mkv";
+        let status_of = |first: Option<ExistingTag>, second: Option<ExistingTag>| {
+            let mut f = file("[Group] Bleach - 014-015 [WEB 720p].mkv", Some(14));
+            f.episode_count = 2;
+            let mut g = group(vec![f], vec![entry(1, "Show", "Show")], Some(0));
+            g.existing = Some(ExistingSeries {
+                episodes: None,
+                id: 5,
+                anilist_id: 1,
+                title: "Show".into(),
+                title_romaji: "Show".into(),
+                title_english: "Show".into(),
+                title_native: String::new(),
+                folder_name: "Show".into(),
+                season_year: Some(2004),
+                tags: [(14, first), (15, second)]
+                    .into_iter()
+                    .filter_map(|(n, t)| Some((n, t?)))
+                    .collect(),
+                replaces: HashMap::new(),
+            });
+            let (owned, disk) = (HashSet::new(), HashSet::new());
+            let v = project_group(&g, &ctx(&owned, &disk)).files.remove(0);
+            (v.status, v.existing_quality)
+        };
+        let done = |release: &str| Some(tag(release, "completed"));
+
+        let (status, have) = status_of(done(dvd), done(remux));
+        assert_eq!(status, FileStatus::AlreadyPresent);
+        assert_eq!(have, "DVD-480p, BD-1080p Remux");
+        assert_eq!(
+            status_of(done(remux), done(dvd)).0,
+            FileStatus::AlreadyPresent
+        );
+        assert_eq!(
+            status_of(done(dvd), done(dvd)),
+            (FileStatus::WouldReplace, "DVD-480p".to_string())
+        );
+        // An episode with no file asks for nothing.
+        assert_eq!(status_of(done(dvd), None).0, FileStatus::WouldReplace);
+        assert_eq!(status_of(None, done(dvd)).0, FileStatus::WouldReplace);
+        assert_eq!(status_of(None, done(remux)).0, FileStatus::AlreadyPresent);
+        assert_eq!(
+            status_of(done(dvd), Some(tag(remux, "failed"))),
+            (FileStatus::WouldReplace, "DVD-480p".to_string())
+        );
+        assert_eq!(status_of(None, None).0, FileStatus::Import);
+        // A download on its way for either one is waited for.
+        assert_eq!(
+            status_of(done(dvd), Some(tag(remux, "grabbed"))).0,
+            FileStatus::Downloading
+        );
+    }
+
+    /// A link at the destination whose target is offline is a file the
+    /// import must not take the place of.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_offline_drive_counts_as_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "[G] Show - 01 [1080p].mkv";
+        let season = tmp.path().join("Show/Season 01");
+        std::fs::create_dir_all(&season).unwrap();
+        std::os::unix::fs::symlink("/mnt/offline-drive/Show - 01.mkv", season.join(name)).unwrap();
+        let mut g = group(
+            vec![
+                file(name, Some(1)),
+                file("[G] Show - 02 [1080p].mkv", Some(2)),
+            ],
+            vec![entry(1, "Show", "Show")],
+            Some(0),
+        );
+        g.existing = Some(ExistingSeries {
+            episodes: None,
+            id: 5,
+            anilist_id: 1,
+            title: "Show".into(),
+            title_romaji: "Show".into(),
+            title_english: "Show".into(),
+            title_native: String::new(),
+            folder_name: "Show".into(),
+            season_year: Some(2020),
+            tags: HashMap::new(),
+            replaces: HashMap::new(),
+        });
+        let owned: HashSet<String> = ["Show".to_string()].into_iter().collect();
+        let mut c = ctx(&owned, &owned);
+        let root = tmp.path().to_string_lossy().into_owned();
+        c.media_root = &root;
+        let v = project_group(&g, &c);
+        assert_eq!(v.files[0].status, FileStatus::AlreadyOnDisk);
+        assert_eq!(v.files[1].status, FileStatus::Import);
     }
 
     #[test]
@@ -849,6 +1220,7 @@ mod tests {
             Some(0),
         );
         g.existing = Some(ExistingSeries {
+            episodes: None,
             id: 7,
             anilist_id: 1,
             title: "Show".into(),
@@ -858,6 +1230,7 @@ mod tests {
             season_year: None,
             folder_name: "Show Folder".into(),
             tags,
+            replaces: HashMap::new(),
         });
         let v = project_group(&g, &ctx(&owned, &disk));
         assert_eq!(v.kind, GroupKind::Merge);
@@ -928,6 +1301,7 @@ mod tests {
             Some(0),
         );
         g.existing = Some(ExistingSeries {
+            episodes: None,
             id: 7,
             anilist_id: 1,
             title: "Show".into(),
@@ -937,6 +1311,7 @@ mod tests {
             season_year: None,
             folder_name: "Show Folder".into(),
             tags: HashMap::new(),
+            replaces: HashMap::new(),
         });
         let owned: HashSet<String> = ["Show Folder".to_string()].into_iter().collect();
         let disk: HashSet<String> = ["Show Folder".to_string()].into_iter().collect();
@@ -958,7 +1333,7 @@ mod tests {
                 FileStatus::AlreadyOnDisk,
                 FileStatus::Import,
                 FileStatus::Import,
-                FileStatus::DuplicateName,
+                FileStatus::DuplicateEpisode,
             ]
         );
         assert_eq!(v.counts.on_disk, 1);
@@ -1014,6 +1389,101 @@ mod tests {
     }
 
     #[test]
+    fn of_two_like_copies_the_larger_one_imports() {
+        let none: HashSet<String> = HashSet::new();
+        let ctx = ctx(&none, &none);
+        let statuses = |files: Vec<(&str, u64)>| -> Vec<FileStatus> {
+            let files = files
+                .into_iter()
+                .map(|(name, size)| {
+                    let mut f = file(name, Some(3));
+                    f.size_bytes = size;
+                    f
+                })
+                .collect();
+            let g = group(files, vec![entry(1, "Show", "Show")], Some(0));
+            project_group(&g, &ctx)
+                .files
+                .iter()
+                .map(|f| f.status)
+                .collect()
+        };
+        use FileStatus::{DuplicateEpisode, Import};
+        // A renumbered pair gets one name from the template; the clip must
+        // not take it from the episode.
+        assert_eq!(
+            statuses(vec![
+                ("Show.S02E03.1080p.WEB.H264.clip.mkv", 7),
+                ("Show.S02E03.1080p.WEB.H264.mkv", 376),
+            ]),
+            [DuplicateEpisode, Import]
+        );
+        // Size never outweighs quality or a newer revision.
+        assert_eq!(
+            statuses(vec![
+                ("Show - 03 [BD 1080p].mkv", 7),
+                ("Show - 03 [WEB 720p].mkv", 376),
+            ]),
+            [Import, DuplicateEpisode]
+        );
+        assert_eq!(
+            statuses(vec![
+                ("Show - 03v2 [BD 1080p].mkv", 7),
+                ("Show - 03 [BD 1080p].mkv", 376),
+            ]),
+            [Import, DuplicateEpisode]
+        );
+    }
+
+    #[test]
+    fn two_groups_of_one_series_import_an_episode_once() {
+        let none: HashSet<String> = HashSet::new();
+        let ctx = ctx(&none, &none);
+        let one = |name: &str, series: i64| {
+            let files = vec![file(name, Some(3))];
+            group(files, vec![entry(series, "Show", "Show")], Some(0))
+        };
+        let statuses = |groups: &[SeriesGroup]| -> Vec<FileStatus> {
+            project_groups(groups, &ctx)
+                .iter()
+                .flat_map(|v| v.files.iter().map(|f| f.status))
+                .collect()
+        };
+        use FileStatus::{Deselected, DuplicateEpisode, Import, Skipped};
+
+        // The better copy, whichever card comes first.
+        let (bd, web) = ("Show - 03 [BD 1080p].mkv", "Sho - 03 [WEB 720p].mkv");
+        let mut groups = [one(bd, 1), one(web, 1)];
+        assert_eq!(statuses(&groups), [Import, DuplicateEpisode]);
+        assert_eq!(
+            statuses(&[one(web, 1), one(bd, 1)]),
+            [DuplicateEpisode, Import]
+        );
+        let reasons = |groups: &[SeriesGroup]| -> Vec<&'static str> {
+            let views = project_groups(groups, &ctx);
+            views.iter().map(|v| v.files[0].reason).collect()
+        };
+        assert_eq!(reasons(&groups), ["", "Another copy is used."]);
+        // Left out, its file or its card, it makes room for the other.
+        groups[0].files[0].selected = false;
+        assert_eq!(statuses(&groups), [Deselected, Import]);
+        assert_eq!(reasons(&groups), ["", ""], "the user left it out");
+        groups[0].files[0].selected = true;
+        groups[0].skipped = true;
+        assert_eq!(statuses(&groups), [Skipped, Import]);
+        // Another series' episode 3 is another episode.
+        assert_eq!(statuses(&[one(bd, 1), one(web, 2)]), [Import, Import]);
+
+        // Of two like copies, the one whose own name says 3.
+        let mut renumbered = one("Show - 15 [WEB 720p].mkv", 1);
+        renumbered.files[0].source_episode = Some(15);
+        assert_eq!(
+            statuses(&[renumbered, one(web, 1)]),
+            [DuplicateEpisode, Import]
+        );
+    }
+
+    #[test]
     fn a_special_and_an_episode_may_share_a_file_name() {
         // Names are taken per destination folder: a `Specials/` file and a
         // `Season 01/` file with one name both write.
@@ -1051,6 +1521,36 @@ mod tests {
         );
         assert_eq!(v.counts.duplicate, 1);
         assert_eq!(v.counts.writes(), 2);
+    }
+
+    #[test]
+    fn a_special_by_place_is_no_episode_of_any_format() {
+        let owned = HashSet::new();
+        let disk = HashSet::new();
+        let status = |rel: &str, format: &str, title: &str| {
+            let parsed = super::super::parse::parse_file(std::path::Path::new(rel));
+            let mut f = file(rel.rsplit('/').next().unwrap(), parsed.episode);
+            f.special = parsed.special;
+            f.special_by_place = parsed.special_by_place;
+            let mut picked = entry(1, title, title);
+            picked.format = format.into();
+            let g = group(vec![f], vec![picked], Some(0));
+            project_group(&g, &ctx(&owned, &disk)).files[0].status
+        };
+        let kept = "Show/Season 00/Show - S00E02.mkv";
+        for format in ["TV", "ONA", "OVA", "SPECIAL", "MOVIE"] {
+            assert_eq!(status(kept, format, "Show"), FileStatus::Special);
+        }
+        assert_eq!(
+            status("Show/Season 00/Show - 02.mkv", "TV", "Show"),
+            FileStatus::Special
+        );
+        // The entry for the specials, picked by hand.
+        assert_eq!(status(kept, "ONA", "Show Specials"), FileStatus::Import);
+        // A marker in the name alone is an OVA entry's own.
+        let named = "Show/Show - OVA 02.mkv";
+        assert_eq!(status(named, "OVA", "Show"), FileStatus::Import);
+        assert_eq!(status(named, "TV", "Show"), FileStatus::Special);
     }
 
     #[test]

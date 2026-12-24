@@ -35,6 +35,7 @@ fn series_named_with_id(id: i64, title: &str, alternate_titles: &str) -> series:
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,
+        cumulative_offset_season_prior: None,
         episode_numbering: String::new(),
         monitor_mode_manual_override: false,
         user_score: None,
@@ -44,6 +45,7 @@ fn series_named_with_id(id: i64, title: &str, alternate_titles: &str) -> series:
 
 fn item(title: &str) -> RssItem {
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),
@@ -53,6 +55,9 @@ fn item(title: &str) -> RssItem {
         group: "Group".to_string(),
         resolution: "1080".to_string(),
         is_batch: false,
+        categories: Vec::new(),
+        posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     }
 }

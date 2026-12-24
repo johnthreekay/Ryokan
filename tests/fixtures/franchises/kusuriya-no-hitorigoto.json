@@ -1,0 +1,246 @@
+{
+  "name": "kusuriya-no-hitorigoto",
+  "roots": [
+    161645
+  ],
+  "nodes": [
+    {
+      "id": 161645,
+      "mal_id": 54492,
+      "title_romaji": "Kusuriya no Hitorigoto",
+      "title_english": "The Apothecary Diaries",
+      "title_native": "薬屋のひとりごと",
+      "synonyms": [
+        "Drugstore Soliloquy",
+        "Les Carnets de l'Apothicaire",
+        "Zapiski zielarki",
+        "Diários de uma Apotecária",
+        "Il monologo della Speziale",
+        "Los diarios de la boticaria",
+        "สืบคดีปริศนา หมอยาตำรับโคมแดง",
+        "Записки аптекаря",
+        "Die Tagebücher der Apothekerin",
+        "يوميات الصيدلانيّة",
+        "藥師少女的獨語",
+        "药屋少女的呢喃",
+        "Монолог фармацевта",
+        "약사의 혼잣말",
+        "Dược sư tự sự"
+      ],
+      "format": "TV",
+      "episodes": 24,
+      "season_year": 2023,
+      "end_year": 2024
+    },
+    {
+      "id": 170508,
+      "mal_id": 56975,
+      "title_romaji": "Maomao no Hitorigoto",
+      "title_english": "",
+      "title_native": "猫猫のひとりごと",
+      "synonyms": [],
+      "format": "ONA",
+      "episodes": 24,
+      "season_year": 2023,
+      "end_year": null
+    },
+    {
+      "id": 176301,
+      "mal_id": 58514,
+      "title_romaji": "Kusuriya no Hitorigoto 2nd Season",
+      "title_english": "The Apothecary Diaries Season 2",
+      "title_native": "薬屋のひとりごと 第2期",
+      "synonyms": [
+        "Die Tagebücher der Apothekerin Season 2",
+        "Diários de uma Apotecária 2ª Temporada",
+        "Монолог фармацевта 2",
+        "Les Carnets de l'apothicaire Saison 2",
+        "Los diarios de la boticaria temporada 2",
+        "Dược sư tự sự",
+        "สืบคดีปริศนา หมอยาตำรับโคมแดง ซีซั่น 2"
+      ],
+      "format": "TV",
+      "episodes": 24,
+      "season_year": 2025,
+      "end_year": 2025
+    },
+    {
+      "id": 186148,
+      "mal_id": 60749,
+      "title_romaji": "Maomao no Hitorigoto 2nd Season",
+      "title_english": "",
+      "title_native": "猫猫のひとりごと 第2期",
+      "synonyms": [],
+      "format": "ONA",
+      "episodes": 24,
+      "season_year": 2025,
+      "end_year": null
+    },
+    {
+      "id": 195516,
+      "mal_id": 61987,
+      "title_romaji": "Kusuriya no Hitorigoto 3rd Season",
+      "title_english": "The Apothecary Diaries Season 3",
+      "title_native": "薬屋のひとりごと 第3期",
+      "synonyms": [
+        "Les Carnets de l'Apothicaire Saison 3",
+        "Die Tagebücher der Apothekerin Season 3",
+        "Diários de uma Apotecária 3ª Temporada",
+        "Монолог фармацевта 3",
+        "Los diarios de la boticaria temporada 3",
+        "สืบคดีปริศนา หมอยาตำรับโคมแดง ซีซั่น 3"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2026,
+      "end_year": 2026
+    },
+    {
+      "id": 200927,
+      "mal_id": 62841,
+      "title_romaji": "Kusuriya no Hitorigoto 3rd Season Part 2",
+      "title_english": "The Apothecary Diaries Season 3 Cour 2",
+      "title_native": "薬屋のひとりごと 第3期 第2クール",
+      "synonyms": [
+        "The Apothecary Diaries Season 3 Part 2",
+        "Kusuriya no Hitorigoto 3rd Season 2nd Cour"
+      ],
+      "format": "TV",
+      "episodes": 12,
+      "season_year": 2027,
+      "end_year": null
+    },
+    {
+      "id": 200929,
+      "mal_id": 62844,
+      "title_romaji": "Kusuriya no Hitorigoto: Bouhi no Hihou",
+      "title_english": "The Apothecary Diaries: The Late Lady’s Treasure",
+      "title_native": "薬屋のひとりごと 亡妃の秘宝",
+      "synonyms": [
+        "The Apothecary Diaries Movie",
+        "Diários de uma Apotecária: O Tesouro da Falecida Dama"
+      ],
+      "format": "MOVIE",
+      "episodes": 1,
+      "season_year": 2026,
+      "end_year": 2026
+    },
+    {
+      "id": 218532,
+      "mal_id": 65119,
+      "title_romaji": "Maomao no Hitorigoto 3rd Season",
+      "title_english": "",
+      "title_native": "猫猫のひとりごと 第3期",
+      "synonyms": [],
+      "format": "ONA",
+      "episodes": null,
+      "season_year": 2026,
+      "end_year": null
+    }
+  ],
+  "edges": [
+    {
+      "from": 161645,
+      "to": 170508,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 161645,
+      "to": 176301,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 176301,
+      "to": 161645,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 176301,
+      "to": 186148,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 176301,
+      "to": 195516,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 195516,
+      "to": 176301,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 195516,
+      "to": 200927,
+      "relation": "SEQUEL"
+    },
+    {
+      "from": 195516,
+      "to": 200929,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 195516,
+      "to": 218532,
+      "relation": "SIDE_STORY"
+    },
+    {
+      "from": 200927,
+      "to": 195516,
+      "relation": "PREQUEL"
+    },
+    {
+      "from": 200929,
+      "to": 195516,
+      "relation": "PARENT"
+    }
+  ],
+  "tvdb": [
+    {
+      "id": 161645,
+      "tvdb_id": 431162,
+      "season": 1,
+      "episode_offset": 0
+    },
+    {
+      "id": 170508,
+      "tvdb_id": 431162,
+      "season": 0,
+      "episode_offset": 0
+    },
+    {
+      "id": 176301,
+      "tvdb_id": 431162,
+      "season": 2,
+      "episode_offset": 0
+    },
+    {
+      "id": 186148,
+      "tvdb_id": 431162,
+      "season": 0,
+      "episode_offset": 24
+    },
+    {
+      "id": 195516,
+      "tvdb_id": 431162,
+      "season": 3,
+      "episode_offset": 0
+    },
+    {
+      "id": 200927,
+      "tvdb_id": 431162,
+      "season": 4,
+      "episode_offset": 0
+    }
+  ],
+  "offsets": [
+    {
+      "id": 176301,
+      "episodes": 24
+    },
+    {
+      "id": 195516,
+      "episodes": 48
+    }
+  ]
+}

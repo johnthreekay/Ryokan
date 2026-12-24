@@ -323,6 +323,10 @@ fn file_kind(name: &str) -> FileKind {
     }
 }
 
+pub(crate) fn is_subtitle_file(name: &str) -> bool {
+    file_kind(name) == FileKind::SubSidecar
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum FileKind {
     Video,

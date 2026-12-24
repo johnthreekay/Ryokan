@@ -9,11 +9,12 @@
 //! backup carries the encryption key and every stored password, which no
 //! API-key scope should hand out.
 
+use askama::Template;
 use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum_htmx::HxRequest;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -22,6 +23,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
 use crate::handlers::responses::htmx_aware_redirect;
+use crate::handlers::settings;
 use crate::models::log::LogCategory;
 use crate::models::{config, scheduled_tasks};
 use crate::services::backup::{
@@ -34,9 +36,8 @@ pub struct BackupTabView {
     pub backup_dir: String,
     pub files: Vec<BackupFileView>,
     pub pending: Option<PendingView>,
-    pub schedule: &'static str,
-    pub retention: i64,
     pub free_space: Option<String>,
+    pub config: config::Config,
 }
 
 pub struct BackupFileView {
@@ -96,14 +97,118 @@ pub async fn backup_tab_view(state: &AppState) -> BackupTabView {
             })
             .collect(),
         pending,
-        schedule: match cfg.backup_schedule.as_str() {
-            "daily" => "daily",
-            "weekly" => "weekly",
-            _ => "off",
-        },
-        retention: cfg.backup_retention_count,
         free_space: free.map(backup::human_bytes),
+        config: cfg,
     }
+}
+
+/// The Scheduled backups card's form.
+#[derive(Deserialize)]
+pub struct BackupSettingsForm {
+    #[serde(default)]
+    backup_schedule: String,
+    #[serde(default)]
+    backup_directory: String,
+    #[serde(default = "default_retention")]
+    backup_retention_count: i64,
+    #[serde(default)]
+    backup_include_artwork: Option<String>,
+}
+
+fn default_retention() -> i64 {
+    7
+}
+
+/// The form and the list of the folder's backups. Empty strings say
+/// nothing; the page includes the partial with all three empty.
+#[derive(Template)]
+#[template(path = "partials/system/backup_settings.html")]
+struct BackupSettingsPartial {
+    b: BackupTabView,
+    settings_saved: String,
+    settings_warning: String,
+    settings_refused: String,
+}
+
+/// `POST /system/backup/settings`.
+pub async fn settings_submit(
+    State(state): State<AppState>,
+    HxRequest(is_htmx): HxRequest,
+    axum::Form(form): axum::Form<BackupSettingsForm>,
+) -> Response {
+    let (saved, warning, refused) = match save_settings(&state, form).await {
+        Ok((saved, warning)) => (saved, warning.unwrap_or_default(), String::new()),
+        Err(e) => (String::new(), String::new(), e),
+    };
+    if !is_htmx {
+        let problem = if refused.is_empty() { warning } else { refused };
+        return htmx_aware_redirect(
+            false,
+            &format!(
+                "/system?tab=backup&message={}&error={}",
+                urlencoding::encode(&saved),
+                urlencoding::encode(&problem)
+            ),
+        );
+    }
+    let partial = BackupSettingsPartial {
+        b: backup_tab_view(&state).await,
+        settings_saved: saved,
+        settings_warning: warning,
+        settings_refused: refused,
+    };
+    Html(partial.render().unwrap_or_default()).into_response()
+}
+
+/// The confirmation and what is wrong beside it, or why nothing was saved.
+async fn save_settings(
+    state: &AppState,
+    form: BackupSettingsForm,
+) -> Result<(String, Option<String>), String> {
+    // See `CONFIG_WRITE_LOCK`.
+    let guard = settings::CONFIG_WRITE_LOCK.lock().await;
+    let Ok(Some(existing)) = config::get_config(&state.db).await else {
+        return Err("No config row found. Run /setup first.".to_string());
+    };
+    let cfg = config::Config {
+        backup_schedule: match form.backup_schedule.as_str() {
+            "daily" | "weekly" => form.backup_schedule,
+            _ => "disabled".to_string(),
+        },
+        backup_directory: form
+            .backup_directory
+            .trim()
+            .trim_end_matches('/')
+            .to_string(),
+        backup_retention_count: form.backup_retention_count.clamp(1, 365),
+        backup_include_artwork: form.backup_include_artwork.is_some(),
+        ..existing
+    };
+    settings::save_section(state, "Backup", &cfg).await?;
+    drop(guard);
+    let saved = "Settings saved.".to_string();
+    if cfg.backup_schedule == "disabled" {
+        return Ok((saved, None));
+    }
+
+    let dir = BackupPaths::from_env().backup_dir(&cfg.backup_directory);
+    let probe = dir.clone();
+    let writable = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        backup::make_backup_dir(&probe, &cfg.media_root)?;
+        let marker = probe.join(".ryokan-write-probe");
+        std::fs::write(&marker, b"").map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&marker);
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let warning = writable.err().map(|e| {
+        format!(
+            "The backup folder '{}' is not writable ({e}). Scheduled backups will fail until this is fixed.",
+            dir.display()
+        )
+    });
+    Ok((saved, warning))
 }
 
 /// Name for a downloaded archive. A sanitized one gets `-sanitized` so it
@@ -333,14 +438,13 @@ async fn run_to_folder_detached(state: AppState) -> Result<backup::FolderRun, Ba
     }
 }
 
-/// `POST /api/backup/run` and `POST /api/tasks/backup`: JSON shape for
-/// the Scheduled Tasks tab's Run now.
+/// `POST /api/tasks/backup`: the Scheduled Tasks tab's Run now.
 #[utoipa::path(
     post,
-    path = "/api/backup/run",
+    path = "/api/tasks/backup",
     tag = "Backup",
     summary = "Save a backup to the backup folder",
-    description = "Writes a backup archive into the configured backup folder and prunes old ones. Also mounted at POST /api/tasks/backup for the Scheduled Tasks tab.",
+    description = "Writes a backup archive into the configured backup folder and prunes old ones.",
     responses(
         (status = 200, description = "Result envelope: ok, message, file", body = serde_json::Value),
         (status = 507, description = "Not enough free disk space"),
@@ -738,5 +842,62 @@ mod tests {
         );
         assert!(stream.next().await.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn save(body: &str, cfg: config::Config) -> (String, config::Config) {
+        use crate::handlers::settings::tests::{page_text, posted};
+        let db = crate::test_support::in_memory_pool().await;
+        config::save_config(&db, &cfg).await.unwrap();
+        let state = crate::test_support::build_test_app_state(db.clone(), None);
+        let answer = settings_submit(State(state), HxRequest(true), posted(body).await).await;
+        let stored = config::get_config(&db).await.unwrap().unwrap();
+        (page_text(answer).await, stored)
+    }
+
+    /// The Scheduled backups card saves its own settings, in range.
+    #[tokio::test]
+    async fn the_schedule_is_saved_from_its_card() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().display();
+        let before = || config::Config {
+            media_root: "/seed/media".to_string(),
+            ..Default::default()
+        };
+        let body = format!(
+            "backup_schedule=weekly&backup_directory={path}/&backup_retention_count=500\
+             &backup_include_artwork=on"
+        );
+        let (answer, stored) = save(&body, before()).await;
+        assert!(answer.contains("Settings saved."), "{answer}");
+        assert!(!answer.contains("not writable"), "{answer}");
+        assert_eq!(stored.backup_schedule, "weekly");
+        assert_eq!(stored.backup_directory, path.to_string());
+        assert_eq!(stored.backup_retention_count, 365);
+        assert!(stored.backup_include_artwork);
+        assert_eq!(stored.media_root, "/seed/media");
+        assert!(folder.path().read_dir().unwrap().next().is_none());
+
+        let (_, stored) = save("backup_schedule=hourly&backup_retention_count=0", before()).await;
+        assert_eq!(stored.backup_schedule, "disabled");
+        assert_eq!(stored.backup_retention_count, 1);
+        assert!(!stored.backup_include_artwork);
+    }
+
+    /// A save while the library share is not mounted, with the backup
+    /// folder inside the media root, creates neither.
+    #[tokio::test]
+    async fn a_backup_folder_never_creates_a_missing_media_root() {
+        let disk = tempfile::tempdir().unwrap();
+        let share = disk.path().join("nas");
+        let media_root = share.join("anime").display().to_string();
+        let body = format!("backup_schedule=daily&backup_directory={media_root}/backups");
+        let cfg = config::Config {
+            media_root,
+            ..Default::default()
+        };
+        let (answer, stored) = save(&body, cfg).await;
+        assert!(answer.contains("Scheduled backups will fail"), "{answer}");
+        assert_eq!(stored.backup_schedule, "daily", "saved all the same");
+        assert!(!share.exists());
     }
 }

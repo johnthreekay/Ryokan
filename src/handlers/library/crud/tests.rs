@@ -31,262 +31,6 @@ mod crud_ci {
         serde_json::from_slice(&body).expect("parse response body as JSON")
     }
 
-    // ─── set_folder ──────────────────────────────────────────
-
-    #[tokio::test]
-    async fn set_folder_persists_sanitized_name_on_happy_path() {
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 10, "Show").await;
-        let state = build_test_app_state(db.clone(), None);
-        let form = super::super::SetFolderForm {
-            series_id,
-            folder_name: "My Show - 2024".to_string(),
-        };
-        let _ = ok_json(set_folder(State(state), AxumJson(form)).await).await;
-        let folder: String = sqlx::query_scalar("SELECT folder_name FROM series WHERE id = ?")
-            .bind(series_id)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(folder, "My Show - 2024");
-    }
-
-    #[tokio::test]
-    async fn set_folder_rejects_name_containing_path_separator() {
-        // A name sanitizing would change is refused (400), never
-        // silently rewritten.
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 11, "Show").await;
-        let state = build_test_app_state(db, None);
-        let form = super::super::SetFolderForm {
-            series_id,
-            folder_name: "show/../etc".to_string(),
-        };
-        let err = set_folder(State(state), AxumJson(form))
-            .await
-            .expect_err("should reject slashed folder name");
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn set_folder_refuses_a_folder_another_series_has() {
-        // Two series naming one folder read each other's files, and a
-        // delete or an upgrade of one recycles the other's episodes.
-        let db = in_memory_pool().await;
-        let first = seed_series(&db, 13, "Show").await;
-        let second = seed_series(&db, 14, "Show Again").await;
-        let state = build_test_app_state(db.clone(), None);
-        let form = super::super::SetFolderForm {
-            series_id: second,
-            folder_name: "show".to_string(),
-        };
-        let err = set_folder(State(state), AxumJson(form))
-            .await
-            .expect_err("the folder is taken");
-        assert_eq!(err.0, StatusCode::CONFLICT);
-        let folders: Vec<String> =
-            sqlx::query_scalar("SELECT folder_name FROM series WHERE id IN (?, ?) ORDER BY id")
-                .bind(first)
-                .bind(second)
-                .fetch_all(&db)
-                .await
-                .unwrap();
-        assert_eq!(folders, ["Show", "Show Again"]);
-    }
-
-    #[tokio::test]
-    async fn set_folder_answers_404_for_a_series_that_is_not_there() {
-        let db = in_memory_pool().await;
-        let state = build_test_app_state(db, None);
-        let form = super::super::SetFolderForm {
-            series_id: 99_999,
-            folder_name: "Nobody".to_string(),
-        };
-        let err = set_folder(State(state), AxumJson(form))
-            .await
-            .expect_err("no such series");
-        assert_eq!(err.0, StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn set_folder_rejects_empty_name() {
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 12, "Show").await;
-        let state = build_test_app_state(db, None);
-        let form = super::super::SetFolderForm {
-            series_id,
-            folder_name: String::new(),
-        };
-        let err = set_folder(State(state), AxumJson(form))
-            .await
-            .expect_err("should reject empty folder name");
-        assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    }
-
-    async fn monitored(db: &sqlx::SqlitePool, series_id: i64) -> Vec<i32> {
-        crate::models::monitoring::get_monitored_episode_numbers(db, series_id)
-            .await
-            .unwrap()
-    }
-
-    async fn move_to(state: &AppState, series_id: i64, folder_name: &str) {
-        let form = super::super::SetFolderForm {
-            series_id,
-            folder_name: folder_name.to_string(),
-        };
-        let _ = ok_json(set_folder(State(state.clone()), AxumJson(form)).await).await;
-    }
-
-    /// A new folder gets the series' `.plexmatch`.
-    #[tokio::test]
-    async fn set_folder_writes_the_plex_file_of_the_new_folder() {
-        use crate::services::{anibridge, plexmatch};
-        let _cache = anibridge::TEST_CACHE_LOCK.lock().await;
-        anibridge::seed_tmdb_episode_spans_for_tests(&[(500, 2, 1, 12, 10, 1)]).await;
-        let db = in_memory_pool().await;
-        let media = tempfile::tempdir().unwrap();
-        crate::models::config::save_config(
-            &db,
-            &crate::models::config::Config {
-                media_root: media.path().to_string_lossy().into_owned(),
-                media_server_kind: "plex".to_string(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let series_id = seed_series(&db, 10, "Show").await;
-        let kept = media.path().join("Show II (2019)");
-        std::fs::create_dir_all(&kept).unwrap();
-        std::fs::write(kept.join("Show II - 03.mkv"), b"video").unwrap();
-        let state = build_test_app_state(db.clone(), None);
-
-        move_to(&state, series_id, "Show II (2019)").await;
-
-        let text = std::fs::read_to_string(kept.join(plexmatch::FILE_NAME)).unwrap();
-        assert!(
-            text.ends_with("tmdbid: 500\nep: S02E03: Show II - 03.mkv\n"),
-            "{text}"
-        );
-        assert!(!media.path().join("Show").exists(), "no folder is made");
-        anibridge::clear_cache_for_tests().await;
-    }
-
-    /// A folder change does not re-apply the mode: a hand-set episode
-    /// stays, and Future Episodes keeps an episode that has since aired.
-    #[tokio::test]
-    async fn set_folder_keeps_the_monitor_rows_of_a_mode_that_is_not_the_folder_s() {
-        use crate::models::monitoring::MonitorMode;
-        let db = in_memory_pool().await;
-        let state = build_test_app_state(db.clone(), None);
-        let by_hand = seed_series(&db, 13, "Hand Set").await;
-        sqlx::query("UPDATE series SET status = 'FINISHED', episodes = 12 WHERE id = ?")
-            .bind(by_hand)
-            .execute(&db)
-            .await
-            .unwrap();
-        monitoring_service::apply_monitor_mode(&db, by_hand, MonitorMode::All)
-            .await
-            .unwrap();
-        crate::models::monitoring::set_episode_monitored(&db, by_hand, 3, false)
-            .await
-            .unwrap();
-        move_to(&state, by_hand, "Hand Set 2").await;
-        assert!(!monitored(&db, by_hand).await.contains(&3));
-
-        let weekly = seed_series(&db, 14, "Weekly").await;
-        sqlx::query("UPDATE series SET status = 'RELEASING', episodes = 12 WHERE id = ?")
-            .bind(weekly)
-            .execute(&db)
-            .await
-            .unwrap();
-        let slot = |episode: i32, offset: i64| {
-            let db = db.clone();
-            async move {
-                sqlx::query(
-                    "INSERT INTO episode_airings (series_id, episode, airing_at)
-                     VALUES (?, ?, unixepoch() + ?)
-                     ON CONFLICT(series_id, episode) DO UPDATE SET airing_at = excluded.airing_at",
-                )
-                .bind(weekly)
-                .bind(episode)
-                .bind(offset)
-                .execute(&db)
-                .await
-                .unwrap();
-            }
-        };
-        for episode in 1..=12 {
-            slot(episode, i64::from(episode - 5) * 7 * 86_400 + 3600).await;
-        }
-        monitoring_service::apply_monitor_mode(&db, weekly, MonitorMode::Future)
-            .await
-            .unwrap();
-        assert_eq!(monitored(&db, weekly).await, (5..=12).collect::<Vec<_>>());
-        // The fifth airs, and is not downloaded yet.
-        slot(5, -86_400).await;
-        move_to(&state, weekly, "Weekly 2").await;
-        assert_eq!(monitored(&db, weekly).await, (5..=12).collect::<Vec<_>>());
-    }
-
-    /// Only episodes on disk in one folder and not the other are decided
-    /// again: Existing Episodes takes the ones there now, Missing Episodes
-    /// leaves them. Every other row stands, hand-set ones too.
-    #[tokio::test]
-    async fn set_folder_decides_again_only_the_episodes_the_folders_differ_in() {
-        use crate::models::monitoring::MonitorMode;
-        let db = in_memory_pool().await;
-        let root = tempfile::tempdir().unwrap();
-        config::save_config(
-            &db,
-            &config::Config {
-                media_root: root.path().to_string_lossy().into_owned(),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let state = build_test_app_state(db.clone(), None);
-        let folder = root.path().join("Where It Is");
-        std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("Show - S01E02.mkv"), b"x").unwrap();
-
-        let existing = seed_series(&db, 15, "On Disk").await;
-        let missing = seed_series(&db, 16, "Not On Disk").await;
-        for (id, mode) in [
-            (existing, MonitorMode::Existing),
-            (missing, MonitorMode::Missing),
-        ] {
-            sqlx::query("UPDATE series SET status = 'FINISHED', episodes = 4 WHERE id = ?")
-                .bind(id)
-                .execute(&db)
-                .await
-                .unwrap();
-            monitoring_service::apply_monitor_mode(&db, id, mode)
-                .await
-                .unwrap();
-        }
-        assert!(monitored(&db, existing).await.is_empty());
-        assert_eq!(monitored(&db, missing).await, [1, 2, 3, 4]);
-        // By hand: one on that Existing leaves off, one off that Missing
-        // takes.
-        crate::models::monitoring::set_episode_monitored(&db, existing, 4, true)
-            .await
-            .unwrap();
-        crate::models::monitoring::set_episode_monitored(&db, missing, 3, false)
-            .await
-            .unwrap();
-
-        move_to(&state, existing, "Where It Is").await;
-        assert_eq!(monitored(&db, existing).await, [2, 4]);
-        // One folder for one series: the other gets its own copy.
-        let other = root.path().join("Where It Is Too");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(other.join("Show - S01E02.mkv"), b"x").unwrap();
-        move_to(&state, missing, "Where It Is Too").await;
-        assert_eq!(monitored(&db, missing).await, [1, 4]);
-    }
-
     // ─── set_monitoring ──────────────────────────────────────
 
     #[tokio::test]
@@ -514,6 +258,49 @@ mod crud_ci {
             "the sync sentinel must clear the override flag"
         );
         assert_eq!(row.monitor_mode, "all");
+    }
+
+    /// A search follows a monitor choice when what it finds has a client to
+    /// go to: a setup with SABnzbd alone has one for its Usenet indexers,
+    /// and a torrent client nothing is routed to makes no difference.
+    #[tokio::test]
+    async fn a_monitor_choice_is_searched_on_a_usenet_only_setup() {
+        use crate::handlers::library::crud::search_follows_choice;
+        let db = in_memory_pool().await;
+        let state = build_test_app_state(db.clone(), None);
+        let cfg = crate::models::config::Config {
+            auto_grab_on_add: true,
+            ..Default::default()
+        };
+        crate::models::config::save_config(&db, &cfg).await.unwrap();
+        assert!(!search_follows_choice(&state, true).await, "no client");
+
+        sqlx::query(
+            "INSERT INTO download_clients (id, name, kind, url, is_default) \
+             VALUES (1, 'SABnzbd', 'sabnzbd', 'http://sab', 1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::services::download_client::rebuild_clients_cache(&state.download_clients, &db).await;
+        assert!(
+            !search_follows_choice(&state, true).await,
+            "Nyaa alone finds nothing SABnzbd can take"
+        );
+
+        sqlx::query(
+            "INSERT INTO indexers (name, kind, url, api_key) \
+             VALUES ('Usenet', 'newznab', 'http://usenet/api', 'k')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        crate::services::indexers::refresh_cache_in_place(&state.indexers, &db).await;
+        assert!(search_follows_choice(&state, true).await);
+        assert!(
+            !search_follows_choice(&state, false).await,
+            "the two settings still decide"
+        );
     }
 
     // ─── apply_monitor_choice (the pickers' shared write) ────
@@ -756,148 +543,6 @@ mod crud_ci {
             !html.contains("hx-"),
             "the listener sends the click; the button carries no hx-* attribute: {html}"
         );
-    }
-
-    // ─── set_allow_upgrades ──────────────────────────────────
-
-    #[tokio::test]
-    async fn set_allow_upgrades_persists_flag() {
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 40, "Show").await;
-        let state = build_test_app_state(db.clone(), None);
-
-        let resp = set_allow_upgrades(
-            State(state.clone()),
-            axum_htmx::HxRequest(false),
-            axum::Form(super::super::SetAllowUpgradesForm {
-                series_id,
-                allow: false,
-            }),
-        )
-        .await
-        .expect("non-HTMX call returns Ok");
-        let body = response_json(resp).await;
-        assert_eq!(body["allow_upgrades"], false);
-        let stored: i64 = sqlx::query_scalar("SELECT allow_upgrades FROM series WHERE id = ?")
-            .bind(series_id)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(stored, 0, "allow=false must persist as 0");
-
-        let resp = set_allow_upgrades(
-            State(state),
-            axum_htmx::HxRequest(false),
-            axum::Form(super::super::SetAllowUpgradesForm {
-                series_id,
-                allow: true,
-            }),
-        )
-        .await
-        .expect("non-HTMX call returns Ok");
-        let body = response_json(resp).await;
-        assert_eq!(body["allow_upgrades"], true);
-    }
-
-    // ─── set_allow_pt_upgrades ───────────────────────────
-
-    #[tokio::test]
-    async fn set_allow_pt_upgrades_persists_flag_and_defaults_off() {
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 41, "Show").await;
-        let state = build_test_app_state(db.clone(), None);
-
-        // Off by default.
-        let stored: i64 = sqlx::query_scalar("SELECT allow_pt_upgrades FROM series WHERE id = ?")
-            .bind(series_id)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(stored, 0, "PT upgrade opt-in must default OFF");
-
-        let resp = set_allow_pt_upgrades(
-            State(state.clone()),
-            axum_htmx::HxRequest(false),
-            axum::Form(super::super::SetAllowPtUpgradesForm {
-                series_id,
-                allow: true,
-            }),
-        )
-        .await
-        .expect("non-HTMX call returns Ok");
-        let body = response_json(resp).await;
-        assert_eq!(body["allow_pt_upgrades"], true);
-        let stored: i64 = sqlx::query_scalar("SELECT allow_pt_upgrades FROM series WHERE id = ?")
-            .bind(series_id)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(stored, 1);
-
-        let resp = set_allow_pt_upgrades(
-            State(state),
-            axum_htmx::HxRequest(false),
-            axum::Form(super::super::SetAllowPtUpgradesForm {
-                series_id,
-                allow: false,
-            }),
-        )
-        .await
-        .expect("non-HTMX call returns Ok");
-        let body = response_json(resp).await;
-        assert_eq!(body["allow_pt_upgrades"], false);
-        let stored: i64 = sqlx::query_scalar("SELECT allow_pt_upgrades FROM series WHERE id = ?")
-            .bind(series_id)
-            .fetch_one(&db)
-            .await
-            .unwrap();
-        assert_eq!(stored, 0);
-    }
-
-    #[tokio::test]
-    async fn set_allow_pt_upgrades_independent_of_allow_upgrades() {
-        // Each toggle writes its own column only.
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 42, "Show").await;
-        let state = build_test_app_state(db.clone(), None);
-
-        set_allow_upgrades(
-            State(state.clone()),
-            axum_htmx::HxRequest(false),
-            axum::Form(super::super::SetAllowUpgradesForm {
-                series_id,
-                allow: true,
-            }),
-        )
-        .await
-        .expect("set_allow_upgrades returns Ok");
-        set_allow_pt_upgrades(
-            State(state.clone()),
-            axum_htmx::HxRequest(false),
-            axum::Form(super::super::SetAllowPtUpgradesForm {
-                series_id,
-                allow: true,
-            }),
-        )
-        .await
-        .expect("set_allow_pt_upgrades returns Ok");
-        set_allow_upgrades(
-            State(state),
-            axum_htmx::HxRequest(false),
-            axum::Form(super::super::SetAllowUpgradesForm {
-                series_id,
-                allow: false,
-            }),
-        )
-        .await
-        .expect("set_allow_upgrades returns Ok");
-        let row: (i64, i64) =
-            sqlx::query_as("SELECT allow_upgrades, allow_pt_upgrades FROM series WHERE id = ?")
-                .bind(series_id)
-                .fetch_one(&db)
-                .await
-                .unwrap();
-        assert_eq!(row, (0, 1), "allow_pt_upgrades must persist independently");
     }
 
     // ─── set_search_overrides ────────────────────────────────
@@ -1317,6 +962,65 @@ mod crud_ci {
         .await
         .expect_err("episode 5 has no file");
         assert_eq!(err.0, StatusCode::CONFLICT);
+    }
+
+    /// The release's title names no source. Its group does, and the group is
+    /// read with the file.
+    #[tokio::test]
+    async fn an_unpinned_file_has_its_source_back() {
+        const RELEASE: &str = "[SubsPlease] Rilakkuma - 37 (1080p)";
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 183231, "RILAKKUMA").await;
+        let season = tmp.path().join("RILAKKUMA").join("Season 01");
+        std::fs::create_dir_all(&season).expect("season folder");
+        let name = "RILAKKUMA - S01E37.mkv";
+        std::fs::write(season.join(name), b"x").expect("episode file");
+        let cfg = crate::models::config::Config {
+            media_root: tmp.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        crate::models::config::save_config(&db, &cfg)
+            .await
+            .expect("save config");
+        let web = crate::services::source::classify_release_sync(
+            "[SubsPlease] Rilakkuma - 37 (1080p WEB)",
+            None,
+        );
+        crate::models::episode_tags::record_file_on_disk(
+            &db, series_id, 37, &web, RELEASE, name, 1, false,
+        )
+        .await
+        .expect("the import's row");
+        let state = build_test_app_state(db.clone(), None);
+        let source = async || {
+            crate::models::episode_tags::get_for_series(&db, series_id)
+                .await
+                .expect("tags")[&37]
+                .source
+                .clone()
+        };
+
+        for (pin, in_bulk) in [("BluRay", false), ("", false), ("BluRay", true), ("", true)] {
+            let form = super::super::SetManualOverrideForm {
+                source: pin.to_string(),
+                ..override_form(series_id, 37)
+            };
+            if in_bulk {
+                let form = super::super::BulkManualOverrideForm { items: vec![form] };
+                let AxumJson(answer) = bulk_manual_override(State(state.clone()), AxumJson(form))
+                    .await
+                    .expect("pinned, then not");
+                assert_eq!(answer["applied"], 1);
+            } else {
+                let hx = axum_htmx::HxRequest(false);
+                set_manual_override(State(state.clone()), hx, axum::Form(form))
+                    .await
+                    .expect("pinned, then not");
+            }
+            let expected = if pin.is_empty() { "Web" } else { "BluRay" };
+            assert_eq!(source().await, expected, "in bulk: {in_bulk}");
+        }
     }
 
     /// A download under way has a row, and can be pinned before it lands.
@@ -1850,9 +1554,7 @@ mod add_body {
 mod remove_series_safety {
     use super::super::*;
     use crate::models::config::{Config, save_config};
-    use crate::services::download_client::{
-        AddOutcome, DownloadClient, DownloadFile, DownloadItem, SelectiveOutcome,
-    };
+    use crate::services::download_client::{DownloadClient, DownloadItem};
     use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
     use async_trait::async_trait;
     use axum::extract::State;
@@ -1884,35 +1586,37 @@ mod remove_series_safety {
 
     #[tokio::test]
     async fn refuses_traversal_when_resolved_path_escapes_media_root() {
-        // `folder_name = "../escape"` must not delete outside the media
-        // root.
-        let tmp = TempDir::new().expect("tempdir");
-        let media_root = tmp.path().join("media");
-        let escape = tmp.path().join("escape");
-        std::fs::create_dir(&media_root).unwrap();
-        std::fs::create_dir(&escape).unwrap();
-        // Must survive. The target must exist for canonicalize().
-        let sentinel = escape.join("sentinel.txt");
-        std::fs::write(&sentinel, b"do not delete").unwrap();
+        // Neither a `..` in the folder's name nor a link in its place
+        // leads a delete outside the media root.
+        for (anilist_id, folder_name) in [(1001, "../escape"), (1002, "Linked")] {
+            let tmp = TempDir::new().expect("tempdir");
+            let media_root = tmp.path().join("media");
+            let escape = tmp.path().join("escape");
+            std::fs::create_dir(&media_root).unwrap();
+            std::fs::create_dir(&escape).unwrap();
+            std::os::unix::fs::symlink(&escape, media_root.join("Linked")).unwrap();
+            // Must survive. The target must exist for canonicalize().
+            let sentinel = escape.join("sentinel.txt");
+            std::fs::write(&sentinel, b"do not delete").unwrap();
 
-        let db = in_memory_pool().await;
-        let series_id = seed_series(&db, 1001, "Show").await;
-        override_folder_name(&db, series_id, "../escape").await;
-        save_media_root(&db, media_root.to_str().unwrap()).await;
-        let state = build_test_app_state(db.clone(), None);
+            let db = in_memory_pool().await;
+            let series_id = seed_series(&db, anilist_id, "Show").await;
+            override_folder_name(&db, series_id, folder_name).await;
+            save_media_root(&db, media_root.to_str().unwrap()).await;
+            let state = build_test_app_state(db.clone(), None);
 
-        let form = super::super::RemoveSeriesForm {
-            id: series_id,
-            delete_files: Some(true),
-            add_exclusion: None,
-        };
-        let resp = remove_series(State(state), AxumJson(form))
-            .await
-            .expect("handler ok");
-        assert_eq!(folder_status(&resp), "refused");
-        assert!(sentinel.exists(), "escape target must survive");
-        assert!(escape.exists(), "escape dir must survive");
-        assert!(media_root.exists(), "media_root must survive");
+            let form = super::super::RemoveSeriesForm {
+                id: series_id,
+                delete_files: Some(true),
+                add_exclusion: None,
+            };
+            let resp = remove_series(State(state), AxumJson(form))
+                .await
+                .expect("handler ok");
+            assert_eq!(folder_status(&resp), "refused", "{folder_name}");
+            assert!(sentinel.exists(), "{folder_name}: the target went");
+            assert!(media_root.exists(), "media_root must survive");
+        }
     }
 
     async fn removal_log_lines(db: &sqlx::SqlitePool) -> Vec<(String, String)> {
@@ -2092,6 +1796,73 @@ mod remove_series_safety {
         assert!(media_root.exists(), "media_root must survive");
     }
 
+    /// The recycle bin on another mount, and a trickplay folder that a
+    /// media server running as root left beside an episode.
+    #[tokio::test]
+    async fn a_folder_gone_in_part_is_in_the_bin_and_not_called_still_on_disk() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new().expect("tempdir");
+        // Skip where `/dev/shm` is missing or shares the temp dir's device.
+        let Ok(bin) = TempDir::new_in("/dev/shm") else {
+            return;
+        };
+        let device = |dir: &TempDir| std::fs::metadata(dir.path()).unwrap().dev();
+        if device(&bin) == device(&tmp) {
+            return;
+        }
+        let series_dir = tmp.path().join("A Certain Dark Item");
+        let images =
+            series_dir.join("Season 01/[SubsPlease] Toaru Anbu no Item - 01 (1080p) [80C4B32D].trickplay/320 - 10x10");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("0.jpg"), b"jpg").unwrap();
+        let episode = "Season 01/[SubsPlease] Toaru Anbu no Item - 01 (1080p) [80C4B32D].mkv";
+        std::fs::write(series_dir.join(episode), b"video").unwrap();
+        let Some(_locked) = crate::test_support::LockedFolders::new(&[&images]) else {
+            return;
+        };
+
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 1006, "A Certain Dark Item").await;
+        sqlx::query("UPDATE series SET title_romaji = 'Toaru Anbu no Item' WHERE id = ?")
+            .bind(series_id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let cfg = Config {
+            media_root: tmp.path().to_str().unwrap().to_string(),
+            recycle_bin_path: bin.path().to_str().unwrap().to_string(),
+            ..Default::default()
+        };
+        save_config(&db, &cfg).await.expect("save config");
+        let state = build_test_app_state(db.clone(), None);
+
+        let form = super::super::RemoveSeriesForm {
+            id: series_id,
+            delete_files: Some(true),
+            add_exclusion: None,
+        };
+        let resp = remove_series(State(state), AxumJson(form))
+            .await
+            .expect("handler ok");
+
+        assert_eq!(folder_status(&resp), "recycled_partly");
+        let detail = resp["folder_detail"].as_str().unwrap();
+        assert!(detail.contains(images.to_str().unwrap()), "{detail}");
+        assert!(!series_dir.join(episode).exists());
+        let entries = crate::services::recycle::list_entries(&cfg.recycle_bin_path)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]
+                .dir
+                .join("A Certain Dark Item")
+                .join(episode)
+                .is_file(),
+            "the episode is in the bin"
+        );
+    }
+
     #[tokio::test]
     async fn reports_missing_when_under_root_path_does_not_exist() {
         // A folder that isn't there is "missing", not "error".
@@ -2173,54 +1944,19 @@ mod remove_series_safety {
     /// Records every `delete()` call.
     #[derive(Default)]
     struct RecordingClient {
+        held: Vec<&'static str>,
         deletes: Mutex<Vec<String>>,
     }
 
     #[async_trait]
-    impl DownloadClient for RecordingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
-        async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-            Ok(AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<SelectiveOutcome, String> {
-            Ok(SelectiveOutcome::FullDownload)
-        }
+    impl crate::test_support::FakeClient for RecordingClient {
         async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
+            let item = |hash: &&str| crate::test_support::seeding_item(hash);
+            Ok(self.held.iter().map(item).collect())
         }
         async fn delete(&self, hash: &str, _delete_files: bool) -> Result<(), String> {
             self.deletes.lock().unwrap().push(hash.to_string());
             Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
-        }
-        fn protocol(&self) -> &'static str {
-            "torrent"
         }
     }
 
@@ -2238,7 +1974,10 @@ mod remove_series_safety {
             crate::test_support::seed_grabbed_torrent(&db, series_id, hash, name, &[ep]).await;
         }
 
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = Arc::new(RecordingClient {
+            held: vec!["hash-aaa", "hash-bbb", "hash-ccc"],
+            ..Default::default()
+        });
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = build_test_app_state(db.clone(), Some(client));
 
@@ -2274,7 +2013,10 @@ mod remove_series_safety {
         crate::test_support::seed_grabbed_torrent(&db, a, "hash-own", "a-only", &[2]).await;
         crate::test_support::seed_grabbed_torrent(&db, b, "HASH-SHARED", "batch", &[1]).await;
 
-        let recorder = Arc::new(RecordingClient::default());
+        let recorder = Arc::new(RecordingClient {
+            held: vec!["hash-shared", "hash-own"],
+            ..Default::default()
+        });
         let client: Arc<dyn DownloadClient> = recorder.clone();
         let state = build_test_app_state(db.clone(), Some(client));
         let form = super::super::RemoveSeriesForm {
@@ -2343,14 +2085,12 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
     let base_url = "http://localhost:8080";
     let category = "ryokan-e2e-d1";
 
-    // One category per torrent: the upload helper returns the first hash
-    // in its category.
-    let cat_a = format!("{category}-a");
-    let cat_b = format!("{category}-b");
     let hash_a =
-        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, &cat_a, &torrent_a).await;
+        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, category, &torrent_a)
+            .await;
     let hash_b =
-        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, &cat_b, &torrent_b).await;
+        test_helpers::upload_torrent_file_qbit(base_url, "admin", &pass, category, &torrent_b)
+            .await;
 
     let pool = test_support::in_memory_pool().await;
     let qbit: Arc<dyn DownloadClient> =
@@ -2402,13 +2142,8 @@ async fn d1_remove_series_cleans_up_torrents_and_rows() {
         "D1: series row must be gone"
     );
 
-    // Looked up with one client per upload category.
-    for (scope_cat, hash) in [(cat_a.as_str(), &hash_a), (cat_b.as_str(), &hash_b)] {
-        let scoped_client = QbitClient::new(base_url, "admin", &pass, scope_cat);
-        let list = scoped_client
-            .list_scoped()
-            .await
-            .expect("list_scoped post-remove");
+    let list = qbit.list_scoped().await.expect("list_scoped post-remove");
+    for hash in [&hash_a, &hash_b] {
         assert!(
             !list.iter().any(|t| t.hash.eq_ignore_ascii_case(hash)),
             "D1: torrent {hash} must be deleted from qBit after remove_series"

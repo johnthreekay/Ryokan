@@ -181,6 +181,62 @@ async fn an_import_for_plex_writes_the_match_file_in_place_of_the_nfos() {
     clear_cache_for_tests().await;
 }
 
+/// Pictures and NFOs that were in the series' folders before Ryokan (a
+/// media server's, a person's own) stay through every import, with the NFO
+/// switch on and off.
+#[tokio::test]
+async fn an_import_leaves_the_pictures_and_nfos_it_did_not_write() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let own = [
+        "poster.jpg",
+        "tvshow.nfo",
+        "Season 01/folder.jpg",
+        "Season 01/season.nfo",
+    ];
+    for (hash, write_nfos) in [("ownfileson", "1"), ("ownfilesoff", "0")] {
+        let fx = seed_import_fixture(hash, TITLE, &[1], false, &[FILE]).await;
+        write_sources(&fx, &[FILE]);
+        set(&fx, "write_nfo_files", write_nfos).await;
+        let cover = cached_cover(&fx, hash).await;
+        std::fs::create_dir_all(series_dir(&fx).join("Season 01")).unwrap();
+        for name in own {
+            std::fs::write(series_dir(&fx).join(name), format!("my own {name}")).unwrap();
+        }
+
+        post_processing::run_once(&fx.state).await;
+        second_grab(&fx, &format!("{hash}2"), 2).await;
+        post_processing::run_once(&fx.state).await;
+        let _ = std::fs::remove_file(cover);
+
+        assert!(files_in(&fx).contains(&"Season 01/Show Title - S01E02.mkv".to_string()));
+        for name in own {
+            assert_eq!(
+                std::fs::read_to_string(series_dir(&fx).join(name)).unwrap(),
+                format!("my own {name}")
+            );
+        }
+    }
+}
+
+/// The release is in the library already, with an NFO beside it that a
+/// tool of the user's wrote.
+#[tokio::test]
+async fn an_import_of_a_file_already_there_leaves_the_nfo_beside_it() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let fx = seed_import_fixture("nfobeside", TITLE, &[1], false, &[FILE]).await;
+    write_sources(&fx, &[FILE]);
+    let season = series_dir(&fx).join("Season 01");
+    std::fs::create_dir_all(&season).unwrap();
+    std::fs::hard_link(fx.source_dir.join(FILE), season.join(FILE)).unwrap();
+    let nfo = season.join(FILE).with_extension("nfo");
+    std::fs::write(&nfo, "my own").unwrap();
+
+    post_processing::run_once(&fx.state).await;
+
+    assert_eq!(grab_state(&fx, fx.grab_id).await, "imported");
+    assert_eq!(std::fs::read_to_string(&nfo).unwrap(), "my own");
+}
+
 // ── A series already in the library, refreshed ───────────────────────
 
 /// A library series with one imported episode, so its NFOs are Ryokan's.

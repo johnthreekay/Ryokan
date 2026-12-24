@@ -196,6 +196,7 @@ fn listed_result(row: ListedRow, opts: &SearchOptions) -> SearchResult {
     let info_hash = extract_hash(&row.magnet);
 
     let mut result = SearchResult {
+        usenet: None,
         match_provenance: None,
         title: row.title,
         link: row.link,
@@ -476,7 +477,8 @@ pub(super) fn sanitize_query_for_nyaa(query: &str) -> String {
     out
 }
 
-fn parse_size(s: &str) -> i64 {
+/// `25.8 GiB` in bytes; 0 for anything else.
+pub(crate) fn parse_size(s: &str) -> i64 {
     let s = s.trim();
     let parts: Vec<&str> = s.split_whitespace().collect();
     if parts.len() != 2 {
@@ -578,6 +580,7 @@ pub(super) fn parse_view_page(
     let is_batch = classified.is_batch;
 
     let mut result = SearchResult {
+        usenet: None,
         match_provenance: None,
         title,
         link: view_url.to_string(),
@@ -1323,8 +1326,7 @@ mod tests {
         use crate::models::group_source_map;
         use crate::services::source::Source;
 
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        let pool = crate::test_support::in_memory_pool().await;
         // Uses the shipped seed's SubsPlease = Web.
         assert_eq!(
             group_source_map::get(&pool, "SubsPlease")
@@ -1335,6 +1337,7 @@ mod tests {
         );
 
         let mut results = vec![SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "Show - 01 (1080p).mkv".to_string(),
             link: String::new(),
@@ -1372,10 +1375,10 @@ mod tests {
     #[tokio::test]
     async fn enrich_with_group_map_does_not_overwrite_filename_source() {
         // The name's BluRay wins over the group map's Web.
-        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&pool).await.unwrap();
+        let pool = crate::test_support::in_memory_pool().await;
 
         let mut results = vec![SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "Show - 01 (BD 1080p).mkv".to_string(),
             link: String::new(),

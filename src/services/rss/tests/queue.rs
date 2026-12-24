@@ -33,6 +33,7 @@ fn series_named(title: &str) -> series::Series {
         cumulative_prior_episodes: 0,
         cumulative_offset_source: String::new(),
         cumulative_offset_season: None,
+        cumulative_offset_season_prior: None,
         episode_numbering: String::new(),
         monitor_mode_manual_override: false,
         user_score: None,
@@ -46,6 +47,7 @@ fn meta() -> Vec<SeriesMeta> {
 
 fn item(title: &str) -> RssItem {
     RssItem {
+        usenet: None,
         title: title.to_string(),
         link: String::new(),
         guid: String::new(),
@@ -55,6 +57,9 @@ fn item(title: &str) -> RssItem {
         group: crate::services::release_title::release_fields(title).group,
         resolution: "1080".to_string(),
         is_batch: false,
+        categories: Vec::new(),
+        posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     }
 }
@@ -67,6 +72,7 @@ fn found_for(title: &str) -> MatchResult {
 fn policy(propers: ProperPolicy) -> UpgradePolicy {
     UpgradePolicy {
         cutoff: source::cutoff_classification(Source::BluRay, Resolution::R1080p, false, false),
+        resolution_ceiling: Resolution::R1080p,
         propers,
         format_cutoff_score: 0,
         format_increment: 1,
@@ -163,6 +169,38 @@ fn a_queued_pack_with_no_range_holds_its_whole_series() {
         "another group's pack of the series is the same item"
     );
     assert!(history.overlaps(&found_for("[Group] Test Series - 05 (1080p)")));
+}
+
+#[test]
+fn a_show_and_its_remake_are_two_items() {
+    // One name, one number: the 1994 show's episode 5 downloading is not
+    // the 2026 show's.
+    let name = "Magic Knight Rayearth";
+    let mut original = series_named(name);
+    (original.season_year, original.end_year) = (Some(1994), Some(1995));
+    original.status = "FINISHED".to_string();
+    original.episodes = Some(20);
+    let mut remake = series_named(&format!("{name} (2026)"));
+    (remake.id, remake.anilist_id) = (2, 102);
+    remake.season_year = Some(2026);
+    remake.episodes = None;
+    let found = |title: &str, row: &series::Series| {
+        best_series_match(&item(title), &[SeriesMeta::from_series(row)])
+            .unwrap_or_else(|| panic!("{title}"))
+    };
+    let own = "[Group] Magic Knight Rayearth - 05 [DVD]";
+    let old = found(own, &original);
+    let new = found(
+        "[SubsPlease] Magic Knight Rayearth (2026) - 05 (1080p) [D91F3830].mkv",
+        &remake,
+    );
+    assert_eq!(old.resolved_eps, new.resolved_eps);
+
+    assert_ne!(logical_episode_key(&old), logical_episode_key(&new));
+    let mut history = CanonicalHistory::default();
+    history.insert(&old, own);
+    assert!(history.contains(&old, 1));
+    assert!(!history.contains(&new, 1) && !history.overlaps(&new));
 }
 
 #[test]

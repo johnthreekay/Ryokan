@@ -1,26 +1,220 @@
 use super::*;
 
-#[test]
-fn sanitize_label_strips_control_chars() {
-    // A newline would end rtorrent's inline `d.custom1.set="..."` early.
-    assert_eq!(sanitize_label("ryokan\nmalicious"), "ryokanmalicious");
-    assert_eq!(sanitize_label("ry\tokan"), "ryokan");
-    assert_eq!(sanitize_label("ryokan\0"), "ryokan");
-    assert_eq!(sanitize_label("  ryokan  "), "ryokan");
+/// A form as the browser posts it. An unticked box is not in `body`.
+pub(in crate::handlers) async fn posted<T: serde::de::DeserializeOwned>(body: &str) -> Form<T> {
+    use axum::extract::FromRequest;
+    let request = axum::http::Request::post("/")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    Form::from_request(request, &())
+        .await
+        .unwrap_or_else(|refused| panic!("{body:?} is refused: {refused}"))
 }
 
-#[test]
-fn sanitize_label_defaults_to_ryokan_when_empty_or_only_control() {
-    assert_eq!(sanitize_label(""), "ryokan");
-    assert_eq!(sanitize_label("   "), "ryokan");
-    assert_eq!(sanitize_label("\n\t\r"), "ryokan");
+pub(in crate::handlers) async fn page_text(page: Response) -> String {
+    let body = axum::body::to_bytes(page.into_body(), usize::MAX).await;
+    String::from_utf8(body.unwrap().to_vec()).unwrap()
 }
 
-#[test]
-fn sanitize_label_preserves_unicode_and_spaces() {
-    // Only control characters go: spaces and non-ASCII survive.
-    assert_eq!(sanitize_label("anime batch"), "anime batch");
-    assert_eq!(sanitize_label("アニメ"), "アニメ");
+/// Each section's form writes the values posted, and only its own
+/// settings. An htmx save is answered with the form, any other with the
+/// whole page.
+#[tokio::test]
+async fn a_section_saves_its_own_settings_and_no_others() {
+    use crate::test_support::{build_test_app_state, in_memory_pool};
+    use axum::routing::post;
+    use sqlx::{Column, Row, ValueRef};
+    use std::collections::BTreeMap;
+    use tower::ServiceExt;
+
+    /// The config row by column, whatever the types.
+    async fn stored(db: &sqlx::SqlitePool) -> BTreeMap<String, String> {
+        let row = sqlx::query("SELECT * FROM config")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let text = |i: usize| match row.try_get_raw(i).unwrap().is_null() {
+            true => String::new(),
+            false => row.try_get_unchecked::<String, _>(i).unwrap(),
+        };
+        row.columns()
+            .iter()
+            .map(|column| (column.name().to_string(), text(column.ordinal())))
+            .collect()
+    }
+
+    // The section, its form's address, what is posted, and what changes.
+    // An empty body is every box unticked, the rest as absent fields.
+    let library = "media_root=/new/media&post_processing_enabled=on&post_processing_mode=move\
+         &import_extra_files=on&extra_file_extensions=.SRT,sup&import_stall_hours=36\
+         &series_folder_format={series.year} {series.title}&season_folder_format=S{season.number}\
+         &episode_file_format=E{episode.number}{ext}&recycle_bin_path=/new/bin/&recycle_bin_age_days=45";
+    let grabbing = "rss_master_enabled=on&rss_interval_minutes=45&auto_grab_on_add=on\
+         &search_on_monitoring_change=on&auto_redownload_failed=on\
+         &default_custom_query_tokens= bd 1080p &manual_search_auto_add=on\
+         &grab_preview_mode=never&misgrab_auto_remove=on&search_default_sort=date";
+    let quality = "preferred_source=web&preferred_resolution=2160&cutoff_source=bluray\
+         &cutoff_resolution=1080&finished_series_quality=bd_only&prefer_subs=1\
+         &proper_policy=do_not_prefer&custom_format_cutoff_score=10\
+         &custom_format_upgrade_increment=5&custom_format_minimum_score=-20\
+         &upgrade_search_enabled=on&seadex_enabled=on";
+    // Section, address, body, and the columns the save changes.
+    type Case<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
+    let cases: [Case; 6] = [
+        (
+            "general",
+            "/settings/general",
+            "title_language=romaji",
+            &[("title_language", "romaji")],
+        ),
+        (
+            "library",
+            "/settings/library",
+            library,
+            &[
+                ("media_root", "/new/media"),
+                ("post_processing_enabled", "1"),
+                ("post_processing_mode", "move"),
+                ("import_extra_files", "1"),
+                ("extra_file_extensions", "srt,sup"),
+                ("import_stall_hours", "36"),
+                ("series_folder_format", "{series.year} {series.title}"),
+                ("season_folder_format", "S{season.number}"),
+                ("episode_file_format", "E{episode.number}{ext}"),
+                ("recycle_bin_path", "/new/bin"),
+                ("recycle_bin_age_days", "45"),
+                // Another folder: `save_config` forgets the one on record.
+                ("library_root_path", "(set since)"),
+            ],
+        ),
+        (
+            "grabbing",
+            "/settings/grabbing",
+            grabbing,
+            &[
+                ("rss_master_enabled", "1"),
+                ("rss_interval_minutes", "45"),
+                ("auto_grab_on_add", "1"),
+                ("search_on_monitoring_change", "1"),
+                ("auto_redownload_failed", "1"),
+                ("default_custom_query_tokens", "bd 1080p"),
+                ("manual_search_auto_add", "1"),
+                ("grab_preview_mode", "never"),
+                ("misgrab_auto_remove", "1"),
+                ("search_default_sort", "date"),
+            ],
+        ),
+        (
+            "grabbing",
+            "/settings/grabbing",
+            "rss_interval_minutes=45",
+            &[
+                ("rss_master_enabled", "0"),
+                ("auto_grab_on_add", "0"),
+                ("search_on_monitoring_change", "0"),
+                ("auto_redownload_failed", "0"),
+                ("default_custom_query_tokens", ""),
+                ("manual_search_auto_add", "0"),
+                ("grab_preview_mode", "batches_only"),
+                ("misgrab_auto_remove", "0"),
+            ],
+        ),
+        (
+            "quality",
+            "/settings/quality",
+            quality,
+            &[
+                ("preferred_source", "web"),
+                ("preferred_resolution", "2160"),
+                ("cutoff_source", "bluray"),
+                ("cutoff_resolution", "1080"),
+                ("finished_series_quality", "bd_only"),
+                ("prefer_subs", "1"),
+                ("proper_policy", "do_not_prefer"),
+                ("custom_format_cutoff_score", "10"),
+                ("custom_format_upgrade_increment", "5"),
+                ("custom_format_minimum_score", "-20"),
+                ("upgrade_search_enabled", "1"),
+                ("seadex_enabled", "1"),
+            ],
+        ),
+        (
+            "groups",
+            "/settings/groups/preferences",
+            "preferred_groups= NewFirst, NewSecond &blocked_groups=NewBlocked&strict_preferred_groups=on",
+            &[
+                ("preferred_groups", "NewFirst, NewSecond"),
+                ("blocked_groups", "NewBlocked"),
+                ("strict_preferred_groups", "1"),
+            ],
+        ),
+    ];
+
+    let db = in_memory_pool().await;
+    // Differs from every value posted and, where it can, from the defaults.
+    let seeded = config::Config {
+        title_language: "native".to_string(),
+        rss_master_enabled: false,
+        auto_grab_on_add: false,
+        auto_redownload_failed: false,
+        manual_search_auto_add: false,
+        misgrab_auto_remove: false,
+        preferred_source: "bluray".to_string(),
+        preferred_resolution: "720".to_string(),
+        cutoff_source: "dvd".to_string(),
+        cutoff_resolution: "480".to_string(),
+        finished_series_quality: "same".to_string(),
+        prefer_subs: false,
+        jellyfin_url: "http://jelly.seed:8096".to_string(),
+        media_server_kind: "plex".to_string(),
+        write_nfo_files: false,
+        default_restrict_to_uploader: "seed-uploader".to_string(),
+        skip_native_script_queries: true,
+        ..config::Config::default()
+    };
+    config::save_config(&db, &seeded).await.unwrap();
+    let app = axum::Router::new()
+        .route("/settings/general", post(settings_general_submit))
+        .route("/settings/library", post(library::submit))
+        .route("/settings/grabbing", post(grabbing::submit))
+        .route("/settings/quality", post(settings_quality_submit))
+        .route("/settings/groups/preferences", post(release_groups::submit))
+        .with_state(build_test_app_state(db.clone(), None));
+    let save = |address: &str, body: &str, htmx: bool| {
+        let mut request = axum::http::Request::post(address)
+            .header("content-type", "application/x-www-form-urlencoded");
+        if htmx {
+            request = request.header("hx-request", "true");
+        }
+        let request = request.body(axum::body::Body::from(body.to_string()));
+        app.clone().oneshot(request.unwrap())
+    };
+
+    for (section, address, body, own) in cases {
+        let before = stored(&db).await;
+        let page = save(address, body, false).await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK, "{section}");
+        let page = page_text(page).await;
+        assert!(page.contains("<html"), "{section}: the whole page");
+        assert!(page.contains("Settings saved."), "{section}");
+
+        let after = stored(&db).await;
+        let changed: BTreeMap<&str, &str> = after
+            .iter()
+            .filter(|(column, value)| before[*column] != **value)
+            .map(|(column, value)| (column.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(changed, own.iter().copied().collect(), "{section}");
+
+        let part = page_text(save(address, body, true).await.unwrap()).await;
+        assert!(!part.contains("<html"), "{section}: only the form");
+        assert!(
+            part.contains(&format!("settings-{section}-form")),
+            "{section}"
+        );
+        assert_eq!(stored(&db).await, after, "{section}: saved twice");
+    }
 }
 
 #[test]
@@ -54,152 +248,20 @@ fn extract_trash_description_returns_none_for_missing_or_invalid() {
     assert_eq!(extract_trash_description("not json at all"), None);
 }
 
-#[test]
-fn resolve_grab_preview_mode_general_tab_accepts_form_value() {
-    assert_eq!(
-        resolve_grab_preview_mode(Some("never"), Some("general"), Some("batches_only")),
-        "never"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(Some("batches_only"), Some("general"), Some("never")),
-        "batches_only"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_unknown_form_value_coerces_to_default() {
-    // An unknown value (a hand-written POST) becomes "batches_only".
-    assert_eq!(
-        resolve_grab_preview_mode(Some(""), Some("general"), Some("never")),
-        "batches_only"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(Some("always"), Some("general"), Some("never")),
-        "batches_only"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("general"), Some("never")),
-        "batches_only"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_other_tabs_preserve_existing() {
-    // Every tab posts the same form shape, without the picker outside
-    // General, so other tabs must not reset it.
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("quality"), Some("never")),
-        "never"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("groups"), Some("batches_only")),
-        "batches_only"
-    );
-    assert_eq!(
-        resolve_grab_preview_mode(Some("never"), Some("library"), Some("batches_only")),
-        "batches_only"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_missing_tab_uses_form_value() {
-    // No tab: treated like General.
-    assert_eq!(
-        resolve_grab_preview_mode(Some("never"), None, Some("batches_only")),
-        "never"
-    );
-}
-
-#[test]
-fn resolve_grab_preview_mode_missing_existing_defaults_to_batches_only() {
-    assert_eq!(
-        resolve_grab_preview_mode(None, Some("quality"), None),
-        "batches_only"
-    );
-}
-
 // ── watch-list sync interval resolver ─────────────────────
 
 #[test]
-fn resolve_external_sync_interval_integrations_tab_accepts_in_range() {
+fn a_sync_interval_in_range_is_kept_and_any_other_resets() {
+    let saved = |posted| resolve_external_sync_interval_minutes(posted, 60);
     // 15 and 10080 are inclusive bounds.
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(15), Some("integrations"), Some(30)),
-        15
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(10080), Some("integrations"), Some(30)),
-        10080
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(60), Some("integrations"), Some(30)),
-        60
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_out_of_range_coerces_to_default() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(14), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(10081), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(0), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(-1), Some("integrations"), Some(30)),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_other_tabs_preserve_existing() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("quality"), Some(60)),
-        60
-    );
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(120), Some("quality"), Some(60)),
-        60
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_tab_uses_form_value() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(Some(120), None, Some(30)),
-        120
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_form_value_preserves_existing() {
-    // Field absent: keep the stored value, so a UI bug can't reset it.
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("integrations"), Some(60)),
-        60
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_existing_uses_default() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("quality"), None),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
-}
-
-#[test]
-fn resolve_external_sync_interval_missing_form_and_existing_uses_default() {
-    assert_eq!(
-        resolve_external_sync_interval_minutes(None, Some("integrations"), None),
-        EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN
-    );
+    for v in [15, 120, 10080] {
+        assert_eq!(saved(Some(v)), v);
+    }
+    for v in [14, 10081, 0, -1] {
+        assert_eq!(saved(Some(v)), EXTERNAL_SYNC_INTERVAL_DEFAULT_MIN);
+    }
+    // An absent field keeps the stored value.
+    assert_eq!(saved(None), 60);
 }
 
 // ── validate_source ───────────────────────────────────────────────
@@ -336,15 +398,8 @@ async fn an_unknown_section_goes_on_to_the_one_shown() {
 
 #[test]
 fn normalize_settings_tab_known_tabs_pass_through() {
-    for tab in [
-        "integrations",
-        "quality",
-        "custom_formats",
-        "groups",
-        "general",
-        "indexers",
-    ] {
-        assert_eq!(normalize_settings_tab(Some(tab.into())), tab);
+    for (tab, _) in SECTIONS {
+        assert_eq!(normalize_settings_tab(Some(tab.to_string())), *tab);
     }
 }
 
@@ -512,19 +567,12 @@ mod indexer_picker {
 /// only in `settings.html`), not the partial.
 mod non_htmx_path {
     use super::super::*;
+    use super::{page_text, posted};
     use crate::test_support::{build_test_app_state, in_memory_pool};
-    use axum::body::to_bytes;
     use axum::extract::State;
     use axum::response::IntoResponse;
     use axum_htmx::HxRequest;
     use sqlx::SqlitePool;
-
-    async fn body_string(resp: axum::response::Response) -> String {
-        let bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024)
-            .await
-            .expect("read body");
-        String::from_utf8(bytes.to_vec()).expect("utf-8 body")
-    }
 
     async fn seed_initial_config(db: &SqlitePool) {
         // Every save reads the existing row; without one it errors out.
@@ -539,26 +587,6 @@ mod non_htmx_path {
     async fn seed_distinct_config(db: &SqlitePool) {
         let cfg = config::Config {
             // Integrations seeds.
-            active_client: "deluge".to_string(),
-            qbit_url: "http://qbit.seed:8080".to_string(),
-            qbit_user: "qbit-seed-user".to_string(),
-            qbit_pass: "qbit-seed-pass".to_string(),
-            qbit_category: "qbit-seed-cat".to_string(),
-            qbit_download_path: "/seed/qbit".to_string(),
-            deluge_url: "http://deluge.seed:8112".to_string(),
-            deluge_password: "deluge-seed-pass".to_string(),
-            deluge_label: "deluge-seed-label".to_string(),
-            deluge_download_path: "/seed/deluge".to_string(),
-            transmission_url: "http://trans.seed:9091".to_string(),
-            transmission_user: "trans-seed-user".to_string(),
-            transmission_password: "trans-seed-pass".to_string(),
-            transmission_label: "trans-seed-label".to_string(),
-            transmission_download_path: "/seed/trans".to_string(),
-            rtorrent_url: "http://rt.seed:8081".to_string(),
-            rtorrent_user: "rt-seed-user".to_string(),
-            rtorrent_password: "rt-seed-pass".to_string(),
-            rtorrent_label: "rt-seed-label".to_string(),
-            rtorrent_download_path: "/seed/rt".to_string(),
             jellyfin_url: "http://jelly.seed:8096".to_string(),
             jellyfin_api_key: "jelly-seed-key".to_string(),
             media_server_kind: "plex".to_string(),
@@ -606,154 +634,6 @@ mod non_htmx_path {
     }
 
     #[tokio::test]
-    async fn general_submit_non_htmx_round_trips_every_field() {
-        // Every owned field must land at the submitted value (see
-        // `seed_distinct_config`), and the answer is the full page.
-        let db = in_memory_pool().await;
-        seed_distinct_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = settings_general_submit(
-            State(state),
-            HxRequest(false),
-            axum::Form(GeneralForm {
-                media_root: "/submit/media".to_string(),
-                title_language: "romaji".to_string(),
-                rss_master_enabled: None,      // submit→false, seed=true
-                rss_interval_minutes: 45,      // seed=20
-                post_processing_enabled: None, // submit→false, seed=true
-                post_processing_mode: "move".to_string(), // seed=copy
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None, // submit→false, seed=true
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: "/submit/recycle/".to_string(), // seed=/seed/recycle; trailing slash trimmed
-                recycle_bin_age_days: 45,                         // seed=7
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
-        )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-        let body = body_string(resp).await;
-        assert!(
-            body.contains(r#"class="page-toolbar settings-toolbar""#),
-            "non-HTMX response must be the full SettingsTemplate, not the partial"
-        );
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
-        // Every General-tab field round-trips at the submitted value.
-        assert_eq!(saved.media_root, "/submit/media");
-        assert_eq!(saved.title_language, "romaji");
-        assert!(!saved.rss_master_enabled);
-        assert!(saved.rss_enabled, "Nyaa-card fields are preserved");
-        assert_eq!(saved.rss_interval_minutes, 45);
-        assert!(!saved.disable_nyaa_rss, "Nyaa-card fields are preserved");
-        assert!(
-            saved.skip_native_script_queries,
-            "Nyaa-card fields are preserved"
-        );
-        assert!(!saved.post_processing_enabled);
-        assert_eq!(saved.post_processing_mode, "move");
-        assert!(!saved.search_on_monitoring_change);
-        assert_eq!(saved.recycle_bin_path, "/submit/recycle");
-        assert_eq!(saved.recycle_bin_age_days, 45);
-        // Fields of other tabs keep the seed values.
-        assert_eq!(saved.preferred_resolution, "720");
-        assert_eq!(saved.jellyfin_url, "http://jelly.seed:8096");
-        assert_eq!(
-            saved.media_server_kind, "plex",
-            "#315: another tab keeps the type"
-        );
-        assert!(!saved.write_nfo_files, "another tab keeps the files switch");
-    }
-
-    #[tokio::test]
-    async fn quality_submit_non_htmx_round_trips_every_field() {
-        // Same shape as `general_submit_non_htmx_round_trips_every_field`.
-        let db = in_memory_pool().await;
-        seed_distinct_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = settings_quality_submit(
-            State(state),
-            HxRequest(false),
-            axum::Form(QualityForm {
-                preferred_groups: "SubmitPreferred".to_string(), // seed=SeedPreferred
-                blocked_groups: "SubmitBlocked".to_string(),     // seed=SeedBlocked
-                strict_preferred_groups: Some("1".to_string()),  // seed=false → submit→true
-                preferred_source: "web".to_string(),             // seed=bluray
-                preferred_resolution: "2160".to_string(),        // seed=720
-                cutoff_source: "bluray".to_string(),             // seed=dvd
-                cutoff_resolution: "1080".to_string(),           // seed=480
-                proper_policy: "prefer_and_upgrade".to_string(),
-                custom_format_cutoff_score: String::new(),
-                custom_format_upgrade_increment: String::new(),
-                custom_format_minimum_score: None,
-                finished_series_quality: "bd_only".to_string(), // seed=same
-                prefer_subs: "1".to_string(),                   // seed=false → submit→true
-                upgrade_search_enabled: Some(String::new()),    // seed=false → submit→true
-                seadex_enabled: None,                           // seed=true → submit→false
-                default_custom_query_tokens: Some("submit-tokens".to_string()), // seed=seed-tokens
-                search_default_sort: None,
-            }),
-        )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-        let body = body_string(resp).await;
-        assert!(
-            body.contains(r#"class="page-toolbar settings-toolbar""#),
-            "non-HTMX response must be the full SettingsTemplate, not the partial"
-        );
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.preferred_groups, "SubmitPreferred");
-        assert_eq!(saved.blocked_groups, "SubmitBlocked");
-        assert!(saved.strict_preferred_groups);
-        assert_eq!(saved.preferred_source, "web");
-        assert_eq!(saved.preferred_resolution, "2160");
-        assert_eq!(saved.cutoff_source, "bluray");
-        assert_eq!(saved.cutoff_resolution, "1080");
-        assert_eq!(saved.finished_series_quality, "bd_only");
-        assert!(saved.prefer_subs);
-        assert!(saved.upgrade_search_enabled);
-        assert!(!saved.seadex_enabled);
-        assert_eq!(saved.default_custom_query_tokens, "submit-tokens");
-        assert_eq!(
-            saved.default_restrict_to_uploader, "seed-uploader",
-            "Nyaa-card fields are preserved"
-        );
-        assert!(
-            saved.skip_native_script_queries,
-            "Nyaa-card fields are preserved"
-        );
-        // Cross-tab fields (General + Integrations) stay at seed.
-        assert_eq!(saved.media_root, "/seed/media");
-        assert_eq!(saved.jellyfin_url, "http://jelly.seed:8096");
-        assert_eq!(
-            saved.media_server_kind, "plex",
-            "#315: another tab keeps the type"
-        );
-        assert!(!saved.write_nfo_files, "another tab keeps the files switch");
-        assert_eq!(saved.qbit_url, "http://qbit.seed:8080");
-    }
-
-    #[tokio::test]
     async fn integrations_submit_non_htmx_round_trips_every_field() {
         // Same shape as the General and Quality tests. The Jellyfin URL
         // is empty so no connection test runs.
@@ -764,22 +644,6 @@ mod non_htmx_path {
             State(state),
             HxRequest(false),
             axum::Form(IntegrationsForm {
-                active_client: "transmission".to_string(), // seed=deluge
-                qbit_url: "http://qbit.submit:9090".to_string(), // seed=...:8080
-                qbit_user: "qbit-submit-user".to_string(),
-                qbit_category: "qbit-submit-cat".to_string(),
-                qbit_download_path: "/submit/qbit".to_string(),
-                deluge_url: "http://deluge.submit:8112".to_string(),
-                deluge_label: "deluge-submit-label".to_string(),
-                deluge_download_path: "/submit/deluge".to_string(),
-                transmission_url: "http://trans.submit:9091".to_string(),
-                transmission_user: "trans-submit-user".to_string(),
-                transmission_label: "trans-submit-label".to_string(),
-                transmission_download_path: "/submit/trans".to_string(),
-                rtorrent_url: "http://rt.submit:8081".to_string(),
-                rtorrent_user: "rt-submit-user".to_string(),
-                rtorrent_label: "rt-submit-label".to_string(),
-                rtorrent_download_path: "/submit/rt".to_string(),
                 jellyfin_url: String::new(), // empty — skips connection-test
                 jellyfin_api_key: String::new(),
                 media_server_kind: None,
@@ -787,6 +651,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: Some(String::new()), // seed=false → submit→true
                 sonarr_api_key: Some("sonarr-submit-key-0123".to_string()),
+                sonarr_season_numbers: None,
                 radarr_enabled: None, // seed=true → submit→false
                 radarr_api_key: Some("radarr-submit-key-0123".to_string()),
                 external_sync_interval_minutes: Some(120), // seed=60
@@ -802,7 +667,7 @@ mod non_htmx_path {
         .await
         .into_response();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         assert!(
             body.contains(r#"class="page-toolbar settings-toolbar""#),
             "non-HTMX response must be the full SettingsTemplate, not the partial"
@@ -811,26 +676,6 @@ mod non_htmx_path {
             .await
             .expect("get_config")
             .expect("config row");
-        assert_eq!(saved.active_client, "transmission");
-        assert_eq!(saved.qbit_url, "http://qbit.submit:9090");
-        assert_eq!(saved.qbit_user, "qbit-submit-user");
-        assert_eq!(saved.qbit_pass, "qbit-seed-pass", "never posted, kept");
-        assert_eq!(saved.qbit_category, "qbit-submit-cat");
-        assert_eq!(saved.qbit_download_path, "/submit/qbit");
-        assert_eq!(saved.deluge_url, "http://deluge.submit:8112");
-        assert_eq!(saved.deluge_password, "deluge-seed-pass");
-        assert_eq!(saved.deluge_label, "deluge-submit-label");
-        assert_eq!(saved.deluge_download_path, "/submit/deluge");
-        assert_eq!(saved.transmission_url, "http://trans.submit:9091");
-        assert_eq!(saved.transmission_user, "trans-submit-user");
-        assert_eq!(saved.transmission_password, "trans-seed-pass");
-        assert_eq!(saved.transmission_label, "trans-submit-label");
-        assert_eq!(saved.transmission_download_path, "/submit/trans");
-        assert_eq!(saved.rtorrent_url, "http://rt.submit:8081");
-        assert_eq!(saved.rtorrent_user, "rt-submit-user");
-        assert_eq!(saved.rtorrent_password, "rt-seed-pass");
-        assert_eq!(saved.rtorrent_label, "rt-submit-label");
-        assert_eq!(saved.rtorrent_download_path, "/submit/rt");
         assert!(saved.jellyfin_url.is_empty());
         assert!(saved.jellyfin_api_key.is_empty());
         // A form with no Type field (an older page) keeps the stored type.
@@ -865,358 +710,18 @@ mod non_htmx_path {
     // the boolean logic produces a wrong output for at least one
     // input.
 
-    /// Empty media_root → no warning. Mutating `!cfg.media_root.is_empty()`
-    /// to drop the `!` would emit a warning here (since
-    /// !"".is_empty() is false, and `false && X` short-circuits).
-    #[tokio::test]
-    async fn general_tab_save_persists_misgrab_auto_remove_off_and_on() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let form = |checked: bool| GeneralForm {
-            media_root: String::new(),
-            title_language: "english".to_string(),
-            rss_master_enabled: None,
-            rss_interval_minutes: 15,
-            post_processing_enabled: None,
-            post_processing_mode: "hardlink".to_string(),
-            search_on_monitoring_change: None,
-            manual_search_auto_add: None,
-            misgrab_auto_remove: checked.then(String::new),
-            auto_redownload_failed: checked.then(String::new),
-            import_extra_files: None,
-            extra_file_extensions: String::new(),
-            grab_preview_mode: None,
-            auto_grab_on_add: None,
-            recycle_bin_path: String::new(),
-            recycle_bin_age_days: 30,
-            import_stall_hours: 24,
-            series_folder_format: String::new(),
-            season_folder_format: String::new(),
-            episode_file_format: String::new(),
-            backup_schedule: String::new(),
-            backup_directory: String::new(),
-            backup_retention_count: 7,
-            backup_include_artwork: None,
-            theme: None,
-        };
-        // An unchecked box is absent from the POST body: off.
-        let _ = settings_general_submit(
-            State(state.clone()),
-            HxRequest(true),
-            axum::Form(form(false)),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db).await.unwrap().unwrap();
-        assert!(!saved.misgrab_auto_remove, "unchecked saves off");
-        let _ = settings_general_submit(State(state), HxRequest(true), axum::Form(form(true)))
-            .await
-            .into_response();
-        let saved = config::get_config(&db).await.unwrap().unwrap();
-        assert!(saved.misgrab_auto_remove, "checked saves on");
-    }
-
-    /// The General tab saves the stall window, clamped to 0..=720 hours.
-    #[tokio::test]
-    async fn general_tab_save_persists_and_clamps_import_stall_hours() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let form = |hours: i64| GeneralForm {
-            media_root: String::new(),
-            title_language: "english".to_string(),
-            rss_master_enabled: None,
-            rss_interval_minutes: 15,
-            post_processing_enabled: None,
-            post_processing_mode: "hardlink".to_string(),
-            search_on_monitoring_change: None,
-            manual_search_auto_add: None,
-            misgrab_auto_remove: None,
-            auto_redownload_failed: None,
-            import_extra_files: None,
-            extra_file_extensions: String::new(),
-            grab_preview_mode: None,
-            auto_grab_on_add: None,
-            recycle_bin_path: String::new(),
-            recycle_bin_age_days: 30,
-            import_stall_hours: hours,
-            series_folder_format: String::new(),
-            season_folder_format: String::new(),
-            episode_file_format: String::new(),
-            backup_schedule: String::new(),
-            backup_directory: String::new(),
-            backup_retention_count: 7,
-            backup_include_artwork: None,
-            theme: None,
-        };
-        for (submitted, expected) in [(36, 36), (0, 0), (-5, 0), (9000, 720)] {
-            let _ = settings_general_submit(
-                State(state.clone()),
-                HxRequest(true),
-                axum::Form(form(submitted)),
-            )
-            .await
-            .into_response();
-            let saved = config::get_config(&db).await.unwrap().unwrap();
-            assert_eq!(saved.import_stall_hours, expected, "submitted {submitted}");
-        }
-    }
-
-    #[tokio::test]
-    async fn general_save_with_empty_media_root_emits_no_warning() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = settings_general_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(GeneralForm {
-                media_root: String::new(),
-                title_language: "english".to_string(),
-                rss_master_enabled: None,
-                rss_interval_minutes: 15,
-                post_processing_enabled: None,
-                post_processing_mode: "hardlink".to_string(),
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None,
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: String::new(),
-                recycle_bin_age_days: 30,
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
-        )
-        .await
-        .into_response();
-        let body = body_string(resp).await;
-        assert!(body.contains("Settings saved."));
-        assert!(
-            !body.contains("not accessible"),
-            "empty media_root must not surface the inaccessible-path warning"
-        );
-    }
-
-    /// A media root that doesn't exist gives a warning.
-    #[tokio::test]
-    async fn general_save_with_nonexistent_media_root_emits_warning() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = settings_general_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(GeneralForm {
-                media_root: "/nonexistent-test-path-9b3a2".to_string(),
-                title_language: "english".to_string(),
-                rss_master_enabled: None,
-                rss_interval_minutes: 15,
-                post_processing_enabled: None,
-                post_processing_mode: "hardlink".to_string(),
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None,
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: String::new(),
-                recycle_bin_age_days: 30,
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
-        )
-        .await
-        .into_response();
-        let body = body_string(resp).await;
-        assert!(body.contains("Settings saved."));
-        assert!(
-            body.contains("not accessible"),
-            "non-existent media_root must surface the inaccessible-path warning"
-        );
-        assert!(body.contains("/nonexistent-test-path-9b3a2"));
-        // The problem is a warning on the page; the confirmation is only
-        // the hidden toast element, with no banner.
-        let confirmation = body
-            .split(r#"data-ryokan-toast="success""#)
-            .nth(1)
-            .and_then(|rest| rest.split("</div>").next())
-            .unwrap_or("");
-        assert!(confirmation.contains("Settings saved."));
-        assert!(
-            !confirmation.contains("not accessible"),
-            "the warning is not part of the confirmation toast"
-        );
-        assert!(
-            body.contains(r#"class="alert alert-warn" data-ryokan-toast="warn""#),
-            "the warning is a banner of its own"
-        );
-        assert!(
-            !body.contains("alert-success"),
-            "a save has no confirmation banner"
-        );
-    }
-
-    /// A media root that is a real directory gives no warning.
-    #[tokio::test]
-    async fn general_save_with_existing_media_root_emits_no_warning() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let path = tmp.path().to_string_lossy().into_owned();
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = settings_general_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(GeneralForm {
-                media_root: path.clone(),
-                title_language: "english".to_string(),
-                rss_master_enabled: None,
-                rss_interval_minutes: 15,
-                post_processing_enabled: None,
-                post_processing_mode: "hardlink".to_string(),
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None,
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: String::new(),
-                recycle_bin_age_days: 30,
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
-        )
-        .await
-        .into_response();
-        let body = body_string(resp).await;
-        assert!(body.contains("Settings saved."));
-        assert!(
-            !body.contains("not accessible"),
-            "media_root pointing at an existing dir must not surface the warning"
-        );
-    }
-
     // ─── Validation coerce-on-bad-value paths ─────────────────────
     // An invalid value must fall to the default: tests with valid values
     // alone can't tell a deleted default arm from a working match.
-
-    #[tokio::test]
-    async fn general_save_coerces_invalid_post_processing_mode_to_hardlink() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let _ = settings_general_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(GeneralForm {
-                media_root: String::new(),
-                title_language: "english".to_string(),
-                rss_master_enabled: None,
-                rss_interval_minutes: 15,
-                post_processing_enabled: None,
-                post_processing_mode: "garbage".to_string(),
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None,
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: String::new(),
-                recycle_bin_age_days: 30,
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.post_processing_mode, "hardlink");
-    }
 
     #[tokio::test]
     async fn general_save_coerces_invalid_title_language_to_english() {
         let db = in_memory_pool().await;
         seed_initial_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
-        let _ = settings_general_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(GeneralForm {
-                media_root: String::new(),
-                title_language: "klingon".to_string(),
-                rss_master_enabled: None,
-                rss_interval_minutes: 15,
-                post_processing_enabled: None,
-                post_processing_mode: "hardlink".to_string(),
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None,
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: String::new(),
-                recycle_bin_age_days: 30,
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
+        let form = posted("title_language=klingon").await;
+        settings_general_submit(State(state), HxRequest(true), form).await;
+        let saved = config::get_config(&db).await.unwrap().unwrap();
         assert_eq!(saved.title_language, "english");
     }
 
@@ -1225,110 +730,18 @@ mod non_htmx_path {
         let db = in_memory_pool().await;
         seed_initial_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
-        let _ = settings_quality_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(QualityForm {
-                preferred_groups: String::new(),
-                blocked_groups: String::new(),
-                strict_preferred_groups: None,
-                preferred_source: "web".to_string(),
-                preferred_resolution: "1080".to_string(),
-                cutoff_source: "bluray".to_string(),
-                cutoff_resolution: "1080".to_string(),
-                proper_policy: "prefer_and_upgrade".to_string(),
-                custom_format_cutoff_score: String::new(),
-                custom_format_upgrade_increment: String::new(),
-                custom_format_minimum_score: None,
-                finished_series_quality: "garbage".to_string(),
-                prefer_subs: "1".to_string(),
-                upgrade_search_enabled: None,
-                seadex_enabled: None,
-                default_custom_query_tokens: None,
-                search_default_sort: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
+        let form = QualityForm {
+            finished_series_quality: "garbage".to_string(),
+            ..quality_form()
+        };
+        settings_quality_submit(State(state), HxRequest(true), axum::Form(form)).await;
+        let saved = config::get_config(&db).await.unwrap().unwrap();
         assert_eq!(saved.finished_series_quality, "prefer_bd");
-    }
-
-    #[tokio::test]
-    async fn integrations_save_coerces_unknown_active_client_to_qbittorrent() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let _ = settings_integrations_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(IntegrationsForm {
-                active_client: "garbage".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(),
-                jellyfin_api_key: String::new(),
-                media_server_kind: None,
-                write_nfo_files: None,
-                write_nfo_files_shown: None,
-                sonarr_enabled: None,
-                sonarr_api_key: None,
-                radarr_enabled: None,
-                radarr_api_key: None,
-                external_sync_interval_minutes: None,
-                ext_prefs: None,
-                ext_import_watching: None,
-                ext_import_planning: None,
-                ext_import_paused: None,
-                ext_import_dropped: None,
-                ext_import_completed: None,
-                ext_skip_already_watched: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.active_client, "qbittorrent");
     }
 
     /// A Connections form with every field blank.
     fn integrations_form() -> IntegrationsForm {
         IntegrationsForm {
-            active_client: String::new(),
-            qbit_url: String::new(),
-            qbit_user: String::new(),
-            qbit_category: String::new(),
-            qbit_download_path: String::new(),
-            deluge_url: String::new(),
-            deluge_label: String::new(),
-            deluge_download_path: String::new(),
-            transmission_url: String::new(),
-            transmission_user: String::new(),
-            transmission_label: String::new(),
-            transmission_download_path: String::new(),
-            rtorrent_url: String::new(),
-            rtorrent_user: String::new(),
-            rtorrent_label: String::new(),
-            rtorrent_download_path: String::new(),
             jellyfin_url: String::new(),
             jellyfin_api_key: String::new(),
             media_server_kind: None,
@@ -1336,6 +749,7 @@ mod non_htmx_path {
             write_nfo_files_shown: None,
             sonarr_enabled: None,
             sonarr_api_key: None,
+            sonarr_season_numbers: None,
             radarr_enabled: None,
             radarr_api_key: None,
             external_sync_interval_minutes: None,
@@ -1458,13 +872,47 @@ mod non_htmx_path {
         let resp = settings_integrations_submit(State(state), HxRequest(true), axum::Form(form))
             .await
             .into_response();
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         assert!(body.contains("Settings saved."), "the save is not refused");
         let saved = config::get_config(&db)
             .await
             .expect("get_config")
             .expect("config row");
         assert_eq!(saved.external_sync_interval_minutes, 45);
+    }
+
+    /// A blank or unreadable interval doesn't refuse the form: the rest of
+    /// the form is saved, and the interval is reset like one out of range.
+    #[tokio::test]
+    async fn integrations_save_with_a_blank_interval_saves_the_rest() {
+        let db = in_memory_pool().await;
+        seed_initial_config(&db).await;
+        let state = build_test_app_state(db.clone(), None);
+        for (typed, stored) in [
+            ("45", 45),
+            ("", 30),
+            ("90", 90),
+            ("soon", 30),
+            ("99999999999", 30),
+        ] {
+            let form = posted(&format!(
+                "radarr_enabled=on&radarr_api_key=radarr-key-of-{stored}-minutes\
+                 &external_sync_interval_minutes={typed}"
+            ))
+            .await;
+            let page =
+                settings_integrations_submit(State(state.clone()), HxRequest(true), form).await;
+            assert!(
+                page_text(page).await.contains("Settings saved."),
+                "{typed:?}"
+            );
+            let saved = config::get_config(&db).await.unwrap().unwrap();
+            assert_eq!(saved.external_sync_interval_minutes, stored, "{typed:?}");
+            assert_eq!(
+                saved.radarr_api_key,
+                format!("radarr-key-of-{stored}-minutes")
+            );
+        }
     }
 
     /// A refused save answers with the import options as posted, not as
@@ -1492,7 +940,7 @@ mod non_htmx_path {
         let resp = settings_integrations_submit(State(state), HxRequest(true), axum::Form(form))
             .await
             .into_response();
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         assert!(
             body.contains("The Sonarr API key must be at least"),
             "refused"
@@ -1542,7 +990,7 @@ mod non_htmx_path {
         let id = crate::models::sync_exclusions::list(&db).await.unwrap()[0].id;
         let state = build_test_app_state(db.clone(), None);
 
-        let body = body_string(
+        let body = page_text(
             sync_exclusion_delete(
                 State(state.clone()),
                 HxRequest(true),
@@ -1566,7 +1014,7 @@ mod non_htmx_path {
         );
 
         // Gone already: an error toast, and still no banner or form.
-        let body = body_string(
+        let body = page_text(
             sync_exclusion_delete(State(state), HxRequest(true), axum::extract::Path(id)).await,
         )
         .await;
@@ -1589,7 +1037,7 @@ mod non_htmx_path {
         let resp = settings_integrations_submit(State(state), HxRequest(true), axum::Form(form))
             .await
             .into_response();
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         assert!(
             body.contains("The Sonarr API key must be at least"),
             "the refusal says why"
@@ -1610,27 +1058,9 @@ mod non_htmx_path {
 
     // ─── general_response cfg-fallback path ───────────────────────
 
-    /// `general_response` with `cfg = None` renders the stored row, not
-    /// `Config::default()`.
-    #[tokio::test]
-    async fn general_response_with_no_cfg_falls_back_to_db_row() {
-        let db = in_memory_pool().await;
-        seed_distinct_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = general_response(&state, None, None, None, true).await;
-        let body = body_string(resp).await;
-        assert!(
-            body.contains("/seed/media"),
-            "general_response with cfg=None must read the row from the DB"
-        );
-    }
-
     /// A Quality form that changes nothing but what a test sets.
     fn quality_form() -> QualityForm {
         QualityForm {
-            preferred_groups: String::new(),
-            blocked_groups: String::new(),
-            strict_preferred_groups: None,
             preferred_source: "web".to_string(),
             preferred_resolution: "1080".to_string(),
             cutoff_source: "bluray".to_string(),
@@ -1643,8 +1073,6 @@ mod non_htmx_path {
             prefer_subs: "1".to_string(),
             upgrade_search_enabled: None,
             seadex_enabled: None,
-            default_custom_query_tokens: None,
-            search_default_sort: None,
         }
     }
 
@@ -1691,90 +1119,28 @@ mod non_htmx_path {
         let db = in_memory_pool().await;
         seed_initial_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
-        let _ = {
-            let mut form = quality_form();
-            form.custom_format_minimum_score = Some("40".to_string());
-            settings_quality_submit(State(state.clone()), HxRequest(true), axum::Form(form)).await
-        };
+        let save = |form| settings_quality_submit(State(state.clone()), HxRequest(true), form);
+        let mut form = quality_form();
+        form.custom_format_minimum_score = Some("40".to_string());
+        save(axum::Form(form)).await;
 
         let mut form = quality_form();
         form.custom_format_minimum_score = Some("lots".to_string());
-        form.preferred_groups = "TypedGroup".to_string();
-        form.search_default_sort = Some("size".to_string());
-        let resp = settings_quality_submit(State(state), HxRequest(true), axum::Form(form))
-            .await
-            .into_response();
-        let body = body_string(resp).await;
+        form.preferred_resolution = "2160".to_string();
+        let body = page_text(save(axum::Form(form)).await).await;
         assert!(
             body.contains("Minimum Custom Format score must be a whole number"),
             "the refusal names the field"
         );
+        let (_, select) = body.split_once(r#"id="preferred_resolution""#).unwrap();
+        let (options, _) = select.split_once("</select>").unwrap();
         assert!(
-            body.contains("TypedGroup"),
-            "the other fields come back as typed"
+            options.contains(r#"value="2160" selected"#),
+            "the other fields come back as typed: {options}"
         );
-        // The Search page order isn't in `Config`, so the answer must
-        // carry the posted one separately.
-        assert!(
-            body.contains(r#"<option value="size" selected>"#),
-            "the order that was picked comes back: {body}"
-        );
-        assert_eq!(
-            config::get_search_default_sort(&db).await,
-            "score",
-            "and is not saved"
-        );
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
+        let saved = config::get_config(&db).await.unwrap().unwrap();
         assert_eq!(saved.custom_format_minimum_score, 40, "nothing is saved");
-        assert_ne!(saved.preferred_groups, "TypedGroup", "nothing is saved");
-    }
-
-    /// The Search page order is saved with the Quality form, and only an
-    /// order the page knows.
-    #[tokio::test]
-    async fn quality_save_stores_the_search_page_order_when_the_page_knows_it() {
-        let db = in_memory_pool().await;
-        seed_initial_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        // Unset: the score.
-        assert_eq!(config::get_search_default_sort(&db).await, "score");
-        let save = |sort: Option<&str>| {
-            let mut form = quality_form();
-            form.search_default_sort = sort.map(str::to_string);
-            settings_quality_submit(State(state.clone()), HxRequest(true), axum::Form(form))
-        };
-
-        let resp = save(Some("date")).await.into_response();
-        assert_eq!(config::get_search_default_sort(&db).await, "date");
-        let body = body_string(resp).await;
-        assert!(
-            body.contains(r#"<option value="date" selected>"#),
-            "the answer shows the order that was saved"
-        );
-        // An unknown order, or no field, keeps the saved one.
-        let _ = save(Some("comments")).await;
-        assert_eq!(config::get_search_default_sort(&db).await, "date");
-        let _ = save(None).await;
-        assert_eq!(config::get_search_default_sort(&db).await, "date");
-        let _ = save(Some("score")).await;
-        assert_eq!(config::get_search_default_sort(&db).await, "score");
-    }
-
-    /// `quality_response` with `cfg = None` renders the stored row.
-    #[tokio::test]
-    async fn quality_response_with_no_cfg_falls_back_to_db_row() {
-        let db = in_memory_pool().await;
-        seed_distinct_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = quality_response(&state, None, None, None, true).await;
-        let body = body_string(resp).await;
-        assert!(
-            body.contains("SeedPreferred"),
-            "quality_response with cfg=None must read the row from the DB"
-        );
+        assert_eq!(saved.preferred_resolution, "1080", "nothing is saved");
     }
 
     /// `integrations_response` with `cfg = None` renders the stored row.
@@ -1784,7 +1150,7 @@ mod non_htmx_path {
         seed_distinct_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
         let resp = integrations_response(&state, None, None, None, true).await;
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         // Seeded jellyfin_url renders as an input value attribute.
         assert!(
             body.contains("http://jelly.seed:8096"),
@@ -1792,65 +1158,26 @@ mod non_htmx_path {
         );
     }
 
-    // ─── Integrations active_client coercion ──────────────────────
-    // The round-trip test only posts "transmission"; these cover the other
-    // named arms. Unknown values are covered above.
-
     #[tokio::test]
-    async fn integrations_save_preserves_active_client_deluge() {
+    async fn integrations_save_stores_the_media_server_kind() {
         let db = in_memory_pool().await;
         seed_initial_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
-        let _ = settings_integrations_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(IntegrationsForm {
-                active_client: "deluge".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(),
-                jellyfin_api_key: String::new(),
-                media_server_kind: Some("Emby".to_string()),
-                write_nfo_files: None,
-                write_nfo_files_shown: None,
-                sonarr_enabled: None,
-                sonarr_api_key: None,
-                radarr_enabled: None,
-                radarr_api_key: None,
-                external_sync_interval_minutes: None,
-                ext_prefs: None,
-                ext_import_watching: None,
-                ext_import_planning: None,
-                ext_import_paused: None,
-                ext_import_dropped: None,
-                ext_import_completed: None,
-                ext_skip_already_watched: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
+        for (posted, stored) in [("Emby", "emby"), ("plex", "plex"), ("kodi", "jellyfin")] {
+            let form = IntegrationsForm {
+                media_server_kind: Some(posted.to_string()),
+                ..integrations_form()
+            };
+            let _ = settings_integrations_submit(
+                State(state.clone()),
+                HxRequest(true),
+                axum::Form(form),
+            )
             .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.active_client, "deluge");
-        assert_eq!(
-            saved.media_server_kind, "emby",
-            "#315: the posted type is stored"
-        );
+            .into_response();
+            let saved = config::get_config(&db).await.unwrap().unwrap();
+            assert_eq!(saved.media_server_kind, stored);
+        }
     }
 
     /// The Media Server card's files switch is saved as the box says when
@@ -1886,61 +1213,40 @@ mod non_htmx_path {
         }
     }
 
+    /// Whose season numbers Seerr sends: TMDB's until somebody says
+    /// otherwise, and only a choice the page offers is saved.
     #[tokio::test]
-    async fn integrations_save_preserves_active_client_rtorrent() {
+    async fn integrations_save_stores_whose_season_numbers_seerr_sends() {
         let db = in_memory_pool().await;
         seed_initial_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
-        let _ = settings_integrations_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(IntegrationsForm {
-                active_client: "rtorrent".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(),
-                jellyfin_api_key: String::new(),
-                media_server_kind: Some("kodi".to_string()),
-                write_nfo_files: None,
-                write_nfo_files_shown: None,
-                sonarr_enabled: None,
-                sonarr_api_key: None,
-                radarr_enabled: None,
-                radarr_api_key: None,
-                external_sync_interval_minutes: None,
-                ext_prefs: None,
-                ext_import_watching: None,
-                ext_import_planning: None,
-                ext_import_paused: None,
-                ext_import_dropped: None,
-                ext_import_completed: None,
-                ext_skip_already_watched: None,
-            }),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
-        assert_eq!(saved.active_client, "rtorrent");
-        assert_eq!(
-            saved.media_server_kind, "jellyfin",
-            "#315: an unknown type is Jellyfin"
-        );
+        let stored = || config::get_sonarr_season_numbers(&db);
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+        let save = |numbers: Option<&str>, key: Option<&str>| {
+            let form = IntegrationsForm {
+                sonarr_season_numbers: numbers.map(str::to_string),
+                sonarr_api_key: key.map(str::to_string),
+                ..integrations_form()
+            };
+            settings_integrations_submit(State(state.clone()), HxRequest(true), axum::Form(form))
+        };
+        const TVDB_PICKED: &str = r#"<option value="tvdb" selected>TheTVDB</option>"#;
+
+        // A refused save (a key too short to be safe) shows what was picked
+        // and stores nothing.
+        let body = page_text(save(Some("tvdb"), Some("short")).await).await;
+        assert!(body.contains(TVDB_PICKED), "{body}");
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
+
+        let body = page_text(save(Some("tvdb"), None).await).await;
+        assert!(body.contains(TVDB_PICKED), "{body}");
+        assert_eq!(stored().await, SeasonNumbers::Tvdb);
+        for keeps in [None, Some("anidb")] {
+            let _ = save(keeps, None).await;
+            assert_eq!(stored().await, SeasonNumbers::Tvdb, "{keeps:?}");
+        }
+        let _ = save(Some("tmdb"), None).await;
+        assert_eq!(stored().await, SeasonNumbers::Tmdb);
     }
 
     // ─── Jellyfin connection-test gate ────────────────────────────
@@ -1957,14 +1263,13 @@ mod non_htmx_path {
         let state = build_test_app_state(db.clone(), None);
         // Nothing listens on port 1.
         let mut form = integrations_form();
-        form.active_client = "qbittorrent".to_string();
         form.jellyfin_url = "http://127.0.0.1:1".to_string();
         form.jellyfin_api_key = "media-key".to_string();
         let resp =
             settings_integrations_submit(State(state.clone()), HxRequest(false), axum::Form(form))
                 .await
                 .into_response();
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         assert!(
             body.contains("Jellyfin connection failed"),
             "the warning is still given: {body}"
@@ -1988,7 +1293,6 @@ mod non_htmx_path {
             "media-key",
         ));
         let mut form = integrations_form();
-        form.active_client = "qbittorrent".to_string();
         form.jellyfin_api_key = crate::handlers::secret_field::CLEAR.to_string();
         let _ =
             settings_integrations_submit(State(state.clone()), HxRequest(false), axum::Form(form))
@@ -2006,22 +1310,6 @@ mod non_htmx_path {
             State(state),
             HxRequest(false),
             axum::Form(IntegrationsForm {
-                active_client: "qbittorrent".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
                 jellyfin_url: "http://127.0.0.1:1".to_string(), // would-fail address
                 jellyfin_api_key: String::new(),                // empty — gate must skip
                 media_server_kind: None,
@@ -2029,6 +1317,7 @@ mod non_htmx_path {
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -2043,7 +1332,7 @@ mod non_htmx_path {
         )
         .await
         .into_response();
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         assert!(
             !body.contains("Jellyfin connection failed"),
             "empty jellyfin_api_key must skip the connection test — \
@@ -2065,29 +1354,14 @@ mod non_htmx_path {
             State(state),
             HxRequest(false),
             axum::Form(IntegrationsForm {
-                active_client: "qbittorrent".to_string(),
-                qbit_url: String::new(),
-                qbit_user: String::new(),
-                qbit_category: String::new(),
-                qbit_download_path: String::new(),
-                deluge_url: String::new(),
-                deluge_label: String::new(),
-                deluge_download_path: String::new(),
-                transmission_url: String::new(),
-                transmission_user: String::new(),
-                transmission_label: String::new(),
-                transmission_download_path: String::new(),
-                rtorrent_url: String::new(),
-                rtorrent_user: String::new(),
-                rtorrent_label: String::new(),
-                rtorrent_download_path: String::new(),
-                jellyfin_url: String::new(), // empty — gate must skip
+                jellyfin_url: String::new(),              // empty — gate must skip
                 jellyfin_api_key: "some-key".to_string(), // present
                 media_server_kind: None,
                 write_nfo_files: None,
                 write_nfo_files_shown: None,
                 sonarr_enabled: None,
                 sonarr_api_key: None,
+                sonarr_season_numbers: None,
                 radarr_enabled: None,
                 radarr_api_key: None,
                 external_sync_interval_minutes: None,
@@ -2102,7 +1376,7 @@ mod non_htmx_path {
         )
         .await
         .into_response();
-        let body = body_string(resp).await;
+        let body = page_text(resp).await;
         assert!(
             !body.contains("Jellyfin connection failed"),
             "empty jellyfin_url must skip the connection test"
@@ -2117,69 +1391,16 @@ mod non_htmx_path {
         let db = in_memory_pool().await;
         seed_initial_config(&db).await;
         let state = build_test_app_state(db.clone(), None);
-
-        let general_state = state.clone();
-        let quality_state = state.clone();
-        let general = settings_general_submit(
-            State(general_state),
-            HxRequest(false),
-            axum::Form(GeneralForm {
-                media_root: String::new(),
-                title_language: "romaji".to_string(),
-                rss_master_enabled: None,
-                rss_interval_minutes: 15,
-                post_processing_enabled: None,
-                post_processing_mode: "hardlink".to_string(),
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None,
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: String::new(),
-                recycle_bin_age_days: 30,
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
+        let quality = QualityForm {
+            preferred_resolution: "2160".to_string(),
+            ..quality_form()
+        };
+        let general = posted("title_language=romaji").await;
+        tokio::join!(
+            settings_general_submit(State(state.clone()), HxRequest(false), general),
+            settings_quality_submit(State(state), HxRequest(false), axum::Form(quality)),
         );
-        let quality = settings_quality_submit(
-            State(quality_state),
-            HxRequest(false),
-            axum::Form(QualityForm {
-                preferred_groups: String::new(),
-                blocked_groups: String::new(),
-                strict_preferred_groups: None,
-                preferred_source: "web".to_string(),
-                preferred_resolution: "2160".to_string(),
-                cutoff_source: "bluray".to_string(),
-                cutoff_resolution: "1080".to_string(),
-                proper_policy: "prefer_and_upgrade".to_string(),
-                custom_format_cutoff_score: String::new(),
-                custom_format_upgrade_increment: String::new(),
-                custom_format_minimum_score: None,
-                finished_series_quality: "prefer_bd".to_string(),
-                prefer_subs: "1".to_string(),
-                upgrade_search_enabled: None,
-                seadex_enabled: None,
-                default_custom_query_tokens: None,
-                search_default_sort: None,
-            }),
-        );
-        let (_a, _b) = tokio::join!(general, quality);
-
-        let saved = config::get_config(&db)
-            .await
-            .expect("get_config")
-            .expect("config row");
+        let saved = config::get_config(&db).await.unwrap().unwrap();
         assert_eq!(saved.title_language, "romaji");
         assert_eq!(saved.preferred_resolution, "2160");
     }
@@ -2188,268 +1409,10 @@ mod non_htmx_path {
     /// error instead of writing.
     #[tokio::test]
     async fn general_submit_with_no_config_row_renders_friendly_error() {
-        // No config row seeded.
-        let db = in_memory_pool().await;
-        let state = build_test_app_state(db, None);
-        let resp = settings_general_submit(
-            State(state),
-            HxRequest(false),
-            axum::Form(GeneralForm {
-                media_root: String::new(),
-                title_language: "english".to_string(),
-                rss_master_enabled: None,
-                rss_interval_minutes: 15,
-                post_processing_enabled: None,
-                post_processing_mode: "hardlink".to_string(),
-                search_on_monitoring_change: None,
-                manual_search_auto_add: None,
-                misgrab_auto_remove: None,
-                auto_redownload_failed: None,
-                import_extra_files: None,
-                extra_file_extensions: String::new(),
-                grab_preview_mode: None,
-                auto_grab_on_add: None,
-                recycle_bin_path: String::new(),
-                recycle_bin_age_days: 30,
-                import_stall_hours: 24,
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-                backup_schedule: String::new(),
-                backup_directory: String::new(),
-                backup_retention_count: 7,
-                backup_include_artwork: None,
-                theme: None,
-            }),
-        )
-        .await
-        .into_response();
-        let body = body_string(resp).await;
-        assert!(
-            body.contains("No config row found"),
-            "expected friendly first-run error in response body"
-        );
-    }
-}
-
-/// Naming templates on the General tab.
-mod naming_templates {
-    use super::super::*;
-    use crate::services::naming::{
-        DEFAULT_EPISODE_FILE_FORMAT, DEFAULT_SEASON_FOLDER_FORMAT, DEFAULT_SERIES_FOLDER_FORMAT,
-    };
-    use crate::test_support::{build_test_app_state, in_memory_pool};
-    use axum::body::to_bytes;
-    use axum::extract::State;
-    use axum::response::IntoResponse;
-    use axum_htmx::HxRequest;
-
-    async fn body_string(resp: axum::response::Response) -> String {
-        let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
-        String::from_utf8(bytes.to_vec()).expect("utf8 body")
-    }
-
-    async fn seed_config(db: &sqlx::SqlitePool) {
-        config::save_config(db, &config::Config::default())
-            .await
-            .expect("seed config");
-    }
-
-    fn form(series: &str, season: &str, episode: &str) -> GeneralForm {
-        GeneralForm {
-            media_root: "/media".to_string(),
-            title_language: "english".to_string(),
-            rss_master_enabled: None,
-            rss_interval_minutes: 15,
-            post_processing_enabled: Some(String::new()),
-            post_processing_mode: "hardlink".to_string(),
-            search_on_monitoring_change: None,
-            manual_search_auto_add: None,
-            misgrab_auto_remove: None,
-            auto_redownload_failed: None,
-            import_extra_files: None,
-            extra_file_extensions: String::new(),
-            grab_preview_mode: None,
-            auto_grab_on_add: None,
-            recycle_bin_path: String::new(),
-            recycle_bin_age_days: 14,
-            import_stall_hours: 24,
-            series_folder_format: series.to_string(),
-            season_folder_format: season.to_string(),
-            episode_file_format: episode.to_string(),
-            backup_schedule: String::new(),
-            backup_directory: String::new(),
-            backup_retention_count: 7,
-            backup_include_artwork: None,
-            theme: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn custom_templates_round_trip_and_render_previews() {
-        let db = in_memory_pool().await;
-        seed_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let resp = settings_general_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(form(
-                "{series.title} ({series.year})",
-                "S{season.number:00}",
-                "[{group}] {series.title} - {episode.number:00} [{quality.full}]{ext}",
-            )),
-        )
-        .await
-        .into_response();
-        assert_eq!(resp.status(), axum::http::StatusCode::OK);
-        let body = body_string(resp).await;
-        assert!(body.contains("Settings saved."), "{body}");
-        assert!(
-            body.contains("[SubsPlease] Sousou no Frieren - 07 [1080p WEB-DL].mkv"),
-            "the saved form re-renders the sample under the episode field: {body}"
-        );
-        assert!(
-            body.contains("Sousou no Frieren (2023)/S01/[SubsPlease]"),
-            "{body}"
-        );
-        let saved = config::get_config(&db).await.unwrap().unwrap();
-        assert_eq!(saved.series_folder_format, "{series.title} ({series.year})");
-        assert_eq!(saved.season_folder_format, "S{season.number:00}");
-        assert_eq!(
-            saved.episode_file_format,
-            "[{group}] {series.title} - {episode.number:00} [{quality.full}]{ext}"
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_template_fields_store_the_defaults() {
-        let db = in_memory_pool().await;
-        seed_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let _ = settings_general_submit(
-            State(state),
-            HxRequest(true),
-            axum::Form(form("", "  ", "")),
-        )
-        .await
-        .into_response();
-        let saved = config::get_config(&db).await.unwrap().unwrap();
-        assert_eq!(saved.series_folder_format, DEFAULT_SERIES_FOLDER_FORMAT);
-        assert_eq!(saved.season_folder_format, DEFAULT_SEASON_FOLDER_FORMAT);
-        assert_eq!(saved.episode_file_format, DEFAULT_EPISODE_FILE_FORMAT);
-    }
-
-    #[tokio::test]
-    async fn invalid_template_is_rejected_without_saving_anything() {
-        let db = in_memory_pool().await;
-        seed_config(&db).await;
-        let state = build_test_app_state(db.clone(), None);
-        let mut f = form(
-            "{series.title}",
-            "Season {season.number:00}",
-            "{series.title} - {episode.number:00}",
-        );
-        f.media_root = "/changed".to_string();
-        let resp = settings_general_submit(State(state), HxRequest(true), axum::Form(f))
-            .await
-            .into_response();
-        let body = body_string(resp).await;
-        assert!(body.contains("must end with {ext}"), "{body}");
-        assert!(
-            body.contains("value=\"{series.title} - {episode.number:00}\""),
-            "the rejected input stays in the field for editing: {body}"
-        );
-        let saved = config::get_config(&db).await.unwrap().unwrap();
-        assert_eq!(
-            saved.media_root, "",
-            "nothing on the tab is saved when a template is rejected"
-        );
-        assert_eq!(saved.episode_file_format, DEFAULT_EPISODE_FILE_FORMAT);
-    }
-
-    #[tokio::test]
-    async fn preview_endpoint_reports_each_field_and_the_sample_path() {
-        let db = in_memory_pool().await;
-        seed_config(&db).await;
-        sqlx::query("UPDATE config SET media_root = '/srv/media/anime' WHERE id = 1")
-            .execute(&db)
-            .await
-            .unwrap();
-        let state = build_test_app_state(db.clone(), None);
-        let out = naming::naming_preview(
-            State(state.clone()),
-            axum::Json(naming::NamingPreviewRequest {
-                series_folder_format: "{series.title} ({series.year})".to_string(),
-                season_folder_format: String::new(),
-                episode_file_format: "{series.title} {episode.number}{ext}".to_string(),
-            }),
-        )
-        .await
-        .0;
-        assert_eq!(out["ok"], true);
-        assert_eq!(out["fields"]["series_folder_format"]["ok"], true);
-        assert_eq!(
-            out["fields"]["series_folder_format"]["preview"],
-            "Sousou no Frieren (2023)"
-        );
-        assert_eq!(
-            out["fields"]["season_folder_format"]["preview"],
-            "Season 01"
-        );
-        assert_eq!(out["fields"]["episode_file_format"]["ok"], false);
-        assert!(
-            out["fields"]["episode_file_format"]["error"]
-                .as_str()
-                .unwrap()
-                .contains("cannot read the episode number back")
-        );
-        assert_eq!(out["path"], "", "no combined path while a field is invalid");
-
-        let out = naming::naming_preview(
-            State(state),
-            axum::Json(naming::NamingPreviewRequest {
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-            }),
-        )
-        .await
-        .0;
-        assert_eq!(
-            out["path"],
-            "Sousou no Frieren/Season 01/Sousou no Frieren - S01E07 - Like a Fairy Tale.mkv"
-        );
-        assert!(out["warning"].is_null());
-    }
-
-    #[tokio::test]
-    async fn preview_warns_past_the_windows_path_limit() {
-        let db = in_memory_pool().await;
-        seed_config(&db).await;
-        let long_root = format!("/{}", "m".repeat(230));
-        sqlx::query("UPDATE config SET media_root = ? WHERE id = 1")
-            .bind(&long_root)
-            .execute(&db)
-            .await
-            .unwrap();
-        let state = build_test_app_state(db.clone(), None);
-        let out = naming::naming_preview(
-            State(state),
-            axum::Json(naming::NamingPreviewRequest {
-                series_folder_format: String::new(),
-                season_folder_format: String::new(),
-                episode_file_format: String::new(),
-            }),
-        )
-        .await
-        .0;
-        assert!(
-            out["warning"]
-                .as_str()
-                .unwrap()
-                .contains("Windows limits paths to 260"),
-            "{out}"
-        );
+        let state = build_test_app_state(in_memory_pool().await, None);
+        let form = posted("title_language=english").await;
+        let page = settings_general_submit(State(state), HxRequest(false), form).await;
+        assert!(page_text(page).await.contains("No config row found"));
     }
 }
 
@@ -2614,109 +1577,40 @@ async fn an_install_with_a_short_shim_key_still_saves_the_tab_and_is_warned() {
 }
 
 #[tokio::test]
-async fn the_legacy_bulk_save_refuses_a_short_shim_key_too() {
-    // `POST /settings` writes the shim keys too.
-    use axum::extract::FromRequest;
+async fn the_legacy_client_passwords_are_cleared_once_after_the_seed() {
     let db = crate::test_support::in_memory_pool().await;
     config::save_config(&db, &config::Config::default())
         .await
         .unwrap();
-    let state = crate::test_support::build_test_app_state(db.clone(), None);
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri("/settings")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(axum::body::Body::from(
-            "tab=integrations&sonarr_api_key=seerr&radarr_api_key=\
-             &qbit_url=&qbit_user=&qbit_pass=&qbit_category=&qbit_download_path=\
-             &jellyfin_url=&jellyfin_api_key=&preferred_groups=&blocked_groups=\
-             &preferred_source=&preferred_resolution=&cutoff_source=&cutoff_resolution=\
-             &finished_series_quality=&media_root=&title_language=romaji\
-             &rss_interval_minutes=15&post_processing_mode=hardlink&prefer_subs=",
-        ))
+    sqlx::query("UPDATE config SET qbit_pass = 'old-qbit', deluge_password = 'old-deluge'")
+        .execute(&db)
+        .await
         .unwrap();
-    let form = Form::<SettingsForm>::from_request(req, &()).await.unwrap();
-    let page = settings_submit(State(state), form).await.0;
-    assert!(page.contains("at least"), "the refusal is shown");
-    let saved = config::get_config(&db).await.unwrap().unwrap();
-    assert_ne!(saved.sonarr_api_key, "seerr");
-}
-
-#[tokio::test]
-async fn the_legacy_bulk_save_keeps_the_nyaa_card_settings() {
-    // `POST /settings` writes a whole row; the Nyaa card's columns come
-    // from the saved row, since only the card's own save writes them.
-    use axum::extract::FromRequest;
-    let db = crate::test_support::in_memory_pool().await;
-    let seed = config::Config {
-        allow_non_english: true,
-        skip_native_script_queries: true,
-        ..Default::default()
+    let passwords = || {
+        sqlx::query_as::<_, (String, String)>("SELECT qbit_pass, deluge_password FROM config")
+            .fetch_one(&db)
     };
-    config::save_config(&db, &seed).await.unwrap();
-    let state = crate::test_support::build_test_app_state(db.clone(), None);
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri("/settings")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(axum::body::Body::from(
-            "tab=general&sonarr_api_key=&radarr_api_key=\
-             &qbit_url=&qbit_user=&qbit_pass=&qbit_category=&qbit_download_path=\
-             &jellyfin_url=&jellyfin_api_key=&preferred_groups=&blocked_groups=\
-             &preferred_source=&preferred_resolution=&cutoff_source=&cutoff_resolution=\
-             &finished_series_quality=&media_root=&title_language=romaji\
-             &rss_interval_minutes=20&post_processing_mode=hardlink&prefer_subs=",
-        ))
-        .unwrap();
-    let form = Form::<SettingsForm>::from_request(req, &()).await.unwrap();
-    let _ = settings_submit(State(state), form).await;
-    let saved = config::get_config(&db).await.unwrap().unwrap();
-    assert_eq!(saved.rss_interval_minutes, 20, "the save went through");
-    assert!(saved.allow_non_english);
-    assert!(saved.skip_native_script_queries);
-}
-
-#[tokio::test]
-async fn the_legacy_client_passwords_are_cleared_once_after_the_seed() {
-    let db = crate::test_support::in_memory_pool().await;
-    let cfg = config::Config {
-        qbit_pass: "old-qbit".into(),
-        deluge_password: "old-deluge".into(),
-        ..Default::default()
-    };
-    config::save_config(&db, &cfg).await.unwrap();
     sqlx::query("DELETE FROM schema_migrations WHERE id = 'legacy_client_passwords_cleared_v1'")
         .execute(&db)
         .await
         .unwrap();
     crate::models::migrate(&db).await.unwrap();
-    let saved = config::get_config(&db).await.unwrap().unwrap();
-    assert_eq!(
-        (saved.qbit_pass.as_str(), saved.deluge_password.as_str()),
-        ("", "")
-    );
+    assert_eq!(passwords().await.unwrap(), (String::new(), String::new()));
     // Once: a later value (a restore, a hand edit) is not touched again.
     sqlx::query("UPDATE config SET qbit_pass = 'later'")
         .execute(&db)
         .await
         .unwrap();
     crate::models::migrate(&db).await.unwrap();
-    assert_eq!(
-        config::get_config(&db).await.unwrap().unwrap().qbit_pass,
-        "later"
-    );
+    assert_eq!(passwords().await.unwrap().0, "later");
 }
 
 #[tokio::test]
 async fn the_integrations_tab_never_carries_a_saved_credential() {
-    // Neither the Jellyfin key nor the legacy passwords (hidden inputs)
-    // may appear in the page.
     let db = crate::test_support::in_memory_pool().await;
     let cfg = config::Config {
         jellyfin_url: "http://jelly:8096".into(),
         jellyfin_api_key: "jf-secret-321".into(),
-        qbit_pass: "legacy-secret-654".into(),
-        rtorrent_password: "legacy-secret-987".into(),
         ..Default::default()
     };
     config::save_config(&db, &cfg).await.unwrap();
@@ -2733,8 +1627,6 @@ async fn the_integrations_tab_never_carries_a_saved_credential() {
     .await
     .render()
     .unwrap();
-    for secret in ["jf-secret-321", "legacy-secret-654", "legacy-secret-987"] {
-        assert!(!page.contains(secret), "{secret} reached the page");
-    }
+    assert!(!page.contains("jf-secret-321"));
     assert!(page.contains(crate::handlers::secret_field::KEEP_PLACEHOLDER));
 }

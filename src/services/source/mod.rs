@@ -27,8 +27,8 @@ mod types;
 pub use types::*;
 pub mod upgrade_policy;
 pub use upgrade_policy::{
-    ExistingFile, ProperPolicy, UpgradeCandidate, UpgradeKind, UpgradePolicy, UpgradeRejection,
-    judge_upgrade,
+    ExistingFile, FellShort, ProperPolicy, UpgradeCandidate, UpgradeKind, UpgradePolicy,
+    UpgradeRejection, UpgradeSettings, judge_upgrade, upgrade_settings_fingerprint,
 };
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -70,7 +70,17 @@ fn origin_priority(origin: Origin) -> u8 {
     }
 }
 
-/// Fold evidence into a classification. Rules, in order:
+/// Whether this evidence is the title naming its source in words (`BDRip`,
+/// `WEB-DL`, `(WEB 1080p)`). A codec, a DVD height and a platform tag (`CR`
+/// and `Disney` are title words too) are only signs of one.
+pub(crate) fn states_source(e: &SourceEvidence) -> bool {
+    e.origin == Origin::Filename
+        && (e.detail.ends_with(" keyword") || e.detail.starts_with("keyword: "))
+}
+
+/// Fold evidence into a classification. A source the title names in words
+/// first drops the guesses that disagree with it (see the body). Rules, in
+/// order:
 /// 1. When every strong signal (at least `STRONG_THRESHOLD`) agrees on one
 ///    source and rule 2's sum leads with that source, the highest-confidence
 ///    strong signal wins, ties by [`origin_priority`]. The sum cross-check
@@ -94,10 +104,32 @@ pub fn aggregate(evidence: &[SourceEvidence]) -> ClassificationResult {
         return ClassificationResult::unknown();
     }
 
-    // BD encoders often use AAC for size, and the AAC-means-Web evidence from
-    // the file name (0.75) and ffprobe (0.85) then ties a `[BD]` title and
-    // trips rule 4. When the file name carries a strong BD keyword, AAC is a
-    // codec choice, not a source signal: drop that evidence.
+    // What a title says in words beats every guess about it. The group table,
+    // the air dates and the codec in the title are there to place a title
+    // that names no source, and a group listed for one source ships others
+    // too (NH's `(WEB 1080p x265 10-bit)`, EMBER's `[BDRip]`). A title that
+    // names two sources keeps the guesses that side with either. Evidence
+    // from the bytes or the description still counts against the title.
+    let stated: Vec<Source> = evidence
+        .iter()
+        .filter(|e| states_source(e))
+        .map(|e| e.source)
+        .collect();
+    let overruled_guess = |e: &SourceEvidence| {
+        let guess = match e.origin {
+            Origin::Group | Origin::Temporal => true,
+            Origin::Filename => {
+                e.detail.starts_with("web audio (") || e.detail.starts_with("lossless audio (")
+            }
+            Origin::Ffprobe | Origin::Dir | Origin::Description => false,
+        };
+        guess && !stated.is_empty() && !stated.contains(&e.source)
+    };
+
+    // BD encoders often use AAC for size, and take a dub from the streaming
+    // release as it is (E-AC-3), so with a strong BD keyword in the file name
+    // the codec-means-Web evidence is a codec choice, not a source signal:
+    // it would tie a `[BD]` title and trip rule 4, or outvote it.
     let has_strong_bd_filename_keyword = evidence.iter().any(|e| {
         e.source == Source::BluRay
             && e.origin == Origin::Filename
@@ -106,20 +138,18 @@ pub fn aggregate(evidence: &[SourceEvidence]) -> ClassificationResult {
                 || e.detail.contains("Remux keyword")
                 || e.detail.contains("BluRay keyword"))
     });
-    let evidence: Vec<SourceEvidence> = if has_strong_bd_filename_keyword {
-        evidence
-            .iter()
-            .filter(|e| {
-                let is_aac_web = e.source == Source::Web
-                    && (e.detail.starts_with("web audio (")
-                        || e.detail == "AAC audio without lossless track");
-                !is_aac_web
-            })
-            .cloned()
-            .collect()
-    } else {
-        evidence.to_vec()
+    let bd_codec_choice = |e: &SourceEvidence| {
+        has_strong_bd_filename_keyword
+            && e.source == Source::Web
+            && (e.detail.starts_with("web audio (")
+                || e.detail == "AAC audio without lossless track"
+                || e.detail == "E-AC-3 / DD+ audio codec")
     };
+    let evidence: Vec<SourceEvidence> = evidence
+        .iter()
+        .filter(|e| !overruled_guess(e) && !bd_codec_choice(e))
+        .cloned()
+        .collect();
     let evidence = evidence.as_slice();
 
     // Rule 2's sums come first so rule 1 can check against them.
@@ -350,9 +380,82 @@ pub async fn classify_release(
     result
 }
 
+/// `read`, a release about to be judged against a file on disk, with its
+/// page asked when it is a BluRay by guess alone: that replaces no WEB file
+/// ([`judge_upgrade`]), and the page may state what the title leaves out.
+///
+/// Not part of [`classify_release`], which reads whole lists. Batches that
+/// name no source are common, and pages are read one a second.
+pub async fn ask_page_of_guessed_bluray(
+    db: &SqlitePool,
+    read: ClassificationResult,
+    info_hash: &str,
+    view_url: &str,
+) -> ClassificationResult {
+    if read.source != Source::BluRay || !read.source_is_a_guess() {
+        return read;
+    }
+    let said = classify_description(db, info_hash, view_url).await;
+    as_its_page_states(read, said)
+}
+
+/// `read`, a finished download, with what its page said if a search read it.
+/// No request. The import would otherwise refuse, or record as WEB, what the
+/// search took for the BluRay its page states. Any guess is asked about
+/// here: with the files at hand, AAC audio has often made it WEB. So is a
+/// source only the library folder speaks for, whose `Specials` say nothing of
+/// this download.
+pub async fn with_cached_page(
+    db: &SqlitePool,
+    read: ClassificationResult,
+    info_hash: &str,
+) -> ClassificationResult {
+    let stated =
+        |e: &SourceEvidence| e.source == read.source && !e.is_guess() && e.origin != Origin::Dir;
+    if !read.source_is_a_guess() && read.evidence.iter().any(stated) {
+        return read;
+    }
+    let said = crate::services::source_description::cached_signals(db, info_hash).await;
+    as_its_page_states(read, said)
+}
+
+/// `read`, whose source is a guess, as the BluRay its page states it is.
+/// Guesses have no say against the page, evidence that is more than one
+/// does. Unchanged when the page states no BluRay, or another source as well.
+fn as_its_page_states(
+    read: ClassificationResult,
+    mut said: Vec<SourceEvidence>,
+) -> ClassificationResult {
+    said.retain(|e| !e.is_guess());
+    if !said.iter().any(|e| e.source == Source::BluRay) {
+        return read;
+    }
+    let known: Vec<SourceEvidence> = read
+        .evidence
+        .iter()
+        .filter(|e| !e.is_guess())
+        .chain(&said)
+        .cloned()
+        .collect();
+    let verdict = aggregate(&known);
+    if verdict.source != Source::BluRay || verdict.needs_review {
+        return read;
+    }
+    let mut evidence = read.evidence;
+    evidence.extend(said);
+    ClassificationResult {
+        resolution: read.resolution,
+        is_remux: read.is_remux,
+        is_bdmv: read.is_bdmv,
+        evidence,
+        ..verdict
+    }
+}
+
 /// Classify a file after import, once it sits at its library path. Layers
 /// 1, 3 and 4 re-run with Layers 5 (ffprobe) and 6 (directory walk).
-/// Layer 2 is skipped: no view URL after import.
+/// Layer 2 is skipped: no view URL after import ([`with_cached_page`] adds
+/// a page already read).
 ///
 /// - `series_root`: the series folder, for L6's `BDMV/` and similar
 ///   markers. `None` skips the walk (a file outside a managed folder).
@@ -584,8 +687,10 @@ pub fn classify_release_sync(title: &str, resolution_hint: Option<&str>) -> Clas
 }
 
 /// A `ClassificationResult` from stored columns (`episode_quality_tags`),
-/// for comparing an on-disk episode against a release. No evidence or rule
-/// is stored, so those are empty.
+/// for comparing an on-disk episode against a release. `evidence` is the
+/// row's `classification_evidence` JSON; one that does not read is no
+/// evidence. The decision rule is not stored.
+#[allow(clippy::too_many_arguments)]
 pub fn classification_from_stored_full(
     source: &str,
     resolution: &str,
@@ -594,6 +699,7 @@ pub fn classification_from_stored_full(
     web_kind: WebKind,
     confidence: f32,
     needs_review: bool,
+    evidence: &str,
 ) -> ClassificationResult {
     ClassificationResult {
         source: Source::from_str(source),
@@ -603,7 +709,7 @@ pub fn classification_from_stored_full(
         is_bdmv,
         confidence,
         needs_review,
-        evidence: Vec::new(),
+        evidence: serde_json::from_str(evidence).unwrap_or_default(),
         decision_rule: DecisionRule::Empty,
     }
 }
@@ -642,7 +748,7 @@ pub fn parse_cutoff_source(s: &str) -> (Source, bool, bool) {
 
 /// True when `incoming` is a quality upgrade over `existing`:
 /// 1. `incoming.rank()` is strictly greater (resolution, source, BluRay
-///    tier, web kind). Sidegrades are never upgrades.
+///    tier). Sidegrades are never upgrades, a WEB-DL over a WEBRip included.
 /// 2. Never from a non-BDMV file to a BDMV release, though BDMV ranks above
 ///    Remux: about ten times the size and worse playback through the disc
 ///    structure on every frontend, and most users treat Remux as the
@@ -830,8 +936,8 @@ pub fn score_classification(
         }
     }
 
-    // WEB-DL nudged ahead of WEBRip, mirroring `rank()`, for result sets
-    // sorted by score.
+    // WEB-DL nudged ahead of WEBRip when an episode is still missing. Not a
+    // quality step (`rank()`): it never replaces a file on disk.
     if c.source == Source::Web {
         match c.web_kind {
             WebKind::WebDl => score += 3,
@@ -885,6 +991,7 @@ pub(crate) fn contains_word(haystack: &str, needle: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::in_memory_pool;
     use rstest::rstest;
 
     fn ev(src: Source, conf: f32, origin: Origin) -> SourceEvidence {
@@ -980,29 +1087,6 @@ mod tests {
         };
         assert_eq!(both.bluray_tier(), 2);
         assert_eq!(both.label(), "BD-1080p RAW");
-    }
-
-    #[test]
-    fn web_dl_outranks_webrip_at_same_resolution() {
-        let webrip = ClassificationResult {
-            source: Source::Web,
-            resolution: Resolution::R1080p,
-            is_remux: false,
-            is_bdmv: false,
-            web_kind: WebKind::WebRip,
-            confidence: 1.0,
-            needs_review: false,
-            evidence: vec![],
-            decision_rule: DecisionRule::Empty,
-        };
-        let webdl = ClassificationResult {
-            web_kind: WebKind::WebDl,
-            ..webrip.clone()
-        };
-        assert!(webdl.rank() > webrip.rank());
-        assert_eq!(webrip.label(), "WEBRip-1080p");
-        // WebDl labels as bare "WEB"; the rank still separates it from Unknown.
-        assert_eq!(webdl.label(), "WEB-1080p");
     }
 
     #[test]
@@ -1373,10 +1457,7 @@ mod tests {
     #[tokio::test]
     async fn end_to_end_pipeline_classifies_confidently_corroborated_release() {
         // `classify_release` may write to `logs`, so the full schema.
-        let db = SqlitePool::connect("sqlite::memory:")
-            .await
-            .expect("in-memory sqlite");
-        crate::models::migrate(&db).await.expect("full migrate");
+        let db = in_memory_pool().await;
 
         // Seeded by `migrate()` already, made explicit so the test doesn't depend
         // on the seed list.
@@ -1691,6 +1772,120 @@ mod tests {
         assert!(!contains_word("anything goes here", ""));
     }
 
+    /// A batch of an ended show whose title names no source, with `streams`
+    /// on top of its age.
+    fn unnamed_batch(streams: &[SourceEvidence]) -> ClassificationResult {
+        let mut evidence = vec![SourceEvidence::new(
+            Source::BluRay,
+            0.65,
+            Origin::Temporal,
+            "finished 1+ year ago + batch",
+        )];
+        evidence.extend_from_slice(streams);
+        let mut read = aggregate(&evidence);
+        read.resolution = Resolution::R1080p;
+        read
+    }
+
+    /// From the page of ASW's re-encodes of SubsPlease's web releases.
+    const ASW_PAGE: &str = "| Source | Video| Audio | Subtitles |\n\
+        | ```SubsPlease``` | ```1920x1080 HEVC``` | ```Japanese (A_AAC)``` | ```English subs``` |\n\
+        ### Main account with blu-ray encodes: [AkihitoSenpai](https://nyaa.si/user/AkihitoSenpai)";
+
+    #[tokio::test]
+    async fn a_web_batch_whose_page_only_mentions_blu_ray_is_one_by_guess() {
+        // The AAC and the show's age disagree, so the page is read, and its
+        // mention of another account's encodes tips it to BluRay.
+        let db = in_memory_pool().await;
+        let hash = "a".repeat(40);
+        crate::models::nyaa_description_cache::upsert(&db, &hash, ASW_PAGE).await;
+        let read = classify_release(
+            &db,
+            "[ASW] Love Live! Superstar!! S2 [1080p HEVC x265 10Bit][AAC] (Batch)",
+            None,
+            Some(NyaaContext {
+                info_hash: &hash,
+                view_url: "https://nyaa.si/view/1629868",
+                is_batch: true,
+            }),
+            Some(SeriesContext {
+                status: "FINISHED",
+                season_year: Some(2022),
+                end_year: Some(2022),
+            }),
+        )
+        .await;
+        assert_eq!(read.source, Source::BluRay);
+        assert!(read.source_is_a_guess(), "{:?}", read.evidence);
+        let read =
+            ask_page_of_guessed_bluray(&db, read, &hash, "https://nyaa.si/view/1629868").await;
+        assert!(read.source_is_a_guess(), "{:?}", read.evidence);
+    }
+
+    fn after_its_page(read: ClassificationResult, page: &str) -> ClassificationResult {
+        as_its_page_states(
+            read,
+            crate::services::source_description::scan_description_for_signals(page),
+        )
+    }
+
+    #[test]
+    fn a_page_that_states_a_bluray_outweighs_every_guess() {
+        let web = |detail: &str| SourceEvidence::new(Source::Web, 0.85, Origin::Ffprobe, detail);
+        let aac = [
+            web("AAC audio without lossless track"),
+            web("H.264 + AAC + 8-bit streaming fingerprint"),
+        ];
+        for (streams, guess) in [(&aac[..0], Source::BluRay), (&aac[..], Source::Web)] {
+            let read = unnamed_batch(streams);
+            assert_eq!(read.source, guess);
+            assert!(read.source_is_a_guess());
+            for page in [
+                "Video Source: BDMV",
+                "Source: Blu-ray\nSubtitles from the WEB-DL",
+                "Encoded from the JP BDMV",
+            ] {
+                let read = after_its_page(read.clone(), page);
+                assert_eq!(read.label(), "BD-1080p", "{page}");
+                assert!(!read.source_is_a_guess() && !read.needs_review, "{page}");
+                // The guesses stay on record.
+                assert_eq!(read.evidence.len(), streams.len() + 2, "{page}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_that_states_no_bluray_leaves_the_guess_a_guess() {
+        for page in [
+            "",
+            "24 episodes, HEVC, AAC",
+            // Not what this release is made from.
+            ASW_PAGE,
+            "Source: WEB-DL\nThe Bluray is out in May",
+            // One of each: which is this file?
+            "01-12 Source: BDMV\nSource: BDMV\nSubtitle source: Crunchyroll",
+        ] {
+            let read = after_its_page(unnamed_batch(&[]), page);
+            assert_eq!(read.source, Source::BluRay, "{page}");
+            assert!(read.source_is_a_guess(), "{page}");
+        }
+        // More than a guess still counts against the page.
+        let dvd = SourceEvidence::new(
+            Source::Dvd,
+            0.90,
+            Origin::Ffprobe,
+            "native DVD dimensions 720x480",
+        );
+        let web = SourceEvidence::new(
+            Source::Web,
+            0.85,
+            Origin::Ffprobe,
+            "AAC audio without lossless track",
+        );
+        let read = after_its_page(aggregate(&[dvd, web.clone(), web]), "Source: BDMV");
+        assert_eq!(read.source, Source::Web);
+    }
+
     #[test]
     fn aggregate_suppresses_aac_web_when_filename_says_bd() {
         // A BD release with AAC audio (Anime Time) tied 1.60 to 1.60 and was
@@ -1749,5 +1944,221 @@ mod tests {
         ];
         let result = aggregate(&evidence);
         assert_eq!(result.source, Source::Web);
+    }
+
+    /// Every layer that needs no file, for a batch of a show long over: the
+    /// air dates lean BluRay as far as they ever do.
+    async fn classify_old_batch(db: &SqlitePool, title: &str) -> ClassificationResult {
+        let show = SeriesContext {
+            status: "FINISHED",
+            season_year: Some(2001),
+            end_year: Some(2002),
+        };
+        let missing = std::path::Path::new("/nonexistent/file.mkv");
+        classify_post_download(db, missing, None, title, Some(show), true).await
+    }
+
+    /// Groups listed for BluRay whose title says WEB, some with a FLAC track
+    /// or a bare `WEB`.
+    #[rstest]
+    #[case(
+        "[Prof] Shoot! Goal to the Future (WEB 1080p HEVC) [Dual Audio]",
+        "WEB-1080p"
+    )]
+    #[case(
+        "[inid4c] JoJo's Bizarre Adventure - Stone Ocean WEB 01-12 (1080p)",
+        "WEB-1080p"
+    )]
+    #[case(
+        "[Metal] Paradise Kiss Season 1 (WEBRip 720p HEVC 10-bit FLAC)",
+        "WEBRip-720p"
+    )]
+    #[case(
+        "[Koten_Gars] Shaman King {2001, Complete - Uncut} [WEB-DL][h.264][1080p][FLAC]",
+        "WEB-1080p"
+    )]
+    #[tokio::test]
+    async fn a_title_that_says_web_is_web_from_a_bd_group(
+        #[case] title: &str,
+        #[case] label: &str,
+    ) {
+        let db = in_memory_pool().await;
+        let group = classify_filename(title).release_group.expect("group");
+        let prior = classify_group(&db, &group).await.expect("seeded");
+        assert_eq!(prior.evidence.source, Source::BluRay, "{group}");
+
+        let result = classify_old_batch(&db, title).await;
+        assert_eq!(result.label(), label, "{result:?}");
+        assert!(!result.needs_review, "{result:?}");
+        assert!(!passes_bd_only_filter(&result));
+    }
+
+    #[rstest]
+    // The word is in the show's name, or in the episode's.
+    #[case("[BdGroup] Web Ghosts PiPoPa - 01 (1080p)", Source::BluRay)]
+    #[case("[BdGroup] Web Ghosts PiPoPa [01-24][1080p]", Source::BluRay)]
+    #[case("[BdGroup] Show Title - 05 - Web of Lies (1080p)", Source::BluRay)]
+    // Both: the second one is the tag.
+    #[case("[BdGroup] Web Ghosts PiPoPa - 01 (WEB 1080p)", Source::Web)]
+    #[case("[BdGroup] Show Title - 05 - Web of Lies (Web 1080p)", Source::Web)]
+    // A title that names both sources keeps the group's side.
+    #[case("[BdGroup] Show Title (BD 1080p + WEB-DL Specials)", Source::BluRay)]
+    // A platform tag can be a title word, so it states nothing.
+    #[case("[BdGroup] Disney Show Title - 01 (1080p)", Source::BluRay)]
+    #[tokio::test]
+    async fn a_web_that_may_be_a_title_word_leaves_the_group_to_decide(
+        #[case] title: &str,
+        #[case] source: Source,
+    ) {
+        let db = in_memory_pool().await;
+        crate::models::group_source_map::upsert_user_edit(&db, "BdGroup", Source::BluRay, 0.95, "")
+            .await
+            .unwrap();
+        let result = classify_old_batch(&db, title).await;
+        assert_eq!(result.source, source, "{result:?}");
+    }
+
+    /// NH ships BD and WEB encodes, and says which.
+    #[rstest]
+    #[case(
+        "[NH] Frieren: Beyond Journey's End - Season 2 (WEB 1080p x265 10-bit) [Dual-Audio]",
+        "WEB-1080p"
+    )]
+    #[case("[NH] Bad Girl (WEB 1080p x265 10-bit) [Dual-Audio]", "WEB-1080p")]
+    #[case(
+        "[NH] Dungeon People (WEB 1080p x264 10-bit) [Dual-Audio]",
+        "WEB-1080p"
+    )]
+    #[tokio::test]
+    async fn nh_web_encodes_are_web(#[case] title: &str, #[case] label: &str) {
+        let db = in_memory_pool().await;
+        let result = classify_old_batch(&db, title).await;
+        assert_eq!(result.label(), label, "{result:?}");
+        assert!(!result.needs_review, "{result:?}");
+        // Not listed, so a title with no source is not called BD either.
+        assert!(classify_group(&db, "NH").await.is_none());
+    }
+
+    /// EMBER's BD rips carry the streaming English dub as E-AC-3 beside an
+    /// AAC track and ASS subtitles, so nothing in the bytes says BluRay.
+    /// The title's `[BDRip]` decides.
+    #[rstest]
+    #[case(
+        "[EMBER] Frieren: Beyond Journey`s End (2023) (Season 1) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Sousou no Frieren) (Batch)"
+    )]
+    #[case(
+        "[EMBER] Kaiju No. 8 (2024) (Season 1) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Kaijuu 8-gou) (Batch)"
+    )]
+    #[tokio::test]
+    async fn a_bdrip_with_a_streaming_dub_stays_bluray(#[case] title: &str) {
+        let db = in_memory_pool().await;
+        let probe = r#"{"streams": [
+            {"codec_name": "hevc", "codec_type": "video", "width": 1920, "height": 1080, "pix_fmt": "yuv420p10le", "disposition": {"attached_pic": 0}, "tags": {}},
+            {"codec_name": "eac3", "codec_type": "audio", "disposition": {"attached_pic": 0}, "tags": {}},
+            {"codec_name": "aac", "codec_type": "audio", "disposition": {"attached_pic": 0}, "tags": {}},
+            {"codec_name": "ass", "codec_type": "subtitle", "disposition": {"attached_pic": 0}, "tags": {}}]}"#;
+        let filename = classify_filename(title);
+        let group = classify_group(&db, "EMBER").await.expect("seeded");
+        let measured = crate::services::source_ffprobe::scan_ffprobe_json(probe).evidence;
+        assert!(!measured.is_empty());
+        // As a season pack of a show long over, as a pack of one that ended
+        // this year (no opinion), and as a single file (leans WEB).
+        for (status, is_batch, years_ago) in [
+            ("FINISHED", true, 3),
+            ("", true, 0),
+            ("RELEASING", false, 0),
+        ] {
+            let mut evidence = filename.evidence.clone();
+            evidence.push(group.evidence.clone());
+            evidence.extend(classify_temporal(
+                status,
+                Some(current_year() - years_ago),
+                Some(current_year() - years_ago),
+                is_batch,
+                current_year(),
+            ));
+            evidence.extend(measured.clone());
+            let result = aggregate(&evidence);
+            assert_eq!(result.source, Source::BluRay, "{status}: {result:?}");
+            assert!(!result.needs_review, "{status}: {result:?}");
+        }
+        // With no source in the title the same bytes are the WebRip that
+        // the group mostly ships.
+        let mut evidence = classify_filename("[EMBER] Show Title - 01 [1080p]").evidence;
+        evidence.push(group.evidence.clone());
+        evidence.extend(measured);
+        assert_eq!(aggregate(&evidence).source, Source::Web);
+    }
+
+    /// Raw groups are not all BD encoders: most capture TV or a stream, and
+    /// what their titles say comes first.
+    #[rstest]
+    #[case(
+        "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv",
+        Source::Web,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[New-raws] Yu-Gi-Oh! Duel Monsters GX (Digital Remaster) - 50 [1080p] [WEB-DL].mkv",
+        Source::Web,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[NC-Raws] D4DJ All Mix / D4DJ All Mix - 04 (Baha 1920x1080 AVC AAC MP4)",
+        Source::Web,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[Pandoratv-raws] Doraemon[ドラえもん] (2005) 2022.03.12 - (697) (EX-BS 1280x720).mp4",
+        Source::Hdtv,
+        Resolution::R720p
+    )]
+    #[case(
+        "[Raws-Maji] Love Live! Superstar!! / ラブライブ！スーパースター!! - 04 [TVRip 1920x1080 HEVC AAC]",
+        Source::Tv,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[Ohys-Raws] [Exiled-Destiny] Yoake Mae yori Ruriiro na (DVD 1024x576 x264 AAC)",
+        Source::Dvd,
+        Resolution::R576p
+    )]
+    #[case(
+        "[LowPower-Raws] MIX MEISEI STORY 2ND SEASON ~二度目の夏、空の向こうへ~ (BD 1080P x265 Ma10p FLAC)",
+        Source::BluRay,
+        Resolution::R1080p
+    )]
+    #[case(
+        "[neko-raws] Sword Art Online Alicization [BD][1080p][FLAC]",
+        Source::BluRay,
+        Resolution::R1080p
+    )]
+    #[tokio::test]
+    async fn raw_groups_are_placed_by_what_they_release(
+        #[case] title: &str,
+        #[case] source: Source,
+        #[case] resolution: Resolution,
+    ) {
+        let db = in_memory_pool().await;
+        let result = classify_release(&db, title, None, None, None).await;
+        assert_eq!(
+            (result.source, result.resolution),
+            (source, resolution),
+            "{result:?}"
+        );
+        assert!(!result.needs_review, "{result:?}");
+    }
+
+    /// A TV capture with no source word is never called BD, whatever group
+    /// made it.
+    #[rstest]
+    #[case("[Ohys-Raws] Boku no Tsuma wa Kanjou ga Nai - 06 (AT-X 1280x720 x264 AAC).mp4")]
+    #[case("[Koi-Raws] Beheneko - 05 「エルフ娘とドラゴン娘」 (MX 1920x1080 x264 AAC).mp4")]
+    #[case("[Fumi-Raws] One Piece - 1094 (UHB 1920x1080 x264 AAC).mkv")]
+    #[tokio::test]
+    async fn a_tv_capture_from_a_raw_group_is_not_bd(#[case] title: &str) {
+        let db = in_memory_pool().await;
+        let result = classify_release(&db, title, None, None, None).await;
+        assert!(!passes_bd_only_filter(&result), "{result:?}");
     }
 }

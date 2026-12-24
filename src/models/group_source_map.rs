@@ -27,8 +27,7 @@ pub struct GroupSourceEntry {
 /// Don't seed `WebDl`: it would label seeded groups "WEBDL-1080p" and
 /// everyone else "WEB-1080p".
 pub const SEED_WEB_KIND: &[(&str, WebKind)] = &[
-    // ffprobe found E-AC-3 audio (a WEB fingerprint) on every episode of
-    // EMBER's Wajutsushi batch.
+    // Its Wajutsushi batch names no source and is a re-encoded stream.
     ("EMBER", WebKind::WebRip),
 ];
 
@@ -42,8 +41,10 @@ pub const SEED_WEB_KIND: &[(&str, WebKind)] = &[
 /// `anime-bd-tier-*`, `anime-web-tier-*` and `anime-raws`. A group is
 /// listed only if it appears exclusively in the BD tiers or exclusively in
 /// the WEB tiers. Groups in both (sam, FLE, Vodes, MTBB, Commie, Judas, ...)
-/// are left out so other evidence decides instead of a guess. TRaSH's
-/// `anime-lq-groups` list governs scoring, not source, and is omitted.
+/// or known to ship both are left out so other evidence decides instead of a
+/// guess. TRaSH's `anime-raws` list says nothing about a group's source, so
+/// its groups are placed by what they release. TRaSH's `anime-lq-groups`
+/// list governs scoring, not source, and is omitted.
 ///
 /// Confidence is 0.95: a single-source group's name is a strong signal.
 pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
@@ -158,7 +159,7 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
     ("Judgment", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("MC", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("mottoj", Source::BluRay, 0.95, "TRaSH BD tier 05"),
-    ("NH", Source::BluRay, 0.95, "TRaSH BD tier 05"),
+    // NH (BD tier 05) also ships WEB encodes, so it is left out.
     ("NTRM", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("o7", Source::BluRay, 0.95, "TRaSH BD tier 05"),
     ("QM", Source::BluRay, 0.95, "TRaSH BD tier 05"),
@@ -215,10 +216,10 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
     ("AkihitoSubs", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Arukoru", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("EDGE", Source::BluRay, 0.95, "TRaSH BD tier 08"),
-    // TRaSH lists EMBER as BD tier 08, but it almost always ships WebRip
-    // re-encodes (see SEED_WEB_KIND). 0.85, not 0.95: EMBER's occasional
-    // BD rips must let a 0.90 ffprobe BD fingerprint (FLAC, PGS subs, DVD
-    // dimensions) out-rank this prior.
+    // TRaSH lists EMBER as BD tier 08, but what it ships without a source
+    // in the title is almost always a WebRip re-encode (see SEED_WEB_KIND).
+    // Its BD rips say `[BDRip]`, which beats this prior. Their files don't
+    // show it: the dub is the stream's E-AC-3 and the subtitles are ASS.
     (
         "EMBER",
         Source::Web,
@@ -231,27 +232,22 @@ pub const SEED_DEFAULTS: &[(&str, Source, f32, &str)] = &[
     ("Nep_Blanc", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Prof", Source::BluRay, 0.95, "TRaSH BD tier 08"),
     ("Shiro", Source::BluRay, 0.95, "TRaSH BD tier 08"),
-    // ── TRaSH anime-raws (Japanese BD raw encoders) ───────────────────────
-    ("Asuka-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Daddy-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Fumi-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Iriza-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Kawaiika-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Koi-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Lilith-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("LowPower-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Moozzi2", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Nanako-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("NC-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("neko-raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("New-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Ohys-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Pandoratv-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Raws-Maji", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("ReinForce", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Scryous-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Seicher-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
-    ("Shiniori-Raws", Source::BluRay, 0.95, "TRaSH anime raws"),
+    // ── TRaSH anime-raws ──────────────────────────────────────────────────
+    // Raw groups of every kind. Only those that encode discs are BluRay here.
+    // The WEB and TV ones often name no source in the title. Left out: groups
+    // that ship BDs too and say so on those (Ohys, Raws-Maji, Seicher,
+    // Shiniori), TV ones whose titles say AAC, which is no BD (Koi, Fumi),
+    // and those with too few releases to tell (Asuka, Daddy, Iriza, Nanako,
+    // Scryous).
+    ("Kawaiika-Raws", Source::BluRay, 0.95, "BD raws"),
+    ("LowPower-Raws", Source::BluRay, 0.95, "BD raws"),
+    ("Moozzi2", Source::BluRay, 0.95, "BD raws"),
+    ("neko-raws", Source::BluRay, 0.95, "BD raws"),
+    ("ReinForce", Source::BluRay, 0.95, "BD raws"),
+    ("Lilith-Raws", Source::Web, 0.95, "WEB raws"),
+    ("NC-Raws", Source::Web, 0.95, "WEB raws"),
+    ("New-Raws", Source::Web, 0.95, "WEB raws"),
+    ("Pandoratv-Raws", Source::Hdtv, 0.95, "TV raws"),
     // ── TRaSH WEB Tier 01 ─────────────────────────────────────────────────
     ("Setsugen", Source::Web, 0.95, "TRaSH WEB tier 01"),
     ("Z4ST1N", Source::Web, 0.95, "TRaSH WEB tier 01"),
@@ -460,6 +456,16 @@ pub(crate) async fn mark_migration_applied(
 /// reset once.
 const SEED_DRIFT_EPISODE_V1_MIGRATION_ID: &str = "seed_drift_episode_v1";
 
+/// The `SET` list that puts an episode row back to unclassified, for the
+/// library sweep to run again. `quality_tag` too, or the page shows the old
+/// label until then. Unknown and not empty: an empty pair is read from the
+/// release title, and one that names no source would take any WEB release
+/// for an upgrade until the sweep.
+const UNCLASSIFIED: &str = "source = 'Unknown', resolution = 'Unknown', is_remux = 0, is_bdmv = 0,
+                 web_kind = '', quality_tag = '', classification_confidence = 0,
+                 needs_review = 0, classification_evidence = '',
+                 classification_attempted_at = NULL";
+
 /// Wipe the episode rows listed in [`SEED_DRIFT_EPISODE_RESETS`],
 /// `classification_attempted_at` included, so the library sweep
 /// reclassifies them. Call after the `episode_quality_tags` columns exist.
@@ -476,24 +482,12 @@ pub async fn reconcile_episode_seed_drift(db: &SqlitePool) -> Result<(), sqlx::E
 
     let mut tx = db.begin().await?;
     for (group, prior_source) in SEED_DRIFT_EPISODE_RESETS {
-        sqlx::query(
-            // Clear `quality_tag` too, or the page shows the old label
-            // until the next sweep re-stamps the row.
-            "UPDATE episode_quality_tags
-             SET source = '',
-                 resolution = '',
-                 is_remux = 0,
-                 is_bdmv = 0,
-                 web_kind = '',
-                 quality_tag = '',
-                 classification_confidence = 0,
-                 needs_review = 0,
-                 classification_evidence = '',
-                 classification_attempted_at = NULL
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE episode_quality_tags SET {UNCLASSIFIED}
              WHERE release_group = ? COLLATE NOCASE
                AND source = ?
-               AND COALESCE(manual_override, 0) = 0",
-        )
+               AND COALESCE(manual_override, 0) = 0"
+        )))
         .bind(group)
         .bind(prior_source)
         .execute(&mut *tx)
@@ -502,6 +496,70 @@ pub async fn reconcile_episode_seed_drift(db: &SqlitePool) -> Result<(), sqlx::E
     mark_migration_applied(&mut tx, SEED_DRIFT_EPISODE_V1_MIGRATION_ID).await?;
     tx.commit().await?;
     Ok(())
+}
+
+/// Ledger id of [`reset_overruled_group_verdicts`].
+const GROUP_VERDICTS_MIGRATION_ID: &str = "group_prior_verdicts_v1";
+
+/// Wipe the verdicts of imported episodes that rest on a group's prior
+/// where it no longer decides, so the library sweep reclassifies them: the
+/// release title names another source, or it names none and the table no
+/// longer gives the group that one. Manual overrides are kept, and so is
+/// every verdict the prior disagreed with. Call after the
+/// `episode_quality_tags` columns exist.
+///
+/// Once only: a reclassified row can come out the same (the bytes agreed
+/// with the prior).
+pub async fn reset_overruled_group_verdicts(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    ensure_schema_migrations_table(db).await?;
+    if migration_already_applied(db, GROUP_VERDICTS_MIGRATION_ID).await? {
+        return Ok(());
+    }
+    let rows: Vec<(i64, i32, String, String)> = sqlx::query_as(
+        "SELECT series_id, episode_number, release_title, source
+         FROM episode_quality_tags t
+         WHERE state = 'completed' AND COALESCE(manual_override, 0) = 0
+           AND CASE WHEN json_valid(classification_evidence)
+                    THEN EXISTS (SELECT 1 FROM json_each(t.classification_evidence) e
+                                  WHERE json_extract(e.value, '$.origin') = 'group'
+                                    AND json_extract(e.value, '$.source') = t.source)
+                    ELSE 0 END",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut overruled = Vec::new();
+    for (series_id, episode, release_title, source) in rows {
+        let stored = Source::from_str(&source);
+        let title = crate::services::source_filename::classify_filename(&release_title);
+        let stated: Vec<Source> = title
+            .evidence
+            .iter()
+            .filter(|e| crate::services::source::states_source(e))
+            .map(|e| e.source)
+            .collect();
+        let stands = match title.release_group.as_deref() {
+            _ if !stated.is_empty() => stated.contains(&stored),
+            Some(group) => get(db, group).await?.is_some_and(|g| g.source == stored),
+            None => false,
+        };
+        if !stands {
+            overruled.push((series_id, episode));
+        }
+    }
+
+    let mut tx = db.begin().await?;
+    for (series_id, episode) in overruled {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE episode_quality_tags SET {UNCLASSIFIED}
+             WHERE series_id = ? AND episode_number = ?"
+        )))
+        .bind(series_id)
+        .bind(episode)
+        .execute(&mut *tx)
+        .await?;
+    }
+    mark_migration_applied(&mut tx, GROUP_VERDICTS_MIGRATION_ID).await?;
+    tx.commit().await
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -606,8 +664,10 @@ pub struct GroupSuggestion {
 
 /// (group, source) pairs with at least `min_count` manual overrides that
 /// are unmapped or mapped to another source, most-supported first. Rows
-/// with no `release_group` (files Ryokan never grabbed) are skipped. Two
-/// is the smallest sensible `min_count`: one override is noise.
+/// with no `release_group` are skipped: a file Ryokan never grabbed, or one
+/// that landed after the pin (`episode_tags::name_pinned_row`). So is a row
+/// that names a download over the file the user pinned. Two is the smallest
+/// sensible `min_count`: one override is noise.
 pub async fn compute_suggestions(
     db: &SqlitePool,
     min_count: i64,
@@ -623,6 +683,7 @@ pub async fn compute_suggestions(
                 ON g.group_name = t.release_group COLLATE NOCASE
          WHERE COALESCE(t.manual_override, 0) = 1
            AND t.release_group != ''
+           AND t.displaced_tag IS NULL
            AND t.source != ''
          GROUP BY t.release_group COLLATE NOCASE, t.source
          HAVING cnt >= ?
@@ -757,5 +818,110 @@ mod tests {
             !migration_already_applied(&db, "migration_b").await.unwrap(),
             "marking A must not flip B"
         );
+    }
+
+    /// Verdicts a group's prior made against the title, or that the table no
+    /// longer backs, are wiped for the library sweep to run again.
+    #[tokio::test]
+    async fn verdicts_the_groups_prior_no_longer_decides_are_run_again_once() {
+        use crate::models::episode_tags;
+        use crate::services::source::{
+            ClassificationResult, Origin, SourceEvidence, classify_release_sync,
+        };
+        let db = crate::test_support::in_memory_pool().await;
+        let sid = crate::test_support::seed_series(&db, 1, "Show").await;
+        let nh = "[NH] Bad Girl (WEB 1080p x265 10-bit) [Dual-Audio]";
+        let ember = "[EMBER] Kaiju No. 8 (2024) (Season 1) [BDRip] [1080p Dual Audio HEVC 10 bits DDP] (Kaijuu 8-gou) (Batch)";
+        let vcb = "[VCB-Studio] Mobile Suit Gundam Seed Freedom [Ma10p_1080p][x265_flac].mkv";
+        let rows = [
+            // (title, stored source, the group's prior, state, pinned, kept)
+            (
+                nh,
+                Source::BluRay,
+                Source::BluRay,
+                "completed",
+                false,
+                false,
+            ),
+            (ember, Source::Web, Source::Web, "completed", false, false),
+            (
+                "[New-raws] Oshi No Ko S2 - 12 [1080p] [ENG].mkv",
+                Source::BluRay,
+                Source::BluRay,
+                "completed",
+                false,
+                false,
+            ),
+            // The prior still stands and the title agrees or says nothing.
+            (
+                vcb,
+                Source::BluRay,
+                Source::BluRay,
+                "completed",
+                false,
+                true,
+            ),
+            // Already decided against the prior.
+            (ember, Source::BluRay, Source::Web, "completed", false, true),
+            // The user's own, and a download's row, which its import writes.
+            (nh, Source::BluRay, Source::BluRay, "completed", true, true),
+            (nh, Source::BluRay, Source::BluRay, "grabbed", false, true),
+        ];
+        for (i, (title, stored, prior, state, pinned, _)) in rows.iter().enumerate() {
+            let class = ClassificationResult {
+                source: *stored,
+                evidence: vec![SourceEvidence::new(
+                    *prior,
+                    0.95,
+                    Origin::Group,
+                    "group table",
+                )],
+                ..classify_release_sync(title, None)
+            };
+            let episode = i as i32 + 1;
+            episode_tags::record_grab(&db, sid, episode, &class, title, "", 1, false)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE episode_quality_tags
+                 SET state = ?, manual_override = ?, classification_attempted_at = '2026-01-01'
+                 WHERE series_id = ? AND episode_number = ?",
+            )
+            .bind(state)
+            .bind(pinned)
+            .bind(sid)
+            .bind(episode)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        sqlx::query("DELETE FROM schema_migrations WHERE id = ?")
+            .bind(GROUP_VERDICTS_MIGRATION_ID)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::models::migrate(&db).await.unwrap();
+
+        let tags = episode_tags::get_for_series(&db, sid).await.unwrap();
+        for (i, (title, stored, .., kept)) in rows.iter().enumerate() {
+            let tag = &tags[&(i as i32 + 1)];
+            assert_eq!(&tag.release_title, title);
+            let unclassified = (tag.source.as_str(), tag.resolution.as_str())
+                == ("Unknown", "Unknown")
+                && tag.classification_attempted_at.is_none();
+            assert_eq!(unclassified, !kept, "row {i}: {tag:?}");
+            if *kept {
+                assert_eq!(tag.source, stored.as_str(), "row {i}");
+            }
+        }
+
+        // The sweep can come to the same verdict: not wiped again.
+        sqlx::query("UPDATE episode_quality_tags SET source = 'BluRay' WHERE episode_number = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::models::migrate(&db).await.unwrap();
+        let tags = episode_tags::get_for_series(&db, sid).await.unwrap();
+        assert_eq!(tags[&1].source, "BluRay");
     }
 }

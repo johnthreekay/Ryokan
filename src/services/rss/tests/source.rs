@@ -38,6 +38,7 @@ fn indexer_label_uses_kind_prefix() {
 #[test]
 fn an_items_protocol_is_read_off_its_links() {
     let mk = |magnet: &str, link: &str, torrent: &str| RssItem {
+        usenet: None,
         title: "x".into(),
         link: link.into(),
         guid: String::new(),
@@ -47,6 +48,9 @@ fn an_items_protocol_is_read_off_its_links() {
         group: String::new(),
         resolution: String::new(),
         is_batch: false,
+        categories: Vec::new(),
+        posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     };
     for (item, expected) in [
@@ -121,7 +125,7 @@ fn source_dedup_key_distinguishes_indexer_from_userfeed_at_same_id() {
 }
 
 #[tokio::test]
-async fn resolve_dispatch_for_item_returns_some_when_pool_has_default_client() {
+async fn resolve_dispatch_for_item_finds_the_default_client() {
     // With no Nyaa pin, the torrent default.
     use crate::models::config::Config;
     use crate::services::download_client::DownloadClient;
@@ -129,11 +133,12 @@ async fn resolve_dispatch_for_item_returns_some_when_pool_has_default_client() {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    let stub: Arc<dyn DownloadClient> = Arc::new(MinimalClient);
+    let stub: Arc<dyn DownloadClient> = Arc::new(crate::test_support::IdleClient);
     let db = in_memory_pool().await;
     let state = build_test_app_state(db, Some(stub));
     let cfg = Config::default();
     let item = RssItem {
+        usenet: None,
         title: "[Group] Show - 01 [1080p].mkv".into(),
         link: String::new(),
         guid: "guid-1".into(),
@@ -143,71 +148,15 @@ async fn resolve_dispatch_for_item_returns_some_when_pool_has_default_client() {
         group: String::new(),
         resolution: String::new(),
         is_batch: false,
+        categories: Vec::new(),
+        posted: None,
+        size_bytes: 0,
         source: RssSource::Nyaa,
     };
     let pins: HashMap<i64, Option<i64>> = HashMap::new();
-    let result = resolve_dispatch_for_item(&state, &cfg, &item, &pins).await;
+    let result = resolve_dispatch_for_item(&state, &cfg, &item, "", &pins).await;
     assert!(
-        result.is_some(),
-        "Nyaa item with default torrent client must resolve to Some(...)"
+        result.is_ok(),
+        "Nyaa item with default torrent client must resolve"
     );
-}
-
-/// A pool entry for the default-client lookup. Never called.
-struct MinimalClient;
-
-#[async_trait::async_trait]
-impl crate::services::download_client::DownloadClient for MinimalClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(
-        &self,
-        _url: &str,
-        _hash: &str,
-    ) -> Result<crate::services::download_client::AddOutcome, String> {
-        Ok(crate::services::download_client::AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-        Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-    }
-    async fn list_scoped(
-        &self,
-    ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-        Ok(vec![])
-    }
-    async fn get_files(
-        &self,
-        _hash: &str,
-    ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-        Ok(vec![])
-    }
-    async fn pause(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
-    }
-    fn protocol(&self) -> &'static str {
-        "torrent"
-    }
 }

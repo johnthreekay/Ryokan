@@ -620,7 +620,7 @@
                     // Terminal: the user closes and the sweep cleans up.
                     renderStatus(data.error || 'Metadata fetch failed', {
                         error: true,
-                        hint: 'The tracker may be slow or the release may have no seeders yet. Close this modal to let the background sweep handle it, or open the Downloads page to manage the paused torrent directly.',
+                        hint: 'Close this modal to let the background sweep handle it, or open the Downloads page to manage the paused torrent directly.',
                     });
                     if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
                     return;

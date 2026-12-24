@@ -401,3 +401,22 @@ async fn a_later_seasons_file_in_the_folder_gets_no_line() {
     );
     clear_cache_for_tests().await;
 }
+
+/// Only a name that says its own place goes without a line. The season of
+/// a folder is not in the name, so `Show - 05-06.mkv` keeps its line.
+#[tokio::test]
+async fn a_folder_s_season_is_no_tag_in_the_name() {
+    let _cache = TEST_CACHE_LOCK.lock().await;
+    seed_show().await;
+    let lib = Library::new().await;
+    let first = lib.series(11, "Show").await;
+    lib.touch("Show/Show Season 1 (2009)/Show - 05-06.mkv");
+    lib.touch("Show/Show Season 1 (2009)/Show - S01E07-E08.mkv");
+
+    assert_eq!(sync(&lib.db, &lib.cfg, &first).await, Synced::Written);
+    assert_eq!(
+        lib.read("Show").unwrap(),
+        format!("{HEAD}tmdbid: 500\nep: S01E05-E06: Show Season 1 (2009)/Show - 05-06.mkv\n")
+    );
+    clear_cache_for_tests().await;
+}

@@ -21,7 +21,7 @@
     {% for t in queue %}
     {#- `data-client` is the client Pause, Resume and Remove are sent to. -#}
     <tr data-hash="{{ t.hash }}" data-client="{{ t.client_id }}">
-        <td class="act-col-release"><div class="dl-torrent-name" title="{{ t.name }}">{{ t.name }}</div></td>
+        <td class="act-col-release"><div class="dl-torrent-name" title="{{ t.name }}">{{ t.name }}</div>{% if !t.import_waits.is_empty() %}<div class="dl-wait-note">Import waiting: {{ t.import_waits }}.</div>{% endif %}</td>
         <td class="act-col-size">{{ t.size_display }}</td>
         <td class="act-col-progress"><div class="dl-progress-wrap"><div class="dl-progress-bar"><div class="dl-progress-fill" style="width:{{ t.progress_pct }}%"></div></div><span class="dl-progress-text">{{ t.progress_pct }}%</span></div></td>
         <td class="act-col-speed">{{ t.speed_display }}</td>

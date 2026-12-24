@@ -82,7 +82,7 @@ ignored `vendor_corpus_franchises` (about ten minutes against AniList).
 
 When a parser change moves a number: if it improved, raise the limit in the
 test; if it is a deliberate trade, lower it and say why in the commit.
-`release_title::corpus::big_corpus_dump` (ignored, `RT_OUT`) writes every
+`corpus::big_corpus_dump` in `crates/release-title` (ignored, `RT_OUT`) writes every
 reading as JSON lines, so two runs diff to the titles and files that moved.
 
 For the record, the same day: the old parsers this one replaced agreed with the

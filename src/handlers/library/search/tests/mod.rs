@@ -1,10 +1,9 @@
-use sqlx::SqlitePool;
-
 use super::super::reconcile::maybe_hydrate_cumulative_offset;
 
 use crate::models::{episode_tags, grabbed_torrents, series};
 use crate::services::anilist;
-use crate::services::auto_expand::{AutoExpandGrabContext, expand_from_files};
+use crate::services::auto_expand::{self, AutoExpandGrabContext, expand_from_files};
+use crate::services::source_ffprobe;
 
 fn empty_anime_detail(id: i64, title_english: &str) -> anilist::AnimeDetail {
     anilist::AnimeDetail {
@@ -46,6 +45,49 @@ fn test_grab_ctx() -> AutoExpandGrabContext {
     }
 }
 
+/// SABnzbd lists a queued job's posted files, par2 first, so a route made
+/// from that list would name other files than the unpacked folder holds. A
+/// usenet pack is not routed before its import, and nothing waits on it.
+#[tokio::test]
+async fn a_usenet_pack_is_not_expanded_from_the_queue() {
+    use crate::services::download_client::{DownloadClient, sabnzbd::SabClient};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::query_param};
+
+    let db = crate::test_support::in_memory_pool().await;
+    let series_id = crate::test_support::seed_series(&db, 101338, "Show Title II").await;
+    let server = MockServer::start().await;
+    let posted = |name: &str| serde_json::json!({"filename": name, "mb": "0.05", "mbleft": "0.05"});
+    Mock::given(query_param("mode", "get_files"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "files": [posted("pack.par2"), posted("[Group] Show Title - 13.mkv")]
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let client: std::sync::Arc<dyn DownloadClient> =
+        std::sync::Arc::new(SabClient::new(&server.uri(), "", "key", "anime"));
+
+    let added = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        auto_expand::expand_when_listed(
+            &db,
+            client,
+            "81444f9d-0358-40cd-b4a7-3ba5fd41d23e",
+            &empty_anime_detail(101338, "Show Title II"),
+            series_id,
+            &[1, 2],
+            1,
+            "[Group] Show Title II + III [1080p]",
+            &test_grab_ctx(),
+        ),
+    )
+    .await
+    .expect("nothing to wait for");
+
+    assert_eq!(added, 0);
+    server.verify().await;
+}
+
 fn related_entry(id: i64, title_english: &str, episodes: Option<i32>) -> anilist::RelatedEntry {
     anilist::RelatedEntry {
         id,
@@ -69,10 +111,7 @@ fn related_entry(id: i64, title_english: &str, episodes: Option<i32>) -> anilist
 /// route row per series.
 #[tokio::test]
 async fn auto_expand_routes_sibling_and_parent_files() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (parent_id, _) = series::upsert(
         &db,
@@ -167,10 +206,7 @@ async fn auto_expand_routes_sibling_and_parent_files() {
 /// and its route stores the arc-local 1..=7 with offset 13.
 #[tokio::test]
 async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (parent_id, _) = series::upsert(
         &db,
@@ -306,10 +342,7 @@ async fn auto_expand_persists_episode_offset_for_absolute_numbered_batch() {
 /// No sibling in the file list: no series added, no route written.
 #[tokio::test]
 async fn auto_expand_noop_when_no_siblings_detected() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (parent_id, _) = series::upsert(
         &db,
@@ -378,10 +411,7 @@ async fn auto_expand_noop_when_no_siblings_detected() {
 /// A wrong gate would reach the network and fail.
 #[tokio::test]
 async fn cumulative_hydration_skips_movie_only_prequel() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -426,10 +456,7 @@ async fn cumulative_hydration_skips_movie_only_prequel() {
 /// A series with an offset already is not hydrated again.
 #[tokio::test]
 async fn cumulative_hydration_skips_already_populated_series() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     let (series_id, _) = series::upsert(
         &db,
@@ -486,10 +513,7 @@ async fn cumulative_hydration_skips_already_populated_series() {
 /// SPECIAL).
 #[tokio::test]
 async fn cumulative_hydration_takes_the_anime_relations_rule_first() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     // Attack on Titan Season 2: `16498:26-37 -> 20958:1-12`.
     let (series_id, _) = series::upsert(
@@ -538,14 +562,12 @@ async fn cumulative_hydration_takes_the_anime_relations_rule_first() {
 
 /// JoJo Part 3's 48-episode BD pack, numbered straight through, with
 /// Egypt-hen as Stardust Crusaders' sibling. Its one-token subtitle can't
-/// match, so the title-prefix fallback finds it: files E25-E48 route to
-/// it at offset 24 with their tag and history rows, E01-E24 to the parent.
+/// match, so the numbers tell it, and at the import how long the files are:
+/// E25-E48 route to it at offset 24 with their tag and history rows, E01-E24
+/// to the parent.
 #[tokio::test]
 async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     // Parent: JoJo Stardust Crusaders (24 eps).
     let (parent_id, _) = series::upsert(
@@ -585,11 +607,13 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
     let mut parent_detail =
         empty_anime_detail(20899, "JoJo's Bizarre Adventure: Stardust Crusaders");
     parent_detail.episodes = Some(24);
-    parent_detail.relations.push(related_entry(
+    let mut sequel = related_entry(
         22663,
         "JoJo's Bizarre Adventure: Stardust Crusaders - Egypt-hen",
         Some(24),
-    ));
+    );
+    sequel.relation_type = "SEQUEL".to_string();
+    parent_detail.relations.push(sequel);
 
     // 48 absolute-numbered files (E01..E48).
     let filenames: Vec<String> = (1..=48)
@@ -602,17 +626,49 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
         .collect();
 
     let grab_ctx = test_grab_ctx();
+    let title = "[Group] JoJo P3 BD 48ep";
+    let covered: Vec<i32> = (1..=48).collect();
+    let mut egypt = empty_anime_detail(22663, "Egypt-hen");
+    egypt.duration = Some(24);
+    crate::models::metadata_cache::upsert_provider(&db, 22663, None, &egypt)
+        .await
+        .unwrap();
     let added = expand_from_files(
         &db,
         &filenames,
         &parent_detail,
         parent_id,
-        &(1..=48).collect::<Vec<_>>(),
+        &covered,
         grab_id,
-        "[Group] JoJo P3 BD 48ep",
+        title,
         &grab_ctx,
     )
     .await;
+    assert_eq!(added, 0, "how long the files are is not known yet");
+
+    let folder = tempfile::TempDir::new().unwrap();
+    for name in &filenames {
+        std::fs::write(folder.path().join(name), name).unwrap();
+    }
+    let tools = tempfile::TempDir::new().unwrap();
+    let ffprobe = source_ffprobe::program_saying(tools.path(), 1420);
+    let none_routed = Default::default();
+    let import = auto_expand::expand_from_files_at_import(
+        &db,
+        &filenames,
+        &filenames,
+        &parent_detail,
+        parent_id,
+        &covered,
+        grab_id,
+        title,
+        title,
+        &grab_ctx,
+        crate::services::numbering::Numbering::relative(),
+        folder.path().to_str().unwrap(),
+        &none_routed,
+    );
+    let added = source_ffprobe::with_test_program(&ffprobe, import).await;
 
     assert_eq!(added, 1, "one new sibling (Egypt-hen) expected");
 
@@ -671,10 +727,7 @@ async fn auto_expand_jojo_part3_48ep_pack_maps_all_episodes() {
 /// files. The sibling still gets its 7 at offset 13, and the parent all 13.
 #[tokio::test]
 async fn auto_expand_owari_bd_split_with_anilist_count_mismatch() {
-    let db = SqlitePool::connect("sqlite::memory:")
-        .await
-        .expect("in-memory sqlite");
-    crate::models::migrate(&db).await.expect("migrate");
+    let db = crate::test_support::in_memory_pool().await;
 
     // AniList's count (12), not the BD's (13).
     let (parent_id, _) = series::upsert(
@@ -813,6 +866,23 @@ mod pure_helpers {
         detail.title_romaji = String::new();
         assert_eq!(display_title_for_progress(&detail), "");
     }
+
+    /// A hash on the release (a page opened before an update still posts
+    /// one) does not make a usenet client's grab a narrowing one.
+    #[test]
+    fn only_a_torrent_client_narrows_a_release() {
+        use crate::services::download_client::{qbittorrent::QbitClient, sabnzbd::SabClient};
+        use crate::services::grab_narrowing::narrows_to_series;
+
+        let hash = "bff4afebcd50c21949ed6a06323d2120c649bd82";
+        let qbit = QbitClient::new("http://q", "", "", "ryokan");
+        let sab = SabClient::new("http://s", "", "key", "ryokan");
+        let subtitled = empty_anime_detail(1, "Mirror Show: Second Journey");
+
+        assert!(narrows_to_series(&qbit, hash, &subtitled));
+        assert!(!narrows_to_series(&qbit, "", &subtitled));
+        assert!(!narrows_to_series(&sab, hash, &subtitled));
+    }
 }
 
 // ── series_still_in_library ──────────────────────────────────────────
@@ -850,23 +920,20 @@ mod cascade_stop_tests {
     #[tokio::test]
     async fn none_series_id_short_circuits_to_true() {
         // A search with no series bound always goes on.
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         assert!(series_still_in_library(&db, None).await);
     }
 
     #[tokio::test]
     async fn present_series_returns_true() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let id = seed_series(&db, 12345, "Test Show").await;
         assert!(series_still_in_library(&db, Some(id)).await);
     }
 
     #[tokio::test]
     async fn removed_series_returns_false_so_loop_breaks() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         let id = seed_series(&db, 12345, "Removed Show").await;
         series::remove(&db, id).await.expect("remove");
         assert!(!series_still_in_library(&db, Some(id)).await);
@@ -874,8 +941,7 @@ mod cascade_stop_tests {
 
     #[tokio::test]
     async fn nonexistent_series_id_returns_false() {
-        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
-        crate::models::migrate(&db).await.unwrap();
+        let db = crate::test_support::in_memory_pool().await;
         assert!(!series_still_in_library(&db, Some(999_999)).await);
     }
 }
@@ -901,6 +967,7 @@ mod handler_endpoints {
 
     fn empty_search_result(title: &str, info_hash: &str) -> SearchResult {
         SearchResult {
+            usenet: None,
             match_provenance: None,
             title: title.into(),
             link: String::new(),
@@ -1019,6 +1086,7 @@ mod handler_endpoints {
         use askama::Template;
 
         let row = |title: &str, identity: Option<IdentityNote>| SearchResult {
+            usenet: None,
             match_provenance: Some(MatchProvenance {
                 phase: MatchPhase::Primary,
                 kind: MatchKind::Verbatim,
@@ -1089,6 +1157,7 @@ mod handler_endpoints {
         use askama::Template;
 
         let row = |title: &str, group: &str| SearchResult {
+            usenet: None,
             group: group.into(),
             ..empty_search_result(title, "")
         };
@@ -1117,6 +1186,71 @@ mod handler_endpoints {
         assert!(html.contains("title=\"Blocked group: GroupC."), "{html}");
     }
 
+    /// A torrent whose indexer states no seeder count, or a Usenet
+    /// release, shows a dash and hands the picker no count. A count of 0
+    /// is shown as one.
+    #[test]
+    fn interactive_partial_shows_an_unknown_seeder_count_as_a_dash() {
+        use crate::services::scoring::score_indexer_result;
+        use askama::Template;
+
+        let render = |has_peers| {
+            let mut row = empty_search_result("[Group] Death Note - 05 (BD 1080p).mkv", "");
+            row.score_breakdown = score_indexer_result(&row, &Default::default(), has_peers).1;
+            super::super::interactive::test_helpers::build_partial_for_test(
+                vec![row],
+                Some(5),
+                false,
+            )
+            .render()
+            .expect("partial renders")
+        };
+        let unknown = render(false);
+        assert!(
+            unknown.contains("title=\"No seeder count from this indexer\">-</span>"),
+            "{unknown}"
+        );
+        assert!(!unknown.contains("seed-count"), "{unknown}");
+        assert!(unknown.contains("seeders&#34;:null"), "{unknown}");
+        let none = render(true);
+        assert!(
+            none.contains("<span class=\"seed-count\">0</span>"),
+            "{none}"
+        );
+        assert!(none.contains("seeders&#34;:0"), "{none}");
+    }
+
+    /// So does a dub while subs are preferred, and only then.
+    #[test]
+    fn interactive_partial_marks_a_dub_when_subs_are_preferred() {
+        use askama::Template;
+
+        for prefer_subs in [true, false] {
+            let cfg = crate::models::config::Config {
+                prefer_subs,
+                ..Default::default()
+            };
+            let filter = crate::services::group_filter::GroupFilter::new(&cfg, "");
+            let html = super::super::interactive::test_helpers::build_filtered_partial_for_test(
+                vec![
+                    empty_search_result("[GroupA] Show - 01 [Dual Audio]", ""),
+                    empty_search_result("[GroupA] Show - 01 [English Dub]", ""),
+                ],
+                &filter,
+            )
+            .render()
+            .expect("partial renders");
+            let marked = usize::from(prefer_subs);
+            assert_eq!(html.matches(">dub only<").count(), marked, "{html}");
+            assert_eq!(
+                html.matches("title=\"Dub without the original audio")
+                    .count(),
+                marked,
+                "{html}"
+            );
+        }
+    }
+
     // ─── Interactive-search partial render ──────────────────────
 
     /// Each field reaches the rendered row, and `data-result` parses back
@@ -1128,6 +1262,7 @@ mod handler_endpoints {
         use askama::Template;
 
         let mut hit = SearchResult {
+            usenet: None,
             match_provenance: None,
             title: "[Group] Show - 03 [BD 1080p].mkv".into(),
             link: "https://nyaa.example/view/42".into(),
@@ -1366,7 +1501,7 @@ mod handler_endpoints {
             .await
             .unwrap();
 
-        let library = super::super::LibraryIds::load(&db).await;
+        let library = super::super::LibraryIds::load(&db, &[]).await;
         let html = super::super::build_search_results_partial(
             vec![
                 entry(21, None, "Tracked", "al"),
@@ -1413,6 +1548,54 @@ mod handler_endpoints {
         );
     }
 
+    /// A MAL-only series of an entry AniList splits is neither part, so
+    /// each part can be added.
+    #[tokio::test]
+    async fn a_part_of_a_split_mal_entry_can_be_added_beside_the_mal_series() {
+        let db = crate::test_support::in_memory_pool().await;
+        let id = crate::test_support::seed_series(&db, -61469, "Steel Ball Run").await;
+        sqlx::query("UPDATE series SET mal_id = 61469 WHERE id = ?")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let part = |anilist_id: i64| crate::services::anilist::AnimeEntry {
+            id: anilist_id,
+            id_mal: Some(61469),
+            title_romaji: "STEEL BALL RUN 1st STAGE".into(),
+            title_english: String::new(),
+            title_native: String::new(),
+            cover_url: String::new(),
+            format: "ONA".into(),
+            status: "FINISHED".into(),
+            status_display: String::new(),
+            episodes: Some(1),
+            season_year: None,
+            source: "al".into(),
+            average_score: None,
+        };
+        let found = |library: super::super::LibraryIds, anilist_id| library.find(&part(anilist_id));
+
+        let both = [part(190327), part(210482)];
+        for part in &both {
+            let seen = super::super::LibraryIds::load(&db, &both).await;
+            assert_eq!(seen.find(part), None, "both are in the results");
+        }
+        let before = super::super::LibraryIds::load(&db, &both[..1]).await;
+        assert_eq!(found(before, 190327), Some(id), "no split known yet");
+        let row = crate::models::series::get_by_id(&db, id)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::models::mal_entry_titles::mark_split(&db, &row)
+            .await
+            .unwrap();
+        let after = super::super::LibraryIds::load(&db, &[]).await;
+        assert_eq!(found(after, 190327), None);
+        let after = super::super::LibraryIds::load(&db, &[]).await;
+        assert_eq!(found(after, -61469), Some(id), "the MAL result is this row");
+    }
+
     /// AniList splits some MAL entries in two: one part in the library
     /// must not mark the other "In library". A MAL-sourced result, with
     /// only its MAL id, still finds the row that holds it.
@@ -1443,7 +1626,7 @@ mod handler_endpoints {
             .execute(&db)
             .await
             .unwrap();
-        let library = super::super::LibraryIds::load(&db).await;
+        let library = super::super::LibraryIds::load(&db, &[]).await;
 
         let html = super::super::build_search_results_partial(
             vec![
@@ -1633,12 +1816,15 @@ mod handler_endpoints {
     /// a no-op.
     struct GrabRecordingClient {
         add_calls: Mutex<Vec<(String, String)>>, // (url, info_hash)
+        /// How long an add takes to be answered.
+        add_takes: std::time::Duration,
     }
 
     impl GrabRecordingClient {
         fn new() -> Self {
             Self {
                 add_calls: Mutex::new(Vec::new()),
+                add_takes: std::time::Duration::ZERO,
             }
         }
         fn add_calls(&self) -> Vec<(String, String)> {
@@ -1647,10 +1833,7 @@ mod handler_endpoints {
     }
 
     #[async_trait]
-    impl crate::services::download_client::DownloadClient for GrabRecordingClient {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
+    impl crate::test_support::FakeClient for GrabRecordingClient {
         async fn add_torrent(
             &self,
             url: &str,
@@ -1660,46 +1843,8 @@ mod handler_endpoints {
                 .lock()
                 .unwrap()
                 .push((url.to_string(), info_hash.to_string()));
+            tokio::time::sleep(self.add_takes).await;
             Ok(crate::services::download_client::AddOutcome::Added)
-        }
-        async fn add_torrent_with_file_filter(
-            &self,
-            _url: &str,
-            _hash: &str,
-            _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-        ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
-            Ok(crate::services::download_client::SelectiveOutcome::FullDownload)
-        }
-        async fn list_scoped(
-            &self,
-        ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(
-            &self,
-            _hash: &str,
-        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
         }
     }
 
@@ -1787,6 +1932,191 @@ mod handler_endpoints {
         .await
         .unwrap();
         assert_eq!(tag_count, 1);
+    }
+
+    /// The page is closed while the client is still taking the release.
+    /// The grab is recorded all the same: its episodes, their tags and
+    /// what follows the add.
+    #[tokio::test]
+    async fn a_grab_is_recorded_though_its_page_leaves_during_the_add() {
+        use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+        use axum::extract::{Json, Path, State};
+
+        for batch in [false, true] {
+            let db = in_memory_pool().await;
+            let anilist_id: i64 = 801;
+            let series_id = seed_series(&db, anilist_id, "Grab Show").await;
+            let mut detail = empty_anime_detail(anilist_id, "Grab Show");
+            detail.episodes = Some(3);
+            crate::models::metadata_cache::upsert(&db, series_id, anilist_id, None, &detail)
+                .await
+                .unwrap();
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(GrabRecordingClient {
+                add_takes: std::time::Duration::from_millis(300),
+                ..GrabRecordingClient::new()
+            });
+            install_grab_pool(
+                &state,
+                client.clone() as Arc<dyn crate::services::download_client::DownloadClient>,
+            )
+            .await;
+            let hash = "0123456789abcdef0123456789abcdef01234567";
+            let body = serde_json::json!({
+                "url": format!("magnet:?xt=urn:btih:{hash}"),
+                "title": if batch {
+                    "[Group] Grab Show - 01-03 (1080p) [WEB]"
+                } else {
+                    "[Group] Grab Show - 03 (1080p) [WEB].mkv"
+                },
+                "group": "Group",
+                "resolution": "1080p",
+                "info_hash": hash,
+            });
+
+            let page = async {
+                if batch {
+                    super::super::grab::grab_batch_result(
+                        State(state.clone()),
+                        Path(anilist_id),
+                        Json(body),
+                    )
+                    .await
+                } else {
+                    super::super::grab::grab_interactive_result(
+                        State(state.clone()),
+                        Path((anilist_id, 3_i32)),
+                        Json(body),
+                    )
+                    .await
+                }
+            };
+            let cut = tokio::time::timeout(std::time::Duration::from_millis(150), page).await;
+            assert!(cut.is_err(), "the add had not answered yet");
+            assert_eq!(client.add_calls().len(), 1);
+
+            let wanted: Vec<i32> = if batch { vec![1, 2, 3] } else { vec![3] };
+            let mut tagged: Vec<i32> = Vec::new();
+            for _ in 0..200 {
+                tagged = sqlx::query_scalar(
+                    "SELECT episode_number FROM episode_quality_tags \
+                     WHERE series_id = ? AND state = 'grabbed' ORDER BY episode_number",
+                )
+                .bind(series_id)
+                .fetch_all(&db)
+                .await
+                .unwrap();
+                if tagged == wanted {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(tagged, wanted, "batch={batch}");
+            let grab = crate::models::grabbed_torrents::get_all_pending(&db)
+                .await
+                .unwrap();
+            assert_eq!(grab.len(), 1);
+            assert_eq!(grab[0].episode_numbers, wanted, "batch={batch}");
+        }
+    }
+
+    /// A release that is downloading is picked again, from a source that
+    /// routes elsewhere. The grab joins the download in the client that has
+    /// it. Sent to its source's own client, the release would download
+    /// there a second time with no row, never imported or removed.
+    #[tokio::test]
+    async fn a_second_grab_of_a_downloading_release_is_sent_to_the_client_that_has_it() {
+        use crate::test_support::{
+            build_test_app_state, in_memory_pool, seed_grabbed_torrent, seed_series,
+        };
+        use axum::extract::{Json, Path, State};
+
+        let db = in_memory_pool().await;
+        let series_id = seed_series(&db, 808, "Grab Show").await;
+        let detail = empty_anime_detail(808, "Grab Show");
+        crate::models::metadata_cache::upsert(&db, series_id, 808, None, &detail)
+            .await
+            .unwrap();
+        for (id, name) in [(1, "Main"), (2, "Seedbox")] {
+            sqlx::query(
+                "INSERT INTO download_clients (id, name, kind, url) \
+                 VALUES (?, ?, 'qbittorrent', 'http://client')",
+            )
+            .bind(id)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        let state = build_test_app_state(db.clone(), None);
+        let main = Arc::new(GrabRecordingClient::new());
+        let seedbox = Arc::new(GrabRecordingClient::new());
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let install = async |with_seedbox: bool| {
+            let mut pool = crate::DownloadClientPool {
+                clients: [(1, main.clone() as _)].into(),
+                default_torrent_id: Some(1),
+                default_usenet_id: None,
+            };
+            if with_seedbox {
+                pool.clients.insert(2, seedbox.clone() as _);
+            }
+            *state.download_clients.write().await = Arc::new(pool);
+        };
+        let title = "[Group] Grab Show - 03-04 (1080p) [WEB].mkv";
+        let grab = seed_grabbed_torrent(&db, series_id, hash, title, &[3]).await;
+        crate::models::grabbed_torrents::set_download_client(&db, grab, Some(2))
+            .await
+            .unwrap();
+        let body = serde_json::json!({
+            "url": format!("magnet:?xt=urn:btih:{hash}"),
+            "title": title,
+            "info_hash": hash,
+        });
+
+        // From Nyaa this time, whose client is the default.
+        install(true).await;
+        let single = super::super::grab::grab_interactive_result(
+            State(state.clone()),
+            Path((808, 4)),
+            Json(body.clone()),
+        )
+        .await
+        .expect("joins the download");
+        let batch = super::super::grab::grab_batch_result(
+            State(state.clone()),
+            Path(808),
+            Json(body.clone()),
+        )
+        .await
+        .expect("joins the download");
+        assert_eq!(single.0["already_in"], "Seedbox");
+        assert_eq!(batch.0["already_in"], "Seedbox");
+        assert!(main.add_calls().is_empty(), "{:?}", main.add_calls());
+        let rows: Vec<(i64, i64)> =
+            sqlx::query_as("SELECT id, download_client_id FROM grabbed_torrents")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(rows, [(grab, 2)]);
+
+        // Turned off, that client still has the download.
+        sqlx::query("UPDATE download_clients SET enabled = 0 WHERE id = 2")
+            .execute(&db)
+            .await
+            .unwrap();
+        install(false).await;
+        let (status, why) = super::super::grab::grab_interactive_result(
+            State(state.clone()),
+            Path((808, 4)),
+            Json(body),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(why.contains("already downloading in Seedbox"), "{why}");
+        assert!(main.add_calls().is_empty(), "{:?}", main.add_calls());
     }
 
     /// A page open on a removed series sends its library id, which must
@@ -2126,6 +2456,126 @@ mod handler_endpoints {
         assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
     }
 
+    /// The database was busy when the second pick was to join. The answer
+    /// blames no other series, and the pick sent again joins.
+    #[tokio::test]
+    async fn a_pick_the_database_kept_from_joining_can_be_sent_again() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        let series_id = grab_fixture(&db, 813, "Joined Show").await;
+        let state = build_test_app_state(db.clone(), None);
+        install_grab_pool(&state, Arc::new(GrabRecordingClient::new())).await;
+        let _ = grab_shared_release(&state, 813, 1)
+            .await
+            .expect("first grab");
+        sqlx::query(
+            "CREATE TRIGGER busy BEFORE UPDATE OF episode_numbers ON grabbed_torrents \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let refused = grab_shared_release(&state, 813, 2).await;
+
+        let Err((status, message)) = refused else {
+            panic!("answered OK with the episode on no grab");
+        };
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!message.contains("another series"), "{message}");
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1]);
+
+        sqlx::query("DROP TRIGGER busy").execute(&db).await.unwrap();
+        let _ = grab_shared_release(&state, 813, 2)
+            .await
+            .expect("sent again");
+        let claimed: Vec<String> =
+            sqlx::query_scalar("SELECT episode_numbers FROM grabbed_torrents")
+                .fetch_all(&db)
+                .await
+                .unwrap();
+        assert_eq!(claimed, ["[1,2]"]);
+        assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
+    /// A pick sent while another connection holds the database, for the
+    /// whole grab or only from when the client is asked. With its row written
+    /// ahead, the grab is there and the answer is OK. With no row at all, the
+    /// answer blames no other series, and the pick sent again is saved.
+    #[tokio::test]
+    async fn a_pick_sent_to_a_locked_database_is_saved_or_can_be_sent_again() {
+        use crate::test_support::{build_test_app_state, lockable_pool};
+
+        for (batch, whole_grab) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("batch {batch}, locked for the whole grab {whole_grab}");
+            let dir = tempfile::TempDir::new().unwrap();
+            let db = lockable_pool(dir.path()).await;
+            grab_fixture(&db, 814, "Locked Show").await;
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(GrabRecordingClient {
+                add_takes: std::time::Duration::from_millis(300),
+                ..GrabRecordingClient::new()
+            });
+            install_grab_pool(&state, client.clone()).await;
+            let grab = || async {
+                if !batch {
+                    return grab_shared_release(&state, 814, 1).await;
+                }
+                super::super::grab::grab_batch_result(
+                    axum::extract::State(state.clone()),
+                    axum::extract::Path(814),
+                    axum::extract::Json(serde_json::json!({
+                        "url": format!("magnet:?xt=urn:btih:{SHARED_HASH}"),
+                        "title": "[Group] Locked Show - 01-03 (1080p)",
+                        "group": "Group",
+                        "resolution": "1080p",
+                        "info_hash": SHARED_HASH,
+                    })),
+                )
+                .await
+            };
+            let rows = || async {
+                sqlx::query_as::<_, (String, String)>(
+                    "SELECT state, episode_numbers FROM grabbed_torrents",
+                )
+                .fetch_all(&db)
+                .await
+                .unwrap()
+            };
+            let pending = |episodes: &str| [("pending".to_string(), episodes.to_string())];
+
+            if !whole_grab {
+                let lock = async {
+                    while client.add_calls().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    db.begin_with("BEGIN IMMEDIATE").await.unwrap()
+                };
+                let (answer, writer) = tokio::join!(grab(), lock);
+                writer.rollback().await.unwrap();
+                assert!(answer.is_ok(), "{case}: {answer:?}");
+                // An empty list imports every file by its name.
+                assert_eq!(rows().await, pending("[]"), "{case}");
+                continue;
+            }
+            let writer = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let answer = grab().await;
+            writer.rollback().await.unwrap();
+            let Err((status, message)) = answer else {
+                panic!("{case}: answered OK with no grab");
+            };
+            assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(message.contains("Grab it again"), "{case}: {message}");
+            assert_eq!(client.add_calls().len(), 1, "{case}");
+            assert_eq!(rows().await, [], "{case}");
+
+            assert!(grab().await.is_ok(), "{case}: sent again");
+            let episodes = if batch { "[1,2,3]" } else { "[1]" };
+            assert_eq!(rows().await, pending(episodes), "{case}");
+        }
+    }
+
     #[tokio::test]
     async fn a_release_downloading_for_another_series_is_not_answered_with_ok() {
         // The same release grabbed on a second series while it
@@ -2170,6 +2620,11 @@ mod handler_endpoints {
         plain: Mutex<Vec<String>>,
         selective: Mutex<Vec<String>>,
         urls: Mutex<Vec<String>>,
+        /// The hashes it holds, with or without Ryokan's label. `None`
+        /// while it can't list them.
+        holds: Mutex<Option<Vec<String>>>,
+        /// How long an add takes. The torrent is there once it answers.
+        add_takes: std::time::Duration,
     }
 
     impl AddRecorder {
@@ -2179,20 +2634,37 @@ mod handler_endpoints {
                 self.selective.lock().unwrap().len(),
             )
         }
+
+        fn holding(hashes: &[&str]) -> Self {
+            Self {
+                holds: Mutex::new(Some(hashes.iter().map(|h| h.to_string()).collect())),
+                ..Default::default()
+            }
+        }
+
+        async fn take(&self, url: &str, hash: &str) {
+            self.urls.lock().unwrap().push(url.to_string());
+            tokio::time::sleep(self.add_takes).await;
+            if let Some(held) = self.holds.lock().unwrap().as_mut() {
+                held.push(hash.to_string());
+            }
+        }
+
+        /// Removed in the client's own UI.
+        fn lose_everything(&self) {
+            *self.holds.lock().unwrap() = Some(Vec::new());
+        }
     }
 
     #[async_trait]
-    impl crate::services::download_client::DownloadClient for AddRecorder {
-        async fn test(&self) -> Result<String, String> {
-            Ok("mock".into())
-        }
+    impl crate::test_support::FakeClient for AddRecorder {
         async fn add_torrent(
             &self,
             url: &str,
             hash: &str,
         ) -> Result<crate::services::download_client::AddOutcome, String> {
             self.plain.lock().unwrap().push(hash.to_string());
-            self.urls.lock().unwrap().push(url.to_string());
+            self.take(url, hash).await;
             Ok(crate::services::download_client::AddOutcome::Added)
         }
         async fn add_torrent_with_file_filter(
@@ -2202,39 +2674,18 @@ mod handler_endpoints {
             _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
         ) -> Result<crate::services::download_client::SelectiveOutcome, String> {
             self.selective.lock().unwrap().push(hash.to_string());
-            self.urls.lock().unwrap().push(url.to_string());
+            self.take(url, hash).await;
             Ok(crate::services::download_client::SelectiveOutcome::Filtered(vec![0]))
         }
-        async fn list_scoped(
+        async fn list_all(
             &self,
         ) -> Result<Vec<crate::services::download_client::DownloadItem>, String> {
-            Ok(vec![])
-        }
-        async fn get_files(
-            &self,
-            _hash: &str,
-        ) -> Result<Vec<crate::services::download_client::DownloadFile>, String> {
-            Ok(vec![])
-        }
-        async fn pause(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn resume(&self, _hash: &str) -> Result<(), String> {
-            Ok(())
-        }
-        async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-            Ok(())
-        }
-        async fn set_file_wanted(
-            &self,
-            _hash: &str,
-            _files: &[usize],
-            _wanted: bool,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        fn sonarr_impl_name(&self) -> &'static str {
-            "QBittorrent"
+            let held = self.holds.lock().unwrap().clone();
+            Ok(held
+                .ok_or("not answering")?
+                .iter()
+                .map(|hash| crate::test_support::seeding_item(hash))
+                .collect())
         }
     }
 
@@ -2289,6 +2740,183 @@ mod handler_endpoints {
 
         assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
         assert_eq!(grabbed_tag_episodes(&db, series_id).await, vec![1, 2]);
+    }
+
+    /// [`grab_shared_release`] from the batch list.
+    async fn grab_shared_pack(
+        state: &crate::AppState,
+        anilist_id: i64,
+    ) -> Result<axum::response::Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+        super::super::grab::grab_batch_result(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(anilist_id),
+            axum::extract::Json(serde_json::json!({
+                "url": format!("magnet:?xt=urn:btih:{SHARED_HASH}"),
+                "title": "[Group] Collection Pack (1080p)",
+                "group": "Group",
+                "resolution": "1080p",
+                "info_hash": SHARED_HASH,
+                "size_bytes": 1_400_000_000_i64,
+            })),
+        )
+        .await
+    }
+
+    /// Past the seconds a torrent may take to show up in its client, and
+    /// well short of the minute after which the import pass ends the grab.
+    async fn age_grabs(db: &sqlx::SqlitePool) {
+        sqlx::query("UPDATE grabbed_torrents SET grabbed_at = datetime('now', '-8 seconds')")
+            .execute(db)
+            .await
+            .unwrap();
+    }
+
+    /// The state of every grab, oldest first.
+    async fn grab_states(db: &sqlx::SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT state FROM grabbed_torrents ORDER BY id")
+            .fetch_all(db)
+            .await
+            .unwrap()
+    }
+
+    /// The series' own pack, deleted in the client and picked again before
+    /// any import pass has noticed: a new grab, narrowed like the first.
+    #[tokio::test]
+    async fn a_pack_deleted_in_the_client_is_narrowed_when_grabbed_again() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        for as_batch in [true, false] {
+            let db = in_memory_pool().await;
+            let series_id = grab_fixture(&db, 826, "First Show Part 2").await;
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(AddRecorder::holding(&[]));
+            install_grab_pool(&state, client.clone()).await;
+            let grab = async || {
+                if as_batch {
+                    grab_shared_pack(&state, 826).await
+                } else {
+                    grab_shared_release(&state, 826, 1).await
+                }
+                .expect("grab")
+                .0
+            };
+
+            grab().await;
+            assert_eq!(client.asked(), (0, 1), "batch list: {as_batch}");
+            age_grabs(&db).await;
+            client.lose_everything();
+            let again = grab().await;
+
+            assert_eq!(
+                client.asked(),
+                (0, 2),
+                "batch list: {as_batch} (plain adds, selective adds)"
+            );
+            assert_eq!(again["selective_files"], serde_json::json!([0]));
+            assert_eq!(again["already_in"], serde_json::Value::Null);
+            assert_eq!(grab_states(&db).await, ["removed", "pending"]);
+            if !as_batch {
+                assert_eq!(grabbed_tag_episodes(&db, series_id).await, [1]);
+            }
+        }
+    }
+
+    /// A grab is ended only on its own client's word that the torrent is
+    /// gone: not when the list fails, not for a torrent still there with no
+    /// label or another one, not for a grab sent to another client.
+    #[tokio::test]
+    async fn a_grab_that_may_still_be_downloading_is_joined_when_grabbed_again() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        for (case, holds, stamped) in [
+            ("list fails", None, 1),
+            (
+                "not labeled Ryokan's",
+                Some(vec![SHARED_HASH.to_string()]),
+                1,
+            ),
+            ("another client", Some(Vec::new()), 2),
+        ] {
+            let db = in_memory_pool().await;
+            grab_fixture(&db, 827, "First Show Part 2").await;
+            let state = build_test_app_state(db.clone(), None);
+            let client = Arc::new(AddRecorder::holding(&[]));
+            install_grab_pool(&state, client.clone()).await;
+            let _ = grab_shared_pack(&state, 827).await.expect("first grab");
+            age_grabs(&db).await;
+            sqlx::query("UPDATE grabbed_torrents SET download_client_id = ?")
+                .bind(stamped)
+                .execute(&db)
+                .await
+                .unwrap();
+            *client.holds.lock().unwrap() = holds;
+
+            let _ = grab_shared_pack(&state, 827).await.expect("second grab");
+
+            assert_eq!(client.asked(), (1, 1), "{case}");
+            assert_eq!(grab_states(&db).await, ["pending"], "{case}");
+        }
+    }
+
+    /// The page reloaded and the pack picked again while its client is still
+    /// being asked for it: the torrent is not there yet, and not lost.
+    #[tokio::test]
+    async fn a_grab_its_client_has_not_answered_yet_is_not_lost() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 828, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder {
+            add_takes: std::time::Duration::from_millis(500),
+            ..AddRecorder::holding(&[])
+        });
+        install_grab_pool(&state, client.clone()).await;
+
+        let first = tokio::spawn({
+            let state = state.clone();
+            async move { grab_shared_pack(&state, 828).await.map(|answer| answer.0) }
+        });
+        while client.asked() == (0, 0) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        age_grabs(&db).await;
+        let again = grab_shared_pack(&state, 828).await.expect("second grab");
+
+        assert_eq!(first.await.unwrap().expect("first grab")["ok"], true);
+        assert_eq!(again.0["ok"], true);
+        assert_eq!(client.asked(), (1, 1), "(plain adds, selective adds)");
+        assert_eq!(grab_states(&db).await, ["pending"]);
+    }
+
+    /// The pack of another series, deleted in the client a moment ago and
+    /// picked for a series that takes it whole: refused before the client is
+    /// asked, or all of it would download under the other series' grab.
+    #[tokio::test]
+    async fn a_refused_grab_brings_no_deleted_pack_back() {
+        use crate::test_support::{build_test_app_state, in_memory_pool};
+
+        let db = in_memory_pool().await;
+        grab_fixture(&db, 829, "First Show").await;
+        grab_fixture(&db, 830, "First Show Part 2").await;
+        let state = build_test_app_state(db.clone(), None);
+        let client = Arc::new(AddRecorder::holding(&[]));
+        install_grab_pool(&state, client.clone()).await;
+        let _ = grab_shared_pack(&state, 830).await.expect("first grab");
+        age_grabs(&db).await;
+        client.lose_everything();
+
+        for refused in [
+            grab_shared_pack(&state, 829).await,
+            grab_shared_release(&state, 829, 1).await,
+        ] {
+            assert_eq!(
+                refused.err().map(|(status, _)| status),
+                Some(axum::http::StatusCode::CONFLICT)
+            );
+        }
+        assert_eq!(client.asked(), (0, 1), "(plain adds, selective adds)");
+        assert_eq!(grab_states(&db).await, ["pending"]);
     }
 
     /// A grab that narrows a pack sends the `.torrent` link the page
@@ -2502,6 +3130,7 @@ mod handler_endpoints {
             priority: 25,
             enabled: true,
             is_private_tracker: false,
+            whole_torrents: false,
             seed_ratio: None,
             seed_time_minutes: None,
             min_seeders: 0,

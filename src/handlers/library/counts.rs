@@ -43,7 +43,7 @@ impl LibraryCounts {
             media::scan_series_folders_batch(media_root, folders),
             local_metadata::aired_episode_counts(db),
             episode_tags::active_states_all_series(db),
-            monitoring::get_monitored_all_series(db),
+            monitoring::get_grabbable_all_series(db),
         );
         let totals: HashMap<i64, i64> = library
             .iter()
@@ -56,7 +56,7 @@ impl LibraryCounts {
         // A just-aired episode has no monitor row yet. Create it, as the
         // Wanted page does, so the card counts it as missing.
         if monitoring_service::ensure_rows_for_aired(db, library, &aired).await > 0 {
-            monitored = monitoring::get_monitored_all_series(db)
+            monitored = monitoring::get_grabbable_all_series(db)
                 .await
                 .unwrap_or(monitored);
         }

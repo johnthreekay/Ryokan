@@ -27,6 +27,15 @@ async fn stage_restore(
     super::stage_restore(db, paths, backup_dir, upload).await
 }
 
+async fn run_to_folder(
+    db: &SqlitePool,
+    paths: &BackupPaths,
+    cfg: &Config,
+) -> Result<FolderRun, BackupError> {
+    let _serial = SERIAL.lock().await;
+    super::run_to_folder(db, paths, cfg).await
+}
+
 /// A data dir laid out like a real install: a key file and an artwork
 /// dir; the database is created by [`pool_at`].
 fn temp_paths(tag: &str) -> BackupPaths {
@@ -44,14 +53,30 @@ fn temp_paths(tag: &str) -> BackupPaths {
     }
 }
 
-/// A migrated pool at `paths.db_path`. File-backed: `VACUUM INTO` writes
+/// A database at `paths.db_path`. File-backed: `VACUUM INTO` writes
 /// nothing for sqlx's shared in-memory database.
 async fn pool_at(paths: &BackupPaths) -> SqlitePool {
-    let pool = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", paths.db_path.display()))
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&paths.db_path)
+        .create_if_missing(true)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Off);
+    let pool = SqlitePool::connect_with(options)
         .await
         .expect("open file db");
-    crate::models::migrate(&pool).await.expect("migrate");
+    crate::test_support::load_schema(&pool).await;
     pool
+}
+
+/// Fill the log with more rows than a sanitized backup keeps.
+async fn write_too_many_logs(db: &SqlitePool) {
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) \
+         INSERT INTO logs (level, category, message) SELECT 'info', 'system', 'row ' || i FROM n",
+    )
+    .bind(SANITIZED_LOG_ROWS + 50)
+    .execute(db)
+    .await
+    .unwrap();
 }
 
 fn cleanup(paths: &BackupPaths) {
@@ -167,13 +192,7 @@ async fn artwork_is_included_only_on_request() {
 async fn sanitized_backup_omits_key_and_hostname_and_trims_logs() {
     let paths = temp_paths("sanitized");
     let db = pool_at(&paths).await;
-    for i in 0..(SANITIZED_LOG_ROWS + 50) {
-        sqlx::query("INSERT INTO logs (level, category, message) VALUES ('info', 'system', ?)")
-            .bind(format!("row {i}"))
-            .execute(&db)
-            .await
-            .unwrap();
-    }
+    write_too_many_logs(&db).await;
     sqlx::query("INSERT INTO config (id, qbit_pass) VALUES (1, 'hunter2') ON CONFLICT(id) DO UPDATE SET qbit_pass = 'hunter2'")
         .execute(&db)
         .await
@@ -474,9 +493,9 @@ async fn a_backup_from_a_database_with_more_migrations_is_refused() {
     cleanup(&paths);
 }
 
-#[test]
-fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
-    let paths = temp_paths("apply");
+/// A live database with a WAL, and a restore staged over it. Returns the
+/// staged manifest and database.
+fn stage_by_hand(paths: &BackupPaths) -> (BackupManifest, Vec<u8>) {
     fs::write(&paths.db_path, b"OLD DATABASE").unwrap();
     fs::write(suffixed(&paths.db_path, "-wal"), b"old wal").unwrap();
     let pending = paths.pending_dir();
@@ -502,6 +521,14 @@ fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
     fs::write(pending.join("ryokan.db"), &staged_db).unwrap();
     fs::write(pending.join(".ryokan-key"), [9u8; 32]).unwrap();
     fs::write(pending.join("artwork/blobs/bb.jpg"), b"new art").unwrap();
+    (manifest, staged_db)
+}
+
+#[test]
+fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
+    let paths = temp_paths("apply");
+    let (manifest, staged_db) = stage_by_hand(&paths);
+    let pending = paths.pending_dir();
 
     let applied = apply_pending_restore(&paths)
         .expect("apply")
@@ -554,6 +581,54 @@ fn apply_pending_restore_swaps_files_and_keeps_the_previous_database() {
     // Nothing pending → nothing happens.
     assert!(apply_pending_restore(&paths).unwrap().is_none());
     cleanup(&paths);
+}
+
+/// Ryokan then starts on the database it had, which needs the key it had.
+#[cfg(unix)]
+#[test]
+fn a_restore_that_cannot_be_placed_changes_nothing() {
+    for (tag, staging_locked, staged_key, said) in [
+        ("key", true, true, "place restored key"),
+        ("db", true, false, "place restored database"),
+        ("wal", false, true, "ryokan.db-wal aside"),
+    ] {
+        let paths = temp_paths(&format!("unplaced-{tag}"));
+        let (_, staged_db) = stage_by_hand(&paths);
+        let pending = paths.pending_dir();
+        if !staged_key {
+            fs::remove_file(pending.join(".ryokan-key")).unwrap();
+        }
+        // Nothing leaves a folder that is not Ryokan's to write, and a file
+        // is not renamed onto a folder.
+        let mut _locked = None;
+        if staging_locked {
+            _locked = crate::test_support::LockedFolders::new(&[&pending]);
+            if _locked.is_none() {
+                cleanup(&paths);
+                continue;
+            }
+        } else {
+            let now = now_unix();
+            for second in now..now + 60 {
+                let aside = format!(".pre-restore-{second}-wal");
+                fs::create_dir(suffixed(&paths.db_path, &aside)).unwrap();
+            }
+        }
+
+        let err = apply_pending_restore(&paths).unwrap_err();
+
+        assert!(err.contains(said), "{tag}: {err}");
+        assert_eq!(fs::read(&paths.db_path).unwrap(), b"OLD DATABASE", "{tag}");
+        let wal = suffixed(&paths.db_path, "-wal");
+        assert_eq!(fs::read(wal).unwrap(), b"old wal", "{tag}");
+        assert_eq!(fs::read(&paths.key_path).unwrap(), [7u8; 32], "{tag}");
+        assert_eq!(fs::read(pending.join("ryokan.db")).unwrap(), staged_db);
+        if staged_key {
+            assert_eq!(fs::read(pending.join(".ryokan-key")).unwrap(), [9u8; 32]);
+        }
+        drop(_locked);
+        cleanup(&paths);
+    }
 }
 
 #[test]
@@ -961,21 +1036,8 @@ async fn snapshots_and_staged_files_are_owner_only() {
 async fn work_databases_open_under_a_data_dir_with_url_characters() {
     // A `sqlite://` URL would cut the path at `?` and decode `%41` to `A`.
     let paths = temp_paths("url?chars%41");
-    let db = SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&paths.db_path)
-            .create_if_missing(true),
-    )
-    .await
-    .expect("open file db");
-    crate::models::migrate(&db).await.expect("migrate");
-    for i in 0..(SANITIZED_LOG_ROWS + 5) {
-        sqlx::query("INSERT INTO logs (level, category, message) VALUES ('info', 'system', ?)")
-            .bind(format!("row {i}"))
-            .execute(&db)
-            .await
-            .unwrap();
-    }
+    let db = pool_at(&paths).await;
+    write_too_many_logs(&db).await;
 
     let out = paths.data_dir.join("out.tar.gz");
     create_backup(&db, &paths, BackupOptions::default(), &out)
@@ -1213,13 +1275,13 @@ async fn a_download_s_folder_lasts_as_long_as_its_answer() {
         work_dir_listing(&paths)
     );
 
-    // A socket in the artwork cache cannot be archived: the backup
-    // fails after the database and the key have been written.
+    // A cover that cannot be read fails the backup after the database and
+    // the key have been written. Root reads it all the same.
     #[cfg(unix)]
     {
-        let _socket =
-            std::os::unix::net::UnixListener::bind(paths.artwork_dir.join("blobs/odd.sock"))
-                .expect("a socket");
+        use std::os::unix::fs::PermissionsExt;
+        let cover = paths.artwork_dir.join("blobs/aa.jpg");
+        fs::set_permissions(&cover, fs::Permissions::from_mode(0o000)).unwrap();
         let failed = super::create_download(
             &db,
             &paths,
@@ -1230,7 +1292,8 @@ async fn a_download_s_folder_lasts_as_long_as_its_answer() {
             "ryokan-backup-2.tar.gz",
         )
         .await;
-        assert!(failed.is_err(), "a socket is not archived");
+        assert_eq!(failed.is_err(), fs::File::open(&cover).is_err());
+        drop(failed);
         assert!(
             work_dir_listing(&paths).is_empty(),
             "a download that failed halfway leaves nothing: {:?}",
@@ -1312,5 +1375,118 @@ fn a_stop_clears_the_backup_work_dir_and_leaves_the_staging_dir() {
     assert!(paths.key_path.is_file(), "nothing else in the data dir");
     // Nothing to clear is not an error.
     clear_backup_work_dir(&paths);
+    cleanup(&paths);
+}
+
+/// The backup folder inside the media root, with the library share not
+/// mounted: neither a scheduled backup nor the one before a restore makes
+/// the media root again on the local disk, where an import waiting for
+/// the share would then land.
+#[tokio::test]
+async fn a_backup_makes_no_missing_media_root() {
+    let paths = temp_paths("unmounted");
+    let db = pool_at(&paths).await;
+    let share = paths.data_dir.parent().unwrap().join("nas");
+    let media_root = share.join("anime");
+    let backup_dir = media_root.join("backups");
+    let cfg = Config {
+        media_root: media_root.display().to_string(),
+        backup_directory: backup_dir.display().to_string(),
+        ..Config::default()
+    };
+    config::save_config(&db, &cfg).await.unwrap();
+
+    let err = run_to_folder(&db, &paths, &cfg).await.unwrap_err();
+    assert!(
+        err.to_string().contains("neither is the media root"),
+        "{err}"
+    );
+    assert!(
+        !share.exists(),
+        "a scheduled backup made {}",
+        share.display()
+    );
+
+    // A download goes nowhere near the library.
+    let upload = paths.data_dir.join("upload.tar.gz");
+    create_backup(&db, &paths, BackupOptions::default(), &upload)
+        .await
+        .unwrap();
+    let err = stage_restore(&db, &paths, &backup_dir, &upload)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("neither is the media root"),
+        "{err}"
+    );
+    assert!(!share.exists(), "a restore made {}", share.display());
+    assert!(!paths.pending_dir().exists());
+
+    // The default folder is beside the database: made with the library away.
+    let beside = Config {
+        backup_directory: String::new(),
+        ..cfg.clone()
+    };
+    let run = run_to_folder(&db, &paths, &beside).await.unwrap();
+    assert!(run.dir.join(&run.file_name).is_file());
+    assert!(!share.exists());
+
+    // The share is back: the folder is made and the backup lands in it.
+    fs::create_dir_all(&media_root).unwrap();
+    let run = run_to_folder(&db, &paths, &cfg).await.unwrap();
+    assert!(backup_dir.join(&run.file_name).is_file());
+    cleanup(&paths);
+}
+
+/// The media root can be reached by another name than the backup folder's.
+#[cfg(unix)]
+#[test]
+fn a_backup_folder_reaching_the_media_root_through_a_link_is_inside_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The mount point is there and empty.
+    let mount = tmp.path().join("nas");
+    fs::create_dir(&mount).unwrap();
+    let link = tmp.path().join("media");
+    std::os::unix::fs::symlink(&mount, &link).unwrap();
+    for (dir, root) in [
+        (link.join("anime/backups"), mount.join("anime")),
+        (mount.join("anime/backups"), link.join("anime")),
+    ] {
+        let err = make_backup_dir(&dir, root.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("neither is the media root"), "{err}");
+        assert!(!mount.join("anime").exists());
+    }
+    // A folder that only starts with the same letters is not inside it.
+    let sibling = mount.join("anime-backups");
+    make_backup_dir(&sibling, mount.join("anime").to_str().unwrap()).unwrap();
+    assert!(sibling.is_dir());
+    assert!(!mount.join("anime").exists());
+}
+
+/// Some network and FUSE mounts answer with a size of zero, like `/proc`.
+/// That is no full disk.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_that_gives_no_size_has_no_known_free_space() {
+    assert_eq!(free_bytes(Path::new("/proc/self")), None);
+    assert!(free_bytes(&std::env::temp_dir()).is_some());
+}
+
+/// An error means nothing changed, the key of an install that had none
+/// included.
+#[cfg(unix)]
+#[test]
+fn a_restore_that_cannot_be_placed_leaves_no_key_behind() {
+    let paths = temp_paths("unplaced-no-key");
+    stage_by_hand(&paths);
+    fs::remove_file(&paths.key_path).unwrap();
+    let Some(locked) = crate::test_support::LockedFolders::new(&[&paths.pending_dir()]) else {
+        return;
+    };
+
+    let err = apply_pending_restore(&paths).unwrap_err();
+
+    assert!(!paths.key_path.exists(), "{err}");
+    drop(locked);
     cleanup(&paths);
 }

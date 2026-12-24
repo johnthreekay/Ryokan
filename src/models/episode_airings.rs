@@ -50,6 +50,19 @@ pub async fn upsert_for_series(
     tx.commit().await
 }
 
+/// When each episode the schedule lists for a series airs, in Unix seconds.
+pub async fn slots_of(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<std::collections::HashMap<i32, i64>, sqlx::Error> {
+    let rows: Vec<(i32, i64)> =
+        sqlx::query_as("SELECT episode, airing_at FROM episode_airings WHERE series_id = ?")
+            .bind(series_id)
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
 /// The highest episode the schedule lists for a series, aired or not.
 /// For a series with no episode count this is how far ahead its
 /// episodes are known.
@@ -88,6 +101,21 @@ pub async fn delete_unlisted(
         query = query.bind(episode);
     }
     Ok(query.execute(db).await?.rows_affected())
+}
+
+/// The last episode with a slot at or before `until`.
+pub async fn last_episode_by(
+    db: &SqlitePool,
+    series_id: i64,
+    until: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT MAX(episode) FROM episode_airings WHERE series_id = ? AND airing_at <= ?",
+    )
+    .bind(series_id)
+    .bind(until)
+    .fetch_one(db)
+    .await
 }
 
 /// Whether a series has a slot inside `from..to` (both exclusive).
@@ -149,10 +177,7 @@ pub async fn prune_older_than(db: &SqlitePool, older_than_unix: i64) -> Result<u
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    async fn pool() -> SqlitePool {
-        crate::test_support::in_memory_pool().await
-    }
+    use crate::test_support::in_memory_pool;
 
     async fn add_series(pool: &SqlitePool, anilist_id: i64, title: &str) -> i64 {
         sqlx::query_scalar::<_, i64>(
@@ -168,7 +193,7 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_inserts_then_overwrites_on_conflict() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let series_id = add_series(&pool, 1, "Test").await;
 
         let rows = vec![EpisodeAiring {
@@ -212,7 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn series_delete_cascades_to_airings() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         // FK enforcement is opt-in per-connection in SQLite.
         sqlx::query("PRAGMA foreign_keys = ON")
             .execute(&pool)
@@ -247,7 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn prune_drops_only_past_rows() {
-        let pool = pool().await;
+        let pool = in_memory_pool().await;
         let series_id = add_series(&pool, 1, "Test").await;
         upsert_for_series(
             &pool,

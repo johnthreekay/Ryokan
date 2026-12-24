@@ -312,6 +312,18 @@ pub(crate) fn is_ryokans(text: &[u8], root: &str, series: &Series) -> bool {
     })
 }
 
+/// Whether Ryokan may write an NFO at `path`: nothing is there, or its own
+/// ([`is_ryokans`]).
+pub(crate) async fn is_free_or_ryokans(path: &Path, root: &str, series: &Series) -> bool {
+    match tokio::fs::read(path).await {
+        Ok(text) => is_ryokans(&text, root, series),
+        Err(e) => {
+            e.kind() == std::io::ErrorKind::NotFound
+                && tokio::fs::symlink_metadata(path).await.is_err()
+        }
+    }
+}
+
 /// Files since the comment carry it, and one whose text no longer fits
 /// it was edited by hand and stays. A file without it is an older
 /// version's when `older_is_ours` says so ([`is_ryokans`]).
@@ -647,6 +659,7 @@ mod tests {
             cumulative_prior_episodes: 0,
             cumulative_offset_source: String::new(),
             cumulative_offset_season: None,
+            cumulative_offset_season_prior: None,
             episode_numbering: String::new(),
             monitor_mode_manual_override: false,
             user_score: None,

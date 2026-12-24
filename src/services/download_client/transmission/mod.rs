@@ -7,22 +7,38 @@
 //!   id rotates on a daemon restart, so a 409 mid-stream means re-capture
 //!   and retry once ([`send`](TransmissionClient::send) does both).
 //! - Auth is HTTP Basic; bad credentials are a 401, not an RPC error.
-//! - 4.x has native `labels`, but no server-side label filter: scoping
-//!   filters `labels` here.
+//! - Labels came in two steps: 3.00 (rpc-version 16) reads and writes
+//!   them on `torrent-get` / `torrent-set` but silently ignores them on
+//!   `torrent-add`, which takes them from 4.0 (rpc-version 17). 2.94 has
+//!   none. There is no server-side label filter: scoping filters `labels`
+//!   here.
 //! - File selection is wanted/unwanted through the parallel
 //!   `files-wanted` / `files-unwanted` index arrays. Priority is a
 //!   separate axis left alone.
 //! - A duplicate add is a `torrent-duplicate` key in a success envelope.
+//! - `torrent-add` with an http link answers only once Transmission has
+//!   read the link, and adds the torrent even when the caller has given
+//!   up by then. So Ryokan reads the link and sends the file.
+//! - Moving a finished download to another disk holds up every call until
+//!   the copy is done.
 //! - Completion is `percentDone >= 1.0`. `isFinished` means a seed limit
 //!   stopped it, not that the download is done.
 //! - Status: 0 Stopped, 1 queued to verify, 2 Verifying, 3 queued to
 //!   download, 4 Downloading, 5 queued to seed, 6 Seeding.
 //! - Before metadata, `files` is empty, the trait's "not ready".
+//! - Labels, file selection and seed limits are saved minutes after they
+//!   are set (352 s measured on 4.1.5) or at a clean stop. A daemon
+//!   killed before that comes back with the bare torrent; see
+//!   `why_unlisted`. Stopping a torrent saves it at once, so one from the
+//!   picker comes back labeled and with no file wanted; see
+//!   `post_processing::lost_pick`.
 //! - A paused magnet never fetches its file list: a stopped torrent
 //!   opens no peer connections. Both adds that wait for the list (the
 //!   picker's and the narrowing one) add running.
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,12 +48,34 @@ use tokio::sync::RwLock;
 
 use super::{
     AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
+    Unlisted,
 };
+use crate::services::torrent_file::{self, FetchedRelease, LinkError};
 
 const SESSION_HEADER: &str = "X-Transmission-Session-Id";
 
+/// The first `rpc-version` with labels at all (Transmission 3.00).
+const RPC_WITH_LABELS: i64 = 16;
+/// The first `rpc-version` whose `torrent-add` takes them (4.0).
+const RPC_WITH_LABELS_ON_ADD: i64 = 17;
+
+/// How long one RPC call may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long Transmission gets to answer an add. It answers nothing while
+/// it moves a finished download to another disk or reads a link itself, and
+/// has taken the torrent all the same.
+const ADD_TIMEOUT: Duration = Duration::from_secs(100);
+
+/// What [`TransmissionClient::send`] puts before a transport error.
+const REQUEST_FAILED: &str = "Transmission request failed";
+
 /// Same 10s budget as qBit and Deluge.
 const METADATA_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a stop gets to happen, and how often that is looked at.
+const STOP_WAIT: Duration = Duration::from_secs(3);
+const STOP_POLL: Duration = Duration::from_millis(100);
 
 pub struct TransmissionClient {
     base_url: String,
@@ -45,8 +83,29 @@ pub struct TransmissionClient {
     password: String,
     label: String,
     http: Client,
+    /// [`REQUEST_TIMEOUT`], shorter in tests.
+    request_timeout: Duration,
+    /// [`torrent_file::LINK_TIMEOUT`], shorter in tests.
+    link_timeout: Duration,
+    /// [`ADD_TIMEOUT`], shorter in tests.
+    add_timeout: Duration,
     /// CSRF session id from the last 409; `None` before the first one.
     session_id: Arc<RwLock<Option<String>>>,
+}
+
+/// A release as Transmission is handed it.
+enum AddSource {
+    Magnet(String),
+    /// A `.torrent`: its info-hash and its base64.
+    File {
+        hash: String,
+        dump: String,
+    },
+    /// The link, for Transmission to read: Ryokan couldn't, and `why`
+    /// says why.
+    Link {
+        why: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -129,7 +188,8 @@ struct TxRawFileStat {
 impl TransmissionClient {
     pub fn new(base_url: &str, user: &str, password: &str, label: &str) -> Self {
         let http = Client::builder()
-            .timeout(Duration::from_secs(15))
+            // The whole-call timeout is set on each request.
+            .connect_timeout(REQUEST_TIMEOUT)
             .build()
             .expect("Failed to build HTTP client");
 
@@ -143,8 +203,19 @@ impl TransmissionClient {
                 label.to_string()
             },
             http,
+            request_timeout: REQUEST_TIMEOUT,
+            link_timeout: torrent_file::LINK_TIMEOUT,
+            add_timeout: ADD_TIMEOUT,
             session_id: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// A shorter wait for a release's link, for a test of one that never
+    /// answers.
+    #[cfg(test)]
+    pub(crate) fn with_link_timeout(mut self, limit: Duration) -> Self {
+        self.link_timeout = limit;
+        self
     }
 
     fn rpc_url(&self) -> String {
@@ -154,12 +225,22 @@ impl TransmissionClient {
     /// One RPC call, handling the CSRF 409 (capture the id, retry once).
     /// Returns `arguments`.
     async fn send(&self, method: &str, arguments: Value) -> Result<Value, String> {
+        self.send_within(self.request_timeout, method, arguments)
+            .await
+    }
+
+    async fn send_within(
+        &self,
+        timeout: Duration,
+        method: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
         let body = RpcRequest { method, arguments };
         let mut attempt = 0;
         loop {
             attempt += 1;
 
-            let mut req = self.http.post(self.rpc_url()).json(&body);
+            let mut req = self.http.post(self.rpc_url()).timeout(timeout).json(&body);
             if !self.user.is_empty() || !self.password.is_empty() {
                 req = req.basic_auth(&self.user, Some(&self.password));
             }
@@ -170,7 +251,7 @@ impl TransmissionClient {
             let resp = req
                 .send()
                 .await
-                .map_err(|e| format!("Transmission request failed: {e}"))?;
+                .map_err(|e| format!("{REQUEST_FAILED}: {e}"))?;
 
             if resp.status() == StatusCode::CONFLICT {
                 let new_sid = resp
@@ -212,6 +293,75 @@ impl TransmissionClient {
         }
     }
 
+    /// The torrents that carry `label`, or every torrent for `None`. With
+    /// `hash`, only that one is asked for.
+    async fn fetch_torrents(
+        &self,
+        label: Option<&str>,
+        hash: Option<&str>,
+    ) -> Result<Vec<DownloadItem>, String> {
+        // No server-side label filter: fetch all, filter here.
+        let fields = [
+            "id",
+            "hashString",
+            "name",
+            "totalSize",
+            "percentDone",
+            "rateDownload",
+            "status",
+            "eta",
+            "downloadDir",
+            "labels",
+            "isStalled",
+            "errorString",
+            "error",
+            "isFinished",
+            "uploadRatio",
+            "seedRatioMode",
+            "seedRatioLimit",
+            "files",
+            "fileStats",
+        ];
+        let mut query = json!({"fields": fields});
+        if let Some(hash) = hash {
+            query["ids"] = json!([hash.to_ascii_lowercase()]);
+        }
+        let args = self.send("torrent-get", query).await?;
+        // The daemon's ratio limit, for torrents in mode 0. Best effort:
+        // without it a 3.x global ratio stop reads as still seeding, the
+        // safe direction.
+        let global_ratio = match self
+            .send(
+                "session-get",
+                json!({"fields": ["seedRatioLimited", "seedRatioLimit"]}),
+            )
+            .await
+        {
+            Ok(session) => {
+                let limited = session
+                    .get("seedRatioLimited")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                limited
+                    .then(|| session.get("seedRatioLimit").and_then(|v| v.as_f64()))
+                    .flatten()
+            }
+            Err(_) => None,
+        };
+        let list: Vec<TxRawTorrent> = serde_json::from_value(
+            args.get("torrents")
+                .cloned()
+                .unwrap_or(Value::Array(vec![])),
+        )
+        .map_err(|e| format!("Transmission torrent list parse failed: {e}"))?;
+
+        Ok(list
+            .into_iter()
+            .filter(|t| label.is_none_or(|label| t.labels.iter().any(|l| l == label)))
+            .map(|t| to_download_item(t, global_ratio))
+            .collect())
+    }
+
     async fn get_torrent(&self, info_hash: &str, fields: &[&str]) -> Result<TxRawTorrent, String> {
         let hash_lc = info_hash.to_ascii_lowercase();
         let raw = self
@@ -225,47 +375,27 @@ impl TransmissionClient {
             .ok_or_else(|| format!("Transmission: torrent {} not found", info_hash))
     }
 
-    /// `torrent-add`, natively paused or not.
-    async fn add_torrent_inner(
-        &self,
-        url: &str,
-        info_hash: &str,
-        paused: bool,
-    ) -> Result<AddOutcome, String> {
-        let args = self
-            .send(
-                "torrent-add",
-                json!({
-                    "filename": url,
-                    "labels": [self.label],
-                    "paused": paused,
-                }),
-            )
-            .await?;
-
-        // `arguments` holds `torrent-added` or `torrent-duplicate`.
-        if args.get("torrent-duplicate").is_some() {
-            // A duplicate keeps its old labels: adopt it by setting ours.
-            if !info_hash.is_empty() {
-                let _ = self
-                    .send(
-                        "torrent-set",
-                        json!({
-                            "ids": [info_hash.to_ascii_lowercase()],
-                            "labels": [self.label],
-                        }),
-                    )
-                    .await;
+    /// Stops a torrent and waits until it is. Transmission answers first and
+    /// stops up to half a second later, and does nothing with a start sent in
+    /// between (4.1.5): the torrent then stays stopped. A look that fails, or
+    /// one still running at the end of the wait, is no failed stop.
+    async fn stop(&self, info_hash: &str) -> Result<(), String> {
+        let hash_lc = info_hash.to_ascii_lowercase();
+        self.send("torrent-stop", json!({"ids": [hash_lc]})).await?;
+        let asked = Instant::now();
+        while asked.elapsed() < STOP_WAIT {
+            match self.get_torrent(&hash_lc, &["status"]).await {
+                Ok(torrent) if torrent.status != 0 => tokio::time::sleep(STOP_POLL).await,
+                _ => break,
             }
-            return Ok(AddOutcome::AlreadyPresent);
         }
-        Ok(AddOutcome::Added)
+        Ok(())
     }
-}
 
-#[async_trait]
-impl DownloadClient for TransmissionClient {
-    async fn test(&self) -> Result<String, String> {
+    /// The daemon's version string and `rpc-version`. An `Err` for one
+    /// with no labels: `list_scoped` would never show a torrent added
+    /// there, so its grab would read as removed from the client.
+    async fn session_version(&self) -> Result<(String, Option<i64>), String> {
         let args = self
             .send("session-get", json!({"fields": ["version", "rpc-version"]}))
             .await?;
@@ -274,12 +404,194 @@ impl DownloadClient for TransmissionClient {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown")
             .to_string();
-        Ok(version)
+        let rpc_version = args.get("rpc-version").and_then(|v| v.as_i64());
+        if rpc_version.is_some_and(|v| v < RPC_WITH_LABELS) {
+            return Err(format!(
+                "Transmission {version} has no labels, so Ryokan can't tell its downloads from your others. Update Transmission to 3.00 or later."
+            ));
+        }
+        Ok((version, rpc_version))
+    }
+
+    /// Label a torrent this client just added, for a daemon that ignored
+    /// the label on the add. One that can't be labeled is taken back out,
+    /// so a failed grab leaves no download nobody follows. Its files stay:
+    /// they may have been in the folder before the add.
+    async fn label_added(&self, hash: &str) -> Result<(), String> {
+        let Err(e) = self
+            .send(
+                "torrent-set",
+                json!({"ids": [hash], "labels": [self.label]}),
+            )
+            .await
+        else {
+            return Ok(());
+        };
+        let _ = self.delete(hash, false).await;
+        Err(format!(
+            "Transmission did not take the label \"{}\": {e}",
+            self.label
+        ))
+    }
+
+    /// Takes a torrent that was in Transmission before the add, or may have
+    /// been, as this client's own: one under our label is, one with no
+    /// label gets ours. One under another label only is another app's or
+    /// the user's, and what Ryokan follows it also removes, so it is
+    /// refused and left as it is. So is one whose labels can't be read.
+    async fn adopt(&self, hash: &str) -> Result<(), String> {
+        let held = self.get_torrent(hash, &["labels"]).await?.labels;
+        if held.contains(&self.label) {
+            return Ok(());
+        }
+        if held.iter().any(|l| !l.trim().is_empty()) {
+            return Err(super::held_under_another_label(
+                "Transmission",
+                &held.join(", "),
+                &self.label,
+            ));
+        }
+        self.send(
+            "torrent-set",
+            json!({"ids": [hash], "labels": [self.label]}),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            format!(
+                "Transmission has this release already and did not take the label \"{}\": {e}",
+                self.label
+            )
+        })
+    }
+
+    /// Turns a release's URL into what Transmission is sent. An http(s)
+    /// link is read here: Transmission reading it itself keeps the call
+    /// waiting, and adds a torrent the grab has given up on.
+    async fn read_release(&self, url: &str) -> Result<AddSource, String> {
+        if torrent_file::is_magnet(url) {
+            return Ok(AddSource::Magnet(url.to_string()));
+        }
+        let file = match torrent_file::fetch_release(url, self.link_timeout).await {
+            Ok(FetchedRelease::Torrent(file)) => file,
+            // Transmission can't follow a redirect to a magnet.
+            Ok(FetchedRelease::Magnet(uri)) => return Ok(AddSource::Magnet(uri)),
+            Ok(FetchedRelease::Nzb) => {
+                return Err(super::link_error(
+                    "it is an NZB, and Transmission takes torrents",
+                ));
+            }
+            Ok(FetchedRelease::NoRelease) => {
+                return Err(super::link_error("it is a web page"));
+            }
+            Err(LinkError::TooSlow) => return Err(super::link_too_slow(self.link_timeout)),
+            Err(e @ LinkError::Refused(_)) => return Err(super::link_error(&e.to_string())),
+            // Transmission may be on a network that reaches it.
+            Err(e) => return Ok(AddSource::Link { why: e.to_string() }),
+        };
+        let hash = file.hash;
+        // Base64 of up to 10 MB: off the runtime.
+        tokio::task::spawn_blocking(move || BASE64.encode(&file.bytes))
+            .await
+            .map(|dump| AddSource::File { hash, dump })
+            .map_err(|e| format!("Reading the release's link failed: {e}"))
+    }
+
+    /// `torrent-add`, natively paused or not, and the torrent's own hash:
+    /// Transmission's answer, else what Ryokan handed it, else the caller's.
+    /// Empty when none of them has one.
+    async fn add_torrent_inner(
+        &self,
+        url: &str,
+        info_hash: &str,
+        paused: bool,
+    ) -> Result<(AddOutcome, String), String> {
+        // Before the link is read: an indexer can count every read.
+        let (_, rpc_version) = self.session_version().await?;
+        let caller_hash = Some(info_hash.to_ascii_lowercase()).filter(|h| !h.is_empty());
+        let (key, release, known_hash, unread) = match self.read_release(url).await? {
+            AddSource::Magnet(uri) => {
+                let hash = torrent_file::magnet_info_hash(&uri).or(caller_hash);
+                ("filename", uri, hash, None)
+            }
+            AddSource::File { hash, dump } => ("metainfo", dump, Some(hash), None),
+            AddSource::Link { why } => ("filename", url.to_string(), caller_hash, Some(why)),
+        };
+        let answer = self
+            .send_within(
+                self.add_timeout,
+                "torrent-add",
+                json!({
+                    key: release,
+                    "labels": [self.label],
+                    "paused": paused,
+                }),
+            )
+            .await;
+        let args = match (answer, unread) {
+            (Ok(args), _) => args,
+            // The answer was lost, not the add: a daemon that is only slow
+            // has the torrent by now. Whether it had it before the add is
+            // not known, so it is not called new.
+            (Err(e), unread) if e.starts_with(REQUEST_FAILED) => {
+                if let Some(hash) = known_hash
+                    && self.get_torrent(&hash, &["labels"]).await.is_ok()
+                {
+                    self.adopt(&hash).await?;
+                    return Ok((AddOutcome::AlreadyPresent, hash));
+                }
+                return Err(super::link_unread(unread, "Transmission", e));
+            }
+            (Err(e), unread) => return Err(super::link_unread(unread, "Transmission", e)),
+        };
+
+        // `arguments` holds `torrent-added` or `torrent-duplicate`, with
+        // the torrent's own hash: the caller's may be empty.
+        let answered_hash = |entry: &str| {
+            args.pointer(&format!("/{entry}/hashString"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| known_hash.clone())
+                .unwrap_or_default()
+        };
+        if args.get("torrent-duplicate").is_some() {
+            let hash = answered_hash("torrent-duplicate");
+            // A duplicate keeps its old labels, which say whose it is.
+            if !hash.is_empty() {
+                self.adopt(&hash).await?;
+            }
+            return Ok((AddOutcome::AlreadyPresent, hash));
+        }
+        let hash = answered_hash("torrent-added");
+        if rpc_version.is_some_and(|v| v < RPC_WITH_LABELS_ON_ADD) {
+            self.label_added(&hash).await?;
+        }
+        Ok((AddOutcome::Added, hash))
+    }
+}
+
+#[async_trait]
+impl DownloadClient for TransmissionClient {
+    async fn test(&self) -> Result<String, String> {
+        Ok(self.session_version().await?.0)
     }
 
     async fn add_torrent(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
+        Ok(self.add_torrent_returning_id(url, info_hash).await?.0)
+    }
+
+    /// The torrent's own hash when the caller knew none, or another.
+    async fn add_torrent_returning_id(
+        &self,
+        url: &str,
+        info_hash: &str,
+    ) -> Result<(AddOutcome, String), String> {
         super::check_release_url(url)?;
-        self.add_torrent_inner(url, info_hash, false).await
+        let (outcome, hash) = self.add_torrent_inner(url, info_hash, false).await?;
+        if hash.eq_ignore_ascii_case(info_hash) {
+            return Ok((outcome, info_hash.to_string()));
+        }
+        Ok((outcome, hash))
     }
 
     async fn add_torrent_paused(&self, url: &str, info_hash: &str) -> Result<AddOutcome, String> {
@@ -289,10 +601,16 @@ impl DownloadClient for TransmissionClient {
         // add running, wait for metadata, mark every file unwanted, stop.
         if info_hash.is_empty() {
             // Nothing to address it by: fall back to a native paused add.
-            return self.add_torrent_inner(url, info_hash, true).await;
+            return Ok(self.add_torrent_inner(url, info_hash, true).await?.0);
         }
 
-        let outcome = self.add_torrent_inner(url, info_hash, false).await?;
+        let (outcome, _) = self.add_torrent_inner(url, info_hash, false).await?;
+        // Leave an existing torrent's wanted files and state alone: marking
+        // every file unwanted and stopping would wipe an earlier grab's
+        // selection and stop its download for good.
+        if outcome == AddOutcome::AlreadyPresent {
+            return Ok(outcome);
+        }
         let hash_lc = info_hash.to_ascii_lowercase();
 
         // Metadata is there once `files` is non-empty.
@@ -323,7 +641,7 @@ impl DownloadClient for TransmissionClient {
                 }),
             )
             .await?;
-        let _ = self.send("torrent-stop", json!({"ids": [hash_lc]})).await?;
+        self.stop(&hash_lc).await?;
 
         Ok(outcome)
     }
@@ -355,8 +673,7 @@ impl DownloadClient for TransmissionClient {
                 break torrent.files;
             }
             if start.elapsed() >= METADATA_WAIT_TIMEOUT {
-                // Left running unfiltered, as qBit and Deluge do.
-                return Ok(SelectiveOutcome::FullDownload);
+                return Ok(SelectiveOutcome::AwaitingFiles);
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
@@ -406,62 +723,70 @@ impl DownloadClient for TransmissionClient {
     }
 
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
-        // No server-side label filter: fetch all, filter here.
-        let fields = [
-            "id",
-            "hashString",
-            "name",
-            "totalSize",
-            "percentDone",
-            "rateDownload",
-            "status",
-            "eta",
-            "downloadDir",
-            "labels",
-            "isStalled",
-            "errorString",
-            "error",
-            "isFinished",
-            "uploadRatio",
-            "seedRatioMode",
-            "seedRatioLimit",
-            "files",
-            "fileStats",
-        ];
-        let args = self.send("torrent-get", json!({"fields": fields})).await?;
-        // The daemon's ratio limit, for torrents in mode 0. Best effort:
-        // without it a 3.x global ratio stop reads as still seeding, the
-        // safe direction.
-        let global_ratio = match self
-            .send(
-                "session-get",
-                json!({"fields": ["seedRatioLimited", "seedRatioLimit"]}),
-            )
-            .await
-        {
-            Ok(session) => {
-                let limited = session
-                    .get("seedRatioLimited")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                limited
-                    .then(|| session.get("seedRatioLimit").and_then(|v| v.as_f64()))
-                    .flatten()
-            }
-            Err(_) => None,
-        };
-        let list: Vec<TxRawTorrent> = serde_json::from_value(
-            args.get("torrents")
-                .cloned()
-                .unwrap_or(Value::Array(vec![])),
-        )
-        .map_err(|e| format!("Transmission list_scoped parse failed: {e}"))?;
+        self.fetch_torrents(Some(&self.label), None).await
+    }
 
-        Ok(list
+    async fn list_all(&self) -> Result<Vec<DownloadItem>, String> {
+        self.fetch_torrents(None, None).await
+    }
+
+    async fn held(&self, info_hash: &str) -> Result<Option<DownloadItem>, String> {
+        super::check_info_hash(info_hash)?;
+        let found = self.fetch_torrents(None, Some(info_hash)).await?;
+        Ok(found
             .into_iter()
-            .filter(|t| t.labels.iter().any(|l| l == &self.label))
-            .map(|t| to_download_item(t, global_ratio))
-            .collect())
+            .find(|item| item.hash.eq_ignore_ascii_case(info_hash)))
+    }
+
+    /// A label counts as lost only on a torrent with none at all, in a
+    /// daemon that started after the label was last seen. A label set by
+    /// another app or by hand stands, and so does one cleared by hand on a
+    /// daemon that has been up since: that torrent is elsewhere.
+    async fn why_unlisted(&self, info_hash: &str, label_age_secs: i64) -> Result<Unlisted, String> {
+        super::check_info_hash(info_hash)?;
+        let hash_lc = info_hash.to_ascii_lowercase();
+        let args = self
+            .send(
+                "torrent-get",
+                json!({"ids": [hash_lc], "fields": ["hashString", "labels"]}),
+            )
+            .await?;
+        let held: Vec<TxRawTorrent> =
+            serde_json::from_value(args.get("torrents").cloned().unwrap_or_else(|| json!([])))
+                .map_err(|e| format!("Transmission torrent-get parse failed: {e}"))?;
+        let Some(torrent) = held
+            .iter()
+            .find(|t| t.hash_string.eq_ignore_ascii_case(&hash_lc))
+        else {
+            return Ok(Unlisted::Gone);
+        };
+        if torrent.labels.contains(&self.label) {
+            return Ok(Unlisted::Listed);
+        }
+        if torrent.labels.is_empty() && self.started_within(label_age_secs).await? {
+            return Ok(Unlisted::LostLabel);
+        }
+        let item = self.held(info_hash).await?;
+        Ok(item.map_or(Unlisted::Gone, |item| Unlisted::Elsewhere(Box::new(item))))
+    }
+
+    async fn started_within(&self, secs: i64) -> Result<bool, String> {
+        let stats = self.send("session-stats", json!({})).await?;
+        Ok(stats
+            .pointer("/current-stats/secondsActive")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|up_for| up_for < secs))
+    }
+
+    async fn label_again(&self, info_hash: &str) -> Result<(), String> {
+        super::check_info_hash(info_hash)?;
+        let hash_lc = info_hash.to_ascii_lowercase();
+        self.send(
+            "torrent-set",
+            json!({"ids": [hash_lc], "labels": [self.label]}),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn get_files(&self, info_hash: &str) -> Result<Vec<DownloadFile>, String> {
@@ -470,12 +795,7 @@ impl DownloadClient for TransmissionClient {
     }
 
     async fn pause(&self, info_hash: &str) -> Result<(), String> {
-        self.send(
-            "torrent-stop",
-            json!({"ids": [info_hash.to_ascii_lowercase()]}),
-        )
-        .await?;
-        Ok(())
+        self.stop(info_hash).await
     }
 
     async fn resume(&self, info_hash: &str) -> Result<(), String> {
@@ -531,7 +851,9 @@ impl DownloadClient for TransmissionClient {
     ///
     /// Transmission has no total seed time, so `time_minutes` becomes the
     /// idle limit (minutes of inactivity): never a stop before N minutes,
-    /// possibly well after while peers keep pulling.
+    /// possibly well after while peers keep pulling. It keeps the limit in
+    /// 16 bits and drops the rest without an error (a year comes out as 22
+    /// hours), so a longer one is sent as no idle limit.
     ///
     /// A `None` is left out, not sent as mode 0, so an existing
     /// per-torrent rule stays.
@@ -550,8 +872,21 @@ impl DownloadClient for TransmissionClient {
             args.insert("seedRatioMode".to_string(), json!(1));
         }
         if let Some(minutes) = rules.time_minutes {
-            args.insert("seedIdleLimit".to_string(), json!(minutes));
-            args.insert("seedIdleMode".to_string(), json!(1));
+            match u16::try_from(minutes) {
+                Ok(minutes) => {
+                    args.insert("seedIdleLimit".to_string(), json!(minutes));
+                    args.insert("seedIdleMode".to_string(), json!(1));
+                }
+                Err(_) => {
+                    tracing::info!(
+                        target: "ryokan::download_client::transmission",
+                        hash = %info_hash,
+                        "a seed time of {minutes} minutes is past Transmission's longest idle limit ({}): the torrent gets none",
+                        u16::MAX
+                    );
+                    args.insert("seedIdleMode".to_string(), json!(2));
+                }
+            }
         }
         if args.len() == 1 {
             return Ok(());
@@ -1014,9 +1349,14 @@ mod tests {
             .expect("duplicate add_torrent() failed");
         assert_eq!(dup, AddOutcome::AlreadyPresent);
 
-        client.pause(info_hash).await.expect("pause() failed");
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        client.resume(info_hash).await.expect("resume() failed");
+        // A start sent before the daemon has stopped is lost.
+        for _ in 0..3 {
+            client.pause(info_hash).await.expect("pause() failed");
+            client.resume(info_hash).await.expect("resume() failed");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let torrent = client.get_torrent(info_hash, &["status"]).await;
+            assert_ne!(torrent.expect("get_torrent() failed").status, 0);
+        }
 
         let _files = client
             .get_files(info_hash)
@@ -1188,7 +1528,7 @@ mod tests {
                 sorted_expected.sort_unstable();
                 assert_eq!(sorted_kept, sorted_expected);
             }
-            SelectiveOutcome::FullDownload => panic!("C1 expected Filtered, got FullDownload"),
+            other => panic!("C1 expected Filtered, got {other:?}"),
         }
 
         let files_after_c1 = client.get_files(&info_hash).await.expect("get_files C1");

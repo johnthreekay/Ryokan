@@ -473,6 +473,22 @@
       },
       "verified": "hand",
       "note": "An episode added to a season pack after + is a bonus, not the release's episode"
+    },
+    {
+      "title": "[Anime Time] Jujutsu Kaisen (Season 1,2,3 & Fixed S03E05,S03E06 + Movie) [BD] [Dual Audio][1080p][HEVC 10bit x265][OPUS][Eng Sub] [Batch]",
+      "url": "https://nyaa.si/view/2181828",
+      "expect": {
+        "group": "Anime Time",
+        "batch": true,
+        "seasons": [
+          1,
+          2,
+          3
+        ],
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "the tags are a note on two mended episodes; the pack holds the three seasons"
     }
   ]
 }

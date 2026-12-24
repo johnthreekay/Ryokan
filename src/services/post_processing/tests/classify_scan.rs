@@ -3,9 +3,12 @@
 //! was replaced or is gone. Real temp folders, no download client.
 
 use crate::models::{episode_tags, grabbed_torrents};
+use crate::services::notifications::NotificationEvent;
 use crate::services::post_processing;
 use crate::services::source;
-use crate::test_support::{build_test_app_state, in_memory_pool, seed_series};
+use crate::test_support::{
+    build_test_app_state, in_memory_pool, record_notifications, seed_series,
+};
 
 use super::POST_PROC_TEST_SERIALIZER;
 
@@ -67,7 +70,7 @@ impl Library {
         .await
         .unwrap()
         .unwrap();
-        grabbed_torrents::mark_imported(&self.db, grab)
+        crate::test_support::mark_imported(&self.db, grab)
             .await
             .unwrap();
         let class = source::classify_release_sync(release, None);
@@ -123,6 +126,71 @@ impl Library {
 
     async fn scan(&self) {
         post_processing::scan_series_for_unclassified(&self.state, self.series_id).await;
+    }
+
+    /// A scan during which `meanwhile` happens: after it has listed its
+    /// files and before it has read any, as while a slow disk is probed.
+    async fn scan_during(&self, meanwhile: impl Future<Output = ()>) -> usize {
+        let probes = crate::services::source_ffprobe::hold_every_probe().await;
+        let import = post_processing::POST_PROC_LOCK.lock().await;
+        let (state, series_id) = (self.state.clone(), self.series_id);
+        let scan = tokio::spawn(async move {
+            post_processing::scan_series_for_unclassified(&state, series_id)
+                .await
+                .files_classified
+        });
+        // The scan takes its place in line for the lock. The lock goes
+        // round in order, so holding it again means the listing is over.
+        tokio::task::yield_now().await;
+        drop(import);
+        drop(post_processing::POST_PROC_LOCK.lock().await);
+        assert!(!scan.is_finished(), "the scan did not wait for its probes");
+        meanwhile.await;
+        drop(probes);
+        scan.await.unwrap()
+    }
+
+    /// Back to unclassified, as a changed group table leaves a row.
+    async fn unclassify(&self, episode: i32) {
+        sqlx::query(
+            "UPDATE episode_quality_tags SET source = '', resolution = '', quality_tag = '',
+                 classification_attempted_at = NULL
+             WHERE series_id = ? AND episode_number = ?",
+        )
+        .bind(self.series_id)
+        .bind(episode)
+        .execute(&self.db)
+        .await
+        .unwrap();
+    }
+
+    /// The grab-time rows of a release, and its grab under way.
+    async fn downloading(&self, episode: i32, release: &str) -> i64 {
+        let class = source::classify_release_sync(release, None);
+        let grab = grabbed_torrents::record_grab(
+            &self.db,
+            &format!("down{episode:02}{}", release.len()),
+            release,
+            self.series_id,
+            &[episode],
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        episode_tags::record_grab(
+            &self.db,
+            self.series_id,
+            episode,
+            &class,
+            release,
+            "",
+            9,
+            false,
+        )
+        .await
+        .unwrap();
+        grab
     }
 }
 
@@ -218,8 +286,10 @@ async fn an_imported_episode_whose_file_is_gone_stops_counting_as_downloaded() {
 }
 
 /// What the scan can't tell is kept: a download finished with
-/// post-processing off has no library file by design, and a missing series
-/// folder may be an unmounted share.
+/// post-processing off has no library file by design, a folder that can't
+/// be looked at is not one that is gone, and a season or series folder that
+/// is a link to nowhere is on a disk that went away.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
     let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
@@ -239,12 +309,58 @@ async fn a_completed_row_is_kept_when_nothing_shows_its_file_was_deleted() {
     lib.scan().await;
     assert_eq!(lib.tag(3).await.unwrap().0, "completed");
 
-    // The whole folder gone: nothing is concluded from that.
-    lib.imported(2, release, "Show Title - S01E02.mkv", 5).await;
-    std::fs::remove_dir_all(lib.series_dir()).unwrap();
+    // Listed, but not entered.
+    let set_mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(lib.media_root.path(), mode).unwrap();
+    };
+    set_mode(0o600);
     lib.scan().await;
+    set_mode(0o755);
     assert_eq!(lib.tag(1).await.unwrap().0, "completed");
-    assert_eq!(lib.tag(2).await.unwrap().0, "completed");
+
+    for folder in [lib.series_dir().join("Season 01"), lib.series_dir()] {
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(lib.media_root.path().join("gone"), &folder).unwrap();
+        lib.scan().await;
+        for episode in [1, 3] {
+            assert_eq!(lib.tag(episode).await.unwrap().0, "completed");
+        }
+    }
+}
+
+/// A series whose whole folder was deleted outside Ryokan, or that a restored
+/// backup brought back without its files, counts as missing. The files are
+/// known as the release they were when the folder is put back.
+#[tokio::test]
+async fn a_series_whose_folder_is_gone_counts_as_missing() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let release = "[BH25] Show Title - 01-02 (1080p)";
+    std::fs::create_dir(lib.media_root.path().join("Another Show")).unwrap();
+    for (episode, name) in [
+        (1, "Show Title - S01E01.mkv"),
+        (2, "Show Title - S01E02.mkv"),
+    ] {
+        lib.put(&format!("Season 01/{name}"), 5);
+        lib.imported(episode, release, name, 5).await;
+    }
+    let away = lib.media_root.path().join("away");
+    std::fs::rename(lib.series_dir(), &away).unwrap();
+
+    lib.scan().await;
+    for episode in [1, 2] {
+        assert_eq!(lib.tag(episode).await, None, "episode {episode}");
+        assert_eq!(lib.history(episode).await[0].0, "removed");
+    }
+
+    std::fs::rename(&away, lib.series_dir()).unwrap();
+    lib.scan().await;
+    for episode in [1, 2] {
+        let (state, _, _, title) = lib.tag(episode).await.unwrap();
+        assert_eq!((state.as_str(), title.as_str()), ("completed", release));
+    }
 }
 
 /// Delete, then Undo: the restored file is tagged under its own release,
@@ -315,6 +431,60 @@ async fn a_file_whose_season_is_unclear_keeps_the_episodes_row() {
     lib.scan().await;
 
     assert_eq!(lib.tag(5).await.unwrap().0, "completed");
+}
+
+/// A tag row reads as the episode being here, so a file that may yet turn
+/// out to be another season's writes none until its season is known. One
+/// that stays unclear (a later season under another name) then does.
+#[tokio::test]
+async fn a_file_of_an_unknown_season_writes_no_row_until_the_season_is_known() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let _guard = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+    crate::services::anibridge::seed_tvdb_placements_for_tests(&[]).await;
+    for (offset, third_is_here) in [(0, false), (12, true)] {
+        let lib = Library::new().await;
+        sqlx::query("UPDATE series SET episodes = 12, format = 'TV'")
+            .execute(&lib.db)
+            .await
+            .unwrap();
+        lib.put("Season 01/Show Title - S01E05.mkv", 5);
+        lib.put("Season 02/Show Title - S02E03.mkv", 6);
+
+        lib.scan().await;
+        assert!(lib.tag(5).await.is_some());
+        assert_eq!(lib.tag(3).await, None);
+
+        sqlx::query("UPDATE series SET cumulative_offset_known = 1, cumulative_prior_episodes = ?")
+            .bind(offset)
+            .execute(&lib.db)
+            .await
+            .unwrap();
+        lib.scan().await;
+        assert_eq!(lib.tag(3).await.is_some(), third_is_here, "offset {offset}");
+    }
+    crate::services::anibridge::clear_cache_for_tests().await;
+}
+
+/// A special numbered like the episode is not the episode's file: it
+/// writes no row, and it does not keep one whose file is gone.
+#[tokio::test]
+async fn a_special_is_no_file_of_the_episode_it_is_numbered_as() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    sqlx::query("UPDATE series SET format = 'TV' WHERE id = ?")
+        .bind(lib.series_id)
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    let release = "[BH25] Show Title - 05 (1080p)";
+    lib.imported(5, release, "Show Title - S01E05.mkv", 5).await;
+    lib.put("[BH25] Show Title - Special 5 (1080p).mkv", 6);
+    lib.put("[BH25] Show Title - Special 6 (1080p).mkv", 6);
+
+    lib.scan().await;
+
+    assert_eq!(lib.tag(5).await, None);
+    assert_eq!(lib.tag(6).await, None);
 }
 
 // ── `grabbed` rows with nothing downloading ──────────────────────────
@@ -404,6 +574,108 @@ async fn a_row_behind_an_imported_pack_that_never_held_the_episode_is_settled() 
             .await
             .is_empty()
     );
+}
+
+/// The same with the episode pinned: the user's quality stays, and the row
+/// names the release the file came from.
+#[tokio::test]
+async fn a_pinned_row_with_no_download_gets_its_files_release_back() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let web = "[BH25] Show Title - 04 (WEB 1080p) [FFFF0004].mkv";
+    // 5 has a file Ryokan had no record of when the pack was grabbed.
+    for ep in [4, 5] {
+        lib.put(&format!("Season 01/Show Title - S01E{ep:02}.mkv"), 4);
+    }
+    lib.imported(4, web, "Show Title - S01E04.mkv", 4).await;
+    lib.grabbed(&[4, 5]).await;
+    lib.pack_grab("packhash", &[4, 5], "removed").await;
+    for ep in [4, 5] {
+        episode_tags::set_manual_override(
+            &lib.db,
+            lib.series_id,
+            ep,
+            "Web",
+            "720p",
+            false,
+            false,
+            "",
+        )
+        .await
+        .unwrap();
+    }
+    lib.age_rows().await;
+
+    lib.scan().await;
+
+    let tag = |state: &str, release: &str| {
+        Some((
+            state.to_string(),
+            "Web".to_string(),
+            "720p".to_string(),
+            release.to_string(),
+        ))
+    };
+    assert_eq!(lib.tag(4).await, tag("completed", web));
+    assert_eq!(lib.tag(5).await.unwrap().0, "completed");
+    assert!(
+        episode_tags::downloading_episodes(&lib.db, lib.series_id)
+            .await
+            .is_empty()
+    );
+}
+
+/// Unpinned while a release picked by hand downloads for it, a file is
+/// what its own release says. That names no source here, so the scan reads
+/// the file again although it did before the pin.
+#[tokio::test]
+async fn an_unpinned_file_is_read_again_and_not_for_the_download() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let own = "[SubsPlease] Rilakkuma - 37 (1080p) [352CD88B].mkv";
+    let picked = "RILAKKUMA S01E37 1080p CR WEB-DL DUAL AAC2.0 H.264-VARYG";
+    lib.put("Season 01/Show Title - S01E37.mkv", 37);
+    lib.imported(37, own, "Show Title - S01E37.mkv", 37).await;
+    sqlx::query(
+        "UPDATE episode_quality_tags SET source = 'Web', quality_tag = 'WEB-1080p',
+             classification_attempted_at = CURRENT_TIMESTAMP",
+    )
+    .execute(&lib.db)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE episode_grab_history SET grabbed_at = datetime('now', '-1 day')")
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    let pin = |source: &'static str, resolution: &'static str| {
+        episode_tags::set_manual_override(
+            &lib.db,
+            lib.series_id,
+            37,
+            source,
+            resolution,
+            false,
+            false,
+            "",
+        )
+    };
+    let quality = || async {
+        sqlx::query_as::<_, (String, String, String)>(
+            "SELECT release_title, source, web_kind FROM episode_quality_tags",
+        )
+        .fetch_one(&lib.db)
+        .await
+        .unwrap()
+    };
+    let expected = |source: &str| (own.to_string(), source.to_string(), String::new());
+    pin("Web", "720p").await.unwrap();
+    lib.downloading(37, picked).await;
+
+    pin("", "").await.unwrap();
+    assert_eq!(quality().await, expected("Unknown"));
+
+    lib.scan().await;
+    assert_eq!(quality().await, expected("Web"));
 }
 
 /// A pack that failed or was removed after writing rows for a series with
@@ -529,4 +801,231 @@ async fn a_grabbed_row_is_left_alone_while_anything_may_stand_behind_it() {
         .unwrap();
     lib.scan().await;
     assert_eq!(states(&lib).await, ["failed", "failed"]);
+}
+
+/// The classifier is unsure about a file named with two source tags. Its
+/// confidence is a fraction and the event's a percent, from the scan and
+/// from Reclassify alike.
+#[tokio::test]
+async fn a_needs_review_event_carries_the_confidence_as_a_percent() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    let events = record_notifications(&lib.state).await;
+    lib.put("Season 01/[Group] Show Title - 07 [BDRip][HDTV].mkv", 10);
+
+    lib.scan().await;
+    crate::handlers::library::crud::reclassify_on_disk_episode(&lib.state, lib.series_id, 7)
+        .await
+        .unwrap();
+
+    let (stored, needs_review): (f64, bool) = sqlx::query_as(
+        "SELECT classification_confidence, needs_review FROM episode_quality_tags \
+         WHERE series_id = ? AND episode_number = 7",
+    )
+    .bind(lib.series_id)
+    .fetch_one(&lib.db)
+    .await
+    .unwrap();
+    assert!(needs_review, "the file is one to review");
+    let percent = (stored * 100.0).round() as i32;
+    assert!((1..=100).contains(&percent), "stored {stored}");
+
+    let sent: Vec<i32> = events
+        .wait_for(2)
+        .await
+        .into_iter()
+        .map(|event| match event {
+            NotificationEvent::ClassifierNeedsReview { confidence, .. } => confidence,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        vec![percent, percent],
+        "one each, scan and Reclassify"
+    );
+}
+
+// ── What happens while the scan reads its files ──────────────────────
+
+const WEB_480: &str = "[BH25] Show Title - 10 (WEB 480p) [AAAA0480].mkv";
+const WEB_720: &str = "[BH25] Show Title - 10 (WEB 720p) [AAAA0720].mkv";
+
+fn tag_of(state: &str, resolution: &str, release: &str) -> Option<Tag> {
+    let own = str::to_string;
+    Some((own(state), own("Web"), own(resolution), own(release)))
+}
+
+/// An upgrade is grabbed while the old file is read. The row is the
+/// download's by then, and the import names the new file by it.
+#[tokio::test]
+async fn a_grab_during_the_scan_keeps_its_own_quality() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put("Season 01/Show Title - S01E10.mkv", 10);
+    lib.imported(10, WEB_480, "Show Title - S01E10.mkv", 10)
+        .await;
+    lib.unclassify(10).await;
+
+    let classified = lib
+        .scan_during(async {
+            lib.downloading(10, WEB_720).await;
+        })
+        .await;
+
+    assert_eq!(lib.tag(10).await, tag_of("grabbed", "720p", WEB_720));
+    assert_eq!(classified, 0);
+
+    // Nor does a later scan read the old file onto it.
+    sqlx::query("UPDATE episode_quality_tags SET source = 'Unknown', resolution = '720p'")
+        .execute(&lib.db)
+        .await
+        .unwrap();
+    lib.scan().await;
+    assert_eq!(lib.tag(10).await.unwrap().1, "Unknown");
+}
+
+/// The upgrade is imported before the old file is read. The row says what
+/// is on disk now.
+#[tokio::test]
+async fn an_import_during_the_scan_keeps_its_own_quality() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    // Under a name of its own, and under the old file's.
+    for new_name in ["Show Title - S01E10 [720p].mkv", "Show Title - S01E10.mkv"] {
+        let lib = Library::new().await;
+        let old = lib.put("Season 01/Show Title - S01E10.mkv", 10);
+        lib.imported(10, WEB_480, "Show Title - S01E10.mkv", 10)
+            .await;
+        lib.unclassify(10).await;
+
+        lib.scan_during(async {
+            let grab = lib.downloading(10, WEB_720).await;
+            std::fs::remove_file(&old).unwrap();
+            lib.put(&format!("Season 01/{new_name}"), 20);
+            crate::test_support::mark_imported(&lib.db, grab)
+                .await
+                .unwrap();
+            let class = source::classify_release_sync(WEB_720, None);
+            episode_tags::record_landed(&lib.db, lib.series_id, 10, &class, WEB_720, "")
+                .await
+                .unwrap();
+        })
+        .await;
+
+        assert_eq!(
+            lib.tag(10).await,
+            tag_of("completed", "720p", WEB_720),
+            "{new_name}"
+        );
+    }
+}
+
+/// A file with no row yet: the grab that came first keeps the row, and no
+/// second history entry is made up.
+#[tokio::test]
+async fn a_grab_during_the_scan_of_an_unlisted_file_keeps_the_row() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put(WEB_480, 10);
+
+    lib.scan_during(async {
+        lib.downloading(10, WEB_720).await;
+    })
+    .await;
+
+    assert_eq!(lib.tag(10).await, tag_of("grabbed", "720p", WEB_720));
+    assert_eq!(
+        lib.history(10).await,
+        vec![("grabbed".to_string(), WEB_720.to_string())]
+    );
+}
+
+/// The file was swapped by hand while it was read: the verdict is about
+/// bytes that are gone, so the next scan reads the new ones.
+#[tokio::test]
+async fn a_file_swapped_during_the_scan_is_read_again() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put(WEB_480, 10);
+
+    let classified = lib
+        .scan_during(async {
+            lib.put(WEB_480, 30);
+        })
+        .await;
+    assert_eq!((lib.tag(10).await, classified), (None, 0));
+
+    lib.scan().await;
+    assert_eq!(lib.tag(10).await, tag_of("completed", "480p", WEB_480));
+    assert_eq!(
+        lib.history(10).await,
+        vec![("completed".to_string(), WEB_480.to_string())]
+    );
+}
+
+/// Reclassify while an upgrade downloads: the verdict is about the file,
+/// so the download's row keeps its quality and the file's comes back with
+/// it when the download fails.
+#[tokio::test]
+async fn reclassify_during_a_download_is_about_the_file() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put("Season 01/Show Title - S01E10.mkv", 10);
+    lib.imported(10, WEB_480, "Show Title - S01E10.mkv", 10)
+        .await;
+    lib.unclassify(10).await;
+    lib.downloading(10, WEB_720).await;
+
+    crate::handlers::library::crud::reclassify_on_disk_episode(&lib.state, lib.series_id, 10)
+        .await
+        .expect("reclassified");
+    assert_eq!(lib.tag(10).await, tag_of("grabbed", "720p", WEB_720));
+
+    episode_tags::mark_grab_failed_for_release(&lib.db, lib.series_id, WEB_720)
+        .await
+        .unwrap();
+    assert_eq!(lib.tag(10).await, tag_of("completed", "480p", WEB_480));
+}
+
+/// The file was deleted outside Ryokan and its upgrade failed. A restart
+/// must not give the row back to a file that is not there.
+#[tokio::test]
+async fn a_settled_row_with_no_file_stays_failed_over_a_restart() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    lib.put("Season 01/Show Title - S01E01.mkv", 5);
+    lib.imported(3, WEB_480, "Show Title - S01E03.mkv", 5).await;
+    lib.grabbed(&[3]).await;
+    lib.pack_grab("failedpack", &[3], "failed").await;
+
+    lib.scan().await;
+    assert_eq!(lib.tag(3).await.unwrap().0, "failed");
+    crate::models::migrate(&lib.db).await.unwrap();
+    assert_eq!(lib.tag(3).await.unwrap().0, "failed");
+}
+
+/// An empty media root is what a share that is not mounted leaves. Nothing
+/// is settled over it, and the file has its tag again once it is back.
+#[tokio::test]
+async fn a_row_over_an_empty_media_root_keeps_the_files_release() {
+    let _serializer = POST_PROC_TEST_SERIALIZER.lock().await;
+    let lib = Library::new().await;
+    // An episode on record tells the empty root from a new library's.
+    let other = "[Group] Show Title - 01 [WEB 480p].mkv";
+    lib.imported(1, other, "Show Title - S01E01.mkv", 5).await;
+    lib.imported(3, WEB_480, "Show Title - S01E03.mkv", 5).await;
+    lib.grabbed(&[3]).await;
+    lib.pack_grab("failedpack", &[3], "failed").await;
+
+    lib.scan().await;
+    assert_eq!(lib.tag(3).await.unwrap().0, "grabbed");
+    lib.put("Season 01/Show Title - S01E01.mkv", 5);
+    lib.put("Season 01/Show Title - S01E03.mkv", 5);
+    crate::models::migrate(&lib.db).await.unwrap();
+    lib.scan().await;
+    let (state, source, _, release) = lib.tag(3).await.unwrap();
+    assert_eq!(
+        (state.as_str(), source.as_str(), release.as_str()),
+        ("completed", "Web", WEB_480)
+    );
 }

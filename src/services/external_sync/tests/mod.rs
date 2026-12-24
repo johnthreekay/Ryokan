@@ -119,17 +119,17 @@ fn monitor_mode_for_status_follows_the_owners_mapping() {
 }
 
 #[test]
-fn skip_already_watched_flips_only_watching_to_existing() {
+fn skip_already_watched_flips_only_watching_to_future() {
     // Of a show being watched elsewhere the user wants new episodes, not the
     // back catalog. Nothing of a planned show has been watched, so Planning
     // stays `all`.
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Watching, true),
-        MonitorMode::Existing
+        MonitorMode::Future
     );
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Repeating, true),
-        MonitorMode::Existing
+        MonitorMode::Future
     );
     assert_eq!(
         monitor_mode_for(NormalizedStatus::Planning, true),
@@ -176,6 +176,7 @@ fn al_entry(media_id: i64, status: &str) -> anilist::AniListMediaListEntry {
         updated_at: 0,
         notes: String::new(),
         custom_lists: Vec::new(),
+        hidden: false,
     }
 }
 
@@ -266,6 +267,7 @@ fn entry(provider: &str, anilist_id: i64, status: NormalizedStatus) -> SyncEntry
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }
 }
 
@@ -314,10 +316,69 @@ fn drop_entries_before_cursor_passes_all_when_cursor_missing() {
         score: 0.0,
         updated_at: ts,
         custom_lists: Vec::new(),
+        hidden: false,
     };
     let entries = vec![mk(1), mk(2), mk(3)];
-    let kept = drop_entries_before_cursor(entries, None);
+    let kept = drop_entries_before_cursor(entries, None, &FailedEntries::default(), 0);
     assert_eq!(kept.len(), 3);
+}
+
+/// A failed entry is due at the next pass, then waits as long again as it
+/// has been failing. A pass that didn't try it keeps it; one that merged it,
+/// or a list it is no longer on, drops it.
+#[test]
+fn a_failed_entry_backs_off_until_it_merges_or_leaves_the_list() {
+    // MAL ids, unmapped: the merge reports the sentinel, the list the id.
+    let mk = |mal_id: i64| SyncEntry {
+        provider_media_id: mal_id,
+        ..entry(
+            external_accounts::PROVIDER_MAL,
+            -mal_id,
+            NormalizedStatus::Planning,
+        )
+    };
+    let failing = |ids: &[i64]| MergeOutcome {
+        failed: ids
+            .iter()
+            .map(|id| (-id, "Jikan rate-limited".to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let listed = std::collections::HashSet::from([1, 2]);
+    // Everything on the list is older than the cursor.
+    let kept = |failed: &FailedEntries, now: i64| -> Vec<i64> {
+        drop_entries_before_cursor(vec![mk(1), mk(2)], Some(i64::MAX), failed, now)
+            .iter()
+            .map(|e| e.provider_media_id)
+            .collect()
+    };
+    const T0: i64 = 1_700_000_000;
+
+    let mut failed = FailedEntries::default();
+    assert_eq!(failed.to_json(), "");
+    failed.record_pass(&listed, &[mk(1), mk(2)], &failing(&[1]), T0);
+    assert_eq!(kept(&failed, T0), [1]);
+
+    // Failing for 900 s: not due for another 900.
+    failed.record_pass(&listed, &[mk(1)], &failing(&[1]), T0 + 900);
+    assert_eq!(kept(&failed, T0 + 1799), Vec::<i64>::new());
+    // A pass with nothing to merge leaves it waiting.
+    failed.record_pass(&listed, &[], &failing(&[]), T0 + 1799);
+    assert_eq!(kept(&failed, T0 + 1800), [1]);
+    failed.record_pass(&listed, &[mk(1)], &failing(&[1]), T0 + 1800);
+    assert_eq!(kept(&failed, T0 + 3599), Vec::<i64>::new());
+    assert_eq!(kept(&failed, T0 + 3600), [1]);
+
+    // What the account row stores reads back.
+    assert_eq!(FailedEntries::from_json(&failed.to_json()), failed);
+    assert_eq!(FailedEntries::from_json(""), FailedEntries::default());
+
+    let mut merged = failed.clone();
+    merged.record_pass(&listed, &[mk(1)], &failing(&[]), T0 + 3600);
+    assert_eq!(merged, FailedEntries::default());
+    let only_two = std::collections::HashSet::from([2]);
+    failed.record_pass(&only_two, &[], &failing(&[]), T0 + 3600);
+    assert_eq!(failed, FailedEntries::default());
 }
 
 #[tokio::test]
@@ -357,9 +418,10 @@ fn drop_entries_before_cursor_keeps_boundary_and_newer_entries() {
         score: 0.0,
         updated_at: ts,
         custom_lists: Vec::new(),
+        hidden: false,
     };
     let entries = vec![mk(50), mk(99), mk(100), mk(101), mk(200)];
-    let kept = drop_entries_before_cursor(entries, Some(100));
+    let kept = drop_entries_before_cursor(entries, Some(100), &FailedEntries::default(), 200);
     assert_eq!(kept.len(), 3, "boundary entry (100) must be kept");
     assert_eq!(kept[0].updated_at, 100);
     assert_eq!(kept[1].updated_at, 101);
@@ -551,6 +613,7 @@ fn merge_pass_combines_outcomes_and_drains_deferred_counter() {
         skipped_by_preference: 1,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: vec![NewArtworkSpec {
             series_id: 1,
             cover_url: "c1".into(),
@@ -566,6 +629,7 @@ fn merge_pass_combines_outcomes_and_drains_deferred_counter() {
         skipped_by_preference: 0,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: vec![
             NewArtworkSpec {
                 series_id: 2,
@@ -600,6 +664,7 @@ fn merge_pass_keeps_remaining_deferred_when_jikan_partial() {
         skipped_by_preference: 0,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: Vec::new(),
     };
     let jikan = MergeOutcome {
@@ -611,6 +676,7 @@ fn merge_pass_keeps_remaining_deferred_when_jikan_partial() {
         skipped_by_preference: 0,
         pinned_manually: 0,
         excluded: 0,
+        hidden: 0,
         new_artwork: Vec::new(),
     };
     let combined = al.merge_pass(jikan);
@@ -618,7 +684,7 @@ fn merge_pass_keeps_remaining_deferred_when_jikan_partial() {
 }
 
 #[tokio::test]
-async fn merge_skip_already_watched_lands_existing_for_watching_only() {
+async fn merge_skip_already_watched_lands_future_for_watching_only() {
     let db = crate::test_support::in_memory_pool().await;
     let entries = vec![
         entry(
@@ -650,13 +716,81 @@ async fn merge_skip_already_watched_lands_existing_for_watching_only() {
     let planning = series::get_by_anilist_id(&db, 200).await.unwrap().unwrap();
     assert_eq!(
         watching.monitor_mode,
-        MonitorMode::Existing.as_str(),
-        "skip_already_watched flips Watching → existing"
+        MonitorMode::Future.as_str(),
+        "skip_already_watched flips Watching → future"
     );
     assert_eq!(
         planning.monitor_mode,
         MonitorMode::All.as_str(),
         "Planning maps to all whatever the skip flag says"
+    );
+}
+
+/// "Skip already-watched episodes" leaves out what has aired, not what is
+/// still to come: a show followed week to week keeps getting its episodes.
+#[tokio::test]
+async fn a_watching_show_with_the_skip_on_still_gets_its_new_episodes() {
+    use crate::models::config;
+    let db = crate::test_support::in_memory_pool().await;
+    let root = tempfile::tempdir().unwrap();
+    config::save_config(
+        &db,
+        &config::Config {
+            media_root: root.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let title = "The Detective Is Already Dead Season 2";
+    let id = crate::test_support::seed_series(&db, 152677, title).await;
+    sqlx::query(
+        "UPDATE series SET status = 'RELEASING', format = 'TV', episodes = 13, \
+         monitor_mode = 'existing' WHERE id = ?",
+    )
+    .bind(id)
+    .execute(&db)
+    .await
+    .unwrap();
+    std::fs::create_dir_all(root.path().join(title)).unwrap();
+    std::fs::write(
+        root.path().join(title).join(format!("{title} - 01.mkv")),
+        b"x",
+    )
+    .unwrap();
+    // Eleven have aired.
+    for episode in 1..=13_i64 {
+        sqlx::query(
+            "INSERT INTO episode_airings (series_id, episode, airing_at) \
+             VALUES (?, ?, unixepoch() + ?)",
+        )
+        .bind(id)
+        .bind(episode)
+        .bind((episode - 11) * 7 * 86_400 - 86_400)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    let watching = [entry(
+        external_accounts::PROVIDER_ANILIST,
+        152677,
+        NormalizedStatus::Watching,
+    )];
+    let outcome = merge_into_library(
+        &db,
+        &watching,
+        &HashMap::new(),
+        &prefs_with_skip_already_watched(),
+        None,
+    )
+    .await;
+    assert_eq!(outcome.monitor_mode_updated, 1);
+    assert_eq!(
+        crate::models::monitoring::get_monitored_episode_numbers(&db, id)
+            .await
+            .unwrap(),
+        [12, 13]
     );
 }
 
@@ -676,6 +810,7 @@ async fn resolve_mal_anilist_ids_uses_anibridge_hit() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let resolved = resolve_mal_anilist_ids(entries).await;
     assert_eq!(resolved.len(), 1);
@@ -683,6 +818,28 @@ async fn resolve_mal_anilist_ids_uses_anibridge_hit() {
         resolved[0].anilist_id, 9999,
         "anibridge hit should set anilist_id to the real AL id"
     );
+
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn a_mal_list_resolves_to_its_own_series_with_the_real_mappings() {
+    let _mappings = crate::services::anibridge::TEST_CACHE_LOCK.lock().await;
+    let _guard = ANIBRIDGE_CACHE_GUARD.lock().await;
+    anibridge::seed_mappings_for_tests(include_str!(
+        "../../../../tests/fixtures/anibridge_records.json"
+    ))
+    .await;
+
+    // Saint Seiya, Nekomonogatari (Black), Space Dandy, Golden Kamuy's two
+    // seasons. The mappings contradict themselves on Space Dandy and on
+    // Golden Kamuy's first season, so those go on as MAL entries.
+    let list = [1254, 15689, 20057, 36028, 37989]
+        .map(|id| mal_entry(id, "watching"))
+        .to_vec();
+    let resolved = resolve_mal_anilist_ids(entries_from_mal(list)).await;
+    let ids: Vec<i64> = resolved.iter().map(|e| e.anilist_id).collect();
+    assert_eq!(ids, [1254, 15689, -20057, -36028, 102977]);
 
     anibridge::clear_cache_for_tests().await;
 }
@@ -704,6 +861,7 @@ async fn resolve_mal_anilist_ids_falls_back_to_negated_sentinel_on_miss() {
             score: 0.0,
             updated_at: 0,
             custom_lists: Vec::new(),
+            hidden: false,
         },
         SyncEntry {
             provider: external_accounts::PROVIDER_MAL.to_string(),
@@ -714,6 +872,7 @@ async fn resolve_mal_anilist_ids_falls_back_to_negated_sentinel_on_miss() {
             score: 0.0,
             updated_at: 0,
             custom_lists: Vec::new(),
+            hidden: false,
         },
     ];
     let resolved = resolve_mal_anilist_ids(entries).await;
@@ -740,6 +899,7 @@ async fn resolve_mal_anilist_ids_passes_through_anilist_entries_unchanged() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let resolved = resolve_mal_anilist_ids(entries).await;
     assert_eq!(
@@ -868,6 +1028,57 @@ async fn detect_removals_downgrades_missing_synced_series() {
     );
 }
 
+/// A delta pass over a MAL list has none of the entries that didn't change.
+/// Only a full one reads a missing entry as taken off the list.
+#[tokio::test]
+async fn a_mal_delta_pass_takes_nothing_off_the_list() {
+    let db = crate::test_support::in_memory_pool().await;
+    seed_account_id(&db, 1, "mal").await;
+    let id = crate::test_support::seed_series(&db, 100, "Show").await;
+    force_synced_from(&db, id, 1).await;
+    force_monitor_mode(&db, id, MonitorMode::All).await;
+    let account = external_accounts::ExternalAccount {
+        id: 1,
+        provider: external_accounts::PROVIDER_MAL.to_string(),
+        provider_user_id: "user-1".to_string(),
+        username: "user-1".to_string(),
+        access_token: String::new(),
+        refresh_token: String::new(),
+        access_token_expires_at: None,
+        score_format: String::new(),
+        list_last_synced_at: None,
+        list_full_resync_at: None,
+        linked_at: 0,
+        import_watching: true,
+        import_planning: true,
+        import_paused: false,
+        import_dropped: false,
+        import_completed: false,
+        skip_already_watched: false,
+        last_sync_deferred_count: 0,
+        last_sync_auth_failed: false,
+        sync_failed_entries: String::new(),
+    };
+    let state = crate::test_support::build_test_app_state(db.clone(), None);
+    let now = 1_700_000_900;
+
+    for (cursor, listed, expected) in [
+        (
+            Some(1_700_000_000),
+            vec![mal_entry(5, "watching")],
+            MonitorMode::All,
+        ),
+        (None, Vec::new(), MonitorMode::None),
+    ] {
+        let is_full = cursor.is_none();
+        merge_mal_list(&state, account.clone(), listed, cursor, is_full, now)
+            .await
+            .unwrap();
+        let row = series::get_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!(row.monitor_mode, expected.as_str(), "full pass: {is_full}");
+    }
+}
+
 #[tokio::test]
 async fn detect_removals_leaves_manually_added_series_alone() {
     // A series added by hand (no synced-from account) is never touched.
@@ -954,6 +1165,7 @@ async fn merge_writes_user_score_on_existing_series() {
         score: 8.5,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let outcome =
         merge_into_library(&db, &entries, &HashMap::new(), &prefs_default(), Some(1)).await;
@@ -982,6 +1194,7 @@ async fn merge_writes_custom_list_memberships_for_anilist() {
         score: 0.0,
         updated_at: 0,
         custom_lists: vec!["Hidden Gems".into(), "Top 10".into()],
+        hidden: false,
     }];
     let _ = merge_into_library(&db, &entries, &HashMap::new(), &prefs_default(), Some(1)).await;
 
@@ -1012,11 +1225,13 @@ async fn merge_replaces_stale_custom_list_membership() {
         score: 0.0,
         updated_at: 0,
         custom_lists: vec!["Hidden Gems".into()],
+        hidden: false,
     }];
     let _ = merge_into_library(&db, &entries_v1, &HashMap::new(), &prefs_default(), Some(1)).await;
 
     let entries_v2 = vec![SyncEntry {
         custom_lists: vec!["Top 10".into()],
+        hidden: false,
         ..entries_v1[0].clone()
     }];
     let _ = merge_into_library(&db, &entries_v2, &HashMap::new(), &prefs_default(), Some(1)).await;
@@ -1060,6 +1275,7 @@ async fn merge_jikan_path_does_not_write_custom_lists() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let _ = merge_jikan_fallback_entries(&db, &entries, &prefs_default(), Some(1)).await;
 
@@ -1095,6 +1311,7 @@ async fn merge_normalizes_zero_score_to_null() {
         score: 0.0,
         updated_at: 0,
         custom_lists: Vec::new(),
+        hidden: false,
     }];
     let _ = merge_into_library(&db, &entries, &HashMap::new(), &prefs_default(), Some(1)).await;
 

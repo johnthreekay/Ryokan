@@ -11,14 +11,23 @@ expression: body
   "records": [
     {
       "seriesId": 1,
-      "episodeId": 754361266,
+      "episodeId": 10003,
       "seasonNumber": 2,
       "episode": {
-        "id": 754361266,
+        "id": 10003,
         "seriesId": 1,
+        "tvdbId": 0,
+        "episodeFileId": 0,
         "seasonNumber": 2,
         "episodeNumber": 3,
-        "absoluteEpisodeNumber": 3
+        "absoluteEpisodeNumber": 3,
+        "title": "Episode 3",
+        "runtime": 24,
+        "overview": "",
+        "hasFile": false,
+        "monitored": true,
+        "unverifiedSceneNumbering": false,
+        "images": []
       },
       "size": 1000,
       "title": "[Group] Show - 03 [1080p].mkv",

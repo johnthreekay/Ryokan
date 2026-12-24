@@ -10,7 +10,7 @@ use serde::Serialize;
 use sqlx::SqlitePool;
 
 use crate::models::log::LogCategory;
-use crate::models::{config, metadata_cache, series};
+use crate::models::{config, mal_entry_titles, metadata_cache, series};
 use crate::services::{anilist, anime_relations, jikan, kitsu, logger, metadata_sync};
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,12 +176,15 @@ pub(super) async fn maybe_hydrate_cumulative_offset(
     // even when AniList lists no TV prequel (the gap the rules fill). The
     // rule's source entry is cached so the search can read its aliases.
     if let Some(rule) = anime_relations::offset_for_entry(db, t.anilist_id, t.mal_id).await {
+        let tag_season = anime_relations::OffsetSource::Rule(rule)
+            .tag_season_to_store(&t, t.anilist_id, rule.episodes)
+            .await;
         return match series::update_cumulative_prior_episodes(
             db,
             t.id,
             rule.episodes,
             crate::services::numbering::OffsetSource::Rule,
-            None,
+            tag_season,
             true,
         )
         .await
@@ -344,6 +347,8 @@ async fn maybe_reconcile_mal_entry(
     // user's files are, so the row stays a MAL series rather than guess.
     let mut found = anilist::find_anime_details_by_mal_id(mal_id).await.ok()?;
     if found.len() > 1 {
+        // An add of one of those entries must not take this row over either.
+        let _ = mal_entry_titles::mark_split(db, &existing).await;
         if logger::first_in_window(
             &format!("mal-split:{}", existing.id),
             std::time::Duration::from_secs(24 * 3600),
@@ -370,6 +375,8 @@ async fn maybe_reconcile_mal_entry(
         return None;
     }
     let detail = found.pop()?;
+    // One entry, whatever an earlier answer said: the row is that entry.
+    let _ = mal_entry_titles::forget(db, mal_id).await;
 
     let primary_title = if !detail.title_english.is_empty() {
         detail.title_english.clone()
@@ -662,7 +669,7 @@ async fn resolve_series_context_raw(
         if db_series.is_none()
             && let Some(mid) = detail.id_mal
         {
-            db_series = series::get_by_mal_id_for_entry(db, detail.id, mid)
+            db_series = crate::services::library_add::mal_row_for_entry(db, detail.id, mid)
                 .await
                 .ok()
                 .flatten();

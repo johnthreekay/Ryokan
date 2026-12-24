@@ -26,9 +26,7 @@ use axum::{Json, Router};
 use ryokan::models::config::{self, Config};
 use ryokan::models::download_clients::DownloadClientForm;
 use ryokan::models::indexers::IndexerForm;
-use ryokan::services::download_client::{
-    AddOutcome, DownloadClient, DownloadFile, DownloadItem, DownloadItemState, SelectiveOutcome,
-};
+use ryokan::services::download_client::{DownloadClient, DownloadItem, DownloadItemState};
 use ryokan::services::manual_import::session::{self as import_session, ImportSessionStore};
 use ryokan::services::source::Source;
 use ryokan::test_support::{
@@ -52,21 +50,7 @@ struct QueueClient {
 }
 
 #[async_trait::async_trait]
-impl DownloadClient for QueueClient {
-    async fn test(&self) -> Result<String, String> {
-        Ok("mock".into())
-    }
-    async fn add_torrent(&self, _url: &str, _hash: &str) -> Result<AddOutcome, String> {
-        Ok(AddOutcome::Added)
-    }
-    async fn add_torrent_with_file_filter(
-        &self,
-        _url: &str,
-        _hash: &str,
-        _pick: &mut (dyn for<'a> FnMut(&'a [String]) -> Option<Vec<usize>> + Send),
-    ) -> Result<SelectiveOutcome, String> {
-        Ok(SelectiveOutcome::FullDownload)
-    }
+impl ryokan::test_support::FakeClient for QueueClient {
     async fn list_scoped(&self) -> Result<Vec<DownloadItem>, String> {
         Ok(vec![DownloadItem {
             hash: HOSTILE_HASH.to_string(),
@@ -83,29 +67,9 @@ impl DownloadClient for QueueClient {
             seeding_done: false,
         }])
     }
-    async fn get_files(&self, _hash: &str) -> Result<Vec<DownloadFile>, String> {
-        Ok(vec![])
-    }
     async fn pause(&self, hash: &str) -> Result<(), String> {
         self.pauses.lock().unwrap().push(hash.to_string());
         Ok(())
-    }
-    async fn resume(&self, _hash: &str) -> Result<(), String> {
-        Ok(())
-    }
-    async fn delete(&self, _hash: &str, _delete_files: bool) -> Result<(), String> {
-        Ok(())
-    }
-    async fn set_file_wanted(
-        &self,
-        _hash: &str,
-        _files: &[usize],
-        _wanted: bool,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    fn sonarr_impl_name(&self) -> &'static str {
-        "QBittorrent"
     }
 }
 
@@ -340,6 +304,7 @@ async fn seed(
                     priority: 25,
                     enabled: true,
                     is_private_tracker: false,
+                    whole_torrents: false,
                     seed_ratio: None,
                     seed_time_minutes: None,
                     min_seeders: 1,

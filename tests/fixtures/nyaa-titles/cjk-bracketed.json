@@ -497,6 +497,23 @@
       },
       "verified": "hand",
       "note": "the episode has its own bracket, so the number ending the name is the name's"
+    },
+    {
+      "title": "[DBD-Raws][进击的巨人 最终季/Shingeki no Kyojin: The Final Season/進撃の巨人 The Final Season][01-28TV全集+完结篇+特典映像][1080P][BDRip][HEVC-10bit][简繁日双语外挂][FLAC][MKV](Attack on Titan The Final Season)",
+      "url": "https://nyaa.si/view/1795000",
+      "category": null,
+      "expect": {
+        "group": "DBD-Raws",
+        "batch": true,
+        "episodes": {
+          "first": 1,
+          "last": 28
+        },
+        "final_season": true,
+        "resolution": 1080
+      },
+      "verified": "hand",
+      "note": "a season with no number, whose own episodes are counted from 1; 特典映像 is bonus footage, not specials"
     }
   ]
 }

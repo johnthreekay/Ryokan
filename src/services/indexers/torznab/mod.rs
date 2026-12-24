@@ -2,7 +2,8 @@
 //!
 //! The wire format is RSS 2.0 with `<torznab:attr name="X" value="Y"/>`
 //! on each `<item>`, the same for both kinds (they differ in what the
-//! download URL points at). The parser is regex-based, like
+//! download URL points at, and one item can offer both a torrent and an
+//! NZB, so the parser is told the row's kind). It is regex-based, like
 //! [`crate::services::rss::feed`], with no XML crate: the shape is
 //! regular enough, and `quick-xml` is the way out if an indexer ever
 //! sends something it can't read.

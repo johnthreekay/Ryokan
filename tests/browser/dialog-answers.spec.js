@@ -204,6 +204,34 @@ test('a_delete_closes_the_dialog_it_was_pressed_in', async ({ app, page }) => {
   await expect(page.locator('#ep-detail-modal')).toBeHidden();
 });
 
+// One file for two episodes: a delete takes it for both, and the dialog
+// says so. A file of its own is named by its one episode.
+test('a_delete_of_a_two_episode_file_names_both_episodes', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7316, title: 'Paired Files', episodes: 3 });
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+  const haveFiles = () =>
+    page.evaluate(() => {
+      const files = { 1: 'Paired Files - S01E01-E02.mkv', 2: 'Paired Files - S01E01-E02.mkv', 3: 'Paired Files - S01E03.mkv' };
+      document.querySelectorAll('.episode-table tbody tr').forEach((tr) => {
+        const n = parseInt(tr.querySelector('.ep-col-num').textContent.trim(), 10);
+        tr.classList.remove('ep-row-missing', 'ep-row-queued', 'ep-row-unaired');
+        tr.classList.add('ep-row-have');
+        tr.querySelector('.ep-col-file').setAttribute('title', files[n]);
+      });
+    });
+  for (const [episode, says] of [
+    [2, /^Episodes 1 and 2 are in one file\. Delete it from disk with all of them\?/],
+    [3, /^Delete the file for Episode 3 from disk\?/],
+  ]) {
+    await haveFiles();
+    await row(page, episode).locator('.ep-title-btn').click();
+    await expect(page.locator('#btn-delete-file')).toHaveAttribute('data-ryokan-confirm-body', says);
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#ep-detail-modal')).toBeHidden();
+  }
+});
+
 // A delete answered after its page was left. htmx raises the event on
 // `document` once the asking button is gone, which a `<body>` listener
 // misses. The next page's rows are not this series', so it's a toast only.
@@ -248,6 +276,136 @@ test('a_delete_answered_after_its_page_was_left_still_says_how_it_went', async (
   await expect(page.locator('#ryokan-toast-stack')).toContainText('The recycle bin is not writable.');
   expect(await row(page, 2).getAttribute('class'), "the other series' row is as it was").toBe(before);
 });
+
+// A reverse proxy gives up on a slow move into the recycle bin, or on the
+// way back, while Ryokan goes on with it: neither is a failure.
+test('a_proxy_timeout_is_not_a_failed_delete_or_undo', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7316, title: 'Slow Bin', episodes: 3 });
+  let deletes = 0;
+  await page.route('**/api/series/*/delete-file/*', (route) => {
+    deletes += 1;
+    if (deletes === 1) {
+      return route.fulfill({ status: 504, contentType: 'text/html', body: '<html>Gateway Time-out</html>' });
+    }
+    return route.fulfill({
+      status: 200,
+      headers: {
+        'HX-Trigger': JSON.stringify({
+          'ryokan-episode-deleted': {
+            ok: true,
+            episode_number: 2,
+            episode_numbers: [2],
+            message: 'File moved.',
+            recycle_entry_id: 'e1',
+          },
+        }),
+      },
+      body: '',
+    });
+  });
+  await page.route('**/api/library/recycle/e1/restore', (route) =>
+    route.fulfill({ status: 504, contentType: 'text/html', body: '<html>Gateway Time-out</html>' }),
+  );
+  await page.goto(`/series/${seriesId}`);
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    const tr = Array.from(document.querySelectorAll('.episode-table tbody tr')).find(
+      (r) => r.querySelector('.ep-col-num').textContent.trim() === '2',
+    );
+    tr.classList.remove('ep-row-missing', 'ep-row-queued', 'ep-row-unaired');
+    tr.classList.add('ep-row-have');
+  });
+  const toasts = page.locator('#ryokan-toast-stack');
+
+  await row(page, 2).locator('.ep-title-btn').click();
+  await page.locator('#btn-delete-file').click();
+  await page.locator('#ryokan-confirm-yes').click();
+  await expect(toasts).toContainText('Still deleting');
+  await settle(page);
+  await expect(toasts).not.toContainText('Request failed');
+
+  await page.locator('#btn-delete-file').click();
+  await page.locator('#ryokan-confirm-yes').click();
+  await toasts.getByRole('button', { name: 'Undo' }).click();
+  await expect(toasts).toContainText('Still restoring');
+  await expect(toasts).not.toContainText('Restore failed');
+});
+
+// Every delete of an episode's file answers with `detail`.
+async function deletesFile(page, detail) {
+  await page.route('**/api/series/*/delete-file/*', (route) =>
+    route.fulfill({
+      status: 200,
+      headers: {
+        'HX-Trigger': JSON.stringify({
+          'ryokan-episode-deleted': { ok: true, episode_number: 2, episode_numbers: [2], ...detail },
+        }),
+      },
+      body: '',
+    }),
+  );
+}
+
+async function deleteEpisodeTwo(page) {
+  await page.waitForLoadState('networkidle');
+  await page.evaluate(() => {
+    const tr = Array.from(document.querySelectorAll('.episode-table tbody tr')).find(
+      (r) => r.querySelector('.ep-col-num').textContent.trim() === '2',
+    );
+    tr.classList.remove('ep-row-missing', 'ep-row-queued', 'ep-row-unaired');
+    tr.classList.add('ep-row-have');
+  });
+  await row(page, 2).locator('.ep-title-btn').click();
+  await page.locator('#btn-delete-file').click();
+  await page.locator('#ryokan-confirm-yes').click();
+}
+
+// The file is gone, but its download could not be removed from the client.
+// The toast says so and waits to be closed.
+test('a_delete_that_left_its_download_in_the_client_says_so', async ({ app, page }) => {
+  const seriesId = await app.seed('episode_series', { anilist_id: 7317, title: 'Left Seeding', episodes: 3 });
+  const left = 'A download could not be removed from the download client: connection refused.';
+  await deletesFile(page, { message: `File deleted. ${left}`, download_left: true });
+  await page.clock.install();
+  await page.goto(`/series/${seriesId}`);
+  await deleteEpisodeTwo(page);
+  const toasts = page.locator('#ryokan-toast-stack');
+  await expect(toasts).toContainText('Episode 2 deleted, but not everything was cleaned up');
+  await page.clock.fastForward(60_000);
+  await expect(toasts).toContainText(left);
+});
+
+// A restore from a bin on another disk takes longer than the toast that
+// offers it stays. How it went is said all the same.
+for (const [name, status, says] of [
+  ['a_late_failed_undo_says_so', 409, 'Restore failed'],
+  ['a_late_undo_says_so', 200, 'Episode 2 restored'],
+]) {
+  test(name, async ({ app, page }) => {
+    const seriesId = await app.seed('episode_series', { anilist_id: 7318, title: 'Slow Undo', episodes: 3 });
+    await deletesFile(page, { message: 'File moved.', recycle_entry_id: 'e1' });
+    const held = gate();
+    await page.route('**/api/library/recycle/e1/restore', async (route) => {
+      await held.opened;
+      await route.fulfill({ status, json: { ok: status === 200, message: 'What the server said.' } });
+    });
+    await page.clock.install();
+    await page.goto(`/series/${seriesId}`);
+    await deleteEpisodeTwo(page);
+    const toasts = page.locator('#ryokan-toast-stack');
+    const asked = page.waitForRequest('**/api/library/recycle/e1/restore');
+    await toasts.getByRole('button', { name: 'Undo' }).click();
+    await asked;
+    // A toast under the mouse stays.
+    await page.mouse.move(5, 5);
+    await page.clock.fastForward(12_000);
+    await expect(toasts).not.toContainText('moved to the recycle bin');
+
+    held.open();
+    await expect(toasts).toContainText(says);
+    await expect(toasts).toContainText('What the server said.');
+  });
+}
 
 // The pack file picker over an interactive search. Confirm can be
 // answered after the picker closed (closing is not a cancel), when the
@@ -502,13 +660,13 @@ test('a_link_answered_after_its_page_was_left_reloads_nothing', async ({ page })
   await expect(dialog.locator('[data-ext-paste-submit]')).toHaveText(/Linking/);
   await page.keyboard.press('Escape');
   await clickSidebarLink(page, '/settings', '/settings');
-  const field = page.locator('[name="rss_interval_minutes"]');
-  await field.fill('77');
+  const field = page.locator('#title_language');
+  await field.selectOption('native');
 
   held.open();
   await expect(page.locator('#ryokan-toast-stack')).toContainText('AniList account linked');
   await settle(page);
-  await expect(field, 'the page was not loaded again').toHaveValue('77');
+  await expect(field, 'the page was not loaded again').toHaveValue('native');
 });
 
 test('a_link_refused_after_its_dialog_was_opened_again_is_a_toast', async ({ page }) => {

@@ -6,10 +6,10 @@
     <div class="alert alert-error" data-ryokan-toast="error" data-ryokan-toast-title="Indexers">{{ err }}</div>
     {% endif %}
 
-    {# General's RSS switch covers every feed on this page; say so while it is
+    {# Grabbing's RSS switch covers every feed on this page; say so while it is
        off. #}
     {% if !config.rss_master_enabled %}
-    <div class="alert alert-warn" role="status">RSS sync is off, so no feed on this page is polled. <a href="/settings?tab=general#rss_master_enabled">Turn it on in General.</a></div>
+    <div class="alert alert-warn" role="status">RSS sync is off, so no feed on this page is polled. <a href="/settings?tab=grabbing#rss_master_enabled">Turn it on under Grabbing.</a></div>
     {% endif %}
 
     {# The indexer section is its own partial so a save or delete re-renders it,
@@ -37,7 +37,7 @@
             </thead>
             <tbody>
                 {% for feed in direct_rss_feeds %}
-                <tr>
+                <tr id="feed-{{ feed.id }}">
                     <td>{{ feed.name }}</td>
                     <td><code>{{ feed.url }}</code></td>
                     <td>
@@ -53,7 +53,7 @@
                     </td>
                     <td>
                         {% if let Some(pin) = feed.download_client_id %}
-                        {% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% endif %}{% endfor %}
+                        {% for dc in download_clients %}{% if dc.id == *pin %}{{ dc.name }}{% if !dc.enabled %} (turned off){% endif %}{% endif %}{% endfor %}
                         {% else %}
                         <span class="form-hint">(default)</span>
                         {% endif %}
@@ -82,7 +82,8 @@
         {% endif %}
 
         <h3 class="settings-subheading" style="margin-top: 0;">Add direct RSS feed</h3>
-        <form method="post" action="/settings/direct-rss-feeds/upsert" class="settings-form settings-subform">
+        <form method="post" action="/settings/direct-rss-feeds/upsert" class="settings-form settings-subform"
+              hx-disable="find button[type=submit]">
             <div class="form-row">
                 {% call ui::field("Name", for_id = "rss-add-name") %}
                     <input id="rss-add-name" type="text" name="name" required maxlength="100" placeholder="e.g. SubsPlease 1080p">
@@ -111,7 +112,7 @@
        spacing. #}
     <div class="cf-section settings-form">
         <h3>autobrr push webhook</h3>
-        <p class="cf-section-desc">Takes announces from <a href="https://autobrr.com/" target="_blank" rel="noopener noreferrer">autobrr</a>'s Webhook action. Name an indexer here as autobrr does (its identifier, such as <code>animebytes</code>) to use that indexer's download client and seed rules. A Usenet push needs one.</p>
+        <p class="cf-section-desc">Takes announces from <a href="https://autobrr.com/" target="_blank" rel="noopener noreferrer">autobrr</a>'s Webhook action. Name an indexer as autobrr does (<code>animebytes</code>) to use its client and seed rules.</p>
         {% call ui::field("API key", field_hint = "No key means the webhook is off.") %}
             <div class="field-with-actions">
                 <input type="password" id="autobrr_api_key_display"
@@ -130,27 +131,35 @@
                 </button>
             </div>
         {% endcall %}
-        {% call ui::field("Webhook URL path", field_hint = "Put the address autobrr reaches Ryokan at in front, such as <code>http://ryokan:8978</code>.") %}
+        {% call ui::field("Webhook URL", field_hint = "Goes in autobrr's <em>Endpoint</em> field, after Ryokan's address, such as <code>http://ryokan:8978</code>.") %}
             <div class="field-with-actions">
                 {# Path only: the host is whatever autobrr reaches Ryokan by,
                    and the browser's origin is often wrong for it (autobrr in
-                   Docker can't use localhost). #}
-                <input type="text" id="autobrr_webhook_url"
-                       value="/api/webhook/autobrr"
+                   Docker can't use localhost). Hidden like the key it holds. #}
+                <input type="{% if config.autobrr_api_key.is_empty() %}text{% else %}password{% endif %}" id="autobrr_webhook_url"
+                       value="/api/webhook/autobrr{% if !config.autobrr_api_key.is_empty() %}?apikey={{ config.autobrr_api_key|urlencode }}{% endif %}"
                        readonly style="font-family: var(--font-mono);">
+                {% if !config.autobrr_api_key.is_empty() %}
+                <button type="button" class="btn btn-secondary"
+                        onclick="toggleApiKeyVisibility('autobrr_webhook_url', this)">Show</button>
+                {% endif %}
                 <button type="button" class="btn btn-secondary"
                         onclick="copyApiKey('autobrr_webhook_url', this)">Copy</button>
             </div>
         {% endcall %}
-        {% call ui::field("autobrr webhook body template", field_hint = "Paste this into autobrr's Webhook action <em>Data (JSON)</em> field. Set Content-Type to <code>application/json</code> and add an <code>X-Api-Key</code> header with the API key above.") %}
+        {# The names are autobrr's macros (its `domain.Macro`, Go's
+           `text/template`): one it doesn't have fails the whole action.
+           `toJson` escapes a quote in a name and adds the quotes itself.
+           `.TorrentHash` is also what makes autobrr read the hash. #}
+        {% call ui::field("autobrr webhook body template", field_hint = "Paste this into the action's <em>Payload</em> field.") %}
             <pre class="code-block">{{ "{" }}
-  "torrent_name": "{{ "{{" }}.TorrentName{{ "}}" }}",
-  "info_hash": "{{ "{{" }}.InfoHash{{ "}}" }}",
-  "magnet_uri": "{{ "{{" }}.MagnetURI{{ "}}" }}",
-  "torrent_url": "{{ "{{" }}.DownloadURL{{ "}}" }}",
-  "indexer": "{{ "{{" }}.IndexerIdentifier{{ "}}" }}",
-  "filter": "{{ "{{" }}.FilterName{{ "}}" }}",
-  "size_bytes": {{ "{{" }}.Size{{ "}}" }}
+  "torrent_name": {{ "{{" }} toJson .TorrentName {{ "}}" }},
+  "info_hash": "{{ "{{" }} .TorrentHash {{ "}}" }}",
+  "magnet_uri": {{ "{{" }} toJson .MagnetURI {{ "}}" }},
+  "torrent_url": {{ "{{" }} toJson .TorrentUrl {{ "}}" }},
+  "indexer": {{ "{{" }} toJson .IndexerIdentifier {{ "}}" }},
+  "filter": {{ "{{" }} toJson .FilterName {{ "}}" }},
+  "size_bytes": {{ "{{" }} .Size {{ "}}" }}
 {{ "}" }}</pre>
         {% endcall %}
     </div>

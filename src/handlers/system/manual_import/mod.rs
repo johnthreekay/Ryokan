@@ -34,7 +34,7 @@ use crate::services::manual_import::{
     import::{import_progress_id, start_import},
     preview::{self, FileView, GroupCounts, GroupView, ProjectionContext, SessionSummary},
     session,
-    walk::WalkStats,
+    walk::{self, WalkStats},
 };
 use crate::services::media;
 use crate::services::recycle::human_bytes;
@@ -177,6 +177,10 @@ struct GroupCard {
     selectable: bool,
     /// The row's monitor choice (`SeriesGroup.monitor`).
     monitor: String,
+    /// See [`RenderContext::recycles`].
+    recycles: bool,
+    /// Sent beside another card's answer, to be swapped in by its id.
+    oob: bool,
 }
 
 /// A folder scanned before, on the start page.
@@ -201,9 +205,14 @@ struct FolderView {
 struct Selection {
     /// Series with a match, ticked or not.
     selectable: usize,
-    /// Of those, the ticked ones: what the import will take.
+    /// Of those, the ticked ones with a file ticked: what the import will
+    /// take.
     selected: usize,
     all_selected: bool,
+    /// Every row's box is ticked, so a click on the bar's box unticks them.
+    /// A row with no file ticked leaves `all_selected` false, and ticking
+    /// the rows again would change nothing.
+    every_row_ticked: bool,
     /// Some are ticked and some are not: the bar's box is drawn with
     /// a dash, neither ticked nor empty.
     partial: bool,
@@ -211,12 +220,15 @@ struct Selection {
 
 fn selection(session: &ImportSession) -> Selection {
     let mut sel = Selection::default();
+    let mut rows_ticked = 0;
     for g in session.groups.iter().filter(|g| g.pick.is_some()) {
         sel.selectable += 1;
         if !g.skipped {
-            sel.selected += 1;
+            rows_ticked += 1;
+            sel.selected += usize::from(g.files.iter().any(|f| f.selected));
         }
     }
+    sel.every_row_ticked = sel.selectable > 0 && rows_ticked == sel.selectable;
     sel.all_selected = sel.selectable > 0 && sel.selected == sel.selectable;
     sel.partial = sel.selected > 0 && sel.selected < sel.selectable;
     sel
@@ -236,7 +248,7 @@ fn recent_status(status: &SessionStatus) -> &'static str {
         SessionStatus::Ready => "Ready to review",
         SessionStatus::Importing => "Importing",
         SessionStatus::Done(_) => "Imported",
-        SessionStatus::Failed(_) => "Failed",
+        SessionStatus::ScanFailed(_) | SessionStatus::ImportFailed(_) => "Failed",
     }
 }
 
@@ -298,6 +310,8 @@ struct ImportTemplate {
     write_size: String,
     /// Hardlink mode across filesystems: the import would copy.
     cross_fs_warning: bool,
+    /// What failed, as the message names it before the folder.
+    failed_job: &'static str,
     failed_message: String,
     groups: Vec<GroupCard>,
     unmatched: Vec<UnmatchedView>,
@@ -368,11 +382,9 @@ fn confirm_bar(
     }
 }
 
-/// The two out-of-band blocks for a Ready session, from a fresh
-/// projection of every group (pure, no I/O).
-fn oob_totals(session: &ImportSession, ctx: &RenderContext) -> String {
-    let views = project_views(session, ctx);
-    let summary = preview::summarize(session, &views);
+/// The two out-of-band blocks for a Ready session.
+fn oob_totals(session: &ImportSession, ctx: &RenderContext, views: &[GroupView]) -> String {
+    let summary = preview::summarize(session, views);
     let strip = SummaryStripPartial {
         session_id: session.id.clone(),
         root: session.root.display().to_string(),
@@ -462,6 +474,8 @@ struct RenderContext {
     episode_file_format: String,
     owned_folders: HashSet<String>,
     disk_folders: HashSet<String>,
+    /// There is a recycle bin for what a Replace takes away.
+    recycles: bool,
     /// The monitor picker's rows for the account linked now.
     monitor_choices: Vec<MonitorChoice>,
 }
@@ -473,6 +487,7 @@ async fn render_context(state: &AppState) -> RenderContext {
         .flatten()
         .unwrap_or_default();
     let media_root = cfg.media_root.trim().to_string();
+    let recycles = !cfg.recycle_bin_path.trim().is_empty();
     let title_pref = if cfg.title_language.is_empty() {
         "english".to_string()
     } else {
@@ -498,6 +513,7 @@ async fn render_context(state: &AppState) -> RenderContext {
         episode_file_format,
         owned_folders,
         disk_folders,
+        recycles,
         monitor_choices: crate::handlers::library::monitor_picker_choices(&state.db).await,
     }
 }
@@ -520,13 +536,14 @@ fn build_card(
     idx: usize,
     group: &manual_import::SeriesGroup,
     view: GroupView,
-    pref: &str,
+    ctx: &RenderContext,
     duplicate_of: String,
     action_error: String,
 ) -> GroupCard {
+    let pref = ctx.title_pref.as_str();
     GroupCard {
         idx,
-        parsed_title: group.parsed_title.clone(),
+        parsed_title: group.name(),
         season_label: group
             .season
             .filter(|s| *s > 1)
@@ -562,6 +579,8 @@ fn build_card(
         action_error,
         selectable: group.pick.is_some(),
         monitor: group.monitor.clone(),
+        recycles: ctx.recycles,
+        oob: false,
     }
 }
 
@@ -594,12 +613,7 @@ fn duplicate_for(firsts: &HashMap<i64, String>, group: &manual_import::SeriesGro
 
 /// Every group's outcome projection; what the summary needs.
 fn project_views(session: &ImportSession, ctx: &RenderContext) -> Vec<GroupView> {
-    let proj = ctx.projection();
-    session
-        .groups
-        .iter()
-        .map(|g| preview::project_group(g, &proj))
-        .collect()
+    preview::project_groups(&session.groups, &ctx.projection())
 }
 
 fn build_cards(session: &ImportSession, ctx: &RenderContext) -> (Vec<GroupCard>, Vec<GroupView>) {
@@ -615,7 +629,7 @@ fn build_cards(session: &ImportSession, ctx: &RenderContext) -> (Vec<GroupCard>,
                 idx,
                 g,
                 v.clone(),
-                &ctx.title_pref,
+                ctx,
                 duplicate_for(&firsts, g),
                 String::new(),
             )
@@ -656,6 +670,7 @@ fn base_template(ctx: &RenderContext) -> ImportTemplate {
         summary: SessionSummary::default(),
         write_size: String::new(),
         cross_fs_warning: false,
+        failed_job: "",
         failed_message: String::new(),
         groups: Vec::new(),
         unmatched: Vec::new(),
@@ -800,8 +815,12 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
             t.report_size = human_bytes(report.bytes_written);
             t.report = (**report).clone();
         }
-        SessionStatus::Failed(msg) => {
+        SessionStatus::ScanFailed(msg) | SessionStatus::ImportFailed(msg) => {
             t.step = "failed";
+            t.failed_job = match session.status {
+                SessionStatus::ImportFailed(_) => "import from",
+                _ => "scan of",
+            };
             t.failed_message = msg.clone();
         }
         SessionStatus::Ready => {
@@ -832,8 +851,8 @@ async fn render_session_page(state: &AppState, id: &str, notice: String) -> Html
     render(t)
 }
 
-/// Hardlink mode across filesystems: the import would copy, and the
-/// review says so.
+/// Hardlink mode across filesystems or mounts: the import would copy, and
+/// the review says so.
 fn cross_fs_warning(session: &ImportSession) -> bool {
     session.mode == ImportMode::Hardlink && session.cross_fs == Some(true)
 }
@@ -865,7 +884,7 @@ async fn fill_start(state: &AppState, ctx: &RenderContext, t: &mut ImportTemplat
                             "On the same disk as the media root, so hardlinks work.".to_string()
                         }
                         Some(false) => {
-                            "On a different disk from the media root, so files are copied or moved."
+                            "On a different disk or Docker mount from the media root, so files are copied or moved."
                                 .to_string()
                         }
                         None => String::new(),
@@ -923,10 +942,7 @@ fn validate_start(form: &StartForm, media_root: &str) -> Result<ImportSession, S
             root.display()
         ));
     }
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    let canonical_media =
-        std::fs::canonicalize(media_root).unwrap_or_else(|_| PathBuf::from(media_root));
-    if canonical_root.starts_with(&canonical_media) {
+    if walk::is_inside(&root, std::path::Path::new(media_root)) {
         return Err(format!(
             "{} is inside your Ryokan media root ({}). Ryokan already tracks files there; point the wizard at a folder outside it.",
             root.display(),
@@ -1034,12 +1050,12 @@ async fn apply_group_action(
             };
             set_group(&|g| {
                 if let Some(f) = g.files.get_mut(file) {
-                    f.selected = !f.selected;
+                    f.set_selected(!f.selected);
                 }
             })
         }
-        "select_all" => set_group(&|g| g.files.iter_mut().for_each(|f| f.selected = true)),
-        "select_none" => set_group(&|g| g.files.iter_mut().for_each(|f| f.selected = false)),
+        "select_all" => set_group(&|g| g.files.iter_mut().for_each(|f| f.set_selected(true))),
+        "select_none" => set_group(&|g| g.files.iter_mut().for_each(|f| f.set_selected(false))),
         "set_monitor" => {
             let choice = monitor_choice(&form.monitor)?;
             set_group(&|g| g.monitor = choice.to_string())
@@ -1204,6 +1220,9 @@ pub async fn group_action(
     if !session::exists(&state.import_sessions, &session_id) {
         return htmx_aware_redirect(is_htmx, &session_url(&session_id));
     }
+    let series_at_idx = |s: &ImportSession| s.groups.get(idx).and_then(preview::series_of);
+    let series_before =
+        session::get(&state.import_sessions, &session_id).and_then(|s| series_at_idx(&s));
     let action_error = apply_group_action(&state, &session_id, idx, &form)
         .await
         .err()
@@ -1218,32 +1237,44 @@ pub async fn group_action(
     let Some(session) = session::get(&state.import_sessions, &session_id) else {
         return htmx_aware_redirect(true, &session_url(&session_id));
     };
-    let Some(group) = session.groups.get(idx) else {
+    if idx >= session.groups.len() {
         return htmx_aware_redirect(true, &session_url(&session_id));
-    };
+    }
     let ctx = render_context(&state).await;
-    let view = preview::project_group(group, &ctx.projection());
+    let views = project_views(&session, &ctx);
     let firsts = duplicate_picks(&session);
-    let card = build_card(
-        idx,
-        group,
-        view,
-        &ctx.title_pref,
-        duplicate_for(&firsts, group),
-        action_error,
-    );
-    let partial = GroupPartial {
-        session_id: session_id.clone(),
-        g: card,
-        monitor_choices: ctx.monitor_choices.clone(),
+    let render_card = |i: usize, action_error: String, oob: bool| {
+        let group = &session.groups[i];
+        let mut g = build_card(
+            i,
+            group,
+            views[i].clone(),
+            &ctx,
+            duplicate_for(&firsts, group),
+            action_error,
+        );
+        g.oob = oob;
+        GroupPartial {
+            session_id: session_id.clone(),
+            g,
+            monitor_choices: ctx.monitor_choices.clone(),
+        }
+        .render()
+        .unwrap_or_default()
     };
-    // The card, then the summary strip and confirm bar out-of-band so
-    // the totals follow every skip / tick / pick.
-    let html = format!(
-        "{}{}",
-        partial.render().unwrap_or_default(),
-        oob_totals(&session, &ctx)
-    );
+    let mut html = render_card(idx, action_error, false);
+    // Two cards of one series share its episodes: a tick or a pick on one
+    // can hand an episode to the other's copy, or take it back.
+    let touched = [series_before, series_at_idx(&session)];
+    for (i, group) in session.groups.iter().enumerate() {
+        let series = preview::series_of(group);
+        if i != idx && series.is_some() && touched.contains(&series) {
+            html.push_str(&render_card(i, String::new(), true));
+        }
+    }
+    // Then the summary strip and confirm bar, so the totals follow every
+    // skip / tick / pick.
+    html.push_str(&oob_totals(&session, &ctx, &views));
     Html(html).into_response()
 }
 

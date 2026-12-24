@@ -365,7 +365,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
             window.openGrabPicker(url, {
                 title: result.title || '',
                 size: result.size || '',
-                seeders: Number(result.seeders) || 0,
+                seeders: result.seeders,
                 group: result.group || '',
                 infoHash: result.info_hash || '',
                 indexerId: result.indexer_id != null ? result.indexer_id : null,
@@ -399,6 +399,7 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
                 info_hash: result.info_hash,
                 size_bytes: result.size_bytes || 0,
                 indexer_id: result.indexer_id == null ? null : result.indexer_id,
+                usenet: result.usenet == null ? null : result.usenet,
                 match_provenance: result.match_provenance == null ? null : result.match_provenance,
                 unnumbered: unnumbered,
             }),
@@ -407,12 +408,17 @@ if (window.__ryokanWantedSyncSearch) window.__ryokanWantedSyncSearch();
             // Errors are plain text: read text to keep the message.
             var text = await r.text();
             if (!r.ok) throw new Error(text && text.trim().length > 0 ? text : 'Grab failed');
+            var data = {};
+            try { data = JSON.parse(text); } catch (_) {}
             btn.textContent = 'Sent';
             btn.classList.add('btn-success');
             window.ryokanToast({
                 kind: 'success',
                 category: 'grab',
-                title: epNum === null ? 'Batch queued' : 'Episode ' + epNum + ' queued',
+                title: data.already_in
+                    ? (epNum === null ? 'Batch' : 'Episode ' + epNum + ':')
+                        + ' already downloading in ' + data.already_in
+                    : epNum === null ? 'Batch queued' : 'Episode ' + epNum + ' queued',
                 body: result.title + (result.group ? ' (' + result.group + ')' : ''),
             });
             setTimeout(function () {

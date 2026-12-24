@@ -118,6 +118,15 @@ pub fn picker_choices(sync_provider: Option<&str>) -> Vec<MonitorChoice> {
     ]
 }
 
+/// Why a row is provisional: the bits of `episode_monitor_state.provisional`.
+/// 0 is a row decided for good.
+///
+/// Nothing said how far the series had aired.
+pub const AIRED_UNKNOWN: i64 = 1;
+/// The one file that holds the episode carries a later season's tag, and it
+/// was not known yet whether that season is the series' own.
+pub const SEASON_UNKNOWN: i64 = 2;
+
 #[derive(Debug, Clone)]
 pub struct EpisodeMonitorState {
     pub episode_number: i32,
@@ -129,17 +138,17 @@ pub async fn replace_series_states(
     series_id: i64,
     states: &[EpisodeMonitorState],
 ) -> Result<(), sqlx::Error> {
-    replace_series_states_as(db, series_id, states, false).await
+    replace_series_states_as(db, series_id, states, |_| 0).await
 }
 
 /// [`replace_series_states`] for the rows a mode writes. `provisional`
-/// marks rows decided while nothing said how far the series had aired
-/// (see [`settle_provisional`]).
+/// gives why an episode's row is to be decided again, or 0
+/// ([`settle_provisional`]).
 pub async fn replace_series_states_as(
     db: &SqlitePool,
     series_id: i64,
     states: &[EpisodeMonitorState],
-    provisional: bool,
+    provisional: impl Fn(i32) -> i64,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM episode_monitor_state WHERE series_id = ?")
@@ -154,7 +163,7 @@ pub async fn replace_series_states_as(
         .bind(series_id)
         .bind(state.episode_number)
         .bind(if state.monitored { 1 } else { 0 })
-        .bind(if provisional { 1 } else { 0 })
+        .bind(provisional(state.episode_number))
         .execute(&mut *tx)
         .await?;
     }
@@ -194,25 +203,28 @@ pub async fn state_counts(db: &SqlitePool, series_id: i64) -> Result<(i64, i64),
 }
 
 /// How many of a series' episodes `1..=through` have a monitor row, how
-/// many of all its rows are monitored, and how many are provisional. The
-/// first is what tells `services::monitoring` whether an episode is
-/// still waiting for a row, the last whether a row is waiting to be
-/// decided again.
+/// many of all its rows are monitored, and why rows are provisional
+/// (every row's bits together). The first is what tells
+/// `services::monitoring` whether an episode is still waiting for a row,
+/// the last whether a row is waiting to be decided again.
 pub async fn rows_within(
     db: &SqlitePool,
     series_id: i64,
     through: i32,
 ) -> Result<(i64, i64, i64), sqlx::Error> {
-    sqlx::query_as(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT COALESCE(SUM(episode_number BETWEEN 1 AND ?), 0), COALESCE(SUM(monitored != 0), 0), \
-         COALESCE(SUM(provisional != 0), 0) \
-         FROM episode_monitor_state WHERE series_id = ?",
-    )
+         {ALL_BITS} \
+         FROM episode_monitor_state WHERE series_id = ?"
+    )))
     .bind(through)
     .bind(series_id)
     .fetch_one(db)
     .await
 }
+
+/// The `provisional` bits of a group of rows, or'ed.
+const ALL_BITS: &str = "COALESCE(MAX(provisional & 1) + MAX(provisional & 2), 0)";
 
 /// Add rows for episodes that have none. A row already there is left
 /// as it is, whoever wrote it: this is the write for an episode that
@@ -223,16 +235,15 @@ pub async fn add_states(
     series_id: i64,
     states: &[EpisodeMonitorState],
 ) -> Result<(), sqlx::Error> {
-    add_states_as(db, series_id, states, false).await
+    add_states_as(db, series_id, states, |_| 0).await
 }
 
-/// [`add_states`], with the rows marked `provisional` or not
-/// ([`settle_provisional`]).
+/// [`add_states`], with `provisional` as in [`replace_series_states_as`].
 pub async fn add_states_as(
     db: &SqlitePool,
     series_id: i64,
     states: &[EpisodeMonitorState],
-    provisional: bool,
+    provisional: impl Fn(i32) -> i64,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     for state in states {
@@ -243,7 +254,7 @@ pub async fn add_states_as(
         .bind(series_id)
         .bind(state.episode_number)
         .bind(if state.monitored { 1 } else { 0 })
-        .bind(if provisional { 1 } else { 0 })
+        .bind(provisional(state.episode_number))
         .execute(&mut *tx)
         .await?;
     }
@@ -251,15 +262,14 @@ pub async fn add_states_as(
     Ok(())
 }
 
-/// Write rows over whatever is there for their episodes, marked
-/// `provisional` or not. For the few rows a changed folder decides again
-/// (`services::monitoring::folder_changed`); a row set by hand goes
-/// through [`set_episode_monitored`].
+/// Write rows over whatever is there for their episodes, with
+/// `provisional` as in [`replace_series_states_as`]. A row set by hand
+/// goes through [`set_episode_monitored`].
 pub async fn put_states_as(
     db: &SqlitePool,
     series_id: i64,
     states: &[EpisodeMonitorState],
-    provisional: bool,
+    provisional: impl Fn(i32) -> i64,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
     for state in states {
@@ -271,7 +281,7 @@ pub async fn put_states_as(
         .bind(series_id)
         .bind(state.episode_number)
         .bind(if state.monitored { 1 } else { 0 })
-        .bind(if provisional { 1 } else { 0 })
+        .bind(provisional(state.episode_number))
         .execute(&mut *tx)
         .await?;
     }
@@ -279,63 +289,76 @@ pub async fn put_states_as(
     Ok(())
 }
 
-/// A series' provisional rows: the episodes a mode decided while nothing
-/// said how far the series had aired, and that nobody has set by hand
+/// A series' rows that are provisional for the reason `why`: the episodes
+/// a mode decided without knowing it, and that nobody has set by hand
 /// since.
 pub async fn provisional_episodes(
     db: &SqlitePool,
     series_id: i64,
+    why: i64,
 ) -> Result<Vec<i32>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT episode_number FROM episode_monitor_state \
-         WHERE series_id = ? AND provisional != 0 ORDER BY episode_number ASC",
+         WHERE series_id = ? AND provisional & ? != 0 ORDER BY episode_number ASC",
     )
     .bind(series_id)
+    .bind(why)
     .fetch_all(db)
     .await
 }
 
-/// Decide a series' provisional rows for good, now that it is known how
-/// far it has aired: `decided` rows take the state given, `dropped` ones
-/// are deleted (an episode Missing Episodes took early gets its row back
-/// when it airs), and every other provisional row stands as it is. Only
-/// a row that is still provisional is touched, so one set by hand since
-/// it was read is left alone, and so is every row from before the column
-/// existed.
+/// What becomes of a provisional row ([`settle_provisional`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    /// It stands as it is.
+    Stands,
+    Monitored(bool),
+    /// Deleted: an episode Missing Episodes took early gets its row back
+    /// when it airs.
+    Dropped,
+}
+
+/// Decide provisional rows, now that `why` is known. A row still
+/// provisional for another reason stays so. Only a row that is still
+/// provisional for `why` is touched, so one set by hand since it was read
+/// is left alone, and so is every row from before the column existed.
 pub async fn settle_provisional(
     db: &SqlitePool,
     series_id: i64,
-    decided: &[EpisodeMonitorState],
-    dropped: &[i32],
+    why: i64,
+    rows: &[(i32, Settled)],
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.begin().await?;
-    for state in decided {
-        sqlx::query(
-            "UPDATE episode_monitor_state SET monitored = ?, provisional = 0, updated_at = CURRENT_TIMESTAMP \
-             WHERE series_id = ? AND episode_number = ? AND provisional != 0",
-        )
-        .bind(if state.monitored { 1 } else { 0 })
-        .bind(series_id)
-        .bind(state.episode_number)
-        .execute(&mut *tx)
-        .await?;
+    for (episode, settled) in rows {
+        let query = match settled {
+            Settled::Dropped => sqlx::query(
+                "DELETE FROM episode_monitor_state \
+                 WHERE series_id = ? AND episode_number = ? AND provisional & ? != 0",
+            )
+            .bind(series_id)
+            .bind(episode)
+            .bind(why),
+            Settled::Stands => sqlx::query(
+                "UPDATE episode_monitor_state SET provisional = provisional & ~? \
+                 WHERE series_id = ? AND episode_number = ? AND provisional & ? != 0",
+            )
+            .bind(why)
+            .bind(series_id)
+            .bind(episode)
+            .bind(why),
+            Settled::Monitored(monitored) => sqlx::query(
+                "UPDATE episode_monitor_state SET monitored = ?, \
+                    provisional = provisional & ~?, updated_at = CURRENT_TIMESTAMP \
+                 WHERE series_id = ? AND episode_number = ? AND provisional & ? != 0",
+            )
+            .bind(i64::from(*monitored))
+            .bind(why)
+            .bind(series_id)
+            .bind(episode)
+            .bind(why),
+        };
+        query.execute(&mut *tx).await?;
     }
-    for episode in dropped {
-        sqlx::query(
-            "DELETE FROM episode_monitor_state \
-             WHERE series_id = ? AND episode_number = ? AND provisional != 0",
-        )
-        .bind(series_id)
-        .bind(episode)
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query(
-        "UPDATE episode_monitor_state SET provisional = 0 WHERE series_id = ? AND provisional != 0",
-    )
-    .bind(series_id)
-    .execute(&mut *tx)
-    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -386,13 +409,15 @@ pub async fn set_episode_monitored(
     Ok(())
 }
 
-/// Every series' monitored episode numbers in one query, for the
-/// Wanted page's library-wide missing list.
-pub async fn get_monitored_all_series(
+/// [`get_grabbable_episode_numbers`] for every series in one query, for the
+/// Wanted page's library-wide missing list and the library cards' count.
+pub async fn get_grabbable_all_series(
     db: &SqlitePool,
 ) -> Result<std::collections::HashMap<i64, std::collections::HashSet<i32>>, sqlx::Error> {
     let rows: Vec<(i64, i32)> = sqlx::query_as(
-        "SELECT series_id, episode_number FROM episode_monitor_state WHERE monitored = 1",
+        "SELECT m.series_id, m.episode_number \
+         FROM episode_monitor_state m JOIN series s ON s.id = m.series_id \
+         WHERE m.monitored = 1 AND (m.provisional & 1 = 0 OR s.monitor_mode = 'missing')",
     )
     .fetch_all(db)
     .await?;
@@ -405,15 +430,15 @@ pub async fn get_monitored_all_series(
 }
 
 /// Each series' number of monitor rows, its highest episode with one and
-/// how many of them are provisional, for
+/// why rows of it are provisional ([`rows_within`]), for
 /// `services::monitoring::ensure_rows_for_aired`.
 pub async fn row_extent_all_series(
     db: &SqlitePool,
 ) -> Result<std::collections::HashMap<i64, (i64, i64, i64)>, sqlx::Error> {
-    let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
-        "SELECT series_id, COUNT(*), MAX(episode_number), COALESCE(SUM(provisional != 0), 0) \
-         FROM episode_monitor_state WHERE episode_number >= 1 GROUP BY series_id",
-    )
+    let rows: Vec<(i64, i64, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT series_id, COUNT(*), MAX(episode_number), {ALL_BITS} \
+         FROM episode_monitor_state WHERE episode_number >= 1 GROUP BY series_id"
+    )))
     .fetch_all(db)
     .await?;
     Ok(rows
@@ -437,6 +462,32 @@ pub async fn get_monitored_episode_numbers(
         .into_iter()
         .map(|row| row.get("episode_number"))
         .collect())
+}
+
+/// The monitored episodes something automatic may look for or take (a
+/// search, RSS, autobrr, the Wanted page). [`get_monitored_episode_numbers`]
+/// is what a page shows.
+///
+/// Leaves out the rows Future Episodes wrote while nothing said how far the
+/// series had aired. An episode with a release has aired, so taking one on
+/// such a row is taking the backlog the mode was chosen to leave out. The
+/// same rows of Missing Episodes count: that mode asks for what has aired.
+/// Those two are the only modes that write such rows, and a row set by hand
+/// is never one.
+pub async fn get_grabbable_episode_numbers(
+    db: &SqlitePool,
+    series_id: i64,
+) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT m.episode_number \
+         FROM episode_monitor_state m JOIN series s ON s.id = m.series_id \
+         WHERE m.series_id = ? AND m.monitored = 1 \
+           AND (m.provisional & 1 = 0 OR s.monitor_mode = 'missing') \
+         ORDER BY m.episode_number ASC",
+    )
+    .bind(series_id)
+    .fetch_all(db)
+    .await
 }
 
 #[cfg(test)]
