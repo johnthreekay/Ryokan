@@ -44,3 +44,19 @@ test('the_icon_goes_to_the_setting', async ({ page }) => {
   await expect(page).toHaveURL(/\/settings\?tab=downloads$/);
   await expect(page.locator('#dc-section')).toBeVisible();
 });
+
+// By keyboard and screen reader: the button keeps the focus, the number found
+// is said, and a line says how bad it is.
+test('check_now_works_without_a_mouse', async ({ page }) => {
+  await page.goto('/system');
+  const button = page.getByRole('button', { name: 'Check Now' });
+  await button.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('status').filter({ hasText: /^\d+ problems? found\.$/ })).toBeAttached();
+  const found = await page.locator('.health-issue.alert-error, .health-issue.alert-warn').count();
+  await expect(page.locator('#health-said')).toContainText(`${found} problem`);
+  await expect(button).toBeEnabled();
+  await expect(button).toBeFocused();
+  const line = page.locator('.health-issue', { hasText: 'No download client is set up.' });
+  await expect(line).toHaveText(/^\s*(Error|Warning): /);
+});

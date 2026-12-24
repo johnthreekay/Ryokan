@@ -1424,6 +1424,25 @@ if (!window.__ryokanHtmxFailuresBound) {
     });
 }
 
+// A button that `hx-disable` disables while its request is out loses the
+// keyboard focus. It gets it back, unless it went elsewhere meanwhile.
+if (!window.__ryokanDisabledFocusBound) {
+    window.__ryokanDisabledFocusBound = true;
+    document.addEventListener('htmx:before:request', function (ev) {
+        var ctx = ev.detail.ctx;
+        var focused = document.activeElement;
+        if ((ctx.disabledElements || []).includes(focused)) ctx.ryokanFocus = focused;
+    });
+    document.addEventListener('htmx:finally:request', function (ev) {
+        var button = ev.detail.ctx.ryokanFocus;
+        if (!button) return;
+        // htmx enables it right after this event.
+        setTimeout(function () {
+            if (document.activeElement === document.body && !button.disabled) button.focus({ preventScroll: true });
+        }, 0);
+    });
+}
+
 // Restore toasts after a full load (needs `ryokanProgressToast`; a no-op
 // on a boosted swap).
 if (typeof window.__ryokanRestoreToasts === 'function') {
