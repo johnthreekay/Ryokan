@@ -686,6 +686,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notifications
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../system/" class="md-nav__link">
         
   
@@ -693,7 +720,7 @@
   <span class="md-ellipsis">
     
   
-  Configuration (cont.)
+  System
 
     
   </span>
@@ -821,6 +848,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../activity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Activity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../manual-import/" class="md-nav__link">
         
   
@@ -856,6 +910,33 @@
     
   
   Download clients
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Other tools
 
     
   </span>
@@ -1127,7 +1208,7 @@
 </span></code></pre></div>
 <p>Here <code>/srv/media</code> holds two folders, <code>/srv/media/downloads</code> and <code>/srv/media/anime</code>. Use your own folder in place of <code>/srv/media</code> on both sides of the mount.</p>
 <ul>
-<li>Enter <code>/srv/media/anime</code> as the <strong>Media Root Path</strong>, during first-run setup or later under Settings → General.</li>
+<li>Enter <code>/srv/media/anime</code> as the <strong>Media Root Path</strong>, during first-run setup or later under Settings → Media Library.</li>
 <li>Mount the same folder at the same path in your download client, and have the client save into <code>/srv/media/downloads</code>. Ryokan looks for a finished file at exactly the path the client reports.</li>
 </ul>
 <p>Keep downloads and the library in one mount like this. Ryokan can then hardlink, so an imported episode takes no extra space while the torrent keeps seeding. With two mounts it copies each file instead. See <a href="../docker/#volume-layout">Volume layout</a>.</p>
@@ -1145,7 +1226,7 @@
 <p>To start the container as that user directly, with no root step, see <a href="../docker/#running-without-root">Running without root</a>.</p>
 <h2 id="first-run-setup">First-run setup<a class="headerlink" href="#first-run-setup" title="Anchor link">&para;</a></h2>
 <p>The first time you open Ryokan it asks you to create an account.</p>
-<p>A second page then asks where your library is, how finished downloads are placed in it, and for an optional media server. Click <strong>Save and continue</strong>, or <strong>Skip for now</strong> to do it later. If you skip it, Ryokan does not import finished downloads until you fill in the <strong>Media root path</strong> under <strong>Settings → General</strong> and turn on <strong>Enable post-processing</strong> there.</p>
+<p>A second page then asks where your library is, how finished downloads are placed in it, and for an optional media server. Click <strong>Save and continue</strong>, or <strong>Skip for now</strong> to do it later. If you skip it, Ryokan does not import finished downloads until you fill in the <strong>Media root path</strong> under <strong>Settings → Media Library</strong> and turn on <strong>Enable post-processing</strong> there.</p>
 <p>If you forget the password, see <a href="../docker/#reset-auth">Reset auth</a>.</p>
 <h2 id="updating">Updating<a class="headerlink" href="#updating" title="Anchor link">&para;</a></h2>
 <div class="language-sh highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>pull
@@ -1161,7 +1242,7 @@
 <li><a href="../from-source/">Build from source</a>: run Ryokan without Docker.</li>
 </ul>
 <hr />
-<p><em>Page last edited: 2026-12-21.</em></p>
+<p><em>Page last edited: 2026-12-23.</em></p>
 
 
 

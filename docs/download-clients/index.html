@@ -20,7 +20,7 @@
         <link rel="prev" href="../manual-import/">
       
       
-        <link rel="next" href="../external-accounts/">
+        <link rel="next" href="../other-tools/">
       
       
         
@@ -573,6 +573,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notifications
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../system/" class="md-nav__link">
         
   
@@ -580,7 +607,7 @@
   <span class="md-ellipsis">
     
   
-  Configuration (cont.)
+  System
 
     
   </span>
@@ -689,6 +716,33 @@
     
   
   Wanted
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../activity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Activity
 
     
   </span>
@@ -908,6 +962,33 @@
   
 </nav>
       
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Other tools
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -1177,7 +1258,8 @@
 <h2 id="setting-up-each-client">Setting up each client<a class="headerlink" href="#setting-up-each-client" title="Anchor link">&para;</a></h2>
 <p>You add clients under <strong>Settings → Download Clients → Add download client</strong>.</p>
 <p>The URLs below use the service name from a compose file, such as <code>http://qbittorrent:8080</code>. That works when Ryokan and the client are in the same compose file. Otherwise use the address you open the client with in a browser.</p>
-<p>Give Ryokan its own category or label, such as <code>ryokan-anime</code>. Ryokan only looks at downloads with that category.</p>
+<p>Give Ryokan its own category or label, such as <code>ryokan-anime</code>. Ryokan only looks at downloads with that category, and at the ones it started itself. If you change the category while a download is running, Ryokan still imports that download. It then leaves the download in the client, since it no longer has Ryokan's category.</p>
+<p>If a torrent client already has a release under another category or label, such as Sonarr's, Ryokan leaves it alone. The grab fails with a message that names that category or label.</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="1:5"><input checked="checked" id="__tabbed_1_1" name="__tabbed_1" type="radio" /><input id="__tabbed_1_2" name="__tabbed_1" type="radio" /><input id="__tabbed_1_3" name="__tabbed_1" type="radio" /><input id="__tabbed_1_4" name="__tabbed_1" type="radio" /><input id="__tabbed_1_5" name="__tabbed_1" type="radio" /><div class="tabbed-labels"><label for="__tabbed_1_1">qBittorrent</label><label for="__tabbed_1_2">Deluge</label><label for="__tabbed_1_3">Transmission</label><label for="__tabbed_1_4">rTorrent</label><label for="__tabbed_1_5">SABnzbd</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
@@ -1196,9 +1278,10 @@
 <li><strong>Type</strong>: Deluge</li>
 <li><strong>URL</strong>: <code>http://deluge:8112</code></li>
 <li><strong>Password</strong>: the web UI password</li>
-<li><strong>Label</strong>: <code>ryokan-anime</code></li>
+<li><strong>Label</strong>: <code>ryokan-anime</code>. Deluge stores labels in lower case, and they can only use letters, digits, dots, <code>-</code> and <code>_</code>.</li>
 </ul>
-<p>Ryokan turns on Deluge's Label plugin the first time it connects. If Test fails with "Unknown method", click it again. If the error comes back later, the daemon has probably restarted, so click Test again.</p>
+<p>Ryokan turns on Deluge's Label plugin the first time it connects. If Test says the daemon isn't connected, Deluge's web UI is up but <code>deluged</code> isn't. Ryokan reconnects by itself once it's back. When Deluge has just started, the Downloads page can say for up to 30 seconds that Ryokan can't reach it, because Deluge is still loading its torrents.</p>
+<p>If Deluge's Connection Manager lists more than one daemon, Ryokan uses the one the web UI is connected to. Remove the ones you don't use. If Test says Ryokan can't tell which one to use, open Deluge's web UI and connect it to the right one.</p>
 </div>
 <div class="tabbed-block">
 <p>Set a username and password. The linuxserver image reads them from the <code>USER</code> and <code>PASS</code> environment variables. Without them, anyone who can reach Transmission can control it.</p>
@@ -1208,7 +1291,7 @@
 <li><strong>Username</strong> / <strong>Password</strong>: your <code>USER</code> and <code>PASS</code></li>
 <li><strong>Label</strong>: <code>ryokan-anime</code></li>
 </ul>
-<p>Labels need Transmission 4.x. On 3.x and earlier, Ryokan tells its torrents apart by their save folder instead.</p>
+<p>Ryokan needs Transmission 3.00 or later. Older versions have no labels, so Ryokan can't tell its own torrents from your others.</p>
 <div class="admonition note">
 <p class="admonition-title">Session IDs</p>
 <p>Ryokan handles Transmission's session IDs itself, so you don't need to do anything when Transmission restarts.</p>
@@ -1226,7 +1309,9 @@
 <p class="admonition-title">Give each torrent its own folder</p>
 <p>When Ryokan removes a torrent from rTorrent it also deletes the torrent's files, because rTorrent doesn't. Ryokan never deletes the download folder itself. If a multi-file torrent was saved straight into that folder, with no folder of its own, Ryokan removes the torrent from rTorrent and leaves its files on disk.</p>
 </div>
+<p>Ryokan never removes files that were there before rTorrent started the download. If you add a torrent again over files you already have, removing it leaves them on disk, and a message tells you where they are.</p>
 <p>A magnet link without trackers can take up to a minute to start in rTorrent.</p>
+<p>Ryokan downloads the <code>.torrent</code> file itself and hands it to rTorrent, so Ryokan has to be able to open your indexers' download links.</p>
 </div>
 <div class="tabbed-block">
 <ol>
@@ -1242,6 +1327,7 @@
 <li><strong>Category</strong>: <code>ryokan-anime</code>. Ryokan creates it in SABnzbd when you click Test.</li>
 </ol>
 <p>SABnzbd always downloads a whole release, and Ryokan imports only the files it wants.</p>
+<p>Ryokan needs each download in a folder of its own. In SABnzbd, leave this category out of every Sorter under <strong>Config → Sorting</strong>, and don't end its <strong>Folder</strong> in <code>*</code> under <strong>Config → Categories</strong>. <strong>Test</strong> warns you about both.</p>
 <p>If downloads disappear from Ryokan but are still running in SABnzbd, see <a href="../troubleshooting/#sabnzbd-downloads-disappear-from-ryokan-but-still-download-in-sabnzbd">Troubleshooting</a>.</p>
 </div>
 </div>
@@ -1266,7 +1352,7 @@
 <tr>
 <td>Transmission</td>
 <td>Per-torrent ratio limit</td>
-<td>Idle limit: the torrent stops after that many minutes without uploading</td>
+<td>Idle limit: the torrent stops after that many minutes without uploading. Transmission can't hold more than 65,535 minutes (45 days), so a longer time sets no idle limit</td>
 </tr>
 <tr>
 <td>Deluge</td>
@@ -1285,18 +1371,21 @@
 </tr>
 </tbody>
 </table>
+<p>When an indexer lists a release without its info-hash, as many private trackers do, Ryokan sets the rules once it finds the download in the client, usually within a minute. It does the same when the indexer's link is too slow for the client to have the torrent right away. If the client has already stopped the torrent at its own limit by then, Ryokan starts it again. It doesn't when the file operation mode is Move and the files are already in your library.</p>
 <p>For qBittorrent, a rule you leave empty uses qBittorrent's global limit. For rTorrent, set up a ratio group in <code>.rtorrent.rc</code> instead.</p>
 <p>When you delete or upgrade an episode in Ryokan, a torrent with seeding rules stays in the client so it can finish seeding.</p>
 <h3 id="removing-downloads">Removing downloads<a class="headerlink" href="#removing-downloads" title="Anchor link">&para;</a></h3>
 <p>These boxes are on by default:</p>
 <ul>
-<li><strong>Remove completed downloads</strong>: once a download has been imported and the client reports it has finished seeding, Ryokan removes it from the client along with its files. Your library keeps its own copy. Ryokan removes Usenet downloads, and torrents imported in Move mode, straight after import.</li>
-<li><strong>Remove failed downloads</strong>: when the client reports a download as failed, Ryokan removes it before searching for a replacement. Either way, Ryokan blocklists the release. Only SABnzbd has this box. A torrent that runs into a problem, such as a full disk, stays in the client. Fix the problem, then resume the torrent there.</li>
+<li><strong>Remove completed downloads</strong>: once a download has been imported and the client reports it has finished seeding, Ryokan removes it from the client along with its files. Your library keeps its own copy. If the library uses the download's own file, because the client saves into your library or the episode is a link to the download, Ryokan removes the download and leaves the file. Ryokan removes Usenet downloads, and torrents imported in Move mode, straight after import.</li>
+<li><strong>Remove failed downloads</strong>: when the client reports a download as failed, Ryokan removes it before searching for a replacement. Either way, Ryokan blocklists the release, unless SABnzbd never got its NZB file from the indexer. For a Usenet download that means the one post that failed: another post of the same release, or its torrent, can still be grabbed. Only SABnzbd has this box. A download that runs into a problem, such as a full disk, stays in the client. Fix the problem, then resume the torrent there, or press <strong>Retry</strong> in SABnzbd's history. Ryokan imports the download when it's done. If it can't be saved, delete it in the client and pick another release for the episode.</li>
+<li><strong>Remove wrong downloads</strong>: when a finished Usenet download turns out to be another show, Ryokan removes it from SABnzbd and deletes its folder. The folder stays if another download or your library uses it. With the box off, the download stays in SABnzbd with its files. Either way, Ryokan blocklists the release. Only SABnzbd has this box. It doesn't change what <strong>Dismiss</strong> does under <a href="../activity/#misgrabs">Activity → Misgrabs</a>.</li>
 </ul>
 <p>Ryokan never removes downloads that were only partly imported, or torrents you paused yourself.</p>
+<p>To keep seeding a torrent for good, move it to another category once Ryokan has imported it. Ryokan then leaves it in the client, even when you delete the episode or a better release replaces it. In qBittorrent, a subcategory of Ryokan's category counts as another category. A torrent you move before it has finished is still imported. Ryokan leaves its files in place then, even in Move mode, and <strong>Cancel download</strong> doesn't remove it from the client.</p>
 <div class="admonition note">
 <p class="admonition-title">Let Ryokan do the removing</p>
-<p>The client has to keep a finished download until Ryokan has imported it. Set torrent clients to pause or stop at their limit, not to delete, and set SABnzbd to keep completed jobs in its history. If the client removes a download first, Ryokan never sees it finish.</p>
+<p>The client has to keep a finished download until Ryokan has imported it. Set torrent clients to pause or stop at their limit, not to delete, and set SABnzbd to keep completed jobs in its history. If the client removes a download first, Ryokan never sees it finish. For qBittorrent, <strong>Test</strong> warns you about this setting.</p>
 </div>
 <h2 id="per-client-download-paths">Per-client download paths<a class="headerlink" href="#per-client-download-paths" title="Anchor link">&para;</a></h2>
 <p>Fill in a client's <strong>Download path</strong> when Ryokan and the client see the download folder at different paths. For example:</p>
@@ -1305,6 +1394,8 @@
 <li>the client runs on a seedbox that you have mounted locally</li>
 </ul>
 <p>Ryokan replaces the start of each path the client reports with this value.</p>
+<p>Use the folder that holds unfinished downloads as well as finished ones. The rTorrent image above keeps them in <code>temp</code> and <code>complete</code>, so use the folder with both in it. With only <code>complete</code>, imports work, but removing an unfinished download leaves its files on disk.</p>
+<p>Ryokan also leaves them when rTorrent has another name for that folder and saves straight into it, with no <code>temp</code> or other folder inside, because it can't be sure it sees the right files. A torrent you took only some of the files from counts as unfinished here.</p>
 <p>Leave it empty when both use the same path, as in the <a href="../quick-start/">quick start</a>.</p>
 <h2 id="routing-grabs-to-clients">Routing grabs to clients<a class="headerlink" href="#routing-grabs-to-clients" title="Anchor link">&para;</a></h2>
 <p>With more than one client, Ryokan chooses in this order:</p>
@@ -1313,7 +1404,9 @@
 <li>For Nyaa, the client set on the Nyaa card.</li>
 <li>The default client for the type of download: the torrent default for torznab indexers and Nyaa, the Usenet default for newznab indexers.</li>
 </ol>
-<p>The download keeps the client it was sent to, so changing a default later doesn't affect downloads already running.</p>
+<p>The download keeps the client it was sent to, so changing a default later doesn't affect downloads already running. If you grab a release again while it's downloading, Ryokan adds to that download, even when the new grab comes from an indexer with another client. To move a release to another client, cancel the download first.</p>
+<p>If the client set on an indexer, a feed or the Nyaa card is turned off, Ryokan grabs nothing from that source until you turn the client back on or choose another one. It doesn't use the default client instead. Settings → Indexers marks such a client <strong>(turned off)</strong>, and System → Logs says which source is waiting.</p>
+<p>You can't change a client's type from a torrent client to SABnzbd, or back, while an indexer, a feed or the Nyaa card that needs the old type is set to it. Add a new client instead.</p>
 <h2 id="troubleshooting">Troubleshooting<a class="headerlink" href="#troubleshooting" title="Anchor link">&para;</a></h2>
 <h3 id="test-fails">Test fails<a class="headerlink" href="#test-fails" title="Anchor link">&para;</a></h3>
 <ul>
@@ -1324,11 +1417,12 @@
 <li><strong>SABnzbd returns 403</strong>: the name in Ryokan's URL isn't in <code>host_whitelist</code>.</li>
 </ul>
 <h3 id="a-grab-never-appears-in-qbittorrent">A grab never appears in qBittorrent<a class="headerlink" href="#a-grab-never-appears-in-qbittorrent" title="Anchor link">&para;</a></h3>
-<p>qBittorrent reports success to Ryokan before it has fetched the <code>.torrent</code> file. If the fetch fails, the grab looks fine in Ryokan but never shows up in qBittorrent. Check qBittorrent's log:</p>
+<p>Ryokan downloads the <code>.torrent</code> file itself and hands it to qBittorrent, so qBittorrent doesn't need to reach your indexer. When the link gives no torrent (the indexer is down, the link has expired, or it holds an NZB), the grab fails and Ryokan says why instead of reporting it as grabbed.</p>
+<p>If the link needs a login that only qBittorrent has, Ryokan passes it the link and waits up to 35 seconds for the torrent to appear. When it doesn't, qBittorrent's log says why:</p>
 <div class="language-sh highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>docker<span class="w"> </span>compose<span class="w"> </span>logs<span class="w"> </span>qbittorrent<span class="w"> </span><span class="p">|</span><span class="w"> </span>tail<span class="w"> </span>-50
 </span></code></pre></div>
 <hr />
-<p><em>Page last edited: 2026-12-18.</em></p>
+<p><em>Page last edited: 2026-12-23.</em></p>
 
 
 

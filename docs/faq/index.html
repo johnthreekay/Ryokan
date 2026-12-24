@@ -569,6 +569,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notifications
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../system/" class="md-nav__link">
         
   
@@ -576,7 +603,7 @@
   <span class="md-ellipsis">
     
   
-  Configuration (cont.)
+  System
 
     
   </span>
@@ -704,6 +731,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../activity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Activity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../manual-import/" class="md-nav__link">
         
   
@@ -739,6 +793,33 @@
     
   
   Download clients
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Other tools
 
     
   </span>
@@ -1268,7 +1349,7 @@
 <p>There are three ways to authenticate:</p>
 <ul>
 <li><strong>Your login session</strong>, for the same endpoints the web UI uses.</li>
-<li><strong>The Sonarr / Radarr API keys</strong> from <strong>Settings → Connections</strong>, for the endpoints Seerr calls. Send the key in the <code>X-Api-Key</code> header or as <code>?apikey=</code>.</li>
+<li><strong>The Sonarr / Radarr API keys</strong> from <strong>Settings → Connections</strong>, for the endpoints Seerr and <a href="../other-tools/">other tools</a> call. Send the key in the <code>X-Api-Key</code> header or as <code>?apikey=</code>.</li>
 <li><strong>Keys from Settings → API Keys</strong>, for specific features. Send the key the same way. A <strong>calendar</strong> key reads the calendar feed at <code>/api/calendar.ics</code> (see <a href="../calendar/">Calendar</a>). A <strong>library:read</strong> key, a <strong>library:write</strong> key and a <strong>search</strong> key are for the requests in the sections below. An <strong>admin</strong> key does everything the others do. Every other endpoint needs your login session.</li>
 </ul>
 <h3 id="listing-your-library-with-a-key">Listing your library with a key<a class="headerlink" href="#listing-your-library-with-a-key" title="Anchor link">&para;</a></h3>
@@ -1299,7 +1380,7 @@
 <p>To back up the files yourself, stop Ryokan first and copy the whole data folder: <code>/srv/docker/ryokan</code> in the <a href="../quick-start/">quick start</a>, or the Docker volume otherwise. A copy taken while Ryokan is running can miss recent changes.</p>
 <p>The data folder contains a hidden <code>.ryokan-key</code> file. Keep it with the database. Without it you have to link your AniList and MAL accounts again.</p>
 <hr />
-<p><em>Page last edited: 2026-12-18.</em></p>
+<p><em>Page last edited: 2026-12-23.</em></p>
 
 
 

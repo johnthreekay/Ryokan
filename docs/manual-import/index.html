@@ -17,7 +17,7 @@
       
       
       
-        <link rel="prev" href="../wanted/">
+        <link rel="prev" href="../activity/">
       
       
         <link rel="next" href="../download-clients/">
@@ -573,6 +573,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notifications
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../system/" class="md-nav__link">
         
   
@@ -580,7 +607,7 @@
   <span class="md-ellipsis">
     
   
-  Configuration (cont.)
+  System
 
     
   </span>
@@ -689,6 +716,33 @@
     
   
   Wanted
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../activity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Activity
 
     
   </span>
@@ -912,6 +966,33 @@
     
   
   Download clients
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Other tools
 
     
   </span>
@@ -1197,7 +1278,7 @@
 <p>If you already have anime on disk, Ryokan can take it over without downloading anything again. <strong>Library → Library Import</strong> scans a folder, matches each show against AniList, shows you what it would do, and places the files in your media root.</p>
 <h2 id="before-you-start">Before you start<a class="headerlink" href="#before-you-start" title="Anchor link">&para;</a></h2>
 <ul>
-<li>Set a media root under <strong>Settings → General</strong>.</li>
+<li>Set a media root under <strong>Settings → Media Library</strong>.</li>
 <li>Choose a folder <strong>outside</strong> the media root.</li>
 <li>In Docker, mount the folder into the container and type the path as the container sees it, such as <code>/library</code>.</li>
 </ul>
@@ -1205,12 +1286,12 @@
 <p>The start form asks for:</p>
 <ul>
 <li><strong>Folder to scan</strong>, or <strong>Another folder</strong> once a folder is listed under <strong>Scanned before</strong>: a full path. Subfolders are included, up to eight levels deep. <strong>Browse</strong> lists the folders Ryokan can see, so you can pick one instead of typing it. In Docker these are the folders inside the container.</li>
-<li><strong>Follow symlinks</strong>: off by default.</li>
+<li><strong>Follow symlinks</strong>: off by default. A link that leads into your media root or recycle bin is never followed.</li>
 <li><strong>Include hidden files and folders</strong>: off by default.</li>
 </ul>
-<p>Folders you've scanned are listed under <strong>Scanned before</strong>. Click one to scan it again with the same options. Each one shows whether it's on the same disk as your media root, which hardlinks need. The × takes a folder off the list without touching anything on disk.</p>
+<p>Folders you've scanned are listed under <strong>Scanned before</strong>. Click one to scan it again with the same options. Each one shows whether files can be hardlinked from there to your media root. The × takes a folder off the list without touching anything on disk.</p>
 <p>You choose how the files reach your media root later, on the preview.</p>
-<p>Only video files are imported (<code>.mkv</code>, <code>.mp4</code>, <code>.avi</code>, <code>.wmv</code>, <code>.webm</code>, <code>.m4v</code>, <code>.ts</code>), along with <code>.strm</code> files (see the <a href="../faq/#can-a-strm-file-stand-in-for-an-episode">FAQ</a>).</p>
+<p>Only video files are imported (<code>.mkv</code>, <code>.mp4</code>, <code>.avi</code>, <code>.wmv</code>, <code>.webm</code>, <code>.m4v</code>, <code>.ts</code>), along with <code>.strm</code> files (see the <a href="../faq/#can-a-strm-file-stand-in-for-an-episode">FAQ</a>). Sample clips, the short previews some releases carry, are left out, and so are the <code>._</code> files macOS leaves on shared folders. A video whose name is not valid UTF-8, as in archives from old Japanese Windows systems, is left out too: rename it and scan again. The top of the preview counts the sample clips and the names to fix, and <strong>System → Logs</strong> lists the names.</p>
 <p>A library with hundreds of shows takes a few minutes to scan. You can leave the page meanwhile. <strong>Library → Library Import</strong> lists your scans under <strong>Scans still open</strong>, and Ryokan keeps a finished preview for two hours after you last use it.</p>
 <h2 id="reading-the-preview">Reading the preview<a class="headerlink" href="#reading-the-preview" title="Anchor link">&para;</a></h2>
 <p>The preview has one row per series. The checkbox at its left controls whether the series is imported.</p>
@@ -1219,13 +1300,14 @@
 <li><strong>New series</strong> (green): found on AniList and not in your library. Importing adds it.</li>
 <li><strong>Already in library</strong> (blue): matches a series you already have.</li>
 <li><strong>No match</strong> (gray): AniList found nothing for the name Ryokan read. You can't tick its checkbox until it has a match.</li>
-<li><strong>Skipped</strong>: you unticked the series.</li>
+<li><strong>Skipped</strong>: the series isn't ticked.</li>
 </ul>
 <p>Under the title, <strong>From "..."</strong> is the name Ryokan read from your files.</p>
-<p>Two badges are worth checking:</p>
+<p>Three badges are worth checking:</p>
 <ul>
-<li><strong>Check this match</strong>: the AniList title looks different from the name Ryokan read.</li>
-<li><strong>Also matched by ...</strong>: two folders matched the same series. Both are imported into it.</li>
+<li><strong>Check this match</strong>: the AniList title looks different from the name Ryokan read, that name has a part none of the show's titles have, some episode numbers are higher than the show has episodes, or the files could belong to another show or season. It also shows when Ryokan used the name of a folder although a name in brackets could be the show's. Files that would take the place of an episode you already have start unticked here, and so can files numbered past the show's last episode. A film's file with no number in its name starts unticked too. When AniList doesn't answer, Ryokan tries twice more. After that the match comes from MyAnimeList, and if the name doesn't fit it, all of the files start unticked. If Ryokan can't tell which show or season it is, the whole row starts unticked, so nothing is imported until you've checked it. Tick them if the match is right. If it's wrong, pick the right series and Ryokan ticks them again.</li>
+<li><strong>Several series match</strong>: AniList didn't answer, and MyAnimeList lists as one show what is several series in your library. Pick the one the files belong to, or scan again later.</li>
+<li><strong>Also matched by ...</strong>: two folders matched the same series. Both are imported into it. If they hold the same episode, only the better copy is.</li>
 </ul>
 <h3 id="the-file-table">The file table<a class="headerlink" href="#the-file-table" title="Anchor link">&para;</a></h3>
 <p>Click the line under each row, for example "12 files (38 GiB): 2 to import, 10 already have.", to list its files and what the import would do with each:</p>
@@ -1239,15 +1321,15 @@
 <tbody>
 <tr>
 <td>Import</td>
-<td>You don't have this episode.</td>
+<td>You don't have this episode. If it says <strong>keeps</strong> and a quality, a file with this episode's number is in the series folder, but Ryokan can't tell that it is this episode. That file stays, and the new one is added.</td>
 </tr>
 <tr>
 <td>Replace</td>
-<td>You have it at a lower quality. The import replaces your file.</td>
+<td>You have it at a lower quality. The import replaces your file. Under the destination is the name of the file that goes, and whether it goes to the recycle bin or is deleted for good. A file that holds several episodes has to be better than what you have of each.</td>
 </tr>
 <tr>
 <td>Already have</td>
-<td>You have it at the same or better quality. Nothing happens.</td>
+<td>You have it at the same or better quality, or in a file that holds more episodes than this one. Nothing happens. It also shows while Ryokan hasn't read the quality of a file you have yet.</td>
 </tr>
 <tr>
 <td>Downloading</td>
@@ -1259,15 +1341,19 @@
 </tr>
 <tr>
 <td>No episode number</td>
-<td>Ryokan couldn't read an episode number, so the file isn't imported.</td>
+<td>Ryokan couldn't read an episode number, so the file isn't imported. It also shows on a film's files when there are several, because Ryokan can't tell which one is the film. Disc extras like <code>Interview 04</code> or <code>Picture Drama 01</code> end up here too, because their number isn't an episode's.</td>
 </tr>
 <tr>
 <td>Excluded</td>
-<td>You unticked it.</td>
+<td>You unticked it, or Ryokan did and says why: the number is past the show's last episode, a file Ryokan is surer of has the episode, the file could be another season's, or the match needs a check. Tick it to import it anyway.</td>
 </tr>
 <tr>
 <td>Already on disk</td>
 <td>A different file with the same name is already at the destination. It is left alone.</td>
+</tr>
+<tr>
+<td>Duplicate episode</td>
+<td>Another file in this import is the same episode, maybe under the show's other name. The better copy is imported, or the larger one if they are the same quality. Untick that one to import this one instead.</td>
 </tr>
 <tr>
 <td>Duplicate name</td>
@@ -1275,37 +1361,40 @@
 </tr>
 <tr>
 <td>Special</td>
-<td>An OVA or special belonging to a TV series. It goes into the series' <code>Specials</code> folder and isn't counted as an episode.</td>
+<td>An OVA or special belonging to a TV series, or a file kept in a show's <code>Season 00</code> or <code>Specials</code> folder or named like <code>S00E01</code>. It goes into the series' <code>Specials</code> folder and isn't counted as an episode. An OVA or web short with an AniList entry of its own can stay in the show's folder: if its files carry its full name, they are imported as its episodes.</td>
 </tr>
 </tbody>
 </table>
 <p>Files keep their original names. They are placed in <code>&lt;media root&gt;/&lt;series folder&gt;/&lt;season folder&gt;/</code>.</p>
 <h3 id="how-ryokan-reads-names">How Ryokan reads names<a class="headerlink" href="#how-ryokan-reads-names" title="Anchor link">&para;</a></h3>
-<p><strong>Series name.</strong> Ryokan takes it from the file name: <code>[SubsPlease] Sousou no Frieren - 05 (1080p).mkv</code> is <em>Sousou no Frieren</em>. If the file name has no title, as in <code>01.mkv</code> or <code>S01E05.mkv</code>, Ryokan uses the folder above it, skipping folders like <code>Season 01</code> and <code>Specials</code>.</p>
+<p><strong>Series name.</strong> Ryokan takes it from the file name: <code>[SubsPlease] Sousou no Frieren - 05 (1080p).mkv</code> is <em>Sousou no Frieren</em>. Brackets at the start are the release group, unless they are the only name there is: <code>[Oshi No Ko] Season 2 - S01E01.mkv</code> is <em>Oshi No Ko Season 2</em>. If the folder is named after another show, the brackets are a group after all. If the file name has no title, as in <code>01.mkv</code> or <code>S01E05.mkv</code>, or only the episode's, as in <code>01 - Rebirth.mkv</code>, Ryokan uses the folder above it, skipping folders like <code>Season 01</code> and <code>Specials</code>. A folder that only says where shows are kept, like <code>Anime</code> or <code>Downloads</code>, is not used as a name. Punctuation counts, because some seasons differ by nothing else: <code>New Game!</code> and <code>New Game!!</code> are two series, and so are <code>Saenai Heroine no Sodatekata</code> and <code>Saenai Heroine no Sodatekata ♭</code>.</p>
 <p>Files with no series name in the file name or in any folder above them are listed at the bottom of the preview under <strong>Files with no series hint</strong>. Rename them, or move them into a folder named after the show, and scan again.</p>
-<p><strong>Episode number.</strong> A file holding several episodes, such as <code>Title - 05-06.mkv</code>, is recorded for each of them.</p>
-<p><strong>Season.</strong> Ryokan reads it from <code>S02E01</code>, from a marker in the title (<code>S2</code>, <code>Season 2</code>, <code>2nd Season</code>, <code>II</code>), or from a <code>Season 3</code> folder. A year in the name, as in <code>Hunter x Hunter (2011)</code>, helps pick the right remake.</p>
+<p><strong>Episode number.</strong> A file holding several episodes, such as <code>Title - 05-06.mkv</code>, is recorded for each of them. A film needs no number: if a row matches a film, or anything else with a single episode, its only video is imported as it.</p>
+<p><strong>Season.</strong> Ryokan reads it from <code>S02E01</code>, from a marker in the title (<code>S2</code>, <code>Season 2</code>, <code>2nd Season</code>, <code>II</code>), or from a <code>Season 3</code> folder. A marker in the title counts even when the file says <code>S01</code>: <code>The Apothecary Diaries Season 3 - S01E05.mkv</code>, the way Ryokan itself names files, is episode 5 of season 3. A year after the title, as in <code>Hunter x Hunter (2011)</code>, tells a remake from the original, in the file name or on the series folder. <code>(TV)</code> does the same for a series that shares its name with an OVA or a film, as in <code>Area 88 (TV)</code>.</p>
+<p>TMDB (used by Jellyfin and Plex) and TVDB (used by Sonarr) don't always cut a show into the same seasons. Season 2 of <em>Bleach</em> is <em>Thousand-Year Blood War</em> on TMDB and episodes 21 to 41 of the 2004 series on TVDB. Ryokan reads a folder the way that fits all of its seasons. If both ways fit, if two shows share the name, or if neither site knows the season, the row is unticked and marked <strong>Check this match</strong>, so nothing is imported to the wrong series. Check the match and the episode numbers before you tick it. When two shows share a name, putting the year on the folder, as in <code>Hunter x Hunter (2011)</code>, and scanning again usually settles it.</p>
 <p>Each AniList season is its own series in Ryokan, with episodes numbered from 1. So in the preview:</p>
 <ul>
 <li>A later season gets its own row.</li>
 <li>Episode numbers can change. If one AniList entry covers what your library calls seasons 1 and 2, <code>S02E05</code> becomes <strong>E17</strong> of that entry, with a <strong>was E05</strong> note.</li>
 <li>One season folder can split into two rows, where AniList lists the two halves of a season separately.</li>
-<li>A folder numbered straight through, like <code>Jujutsu Kaisen - 55.mkv</code>, is split across the seasons. That file becomes <em>JUJUTSU KAISEN Season 3</em> <strong>E08</strong>, with a <strong>was E55</strong> note.</li>
+<li>A folder numbered straight through, like <code>Jujutsu Kaisen - 55.mkv</code>, is split across the seasons. That file becomes <em>JUJUTSU KAISEN Season 3</em> <strong>E08</strong>, with a <strong>was E55</strong> note. The same file in a <code>Season 03</code> folder becomes <strong>E08</strong> too.</li>
+<li>A number just past the last episode stays with its season. Blu-ray releases often number a bonus episode that way, like <code>Durarara!! - 25</code> after 24 episodes. If the name doesn't say Blu-ray or DVD, the file could also be the next season's first episode, so it starts unticked.</li>
 </ul>
-<p>Ryokan only does this renumbering for matches it made itself. If you pick a match by hand, the files keep the numbers in their names.</p>
+<p>If you pick a match by hand, the files keep the numbers in their names, with one exception. When TMDB or TVDB lists that season under the series you picked, the files get that series' own numbers: pick <em>Bleach</em> for <code>S02E01</code> and it becomes <strong>E21</strong>. If some of the files don't belong to the series you picked, or the two sites number them differently, the row stays unticked for you to check.</p>
 <h2 id="correcting-a-match">Correcting a match<a class="headerlink" href="#correcting-a-match" title="Anchor link">&para;</a></h2>
 <ul>
-<li>The magnifier beside a title (<strong>Change match</strong>) opens the other candidates. Click one to use it, or type in the search box to look for any other title.</li>
+<li>The magnifier beside a title (<strong>Change match</strong>) opens the other candidates. Click one to use it, or type in the search box to look for any other title. The files then belong to the series you picked, whatever their names say: Ryokan replaces and deletes them like its other episodes.</li>
 <li><strong>None of these</strong>: removes the match.</li>
+<li>AniList lists some disc extras, picture dramas for example, as a series of their own. Pick that one and the files get their episode numbers back.</li>
 <li>A series' checkbox excludes the whole series or brings it back.</li>
 <li>In the file list, the checkbox on each file includes or excludes that file. <strong>All</strong> and <strong>None</strong> set every file.</li>
 </ul>
 <h2 id="the-bar-at-the-bottom-of-the-preview">The bar at the bottom of the preview<a class="headerlink" href="#the-bar-at-the-bottom-of-the-preview" title="Anchor link">&para;</a></h2>
 <ul>
-<li><strong>N of M selected</strong>: how many series are ticked. Its checkbox ticks or unticks them all.</li>
+<li><strong>N of M selected</strong>: how many series are ticked. One with none of its files ticked doesn't count. The checkbox ticks or unticks them all.</li>
 <li><strong>Monitor</strong>: how the series this import adds are monitored. Changing it sets every ticked series together. A new series also has its own choice at the right of its row. The modes are explained under <a href="../wanted/#what-is-monitored">What is monitored</a>. The default is <strong>Future Episodes</strong>, so importing doesn't start downloads for episodes you are missing.</li>
 <li><strong>Files</strong>: how the files reach your media root.<ul>
-<li><strong>Hardlink</strong>: the original stays where it is and no extra space is used. This only works when both folders are on the same disk. If they aren't, the preview warns you and the files are copied.</li>
+<li><strong>Hardlink</strong>: the original stays where it is and no extra space is used. This only works when both folders are on the same disk and, in Docker, under the same volume line. If they aren't, the preview warns you and the files are copied.</li>
 <li><strong>Copy</strong>: uses twice the space.</li>
 <li><strong>Move</strong>: removes the files from the source folder.</li>
 </ul>
@@ -1315,9 +1404,9 @@
 <p>The <strong>Import</strong> button shows how many files will be written and how much space they take. Click it and confirm. You can leave the page and come back through <strong>Library → Library Import</strong>.</p>
 <p>What the import does:</p>
 <ul>
-<li><strong>New series</strong> are added the way <strong>Add New</strong> adds them, monitored as you chose in the bar or on their row.</li>
+<li><strong>New series</strong> are added the way <strong>Add New</strong> adds them, monitored as you chose in the bar or on their row. If the media root already has a folder of that name, or another series uses it, the new one gets a number: <code>Dororo (2)</code>.</li>
 <li><strong>Series already in your library</strong> keep their monitoring and folder.</li>
-<li><strong>Replaced files</strong> go to the recycle bin if you have one, and are deleted otherwise.</li>
+<li><strong>Replaced files</strong> go to the recycle bin if you have one, and are deleted otherwise. Only a file whose name says it is that episode is replaced, and not if the files beside it show that it can be another one: next to <code>S01E23</code>, the <code>S01E12</code> of a second part can be its first episode. With a naming format that leaves out the show's name (<code>S01E02.mkv</code>), a file that already has the new file's name counts as that episode too, unless it may be another episode or another season's. A high number with none of the first episodes beside it may be: a lone <code>S01E13</code> can be the first episode of a second part. So can a lone <code>SPY x FAMILY - S01E13</code> in the second part's folder, because its name doesn't say which part it is. Such a file stays. The new file lands beside it, or reads <strong>Already on disk</strong> if the old one has its name. Specials, extras, other seasons' files and files named after a different show stay where they are, and so does a file whose season Ryokan can't tell.</li>
 <li>Each imported episode gets a quality tag, and Ryokan writes artwork and the <a href="../configuration/#media-server-files">files your media server reads</a>.</li>
 </ul>
 <p><strong>Cancel import</strong> stops after the current file. Files already imported stay imported.</p>
@@ -1327,12 +1416,12 @@
 <h2 id="limits">Limits<a class="headerlink" href="#limits" title="Anchor link">&para;</a></h2>
 <ul>
 <li>Only one import runs at a time.</li>
-<li>Files without an episode number are never imported. Rename them first.</li>
+<li>Apart from a film's only video, files without an episode number are never imported. Rename them first.</li>
 <li>Files aren't renamed to match your naming templates.</li>
 <li>The quality in the preview is read from the file name. The series page can show a more specific quality after the import.</li>
 </ul>
 <hr />
-<p><em>Page last edited: 2026-12-18.</em></p>
+<p><em>Page last edited: 2026-12-23.</em></p>
 
 
 

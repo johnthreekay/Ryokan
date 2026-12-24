@@ -868,6 +868,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notifications
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../system/" class="md-nav__link">
         
   
@@ -875,7 +902,7 @@
   <span class="md-ellipsis">
     
   
-  Configuration (cont.)
+  System
 
     
   </span>
@@ -1003,6 +1030,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../activity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Activity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../manual-import/" class="md-nav__link">
         
   
@@ -1038,6 +1092,33 @@
     
   
   Download clients
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Other tools
 
     
   </span>
@@ -1829,7 +1910,7 @@ sudo chown -R 1000:1000 \
 </table>
 </div>
 <p>Click <strong>Save and continue</strong>.</p>
-<p>You can change any of this later in <strong>Settings → General</strong> and <strong>Settings → Connections</strong>. If you click <strong>Skip for now</strong> instead, Ryokan does not import finished downloads. To start importing later, fill in the <strong>Media root path</strong> under <strong>Settings → General</strong> and turn on <strong>Enable post-processing</strong> there.</p>
+<p>You can change any of this later in <strong>Settings → Media Library</strong> and <strong>Settings → Connections</strong>. If you click <strong>Skip for now</strong> instead, Ryokan does not import finished downloads. To start importing later, fill in the <strong>Media root path</strong> under <strong>Settings → Media Library</strong> and turn on <strong>Enable post-processing</strong> there.</p>
 <h2 id="7-add-your-download-client-to-ryokan">7. Add your download client to Ryokan<a class="headerlink" href="#7-add-your-download-client-to-ryokan" title="Anchor link">&para;</a></h2>
 <p>In Ryokan, go to <strong>Settings → Download Clients → Add download client</strong>. Pick the client's <strong>Type</strong>, give it any name, and fill in the rest:</p>
 <div data-when="client:qbittorrent">
@@ -1998,7 +2079,7 @@ sudo chown -R 1000:1000 \
 <div data-when="requests:seerr">
 <h2 id="connect-seerr">Connect Seerr<a class="headerlink" href="#connect-seerr" title="Anchor link">&para;</a></h2>
 <p>Seerr talks to Ryokan the way it would talk to Sonarr and Radarr. Ryokan plays both parts.</p>
-<p><strong>In Ryokan</strong>, go to <strong>Settings → Connections</strong>. Under both Seerr sections, turn on <strong>Enable Sonarr API</strong> and <strong>Enable Radarr API</strong>, click <strong>Generate</strong> beside each API Key, and save.</p>
+<p><strong>In Ryokan</strong>, go to <strong>Settings → Connections</strong>. Turn on <strong>Enable Sonarr API</strong> and <strong>Enable Radarr API</strong>, click <strong>Generate</strong> beside each API Key, and save.</p>
 <p><strong>In Seerr</strong>, open <a href="http://localhost:5055">http://localhost:5055</a> and go through its setup. <span data-when="server:jellyfin">When it asks for your media server, the hostname is <code>jellyfin</code> and the port is <code>8096</code>.</span><span data-when="server:emby">When it asks for your media server, the hostname is <code>emby</code> and the port is <code>8096</code>.</span> When it asks for services, add both of these:</p>
 <table>
 <thead>
@@ -2048,6 +2129,7 @@ sudo chown -R 1000:1000 \
 </table>
 <p>Click <strong>Test</strong> on each before saving. The profile and folder lists fill in once the test passes.</p>
 <p>Turn on <strong>Enable Scan</strong> for both if you want Seerr to show what is already in your library and the progress of a download.</p>
+<p>Ryokan only does anime. A request for any other show or film fails in Seerr, and nothing is downloaded.</p>
 </div>
 <div data-when="vpn:gluetun">
 <h2 id="vpn-port-forwarding">VPN port forwarding<a class="headerlink" href="#vpn-port-forwarding" title="Anchor link">&para;</a></h2>
@@ -2134,6 +2216,7 @@ sudo chown -R 1000:1000 \
 </table>
 <p>The <code>1</code> in the URL is the indexer's number in Prowlarr. To find it, click the indexer in Prowlarr's list. Its Torznab Url ends in a number and <code>/api</code>.</p>
 <p>Click <strong>Test</strong>, then <strong>Add</strong>.</p>
+<p>With a lot of indexers, you can have <a href="../other-tools/#prowlarr">Prowlarr add them for you</a> instead.</p>
 </div>
 <div data-when="indexer:jackett">
 <h2 id="add-indexers-with-jackett">Add indexers with Jackett<a class="headerlink" href="#add-indexers-with-jackett" title="Anchor link">&para;</a></h2>
@@ -2184,7 +2267,7 @@ sudo chown -R 1000:1000 \
 <li><strong><a href="../scoring/">How releases are scored</a></strong>: why Ryokan picks the release it picks.</li>
 </ul>
 <hr />
-<p><em>Page last edited: 2026-12-17.</em></p>
+<p><em>Page last edited: 2026-12-23.</em></p>
 
 
 

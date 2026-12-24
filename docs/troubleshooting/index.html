@@ -571,6 +571,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notifications
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../system/" class="md-nav__link">
         
   
@@ -578,7 +605,7 @@
   <span class="md-ellipsis">
     
   
-  Configuration (cont.)
+  System
 
     
   </span>
@@ -706,6 +733,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../activity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Activity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../manual-import/" class="md-nav__link">
         
   
@@ -741,6 +795,33 @@
     
   
   Download clients
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Other tools
 
     
   </span>
@@ -899,6 +980,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#the-librarys-disk-or-share-isnt-mounted" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The library's disk or share isn't mounted
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#episode-shows-as-downloading-with-nothing-in-the-queue" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -925,6 +1017,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Ryokan removed a download it decided was the wrong series
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-download-is-on-the-blocklist-as-unusable-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A download is on the blocklist as "Unusable file"
       </span>
     </span>
   </a>
@@ -1064,6 +1167,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Episode or series deleted by accident
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#ryokan-wont-delete-an-episodes-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Ryokan won't delete an episode's file
       </span>
     </span>
   </a>
@@ -1262,6 +1376,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#the-librarys-disk-or-share-isnt-mounted" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        The library's disk or share isn't mounted
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#episode-shows-as-downloading-with-nothing-in-the-queue" class="md-nav__link">
     <span class="md-ellipsis">
       <span class="md-typeset">
@@ -1288,6 +1413,17 @@
     <span class="md-ellipsis">
       <span class="md-typeset">
         Ryokan removed a download it decided was the wrong series
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#a-download-is-on-the-blocklist-as-unusable-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        A download is on the blocklist as "Unusable file"
       </span>
     </span>
   </a>
@@ -1433,6 +1569,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#ryokan-wont-delete-an-episodes-file" class="md-nav__link">
+    <span class="md-ellipsis">
+      <span class="md-typeset">
+        Ryokan won't delete an episode's file
+      </span>
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1528,36 +1675,47 @@
 <h1 id="troubleshooting">Troubleshooting<a class="headerlink" href="#troubleshooting" title="Anchor link">&para;</a></h1>
 <p>This page lists common problems and their fixes, grouped by where they show up: downloads, searching, AniList, the library, the media server and startup.</p>
 <h2 id="things-to-check-first">Things to check first<a class="headerlink" href="#things-to-check-first" title="Anchor link">&para;</a></h2>
-<p>Most questions can be answered in one of three places:</p>
+<p>Most questions can be answered in one of four places:</p>
 <ul>
+<li><strong>System → Health.</strong> Lists what's wrong with your setup, such as a download client that doesn't answer or a folder Ryokan can't write to. See <a href="../system/#health">Health</a>.</li>
 <li><strong>System → Logs.</strong> Filter by the category for whatever went wrong: Grab, Auto Search, Nyaa, Download Client, Post-Process, AniList, and so on. See <a href="../system/#logs">Logs</a>.</li>
 <li><strong>Test</strong> in each download client and indexer under Settings. Click a client or indexer to open it.</li>
 <li><strong>An episode's history.</strong> Click an episode on its series page to see every release grabbed for it.</li>
 </ul>
 <h2 id="downloads">Downloads<a class="headerlink" href="#downloads" title="Anchor link">&para;</a></h2>
-<p><strong>Activity</strong> in the sidebar has three pages:</p>
-<ul>
-<li><strong>Queue</strong> shows what's downloading.</li>
-<li><strong>History</strong> lists past grabs.</li>
-<li><strong>Blocklist</strong> lists releases Ryokan won't grab again.</li>
-</ul>
+<p><a href="../activity/"><strong>Activity</strong></a> in the sidebar shows what's downloading, past grabs, the releases Ryokan won't grab again, misgrabs, and what RSS brought in.</p>
 <h3 id="sabnzbd-downloads-disappear-from-ryokan-but-still-download-in-sabnzbd">SABnzbd downloads disappear from Ryokan but still download in SABnzbd<a class="headerlink" href="#sabnzbd-downloads-disappear-from-ryokan-but-still-download-in-sabnzbd" title="Anchor link">&para;</a></h3>
-<p>SABnzbd doesn't have the category Ryokan uses, so it put the download in its default category, where Ryokan doesn't look.</p>
-<p>Open the SABnzbd client under Settings → Download Clients and click <strong>Test</strong>. Ryokan creates the category and moves the download into it.</p>
+<p>Open the SABnzbd client under Settings → Download Clients and click <strong>Test</strong>. It checks for the two usual causes:</p>
+<ul>
+<li><strong>SABnzbd doesn't have the category Ryokan uses.</strong> It put the download in its default category, so the download isn't in Ryokan's queue. Ryokan still imports it, but leaves it in SABnzbd. Ryokan creates the category when you click Test, and again before a grab if you remove it in SABnzbd.</li>
+<li><strong>SABnzbd keeps no finished downloads in its history</strong>, so Ryokan never sees them finish. In SABnzbd, set <strong>History Retention</strong> under <strong>Config → Switches</strong> to keep all jobs.</li>
+</ul>
 <p>If the test reports <code>SAB rejected category creation: HTTP 403</code>, you gave Ryokan the NZB key. Use the full API key from SABnzbd's <strong>Config → General → Security</strong>.</p>
 <h3 id="episode-shows-importing-forever">Episode shows "Importing…" forever<a class="headerlink" href="#episode-shows-importing-forever" title="Anchor link">&para;</a></h3>
 <p>The download finished but the file hasn't been placed in your library yet.</p>
 <ul>
-<li><strong>Post-processing is off.</strong> Turn it on under Settings → General. If it's off on purpose and the row still says "Importing…", reload the page.</li>
+<li><strong>Post-processing is off.</strong> Turn it on under Settings → Media Library. If it's off on purpose and the row still says "Importing…", reload the page.</li>
 <li><strong>The import is failing.</strong> Check System → Logs, category <code>Post-Process</code>. The usual causes:<ul>
 <li>Ryokan can't write to the media root</li>
 <li>the disk is full</li>
 <li>Ryokan can't see the download folder at the path the client reports. See <a href="../download-clients/#per-client-download-paths">Per-client download paths</a>.</li>
+<li>SABnzbd puts downloads into a folder they share. See the SABnzbd notes under <a href="../download-clients/">Download clients</a>. <strong>Test</strong> on the client tells you if this is the cause.</li>
 </ul>
 </li>
 </ul>
-<p>After 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with <strong>Give up on stuck imports after (hours)</strong> under Settings → General. To try again, fix the cause, remove the release from <strong>Activity → Blocklist</strong>, and search again. The download itself stays in the client, so delete it there if you no longer want it.</p>
-<p>If it's the media root that is missing, like a network share that isn't mounted, Ryokan waits as long as it takes and imports once the folder is back.</p>
+<p>If it still can't find or read the files after 24 hours, Ryokan marks the download failed and blocklists the release. You can change that limit with <strong>Give up on stuck imports after (hours)</strong> under Settings → Media Library. To try again, fix the cause, remove the release from <strong>Activity → Blocklist</strong>, and search again. The download itself stays in the client, so delete it there if you no longer want it.</p>
+<p>If the problem is your library, Ryokan waits as long as it takes and imports once it is fixed. That covers a media root that is missing, like a network share that isn't mounted, a full disk, and a folder Ryokan can't write to. For a full disk or a folder it can't write to, <strong>Activity → Queue</strong> says so on the download. If the disk fills up in the middle of a pack, the episodes that fit stay in your library and Ryokan adds the missing ones once there is room. See <a href="#the-librarys-disk-or-share-isnt-mounted">The library's disk or share isn't mounted</a>.</p>
+<p>Ryokan also waits when another video in the series folder already has the name the new file would get, and it isn't sure that it's the same episode. This can happen if your <strong>Episode file</strong> template leaves out the series name and the series is a second part: if your files are numbered through from the first part, <code>S01E12</code> can be its first episode. <strong>System → Logs</strong> names the file. If it's another episode, rename it to that episode's own number. If it's the same one, delete it. You can also add <code>{series.title}</code> to the template under Settings → Media Library. Ryokan then imports the download.</p>
+<h3 id="the-librarys-disk-or-share-isnt-mounted">The library's disk or share isn't mounted<a class="headerlink" href="#the-librarys-disk-or-share-isnt-mounted" title="Anchor link">&para;</a></h3>
+<p>A share that isn't mounted often leaves an empty folder in its place. If your media root is missing or empty, or holds far fewer folders than it did, Ryokan takes it for an unmounted share. Until the library is back:</p>
+<ul>
+<li>finished downloads wait, and are imported once it's there</li>
+<li>episodes already in the library are not downloaded again</li>
+<li>Library Import and restoring from the recycle bin are refused.</li>
+</ul>
+<p>Mount the library again, and restart the container if you use Docker. Nothing else is needed.</p>
+<p>If the folder is right as it is, for example because you started over on a new disk, open Settings → Media Library and press <strong>This folder is right</strong> in the notice at the top. If the folder doesn't exist yet, create it first. Episodes that aren't in it count as missing from then on, and Ryokan can download them again.</p>
+<p><strong>Files under the mount point.</strong> Older versions of Ryokan could import into that empty folder. Those episodes are on the local disk, and you can't see them while the share is mounted. To find them, stop Ryokan, unmount the share, and look in the folder it's mounted on. In Docker, that's the folder on the host. Move what you find somewhere else, mount the share, and then move it into the library or delete it.</p>
 <h3 id="episode-shows-as-downloading-with-nothing-in-the-queue">Episode shows as downloading with nothing in the queue<a class="headerlink" href="#episode-shows-as-downloading-with-nothing-in-the-queue" title="Anchor link">&para;</a></h3>
 <p>The download ended, but the episode still says it's downloading. Ryokan won't search for it again while it does.</p>
 <ul>
@@ -1570,29 +1728,33 @@
 <li><strong>Remove completed downloads is off</strong> for that client. Edit the client under Settings → Download Clients.</li>
 <li><strong>It's still seeding.</strong> Ryokan only removes a torrent after the client stops it at a ratio or time limit. Set a limit in the client, and make pause or stop the action rather than delete. rTorrent needs a ratio group in <code>.rtorrent.rc</code>.</li>
 <li><strong>You paused it yourself.</strong> Ryokan leaves those alone.</li>
-<li><strong>The import failed, or left files behind.</strong> A download stays when some of its files were not placed in your library. That can be an import that failed part way, another season's episodes in a pack, or episodes of a series you removed while the pack was downloading. The download holds the only copy of those files. System → Logs, category <code>Post-Process</code>, names them.</li>
+<li><strong>The import failed, or left files behind.</strong> A download stays when some of its files were not placed in your library. That can be an import that failed part way, another season's episodes in a pack, extra episodes whose length doesn't fit the season their numbers point to, or episodes of a series you removed while the pack was downloading. The download holds the only copy of those files. System → Logs names them, under the categories <code>Post-Process</code> and <code>Library</code>.</li>
 <li><strong>It only just finished.</strong> Ryokan checks every five minutes.</li>
 </ul>
 <h3 id="ryokan-removed-a-download-it-decided-was-the-wrong-series">Ryokan removed a download it decided was the wrong series<a class="headerlink" href="#ryokan-removed-a-download-it-decided-was-the-wrong-series" title="Anchor link">&para;</a></h3>
-<p>When the file names in a download clearly belong to another show, Ryokan removes the download, blocklists the release and searches again. <strong>System → Misgrabs</strong> shows what was caught.</p>
+<p>When the file names in a download clearly belong to another show, Ryokan removes the download, blocklists the release and searches again. <strong>Activity → Misgrabs</strong> shows what was caught.</p>
 <p>If the release was right, click <strong>Restore</strong>. Ryokan adds it back and won't flag it again.</p>
 <p>If one series keeps getting misgrabs, release groups probably call it something different from AniList. Open the series page, click <strong>Edit</strong> in the toolbar, add the name they use under <strong>Alternate titles</strong>, and click <strong>Save</strong>. Ryokan stops searching again automatically after three misgrabs for a series in a day.</p>
-<p>To decide each case yourself, turn off <strong>Remove and blocklist detected misgrabs</strong> under Settings → General.</p>
+<p>To decide each case yourself, turn off <strong>Remove and blocklist detected misgrabs</strong> under Settings → Grabbing.</p>
+<h3 id="a-download-is-on-the-blocklist-as-unusable-file">A download is on the blocklist as "Unusable file"<a class="headerlink" href="#a-download-is-on-the-blocklist-as-unusable-file" title="Anchor link">&para;</a></h3>
+<p>Ryokan checks each file before it goes into the library. It refuses a file that has no video ffprobe can read, which is usually a broken or fake upload. It also refuses a release it chose by itself when the video is far shorter than an episode of the series.</p>
+<p>The download stays in the client, so you can play the file and see. If it's fine, bring it in with <a href="../manual-import/">Library Import</a>.</p>
 <h3 id="files-ending-in-ryokan-tmp-or-ryokan-new-in-the-library">Files ending in .ryokan-tmp or .ryokan-new in the library<a class="headerlink" href="#files-ending-in-ryokan-tmp-or-ryokan-new-in-the-library" title="Anchor link">&para;</a></h3>
 <p>An interrupted import leaves these behind, for example after a power cut. Ryokan cleans them up once they're more than two hours old. A newer one may be a copy in progress, so leave it.</p>
-<p>A <code>.ryokan-new</code> file is a complete episode that was about to replace an older one. It goes to the recycle bin if you have one. To keep it, rename it in the season folder: remove the leading dot and the <code>.ryokan-new</code> ending.</p>
+<p>A <code>.ryokan-new</code> file is a complete episode that was about to replace an older one. When it came from a download that is still being imported, Ryokan finishes the job at its next start. Any other goes to the recycle bin if you have one. To keep it, rename it in the season folder: remove the leading dot and the <code>.ryokan-new</code> ending.</p>
 <h2 id="searching">Searching<a class="headerlink" href="#searching" title="Anchor link">&para;</a></h2>
 <h3 id="search-returns-no-results">Search returns no results<a class="headerlink" href="#search-returns-no-results" title="Anchor link">&para;</a></h3>
 <p>Check System → Logs, categories <code>Search</code> and <code>Auto Search</code>. Common causes:</p>
 <ul>
-<li><strong>Your quality settings exclude everything on offer.</strong> Loosen them under Settings → Quality &amp; Releases, or use <strong>Interactive search</strong> on the episode to see everything.</li>
-<li><strong>Minimum Custom Format score</strong> under Settings → Quality &amp; Releases is filtering releases out of automatic searches. Interactive search still shows them.</li>
+<li><strong>Your quality settings exclude everything on offer.</strong> Loosen them under Settings → Quality, or use <strong>Interactive search</strong> on the episode to see everything.</li>
+<li><strong>Minimum Custom Format score</strong> under Settings → Quality is filtering releases out of automatic searches. Interactive search still shows them.</li>
 <li><strong>An indexer is down.</strong> Open each indexer under Settings → Indexers and click <strong>Test</strong>.</li>
 </ul>
 <h3 id="auto-search-saw-releases-but-grabbed-none">Auto search saw releases but grabbed none<a class="headerlink" href="#auto-search-saw-releases-but-grabbed-none" title="Anchor link">&para;</a></h3>
 <p>Automatic search only picks a release whose name contains one of the series' titles exactly. When it skips releases that came close, the toast says "looked close but none named the series exactly" and lists some of them. System → Logs has the full list.</p>
 <p>If one is right, open the series page, click <strong>Edit</strong> in the toolbar, add that name under <strong>Alternate titles</strong>, and click <strong>Save</strong>. Then search again. See <a href="../scoring/#what-automatic-search-will-and-will-not-grab">What automatic search will and will not grab</a>.</p>
-<p>When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check <strong>Only grab from groups</strong> on the series page (click <strong>Edit</strong> in the toolbar), or <strong>Preferred groups</strong> and <strong>Only grab from preferred groups</strong> under Settings → Quality &amp; Releases. See <a href="../scoring/#only-grabbing-from-certain-groups">Only grabbing from certain groups</a>.</p>
+<p>When the toast says releases "came from a group the group filter leaves out", their groups aren't on your list. Check <strong>Only grab from groups</strong> on the series page (click <strong>Edit</strong> in the toolbar), or <strong>Preferred groups</strong> and <strong>Only grab from preferred groups</strong> under Settings → Release Groups. See <a href="../scoring/#only-grabbing-from-certain-groups">Only grabbing from certain groups</a>.</p>
+<p>When it says releases "are dubs without the original audio", <strong>Audio preference</strong> is set to <strong>Prefer Subs</strong>, so Ryokan leaves dubs to you. Grab one from interactive search, or switch to <strong>Prefer Dubs</strong> under Settings → Quality. See <a href="../scoring/#dubs">Dubs</a>.</p>
 <h3 id="nyaa-is-limiting-ryokan">Nyaa is limiting Ryokan<a class="headerlink" href="#nyaa-is-limiting-ryokan" title="Anchor link">&para;</a></h3>
 <p>When Nyaa says Ryokan is sending too many requests, or that it's too busy, Ryokan's automatic searches, and the larger searches you start yourself, leave Nyaa alone for a while. That's as long as Nyaa asks for, or a minute when it doesn't say, and longer each time it happens again, up to 15 minutes. While they wait, <strong>Search monitored episodes</strong> says Nyaa is cooling down and when searches resume. The others find nothing until then.</p>
 <p>Searches across a whole series or page wait, even when you start them: the daily upgrade search, searching when you add a series, requests from Seerr, <strong>Search monitored episodes</strong>, the magnifier on a season's header (<strong>Grab the best batch</strong>), and <strong>Search all</strong> and <strong>Auto search</strong> on the Wanted page.</p>
@@ -1623,9 +1785,12 @@
 <p>Linking the account again doesn't help, because linking counts against the same limit.</p>
 <h2 id="library">Library<a class="headerlink" href="#library" title="Anchor link">&para;</a></h2>
 <h3 id="episode-or-series-deleted-by-accident">Episode or series deleted by accident<a class="headerlink" href="#episode-or-series-deleted-by-accident" title="Anchor link">&para;</a></h3>
-<p>If you have a recycle bin set under Settings → General, click <strong>Library</strong> in the sidebar, then <strong>Recycle Bin</strong> under it. Each deleted episode or series folder has a <strong>Restore</strong> button.</p>
+<p>If you have a recycle bin set under Settings → Media Library, click <strong>Library</strong> in the sidebar, then <strong>Recycle Bin</strong> under it. Each deleted episode or series folder has a <strong>Restore</strong> button. A season deleted from a folder it shares with other seasons is listed as separate episodes, with what was left in its season folder beside them.</p>
 <p>Restoring a series folder brings back the files but not the library entry. Add the series again and Ryokan finds the files.</p>
 <p>Items are deleted permanently after 14 days by default. If no recycle bin was set when you deleted, the files are gone.</p>
+<h3 id="ryokan-wont-delete-an-episodes-file">Ryokan won't delete an episode's file<a class="headerlink" href="#ryokan-wont-delete-an-episodes-file" title="Anchor link">&para;</a></h3>
+<p>"Not deleted: ... goes by another name than this series" means nothing in the file's name matches the series' titles or its folder. It may be a different show's file that ended up in this folder, so Ryokan doesn't delete it with the episode, doesn't replace it, and leaves it behind when you remove the series. Files whose series you picked yourself in Library Import aren't affected, unless the file was replaced or re-encoded since.</p>
+<p>If the file does belong to the series, its group uses a name AniList doesn't have. Open the series page, click <strong>Edit</strong> in the toolbar, add that name under <strong>Alternate titles</strong>, and click <strong>Save</strong>. Then delete the episode again. If it belongs to another show, move it to that show's folder.</p>
 <h2 id="media-server">Media server<a class="headerlink" href="#media-server" title="Anchor link">&para;</a></h2>
 <h3 id="a-sequel-shows-the-first-seasons-episodes-in-jellyfin-or-emby">A sequel shows the first season's episodes in Jellyfin or Emby<a class="headerlink" href="#a-sequel-shows-the-first-seasons-episodes-in-jellyfin-or-emby" title="Anchor link">&para;</a></h3>
 <p>The server matched the show before Ryokan wrote the files it writes now, and it keeps what it matched. A library scan doesn't fix it, and neither does <strong>Replace all metadata</strong>.</p>
@@ -1652,7 +1817,7 @@
 </ol>
 <p>If it prints anything other than <code>ok</code>, the database is corrupt. Restore a backup, or delete the file and start again from first-run setup.</p>
 <hr />
-<p><em>Page last edited: 2026-12-18.</em></p>
+<p><em>Page last edited: 2026-12-23.</em></p>
 
 
 

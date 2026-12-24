@@ -808,6 +808,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../notifications/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Notifications
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../system/" class="md-nav__link">
         
   
@@ -815,7 +842,7 @@
   <span class="md-ellipsis">
     
   
-  Configuration (cont.)
+  System
 
     
   </span>
@@ -943,6 +970,33 @@
   
   
     <li class="md-nav__item">
+      <a href="../activity/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Activity
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../manual-import/" class="md-nav__link">
         
   
@@ -978,6 +1032,33 @@
     
   
   Download clients
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+                
+              
+                
+                  
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../other-tools/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+  Other tools
 
     
   </span>
@@ -1351,7 +1432,7 @@
 <tr>
 <td><code>TZ</code></td>
 <td>UTC</td>
-<td>Ryokan itself doesn't use it. The calendar follows your browser's timezone, and other times in the interface and the container log are in UTC. A <a href="../system/#custom-scripts">custom script</a> sees it.</td>
+<td>Ryokan itself doesn't use it. The calendar follows your browser's timezone, and other times in the interface and the container log are in UTC. A <a href="../notifications/#custom-scripts">custom script</a> sees it.</td>
 </tr>
 <tr>
 <td><code>LISTEN_ADDR</code></td>
@@ -1401,7 +1482,7 @@
 <tr>
 <td><code>RYOKAN_CUSTOM_SCRIPTS</code></td>
 <td>on</td>
-<td>Set to <code>0</code> to turn off <a href="../system/#custom-scripts">custom scripts</a>. Saved ones are kept but not run, and none can be added.</td>
+<td>Set to <code>0</code> to turn off <a href="../notifications/#custom-scripts">custom scripts</a>. Saved ones are kept but not run, and none can be added.</td>
 </tr>
 <tr>
 <td><code>RYOKAN_RESET_AUTH</code></td>
@@ -1459,7 +1540,7 @@
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/srv/downloads:/downloads</span>
 </span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="w">  </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/srv/media/anime:/media/anime</span>
 </span></code></pre></div>
-<p>Ryokan cannot hardlink between two mounts, even on the same disk. It copies each file instead, so an episode takes twice the space while the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → General.</p>
+<p>Ryokan cannot hardlink between two mounts, even on the same disk. It copies each file instead, so an episode takes twice the space while the download stays in the client. If that's what you want, set the file operation mode to Copy or Move under Settings → Media Library.</p>
 <h3 id="moving-ryokans-data-folder">Moving Ryokan's data folder<a class="headerlink" href="#moving-ryokans-data-folder" title="Anchor link">&para;</a></h3>
 <p>An install that keeps Ryokan's files in <code>/data</code> can move them, to free <code>/data</code> for a shared media folder or to match the layout above. The container takes ownership of the folder <code>RYOKAN_DATA_DIR</code> names and no other mount.</p>
 <p>To move an existing install:</p>
@@ -1468,7 +1549,7 @@
 <li>Copy everything from the old data volume to the new one, including the hidden <code>.ryokan-key</code> file. Without it you have to link your AniList and MAL accounts again.</li>
 <li>If your compose file sets <code>DATABASE_URL</code>, <code>RYOKAN_KEY_FILE_PATH</code>, <code>RYOKAN_MEDIA_CACHE_DIR</code> or <code>RYOKAN_ANIBRIDGE_CACHE_DIR</code>, remove them. They would keep pointing at the old location.</li>
 <li>Set <code>RYOKAN_DATA_DIR</code>, change the volume line, and start Ryokan.</li>
-<li>If Settings → General → Backup folder points into the old data folder, such as <code>/data/backups</code>, clear it.</li>
+<li>If <strong>Backup folder</strong> under System → Backup points into the old data folder, such as <code>/data/backups</code>, clear it.</li>
 </ol>
 <h3 id="umask">UMASK<a class="headerlink" href="#umask" title="Anchor link">&para;</a></h3>
 <p>Ryokan creates the series and season folders in your library, plus the NFO and artwork files beside the episodes. By default only the user Ryokan runs as can write to them. If another app writes to the same library as a different user in the same group, set <code>UMASK=002</code>, the value linuxserver.io images use for this:</p>
@@ -1586,7 +1667,7 @@
 <p>Only set it behind a proxy that overwrites <code>X-Forwarded-For</code> itself. If the proxy passes along whatever the visitor sent, anyone can fake their address and get around the login rate limit.</p>
 <p>The <a href="../quick-start/#2-choose-your-stack">Quick start</a> can add a proxy to your stack. Caddy works once you put your domain in. Traefik needs three labels on Ryokan's service, and nginx needs a config you write yourself. The generated file has a starting point for each.</p>
 <hr />
-<p><em>Page last edited: 2026-12-11.</em></p>
+<p><em>Page last edited: 2026-12-23.</em></p>
 
 
 
