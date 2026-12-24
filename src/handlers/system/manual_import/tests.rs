@@ -831,6 +831,21 @@ mod router_tests {
         assert!(body.contains(none), "{body}");
         let body = body_text(post_form(&app, &bulk, "action=select_all", true).await).await;
         assert!(body.contains(all), "{body}");
+
+        // Ticked with none of its files ticked, a series brings nothing. A
+        // click then unticks the rows: ticking them again would do nothing.
+        let body = body_text(post_form(&app, &row, "action=select_none", true).await).await;
+        assert!(body.contains("<strong>1</strong> of 2 selected"), "{body}");
+        assert!(body.contains(some), "{body}");
+        // The row has a select_none of its own, for its files.
+        let bar = body.split("id=\"import-confirm\"").nth(1).unwrap();
+        assert!(
+            bar.contains("name=\"action\" value=\"select_none\""),
+            "{bar}"
+        );
+        let body = body_text(post_form(&app, &row, "action=toggle_file&file=0", true).await).await;
+        assert!(body.contains("<strong>2</strong> of 2 selected"), "{body}");
+        assert!(body.contains(all), "{body}");
     }
 
     #[tokio::test]

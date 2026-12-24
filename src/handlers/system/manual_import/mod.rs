@@ -205,9 +205,14 @@ struct FolderView {
 struct Selection {
     /// Series with a match, ticked or not.
     selectable: usize,
-    /// Of those, the ticked ones: what the import will take.
+    /// Of those, the ticked ones with a file ticked: what the import will
+    /// take.
     selected: usize,
     all_selected: bool,
+    /// Every row's box is ticked, so a click on the bar's box unticks them.
+    /// A row with no file ticked leaves `all_selected` false, and ticking
+    /// the rows again would change nothing.
+    every_row_ticked: bool,
     /// Some are ticked and some are not: the bar's box is drawn with
     /// a dash, neither ticked nor empty.
     partial: bool,
@@ -215,12 +220,15 @@ struct Selection {
 
 fn selection(session: &ImportSession) -> Selection {
     let mut sel = Selection::default();
+    let mut rows_ticked = 0;
     for g in session.groups.iter().filter(|g| g.pick.is_some()) {
         sel.selectable += 1;
         if !g.skipped {
-            sel.selected += 1;
+            rows_ticked += 1;
+            sel.selected += usize::from(g.files.iter().any(|f| f.selected));
         }
     }
+    sel.every_row_ticked = sel.selectable > 0 && rows_ticked == sel.selectable;
     sel.all_selected = sel.selectable > 0 && sel.selected == sel.selectable;
     sel.partial = sel.selected > 0 && sel.selected < sel.selectable;
     sel

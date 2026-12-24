@@ -95,7 +95,7 @@ If you pick a match by hand, the files keep the numbers in their names, with one
 
 ## The bar at the bottom of the preview
 
-- **N of M selected**: how many series are ticked. Its checkbox ticks or unticks them all.
+- **N of M selected**: how many series are ticked. One with none of its files ticked doesn't count. The checkbox ticks or unticks them all.
 - **Monitor**: how the series this import adds are monitored. Changing it sets every ticked series together. A new series also has its own choice at the right of its row. The modes are explained under [What is monitored](wanted.md#what-is-monitored). The default is **Future Episodes**, so importing doesn't start downloads for episodes you are missing.
 - **Files**: how the files reach your media root.
     - **Hardlink**: the original stays where it is and no extra space is used. This only works when both folders are on the same disk and, in Docker, under the same volume line. If they aren't, the preview warns you and the files are copied.
