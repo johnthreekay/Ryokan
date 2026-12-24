@@ -114,7 +114,7 @@ function performRemoveSeries(dbId) {
         if (window.ryokanProxyTimeout(r)) {
             window.ryokanAlert({
                 title: 'Still removing',
-                body: 'The connection timed out, but Ryokan goes on with the removal. The series is gone from the library when it has finished.',
+                body: 'The connection timed out. Ryokan is still removing the series.',
             });
             setBusyButton(btn, false);
             return null;

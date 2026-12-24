@@ -338,7 +338,7 @@ function stillAtIt(title, what) {
         kind: 'warn',
         category: 'library',
         title: title,
-        body: `The connection timed out, but Ryokan goes on with the ${what}. Reload the page in a few minutes.`,
+        body: `The connection timed out. Ryokan is still ${what} the file. Reload in a few minutes.`,
         sticky: true,
     });
 }
@@ -413,7 +413,7 @@ if (!window.__ryokanSeriesListeners) {
                         .then(function (res) {
                             if (res && res.timedOut) {
                                 handle.dismiss();
-                                stillAtIt('Still restoring', 'restore');
+                                stillAtIt('Still restoring', 'restoring');
                             } else if (res && res.ok) {
                                 answered({
                                     kind: 'success',
@@ -447,7 +447,7 @@ if (!window.__ryokanSeriesListeners) {
         if (!ctx.sourceElement || ctx.sourceElement.id !== 'btn-delete-file') return;
         if (!ctx.response || !window.ryokanProxyTimeout(ctx.response)) return;
         ev.preventDefault();
-        stillAtIt('Still deleting', 'delete');
+        stillAtIt('Still deleting', 'deleting');
     });
 }
 

@@ -634,7 +634,7 @@ function confirmBulkDelete() {
                 window.ryokanToast({
                     kind: 'warn',
                     title: 'Still deleting',
-                    body: 'The connection timed out, but Ryokan goes on with the delete. Reload the library in a few minutes.',
+                    body: 'The connection timed out. Ryokan is still deleting. Reload in a few minutes.',
                     category: 'library',
                     sticky: true
                 });

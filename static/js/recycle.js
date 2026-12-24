@@ -62,7 +62,7 @@ function recycleSetBinTotals(entries, bytes) {
 
 function recycleFailed(title, res) {
     if (window.ryokanProxyTimeout(res)) {
-        recycleToast('warn', 'Still working on it', 'The connection timed out, but Ryokan goes on. Reload the page in a few minutes.');
+        recycleToast('warn', 'Still working on it', 'The connection timed out. Reload in a few minutes.');
     } else {
         recycleToast('error', title, (res.body && res.body.message) || ('HTTP ' + res.status));
     }
@@ -209,7 +209,7 @@ function recycleEmpty(btn) {
     window.ryokanConfirm({
         title: 'Empty recycle bin?',
         body: 'Permanently delete every recycled item (' + bin.entries + ' item' + (bin.entries === 1 ? '' : 's') + ', ' + recycleHumanBytes(bin.bytes) + ')'
-            + (hidden > 0 ? ', including ' + hidden + ' the filter hides' : '')
+            + (hidden > 0 ? ', including ' + hidden + ' hidden item' + (hidden === 1 ? '' : 's') : '')
             + '. This cannot be undone.',
         yesLabel: 'Empty recycle bin',
         noLabel: 'Cancel',
