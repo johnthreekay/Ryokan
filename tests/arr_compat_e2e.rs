@@ -13,8 +13,8 @@ use ryokan::models::series;
 use ryokan::services::anibridge;
 use ryokan::services::anilist;
 use ryokan::test_support::{
-    build_test_app_state, in_memory_pool, radarr_router, seed_radarr_enabled, seed_sonarr_enabled,
-    sonarr_router,
+    build_test_app_state, in_memory_pool, radarr_router, seed_radarr_enabled, seed_series,
+    seed_sonarr_enabled, sonarr_router,
 };
 use serde_json::json;
 use sqlx::SqlitePool;
@@ -2531,5 +2531,73 @@ async fn an_anime_the_mappings_lack_is_added_by_its_own_title() {
         StatusCode::NOT_FOUND
     );
     assert!(tracked_anilist_ids(&db).await.is_empty());
+    anibridge::clear_cache_for_tests().await;
+}
+
+#[tokio::test]
+async fn quis_title_lookups_stop_at_the_library() {
+    // qui looks up every torrent in its client, two a second.
+    let _gate = ENV_LOCK.lock().await;
+    anilist::reset_state_for_tests();
+    anibridge::clear_cache_for_tests().await;
+    anibridge::seed_external_mappings_for_tests(&[(4242, 1, Some(100), None)], &[]).await;
+    anibridge::seed_tmdb_movies_for_tests(&[(777, Some(200), None)]).await;
+    let mock = mock_title_search(&[(300, "Another Show", "", "TV", Some(12), Some(2026))]).await;
+    point_providers_at(&mock);
+    let db = in_memory_pool().await;
+    seed_sonarr_state(&db).await;
+    seed_radarr_state(&db).await;
+    for (anilist_id, title, format, episodes) in
+        [(100, "Test Show", "TV", 12), (200, "Test Film", "MOVIE", 1)]
+    {
+        let id = seed_series(&db, anilist_id, title).await;
+        sqlx::query("UPDATE series SET format = ?, episodes = ? WHERE id = ?")
+            .bind(format)
+            .bind(episodes)
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    let state = build_test_app_state(db, None);
+    let sonarr = (sonarr_router(state.clone()), "/api/v3/series", SONARR_KEY);
+    let radarr = (radarr_router(state), "/radarr/api/v3/movie", RADARR_KEY);
+    let look_up =
+        async |(app, route, key): &(axum::Router, &str, &str), term: &str, agent: &str| {
+            let request = Request::builder()
+                .uri(format!("{route}/lookup?term={}", urlencoding::encode(term)))
+                .header("x-api-key", *key)
+                .header("user-agent", agent)
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{route} {term} {agent}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+    let searches = async || mock.received_requests().await.unwrap().len();
+
+    let qui = "qui/v1.40.0 (linux amd64)";
+    let show = look_up(&sonarr, "Test Show", qui).await;
+    assert_eq!(show[0]["tvdbId"], 4242, "{show}");
+    let film = look_up(&radarr, "Test Film", qui).await;
+    assert_eq!(film[0]["tmdbId"], 777, "{film}");
+    for (app, term) in [
+        (&sonarr, "Another Show"),
+        (&radarr, "Another Show"),
+        (&radarr, "Test Show"),
+    ] {
+        assert_eq!(look_up(app, term, qui).await, json!([]), "{term}");
+    }
+    assert_eq!(searches().await, 0);
+
+    // Seerr looks for what isn't there yet.
+    let found = look_up(&sonarr, "Another Show", "axios/1.13.2").await;
+    assert_eq!(found[0]["title"], "Another Show", "{found}");
+    assert_eq!(searches().await, 1);
+
+    anilist::reset_state_for_tests();
     anibridge::clear_cache_for_tests().await;
 }

@@ -3,7 +3,7 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde_json;
 
@@ -13,7 +13,7 @@ use crate::handlers::arr_system;
 use crate::handlers::arr_title_match::{self, Found, Wanted};
 use crate::models::log::LogCategory;
 use crate::models::{config, series};
-use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service};
+use crate::services::{anibridge, anilist, logger, monitoring as monitoring_service, rss};
 
 use super::helpers::{
     build_sonarr_series_from_search, build_sonarr_series_from_tracked, cached_detail_for,
@@ -23,6 +23,7 @@ use super::types::{AddSeriesBody, CommandBody, SonarrSeries, UpdateSeriesBody};
 
 pub async fn series_lookup(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<LookupQuery>,
 ) -> Result<Json<Vec<SonarrSeries>>, (StatusCode, String)> {
     anibridge::ensure_loaded().await;
@@ -38,6 +39,21 @@ pub async fn series_lookup(
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid ID".to_string()))?;
 
         return lookup_by_external_id(&state, &cfg, tvdb_id).await;
+    }
+
+    if let Some(title) = params.library_title(&headers)? {
+        let db_error = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        let named = rss::series_named_by(&state.db, title)
+            .await
+            .map_err(db_error)?;
+        let row = match named {
+            Some((series, _)) => library_row(&state.db, series.id).await.map_err(db_error)?,
+            None => None,
+        };
+        return Ok(Json(match row {
+            Some(row) => vec![row.resource(&state.db, &cfg).await],
+            None => vec![],
+        }));
     }
 
     // Title search on AniList.

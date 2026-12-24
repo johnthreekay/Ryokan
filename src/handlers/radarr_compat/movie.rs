@@ -3,7 +3,7 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde_json::{Value, json};
 
@@ -25,6 +25,7 @@ use super::types::{AddMovieBody, RadarrCommandBody, RadarrMovie, UpdateMovieBody
 
 pub async fn movie_lookup(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<LookupQuery>,
 ) -> Result<Json<Vec<RadarrMovie>>, (StatusCode, String)> {
     anibridge::ensure_loaded().await;
@@ -40,6 +41,11 @@ pub async fn movie_lookup(
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid TMDB ID".to_string()))?;
 
         return lookup_by_tmdb_id(&state, &cfg, tmdb_id).await;
+    }
+
+    if let Some(title) = params.library_title(&headers)? {
+        let film = named_film(&state, title).await?;
+        return Ok(Json(film.into_iter().collect()));
     }
 
     // Title search fallback.
@@ -139,17 +145,29 @@ pub async fn parse(
             "releaseGroup": read.group,
         },
     });
+    if let Some(movie) = named_film(&state, title).await? {
+        answer["movie"] = json!(movie);
+    }
+    Ok(Json(answer))
+}
+
+/// The film in the library a title names.
+async fn named_film(
+    state: &AppState,
+    title: &str,
+) -> Result<Option<RadarrMovie>, (StatusCode, String)> {
     anibridge::ensure_loaded().await;
     let named = rss::series_named_by(&state.db, title)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Some((row, _)) = named
-        && anibridge::resolve_tmdb_movie_id(row.anilist_id, row.mal_id).await > 0
-    {
-        let Json(movie) = get_movie(State(state), Path(row.id)).await?;
-        answer["movie"] = json!(movie);
+    let Some((row, _)) = named else {
+        return Ok(None);
+    };
+    if anibridge::resolve_tmdb_movie_id(row.anilist_id, row.mal_id).await <= 0 {
+        return Ok(None);
     }
-    Ok(Json(answer))
+    let Json(movie) = get_movie(State(state.clone()), Path(row.id)).await?;
+    Ok(Some(movie))
 }
 
 /// POST /radarr/api/v3/movie: add a film.

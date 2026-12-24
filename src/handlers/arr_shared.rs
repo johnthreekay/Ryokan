@@ -4,7 +4,7 @@
 
 use axum::{
     Json, Router,
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::Response,
     routing::MethodRouter,
 };
@@ -281,19 +281,38 @@ impl ParseQuery {
     /// which Sonarr needs an episode with, and means none by it.
     pub(crate) fn title(&self) -> Result<&str, (StatusCode, String)> {
         let title = self.title.trim();
-        let title = title.strip_suffix(" S00E00").unwrap_or(title);
-        if title.is_empty() || title.len() > crate::services::media::MAX_RELEASE_TITLE_BYTES {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "title is missing or too long".to_string(),
-            ));
-        }
-        Ok(title)
+        readable(title.strip_suffix(" S00E00").unwrap_or(title))
     }
+}
+
+fn readable(title: &str) -> Result<&str, (StatusCode, String)> {
+    if title.is_empty() || title.len() > crate::services::media::MAX_RELEASE_TITLE_BYTES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "title is missing or too long".to_string(),
+        ));
+    }
+    Ok(title)
 }
 
 /// `?term=` for `/series/lookup` (Sonarr) and `/movie/lookup` (Radarr).
 #[derive(Deserialize)]
 pub struct LookupQuery {
     pub term: String,
+}
+
+impl LookupQuery {
+    /// The title to look for in the library alone, when qui asks. It asks
+    /// about every torrent in its client that `/parse` had no show for, in
+    /// the background and two a second. As AniList searches those would use
+    /// up AniList's limit, and Ryokan's own requests would wait behind them.
+    pub(crate) fn library_title(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<&str>, (StatusCode, String)> {
+        let is_qui = headers
+            .get(header::USER_AGENT)
+            .is_some_and(|agent| agent.as_bytes().starts_with(b"qui/"));
+        is_qui.then(|| readable(self.term.trim())).transpose()
+    }
 }
