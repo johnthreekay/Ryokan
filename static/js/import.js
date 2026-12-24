@@ -203,6 +203,18 @@ if (!window.__ryokanImportReviewBound) {
         var go = review.isConnected && document.querySelector('.import-bar-go');
         if (go && !go.querySelector('button').disabled) go.requestSubmit();
     });
+    // A change that failed is not in the preview: the box goes back to what
+    // the server last said, and Import is not asked about by itself.
+    var importChangeFailed = function (ev) {
+        var ctx = (ev.detail && ev.detail.ctx) || {};
+        if (!ctx.importReview) return;
+        ctx.importReview.importWanted = false;
+        ctx.sourceElement.reset();
+        importMarkPartial();
+    };
+    document.addEventListener('htmx:response:error', importChangeFailed);
+    document.addEventListener('htmx:error', importChangeFailed);
+
     // The match search and the pick lists close on a click outside and
     // on Escape, like a menu. Opening another one is a click outside this
     // one (a key press on a <summary> arrives as a click), which keeps it

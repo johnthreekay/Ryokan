@@ -443,3 +443,26 @@ test('import_asks_once_the_changes_are_in', async ({ page, app }) => {
   held.open();
   await expect(question).toContainText('2 files will be hardlinked');
 });
+
+// The box stayed as clicked, while the preview and the bar still had it.
+test('a_change_that_failed_is_taken_back', async ({ page, app }) => {
+  await openReview(page, app);
+  await page.route('**/library/import/*/group/*', (route) => route.abort());
+  await page.route('**/library/import/*/bulk', (route) => route.fulfill({ status: 502, body: 'Bad Gateway' }));
+  const toasts = page.locator('#ryokan-toast-stack .ryokan-toast');
+  await files(page, 0).locator('summary').click();
+  const tick = files(page, 0).locator('tbody input[type="checkbox"]').first();
+  await tick.click();
+  await expect(toasts).toHaveCount(1);
+  await expect(tick).toBeChecked();
+  await page.locator('#import-pick-1').click();
+  await expect(page.locator('#import-pick-1')).toBeChecked();
+  await page.locator('#import-select-all').click();
+  await expectBox(page, 'all');
+  await expect(importButton(page)).toContainText('Import 3 files');
+
+  // The next one is not held up by it.
+  await page.unrouteAll();
+  await page.locator('#import-pick-1').click();
+  await expect(importButton(page)).toContainText('Import 2 files');
+});
