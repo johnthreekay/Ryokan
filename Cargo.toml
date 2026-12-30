@@ -301,7 +301,7 @@ regex-lite = "0.1"
 # Only for Custom Formats: TRaSH-Guides CFs use look-around, which
 # regex-lite and `regex` lack. Everything else stays on regex-lite for
 # its linear-time guarantee.
-fancy-regex = "0.21"
+fancy-regex = "0.22"
 sha2 = "0.11"
 # SHA-1 for a .torrent's v1 infohash (its bencoded `info` dict): an
 # autobrr push without a hash (`services::torrent_file`), and the
