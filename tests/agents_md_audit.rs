@@ -28,7 +28,15 @@ const ROOT_BUDGET: usize = 80_000;
 
 /// Folders that hold no project notes: build output, dependencies,
 /// local state, and agent worktrees (whole checkouts of this repo).
-const SKIP: &[&str] = &["target", "node_modules", "data", "site", ".git", ".claude"];
+const SKIP: &[&str] = &[
+    "target",
+    "node_modules",
+    "data",
+    "site",
+    ".git",
+    ".claude",
+    ".agents",
+];
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

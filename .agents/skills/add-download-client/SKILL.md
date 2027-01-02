@@ -13,7 +13,7 @@ If the new client is one of these two, no protocol changes are needed. If it's a
 
 ## Step 1: Implement the trait
 
-Create `src/services/download_client/<kind>/mod.rs`. Start with a thorough module-level docstring covering wire quirks (every existing impl has one, and `code-reviewer` will check for it). The docstring is the source of truth for "things that bit us during impl"; the matching block in `services/download_client/AGENTS.md` is the deduped summary.
+Create `src/services/download_client/<kind>/mod.rs`. Start with a thorough module-level docstring covering wire quirks (every existing impl has one). The docstring is the source of truth for "things that bit us during impl"; the matching block in `services/download_client/AGENTS.md` is the deduped summary.
 
 Implement `DownloadClient` from `src/services/download_client/mod.rs`:
 
@@ -211,7 +211,7 @@ cargo nextest run --workspace --features test-support       # all wiremock_tests
 RYOKAN_FOO_E2E=1 cargo nextest run live_smoke -- --ignored  # against a real localhost daemon
 ```
 
-The `code-reviewer` agent encodes most of the conventions this skill walks through; running it against the diff catches anything missed.
+Review the final diff against the conventions in root `AGENTS.md` and `src/services/download_client/AGENTS.md` before opening a PR.
 
 ## Files you'll touch (summary)
 

@@ -11,9 +11,8 @@
 .venv*/
 # The source font scripts/subset-noto-sans-jp.py downloads.
 /NotoSansJP*.ttf
-/.claude/*
-!/.claude/agents/
-!/.claude/skills/
+/.agents/*
+!/.agents/skills/
 # cargo-mutants output, including kept copies (`mutants.out.pre-pull/`)
 # and tee'd run logs.
 mutants.out*/

@@ -133,7 +133,7 @@ cargo clippy --workspace --all-targets --features test-support -- -D warnings
 cargo nextest run --workspace --features test-support
 ```
 
-Run `code-reviewer` against the diff for convention checks (Result tag prefixes, hardcoded UA on the new HTTP client, log category for indexer-search events).
+Review the diff against `AGENTS.md` conventions (Result tag prefixes, hardcoded UA on the new HTTP client, log category for indexer-search events).
 
 ## Files you'll touch (summary)
 
